@@ -1,0 +1,92 @@
+//! `beichen-plugin-bindings` — shared MIT WIT guest bindings for `beichenmc:plugin`.
+//!
+//! Generating the WIT component bindings in one shared crate keeps every WIT
+//! record and trait identical across guest plugins and shared guest libraries
+//! (a second `wit_bindgen::generate!` invocation would mint distinct Rust types).
+//!
+//! A guest implements [`Guest`] for its own type and invokes:
+//! `beichen_plugin_bindings::bindings::export!(MyPlugin with_types_in beichen_plugin_bindings::bindings);`
+
+pub mod bindings {
+    wit_bindgen::generate!({
+        world: "plugin",
+        path: "../plugin-host/wit",
+        pub_export_macro: true,
+    });
+
+    pub mod gui_context {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-gui-context",
+        });
+
+        pub use beichenmc::gui_context::gui_context::{current_instance, event_instance};
+    }
+
+    pub mod arena {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-arena",
+        });
+
+        pub use beichenmc::arena::arena::{
+            RestoreStats, add_replay_participant, bake_schematic, drop_snapshot, finish_run_replay,
+            is_creative_menu_item, poll_bake_schematic, record_run_replay_event,
+            reset_warden_warning, restore_snapshot, set_chest_loot_table, set_end_gateway_exit,
+            set_glowing, set_mob_persistent, set_villager_data, snapshot_region, spawn_item_frame,
+            start_bake_schematic, start_match_replay, start_run_replay, start_world_replay,
+        };
+    }
+
+    pub mod team_nametag {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-team-nametag",
+        });
+
+        pub use beichenmc::team_nametag::team_nametag::{NametagVisibility, set_nametag_visibility};
+    }
+
+    pub mod udp {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-udp",
+        });
+
+        pub use beichenmc::udp::udp::{Datagram, bind, close, recv_batch, send_batch};
+    }
+
+    pub mod world_nbt {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-world-nbt",
+        });
+
+        pub use beichenmc::world_nbt::world_nbt::{
+            BlockPos, EntityNbtInfo, ack_block_changes, delete_entity_by_uuid, get_block_entities,
+            get_entity_nbt, get_section_block_entities, list_markers, merge_entity_nbt, set_biomes,
+            set_block_entities, set_entity_passengers, set_movement_bypass, spawn_entity_nbt,
+            tick_blocks,
+        };
+    }
+
+    /// Optional guest export (`beichenmc:tick-batch@0.1.0`) for batched high-frequency
+    /// `PlayerMove` + `ClientTickEnd` crossings (one WASM call per tick per opting-in
+    /// guest). Guests opt in by implementing [`tick_batch::TickBatchGuest`] and invoking
+    /// `bindings::tick_batch::export_tick_batch!(MyPlugin with_types_in bindings::tick_batch)`.
+    pub mod tick_batch {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-tick-batch",
+            pub_export_macro: true,
+            export_macro_name: "export_tick_batch",
+        });
+
+        pub use exports::beichenmc::tick_batch::tick_batch::{
+            Guest as TickBatchGuest, MoveBatchItem, MoveBatchVerdict, Vec3,
+        };
+    }
+}
+
+pub use bindings::tick_batch::TickBatchGuest;
+pub use bindings::Guest;

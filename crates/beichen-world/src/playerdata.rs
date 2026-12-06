@@ -1,0 +1,651 @@
+//! Player-data persistence — the `EnderItems` and `Inventory` slices of
+//! vanilla's `<world>/players/data/<uuid>.dat` (gzip NBT, `PlayerDataStorage`,
+//! `LevelResource.PLAYER_DATA_DIR` = `players/data`).
+//!
+//! This server keeps only the pieces of player data that have durable
+//! meaning today: the ender-chest container (`PlayerEnderChestContainer`)
+//! and the survival inventory (`Inventory` items + armour + offhand —
+//! required by W3.8's offline InvSee round-trip). The file shape is the
+//! vanilla one — a gzip NBT compound with an `EnderItems` list of
+//! `{Slot, id, count, components?}` entries (the same
+//! `ContainerHelper.saveAllItems` shape block entities use) plus the
+//! `Inventory` list of `Inventory.save` — so a vanilla reader can consume
+//! it. Unknown root fields (position, health, …) are preserved verbatim on
+//! write (`Player.readAdditionalSaveData` parity: we never clobber what we
+//! do not model).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mc_nbt::{Compound, Tag};
+use mc_protocol::item::{ItemStack, Slot};
+use uuid::Uuid;
+
+use crate::items_nbt::{items_to_be, stack_from_be};
+
+/// Player-data writes queued on the fs-writer and not yet on disk. The autosave holds its chunk writes while this is non-zero, so
+/// a cycle's players are stored before its chunks (`World::autosave_hold`).
+static WRITES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One queued player write, counted until the job carrying it is dropped: the drop also covers a panicking or never-run job.
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        WRITES_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        WRITES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// How many player-data writes are queued on the fs-writer and not yet on disk.
+pub fn writes_in_flight() -> usize {
+    WRITES_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// `PlayerEnderChestContainer.SLOTS` = 27.
+pub const ENDER_SLOTS: usize = 27;
+
+/// `Inventory` container slots 0..=40 (`Inventory.getItem` numbering:
+/// `items` 0..35 — hotbar 0..8 then main 9..35, `armor` 36..39 feet→head,
+/// `offhand` 40). `Inventory` (`save`/`load` slot keys).
+pub const INV_SLOTS: usize = 41;
+
+/// One player's persisted data.
+#[derive(Clone, Debug, Default)]
+pub struct PlayerData {
+    /// `EnderItems` — indexed by container slot 0..26.
+    pub ender_items: Vec<Slot>,
+    /// `Inventory` — indexed by container slot 0..40 (`INV_SLOTS`).
+    pub inventory: Vec<Slot>,
+    /// The file's root compound as read (empty for a fresh player): writes
+    /// update `EnderItems`/`Inventory` in place so the fields this server
+    /// does not model survive a read-modify-write.
+    pub root: Compound,
+}
+
+impl PlayerData {
+    /// Vanilla `PlayerEnderChestContainer` starts empty.
+    pub fn empty() -> Self {
+        Self {
+            ender_items: vec![Slot(None); ENDER_SLOTS],
+            inventory: vec![Slot(None); INV_SLOTS],
+            root: Compound::new(),
+        }
+    }
+}
+
+fn path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
+    world_dir.join("players/data").join(format!("{uuid}.dat"))
+}
+
+/// `<world>/players/advancements/<uuid>.json` — the player's advancement progress
+/// (`PlayerAdvancements.save`; `LevelResource.PLAYER_ADVANCEMENTS_DIR` = `players/advancements`).
+pub fn advancements_path(world_dir: &Path, uuid: &Uuid) -> PathBuf {
+    world_dir.join("players/advancements").join(format!("{uuid}.json"))
+}
+
+/// `PlayerStorageFileFix`'s directory moves (`PlayerStorageFileFix`): the world-root
+/// `playerdata/`, `advancements/` and `stats/` directories become `players/data/`,
+/// `players/advancements/` and `players/stats/` (`LevelResource`).
+const LEGACY_DIR_MOVES: [(&str, &str); 3] = [
+    ("playerdata", "players/data"),
+    ("advancements", "players/advancements"),
+    ("stats", "players/stats"),
+];
+
+/// `PlayerStorageFileFix` (4772, `DataFixers`): move a legacy world-root player-data
+/// directory under `players/` once, at world open.
+///
+/// Vanilla moves the whole directory (`FileFixOperations.move` → `FileFixUtil.moveFile`,
+/// `FileFixUtil`, which refuses an existing target) and only below `DataVersion` 4772
+/// (`FileFixerUpper.requiresFileFixing`, `FileFixerUpper`). This server moves file by
+/// file and runs whenever the legacy directory exists, because it wrote `playerdata/` under current
+/// `DataVersion`s before the path moved. Idempotent: a file already at the new path is never
+/// overwritten, and an emptied legacy directory is removed.
+pub fn migrate_legacy_dirs(world_dir: &Path) {
+    for (from, to) in LEGACY_DIR_MOVES {
+        migrate_legacy_dir(world_dir, from, to);
+    }
+}
+
+fn migrate_legacy_dir(world_dir: &Path, from: &str, to: &str) {
+    let src = world_dir.join(from);
+    let Ok(entries) = std::fs::read_dir(&src) else {
+        return;
+    };
+    let dst = world_dir.join(to);
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else { continue };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let target = dst.join(name);
+        if target.exists() {
+            tracing::debug!(
+                "player-data migration: {} already exists, keeping it over {}",
+                target.display(),
+                entry.path().display()
+            );
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(&dst) {
+            tracing::warn!("player-data migration: cannot create {}: {e}", dst.display());
+            return;
+        }
+        match std::fs::rename(entry.path(), &target) {
+            Ok(()) => tracing::info!(
+                "player-data migration: moved {} to {}",
+                entry.path().display(),
+                target.display()
+            ),
+            Err(e) => tracing::warn!(
+                "player-data migration: cannot move {} to {}: {e}",
+                entry.path().display(),
+                target.display()
+            ),
+        }
+    }
+    // Drop the legacy directory once nothing is left in it; a file that was kept because the
+    // target existed stays behind, so the directory is left alone.
+    if std::fs::read_dir(&src).is_ok_and(|mut left| left.next().is_none()) {
+        let _ = std::fs::remove_dir(&src);
+    }
+}
+
+/// Whether `<world>/players/data/<uuid>.dat` exists: a file this process queued counts, before its write lands. Vanilla
+/// `OfflinePlayer.hasPlayedBefore()` reads the same file.
+pub fn exists(world_dir: &Path, uuid: &Uuid) -> bool {
+    let path = path_for(world_dir, uuid);
+    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path) || path.is_file()
+}
+
+/// `<uuid>.dat_old`: the copy the previous save kept (`PlayerDataStorage.save` → `Util.safeReplaceFile`).
+fn old_path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
+    world_dir.join("players/data").join(format!("{uuid}.dat_old"))
+}
+
+/// `PlayerDataStorage.load` — read `EnderItems` + `Inventory`. A missing file is a new player; a `.dat` that does not decode is
+/// copied aside to `<uuid>_corrupted_<stamp>.dat` (vanilla `backup`, `PlayerDataStorage`) and the load falls back to
+/// `<uuid>.dat_old` (`PlayerDataStorage`). A file that EXISTS but cannot be read (EIO, EMFILE, ...) is an `Err`:
+/// vanilla would start that player fresh, and the logout save would then replace the only copy with an empty player, so the
+/// caller refuses the join and leaves the file alone.
+pub fn load_player_data(world_dir: &Path, uuid: &Uuid) -> std::io::Result<PlayerData> {
+    let path = path_for(world_dir, uuid);
+    if let Some((_, queued)) = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        return Ok(queued.clone());
+    }
+    let root = match read_root(&path, true)? {
+        Some(root) => root,
+        None => match read_root(&old_path_for(world_dir, uuid), false)? {
+            Some(root) => root,
+            None => return Ok(PlayerData::empty()),
+        },
+    };
+    Ok(finish_load(root, &path))
+}
+
+/// [`load_player_data`] for a reader that never writes the file back: a file that cannot be read answers an empty
+/// container (logged), as a missing one does.
+pub fn read_player_data(world_dir: &Path, uuid: &Uuid) -> PlayerData {
+    load_player_data(world_dir, uuid).unwrap_or_else(|e| {
+        tracing::warn!("playerdata {uuid}: cannot read, answering an empty player: {e}");
+        PlayerData::empty()
+    })
+}
+
+/// One player file as its root compound. `Ok(None)` when the file is absent or does not decode (a `.dat` that does not decode is
+/// first copied aside when `quarantine`); `Err` when it exists but cannot be read.
+fn read_root(path: &Path, quarantine: bool) -> std::io::Result<Option<Compound>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match mc_nbt::read_gzip_named(&bytes) {
+        Ok((_name, root)) => Ok(Some(root)),
+        Err(e) => {
+            tracing::warn!("playerdata {}: does not decode ({e})", path.display());
+            if quarantine {
+                quarantine_copy(path);
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// `PlayerDataStorage.backup` (`PlayerDataStorage`): `<uuid>.dat` → `<uuid>_corrupted_<stamp>.dat`, beside it.
+fn quarantine_copy(path: &Path) {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return };
+    let copy = path.with_file_name(format!("{stem}_corrupted_{}.dat", file_name_stamp()));
+    match std::fs::copy(path, &copy) {
+        Ok(_) => tracing::warn!("playerdata: corrupt file kept at {}", copy.display()),
+        Err(e) => tracing::warn!("playerdata: cannot copy {} aside: {e}", path.display()),
+    }
+}
+
+/// `FileNameDateFormatter.FORMATTER` (`yyyy-MM-dd_HH-mm-ss`), in UTC: the server's host clock is UTC, and the name only needs to
+/// sort and stay unique per second.
+fn file_name_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400) + 719_468;
+    let sod = secs.rem_euclid(86_400);
+    // Days since 0000-03-01 to a civil date (Howard Hinnant's `civil_from_days`).
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+/// The decoded root compound as a `PlayerData`: the fixers run at the file's `DataVersion`, then `EnderItems` and `Inventory`
+/// are read, and the root is kept for the write-back. Primes the last-known cache: every later read answers from it, so the
+/// autosave merge never does this disk read + decode on the tick thread again.
+fn finish_load(mut root: Compound, path: &Path) -> PlayerData {
+    // The player fixers run at the file's DataVersion, before the stacks are read. A file without one is
+    // read as stored, as the chunk loader does without a DataVersion.
+    if let Some(from) = root.get_int("DataVersion") {
+        mc_world::datafix::fix_player_data(&mut root, from);
+    }
+    let mut data = PlayerData::empty();
+    if let Some(list) = root.get_list("EnderItems") {
+        for tag in list.iter() {
+            let Some((slot, stack)) = stack_from_be(tag) else { continue };
+            if slot < ENDER_SLOTS {
+                data.ender_items[slot] = Slot(Some(stack));
+            }
+        }
+    }
+    // `Inventory.load` — `Slot` keys 0..=40 (`INV_SLOTS`).
+    if let Some(list) = root.get_list("Inventory") {
+        for tag in list.iter() {
+            let Some((slot, stack)) = stack_from_be(tag) else { continue };
+            if slot < INV_SLOTS {
+                data.inventory[slot] = Slot(Some(stack));
+            }
+        }
+    }
+    data.root = root;
+    WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert((0, data.clone()));
+    data
+}
+
+/// `Player.addAdditionalSaveData`'s `EnderItems` and `Inventory` lists (`Player`). The playerdata file and the
+/// `data get entity` view both carry them through this one writer.
+pub fn put_items(root: &mut Compound, ender_items: &[Slot], inventory: &[Slot]) {
+    root.insert("EnderItems", Tag::List(ender_items_to_be(ender_items)));
+    root.insert("Inventory", Tag::List(container_items_to_be(inventory)));
+}
+
+/// The last player data queued for each file (path → (write sequence, what was written)). `read_player_data` answers
+/// from here, so the logout merge never reads a file that a queued write has not replaced yet, and never blocks on the
+/// disk for a file this process read or wrote. Entries persist after their write lands: the file only changes through
+/// `write_player_data`, so the cache stays the latest value and the merge read never hits the disk twice (`IOWorker`
+/// territory). A failed write keeps its entry, so reads keep the latest data (L4).
+static WRITTEN: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<PathBuf, (u64, PlayerData)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
+
+/// The save generation of each player: bumped by every write of that player's saved files (playerdata, stats,
+/// advancements, via [`note_save`]) after the in-process cache already holds the new value. A login task captures it
+/// before it reads the files, and the tick discards that read when the generation has moved: a save (a duplicate-session
+/// kick, a logout) happened in between, so the file read may predate it (H1). One counter per player ever seen; a
+/// `u64` each, bounded by the player count.
+static SAVE_GENERATION: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<Uuid, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
+
+/// The player's current save generation (0 before any save this process made).
+pub fn save_generation(uuid: &Uuid) -> u64 {
+    SAVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner()).get(uuid).copied().unwrap_or(0)
+}
+
+/// Record that one of the player's saved files was written. Call it after the in-process cache holds the new value.
+pub fn note_save(uuid: &Uuid) {
+    *SAVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner()).entry(*uuid).or_insert(0) += 1;
+}
+
+/// `PlayerDataStorage.save` — write the compound at the root of a gzip NBT
+/// file (vanilla's playerdata layout), creating `players/data/` on demand.
+/// Only `EnderItems` and `Inventory` are rewritten; every other root field
+/// passes through `data.root` untouched.
+pub fn write_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) -> std::io::Result<()> {
+    let path = path_for(world_dir, uuid);
+    let old = old_path_for(world_dir, uuid);
+    let mut root = data.root.clone();
+    put_items(&mut root, &data.ender_items, &data.inventory);
+    let written = PlayerData {
+        ender_items: data.ender_items.clone(),
+        inventory: data.inventory.clone(),
+        root,
+    };
+    crate::savetrace::record(|| format!("queued player {uuid}"));
+    let in_flight = InFlight::new();
+    let seq = crate::fswriter::next_seq();
+    WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.clone(), (seq, written.clone()));
+    note_save(uuid);
+    // The gzip encode and the file write run on the fs-writer thread, in
+    // submission order (`IOWorker.storeAsync`, `IOWorker`): the tick
+    // thread only merges the save and records what the file will hold. A
+    // failure keeps the cache entry, so reads still answer the latest data.
+    // The job outlives this call: own the uuid rather than borrow it.
+    let uuid = *uuid;
+    crate::fswriter::submit(move || {
+        // Held to the end of the job: `writes_in_flight` drops only once the file is written.
+        let _in_flight = in_flight;
+        // Encode and write inside this one job: a nested submit would land
+        // after `fswriter::drain`'s ack and the drain would miss the file.
+        match mc_nbt::write_gzip_named("", &written.root) {
+            Ok(bytes) => {
+                if !crate::fswriter::write_replacing(&path, Some(&old), &bytes, "player data") {
+                    tracing::warn!("playerdata {uuid}: write failed");
+                } else {
+                    crate::savetrace::record(|| format!("written player {uuid}"));
+                }
+            }
+            Err(e) => tracing::warn!("playerdata {uuid}: nbt encode failed: {e}"),
+        }
+    });
+    Ok(())
+}
+
+/// `ContainerHelper.saveAllItems(output, enderItems)` — entries with the
+/// vanilla `Slot` key.
+fn ender_items_to_be(items: &[Slot]) -> mc_nbt::List {
+    let stacks: Vec<ItemStack> = items
+        .iter()
+        .map(|s| s.0.clone().unwrap_or_else(|| ItemStack {
+            item: mc_data::item::Item::AIR,
+            count: 0,
+            patch: Default::default(),
+        }))
+        .collect();
+    items_to_be(&stacks)
+}
+
+/// `Inventory.save(ListTag)` — same `{Slot, id, count, components?}` entries,
+/// `Slot` = the container slot number (0..=40).
+fn container_items_to_be(items: &[Slot]) -> mc_nbt::List {
+    ender_items_to_be(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::item::Item;
+
+    #[test]
+    fn roundtrip_ender_items() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-{}", std::process::id()));
+        let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788);
+        let mut data = PlayerData::empty();
+        data.ender_items[4] = Slot(Some(ItemStack {
+            item: Item::from_name("minecraft:diamond_block").unwrap(),
+            count: 3,
+            patch: Default::default(),
+        }));
+        // `Inventory` container slot 0 (hotbar 0) + slot 39 (helmet).
+        data.inventory[0] = Slot(Some(ItemStack {
+            item: Item::from_name("minecraft:gold_ingot").unwrap(),
+            count: 5,
+            patch: Default::default(),
+        }));
+        data.inventory[39] = Slot(Some(ItemStack {
+            item: Item::from_name("minecraft:diamond_helmet").unwrap(),
+            count: 1,
+            patch: Default::default(),
+        }));
+        // A foreign root field must survive the read-modify-write.
+        data.root.insert("Health", mc_nbt::Tag::Float(17.5));
+        write_player_data(&dir, &uuid, &data).unwrap();
+        let back = read_player_data(&dir, &uuid);
+        let s = back.ender_items[4].0.clone().unwrap();
+        assert_eq!(s.item.name(), "minecraft:diamond_block");
+        assert_eq!(s.count, 3);
+        assert!(back.ender_items[0].0.is_none());
+        let g = back.inventory[0].0.clone().unwrap();
+        assert_eq!(g.item.name(), "minecraft:gold_ingot");
+        assert_eq!(g.count, 5);
+        assert_eq!(back.inventory[39].0.as_ref().unwrap().item.name(), "minecraft:diamond_helmet");
+        assert!(back.inventory[1].0.is_none());
+        assert_eq!(back.root.get_float("Health"), Some(17.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write `root` straight to `path`: a raw file the in-process cache never saw.
+    fn write_raw(path: &Path, root: &Compound) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, mc_nbt::write_gzip_named("", root).unwrap()).unwrap();
+    }
+
+    /// A `.dat` that does not decode is copied aside as `<uuid>_corrupted_<stamp>.dat`, and the load answers from `.dat_old`
+    /// (`PlayerDataStorage.load`, `PlayerDataStorage`). Before the fix the corrupt file loaded as an empty player,
+    /// and the next logout save replaced the only copy.
+    #[test]
+    fn a_corrupt_player_file_is_quarantined_and_the_old_copy_answers() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
+        let data_dir = dir.join("players/data");
+        let mut old = Compound::new();
+        old.insert("Health", mc_nbt::Tag::Float(9.0));
+        write_raw(&data_dir.join(format!("{uuid}.dat_old")), &old);
+        std::fs::write(data_dir.join(format!("{uuid}.dat")), b"not gzip at all").unwrap();
+
+        let loaded = read_player_data(&dir, &uuid);
+        assert_eq!(loaded.root.get_float("Health"), Some(9.0), "the .dat_old copy answers");
+        let corrupted: Vec<String> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{uuid}_corrupted_")) && n.ends_with(".dat"))
+            .collect();
+        assert_eq!(corrupted.len(), 1, "the corrupt file is copied aside: {corrupted:?}");
+        assert_eq!(std::fs::read(data_dir.join(&corrupted[0])).unwrap(), b"not gzip at all");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Util.safeReplaceFile` keeps the file a save replaces as `<uuid>.dat_old` (`PlayerDataStorage.save`,
+    /// `PlayerDataStorage`). Before the fix the previous copy was overwritten in place.
+    #[test]
+    fn a_save_keeps_the_previous_file_as_dat_old() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x4444_4444_4444_4444_4444_4444_4444_4444);
+        let mut first = PlayerData::empty();
+        first.root.insert("Health", mc_nbt::Tag::Float(9.0));
+        write_player_data(&dir, &uuid, &first).unwrap();
+        crate::fswriter::drain();
+        let mut second = PlayerData::empty();
+        second.root.insert("Health", mc_nbt::Tag::Float(20.0));
+        write_player_data(&dir, &uuid, &second).unwrap();
+        crate::fswriter::drain();
+
+        let data_dir = dir.join("players/data");
+        let read_raw = |name: String| mc_nbt::read_gzip_named(&std::fs::read(data_dir.join(name)).unwrap()).unwrap().1;
+        assert_eq!(read_raw(format!("{uuid}.dat")).get_float("Health"), Some(20.0));
+        assert_eq!(read_raw(format!("{uuid}.dat_old")).get_float("Health"), Some(9.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A player file that EXISTS but cannot be read is an error, not a new player: a join is refused rather than an empty
+    /// player being saved over the only copy. The unreadable file is a directory here (`read` fails with `EISDIR`).
+    #[test]
+    fn an_unreadable_player_file_is_an_error_not_a_new_player() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-eio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x5555_5555_5555_5555_5555_5555_5555_5555);
+        std::fs::create_dir_all(dir.join("players/data").join(format!("{uuid}.dat"))).unwrap();
+        assert!(load_player_data(&dir, &uuid).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A logout save after the join reads no file. The join's load primes the in-process cache with the file's root, so the
+    /// save lays the leaver's view over that root even when the file is gone from disk, and the unknown keys survive the
+    /// round trip. Without the cache the save read and parsed the leaver's file on the tick thread, once per leaver.
+    #[test]
+    fn a_save_after_the_join_keeps_unknown_keys_without_reading_the_file() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x6666_6666_6666_6666_6666_6666_6666_6666);
+        let path = dir.join("players/data").join(format!("{uuid}.dat"));
+        let mut file = Compound::new();
+        file.insert("SomeModKey", mc_nbt::Tag::Int(7));
+        file.insert("Health", mc_nbt::Tag::Float(9.0));
+        write_raw(&path, &file);
+
+        let mut leaver = load_player_data(&dir, &uuid).unwrap();
+        assert_eq!(leaver.root.get_int("SomeModKey"), Some(7));
+        std::fs::remove_file(&path).unwrap();
+        leaver.root.insert("Health", mc_nbt::Tag::Float(20.0));
+        write_player_data(&dir, &uuid, &leaver).unwrap();
+        crate::fswriter::drain();
+
+        let written = mc_nbt::read_gzip_named(&std::fs::read(&path).unwrap()).unwrap().1;
+        assert_eq!(written.get_int("SomeModKey"), Some(7), "the unknown key is written back");
+        assert_eq!(written.get_float("Health"), Some(20.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The logout write is queued: after `drain` (save-all flush, shutdown) the file on disk must hold the
+    /// same `Health` that the cache answers with.
+    #[test]
+    fn queued_write_is_on_disk_after_drain() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-disk-{}", std::process::id()));
+        let uuid = Uuid::from_u128(0x8877_6655_4433_2211_0099_8877_6655_4433);
+        let mut data = PlayerData::empty();
+        data.root.insert("Health", mc_nbt::Tag::Float(12.25));
+        write_player_data(&dir, &uuid, &data).unwrap();
+        crate::fswriter::drain();
+        let bytes = std::fs::read(path_for(&dir, &uuid)).unwrap();
+        let (_, root) = mc_nbt::read_gzip_named(&bytes).unwrap();
+        assert_eq!(root.get("Health"), Some(&mc_nbt::Tag::Float(12.25)));
+    }
+
+    /// H1: a login read taken before a save must be detectable as stale. The generation moves with the write, and the
+    /// cache answers the newly written data at once, while the file on disk still holds the old data (the write is queued).
+    #[test]
+    fn a_save_moves_the_generation_and_reads_answer_the_new_data_before_the_file_lands() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x0a0b_0c0d_0e0f_1011_1213_1415_1617_1819);
+        let before = save_generation(&uuid);
+
+        let mut first = PlayerData::empty();
+        first.root.insert("Health", mc_nbt::Tag::Float(9.0));
+        write_player_data(&dir, &uuid, &first).unwrap();
+        crate::fswriter::drain();
+        let after_first = save_generation(&uuid);
+        assert!(after_first > before, "a save moves the generation");
+
+        let mut second = PlayerData::empty();
+        second.root.insert("Health", mc_nbt::Tag::Float(20.0));
+        write_player_data(&dir, &uuid, &second).unwrap();
+        assert!(save_generation(&uuid) > after_first, "every save moves it");
+        // The second write is queued, not yet on disk: the cache answers it, the file still holds the first.
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(20.0));
+        crate::fswriter::drain();
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(20.0));
+        assert!(exists(&dir, &uuid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `LevelResource.PLAYER_DATA_DIR`/`PLAYER_ADVANCEMENTS_DIR` (`LevelResource`): the
+    /// files live under `players/`.
+    #[test]
+    fn paths_are_vanillas_players_directories() {
+        let dir = std::path::Path::new("/tmp/world");
+        let uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0007);
+        assert_eq!(
+            path_for(dir, &uuid),
+            dir.join("players/data").join(format!("{uuid}.dat"))
+        );
+        assert_eq!(
+            advancements_path(dir, &uuid),
+            dir.join("players/advancements").join(format!("{uuid}.json"))
+        );
+    }
+
+    /// `PlayerStorageFileFix` (`PlayerStorageFileFix`): all three legacy directories move
+    /// under `players/`, and a second run is a no-op.
+    #[test]
+    fn legacy_player_data_directories_move_under_players_once() {
+        let dir = std::env::temp_dir().join(format!("beichen-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0011);
+        for (legacy, name) in [
+            ("playerdata", format!("{uuid}.dat")),
+            ("advancements", format!("{uuid}.json")),
+            ("stats", format!("{uuid}.json")),
+        ] {
+            std::fs::create_dir_all(dir.join(legacy)).unwrap();
+            std::fs::write(dir.join(legacy).join(&name), name.as_bytes()).unwrap();
+        }
+
+        migrate_legacy_dirs(&dir);
+        assert!(path_for(&dir, &uuid).is_file(), "playerdata -> players/data");
+        assert!(advancements_path(&dir, &uuid).is_file(), "advancements -> players/advancements");
+        assert!(
+            dir.join("players/stats").join(format!("{uuid}.json")).is_file(),
+            "stats -> players/stats"
+        );
+        assert!(!dir.join("playerdata").exists(), "the emptied legacy directory is removed");
+        assert!(!dir.join("advancements").exists());
+        assert!(!dir.join("stats").exists());
+
+        // Idempotent: the files are already at the new paths, so a second run changes nothing.
+        migrate_legacy_dirs(&dir);
+        assert!(path_for(&dir, &uuid).is_file());
+        assert!(advancements_path(&dir, &uuid).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file already at the new path is never overwritten (`FileFixUtil.moveFile` refuses an
+    /// existing target, `FileFixUtil`), and the legacy copy is left in place.
+    #[test]
+    fn a_file_already_at_the_new_path_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("beichen-migrate-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0022);
+        std::fs::create_dir_all(dir.join("playerdata")).unwrap();
+        std::fs::create_dir_all(dir.join("players/data")).unwrap();
+        std::fs::write(dir.join("playerdata").join(format!("{uuid}.dat")), b"legacy").unwrap();
+        std::fs::write(dir.join("players/data").join(format!("{uuid}.dat")), b"newer").unwrap();
+
+        migrate_legacy_dirs(&dir);
+        assert_eq!(
+            std::fs::read(dir.join("players/data").join(format!("{uuid}.dat"))).unwrap(),
+            b"newer",
+            "the existing file wins"
+        );
+        assert!(
+            dir.join("playerdata").join(format!("{uuid}.dat")).is_file(),
+            "the legacy copy is left alone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

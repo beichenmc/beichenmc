@@ -1,0 +1,1585 @@
+//! Thin runtime bridge connecting `beichen-anticheat` (MIT engine-native core) and an optional
+//! `beichenmc:anticheat@0.1.0` WASM behavioral guest (e.g. `beichen-sentinel`) to `beichen-server`.
+//!
+//! Keeps anticheat wiring completely modular so `server.rs`, `play.rs`, and `gameplay/*` only hold
+//! 1-3 line hook calls. Defaults to `Mode::Shadow` (configurable in `server.toml` `[anticheat]` or
+//! live via `/anticheat mode <off|shadow|alert|mitigate>`).
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use beichen_anticheat::blocks::{BlockBreakInput, BlockPlaceInput};
+use beichen_anticheat::combat::AttackCheckInput;
+use beichen_anticheat::config::{ClientVersionProfile, Mode};
+use beichen_anticheat::engine::{Action, PlayerPolicyOverride, ViolationEvent};
+use beichen_anticheat::movement::{
+    ClientMove, DeclaredInput, PlayerContext, VehicleMoveInput, player_aabb,
+};
+use beichen_anticheat::timing::TcpTelemetry;
+use beichen_anticheat::xray::{SectionNeighbors, write_obfuscated_section_network};
+use beichen_anticheat::{
+    CheckKind, EntityId, ImpulseKind, PlayerId, TargetInfo, ViewerInfo, ViewerRelation,
+    VisibilityDecision,
+};
+#[cfg(test)]
+use beichen_net::config::AnticheatServerConfig;
+use beichen_player::ConnExt as _;
+use mc_data::block::BlockState;
+use mc_data::math::{Aabb, BlockPos, Vec3};
+use mc_protocol::Encode as _;
+use mc_protocol::item::{EquipmentSlot, ItemStack, Slot};
+use mc_protocol::metadata::{EntityDataItem as DataItem, EntityDataValue as DataValue};
+use mc_protocol::packets::play_clientbound_world as wp;
+use mc_protocol::text::Text;
+
+pub use beichen_state::anticheat::{
+    ALERT_COOLDOWN_US, AcCombatSample, AcDecoySpec, AcEnforcementMode, AcGuestAction,
+    AcHostViolation, AcNetTelemetry, AcOreSample, AcPlayerPolicy, ActiveDecoy, AnticheatGuestSink,
+    AnticheatRuntime, COMBAT_BATCH_FLUSH_TICKS, COMBAT_BATCH_MAX, DECOY_EID_BASE, RECENT_LOG_CAP,
+    TargetMotionTrack, parse_mode,
+};
+
+use crate::entity::store::PhysicsWorld;
+use crate::player::{self, Player};
+use crate::server::Server;
+
+/// Load an optional `beichenmc:anticheat@0.1.0` WASM/CWASM guest component from `path`.
+pub fn load_guest_wasm(rt: &mut AnticheatRuntime, path: &Path) -> anyhow::Result<()> {
+    crate::boot_plugins::load_guest_wasm(rt, path)
+}
+
+/// Load an optional `beichenmc:anticheat@0.1.0` WASM guest component from raw bytes.
+pub fn load_guest_wasm_bytes(rt: &mut AnticheatRuntime, wasm: &[u8]) -> anyhow::Result<()> {
+    crate::boot_plugins::load_guest_wasm_bytes(rt, wasm)
+}
+
+/// Load `BEICHEN_SENTINEL_WASM` from the environment if set (called at `Server::new`).
+pub fn load_env_guest(rt: &mut AnticheatRuntime) {
+    crate::boot_plugins::load_env_guest(rt);
+}
+
+/// Install or remove the zero-copy inline Anti-Xray section wire encoder on every loaded level.
+pub fn sync_world_xray_encoders(server: &mut Server) {
+    let enabled = server.0.services.anticheat.engine.config.enabled
+        && server.0.services.anticheat.engine.config.xray.obfuscate;
+    let encoder: Option<Arc<mc_world::packet::SectionWireEncoder>> = if enabled {
+        let table = server.0.services.anticheat.engine.ore_table_arc();
+        Some(Arc::new(move |sections, idx, out| {
+            let Some(sec) = sections[idx].as_deref() else {
+                return;
+            };
+            let neg_y = idx
+                .checked_sub(1)
+                .and_then(|i| sections.get(i))
+                .and_then(|s| s.as_deref());
+            let pos_y = sections.get(idx + 1).and_then(|s| s.as_deref());
+            let neighbors = SectionNeighbors {
+                neg_x: None,
+                pos_x: None,
+                neg_y,
+                pos_y,
+                neg_z: None,
+                pos_z: None,
+            };
+            write_obfuscated_section_network(sec, neighbors, &table, out);
+        }))
+    } else {
+        None
+    };
+    for lvl in &mut server.0.worlds.levels {
+        lvl.world.set_section_encoder(encoder.clone());
+    }
+}
+
+/// Register a joining player in the anticheat engine.
+pub fn on_player_join(server: &mut Server, eid: i32) {
+    let Some((pos, on_ground, proto, uuid, name)) = server.0
+        .players.players
+        .get(&eid)
+        .map(|p| (p.pos, p.on_ground, p.handshake.protocol_version, p.identity.uuid, p.identity.name.clone()))
+    else {
+        return;
+    };
+    server.0.services.telemetry.network().upsert_player(uuid, name);
+    let pid = PlayerId(eid as u64);
+    server.0.services.anticheat.engine.add_player(pid, pos, on_ground);
+    // Seed initial version tier from handshake + Floodgate Bedrock UUID convention
+    // (high 64 bits == 0) until signed `beichen:client_meta` arrives from the proxy.
+    let is_floodgate_bedrock = (uuid.as_u128() >> 64) == 0 && uuid != uuid::Uuid::nil();
+    let profile = ClientVersionProfile::from_client(
+        proto,
+        mc_data::PROTOCOL_VERSION,
+        is_floodgate_bedrock,
+    );
+    server.0.services.anticheat.engine.set_player_version(pid, profile);
+    sync_guest_net_telemetry(server, eid);
+}
+
+/// Remove a disconnecting player from the anticheat engine and notify any WASM guest.
+pub fn on_player_quit(server: &mut Server, eid: i32) {
+    let pid = PlayerId(eid as u64);
+    let uuid = server.0.players.players.get(&eid).map(|p| p.identity.uuid);
+    if let Some(u) = uuid {
+        server.0.services.telemetry.network().remove_player(&u);
+    }
+    let uuid_str = uuid.map(|u| u.to_string());
+    server.0.services.anticheat.engine.remove_player(pid);
+    server.0.services.anticheat.engine.remove_entity(EntityId(eid));
+    server.0.services.anticheat.alert_throttle.retain(|(p, _), _| *p != pid);
+    server.0.services.anticheat.last_rot.remove(&pid);
+    server.0.services.anticheat.last_ore_tick.remove(&pid);
+    server.0.services.anticheat.target_motion.remove(&eid);
+    server.0.services.anticheat.decoys.retain(|(v, _), _| *v != eid);
+    server.0.services.anticheat.decoy_by_eid.retain(|(v, _), _| *v != eid);
+    if let Some(uuid) = uuid_str
+        && let Some(guest) = server.0.services.anticheat.guest.as_deref_mut()
+    {
+        guest.on_player_quit(&uuid);
+    }
+}
+
+/// Remove a despawned/killed non-player entity from the lag-compensation history (`MH-050`).
+pub fn on_entity_removed(server: &mut Server, eid: i32) {
+    server.0.services.anticheat.engine.remove_entity(EntityId(eid));
+    server.0.services.anticheat.target_motion.remove(&eid);
+}
+
+/// Process an HMAC-SHA256-authenticated `beichen:tcp_info` edge telemetry frame from the proxy.
+pub fn on_tcp_info_payload(server: &mut Server, eid: i32, payload: &[u8]) {
+    if server.0.services.anticheat.tcp_info_secret.is_empty() {
+        return;
+    }
+    let Some(sample) =
+        beichen_net::decode_and_verify_tcp_info(payload, &server.0.services.anticheat.tcp_info_secret)
+    else {
+        tracing::debug!("dropped unauthenticated beichen:tcp_info payload from eid={eid}");
+        return;
+    };
+    if let Some(p) = server.0.players.players.get_mut(&eid) {
+        p.edge_tcp_telemetry = Some(sample);
+        let uuid = p.identity.uuid;
+        let name = p.identity.name.clone();
+        server.0.services.telemetry.network().record_tcp_sample(
+            uuid,
+            &name,
+            beichen_telemetry::TcpInfoSample {
+                rtt_us: sample.rtt_us,
+                rttvar_us: sample.rttvar_us,
+                min_rtt_us: sample.min_rtt_us,
+                total_retrans: sample.total_retrans,
+                lost: sample.lost,
+                retrans: sample.retrans,
+                ..Default::default()
+            },
+        );
+    }
+    sync_guest_net_telemetry(server, eid);
+}
+
+/// Process an HMAC-SHA256-authenticated `beichen:client_meta` frame from the proxy
+/// carrying the real client protocol version and Bedrock flag for multi-version
+/// physics tolerances (`1.20–26.3` / Geyser).
+pub fn on_client_meta_payload(server: &mut Server, eid: i32, payload: &[u8]) {
+    if server.0.services.anticheat.tcp_info_secret.is_empty() {
+        return;
+    }
+    let Some(meta) =
+        beichen_net::decode_and_verify_client_meta(payload, &server.0.services.anticheat.tcp_info_secret)
+    else {
+        tracing::debug!("dropped unauthenticated beichen:client_meta payload from eid={eid}");
+        return;
+    };
+    if let Some(p) = server.0.players.players.get_mut(&eid) {
+        p.edge_client_meta = Some(meta);
+    }
+    let profile = ClientVersionProfile::from_client(
+        meta.protocol_version,
+        mc_data::PROTOCOL_VERSION,
+        meta.is_bedrock,
+    );
+    server.0
+        .services.anticheat
+        .engine
+        .set_player_version(PlayerId(eid as u64), profile);
+}
+
+/// Handle a `ServerboundPlay::KeepAlive` RTT answer against edge kernel `TCP_INFO` (`PingSpoof`).
+pub fn on_keepalive_pong(server: &mut Server, eid: i32, latency_ms: i32) {
+    if !server.0.services.anticheat.engine.config.enabled || latency_ms < 0 {
+        return;
+    }
+    let Some((player_name, uuid, tcp)) = server.0
+        .players.players
+        .get(&eid)
+        .map(|p| (p.identity.name.clone(), p.identity.uuid, player_tcp_telemetry(p)))
+    else {
+        return;
+    };
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(eid as u64);
+    let pong_rtt_us = (latency_ms as u64).saturating_mul(1_000);
+    if let Some(ev) = server.0
+        .services.anticheat
+        .engine
+        .on_pong(pid, pong_rtt_us, tcp, server.0.core.tick_count, ts_us)
+    {
+        dispatch_events(server, eid, uuid, &player_name, &[ev], ts_us);
+    }
+    sync_guest_net_telemetry(server, eid);
+}
+
+/// Send a monotonic `ClientboundPing(tx_id)` transaction barrier to `eid` and return `Some(tx_id)`.
+fn send_ac_ping(server: &mut Server, eid: i32) -> Option<i32> {
+    let tick = server.0.core.tick_count;
+    let p = server.0.players.players.get_mut(&eid)?;
+    p.ac_ping_seq = p.ac_ping_seq.wrapping_add(1);
+    if p.ac_ping_seq == 0 {
+        p.ac_ping_seq = 1;
+    }
+    let tx_id = p.ac_ping_seq;
+    if p.ac_pending_pings.len() >= 32 {
+        p.ac_pending_pings.pop_front();
+    }
+    p.ac_pending_pings.push_back((tx_id, tick));
+    p.conn.send(wp::Ping::ID, &wp::Ping { id: tx_id });
+    Some(tx_id)
+}
+
+/// Process a `ServerboundPlay::Pong(tx_id)` transaction barrier acknowledgement.
+pub fn on_player_pong(server: &mut Server, eid: i32, tx_id: i32) {
+    let matched = if let Some(p) = server.0.players.players.get_mut(&eid) {
+        if let Some(idx) = p.ac_pending_pings.iter().position(|&(id, _)| id == tx_id) {
+            for _ in 0..=idx {
+                p.ac_pending_pings.pop_front();
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if matched {
+        let tick = server.0.core.tick_count;
+        server.0
+            .services.anticheat
+            .engine
+            .ack_transaction(PlayerId(eid as u64), tx_id, tick);
+    }
+}
+
+/// Inform movement verifier of an authoritative server teleport.
+pub fn on_player_teleport(server: &mut Server, eid: i32, pos: Vec3) {
+    server.0
+        .services.anticheat
+        .engine
+        .push_teleport(PlayerId(eid as u64), pos);
+}
+
+/// Confirm a server teleport when `ServerboundAcceptTeleportation` arrives.
+pub fn on_player_teleport_ack(server: &mut Server, eid: i32, pos: Vec3) {
+    let Some((level, pose)) = server.0.players.players.get(&eid).map(|p| (p.level, p.pose)) else {
+        return;
+    };
+    let half = pose_half_extents(pose);
+    let box_at = player_aabb(pos, half);
+    let getter = PhysicsWorld {
+        world: &server.0.worlds.levels[level.0 as usize].world,
+    };
+    let (_, down_flags) = mc_physics::collide(
+        box_at,
+        Vec3::new(0.0, -0.05, 0.0),
+        0.0,
+        false,
+        &getter,
+        &[],
+        Some(mc_physics::EntityCtx::moving(pos.y, false)),
+    );
+    server.0
+        .services.anticheat
+        .engine
+        .ack_teleport(PlayerId(eid as u64), pos, down_flags.on_ground);
+}
+
+/// Note an active attached firework rocket boost on an Elytra-gliding player.
+pub fn on_player_firework_boost(server: &mut Server, eid: i32) {
+    server.0
+        .services.anticheat
+        .engine
+        .record_firework_boost(PlayerId(eid as u64), 4);
+}
+
+/// Inform movement verifier of an authoritative server velocity / knockback impulse,
+/// pinning it with a monotonic `ClientboundPing` transaction barrier when active.
+pub fn on_player_velocity(server: &mut Server, eid: i32, vel: Vec3) {
+    let tick = server.0.core.tick_count;
+    let tx_id = if server.0.services.anticheat.engine.config.enabled {
+        send_ac_ping(server, eid)
+    } else {
+        None
+    };
+    server.0
+        .services.anticheat
+        .engine
+        .push_velocity_tx(PlayerId(eid as u64), vel, tick, tx_id);
+}
+
+/// Inform movement verifier of an additive explosion knockback delta (`ClientboundExplodePacket`,
+/// `MH-053` / `MH-037`), pinned by a monotonic `ClientboundPing` transaction barrier.
+pub fn on_player_explosion_velocity(server: &mut Server, eid: i32, vel: Vec3) {
+    let tick = server.0.core.tick_count;
+    let tx_id = if server.0.services.anticheat.engine.config.enabled {
+        send_ac_ping(server, eid)
+    } else {
+        None
+    };
+    server.0
+        .services.anticheat
+        .engine
+        .push_explosion_velocity_tx(PlayerId(eid as u64), vel, tick, tx_id);
+    record_acoustic(server, eid, ImpulseKind::Explosion);
+}
+
+/// Record an acoustic / combat impulse for native Anti-ESP reveal hysteresis.
+pub fn record_acoustic(server: &mut Server, eid: i32, kind: ImpulseKind) {
+    if !server.0.services.anticheat.engine.config.enabled || !server.0.services.anticheat.engine.config.antiesp.enabled {
+        return;
+    }
+    let Some(pos) = server.0.players.players.get(&eid).map(|p| p.pos) else {
+        return;
+    };
+    let tick = server.0.core.tick_count;
+    server.0
+        .services.anticheat
+        .engine
+        .record_acoustic_impulse(PlayerId(eid as u64), pos, kind, tick);
+}
+
+/// Compute `ViewerRelation` (Spectator / Teammate / Enemy) for native Anti-ESP.
+fn viewer_relation(server: &Server, viewer: &Player, target: &Player) -> ViewerRelation {
+    if viewer.gamemode == player::GAMEMODE_SPECTATOR {
+        return ViewerRelation::Spectator;
+    }
+    let vt = server.0.players.scoreboard.team_of(&viewer.identity.name);
+    let tt = server.0.players.scoreboard.team_of(&target.identity.name);
+    if vt.is_some() && vt == tt {
+        return ViewerRelation::Teammate;
+    }
+    ViewerRelation::Enemy
+}
+
+/// Fast O(1) check (no raycast) returning `(redact_health, redact_equipment)` for live
+/// `SetEntityData` / `SetEquipment` fan-out from `target_eid` to `viewer_eid`.
+pub fn viewer_gets_redacted(server: &Server, viewer_eid: i32, target_eid: i32) -> (bool, bool) {
+    let cfg = &server.0.services.anticheat.engine.config;
+    if viewer_eid == target_eid || !cfg.enabled || !cfg.antiesp.enabled {
+        return (false, false);
+    }
+    let (Some(v), Some(t)) = (server.0.players.players.get(&viewer_eid), server.0.players.players.get(&target_eid)) else {
+        return (false, false);
+    };
+    if matches!(viewer_relation(server, v, t), ViewerRelation::Enemy) {
+        (cfg.antiesp.redact_enemy_health, cfg.antiesp.redact_enemy_equipment)
+    } else {
+        (false, false)
+    }
+}
+
+/// Evaluate native LOS + acoustic Anti-ESP visibility for a `(viewer_eid, target_eid)` player pair.
+pub fn check_player_visibility(
+    server: &mut Server,
+    viewer_eid: i32,
+    target_eid: i32,
+) -> VisibilityDecision {
+    if viewer_eid == target_eid
+        || !server.0.services.anticheat.engine.config.enabled
+        || !server.0.services.anticheat.engine.config.antiesp.enabled
+    {
+        return VisibilityDecision::Visible {
+            redact_equipment: false,
+            redact_health: false,
+        };
+    }
+    let (Some(v), Some(t)) = (server.0.players.players.get(&viewer_eid), server.0.players.players.get(&target_eid)) else {
+        return VisibilityDecision::Visible {
+            redact_equipment: false,
+            redact_health: false,
+        };
+    };
+    if v.level != t.level {
+        return VisibilityDecision::Hidden;
+    }
+    let relation = viewer_relation(server, v, t);
+    let level = v.level;
+    let viewer = ViewerInfo {
+        id: PlayerId(viewer_eid as u64),
+        eye: Vec3::new(v.pos.x, v.pos.y + player::pose_eye_height(v.pose), v.pos.z),
+        relation,
+    };
+    let target = TargetInfo {
+        id: PlayerId(target_eid as u64),
+        aabb: player_aabb(t.pos, pose_half_extents(t.pose)),
+    };
+    let tick = server.0.core.tick_count;
+    let getter = PhysicsWorld {
+        world: &server.0.worlds.levels[level.0 as usize].world,
+    };
+    server.0
+        .services.anticheat
+        .engine
+        .check_visibility(viewer, target, &getter, tick)
+}
+
+/// Apply Anti-ESP health/absorption metadata redaction to an enemy player's metadata items.
+pub fn redact_player_metadata(items: &mut Vec<DataItem>, decision: VisibilityDecision) {
+    let VisibilityDecision::Visible { redact_health: true, .. } = decision else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if item.index == beichen_player::meta::HEALTH {
+            item.value = DataValue::Float(20.0);
+        } else if item.index == beichen_player::meta::ABSORPTION {
+            item.value = DataValue::Float(0.0);
+        }
+    }
+}
+
+/// Apply Anti-ESP equipment redaction (hide offhand totem/gapple, strip armor enchant glint/durability/trims).
+pub fn redact_equipment_entries(entries: &mut Vec<wp::EquipmentEntry>, decision: VisibilityDecision) {
+    let VisibilityDecision::Visible {
+        redact_equipment: true,
+        ..
+    } = decision
+    else {
+        return;
+    };
+    entries.retain(|e| e.slot != EquipmentSlot::OffHand);
+    for entry in entries.iter_mut() {
+        if matches!(
+            entry.slot,
+            EquipmentSlot::Feet | EquipmentSlot::Legs | EquipmentSlot::Chest | EquipmentSlot::Head
+        ) {
+            if let Some(stack) = &entry.stack.0 {
+                // Keep only base item identity (no enchantments/damage/trims) so armor tier remains visible.
+                entry.stack = Slot(Some(ItemStack {
+                    item: stack.item,
+                    count: 1,
+                    patch: Default::default(),
+                }));
+            }
+        }
+    }
+}
+
+/// Record end-of-tick bounding boxes (pose-accurate) into the 40-tick lag-comp ring buffer,
+/// update strafe-reversal tracking, expire client-only decoys, and flush batched combat samples.
+pub fn record_tick_poses(server: &mut Server) {
+    if !server.0.services.anticheat.engine.config.enabled || server.0.players.players.is_empty() {
+        return;
+    }
+    let tick = server.0.core.tick_count;
+    for (&eid, p) in &server.0.players.players {
+        let half = pose_half_extents(p.pose);
+        let aabb = player_aabb(p.pos, half);
+        server.0
+            .services.anticheat
+            .engine
+            .record_entity_pose(EntityId(eid), tick, aabb);
+
+        // Update strafe-reversal tracker for combat telemetry.
+        let track = server.0
+            .services.anticheat
+            .target_motion
+            .entry(eid)
+            .or_insert(TargetMotionTrack {
+                last_pos: p.pos,
+                last_heading_deg: None,
+                last_reversal_tick: None,
+                last_strafe_delta_deg: 0.0,
+            });
+        let dx = p.pos.x - track.last_pos.x;
+        let dz = p.pos.z - track.last_pos.z;
+        track.last_pos = p.pos;
+        if dx * dx + dz * dz > 0.0025 {
+            let heading = dz.atan2(dx).to_degrees() as f32;
+            if let Some(prev_h) = track.last_heading_deg {
+                let mut diff = (heading - prev_h) % 360.0;
+                if diff > 180.0 {
+                    diff -= 360.0;
+                } else if diff < -180.0 {
+                    diff += 360.0;
+                }
+                track.last_strafe_delta_deg = diff;
+                if diff.abs() >= 35.0 {
+                    track.last_reversal_tick = Some(tick);
+                }
+            }
+            track.last_heading_deg = Some(heading);
+        }
+    }
+    for lvl in &server.0.worlds.levels {
+        for ent in lvl.entities.iter() {
+            if ent.removed {
+                continue;
+            }
+            // Only track attackable living entities (mobs + ender dragon) — never items,
+            // projectiles, or displays, which churn heavily and caused `MH-050`.
+            if !ent.kind.is_mob() && ent.kind != crate::entity::store::EntityKind::EnderDragon {
+                continue;
+            }
+            let half = mc_physics::Kinematics::default_half_extents(ent.kind.type_name());
+            let (hw, h) = if ent.kind == crate::entity::store::EntityKind::EnderDragon {
+                (8.0, 8.0)
+            } else {
+                (half.x.max(0.3), (half.y * 2.0).max(0.6))
+            };
+            let aabb = Aabb::new(
+                ent.pos.x - hw,
+                ent.pos.y,
+                ent.pos.z - hw,
+                ent.pos.x + hw,
+                ent.pos.y + h,
+                ent.pos.z + hw,
+            );
+            server.0
+                .services.anticheat
+                .engine
+                .record_entity_pose(EntityId(ent.eid), tick, aabb);
+        }
+    }
+
+    // Expire client-only decoys cleanly.
+    if !server.0.services.anticheat.decoys.is_empty() {
+        let expired: Vec<(i32, u32, i32)> = server.0
+            .services.anticheat
+            .decoys
+            .iter()
+            .filter_map(|(&(viewer_eid, decoy_id), d)| {
+                (tick >= d.expires_tick).then_some((viewer_eid, decoy_id, d.synthetic_eid))
+            })
+            .collect();
+        for (viewer_eid, decoy_id, synth_eid) in expired {
+            server.0.services.anticheat.decoys.remove(&(viewer_eid, decoy_id));
+            server.0.services.anticheat.decoy_by_eid.remove(&(viewer_eid, synth_eid));
+            if let Some(p) = server.0.players.players.get(&viewer_eid) {
+                p.conn.send(
+                    wp::RemoveEntities::ID,
+                    &wp::RemoveEntities {
+                        entity_ids: vec![synth_eid],
+                    },
+                );
+            }
+        }
+    }
+
+    // Flush batched combat samples to the guest sink periodically (never per-tick unbatched).
+    if !server.0.services.anticheat.combat_batch.is_empty()
+        && (tick.saturating_sub(server.0.services.anticheat.last_combat_flush_tick) >= COMBAT_BATCH_FLUSH_TICKS
+            || server.0.services.anticheat.combat_batch.len() >= COMBAT_BATCH_MAX)
+    {
+        flush_combat_batch_to_guest(server);
+    }
+
+    if tick % 200 == 0 {
+        server.0.services.anticheat.engine.prune_stale_entities(tick, 200);
+    }
+}
+
+fn player_tcp_telemetry(p: &Player) -> Option<TcpTelemetry> {
+    let e = p.edge_tcp_telemetry?;
+    Some(TcpTelemetry {
+        rtt_us: e.rtt_us,
+        rttvar_us: e.rttvar_us,
+        total_retrans: e.total_retrans,
+        last_ack_age_us: (e.last_ack_age_us != u32::MAX).then_some(u64::from(e.last_ack_age_us)),
+    })
+}
+
+fn sync_guest_net_telemetry(server: &mut Server, eid: i32) {
+    if server.0.services.anticheat.guest.is_none() {
+        return;
+    }
+    let Some((uuid, tel)) = server.0.players.players.get(&eid).map(|p| {
+        let e = p.edge_tcp_telemetry;
+        let pong_rtt_us = (p.keepalive.latency.max(0) as u32).saturating_mul(1_000);
+        (
+            p.identity.uuid.to_string(),
+            AcNetTelemetry {
+                kernel_rtt_us: e.map(|x| x.rtt_us),
+                kernel_min_rtt_us: e.map(|x| x.min_rtt_us),
+                kernel_rttvar_us: e.map(|x| x.rttvar_us),
+                kernel_total_retrans: e.map_or(0, |x| x.total_retrans),
+                kernel_last_ack_age_us: e.and_then(|x| {
+                    (x.last_ack_age_us != u32::MAX).then_some(x.last_ack_age_us)
+                }),
+                pong_rtt_us,
+                client_brand: p.brand.clone(),
+            },
+        )
+    }) else {
+        return;
+    };
+    if let Some(guest) = server.0.services.anticheat.guest.as_deref_mut() {
+        guest.set_net_telemetry(uuid, tel);
+    }
+}
+
+fn effect_level(p: &Player, name: &str) -> u8 {
+    let id = crate::gameplay::health::effect_id(name);
+    p.effects
+        .get(&id)
+        .map(|inst| (inst.amplifier.max(0) as u8).saturating_add(1))
+        .unwrap_or(0)
+}
+
+fn pose_half_extents(pose: i32) -> Vec3 {
+    match pose {
+        player::pose::CROUCHING => Vec3::new(0.3, 0.75, 0.3),
+        player::pose::SWIMMING | player::pose::SPIN_ATTACK | player::pose::FALL_FLYING => {
+            Vec3::new(0.3, 0.3, 0.3)
+        }
+        player::pose::SLEEPING => Vec3::new(0.1, 0.1, 0.1),
+        _ => Vec3::new(0.3, 0.9, 0.3),
+    }
+}
+
+fn declared_input_of(p: &Player) -> DeclaredInput {
+    DeclaredInput {
+        forward: p.input_forward,
+        backward: p.input_backward,
+        left: p.input_left,
+        right: p.input_right,
+        jump: p.input_jump,
+        shift: p.input_shift,
+        sprint: p.input_sprint,
+    }
+}
+
+fn build_player_context(p: &mut Player) -> PlayerContext {
+    let may_fly = p
+        .may_fly
+        .unwrap_or(p.gamemode == player::GAMEMODE_CREATIVE || p.gamemode == player::GAMEMODE_SPECTATOR);
+    let fall_flying = crate::gameplay::glide::player_is_fall_flying(p);
+    // Prefer kernel RTT when present; before first KeepAlive completes assume 100ms (2 ticks).
+    let rtt_ticks = if let Some(edge) = p.edge_tcp_telemetry {
+        (edge.rtt_us / 50_000).max(1)
+    } else if p.keepalive.latency <= 0 {
+        2
+    } else {
+        (p.keepalive.latency as u32) / 50
+    };
+    let depth_strider = (p.attributes.value("water_movement_efficiency") * 3.0)
+        .round()
+        .clamp(0.0, 3.0) as u8;
+    let swift_sneak = ((p.attributes.value("sneaking_speed") - 0.3) / 0.15)
+        .round()
+        .clamp(0.0, 5.0) as u8;
+    let step_height = {
+        let sh = p.attributes.value("step_height") as f32;
+        if sh > 0.0 { sh } else { 0.6 }
+    };
+    // Only items that actually apply vanilla's 0.2x movement slowdown count for NoSlow
+    // (excludes 0-duration items like ender_eye and kinetic weapons like spears).
+    let using_item = p.use_item_stack.as_ref().is_some_and(|s| {
+        p.use_item_duration > 0
+            && s.item.name() != "minecraft:ender_eye"
+            && !crate::gameplay::spear::is_kinetic_weapon(s)
+    });
+    let entity_push = p.expected_dist.x.abs() > 1.0e-6 || p.expected_dist.z.abs() > 1.0e-6;
+    // Pass Protocol 775 `ServerboundPlayerInput` when any input has been observed (or player is stationary).
+    let declared_input = Some(declared_input_of(p));
+    let base_speed = {
+        let bs = p.attributes.base_value("movement_speed") as f32;
+        if bs > 0.0 && bs.is_finite() { bs } else { 0.1 }
+    };
+    PlayerContext {
+        base_speed,
+        speed_level: effect_level(p, "minecraft:speed"),
+        slowness_level: effect_level(p, "minecraft:slowness"),
+        jump_boost_level: effect_level(p, "minecraft:jump_boost"),
+        levitation_level: effect_level(p, "minecraft:levitation"),
+        slow_falling: effect_level(p, "minecraft:slow_falling") > 0,
+        dolphins_grace: effect_level(p, "minecraft:dolphins_grace") > 0,
+        weaving: effect_level(p, "minecraft:weaving") > 0,
+        depth_strider,
+        swift_sneak,
+        using_item,
+        may_fly,
+        flying: p.is_flying || p.gamemode == player::GAMEMODE_SPECTATOR,
+        spectator: p.gamemode == player::GAMEMODE_SPECTATOR || p.dead,
+        fly_speed: p.fly_speed,
+        fall_flying,
+        in_vehicle: p.vehicle.is_some(),
+        entity_push,
+        step_height,
+        half_extents: pose_half_extents(p.pose),
+        rtt_ticks,
+        declared_input,
+        ..PlayerContext::default()
+    }
+}
+
+/// Evaluate a client movement step against `beichen-anticheat`.
+/// Returns `Some(setback_pos)` ONLY in `Mode::Mitigate` when a movement setback fires.
+pub fn check_move(
+    server: &mut Server,
+    eid: i32,
+    prev_pos: Vec3,
+    pos: Vec3,
+    y_rot: f32,
+    x_rot: f32,
+    on_ground: bool,
+) -> Option<Vec3> {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return None;
+    }
+    let (level, player_name, uuid, client_move, ctx, tcp, sprint_moved) = {
+        let p = server.0.players.players.get_mut(&eid)?;
+        if p.gamemode == player::GAMEMODE_SPECTATOR || p.dead {
+            server.0
+                .services.anticheat
+                .engine
+                .reset_player(PlayerId(eid as u64), pos, on_ground);
+            return None;
+        }
+        let sprinting = (p.shared_flag_bits & player::shared_flags::SPRINTING) != 0;
+        let sneaking = (p.shared_flag_bits & player::shared_flags::SHIFT) != 0;
+        let dx = pos.x - prev_pos.x;
+        let dz = pos.z - prev_pos.z;
+        let sprint_moved = sprinting && (dx * dx + dz * dz) > 0.0225;
+        let cm = ClientMove {
+            pos,
+            y_rot,
+            x_rot,
+            on_ground,
+            sprinting,
+            sneaking,
+            tick: server.0.core.tick_count,
+        };
+        let level = p.level;
+        let name = p.identity.name.clone();
+        let uuid = p.identity.uuid;
+        let tcp = player_tcp_telemetry(p);
+        let ctx = build_player_context(p);
+        (level, name, uuid, cm, ctx, tcp, sprint_moved)
+    };
+
+    if sprint_moved {
+        record_acoustic(server, eid, ImpulseKind::FootstepSprint);
+    }
+
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(eid as u64);
+    let mut events = {
+        let getter = PhysicsWorld {
+            world: &server.0.worlds.levels[level.0 as usize].world,
+        };
+        server.0
+            .services.anticheat
+            .engine
+            .on_move(pid, &getter, &client_move, &ctx, ts_us, tcp)
+    };
+    if let Some(rot_ev) =
+        server.0
+            .services.anticheat
+            .engine
+            .on_rotation(pid, y_rot, x_rot, server.0.core.tick_count, ts_us)
+    {
+        events.push(rot_ev);
+    }
+
+    let mut setback = None;
+    for ev in &events {
+        if let Action::Setback(back) = ev.action {
+            setback = Some(back);
+        }
+    }
+    if !events.is_empty() {
+        dispatch_events(server, eid, uuid, &player_name, &events, ts_us);
+    }
+    setback
+}
+
+/// Evaluate a melee attack packet against `beichen-anticheat` (and decoy hits for WASM guests).
+/// Returns `false` when `Action::CancelAttack`, a silent reach clamp, or a decoy hit cancels the hit.
+pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> bool {
+    // Intercept attacks on client-only Sentinel decoys before real combat logic runs!
+    if let Some(decoy_id) = server.0
+        .services.anticheat
+        .decoy_by_eid
+        .remove(&(attacker_eid, target_eid))
+    {
+        server.0.services.anticheat.decoys.remove(&(attacker_eid, decoy_id));
+        if let Some(p) = server.0.players.players.get(&attacker_eid) {
+            let uuid = p.identity.uuid.to_string();
+            p.conn.send(
+                wp::RemoveEntities::ID,
+                &wp::RemoveEntities {
+                    entity_ids: vec![target_eid],
+                },
+            );
+            let tick = server.0.core.tick_count;
+            if let Some(guest) = server.0.services.anticheat.guest.as_deref_mut() {
+                guest.on_decoy_hit(&uuid, decoy_id, tick);
+            }
+            drain_guest_actions(server);
+        }
+        return false;
+    }
+
+    if !server.0.services.anticheat.engine.config.enabled {
+        return true;
+    }
+    record_acoustic(server, attacker_eid, ImpulseKind::MeleeSwing);
+
+    let (level, player_name, uuid, input, input_flags, kernel_rtt_us) = {
+        let Some(p) = server.0.players.players.get(&attacker_eid) else {
+            return true;
+        };
+        let eye_h = player::pose_eye_height(p.pose);
+        let pong_rtt_us = if p.keepalive.latency <= 0 {
+            100_000
+        } else {
+            (p.keepalive.latency as u64).saturating_mul(1_000)
+        };
+        // Hard-cap Backtrack by kernel TCP_INFO RTT when available (`min(pong, kernel)`).
+        let kernel_rtt_us = p.edge_tcp_telemetry.map(|e| e.rtt_us);
+        let rtt_us = match kernel_rtt_us {
+            Some(krtt) if krtt > 0 => pong_rtt_us.min(u64::from(krtt).max(20_000)),
+            _ => pong_rtt_us,
+        };
+        let inp = AttackCheckInput {
+            attacker_eye: Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
+            y_rot: p.y_rot,
+            x_rot: p.x_rot,
+            tick: server.0.core.tick_count,
+            creative: p.gamemode == player::GAMEMODE_CREATIVE,
+            rtt_us,
+        };
+        (
+            p.level,
+            p.identity.name.clone(),
+            p.identity.uuid,
+            inp,
+            declared_input_of(p).bitmask(),
+            kernel_rtt_us,
+        )
+    };
+
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(attacker_eid as u64);
+    let (mut events, metrics, silent_cancel) = {
+        let getter = PhysicsWorld {
+            world: &server.0.worlds.levels[level.0 as usize].world,
+        };
+        server.0.services.anticheat.engine.on_attack_with_metrics(
+            pid,
+            EntityId(target_eid),
+            &getter,
+            &input,
+            ts_us,
+        )
+    };
+    if let Some(click_ev) = server.0
+        .services.anticheat
+        .engine
+        .on_click(pid, server.0.core.tick_count, ts_us)
+    {
+        events.push(click_ev);
+    }
+
+    // Queue one compact batched combat sample for the optional anticheat guest sink.
+    if server.0.services.anticheat.has_guest()
+        && let Some(m) = metrics
+    {
+        let (prev_y, prev_x) = server.0
+            .services.anticheat
+            .last_rot
+            .insert(pid, (input.y_rot, input.x_rot))
+            .unwrap_or((input.y_rot, input.x_rot));
+        let (strafe_delta, ms_since_rev) = server.0
+            .services.anticheat
+            .target_motion
+            .get(&target_eid)
+            .map_or((0.0, u32::MAX), |tr| {
+                let ms = tr
+                    .last_reversal_tick
+                    .map_or(u32::MAX, |rt| (input.tick.saturating_sub(rt) as u32).saturating_mul(50));
+                (tr.last_strafe_delta_deg, ms)
+            });
+        let kb_ratio = server.0
+            .services.anticheat
+            .engine
+            .take_last_kb_ratio(pid)
+            .unwrap_or(f32::NAN);
+        server.0.services.anticheat.combat_batch.push(AcCombatSample {
+            attacker: uuid.to_string(),
+            target: target_eid,
+            tick: input.tick,
+            timestamp_us: ts_us,
+            hit_distance: m.min_dist,
+            aim_offset_deg: m.aim_offset_deg,
+            yaw_delta_deg: input.y_rot - prev_y,
+            pitch_delta_deg: input.x_rot - prev_x,
+            target_strafe_delta_deg: strafe_delta,
+            ms_since_reversal: ms_since_rev,
+            input_flags,
+            kb_ratio,
+            kernel_rtt_us,
+        });
+        if server.0.services.anticheat.combat_batch.len() >= COMBAT_BATCH_MAX {
+            flush_combat_batch_to_guest(server);
+        }
+    }
+
+    let mut allow = !silent_cancel;
+    for ev in &events {
+        if matches!(ev.action, Action::CancelAttack) {
+            allow = false;
+        }
+    }
+    if !events.is_empty() {
+        dispatch_events(server, attacker_eid, uuid, &player_name, &events, ts_us);
+    }
+    allow
+}
+
+/// Evaluate a `ServerboundMoveVehicle` packet against BoatFly / BoatSpeed (`MH-062`).
+pub fn check_vehicle_move(
+    server: &mut Server,
+    eid: i32,
+    vehicle_eid: i32,
+    prev_feet: Vec3,
+    new_feet: Vec3,
+    on_ground: bool,
+) -> Option<Vec3> {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return None;
+    }
+    let (level, player_name, uuid, input) = {
+        let Some(p) = server.0.players.players.get(&eid) else {
+            return None;
+        };
+        let Some(v) = server.entity_of(vehicle_eid) else {
+            return None;
+        };
+        let half = mc_physics::Kinematics::default_half_extents(v.kind.type_name());
+        let tname = v.kind.type_name();
+        let is_boat = matches!(v.kind, crate::entity::store::EntityKind::Boat(_))
+            || tname.ends_with("_boat")
+            || tname.ends_with("_raft");
+        let vehicle_floats = is_boat || tname == "minecraft:strider";
+        let can_fly = tname == "minecraft:happy_ghast"
+            || server.0.core.config.allow_flight
+            || v.no_gravity;
+        (
+            p.level,
+            p.identity.name.clone(),
+            p.identity.uuid,
+            VehicleMoveInput {
+                prev_pos: prev_feet,
+                pos: new_feet,
+                half_extents: half,
+                on_ground,
+                vehicle_floats,
+                is_boat,
+                can_fly,
+                tick: server.0.core.tick_count,
+            },
+        )
+    };
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(eid as u64);
+    let events = {
+        let getter = PhysicsWorld {
+            world: &server.0.worlds.levels[level.0 as usize].world,
+        };
+        server.0
+            .services.anticheat
+            .engine
+            .on_vehicle_move(pid, &getter, &input, ts_us)
+    };
+    let mut setback = None;
+    for ev in &events {
+        if let Action::Setback(back) = ev.action {
+            setback = Some(back);
+        }
+    }
+    if !events.is_empty() {
+        dispatch_events(server, eid, uuid, &player_name, &events, ts_us);
+    }
+    setback
+}
+
+/// Evaluate a block placement against Scaffold / Ghost-Place / FastPlace (`MH-063`).
+pub fn check_block_place(
+    server: &mut Server,
+    eid: i32,
+    clicked_pos: BlockPos,
+    placed_pos: BlockPos,
+    face: u8,
+) -> bool {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return true;
+    }
+    record_acoustic(server, eid, ImpulseKind::BlockBreakPlace);
+    let (level, player_name, uuid, input) = {
+        let Some(p) = server.0.players.players.get(&eid) else {
+            return true;
+        };
+        let eye_h = player::pose_eye_height(p.pose);
+        (
+            p.level,
+            p.identity.name.clone(),
+            p.identity.uuid,
+            BlockPlaceInput {
+                eye: Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
+                y_rot: p.y_rot,
+                x_rot: p.x_rot,
+                clicked_pos,
+                placed_pos,
+                face,
+                creative: p.gamemode == player::GAMEMODE_CREATIVE,
+                tick: server.0.core.tick_count,
+            },
+        )
+    };
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(eid as u64);
+    let events = {
+        let getter = PhysicsWorld {
+            world: &server.0.worlds.levels[level.0 as usize].world,
+        };
+        server.0
+            .services.anticheat
+            .engine
+            .on_block_place(pid, &getter, &input, ts_us)
+    };
+    let mut allow = true;
+    for ev in &events {
+        if matches!(ev.action, Action::CancelBlock) {
+            allow = false;
+        }
+    }
+    if !events.is_empty() {
+        dispatch_events(server, eid, uuid, &player_name, &events, ts_us);
+    }
+    allow
+}
+
+/// Evaluate a block break / premature STOP against Nuker / FastBreak / Reach / Wall (`MH-096`).
+pub fn check_block_break(
+    server: &mut Server,
+    eid: i32,
+    pos: BlockPos,
+    instant_break: bool,
+    expected_ticks: f32,
+    elapsed_ticks: u64,
+) -> bool {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return true;
+    }
+    let (level, player_name, uuid, input) = {
+        let Some(p) = server.0.players.players.get(&eid) else {
+            return true;
+        };
+        let eye_h = player::pose_eye_height(p.pose);
+        (
+            p.level,
+            p.identity.name.clone(),
+            p.identity.uuid,
+            BlockBreakInput {
+                eye: Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
+                y_rot: p.y_rot,
+                x_rot: p.x_rot,
+                pos,
+                creative: p.gamemode == player::GAMEMODE_CREATIVE,
+                instant_break,
+                expected_ticks,
+                elapsed_ticks,
+                tick: server.0.core.tick_count,
+            },
+        )
+    };
+    let ts_us = server.0.services.anticheat.now_us();
+    let pid = PlayerId(eid as u64);
+    let events = {
+        let getter = PhysicsWorld {
+            world: &server.0.worlds.levels[level.0 as usize].world,
+        };
+        server.0
+            .services.anticheat
+            .engine
+            .on_block_break_check(pid, &getter, &input, ts_us)
+    };
+    let mut allow = true;
+    for ev in &events {
+        if matches!(ev.action, Action::CancelBlock) {
+            allow = false;
+        }
+    }
+    if !events.is_empty() {
+        dispatch_events(server, eid, uuid, &player_name, &events, ts_us);
+    }
+    allow
+}
+
+/// Post-break hook: records acoustic impulse, reveals any orthogonal hidden Anti-Xray ores to
+/// viewers, updates `XrayTunnel`, and forwards ore breaks to `beichenmc:anticheat@0.1.0` WASM guest.
+pub fn on_block_broken(server: &mut Server, eid: i32, pos: BlockPos, broken_state: BlockState) {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return;
+    }
+    record_acoustic(server, eid, ImpulseKind::BlockBreakPlace);
+
+    let Some((level, player_name, uuid, yaw, pitch)) = server.0.players.players.get(&eid).map(|p| {
+        (
+            p.level,
+            p.identity.name.clone(),
+            p.identity.uuid,
+            p.y_rot,
+            p.x_rot,
+        )
+    }) else {
+        return;
+    };
+
+    const DIRS: [(i32, i32, i32); 6] = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+
+    let table = server.0.services.anticheat.engine.ore_table_arc();
+    // Check whether the broken block had any transparent neighbor (ignoring the now-air broken cell).
+    let mut was_exposed = false;
+    let mut reveal_neighbors = Vec::new();
+    {
+        let world = &server.0.worlds.levels[level.0 as usize].world;
+        for (dx, dy, dz) in DIRS {
+            let npos = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
+            let nstate = world.block_state(npos);
+            if table.is_transparent(nstate) {
+                was_exposed = true;
+            }
+            if server.0.services.anticheat.engine.config.xray.obfuscate && table.is_hidden_id(nstate.0) {
+                reveal_neighbors.push(npos);
+            }
+        }
+    }
+    for npos in reveal_neighbors {
+        crate::gameplay::blocks::sync_block(server, level, npos);
+    }
+
+    let ts_us = server.0.services.anticheat.now_us();
+    let tick = server.0.core.tick_count;
+    let pid = PlayerId(eid as u64);
+    if let Some(ev) =
+        server.0
+            .services.anticheat
+            .engine
+            .on_block_break(pid, pos, broken_state, was_exposed, tick, ts_us)
+    {
+        dispatch_events(server, eid, uuid, &player_name, &[ev], ts_us);
+    }
+
+    if server.0.services.anticheat.has_guest() && table.is_hidden_id(broken_state.0) {
+        let ticks_since = server.0
+            .services.anticheat
+            .last_ore_tick
+            .insert(pid, tick)
+            .map_or(u32::MAX, |prev| tick.saturating_sub(prev) as u32);
+        let sample = AcOreSample {
+            player: uuid.to_string(),
+            ore_block: broken_state.block().name().to_string(),
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            face_exposed: was_exposed,
+            light_level: 0,
+            ticks_since_last_ore: ticks_since,
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+            tick,
+        };
+        if let Some(guest) = server.0.services.anticheat.guest.as_deref_mut() {
+            guest.on_ore_mined(&sample);
+        }
+        drain_guest_actions(server);
+    }
+}
+
+/// Unified event dispatcher: records counters, stamps `.bcr` 3D replay markers (even in `Shadow`),
+/// emits throttled OP alerts, and forwards sparse host violations to the WASM guest.
+fn dispatch_events(
+    server: &mut Server,
+    eid: i32,
+    uuid: uuid::Uuid,
+    player_name: &str,
+    events: &[ViolationEvent],
+    ts_us: u64,
+) {
+    let pid = PlayerId(eid as u64);
+    let (kernel_rtt_us, pong_rtt_us) = server.0.players.players.get(&eid).map_or((None, 0), |p| {
+        (
+            p.edge_tcp_telemetry.map(|e| e.rtt_us),
+            (p.keepalive.latency.max(0) as u32).saturating_mul(1_000),
+        )
+    });
+
+    for ev in events {
+        let line = server.0.services.anticheat.record_event(player_name, ev);
+
+        // Stamp 3D `.bcr` replay bookmark unconditionally (including `Mode::Shadow`).
+        let marker_kind = format!("ac:{}", ev.check.name());
+        let marker_label = format!(
+            "{player_name} {} vl={:.1} exp={:.2} act={:.2}",
+            ev.check.name(),
+            ev.vl,
+            ev.evidence.expected,
+            ev.evidence.actual
+        );
+        crate::replay::record_anticheat_marker(server, Some(uuid), &marker_kind, &marker_label);
+
+        match ev.action {
+            Action::LogOnly => tracing::debug!("{line}"),
+            Action::Alert
+            | Action::FlagXray
+            | Action::Setback(_)
+            | Action::CancelAttack
+            | Action::CancelBlock => {
+                emit_throttled_alert(server, pid, ev.check, ts_us, &line);
+            }
+        }
+
+        if let Some(guest) = server.0.services.anticheat.guest.as_deref_mut() {
+            let host_ev = AcHostViolation {
+                player: uuid.to_string(),
+                check: ev.check.name().to_string(),
+                vl: ev.vl,
+                severity: ev.severity,
+                expected: ev.evidence.expected,
+                actual: ev.evidence.actual,
+                pos: ev.evidence.pos,
+                tick: ev.tick,
+                timestamp_us: ev.timestamp_us,
+                kernel_rtt_us,
+                pong_rtt_us,
+                note: ev.evidence.note.to_string(),
+            };
+            guest.on_host_violation(&host_ev);
+        }
+    }
+    drain_guest_actions(server);
+}
+
+fn flush_combat_batch_to_guest(server: &mut Server) {
+    let batch = std::mem::take(&mut server.0.services.anticheat.combat_batch);
+    server.0.services.anticheat.last_combat_flush_tick = server.0.core.tick_count;
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(guest) = server.0.services.anticheat.guest.as_deref_mut() {
+        guest.on_combat_batch(&batch);
+    }
+    drain_guest_actions(server);
+}
+
+fn drain_guest_actions(server: &mut Server) {
+    let actions = match server.0.services.anticheat.guest.as_deref_mut() {
+        Some(guest) => guest.drain_actions(),
+        None => return,
+    };
+    if actions.is_empty() {
+        return;
+    }
+    let tick = server.0.core.tick_count;
+    for action in actions {
+        match action {
+            AcGuestAction::SetPlayerPolicy {
+                player_uuid,
+                policy,
+            } => {
+                if let Some(eid) = player_eid_by_uuid_str(server, &player_uuid) {
+                    let mode = match policy.mode {
+                        AcEnforcementMode::Off => Some(Mode::Off),
+                        AcEnforcementMode::Shadow => Some(Mode::Shadow),
+                        AcEnforcementMode::Alert => Some(Mode::Alert),
+                        AcEnforcementMode::Mitigate => Some(Mode::Mitigate),
+                    };
+                    server.0.services.anticheat.engine.set_player_policy(
+                        PlayerId(eid as u64),
+                        PlayerPolicyOverride {
+                            mode,
+                            exemption_mask: policy.exemption_mask,
+                            exemption_until_tick: policy.exemption_until_tick,
+                            silent_reach_clamp: policy.silent_reach_clamp,
+                            silent_damage_scale: policy.silent_damage_scale,
+                        },
+                    );
+                }
+            }
+            AcGuestAction::SpawnDecoy {
+                viewer_uuid,
+                decoy_id,
+                spec,
+            } => {
+                if let Some(viewer_eid) = player_eid_by_uuid_str(server, &viewer_uuid) {
+                    let synth_eid = DECOY_EID_BASE.wrapping_add(decoy_id as i32);
+                    let pos = Vec3::new(spec.pos.x, spec.pos.y, spec.pos.z);
+                    if let Some(p) = server.0.players.players.get(&viewer_eid) {
+                        let entity_type = mc_data::registry::protocol_id(
+                            "minecraft:entity_type",
+                            "minecraft:armor_stand",
+                        )
+                        .unwrap_or(0);
+                        let add = crate::entity::encode_add_entity(
+                            synth_eid,
+                            uuid::Uuid::new_v4(),
+                            entity_type,
+                            pos,
+                            spec.yaw_deg,
+                            spec.pitch_deg,
+                            spec.yaw_deg,
+                            0,
+                            Vec3::ZERO,
+                        );
+                        let threshold = server.play_threshold();
+                        p.conn.send_frame(&crate::net::frame_one(
+                            wp::AddEntity::ID,
+                            &add,
+                            threshold,
+                        ));
+                        if spec.invisible {
+                            let items = vec![DataItem {
+                                index: beichen_player::meta::SHARED_FLAGS,
+                                value: DataValue::Byte(0x20),
+                            }];
+                            let mut mbody = Vec::with_capacity(16);
+                            mc_protocol::VarInt(synth_eid).encode(&mut mbody);
+                            mc_protocol::metadata::encode_packed(&items, &mut mbody);
+                            p.conn.send_frame(&crate::net::frame_one(
+                                wp::SetEntityData::ID,
+                                &mbody,
+                                threshold,
+                            ));
+                        }
+                    }
+                    let expires_tick = tick.saturating_add(u64::from(spec.ttl_ticks.max(1)));
+                    server.0.services.anticheat.decoys.insert(
+                        (viewer_eid, decoy_id),
+                        ActiveDecoy {
+                            synthetic_eid: synth_eid,
+                            expires_tick,
+                        },
+                    );
+                    server.0
+                        .services.anticheat
+                        .decoy_by_eid
+                        .insert((viewer_eid, synth_eid), decoy_id);
+                }
+            }
+            AcGuestAction::DespawnDecoy {
+                viewer_uuid,
+                decoy_id,
+            } => {
+                if let Some(viewer_eid) = player_eid_by_uuid_str(server, &viewer_uuid)
+                    && let Some(active) = server.0.services.anticheat.decoys.remove(&(viewer_eid, decoy_id))
+                {
+                    server.0
+                        .services.anticheat
+                        .decoy_by_eid
+                        .remove(&(viewer_eid, active.synthetic_eid));
+                    if let Some(p) = server.0.players.players.get(&viewer_eid) {
+                        p.conn.send(
+                            wp::RemoveEntities::ID,
+                            &wp::RemoveEntities {
+                                entity_ids: vec![active.synthetic_eid],
+                            },
+                        );
+                    }
+                }
+            }
+            AcGuestAction::PushReplayMarker { kind, label } => {
+                crate::replay::record_anticheat_marker(server, None, &kind, &label);
+            }
+            AcGuestAction::EmitAlert {
+                player_uuid,
+                score,
+                summary,
+            } => {
+                let line = format!("[Sentinel] {player_uuid} score={score:.1} [{summary}]");
+                tracing::warn!("{line}");
+                if server.0.services.anticheat.recent_alerts.len() >= RECENT_LOG_CAP {
+                    server.0.services.anticheat.recent_alerts.pop_front();
+                }
+                server.0.services.anticheat.recent_alerts.push_back(line.clone());
+                notify_ops(server, &line);
+            }
+            AcGuestAction::RecordEnforcement {
+                player_uuid,
+                score,
+                reason,
+            } => {
+                let line = format!(
+                    "[Sentinel] QUEUED ENFORCEMENT player={player_uuid} score={score:.1} reason={reason}"
+                );
+                tracing::warn!("{line}");
+                notify_ops(server, &line);
+                server.0
+                    .services.anticheat
+                    .pending_enforcements
+                    .push((player_uuid, score, reason));
+            }
+        }
+    }
+}
+
+fn player_eid_by_uuid_str(server: &Server, uuid_str: &str) -> Option<i32> {
+    let parsed = uuid::Uuid::parse_str(uuid_str).ok()?;
+    server.0.players.player_uuid_index.get(&parsed).copied()
+}
+
+fn emit_throttled_alert(
+    server: &mut Server,
+    pid: PlayerId,
+    check: CheckKind,
+    now_us: u64,
+    line: &str,
+) {
+    let Some(suppressed) = server.0.services.anticheat.take_alert_budget(pid, check, now_us) else {
+        tracing::debug!("{line}");
+        return;
+    };
+    if suppressed > 0 {
+        let with_count = format!("{line} (+{suppressed} suppressed)");
+        tracing::warn!("{with_count}");
+        notify_ops(server, &with_count);
+    } else {
+        tracing::warn!("{line}");
+        notify_ops(server, line);
+    }
+}
+
+fn notify_ops(server: &Server, line: &str) {
+    use mc_protocol::packets::play_clientbound_ui as up;
+    let msg = Text::literal(line);
+    for p in server.0.players.players.values() {
+        if server.0.core.ops.level_of(&p.identity.uuid, &p.identity.name) >= 2 {
+            p.conn.send(
+                up::SystemChat::ID,
+                &up::SystemChat {
+                    content: msg.clone(),
+                    overlay: false,
+                },
+            );
+        }
+    }
+}
+
+/// Format `/anticheat status` including live `beichen-telemetry` tick percentiles and subsystem state.
+pub fn format_status(server: &Server) -> String {
+    let ac = &server.0.services.anticheat;
+    let snap = server.0.services.telemetry.ticks().snapshot();
+    let p50_ms = snap.total_ns.p50 as f64 / 1_000_000.0;
+    let p99_ms = snap.total_ns.p99 as f64 / 1_000_000.0;
+    let mut top: Vec<(&'static str, u64)> = CheckKind::ALL
+        .iter()
+        .filter_map(|&c| {
+            let n = ac.flags_by_check[c.index()];
+            (n > 0).then_some((c.name(), n))
+        })
+        .collect();
+    top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let summary = if top.is_empty() {
+        "none".to_string()
+    } else {
+        top.into_iter()
+            .take(5)
+            .map(|(k, n)| format!("{k}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "Anticheat: mode={} | antiesp={} | xray={} | guest={} | tracked={} | flags={} ({}) | tick p50={:.2}ms p99={:.2}ms",
+        ac.mode_name(),
+        ac.engine.config.antiesp.enabled,
+        ac.engine.config.xray.obfuscate,
+        ac.has_guest(),
+        server.0.players.players.len(),
+        ac.total_flags,
+        summary,
+        p50_ms,
+        p99_ms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_throttle_rate_limits_and_reports_suppressed_count() {
+        let mut rt = AnticheatRuntime::from_server_config(&AnticheatServerConfig {
+            enabled: true,
+            mode: "alert".to_string(),
+            ..Default::default()
+        });
+        let pid = PlayerId(1);
+        assert_eq!(rt.take_alert_budget(pid, CheckKind::Speed, 1_000_000), Some(0));
+        assert_eq!(rt.take_alert_budget(pid, CheckKind::Speed, 1_050_000), None);
+        assert_eq!(rt.take_alert_budget(pid, CheckKind::Speed, 1_100_000), None);
+        assert_eq!(rt.take_alert_budget(pid, CheckKind::Fly, 1_100_000), Some(0));
+        assert_eq!(rt.take_alert_budget(pid, CheckKind::Speed, 3_000_000), Some(2));
+    }
+
+    #[test]
+    fn metadata_and_equipment_redaction_strips_health_offhand_and_enchants() {
+        let vis = VisibilityDecision::Visible {
+            redact_equipment: true,
+            redact_health: true,
+        };
+        let mut meta = vec![
+            DataItem {
+                index: beichen_player::meta::HEALTH,
+                value: DataValue::Float(4.5),
+            },
+            DataItem {
+                index: beichen_player::meta::ABSORPTION,
+                value: DataValue::Float(8.0),
+            },
+        ];
+        redact_player_metadata(&mut meta, vis);
+        assert!(matches!(meta[0].value, DataValue::Float(v) if (v - 20.0).abs() < 1e-6));
+        assert!(matches!(meta[1].value, DataValue::Float(v) if v.abs() < 1e-6));
+
+        let totem = mc_data::item::Item::from_name("minecraft:totem_of_undying").unwrap();
+        let chest = mc_data::item::Item::from_name("minecraft:diamond_chestplate").unwrap();
+        let mut entries = vec![
+            wp::EquipmentEntry {
+                slot: EquipmentSlot::OffHand,
+                stack: Slot(Some(ItemStack {
+                    item: totem,
+                    count: 1,
+                    patch: Default::default(),
+                })),
+            },
+            wp::EquipmentEntry {
+                slot: EquipmentSlot::Chest,
+                stack: Slot(Some(ItemStack {
+                    item: chest,
+                    count: 1,
+                    patch: Default::default(),
+                })),
+            },
+        ];
+        redact_equipment_entries(&mut entries, vis);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].slot, EquipmentSlot::Chest);
+    }
+}

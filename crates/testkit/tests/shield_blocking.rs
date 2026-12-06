@@ -1,0 +1,182 @@
+//! A player blocking with a shield keeps the use-item state on the wire:
+//! `LIVING_FLAGS` stays bit0 (`handActive`) with bit1 when the use is off-hand,
+//! no `USE_ITEM_COMPLETE` (entity status 9) is emitted, and no `Cooldown` for
+//! the shield is sent while the block is up. mineflayer's `usingHeldItem`
+//! (the bot's `victim_blocking` check in `tools/bots/combat.js`) is cleared by
+//! ANY `entity_status` or `set_cooldown` frame, so an extra one of either after
+//! `use_item` reads as a dropped block.
+//!
+//! Vanilla (`LivingEntity.tick` → `updateUsingItem`, `LivingEntity`,
+//! `Item.use` for a `blocks_attacks` item → `startUsingItem`,
+//! `Item`; `LivingEntity.getUseItem` / `isBlocking` read
+//! `useItem` + hand): a shield's `use_duration` is 72000 (`Item.Properties
+//! .useDuration` default), so no completion fires, and the only packet the
+//! server sends at the raise is the metadata flag — Vanilla sends
+//! `ClientboundSetEntityDataPacket` with `DATA_LIVING_ENTITY_FLAGS` bit0/bit1
+//! (`LivingEntity.startUsingItem`, `LivingEntity`) and nothing
+//! else, from the stored byte `setLivingEntityFlag` writes.
+//! `BlocksAttacks
+//! .onBlockedAttack` is what starts the disable cooldown
+//! (`BlocksAttacks`), i.e. only on a blocked hit.
+
+use beichen_testkit::{FakeClient, TestServer};
+use mc_protocol::packets::play_clientbound_world as wp;
+
+const A: &str = "ShldA";
+const V: &str = "ShldV";
+
+fn setup() -> (TestServer, FakeClient, FakeClient) {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut a = FakeClient::connect(&mut srv, A);
+    let mut v = FakeClient::connect(&mut srv, V);
+    srv.give(A, "diamond_sword", 1);
+    a.hold(&mut srv, "diamond_sword");
+    srv.tp(A, 0.5, 201.0, 0.5);
+    srv.tp(V, 2.5, 201.0, 0.5);
+    a.sync(&mut srv, 6);
+    v.sync(&mut srv, 6);
+    (srv, a, v)
+}
+
+/// Latest `LIVING_FLAGS` byte the victim's own client saw for itself.
+fn living_flags(v: &FakeClient, eid: i32) -> Option<i8> {
+    let mut last = None;
+    for pkt in v.all::<wp::SetEntityData>() {
+        if pkt.id != eid {
+            continue;
+        }
+        for it in pkt.items {
+            if it.index == mc_data::entity_data::LivingEntity::DATA_LIVING_ENTITY_FLAGS
+                && let mc_protocol::metadata::EntityDataValue::Byte(b) = it.value
+            {
+                last = Some(b);
+            }
+        }
+    }
+    last
+}
+
+/// Every `USE_ITEM_COMPLETE` (entity status 9) the client saw, for any entity.
+fn use_complete(v: &FakeClient) -> Vec<wp::EntityEvent> {
+    v.all::<wp::EntityEvent>()
+        .into_iter()
+        .filter(|p| p.event_id == mc_data::entity_event::USE_ITEM_COMPLETE)
+        .collect()
+}
+
+#[test]
+fn blocking_with_a_shield_keeps_the_use_item_state() {
+    let (mut srv, mut a, mut v) = setup();
+    let veid = srv.eid(V);
+
+    srv.give(V, "shield", 1);
+    v.sync(&mut srv, 4);
+    v.to_offhand(&mut srv, "shield");
+    // `blockedByShield` checks the horizontal angle against the victim's
+    // facing (`LivingEntity`), so face the attacker.
+    v.look_at(&mut srv, mc_data::math::Vec3 { x: 0.5, y: 202.2, z: 0.5 });
+    v.clear_journal();
+    v.use_item(&mut srv, 1); // off-hand = 1 (`ServerboundUseItemPacket.hand`)
+    v.sync(&mut srv, 6);
+
+    // Server state: `useItem` is the shield and blocking reads it.
+    assert!(
+        srv.player(V).use_item_stack.is_some(),
+        "the off-hand shield must be the use item after use_item"
+    );
+
+    // Wire: LIVING_FLAGS bit0 (handActive) + bit1 (usingOffhand) while the
+    // block is up (`LivingEntity`).
+    let flags = living_flags(&v, veid).expect("the raise must send LIVING_FLAGS");
+    assert_eq!(flags & 0b11, 0b11, "LIVING_FLAGS {flags:#06b}: handActive + usingOffhand");
+
+    // No completion, no cooldown: a shield never finishes its 72000-tick use
+    // and `BlocksAttacks` only starts the disable cooldown on a BLOCKED hit
+    // (`BlocksAttacks`).
+    assert!(
+        use_complete(&v).is_empty(),
+        "a raised shield must not emit USE_ITEM_COMPLETE (entity status 9): {:?}",
+        use_complete(&v)
+    );
+    assert!(
+        v.all::<wp::Cooldown>().is_empty(),
+        "raising a shield must not send a Cooldown: it disables on a blocked hit only"
+    );
+
+    // The state survives the next ticks (nothing re-sends a clearing update):
+    // `use_duration` 72000 means `useItemRemaining` stays > 0.
+    v.sync(&mut srv, 20);
+    let flags = living_flags(&v, veid).expect("LIVING_FLAGS");
+    assert_eq!(flags & 0b11, 0b11, "the block must survive 20 ticks: {flags:#06b}");
+    assert!(srv.player(V).use_item_stack.is_some(), "server still using the shield");
+
+    // And a melee hit is blocked to 0 (the vanilla `blocked_by_item` path),
+    // while the block itself stays up: a blocked hit sends no disable.
+    a.sync(&mut srv, 15);
+    a.look_at(&mut srv, mc_data::math::Vec3 { x: 2.5, y: 202.2, z: 0.5 });
+    srv.player_mut(V).health = 20.0;
+    srv.player(V).sync_health();
+    let h0 = srv.health(V);
+    a.attack(&mut srv, veid);
+    v.sync(&mut srv, 12);
+    let dealt = h0 - srv.health(V);
+    assert!(dealt < 1.0, "a blocking shield must absorb the sword hit, took {dealt}");
+    assert!(
+        srv.player(V).use_item_stack.is_some(),
+        "the sword (no disable_blocking_for_seconds) must not stop the block"
+    );
+}
+
+#[test]
+fn an_axe_hit_stops_the_block_and_disables_the_shield() {
+    let (mut srv, mut a, mut v) = setup();
+    let veid = srv.eid(V);
+
+    srv.give(V, "shield", 1);
+    v.sync(&mut srv, 4);
+    v.to_offhand(&mut srv, "shield");
+    v.look_at(&mut srv, mc_data::math::Vec3 { x: 0.5, y: 202.2, z: 0.5 });
+    v.use_item(&mut srv, 1);
+    v.sync(&mut srv, 6);
+    assert!(srv.player(V).use_item_stack.is_some(), "blocking");
+
+    srv.give(A, "diamond_axe", 1);
+    a.sync(&mut srv, 4);
+    a.hold(&mut srv, "diamond_axe");
+    a.sync(&mut srv, 15);
+    a.look_at(&mut srv, mc_data::math::Vec3 { x: 2.5, y: 202.2, z: 0.5 });
+    v.clear_journal();
+    a.attack(&mut srv, veid);
+    v.sync(&mut srv, 12);
+
+    // `BlocksAttacks.disable` → cooldown on the blocking stack's group, then
+    // `stopUsingItem` (`BlocksAttacks`).
+    assert!(
+        srv.player(V).use_item_stack.is_none(),
+        "an axe hit must disable the shield"
+    );
+    let cooldown = v.all::<wp::Cooldown>();
+    assert_eq!(cooldown.len(), 1, "the disable sends exactly one Cooldown: {cooldown:?}");
+    assert_eq!(cooldown[0].group.to_string(), "minecraft:shield");
+    assert!(cooldown[0].duration_ticks > 0, "{}", cooldown[0].duration_ticks);
+
+    // The flags drop on the stop (handActive clears, entity status 9 is never
+    // involved in a disable). `stopUsingItem` clears ONLY bit 1
+    // (`LivingEntity`): the off-hand bit an off-hand use set
+    // (`startUsingItem`'s `setLivingEntityFlag(2, hand == OFF_HAND)`)
+    // survives, so the stored byte stays 2 — the 26.3 oracle reports exactly
+    // `axe_shield_flags = 2` (`tools/bots/results/baseline-vanilla/combat.json`).
+    let flags = living_flags(&v, veid).expect("LIVING_FLAGS");
+    assert_eq!(flags & 0b1, 0, "the disable clears handActive: {flags:#06b}");
+    assert_eq!(
+        flags & 0b10,
+        0b10,
+        "usingOffhand survives the stop (vanilla keeps bit 2): {flags:#06b}"
+    );
+    assert!(
+        use_complete(&v).is_empty(),
+        "a disabled shield never completes its use: {:?}",
+        use_complete(&v)
+    );
+}

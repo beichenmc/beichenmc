@@ -1,0 +1,232 @@
+//! Per-plugin call statistics for the built-in profiler (`/profiler`).
+//!
+//! Replaces the `guest-counters` scaffolding: while a profiler session is
+//! live (`PluginHost::set_profiling(true)`), every guest call adds its
+//! wall time, guest CPU time and host-import time under its entry
+//! (`event:<kind>`, `command:<label>`, `task`, `tab-complete`), and every
+//! host-import call site in the server's `plugins/api` modules records its
+//! elapsed time through [`Stats::import`]. `PluginHost::take_stats` drains
+//! the table into the profile report.
+//!
+//! Off costs one atomic load per call: [`clock`] returns `None` and
+//! [`Stats::import`]/the host's own record path bail before doing any work.
+//!
+//! The table is process-global (one `PluginHost` drives the tick thread);
+//! `take_stats` drains it wholesale, so entries recorded since the last
+//! drain all land in the report.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+/// Whether a profiler session is recording right now.
+static PROFILING: AtomicBool = AtomicBool::new(false);
+
+/// plugin name → its accumulated stats.
+static TABLE: Mutex<Option<HashMap<String, PluginStats>>> = Mutex::new(None);
+
+/// One plugin's accumulated statistics, as `PluginHost::take_stats`
+/// returns it. All durations are nanoseconds.
+#[derive(Clone, Debug, Default)]
+pub struct PluginStats {
+    /// Guest entry calls (`on-event`, `on-command`, `on-task`,
+    /// `on-tab-complete`) while profiling was on.
+    pub calls: u64,
+    /// CPU time the guest itself burned (`CLOCK_THREAD_CPUTIME_ID` of the
+    /// calling thread minus the measured host-import windows).
+    pub guest_cpu_ns: u64,
+    /// Wall time the guest call took minus the host-import windows.
+    pub guest_wall_ns: u64,
+    /// Wall time inside host imports (the windows `call_hook` measures).
+    pub host_ns: u64,
+    /// entry name (`event:<kind>`, `command:<label>`, `task`,
+    /// `tab-complete`) → (calls, guest wall ns).
+    pub by_entry: HashMap<String, (u64, u64)>,
+    /// import name → (calls, host wall ns).
+    pub by_import: HashMap<String, (u64, u64)>,
+}
+
+/// The recording flag — checked once per call (the whole off-path cost).
+#[inline]
+pub fn profiling() -> bool {
+    PROFILING.load(Ordering::Relaxed)
+}
+
+/// Flip the recording flag (`PluginHost::set_profiling`).
+pub(crate) fn set_profiling(on: bool) {
+    PROFILING.store(on, Ordering::Relaxed);
+    if on {
+        // A new session starts with a clean table: leftovers of a previous
+        // session (an uncancelled stop drains anyway) never pollute it.
+        *TABLE.lock() = None;
+    }
+}
+
+/// Drain the table into `(plugin name, stats)` pairs, load order sorted
+/// by name for a deterministic report.
+pub(crate) fn take() -> Vec<(String, PluginStats)> {
+    let mut out: Vec<(String, PluginStats)> = TABLE
+        .lock()
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Clone the table without draining it — `data.json` snapshots and
+/// mid-session `open`/`report` must not lose counts.
+pub(crate) fn snapshot() -> Vec<(String, PluginStats)> {
+    let mut out: Vec<(String, PluginStats)> = TABLE
+        .lock()
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The wall clock for an import window, or `None` when profiling is off.
+/// Returning `Option` keeps the off path at the single [`profiling`] load:
+/// callers pass it straight to [`Stats::import`].
+#[inline]
+pub fn clock() -> Option<Instant> {
+    profiling().then(Instant::now)
+}
+
+/// Record one guest entry call. Called by `PluginHost` after each guest
+/// call returns (never on the trap path — a trapped call's times are
+/// indistinguishable from its host time).
+pub(crate) fn record_call(
+    plugin: &str,
+    entry: String,
+    guest_cpu: Duration,
+    guest_wall: Duration,
+    host: Duration,
+) {
+    if !profiling() {
+        return;
+    }
+    let mut table = TABLE.lock();
+    let stats = table.get_or_insert_with(HashMap::new).entry(plugin.into()).or_default();
+    stats.calls += 1;
+    stats.guest_cpu_ns += guest_cpu.as_nanos() as u64;
+    stats.guest_wall_ns += guest_wall.as_nanos() as u64;
+    stats.host_ns += host.as_nanos() as u64;
+    let e = stats.by_entry.entry(entry).or_default();
+    e.0 += 1;
+    e.1 += guest_wall.as_nanos() as u64;
+}
+
+/// Per-plugin handle the server context carries — `stats.import("name", t)`
+/// at a host-import site records that import's elapsed time under the
+/// plugin the context belongs to.
+#[derive(Clone, Debug)]
+pub struct Stats {
+    plugin: String,
+}
+
+impl Stats {
+    /// Handle bound to `plugin` (`ServerCtx::new`).
+    pub fn new(plugin: impl Into<String>) -> Self {
+        Self {
+            plugin: plugin.into(),
+        }
+    }
+
+    /// The plugin this handle records under.
+    pub fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    /// Record a host import's elapsed time. `started` comes from
+    /// [`clock`] — `None` (profiling off) is a one-load no-op.
+    #[inline]
+    pub fn import(&self, name: &str, started: Option<Instant>) {
+        import(&self.plugin, name, started);
+    }
+}
+
+/// Record a host import's elapsed time under `plugin` — the free-function
+/// form for host sites that know the plugin name without a [`Stats`]
+/// handle (`ServerCtx.plugin`). `started` comes from [`clock`].
+#[inline]
+pub fn import(plugin: &str, name: &str, started: Option<Instant>) {
+    let Some(t0) = started else { return };
+    let elapsed = t0.elapsed();
+    let mut table = TABLE.lock();
+    let stats = table
+        .get_or_insert_with(HashMap::new)
+        .entry(plugin.into())
+        .or_default();
+    let e = stats.by_import.entry(name.into()).or_default();
+    e.0 += 1;
+    e.1 += elapsed.as_nanos() as u64;
+}
+
+thread_local! {
+    /// The name the host import running now gave itself (`name_host_call`); empty when its site named nothing.
+    static HOST_NAME: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    /// The longest host window of the tick (since `reset_longest_host`) and the import that ran in it.
+    static LONGEST_HOST: std::cell::Cell<(Duration, &'static str)> = const { std::cell::Cell::new((Duration::ZERO, "")) };
+}
+
+/// Name the host import that is running, for the slow-tick attribution: a host call site calls this first thing. One thread-local
+/// store; the name is read when the call's window closes (`record_host_window`).
+#[inline]
+pub fn name_host_call(name: &'static str) {
+    HOST_NAME.with(|n| n.set(name));
+}
+
+/// Fold a finished host window into the tick's longest one. The store's call hook calls it when control returns to the guest, and
+/// the window's name is whatever `name_host_call` set during it.
+#[inline]
+pub(crate) fn record_host_window(elapsed: Duration) {
+    let name = HOST_NAME.with(|n| n.replace(""));
+    LONGEST_HOST.with(|l| {
+        if elapsed > l.get().0 {
+            l.set((elapsed, if name.is_empty() { "host import" } else { name }));
+        }
+    });
+}
+
+/// The longest host window since the last [`reset_longest_host`] on this thread, with its import's name, or `None` when none ran.
+pub fn longest_host_call() -> Option<(Duration, &'static str)> {
+    LONGEST_HOST.with(|l| {
+        let (elapsed, name) = l.get();
+        (elapsed > Duration::ZERO).then_some((elapsed, name))
+    })
+}
+
+/// Start a new tick's window: forget the previous longest host window on this thread.
+pub fn reset_longest_host() {
+    LONGEST_HOST.with(|l| l.set((Duration::ZERO, "")));
+}
+
+#[cfg(test)]
+mod longest_host_tests {
+    use super::*;
+
+    /// The longest window of a tick keeps the name its site gave it; a later shorter window does not replace it, and a window whose site
+    /// named nothing reports as `host import`. A reset forgets the tick.
+    #[test]
+    fn longest_window_keeps_the_name_of_the_slow_import() {
+        reset_longest_host();
+        assert!(longest_host_call().is_none(), "no window, no longest call");
+        name_host_call("storage.append-file");
+        record_host_window(Duration::from_millis(40));
+        name_host_call("storage.read-file");
+        record_host_window(Duration::from_millis(10));
+        let (elapsed, name) = longest_host_call().expect("two windows ran");
+        assert_eq!(name, "storage.append-file");
+        assert!(elapsed >= Duration::from_millis(40));
+        record_host_window(Duration::from_millis(60));
+        assert_eq!(longest_host_call().map(|(_, n)| n), Some("host import"), "an unnamed site reports as a host import");
+        reset_longest_host();
+        assert!(longest_host_call().is_none(), "a reset forgets the tick");
+    }
+}

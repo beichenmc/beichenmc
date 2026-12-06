@@ -1,0 +1,676 @@
+//! Block placement (MH-063: Scaffold / Ghost-Place / FastPlace) and block break
+//! (MH-096: Nuker / FastBreak / Reach Break / Wall Break) verification.
+//!
+//! Zero heap allocations on the hot path; uses `mc_physics::clip_blocks` directly against the
+//! authoritative world [`BlockGetter`].
+
+#![forbid(unsafe_code)]
+
+use mc_data::math::{Aabb, BlockPos, Vec3};
+use mc_physics::clip::clip_blocks_dyn;
+use mc_physics::{BlockGetter, FluidMode, ShapeMode};
+
+use crate::combat::view_vector;
+use crate::config::BlockConfig;
+use crate::{CheckKind, Finding, Findings, v_len, v_sub};
+
+const PLACE_HISTORY_CAP: usize = 16;
+const BREAK_HISTORY_CAP: usize = 32;
+
+/// Inbound block-placement attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockPlaceInput {
+    pub eye: Vec3,
+    pub y_rot: f32,
+    pub x_rot: f32,
+    pub clicked_pos: BlockPos,
+    pub placed_pos: BlockPos,
+    /// Vanilla `Direction` id: 0=Down, 1=Up, 2=North(-Z), 3=South(+Z), 4=West(-X), 5=East(+X).
+    pub face: u8,
+    pub creative: bool,
+    pub tick: u64,
+}
+
+/// Inbound block-break attempt (instamine START or STOP_DESTROY_BLOCK).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockBreakInput {
+    pub eye: Vec3,
+    pub y_rot: f32,
+    pub x_rot: f32,
+    pub pos: BlockPos,
+    pub creative: bool,
+    /// True if vanilla `destroy_progress >= 1.0` (instamine / creative / 0-hardness block).
+    pub instant_break: bool,
+    /// Vanilla expected dig ticks (`1.0 / destroy_progress`).
+    pub expected_ticks: f32,
+    /// Server ticks elapsed since `START_DESTROY_BLOCK`.
+    pub elapsed_ticks: u64,
+    pub tick: u64,
+}
+
+/// Per-player block placement & break rate/geometry state.
+#[derive(Clone, Debug)]
+pub struct BlockVerifier {
+    place_times_us: [u64; PLACE_HISTORY_CAP],
+    place_head: usize,
+    place_len: usize,
+    last_place_tick: u64,
+    same_tick_places: u32,
+
+    break_times_us: [u64; BREAK_HISTORY_CAP],
+    break_head: usize,
+    break_len: usize,
+    last_break_tick: u64,
+    same_tick_breaks: u32,
+}
+
+impl Default for BlockVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlockVerifier {
+    pub const fn new() -> Self {
+        Self {
+            place_times_us: [0; PLACE_HISTORY_CAP],
+            place_head: 0,
+            place_len: 0,
+            last_place_tick: u64::MAX,
+            same_tick_places: 0,
+            break_times_us: [0; BREAK_HISTORY_CAP],
+            break_head: 0,
+            break_len: 0,
+            last_break_tick: u64::MAX,
+            same_tick_breaks: 0,
+        }
+    }
+
+    /// Validate a block placement against reach, look angle, wall LOS, and rate (`MH-063`).
+    #[inline(always)]
+    pub fn verify_place<G: BlockGetter>(
+        &mut self,
+        world: &G,
+        input: &BlockPlaceInput,
+        ts_us: u64,
+        cfg: &BlockConfig,
+    ) -> Findings {
+        self.verify_place_dyn(world, input, ts_us, cfg)
+    }
+
+    /// Non-generic core of [`Self::verify_place`], compiled once inside `libbeichen_anticheat.rlib`.
+    #[inline(never)]
+    pub fn verify_place_dyn(
+        &mut self,
+        world: &dyn BlockGetter,
+        input: &BlockPlaceInput,
+        ts_us: u64,
+        cfg: &BlockConfig,
+    ) -> Findings {
+        let mut out = Findings::new();
+        if !input.eye.x.is_finite()
+            || !input.eye.y.is_finite()
+            || !input.eye.z.is_finite()
+            || !input.y_rot.is_finite()
+            || !input.x_rot.is_finite()
+        {
+            out.push(Finding {
+                check: CheckKind::Scaffold,
+                severity: 10.0,
+                expected: 0.0,
+                actual: 1.0,
+                note: "non-finite eye position or rotation on block placement",
+            });
+            return out;
+        }
+
+        // 0. AirPlace check: a non-creative client cannot raycast onto an air cell.
+        if !input.creative && world.block_state(input.clicked_pos).is_air() {
+            out.push(Finding {
+                check: CheckKind::Scaffold,
+                severity: 4.0,
+                expected: 1.0,
+                actual: 0.0,
+                note: "block placed against air (airplace)",
+            });
+        }
+
+        // 1. Placement reach (distance from eye to closest point on clicked block).
+        let clicked_box = block_aabb(input.clicked_pos);
+        let max_reach = if input.creative {
+            cfg.creative_place_reach
+        } else {
+            cfg.max_place_reach
+        };
+        let reach_dist = clicked_box.distance_to_sqr(input.eye).sqrt();
+        if reach_dist > max_reach {
+            out.push(Finding {
+                check: CheckKind::Scaffold,
+                severity: ((reach_dist - max_reach) / 0.4).clamp(1.5, 10.0),
+                expected: max_reach,
+                actual: reach_dist,
+                note: "block placement exceeds interaction reach",
+            });
+        }
+
+        // 2. Look-angle validation (catches scaffolding while looking straight up / away).
+        let look = view_vector(input.x_rot, input.y_rot);
+        let face_pts = face_sample_points(input.clicked_pos, input.face);
+        let placed_center = block_center(input.placed_pos);
+        let clicked_center = block_center(input.clicked_pos);
+        let center_dist = v_len(v_sub(clicked_center, input.eye));
+        if center_dist > 1.05 {
+            let mut best_dot = -1.0_f64;
+            for pt in face_pts.iter().chain([&clicked_center, &placed_center]) {
+                let d = v_sub(*pt, input.eye);
+                let len = v_len(d);
+                if len > 1e-4 {
+                    let dot = (d.x * look.x + d.y * look.y + d.z * look.z) / len;
+                    if dot > best_dot {
+                        best_dot = dot;
+                    }
+                }
+            }
+            if best_dot < cfg.min_place_look_dot {
+                out.push(Finding {
+                    check: CheckKind::Scaffold,
+                    severity: ((cfg.min_place_look_dot - best_dot) * 4.0).clamp(2.0, 10.0),
+                    expected: cfg.min_place_look_dot,
+                    actual: best_dot,
+                    note: "block placed while looking away from target face (scaffold)",
+                });
+            }
+        }
+
+        // 3. Line-of-sight wall occlusion (ghost-place through solid walls).
+        if !input.creative && center_dist > 1.15 {
+            let mut any_clear = false;
+            for pt in face_pts {
+                let target_dist = v_len(v_sub(pt, input.eye));
+                if target_dist <= 0.2 {
+                    any_clear = true;
+                    break;
+                }
+                match clip_blocks_dyn(input.eye, pt, world, ShapeMode::Collider, FluidMode::None) {
+                    None => {
+                        any_clear = true;
+                        break;
+                    }
+                    Some(hit) => {
+                        if hit.pos == input.clicked_pos || hit.pos == input.placed_pos {
+                            any_clear = true;
+                            break;
+                        }
+                        let hit_dist = v_len(v_sub(hit.location, input.eye));
+                        if hit_dist + cfg.wall_tolerance >= target_dist {
+                            any_clear = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !any_clear {
+                out.push(Finding {
+                    check: CheckKind::Scaffold,
+                    severity: 3.0,
+                    expected: 0.0,
+                    actual: 1.0,
+                    note: "block placed through solid wall (ghost-place)",
+                });
+            }
+        }
+
+        // 4. Placement rate (same-tick burst & 1-second rolling window).
+        if input.tick == self.last_place_tick {
+            self.same_tick_places = self.same_tick_places.saturating_add(1);
+        } else {
+            self.last_place_tick = input.tick;
+            self.same_tick_places = 1;
+        }
+        self.place_times_us[self.place_head] = ts_us;
+        self.place_head = (self.place_head + 1) % PLACE_HISTORY_CAP;
+        if self.place_len < PLACE_HISTORY_CAP {
+            self.place_len += 1;
+        }
+
+        if !input.creative {
+            if self.same_tick_places > cfg.max_places_per_tick {
+                out.push(Finding {
+                    check: CheckKind::Scaffold,
+                    severity: (self.same_tick_places as f64 / cfg.max_places_per_tick as f64)
+                        .clamp(2.0, 10.0),
+                    expected: cfg.max_places_per_tick as f64,
+                    actual: self.same_tick_places as f64,
+                    note: "too many blocks placed in a single tick",
+                });
+            } else {
+                let cutoff = ts_us.saturating_sub(1_000_000);
+                let recent = self.place_times_us[..self.place_len]
+                    .iter()
+                    .filter(|&&t| t >= cutoff)
+                    .count() as u32;
+                if recent > cfg.max_places_per_sec {
+                    out.push(Finding {
+                        check: CheckKind::Scaffold,
+                        severity: (recent as f64 / cfg.max_places_per_sec as f64).clamp(1.5, 10.0),
+                        expected: cfg.max_places_per_sec as f64,
+                        actual: recent as f64,
+                        note: "block placement rate exceeds vanilla limit",
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Validate a block break (or premature STOP_DESTROY_BLOCK) against Nuker, FastBreak,
+    /// survival reach, and solid-wall occlusion (`MH-096`).
+    #[inline(always)]
+    pub fn verify_break<G: BlockGetter>(
+        &mut self,
+        world: &G,
+        input: &BlockBreakInput,
+        ts_us: u64,
+        cfg: &BlockConfig,
+    ) -> Findings {
+        self.verify_break_dyn(world, input, ts_us, cfg)
+    }
+
+    /// Non-generic core of [`Self::verify_break`], compiled once inside `libbeichen_anticheat.rlib`.
+    #[inline(never)]
+    pub fn verify_break_dyn(
+        &mut self,
+        world: &dyn BlockGetter,
+        input: &BlockBreakInput,
+        ts_us: u64,
+        cfg: &BlockConfig,
+    ) -> Findings {
+        let mut out = Findings::new();
+        if input.creative {
+            return out;
+        }
+        if !input.eye.x.is_finite() || !input.eye.y.is_finite() || !input.eye.z.is_finite() {
+            out.push(Finding {
+                check: CheckKind::Nuker,
+                severity: 10.0,
+                expected: 0.0,
+                actual: 1.0,
+                note: "non-finite eye position on block break",
+            });
+            return out;
+        }
+
+        // 1. Same-tick nuker burst + 1-second non-instant break rate.
+        if input.tick == self.last_break_tick {
+            self.same_tick_breaks = self.same_tick_breaks.saturating_add(1);
+        } else {
+            self.last_break_tick = input.tick;
+            self.same_tick_breaks = 1;
+        }
+        if self.same_tick_breaks > cfg.max_breaks_per_tick {
+            out.push(Finding {
+                check: CheckKind::Nuker,
+                severity: (self.same_tick_breaks as f64 / cfg.max_breaks_per_tick as f64)
+                    .clamp(3.0, 10.0),
+                expected: cfg.max_breaks_per_tick as f64,
+                actual: self.same_tick_breaks as f64,
+                note: "multiple blocks broken in a single tick (nuker)",
+            });
+        }
+
+        if !input.instant_break {
+            self.break_times_us[self.break_head] = ts_us;
+            self.break_head = (self.break_head + 1) % BREAK_HISTORY_CAP;
+            if self.break_len < BREAK_HISTORY_CAP {
+                self.break_len += 1;
+            }
+            let cutoff = ts_us.saturating_sub(1_000_000);
+            let recent = self.break_times_us[..self.break_len]
+                .iter()
+                .filter(|&&t| t >= cutoff)
+                .count() as u32;
+            if recent > cfg.max_non_instant_breaks_per_sec {
+                out.push(Finding {
+                    check: CheckKind::Nuker,
+                    severity: (recent as f64 / cfg.max_non_instant_breaks_per_sec as f64)
+                        .clamp(2.0, 10.0),
+                    expected: cfg.max_non_instant_breaks_per_sec as f64,
+                    actual: recent as f64,
+                    note: "non-instant block break rate exceeds vanilla limit",
+                });
+            }
+
+            // 2. FastBreak: STOP_DESTROY_BLOCK sent far before vanilla break time.
+            let exp = f64::from(input.expected_ticks);
+            let min_allowed = exp * cfg.fast_break_ratio;
+            if exp >= cfg.fast_break_min_ticks && (input.elapsed_ticks as f64 + 1.0) < min_allowed {
+                out.push(Finding {
+                    check: CheckKind::FastBreak,
+                    severity: (min_allowed / (input.elapsed_ticks as f64 + 1.0)).clamp(2.0, 10.0),
+                    expected: min_allowed,
+                    actual: input.elapsed_ticks as f64 + 1.0,
+                    note: "block break completed far faster than vanilla dig time (fastbreak)",
+                });
+            }
+        }
+
+        // 3. Survival break reach.
+        let target_box = block_aabb(input.pos);
+        let reach_dist = target_box.distance_to_sqr(input.eye).sqrt();
+        if reach_dist > cfg.max_break_reach {
+            out.push(Finding {
+                check: CheckKind::Nuker,
+                severity: ((reach_dist - cfg.max_break_reach) / 0.35).clamp(1.5, 10.0),
+                expected: cfg.max_break_reach,
+                actual: reach_dist,
+                note: "block break exceeds survival interaction reach",
+            });
+        }
+
+        // 4. Through-wall occlusion (all 6 face centers + center occluded by solid blocks).
+        let center = block_center(input.pos);
+        if v_len(v_sub(center, input.eye)) > 1.25 {
+            let probes = [
+                center,
+                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.02, input.pos.z as f64 + 0.5),
+                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.98, input.pos.z as f64 + 0.5),
+                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.02),
+                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.98),
+                Vec3::new(input.pos.x as f64 + 0.02, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.5),
+                Vec3::new(input.pos.x as f64 + 0.98, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.5),
+            ];
+            let mut any_clear = false;
+            for pt in probes {
+                let target_dist = v_len(v_sub(pt, input.eye));
+                match clip_blocks_dyn(input.eye, pt, world, ShapeMode::Collider, FluidMode::None) {
+                    None => {
+                        any_clear = true;
+                        break;
+                    }
+                    Some(hit) => {
+                        if hit.pos == input.pos {
+                            any_clear = true;
+                            break;
+                        }
+                        let hit_dist = v_len(v_sub(hit.location, input.eye));
+                        if hit_dist + cfg.wall_tolerance >= target_dist {
+                            any_clear = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !any_clear {
+                out.push(Finding {
+                    check: CheckKind::Nuker,
+                    severity: 2.5,
+                    expected: 0.0,
+                    actual: 1.0,
+                    note: "block broken through solid wall occlusion",
+                });
+            }
+        }
+
+        out
+    }
+}
+
+#[inline]
+fn block_aabb(pos: BlockPos) -> Aabb {
+    Aabb::new(
+        pos.x as f64,
+        pos.y as f64,
+        pos.z as f64,
+        pos.x as f64 + 1.0,
+        pos.y as f64 + 1.0,
+        pos.z as f64 + 1.0,
+    )
+}
+
+#[inline]
+fn block_center(pos: BlockPos) -> Vec3 {
+    Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5)
+}
+
+/// Center + 4 inset corners of the clicked block face (for forgiving corner-peek LOS & angle checks).
+fn face_sample_points(pos: BlockPos, face: u8) -> [Vec3; 5] {
+    let x = pos.x as f64;
+    let y = pos.y as f64;
+    let z = pos.z as f64;
+    match face {
+        0 => [
+            Vec3::new(x + 0.5, y, z + 0.5),
+            Vec3::new(x + 0.1, y, z + 0.1),
+            Vec3::new(x + 0.9, y, z + 0.1),
+            Vec3::new(x + 0.1, y, z + 0.9),
+            Vec3::new(x + 0.9, y, z + 0.9),
+        ],
+        1 => [
+            Vec3::new(x + 0.5, y + 1.0, z + 0.5),
+            Vec3::new(x + 0.1, y + 1.0, z + 0.1),
+            Vec3::new(x + 0.9, y + 1.0, z + 0.1),
+            Vec3::new(x + 0.1, y + 1.0, z + 0.9),
+            Vec3::new(x + 0.9, y + 1.0, z + 0.9),
+        ],
+        2 => [
+            Vec3::new(x + 0.5, y + 0.5, z),
+            Vec3::new(x + 0.1, y + 0.1, z),
+            Vec3::new(x + 0.9, y + 0.1, z),
+            Vec3::new(x + 0.1, y + 0.9, z),
+            Vec3::new(x + 0.9, y + 0.9, z),
+        ],
+        3 => [
+            Vec3::new(x + 0.5, y + 0.5, z + 1.0),
+            Vec3::new(x + 0.1, y + 0.1, z + 1.0),
+            Vec3::new(x + 0.9, y + 0.1, z + 1.0),
+            Vec3::new(x + 0.1, y + 0.9, z + 1.0),
+            Vec3::new(x + 0.9, y + 0.9, z + 1.0),
+        ],
+        4 => [
+            Vec3::new(x, y + 0.5, z + 0.5),
+            Vec3::new(x, y + 0.1, z + 0.1),
+            Vec3::new(x, y + 0.9, z + 0.1),
+            Vec3::new(x, y + 0.1, z + 0.9),
+            Vec3::new(x, y + 0.9, z + 0.9),
+        ],
+        _ => [
+            Vec3::new(x + 1.0, y + 0.5, z + 0.5),
+            Vec3::new(x + 1.0, y + 0.1, z + 0.1),
+            Vec3::new(x + 1.0, y + 0.9, z + 0.1),
+            Vec3::new(x + 1.0, y + 0.1, z + 0.9),
+            Vec3::new(x + 1.0, y + 0.9, z + 0.9),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::block::{BlockState, state_from_name_and_props};
+
+    struct WallWorld {
+        wall_z: i32,
+    }
+    impl BlockGetter for WallWorld {
+        fn block_state(&self, pos: BlockPos) -> BlockState {
+            if pos.y <= 63 || (pos.z == self.wall_z && pos.y >= 64 && pos.y <= 68 && pos.x.abs() <= 4)
+            {
+                state_from_name_and_props("minecraft:stone", &[]).unwrap()
+            } else {
+                BlockState::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn scaffold_flags_looking_up_wall_place_reach_and_rate() {
+        let cfg = BlockConfig::default();
+        let world = WallWorld { wall_z: 2 };
+
+        // 1. Looking straight up (-90 pitch) while placing under feet -> Scaffold.
+        let mut bv = BlockVerifier::new();
+        let inp = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: -90.0,
+            clicked_pos: BlockPos::new(0, 63, 0),
+            placed_pos: BlockPos::new(0, 64, 0),
+            face: 1,
+            creative: false,
+            tick: 1,
+        };
+        assert!(bv.verify_place(&world, &inp, 100_000, &cfg).contains(CheckKind::Scaffold));
+
+        // 2. Ghost-place through solid wall at z=2 -> Scaffold.
+        let mut bv = BlockVerifier::new();
+        let inp = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            clicked_pos: BlockPos::new(0, 65, 3),
+            placed_pos: BlockPos::new(0, 65, 4),
+            face: 3,
+            creative: false,
+            tick: 2,
+        };
+        assert!(bv.verify_place(&world, &inp, 200_000, &cfg).contains(CheckKind::Scaffold));
+
+        // 3. Legit forward placement looking straight at block -> clean.
+        let mut bv = BlockVerifier::new();
+        let inp = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: 10.0,
+            clicked_pos: BlockPos::new(0, 65, 2),
+            placed_pos: BlockPos::new(0, 65, 1),
+            face: 2,
+            creative: false,
+            tick: 3,
+        };
+        assert!(bv.verify_place(&world, &inp, 300_000, &cfg).is_empty());
+
+        // 4. Rate burst: >12 placements in 1s -> Scaffold.
+        let mut bv = BlockVerifier::new();
+        let mut flagged = false;
+        for i in 0..14u64 {
+            let mut p = inp;
+            p.tick = 10 + i;
+            if bv
+                .verify_place(&world, &p, 1_000_000 + i * 50_000, &cfg)
+                .contains(CheckKind::Scaffold)
+            {
+                flagged = true;
+            }
+        }
+        assert!(flagged, "14 placements/s should flag Scaffold");
+    }
+
+    #[test]
+    fn nuker_and_fastbreak_flag_exploits_while_allowing_legit_mining() {
+        let cfg = BlockConfig::default();
+        let world = WallWorld { wall_z: 2 };
+
+        // 1. Legit stone break taking 10 ticks -> clean.
+        let mut bv = BlockVerifier::new();
+        let legit = BlockBreakInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            pos: BlockPos::new(0, 65, 2),
+            creative: false,
+            instant_break: false,
+            expected_ticks: 10.0,
+            elapsed_ticks: 9,
+            tick: 20,
+        };
+        assert!(bv.verify_break(&world, &legit, 1_000_000, &cfg).is_empty());
+
+        // 2. FastBreak (instant START+STOP on obsidian expecting 200 ticks) -> FastBreak.
+        let fast = BlockBreakInput {
+            expected_ticks: 200.0,
+            elapsed_ticks: 0,
+            tick: 25,
+            ..legit
+        };
+        assert!(bv.verify_break(&world, &fast, 1_250_000, &cfg).contains(CheckKind::FastBreak));
+
+        // 3. Nuker: 4 blocks broken in same tick -> Nuker.
+        let mut bv = BlockVerifier::new();
+        let mut nuker_hit = false;
+        for i in 0..4 {
+            let b = BlockBreakInput {
+                pos: BlockPos::new(i, 65, 2),
+                instant_break: true,
+                expected_ticks: 1.0,
+                elapsed_ticks: 0,
+                tick: 30,
+                ..legit
+            };
+            if bv.verify_break(&world, &b, 1_500_000, &cfg).contains(CheckKind::Nuker) {
+                nuker_hit = true;
+            }
+        }
+        assert!(nuker_hit, "4 breaks in 1 tick should flag Nuker");
+
+        // 4. Through-wall break (z=4 behind z=2 wall) -> Nuker.
+        let mut bv = BlockVerifier::new();
+        let wall = BlockBreakInput {
+            pos: BlockPos::new(0, 65, 4),
+            tick: 40,
+            ..legit
+        };
+        assert!(bv.verify_break(&world, &wall, 2_000_000, &cfg).contains(CheckKind::Nuker));
+
+        // 5. Survival reach break (5.4 blocks away) -> Nuker.
+        let mut bv = BlockVerifier::new();
+        let far = BlockBreakInput {
+            eye: Vec3::new(0.5, 65.62, -5.0),
+            pos: BlockPos::new(0, 65, 2),
+            tick: 50,
+            ..legit
+        };
+        assert!(bv.verify_break(&world, &far, 2_500_000, &cfg).contains(CheckKind::Nuker));
+    }
+
+    #[test]
+    fn verify_place_flags_survival_airplace_and_allows_creative() {
+        let world = WallWorld { wall_z: 2 };
+        let cfg = BlockConfig::default();
+
+        // Legitimate placement clicking against the solid wall at (0,65,2) passes.
+        let mut bv = BlockVerifier::new();
+        let legit = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: 10.0,
+            clicked_pos: BlockPos::new(0, 65, 2),
+            placed_pos: BlockPos::new(0, 65, 1),
+            face: 2,
+            creative: false,
+            tick: 1,
+        };
+        assert!(!bv.verify_place(&world, &legit, 50_000, &cfg).contains(CheckKind::Scaffold));
+
+        // Clicking an air block at (0,65,1) in Survival is flagged as AirPlace.
+        let mut bv = BlockVerifier::new();
+        let air_place = BlockPlaceInput {
+            clicked_pos: BlockPos::new(0, 65, 1),
+            placed_pos: BlockPos::new(0, 66, 1),
+            face: 1,
+            ..legit
+        };
+        assert!(
+            bv.verify_place(&world, &air_place, 100_000, &cfg).contains(CheckKind::Scaffold),
+            "survival placement against air must flag Scaffold/AirPlace"
+        );
+
+        // Creative mode is exempt from AirPlace.
+        let mut bv = BlockVerifier::new();
+        let creative_air = BlockPlaceInput { creative: true, ..air_place };
+        assert!(
+            !bv.verify_place(&world, &creative_air, 150_000, &cfg).contains(CheckKind::Scaffold),
+            "creative placement is exempt"
+        );
+    }
+}

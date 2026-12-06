@@ -1,0 +1,95 @@
+//! consumables.js in-process: golden apple applies absorption (effect id 21,
+//! baseline amplifier 0 / duration 2400 / AbsorptionAmount 4.0) + regen
+//! (id 9, amp 1, ~100t) and cooked_beef restores hunger (baseline +4 from
+//! 16 → 20).
+
+use beichen_testkit::{FakeClient, TestServer};
+
+const N: &str = "EatA";
+
+#[test]
+fn golden_apple_applies_effects() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 8);
+    srv.cmd("gamerule natural_health_regeneration false");
+
+    // Pre-damage so regen has something to heal (baseline pre_health 19.5).
+    srv.cmd("damage EatA 0.5 minecraft:generic");
+    c.sync(&mut srv, 4);
+    let hp0 = srv.health(N);
+    assert!(hp0 < 20.0, "setup damage never landed");
+
+    srv.give(N, "golden_apple", 2);
+    c.until(&mut srv, "golden apples in the mirror", 3000, |c| c.inv_count("golden_apple") == 2);
+    assert_eq!(c.inv_count("golden_apple"), 2, "give landed");
+    c.hold(&mut srv, "golden_apple");
+    c.consume(&mut srv);
+    c.sync(&mut srv, 10);
+
+    // The stack must be CONSUMED: `LivingEntity.completeUsingItem` ->
+    // `ItemStack.finishUsingItem` -> `stack.consume(1, player)`.
+    // A golden apple that applies its effects but keeps its count is the UHC
+    // infinite-golden-apple bug, so this is asserted before the effects.
+    assert_eq!(
+        c.inv_count("golden_apple"),
+        1,
+        "eating a golden apple must consume it (2 -> 1); the effects alone are not a meal"
+    );
+
+    // Baseline `gap_absorption_effect`/`gap_regen_effect`: ids 21 + 9
+    // present with amplifier/duration (21,0,2400) + (9,1,~100).
+    let p = srv.player(N);
+    let absorb = c
+        .effects
+        .get(&21)
+        .copied()
+        .unwrap_or_else(|| panic!("no absorption effect; effects={:?}", c.effects));
+    let regen = c.effects.get(&9).copied();
+    let _ = (p, regen);
+    assert_eq!(absorb.0, 0, "absorption amplifier 0");
+    assert!(absorb.1 > 2000, "absorption duration ~2400, got {}", absorb.1);
+    assert!(c.effects.contains_key(&9), "regeneration missing: {:?}", c.effects);
+    // Baseline `gap_absorption_amount`: AbsorptionAmount 4.0f.
+    assert!(
+        (srv.absorption(N) - 4.0).abs() < 0.01,
+        "absorption = {} expected 4.0",
+        srv.absorption(N)
+    );
+
+    // Regen ticks heal the damaged player (baseline `gap_regen_heals`
+    // after>before); amp 1 for 100 ticks heals ~1.5 HP — settle longer.
+    c.sync(&mut srv, 110);
+    let hp1 = srv.health(N);
+    assert!(hp1 > hp0, "regen should heal: {hp0} -> {hp1}");
+}
+
+#[test]
+fn cooked_beef_restores_hunger() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 8);
+
+    srv.give(N, "cooked_beef", 3);
+    c.sync(&mut srv, 6);
+    // Drain hunger the cheap way (the bots sprint-jump with the hunger
+    // effect; in-process we set the food data directly — the eat path under
+    // test is identical).
+    srv.set_food(N, 16, 5.0);
+    c.sync(&mut srv, 4);
+    assert_eq!(c.food, 16, "client mirror should track set_health");
+
+    c.hold(&mut srv, "cooked_beef");
+    c.consume(&mut srv);
+    c.sync(&mut srv, 10);
+    // Baseline `beef_restores_hunger`: food 16 → 20 (+4 nutrition, capped
+    // at 20: 16+8=24 → wait, cooked beef is nutrition 8: 16+8 = 24 > 20 →
+    // clamps to 20; baseline's 4 gain was from food=16 pre-drain to 20).
+    assert_eq!(srv.food(N), 20, "food after beef: expected 20");
+    assert_eq!(c.food, 20, "client mirror after beef");
+    assert_eq!(srv.count_item(N, "cooked_beef"), 2, "ate exactly one");
+}

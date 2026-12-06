@@ -1,0 +1,579 @@
+//! The `db` interface's host side: parameterized SQL against the operator's
+//! `[db.<name>]` connections, run off the tick thread.
+//!
+//! A guest is untrusted and a database can be slow or down, so every bound
+//! below is enforced here, not in the guest:
+//!
+//! - [`MAX_IN_FLIGHT`] queries per plugin, counting finished results the guest
+//!   has not taken yet (`take-results` is what frees a slot);
+//! - [`MAX_SQL_BYTES`] per statement and [`MAX_PARAMS`] / [`MAX_PARAM_BYTES`]
+//!   per call;
+//! - [`MAX_ROWS`] and [`MAX_RESULT_BYTES`] per result, enforced while the rows
+//!   stream in, so an oversized result never sits in memory whole;
+//! - [`QUERY_TIMEOUT`] per query, connection acquisition included.
+//!
+//! Security: a statement goes through the server-side prepared-statement
+//! protocol, which takes exactly one statement (stacked statements are a
+//! server error), and parameters are bound, never spliced into the text. The
+//! connection URL is read from `url_file` at startup and never reaches a guest;
+//! a driver error is logged here in full and the guest gets a generic text for
+//! connection failures. Least privilege is the operator's job: the connection
+//! user should hold only the grants the plugin needs (`SELECT` on the LuckPerms
+//! tables for `plugins/luckperms`).
+//!
+//! The runtime is the service's own (`beichen-db`, two worker threads, started
+//! on the first query), so the tick thread never blocks on the database and the
+//! net runtime is not shared with query work.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use beichen_net::config::DbConnectionConfig;
+use mysql_async::prelude::*;
+
+/// Queries one plugin may have in flight, counting finished results not yet
+/// taken with `take-results`.
+pub const MAX_IN_FLIGHT: usize = 8;
+/// Bytes of one statement's text.
+pub const MAX_SQL_BYTES: usize = 64 * 1024;
+/// Parameters one call may bind.
+pub const MAX_PARAMS: usize = 256;
+/// Bytes of one text or blob parameter.
+pub const MAX_PARAM_BYTES: usize = 64 * 1024;
+/// Rows one result may hold.
+pub const MAX_ROWS: usize = 10_000;
+/// Bytes one result may hold (text and blob cells by length, numbers as 8).
+pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+/// Wall-clock bound on one query, connection acquisition included.
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One bound parameter or result cell (the WIT `db-value`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DbValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl DbValue {
+    /// Bytes this cell counts against [`MAX_RESULT_BYTES`].
+    fn size(&self) -> usize {
+        match self {
+            DbValue::Null => 1,
+            DbValue::Int(_) | DbValue::Real(_) => 8,
+            DbValue::Text(s) => s.len(),
+            DbValue::Bytes(b) => b.len(),
+        }
+    }
+}
+
+/// One result row, cells in the SELECT's column order.
+pub type Row = Vec<DbValue>;
+
+/// Collects a result's rows under the [`MAX_ROWS`] / [`MAX_RESULT_BYTES`]
+/// bounds. The first breach is kept and the rest of the rows are dropped, so
+/// the sink never holds more than the bound.
+#[derive(Default)]
+pub struct RowSink {
+    rows: Vec<Row>,
+    bytes: usize,
+    failure: Option<String>,
+}
+
+impl RowSink {
+    pub fn push(&mut self, row: Row) {
+        if self.failure.is_some() {
+            return;
+        }
+        if self.rows.len() >= MAX_ROWS {
+            self.failure = Some(format!("result has more than {MAX_ROWS} rows"));
+            return;
+        }
+        let size: usize = row.iter().map(DbValue::size).sum();
+        if self.bytes + size > MAX_RESULT_BYTES {
+            self.failure = Some(format!("result is larger than {MAX_RESULT_BYTES} bytes"));
+            return;
+        }
+        self.bytes += size;
+        self.rows.push(row);
+    }
+
+    /// Record a failure that stops the result (an unsupported column type).
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.failure.get_or_insert_with(|| message.into());
+    }
+
+    pub fn finish(self) -> Result<Vec<Row>, String> {
+        match self.failure {
+            Some(message) => Err(message),
+            None => Ok(self.rows),
+        }
+    }
+}
+
+/// The result of one statement: rows, or the text of the refusal or failure.
+pub type RunFuture = Pin<Box<dyn Future<Output = Result<Vec<Row>, String>> + Send>>;
+
+/// One configured connection. [`MysqlConnection`] is the production
+/// implementation; tests and embedders supply their own.
+pub trait DbConnection: Send + Sync {
+    /// Run one statement with its bound parameters. The caller applies the
+    /// timeout; the implementation applies the row and byte bounds.
+    fn run(&self, sql: String, params: Vec<DbValue>) -> RunFuture;
+}
+
+/// A `mysql_async` pool over one `mysql://` URL.
+pub struct MysqlConnection {
+    pool: mysql_async::Pool,
+}
+
+impl MysqlConnection {
+    pub fn new(url: &str) -> anyhow::Result<Self> {
+        let pool = mysql_async::Pool::from_url(url).map_err(|_| anyhow::anyhow!("not a valid mysql:// URL"))?;
+        Ok(Self { pool })
+    }
+}
+
+impl DbConnection for MysqlConnection {
+    fn run(&self, sql: String, params: Vec<DbValue>) -> RunFuture {
+        let pool = self.pool.clone();
+        Box::pin(async move {
+            let mut conn = pool.get_conn().await.map_err(|e| {
+                tracing::warn!("db: connect failed: {e}");
+                "database unavailable".to_string()
+            })?;
+            let params = mysql_async::Params::Positional(params.into_iter().map(to_mysql).collect());
+            let mut result = conn.exec_iter(sql.as_str(), params).await.map_err(statement_error)?;
+            let mut sink = RowSink::default();
+            result
+                .for_each(|row| match from_mysql(row) {
+                    Ok(row) => sink.push(row),
+                    Err(message) => sink.fail(message),
+                })
+                .await
+                .map_err(statement_error)?;
+            drop(result);
+            sink.finish()
+        })
+    }
+}
+
+fn to_mysql(value: DbValue) -> mysql_async::Value {
+    match value {
+        DbValue::Null => mysql_async::Value::NULL,
+        DbValue::Int(i) => mysql_async::Value::Int(i),
+        DbValue::Real(f) => mysql_async::Value::Double(f),
+        DbValue::Text(s) => mysql_async::Value::Bytes(s.into_bytes()),
+        DbValue::Bytes(b) => mysql_async::Value::Bytes(b),
+    }
+}
+
+/// One row's cells. Text comes back as `Text` when the bytes are valid UTF-8,
+/// else as `Bytes`; date and time columns are refused (LuckPerms does not use them).
+fn from_mysql(row: mysql_async::Row) -> Result<Row, String> {
+    row.unwrap()
+        .into_iter()
+        .map(|value| {
+            Ok(match value {
+                mysql_async::Value::NULL => DbValue::Null,
+                mysql_async::Value::Int(i) => DbValue::Int(i),
+                mysql_async::Value::UInt(u) => match i64::try_from(u) {
+                    Ok(i) => DbValue::Int(i),
+                    Err(_) => DbValue::Text(u.to_string()),
+                },
+                mysql_async::Value::Float(f) => DbValue::Real(f64::from(f)),
+                mysql_async::Value::Double(d) => DbValue::Real(d),
+                mysql_async::Value::Bytes(b) => match String::from_utf8(b) {
+                    Ok(s) => DbValue::Text(s),
+                    Err(e) => DbValue::Bytes(e.into_bytes()),
+                },
+                mysql_async::Value::Date(..) | mysql_async::Value::Time(..) => {
+                    return Err("unsupported column type (date or time)".to_string());
+                }
+            })
+        })
+        .collect()
+}
+
+/// The guest's view of a driver error: a server error keeps its code and
+/// message (they name the SQL problem and carry no credentials); anything else
+/// is logged in full and reported generically.
+fn statement_error(e: mysql_async::Error) -> String {
+    match e {
+        mysql_async::Error::Server(server) => format!("server error: {server}"),
+        other => {
+            tracing::warn!("db: statement failed: {other}");
+            "statement failed".to_string()
+        }
+    }
+}
+
+/// Refusals checked before anything is queued (the same text the guest gets).
+pub fn validate(sql: &str, params: &[DbValue]) -> Result<(), String> {
+    if sql.trim().is_empty() {
+        return Err("empty statement".to_string());
+    }
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(format!("statement is longer than {MAX_SQL_BYTES} bytes"));
+    }
+    if params.len() > MAX_PARAMS {
+        return Err(format!("more than {MAX_PARAMS} parameters"));
+    }
+    for (i, param) in params.iter().enumerate() {
+        let size = match param {
+            DbValue::Text(s) => s.len(),
+            DbValue::Bytes(b) => b.len(),
+            _ => 0,
+        };
+        if size > MAX_PARAM_BYTES {
+            return Err(format!("parameter {i} is larger than {MAX_PARAM_BYTES} bytes"));
+        }
+    }
+    Ok(())
+}
+
+/// The named connections and the runtime their queries run on.
+pub struct DbService {
+    connections: BTreeMap<String, Arc<dyn DbConnection>>,
+    runtime: LazyLock<tokio::runtime::Runtime, fn() -> tokio::runtime::Runtime>,
+    /// Per-query bound; [`QUERY_TIMEOUT`] unless a test shortens it.
+    pub timeout: Duration,
+}
+
+impl Default for DbService {
+    fn default() -> Self {
+        Self { connections: BTreeMap::new(), runtime: LazyLock::new(build_runtime), timeout: QUERY_TIMEOUT }
+    }
+}
+
+impl DbService {
+    /// Open a pool per `[db.<name>]` section. Each `url_file` must hold one
+    /// `mysql://` URL; the error names the file, never the URL.
+    pub fn from_config(config: &BTreeMap<String, DbConnectionConfig>) -> anyhow::Result<Self> {
+        let mut svc = Self::default();
+        for (name, cfg) in config {
+            let text = std::fs::read_to_string(&cfg.url_file)
+                .map_err(|e| anyhow::anyhow!("db.{name}: cannot read url_file {}: {e}", cfg.url_file.display()))?;
+            let url = text.trim();
+            if !url.starts_with("mysql://") {
+                anyhow::bail!("db.{name}: url_file {} must contain one mysql:// URL", cfg.url_file.display());
+            }
+            let conn = MysqlConnection::new(url).map_err(|e| anyhow::anyhow!("db.{name}: {e}"))?;
+            svc.insert(name, Arc::new(conn));
+        }
+        Ok(svc)
+    }
+
+    /// Register `conn` under `name`, replacing any earlier connection of that name.
+    pub fn insert(&mut self, name: &str, conn: Arc<dyn DbConnection>) {
+        self.connections.insert(name.to_string(), conn);
+    }
+
+    pub fn connection(&self, name: &str) -> Option<Arc<dyn DbConnection>> {
+        self.connections.get(name).cloned()
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        &self.runtime
+    }
+}
+
+fn build_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("beichen-db")
+        .enable_all()
+        .build()
+        .expect("start the beichen-db runtime")
+}
+
+
+/// One finished query: the id `query` returned and the rows or the error text.
+#[derive(Debug)]
+pub struct DbResult {
+    pub request_id: u64,
+    pub outcome: Result<Vec<Row>, String>,
+}
+
+/// One plugin's queries: its request ids, its in-flight count, and the channel
+/// finished results return on. Created on the plugin's first `query`.
+pub struct DbClient {
+    next_id: u64,
+    in_flight: usize,
+    done_tx: Sender<DbResult>,
+    done_rx: Receiver<DbResult>,
+}
+
+/// Completes a submitted request even when its Tokio task unwinds or is
+/// cancelled. Without this guard, a panic before `tx.send` leaves the client's
+/// in-flight count pinned forever because `take` only sees finished results.
+struct DbResultGuard {
+    tx: Sender<DbResult>,
+    request_id: u64,
+    sent: bool,
+}
+
+impl DbResultGuard {
+    fn send(mut self, outcome: Result<Vec<Row>, String>) {
+        let _ = self.tx.send(DbResult { request_id: self.request_id, outcome });
+        self.sent = true;
+    }
+}
+
+impl Drop for DbResultGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send(DbResult {
+                request_id: self.request_id,
+                outcome: Err("query task ended unexpectedly".to_string()),
+            });
+        }
+    }
+}
+
+impl Default for DbClient {
+    fn default() -> Self {
+        let (done_tx, done_rx) = channel();
+        Self { next_id: 0, in_flight: 0, done_tx, done_rx }
+    }
+}
+
+impl DbClient {
+    /// Queue one statement on `svc`'s runtime and return its request id. The
+    /// statement must already be [`validate`]d. A refusal runs nothing.
+    pub fn submit(
+        &mut self,
+        svc: &DbService,
+        conn: Arc<dyn DbConnection>,
+        sql: String,
+        params: Vec<DbValue>,
+    ) -> Result<u64, String> {
+        if self.in_flight >= MAX_IN_FLIGHT {
+            return Err("too many queries in flight".to_string());
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.in_flight += 1;
+        let tx = self.done_tx.clone();
+        let timeout = svc.timeout;
+        svc.runtime().spawn(async move {
+            let result = DbResultGuard { tx, request_id: id, sent: false };
+            let outcome = match tokio::time::timeout(timeout, conn.run(sql, params)).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err("query timed out".to_string()),
+            };
+            // The receiver lives in the same plugin state; a send after the
+            // plugin unloads has nobody left to tell, so the error is ignored.
+            result.send(outcome);
+        });
+        Ok(id)
+    }
+
+    /// The results finished since the last call. Each one frees its in-flight slot.
+    pub fn take(&mut self) -> Vec<DbResult> {
+        let done: Vec<DbResult> = self.done_rx.try_iter().collect();
+        self.in_flight -= done.len();
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A connection that answers from a closure, counting how often it ran.
+    struct Fake<F: Fn(&str, &[DbValue]) -> Result<Vec<Row>, String> + Send + Sync + 'static> {
+        runs: AtomicUsize,
+        answer: F,
+    }
+
+    impl<F: Fn(&str, &[DbValue]) -> Result<Vec<Row>, String> + Send + Sync + 'static> DbConnection for Fake<F> {
+        fn run(&self, sql: String, params: Vec<DbValue>) -> RunFuture {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let outcome = (self.answer)(&sql, &params);
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn fake<F>(answer: F) -> Arc<Fake<F>>
+    where
+        F: Fn(&str, &[DbValue]) -> Result<Vec<Row>, String> + Send + Sync + 'static,
+    {
+        Arc::new(Fake { runs: AtomicUsize::new(0), answer })
+    }
+
+    /// Poll `client` until `n` results arrived, or give up after a few seconds.
+    fn collect(client: &mut DbClient, n: usize) -> Vec<DbResult> {
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while out.len() < n && std::time::Instant::now() < deadline {
+            out.extend(client.take());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        out
+    }
+
+    #[test]
+    fn result_runs_and_returns_rows_with_its_request_id() {
+        let mut svc = DbService::default();
+        svc.insert("lp", fake(|sql, params| {
+            assert_eq!(sql, "SELECT ?");
+            assert_eq!(params, [DbValue::Text("x".into())]);
+            Ok(vec![vec![DbValue::Int(7), DbValue::Null]])
+        }));
+        let mut client = DbClient::default();
+        let conn = svc.connection("lp").expect("registered");
+        let id = client
+            .submit(&svc, conn, "SELECT ?".into(), vec![DbValue::Text("x".into())])
+            .expect("submitted");
+        let done = collect(&mut client, 1);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].request_id, id);
+        assert_eq!(done[0].outcome, Ok(vec![vec![DbValue::Int(7), DbValue::Null]]));
+    }
+
+    #[test]
+    fn in_flight_bound_refuses_until_results_are_taken() {
+        let mut svc = DbService::default();
+        svc.insert("lp", fake(|_, _| Ok(Vec::new())));
+        let mut client = DbClient::default();
+        for _ in 0..MAX_IN_FLIGHT {
+            let conn = svc.connection("lp").unwrap();
+            client.submit(&svc, conn, "SELECT 1".into(), Vec::new()).expect("within the bound");
+        }
+        let conn = svc.connection("lp").unwrap();
+        assert_eq!(
+            client.submit(&svc, conn.clone(), "SELECT 1".into(), Vec::new()),
+            Err("too many queries in flight".to_string()),
+        );
+        // Finished but untaken results still hold their slots.
+        let done = collect(&mut client, MAX_IN_FLIGHT);
+        assert_eq!(done.len(), MAX_IN_FLIGHT);
+        assert!(client.submit(&svc, conn, "SELECT 1".into(), Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn a_panicking_query_releases_its_in_flight_slot() {
+        struct Panic;
+        impl DbConnection for Panic {
+            fn run(&self, _sql: String, _params: Vec<DbValue>) -> RunFuture {
+                panic!("query connection panic");
+            }
+        }
+
+        let mut svc = DbService::default();
+        svc.insert("lp", Arc::new(Panic));
+        let mut client = DbClient::default();
+        let conn = svc.connection("lp").expect("registered");
+        let id = client.submit(&svc, conn.clone(), "SELECT 1".into(), Vec::new()).expect("submitted");
+        let done = collect(&mut client, 1);
+        assert_eq!(done.len(), 1, "a panicking task must still complete its request");
+        assert_eq!(done[0].request_id, id);
+        assert_eq!(done[0].outcome, Err("query task ended unexpectedly".to_string()));
+        assert_eq!(client.in_flight, 0, "taking the panic result frees the slot");
+        client.submit(&svc, conn, "SELECT 1".into(), Vec::new()).expect("the released slot accepts another query");
+    }
+
+    #[test]
+    fn a_slow_query_times_out_with_its_own_error() {
+        let mut svc = DbService::default();
+        svc.timeout = Duration::from_millis(50);
+        svc.insert("lp", Arc::new(Slow));
+        let mut client = DbClient::default();
+        let conn = svc.connection("lp").unwrap();
+        client.submit(&svc, conn, "SELECT SLEEP(60)".into(), Vec::new()).unwrap();
+        let done = collect(&mut client, 1);
+        assert_eq!(done[0].outcome, Err("query timed out".to_string()));
+    }
+
+    /// A statement that never finishes on its own.
+    struct Slow;
+    impl DbConnection for Slow {
+        fn run(&self, _sql: String, _params: Vec<DbValue>) -> RunFuture {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    #[test]
+    fn row_sink_enforces_row_and_byte_bounds() {
+        let mut sink = RowSink::default();
+        for _ in 0..MAX_ROWS {
+            sink.push(vec![DbValue::Int(1)]);
+        }
+        assert!(sink.finish().is_ok());
+
+        let mut sink = RowSink::default();
+        for _ in 0..=MAX_ROWS {
+            sink.push(vec![DbValue::Int(1)]);
+        }
+        assert_eq!(sink.finish(), Err(format!("result has more than {MAX_ROWS} rows")));
+
+        let mut sink = RowSink::default();
+        sink.push(vec![DbValue::Bytes(vec![0; MAX_RESULT_BYTES])]);
+        sink.push(vec![DbValue::Int(1)]);
+        assert_eq!(sink.finish(), Err(format!("result is larger than {MAX_RESULT_BYTES} bytes")));
+    }
+
+    #[test]
+    fn validate_refuses_oversized_and_empty_input() {
+        assert_eq!(validate("   ", &[]), Err("empty statement".to_string()));
+        let long = "x".repeat(MAX_SQL_BYTES + 1);
+        assert!(validate(&long, &[]).is_err());
+        let many = vec![DbValue::Null; MAX_PARAMS + 1];
+        assert!(validate("SELECT 1", &many).is_err());
+        let big = [DbValue::Text("y".repeat(MAX_PARAM_BYTES + 1))];
+        assert_eq!(validate("SELECT ?", &big), Err(format!("parameter 0 is larger than {MAX_PARAM_BYTES} bytes")));
+        assert!(validate("SELECT ?", &[DbValue::Text("ok".into())]).is_ok());
+    }
+
+    #[test]
+    fn from_config_refuses_a_missing_or_non_mysql_url_file() {
+        let dir = std::env::temp_dir().join(format!("beichen-db-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.url");
+        std::fs::write(&bad, "postgres://nope\n").unwrap();
+        let mut cfg = BTreeMap::new();
+        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: bad.clone() });
+        let err = DbService::from_config(&cfg).err().expect("refused").to_string();
+        assert!(err.contains("must contain one mysql:// URL"), "{err}");
+        assert!(!err.contains("postgres"), "the URL must not leak into the error: {err}");
+
+        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: dir.join("missing.url") });
+        assert!(DbService::from_config(&cfg).err().expect("refused").to_string().contains("cannot read url_file"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Against a real MariaDB. `BEICHEN_DB_SMOKE_URL=mysql://beichen_lp:<pw>@127.0.0.1:25881/luckperms_db
+    /// cargo test -p beichen-server --lib -- --ignored mysql_smoke`. Covers a bound SELECT, a stacked
+    /// statement the server refuses, a placeholder without a value, and the row bound on a 20 000-row result.
+    #[test]
+    #[ignore = "needs BEICHEN_DB_SMOKE_URL pointing at a MariaDB with the luckperms tables"]
+    fn mysql_smoke() {
+        let url = std::env::var("BEICHEN_DB_SMOKE_URL").expect("BEICHEN_DB_SMOKE_URL");
+        let conn = MysqlConnection::new(&url).expect("a mysql:// URL");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let rows = rt
+            .block_on(conn.run(
+                "SELECT permission FROM luckperms_user_permissions WHERE uuid = ? ORDER BY id".into(),
+                vec![DbValue::Text("11111111-2222-3333-4444-555555555555".into())],
+            ))
+            .expect("bound select");
+        assert_eq!(rows, vec![vec![DbValue::Text("a.b".into())]]);
+        let stacked = rt.block_on(conn.run("SELECT 1; SELECT 2".into(), Vec::new()));
+        assert!(stacked.is_err(), "stacked statements are refused by the server: {stacked:?}");
+        let missing = rt.block_on(conn.run("SELECT ? AS x".into(), Vec::new()));
+        assert!(missing.is_err(), "a placeholder without a value is refused: {missing:?}");
+        let big = rt.block_on(conn.run("SELECT seq FROM seq_1_to_20000".into(), Vec::new()));
+        assert_eq!(big, Err(format!("result has more than {MAX_ROWS} rows")));
+    }
+}

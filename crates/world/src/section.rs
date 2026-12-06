@@ -1,0 +1,254 @@
+//! 16x16x16 chunk sections (`chunk
+//! LevelChunkSection`).
+//!
+//! Wire form (26.1 `LevelChunkSection.write`): `i16` non-empty block
+//! count, `i16` fluid count, block-state paletted container, biome paletted
+//! container. The fluid count is new relative to pre-26 clients; both shorts
+//! are tracked as proper counters on `set_block`.
+
+use mc_data::block::BlockState;
+
+use crate::container::{ContainerKind, PalettedContainer};
+
+pub const SECTION_SIZE: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct Section {
+    /// `nonEmptyBlockCount`.
+    pub non_empty_block_count: u16,
+    /// `fluidCount` — written on the wire since 26.1.
+    pub fluid_count: u16,
+    /// `tickingBlockCount` (not serialized; kept for gameplay queries).
+    pub ticking_block_count: u16,
+    /// `tickingFluidCount` (not serialized).
+    pub ticking_fluid_count: u16,
+    /// Block states, stored as global `BlockState` ids.
+    pub states: PalettedContainer,
+    /// Biomes, stored as indexes into the synced `minecraft:worldgen/biome`
+    /// list (`mc_data::synced::biome_id` order).
+    pub biomes: PalettedContainer,
+}
+
+/// Sky/block light lives on [`crate::chunk::Chunk`] (per-light-section
+/// array), not in the section — vanilla stores `DataLayer`s in the light
+/// engine separately from `LevelChunkSection`s.
+
+impl Section {
+    /// `new LevelChunkSection(states, biomes)` — counts are recalculated
+    /// from the containers like vanilla's constructor.
+    pub fn new(states: PalettedContainer, biomes: PalettedContainer) -> Self {
+        let mut s = Self {
+            non_empty_block_count: 0,
+            fluid_count: 0,
+            ticking_block_count: 0,
+            ticking_fluid_count: 0,
+            states,
+            biomes,
+        };
+        s.recalc_counts();
+        s
+    }
+
+    /// All-air, all-plains section.
+    pub fn empty() -> Self {
+        Self::new(
+            PalettedContainer::new(ContainerKind::Blocks, BlockState::AIR.0),
+            PalettedContainer::new(ContainerKind::Biomes, crate::biome_plains()),
+        )
+    }
+
+    /// `LevelChunkSection.getBlockState` — section-local coords 0..16.
+    #[inline(always)]
+    pub fn get_block(&self, x: usize, y: usize, z: usize) -> BlockState {
+        BlockState(self.states.get_block(x, y, z))
+    }
+
+    /// Fast `get_block` using pre-packed `((y << 4) | z) << 4 | x` index (`< 4096`).
+    #[inline(always)]
+    pub fn get_block_index(&self, index: usize) -> BlockState {
+        BlockState(self.states.get_block_index(index))
+    }
+
+    /// If both block states and biomes are single-value palettes, return `(block_state, biome_id)`.
+    #[inline]
+    pub fn single_uniform(&self) -> Option<(u16, u16)> {
+        Some((self.states.single_value()?, self.biomes.single_value()?))
+    }
+
+    /// Drop transient write-side palette reverse maps and excess capacity.
+    pub fn compact(&mut self) {
+        self.states.compact();
+        self.biomes.compact();
+    }
+
+    /// Approximate total RAM bytes occupied by this section (struct + heap).
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.states.heap_bytes() + self.biomes.heap_bytes()
+    }
+
+    /// Lossless binary snapshot encoding (including precomputed block/fluid/tick counters).
+    pub fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.non_empty_block_count.to_le_bytes());
+        out.extend_from_slice(&self.fluid_count.to_le_bytes());
+        out.extend_from_slice(&self.ticking_block_count.to_le_bytes());
+        out.extend_from_slice(&self.ticking_fluid_count.to_le_bytes());
+        self.states.encode_snapshot(out);
+        self.biomes.encode_snapshot(out);
+    }
+
+    /// Decode a section previously written by [`Self::encode_snapshot`] without recomputing counts.
+    pub fn decode_snapshot(inp: &mut &[u8]) -> Result<Self, String> {
+        if inp.len() < 8 {
+            return Err("truncated section snapshot header".into());
+        }
+        let non_empty_block_count = u16::from_le_bytes([inp[0], inp[1]]);
+        let fluid_count = u16::from_le_bytes([inp[2], inp[3]]);
+        let ticking_block_count = u16::from_le_bytes([inp[4], inp[5]]);
+        let ticking_fluid_count = u16::from_le_bytes([inp[6], inp[7]]);
+        *inp = &inp[8..];
+        let states = PalettedContainer::decode_snapshot(ContainerKind::Blocks, inp)?;
+        let biomes = PalettedContainer::decode_snapshot(ContainerKind::Biomes, inp)?;
+        Ok(Self {
+            non_empty_block_count,
+            fluid_count,
+            ticking_block_count,
+            ticking_fluid_count,
+            states,
+            biomes,
+        })
+    }
+    /// `LevelChunkSection.maybeHas` (LevelChunkSection) — palette-
+    /// level predicate on block states.
+    #[inline]
+    pub fn maybe_has(&self, predicate: impl FnMut(u16) -> bool) -> bool {
+        self.states.maybe_has(predicate)
+    }
+
+    /// `LevelChunkSection.setBlockState` (LevelChunkSection) —
+    /// maintains all four counters. Returns the previous state.
+    #[inline]
+    pub fn set_block(&mut self, x: usize, y: usize, z: usize, state: BlockState) -> BlockState {
+        let previous = BlockState(self.states.get_and_set(x, y, z, state.0));
+        if previous == state {
+            return previous;
+        }
+        let prev_phys = previous.physics();
+        let new_phys = state.physics();
+        // LevelChunkSection — every counter lives inside the
+        // !isAir() guards.
+        if !previous.is_air() {
+            self.non_empty_block_count -= 1;
+            if prev_phys.randomly_ticking {
+                self.ticking_block_count -= 1;
+            }
+            // FluidState.isEmpty() ⇔ fluid_type == 0 (minecraft:empty).
+            if prev_phys.has_fluid {
+                self.fluid_count -= 1;
+                if prev_phys.fluid_randomly_ticking {
+                    self.ticking_fluid_count -= 1;
+                }
+            }
+        }
+        if !state.is_air() {
+            self.non_empty_block_count += 1;
+            if new_phys.randomly_ticking {
+                self.ticking_block_count += 1;
+            }
+            if new_phys.has_fluid {
+                self.fluid_count += 1;
+                if new_phys.fluid_randomly_ticking {
+                    self.ticking_fluid_count += 1;
+                }
+            }
+        }
+        previous
+    }
+
+    /// `hasOnlyAir`.
+    #[inline(always)]
+    pub fn has_only_air(&self) -> bool {
+        self.non_empty_block_count == 0
+    }
+
+    /// `LevelChunkSection.isRandomlyTicking` — counters are maintained by
+    /// `set_block` and recalculated by `new` for decoded/generated sections.
+    #[inline(always)]
+    pub fn is_randomly_ticking(&self) -> bool {
+        self.ticking_block_count != 0 || self.ticking_fluid_count != 0
+    }
+
+    /// `recalcBlockCounts` (LevelChunkSection).
+    pub fn recalc_counts(&mut self) {
+        let mut non_empty = 0u32;
+        let mut fluid = 0u32;
+        let mut ticking = 0u32;
+        let mut ticking_fluid = 0u32;
+        self.states.count(|v, n| {
+            let state = BlockState(v);
+            if !state.is_air() {
+                let p = state.physics();
+                non_empty += n;
+                if p.randomly_ticking {
+                    ticking += n;
+                }
+                if p.has_fluid {
+                    fluid += n;
+                    if p.fluid_randomly_ticking {
+                        ticking_fluid += n;
+                    }
+                }
+            }
+        });
+        self.non_empty_block_count = non_empty as u16;
+        self.fluid_count = fluid as u16;
+        self.ticking_block_count = ticking as u16;
+        self.ticking_fluid_count = ticking_fluid as u16;
+    }
+
+    /// `LevelChunkSection.write` — network form appended to `out` (no
+    /// intermediate allocations). Stored values are already network ids:
+    /// block-state ids for `states`, synced-registry indexes for `biomes`.
+    pub fn write_network(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.non_empty_block_count.to_be_bytes());
+        out.extend_from_slice(&self.fluid_count.to_be_bytes());
+        self.states.write_network(out, |v| v as i32);
+        self.biomes.write_network(out, |v| v as i32);
+    }
+
+    /// `getSerializedSize` — exact byte count of `write_network`.
+    pub fn serialized_size(&self) -> usize {
+        use crate::codec::varint_len;
+        4 + self.states.serialized_size(|v| varint_len(v as i32))
+            + self.biomes.serialized_size(|v| varint_len(v as i32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_get_block_matches_states_across_all_coords_and_widths() {
+        for distinct in [1usize, 12, 24, 48, 96, 200, 300] {
+            let mut sec = Section::empty();
+            let mut model = [BlockState::AIR; SECTION_SIZE];
+            for i in 0..SECTION_SIZE {
+                let x = i & 15;
+                let z = (i >> 4) & 15;
+                let y = (i >> 8) & 15;
+                let st = BlockState(((i * 31) % distinct) as u16);
+                let prev = sec.set_block(x, y, z, st);
+                assert_eq!(prev, model[i]);
+                model[i] = st;
+            }
+            for i in 0..SECTION_SIZE {
+                let x = i & 15;
+                let z = (i >> 4) & 15;
+                let y = (i >> 8) & 15;
+                assert_eq!(sec.get_block(x, y, z), model[i]);
+                assert_eq!(sec.get_block(x, y, z).0, sec.states.get(x, y, z));
+            }
+        }
+    }
+}

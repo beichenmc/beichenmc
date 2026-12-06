@@ -1,0 +1,424 @@
+//! Per-peer RakNet v11 connection reliability, fragmentation/reassembly, ACK/NACK,
+//! and handshake state machine.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+
+use crate::raknet::codec::{
+    decode_ack_or_nack, decode_frame_set, encode_ack_or_nack, encode_connected_pong,
+    encode_connection_request_accepted, encode_frame_set, Frame, FrameSet, Reliability, SplitInfo,
+    ID_ACK, ID_CONNECTED_PING, ID_CONNECTION_REQUEST, ID_DISCONNECTION_NOTIFICATION, ID_NACK,
+    ID_NEW_INCOMING_CONNECTION,
+};
+
+const MAX_IN_FLIGHT_SPLITS: usize = 32;
+const MAX_SPLIT_PARTS: usize = 256;
+const MAX_TOTAL_SPLIT_BYTES: usize = 1024 * 1024;
+const MAX_NACK_RETRANSMITS_PER_DATAGRAM: usize = 16;
+const RELIABLE_WINDOW_SIZE: u32 = 4096;
+const RETRANSMIT_RTO: Duration = Duration::from_millis(250);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bidirectional message handle handed to `BedrockSession` by any transport (RakNet or NetherNet).
+pub struct BedrockTransportConn {
+    pub peer: SocketAddr,
+    pub transport_name: &'static str,
+    pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+struct SplitBucket {
+    total: usize,
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+    created: Instant,
+}
+
+struct SentDatagram {
+    wire: Vec<u8>,
+    sent_at: Instant,
+    retries: u8,
+}
+
+/// Active RakNet peer session tracked by [`crate::raknet::server::RakNetServer`].
+pub struct RakNetPeer {
+    pub addr: SocketAddr,
+    pub mtu: u16,
+    pub connected: bool,
+    pub closed: bool,
+    pub last_activity: Instant,
+    next_seq: u32,
+    next_reliable: u32,
+    next_ordered: u32,
+    next_split_id: u16,
+    pending_acks: Vec<u32>,
+    reliable_window_base: u32,
+    seen_reliable: HashSet<u32>,
+    splits: HashMap<u16, SplitBucket>,
+    split_bytes_in_flight: usize,
+    sent_history: BTreeMap<u32, SentDatagram>,
+    /// Delivers inbound `0xFE` game batches to the Bedrock session task.
+    game_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Receives outbound `0xFE` game batches from the Bedrock session task.
+    pub outbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+impl RakNetPeer {
+    pub fn new(addr: SocketAddr, mtu: u16) -> Self {
+        Self {
+            addr,
+            mtu: mtu.clamp(400, 1492),
+            connected: false,
+            closed: false,
+            last_activity: Instant::now(),
+            next_seq: 0,
+            next_reliable: 0,
+            next_ordered: 0,
+            next_split_id: 0,
+            pending_acks: Vec::new(),
+            reliable_window_base: 0,
+            seen_reliable: HashSet::new(),
+            splits: HashMap::new(),
+            split_bytes_in_flight: 0,
+            sent_history: BTreeMap::new(),
+            game_tx: None,
+            outbound_rx: None,
+        }
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.closed || self.last_activity.elapsed() >= IDLE_TIMEOUT
+    }
+
+    /// Process one incoming connected RakNet UDP datagram; returns raw UDP packets to send back
+    /// and optionally yields a newly established [`BedrockTransportConn`] once the client sends
+    /// `NewIncomingConnection`.
+    pub fn on_datagram(
+        &mut self,
+        buf: &[u8],
+    ) -> (Vec<Vec<u8>>, Option<BedrockTransportConn>) {
+        self.last_activity = Instant::now();
+        let mut replies = Vec::new();
+        let mut new_conn = None;
+
+        if buf.is_empty() {
+            return (replies, None);
+        }
+        let header = buf[0];
+        if header == ID_ACK {
+            if let Ok(ranges) = decode_ack_or_nack(buf) {
+                for r in ranges {
+                    for seq in r.start..=r.end.min(r.start.saturating_add(4096)) {
+                        self.sent_history.remove(&seq);
+                    }
+                }
+            }
+            return (replies, None);
+        }
+        if header == ID_NACK {
+            if let Ok(ranges) = decode_ack_or_nack(buf) {
+                let mut retransmit_seen = HashSet::new();
+                'nack_outer: for r in ranges {
+                    for seq in r.start..=r.end.min(r.start.saturating_add(64)) {
+                        if retransmit_seen.len() >= MAX_NACK_RETRANSMITS_PER_DATAGRAM {
+                            break 'nack_outer;
+                        }
+                        if !retransmit_seen.insert(seq) {
+                            continue;
+                        }
+                        if let Some(sent) = self.sent_history.get_mut(&seq) {
+                            sent.sent_at = Instant::now();
+                            replies.push(sent.wire.clone());
+                        }
+                    }
+                }
+            }
+            return (replies, None);
+        }
+        if (header & 0x80) == 0 {
+            return (replies, None);
+        }
+
+        let Ok(fs) = decode_frame_set(buf) else {
+            return (replies, None);
+        };
+        self.pending_acks.push(fs.sequence_number);
+
+        for frame in fs.frames {
+            if let Some(ri) = frame.reliable_index {
+                if ri < self.reliable_window_base {
+                    continue; // replayed reliable index below sliding window
+                }
+                if !self.seen_reliable.insert(ri) {
+                    continue; // duplicate reliable frame
+                }
+                if ri >= self.reliable_window_base.saturating_add(RELIABLE_WINDOW_SIZE) {
+                    let new_base = ri.saturating_sub(RELIABLE_WINDOW_SIZE / 2);
+                    self.reliable_window_base = new_base;
+                    self.seen_reliable.retain(|&idx| idx >= new_base);
+                }
+            }
+            let payload = if let Some(sp) = frame.split {
+                if !self.connected {
+                    // Reject pre-auth split bombs before handshake completion.
+                    continue;
+                }
+                match self.reassemble_split(sp, frame.payload) {
+                    Some(full) => full,
+                    None => continue,
+                }
+            } else {
+                frame.payload
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            match payload[0] {
+                ID_CONNECTION_REQUEST => {
+                    if self.connected {
+                        continue;
+                    }
+                    let req_time = if payload.len() >= 17 {
+                        i64::from_be_bytes(payload[9..17].try_into().unwrap_or([0; 8]))
+                    } else {
+                        0
+                    };
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    let accepted =
+                        encode_connection_request_accepted(self.addr, req_time, now_ms);
+                    replies.extend(self.queue_reliable(accepted));
+                }
+                ID_NEW_INCOMING_CONNECTION => {
+                    if !self.connected {
+                        self.connected = true;
+                        let (in_tx, in_rx) = mpsc::unbounded_channel();
+                        let (out_tx, out_rx) = mpsc::unbounded_channel();
+                        self.game_tx = Some(in_tx);
+                        self.outbound_rx = Some(out_rx);
+                        new_conn = Some(BedrockTransportConn {
+                            peer: self.addr,
+                            transport_name: "raknet",
+                            rx: in_rx,
+                            tx: out_tx,
+                        });
+                    }
+                }
+                ID_CONNECTED_PING => {
+                    let ping_time = if payload.len() >= 9 {
+                        i64::from_be_bytes(payload[1..9].try_into().unwrap_or([0; 8]))
+                    } else {
+                        0
+                    };
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    let pong = encode_connected_pong(ping_time, now_ms);
+                    replies.extend(self.queue_unreliable(pong));
+                }
+                ID_DISCONNECTION_NOTIFICATION => {
+                    self.closed = true;
+                    self.game_tx = None;
+                }
+                0xFE => {
+                    if let Some(tx) = &self.game_tx {
+                        let _ = tx.send(payload);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Flush ACKs promptly so the client does not stall its send window.
+        if !self.pending_acks.is_empty() {
+            let acks = std::mem::take(&mut self.pending_acks);
+            replies.push(encode_ack_or_nack(ID_ACK, acks));
+        }
+
+        (replies, new_conn)
+    }
+
+    /// Wrap an outbound payload into one or more ReliableOrdered FrameSet datagrams (splitting at MTU).
+    pub fn queue_reliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        let max_chunk = usize::from(self.mtu).saturating_sub(64).max(256);
+        let ordered_idx = self.next_ordered;
+        self.next_ordered = self.next_ordered.wrapping_add(1) & 0x00FF_FFFF;
+
+        let mut datagrams = Vec::new();
+        if payload.len() <= max_chunk {
+            let rel_idx = self.next_reliable;
+            self.next_reliable = self.next_reliable.wrapping_add(1) & 0x00FF_FFFF;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+            let wire = encode_frame_set(&FrameSet {
+                sequence_number: seq,
+                frames: vec![Frame {
+                    reliability: Reliability::ReliableOrdered,
+                    reliable_index: Some(rel_idx),
+                    sequenced_index: None,
+                    ordered_index: Some(ordered_idx),
+                    order_channel: 0,
+                    split: None,
+                    payload,
+                }],
+            });
+            self.sent_history.insert(
+                seq,
+                SentDatagram {
+                    wire: wire.clone(),
+                    sent_at: Instant::now(),
+                    retries: 0,
+                },
+            );
+            datagrams.push(wire);
+        } else {
+            let split_id = self.next_split_id;
+            self.next_split_id = self.next_split_id.wrapping_add(1);
+            let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
+            let total = chunks.len() as u32;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let rel_idx = self.next_reliable;
+                self.next_reliable = self.next_reliable.wrapping_add(1) & 0x00FF_FFFF;
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+                let wire = encode_frame_set(&FrameSet {
+                    sequence_number: seq,
+                    frames: vec![Frame {
+                        reliability: Reliability::ReliableOrdered,
+                        reliable_index: Some(rel_idx),
+                        sequenced_index: None,
+                        ordered_index: Some(ordered_idx),
+                        order_channel: 0,
+                        split: Some(SplitInfo {
+                            count: total,
+                            id: split_id,
+                            index: idx as u32,
+                        }),
+                        payload: chunk.to_vec(),
+                    }],
+                });
+                self.sent_history.insert(
+                    seq,
+                    SentDatagram {
+                        wire: wire.clone(),
+                        sent_at: Instant::now(),
+                        retries: 0,
+                    },
+                );
+                datagrams.push(wire);
+            }
+        }
+        datagrams
+    }
+
+    fn queue_unreliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+        vec![encode_frame_set(&FrameSet {
+            sequence_number: seq,
+            frames: vec![Frame {
+                reliability: Reliability::Unreliable,
+                reliable_index: None,
+                sequenced_index: None,
+                ordered_index: None,
+                order_channel: 0,
+                split: None,
+                payload,
+            }],
+        })]
+    }
+
+    /// Periodic tick: drain outbound game packets from the session task and retransmit stale datagrams.
+    pub fn poll_tick(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut outbound_payloads = Vec::new();
+        if let Some(rx) = self.outbound_rx.as_mut() {
+            while let Ok(p) = rx.try_recv() {
+                outbound_payloads.push(p);
+            }
+        }
+        for p in outbound_payloads {
+            out.extend(self.queue_reliable(p));
+        }
+
+        // Retransmit unacked reliable datagrams older than RTO.
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        for (&seq, sent) in &mut self.sent_history {
+            if now.duration_since(sent.sent_at) >= RETRANSMIT_RTO {
+                if sent.retries >= 8 {
+                    expired.push(seq);
+                } else {
+                    sent.retries += 1;
+                    sent.sent_at = now;
+                    out.push(sent.wire.clone());
+                }
+            }
+        }
+        for seq in expired {
+            self.sent_history.remove(&seq);
+        }
+
+        // Prune stale incomplete split buckets (>10s old) and update byte accounting.
+        let mut stale_bytes = 0usize;
+        self.splits.retain(|_, b| {
+            let keep = now.duration_since(b.created) < Duration::from_secs(10);
+            if !keep {
+                stale_bytes = stale_bytes.saturating_add(
+                    b.parts.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum::<usize>(),
+                );
+            }
+            keep
+        });
+        self.split_bytes_in_flight = self.split_bytes_in_flight.saturating_sub(stale_bytes);
+
+        out
+    }
+
+    fn reassemble_split(&mut self, sp: SplitInfo, data: Vec<u8>) -> Option<Vec<u8>> {
+        let total = sp.count as usize;
+        let index = sp.index as usize;
+        if total == 0 || total > MAX_SPLIT_PARTS || index >= total {
+            return None;
+        }
+        if !self.splits.contains_key(&sp.id) && self.splits.len() >= MAX_IN_FLIGHT_SPLITS {
+            return None;
+        }
+        if self.split_bytes_in_flight.saturating_add(data.len()) > MAX_TOTAL_SPLIT_BYTES {
+            return None;
+        }
+        let bucket = self.splits.entry(sp.id).or_insert_with(|| SplitBucket {
+            total,
+            parts: vec![None; total],
+            received: 0,
+            created: Instant::now(),
+        });
+        if bucket.total != total {
+            return None;
+        }
+        if bucket.parts[index].is_none() {
+            self.split_bytes_in_flight = self.split_bytes_in_flight.saturating_add(data.len());
+            bucket.parts[index] = Some(data);
+            bucket.received += 1;
+        }
+        if bucket.received == bucket.total {
+            let done = self.splits.remove(&sp.id)?;
+            let total_len: usize = done
+                .parts
+                .iter()
+                .map(|p| p.as_ref().map_or(0, Vec::len))
+                .sum();
+            self.split_bytes_in_flight = self.split_bytes_in_flight.saturating_sub(total_len);
+            let mut full = Vec::with_capacity(total_len);
+            for part in done.parts.into_iter().flatten() {
+                full.extend_from_slice(&part);
+            }
+            return Some(full);
+        }
+        None
+    }
+}

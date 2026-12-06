@@ -1,0 +1,139 @@
+package beichenmc:anticheat@0.1.0;
+
+/// Generic MIT host <-> anticheat WASM contract.
+///
+/// Design rules (matching `beichenmc:plugin@0.14.0`):
+/// - Plain flat records/enums only (no WIT resources).
+/// - Sparse violation events and batched combat/mining samples; never raw
+///   per-tick movement dispatch across the WASM boundary.
+interface types {
+    /// Hyphenated player UUID.
+    type player-id = string;
+    /// Network entity id.
+    type entity-id = s32;
+
+    record vec3 {
+        x: f64,
+        y: f64,
+        z: f64,
+    }
+
+    enum enforcement-mode {
+        off,
+        shadow,
+        alert,
+        mitigate,
+    }
+
+    /// Authoritative connection telemetry sourced from edge Linux `TCP_INFO`
+    /// (`beichen:tcp_info`) and Minecraft KeepAlive/Pong.
+    record net-telemetry {
+        kernel-rtt-us: option<u32>,
+        kernel-min-rtt-us: option<u32>,
+        kernel-rttvar-us: option<u32>,
+        kernel-total-retrans: u32,
+        kernel-last-ack-age-us: option<u32>,
+        pong-rtt-us: u32,
+        client-brand: option<string>,
+    }
+
+    /// Sparse violation emitted by BeichenMC's native MIT invariant verifiers.
+    record host-violation {
+        player: player-id,
+        check: string,
+        vl: f64,
+        severity: f64,
+        expected: f64,
+        actual: f64,
+        pos: vec3,
+        tick: u64,
+        timestamp-us: u64,
+        kernel-rtt-us: option<u32>,
+        pong-rtt-us: u32,
+        note: string,
+    }
+
+    /// One combat/aim/velocity sample batched by the host every N ticks or on fight end.
+    record combat-sample {
+        attacker: player-id,
+        target: entity-id,
+        tick: u64,
+        timestamp-us: u64,
+        /// Closest eye-to-AABB distance along the lag-compensated raycast.
+        hit-distance: f64,
+        /// Angular offset (degrees) between look ray and target center.
+        aim-offset-deg: f32,
+        yaw-delta-deg: f32,
+        pitch-delta-deg: f32,
+        /// Target horizontal heading change (degrees) on the preceding tick (strafe reversal).
+        target-strafe-delta-deg: f32,
+        /// Milliseconds elapsed since target's last sharp strafe reversal (u32::MAX if none).
+        ms-since-reversal: u32,
+        /// Protocol 775 `ServerboundPlayerInput` bitmask (fwd/back/left/right/jump/shift/sprint).
+        input-flags: u8,
+        /// Expected vs realized horizontal knockback ratio when KB was active (NaN if none).
+        kb-ratio: f32,
+        kernel-rtt-us: option<u32>,
+    }
+
+    /// Ore break sample for mining/tunnel heuristics.
+    record ore-sample {
+        player: player-id,
+        ore-block: string,
+        x: s32,
+        y: s32,
+        z: s32,
+        face-exposed: bool,
+        light-level: u8,
+        ticks-since-last-ore: u32,
+        yaw-deg: f32,
+        pitch-deg: f32,
+        tick: u64,
+    }
+
+    /// Per-player enforcement and silent-mitigation overrides applied by the host.
+    record player-policy {
+        mode: enforcement-mode,
+        /// Bitmask of host check categories temporarily exempted (e.g. UHC scenario/lobby).
+        exemption-mask: u32,
+        /// Tick at which exemptions automatically expire (0 = none).
+        exemption-until-tick: u64,
+        /// Optional silent melee reach clamp (blocks); 0.0 = vanilla default.
+        silent-reach-clamp: f32,
+        /// Optional damage multiplier for confirmed-cheating silent mitigation (1.0 = normal).
+        silent-damage-scale: f32,
+    }
+
+    /// Specification for a client-only bait entity visible strictly to `viewer`.
+    record decoy-spec {
+        pos: vec3,
+        yaw-deg: f32,
+        pitch-deg: f32,
+        invisible: bool,
+        ttl-ticks: u16,
+    }
+}
+
+interface host {
+    use types.{player-id, net-telemetry, player-policy, decoy-spec};
+
+    get-net-telemetry: func(player: player-id) -> option<net-telemetry>;
+    set-player-policy: func(player: player-id, policy: player-policy);
+    spawn-decoy: func(viewer: player-id, spec: decoy-spec) -> u32;
+    despawn-decoy: func(viewer: player-id, decoy-id: u32);
+    push-replay-marker: func(tick: u32, kind: string, label: string);
+    emit-alert: func(player: player-id, score: f64, summary: string);
+    record-enforcement: func(player: player-id, score: f64, reason: string);
+}
+
+world sentinel-guest {
+    use types.{host-violation, combat-sample, ore-sample, player-id};
+
+    import host;
+
+    export on-host-violation: func(ev: host-violation);
+    export on-combat-batch: func(samples: list<combat-sample>);
+    export on-ore-mined: func(sample: ore-sample);
+    export on-decoy-hit: func(viewer: player-id, decoy-id: u32, tick: u64);
+    export on-player-quit: func(player: player-id);
+}

@@ -1,0 +1,23 @@
+'use strict';
+const H = require('./lib/harness');
+(async () => {
+  const args = H.parseArgs();
+  const rc = H.rconClient(args.host, args.rconPort, args.rconPass);
+  const bot = await H.spawnBot({ host: args.host, port: args.port, username: 'MarkerProbe' });
+  await bot.waitForChunksToLoad();
+  await H.setupPlatform(rc, ['MarkerProbe']);
+  await rc.cmd('tp MarkerProbe 0.5 201 0.5');
+  await H.sleep(1200);
+  const before = Object.keys(bot.entities).length;
+  await rc.cmd('kill @e[type=marker]');
+  await H.sleep(300);
+  await rc.cmd('summon minecraft:marker 8.5 202 8.5');
+  await H.sleep(1500);
+  const names = Object.values(bot.entities).map((e) => e && e.name).filter(Boolean);
+  const markers = names.filter((n) => n === 'marker').length;
+  console.log('PROBE before=' + before + ' after=' + Object.keys(bot.entities).length + ' markers=' + markers);
+  console.log('PROBE sample=' + JSON.stringify(names.slice(-12)));
+  await rc.cmd('kill @e[type=marker]');
+  bot.quit();
+  setTimeout(() => process.exit(0), 300);
+})().catch((e) => { console.error('FAIL', e.stack || e); process.exit(1); });

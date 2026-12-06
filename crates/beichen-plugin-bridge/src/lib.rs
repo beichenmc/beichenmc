@@ -1,0 +1,1687 @@
+//! WASM plugin subsystem (`beichen-plugin-host` wired into the tick
+//! thread). Loads `*.wasm` + `<name>.toml` manifests from
+//! `config.plugins_dir`, routes the manifest-declared commands to the
+//! owning plugin's `on-command`, and dispatches gameplay events through
+//! [`PluginGame`] (see `bridge.rs`).
+//!
+//! Manifest (`<wasm-stem>.toml`, Bukkit `plugin.yml`-style declaration so
+//! plugin commands appear in the client's `commands` packet):
+//!
+//! ```toml
+//! commands = ["reglas", "discord"]            # or: [[command]] name="x"
+//! [[command]] name="team" replaces-builtin = true   # merge into a builtin root (R92)
+//!
+//! [limits]                                    # per-plugin sandbox tuning
+//! memory_mib = 64
+//! call_budget_ms = 25
+//! # fuel_per_call = 2000000   # opt-in CPU bound: turns on engine-wide fuel metering
+//! ```
+//!
+//! Declared names become executable literal roots (with a greedy-args
+//! child) in the command tree; their handlers route to
+//! [`crate::server::Server::game_command`] → `PluginGame::on_command`,
+//! which offers the command to the owning plugin first. A name may keep a leading `/` (`"/set"`, WorldEdit's
+//! `//set`): the root is then that literal, and the client's `//set stone` reaches the guest as `/set`.
+//!
+//! Compiled only with `wasm-plugins` (default on). Without the feature
+//! `Plugins` is a never-constructed ZST and no plugin game is installed.
+
+pub mod anticheat_guest;
+pub mod api;
+mod bridge;
+pub mod ctx;
+pub mod db;
+pub mod event_sink;
+pub mod http_worker;
+pub mod replay_uploader;
+pub(crate) mod udp_worker;
+
+pub use api::gui::team_inventory_sync;
+pub use beichen_plugin_host::{enable_perf_map, set_heap_trim_hook};
+pub use bridge::PluginGame;
+pub use ctx::{PluginState, SidebarState, TeamState};
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+
+use api::player::PermDefault;
+use beichen_plugin_host::{
+    CommandSender, Event, EventKind, Limits, MoveBatchItem, MoveBatchVerdict, PluginHost,
+    SenderKind,
+};
+use beichen_state::hooks::{
+    EventKind as HookKind, EventMask, GameSlot, HostOps, LootInfo, PluginArgKind,
+    PluginCommandPermRule, PluginCommandSpec, PluginManifestArg, PluginManifestSub,
+};
+use beichen_state::profile::{PluginWindow, Profile};
+use ctx::ServerCtx;
+
+pub(crate) type HostPtr = Option<NonNull<dyn HostOps>>;
+
+#[inline]
+pub(crate) fn host_ptr(host: &mut dyn HostOps) -> HostPtr {
+    // SAFETY: `HostPtr` is strictly scoped to a synchronous plugin call window
+    // and cleared on drop/return by `Plugins::windowed` before `host` ends.
+    let ptr: NonNull<dyn HostOps + '_> = NonNull::from(host);
+    let erased: NonNull<dyn HostOps + 'static> = unsafe { std::mem::transmute(ptr) };
+    Some(erased)
+}
+
+/// Dispatch `LootInfo` through the active [`GameHooks`].
+pub fn dispatch_loot_to_guests(server: &mut dyn HostOps, info: &mut LootInfo<'_>) {
+    let mut game = server.take_game_slot();
+    if let Some(g) = game.as_mut() {
+        g.on_loot_with_host(server, info);
+    }
+    let _ = server.swap_game_slot(game);
+}
+
+/// Dispatch a hopper world-item pickup through the active [`GameHooks`].
+pub fn dispatch_hopper_pickup_to_guests(
+    server: &mut dyn HostOps,
+    pos: mc_data::math::BlockPos,
+    stack: &mc_protocol::item::ItemStack,
+) -> bool {
+    let mut game = server.take_game_slot();
+    let allow = match game.as_mut() {
+        Some(g) => g.on_hopper_pickup_with_host(server, pos, stack),
+        None => true,
+    };
+    let _ = server.swap_game_slot(game);
+    allow
+}
+
+/// Ask the active [`GameHooks`] for dynamic command tab-completions.
+pub fn suggest_to_guests(
+    server: &mut dyn HostOps,
+    player: Option<i32>,
+    command: &str,
+) -> Option<Vec<String>> {
+    let mut game = server.take_game_slot();
+    let result = game
+        .as_mut()
+        .and_then(|g| g.suggest_command(server, player, command));
+    let _ = server.swap_game_slot(game);
+    result
+}
+
+/// `doCloseContainer` removes the old menu before a replacement opens. Take its ownership here,
+/// including when a guest call has installed the hostless capture proxy.
+pub fn on_menu_close(server: &mut dyn HostOps, player: i32, menu: &beichen_menu::Menu) {
+    let owner = server.plugin_guis_mut().close(player, menu);
+    let mut game = server.take_game_slot();
+    if let Some(mode) = game.as_mut() {
+        mode.on_menu_close_owned(server, player, menu, owner);
+    }
+    let _ = server.swap_game_slot(game);
+}
+
+/// Load manifest-declared plugins and wrap the current game hooks.
+pub fn install(server: &mut dyn HostOps) {
+    if !server
+        .core()
+        .features
+        .contains(beichen_state::features::Feature::Plugins)
+    {
+        return;
+    }
+    let dir = plugins_dir(&server.core().config);
+    let Some(plugins) = load_plugins(server, &dir) else {
+        return;
+    };
+    server.set_plugin_commands(plugins.declared_commands());
+    if plugins.plugin_count() == 0 {
+        return;
+    }
+    let prev = server.swap_game_slot(GameSlot::new(None));
+    let wrapped = PluginGame::new(prev.into_inner(), plugins);
+    server.set_game_hooks(Box::new(wrapped));
+    tracing::info!("wasm plugins: game mode wrapped (PluginGame)");
+}
+
+/// Plugins dir resolution: `config.plugins_dir` or `<cwd>/plugins`.
+pub fn plugins_dir(config: &beichen_net::config::Config) -> PathBuf {
+    config
+        .plugins_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("plugins"))
+}
+
+/// Discover plugin artifact files in `dir`, preferring precompiled `*.cwasm`
+/// over raw `*.wasm` for the same plugin stem, sorted deterministically.
+pub fn discover_plugin_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut by_stem: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "cwasm" && ext != "wasm" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.to_ascii_lowercase();
+        match by_stem.get(&key) {
+            Some(existing) if existing.extension().and_then(|s| s.to_str()) == Some("cwasm") => {}
+            _ => {
+                by_stem.insert(key, path);
+            }
+        }
+    }
+    by_stem.into_values().collect()
+}
+
+/// Load the plugin subsystem for `dir`. Declared commands are registered via
+/// [`HostOps::register_plugin_command`] so clients see them.
+pub fn load_plugins(server: &mut dyn HostOps, dir: &Path) -> Option<Plugins> {
+    Plugins::load(server, dir)
+}
+
+/// The plugin subsystem owned by [`PluginGame`] (tick thread): the
+/// `PluginHost<ServerCtx>` plus the declared-command table.
+pub struct Plugins {
+    host: Option<PluginHost<ServerCtx>>,
+    declared: HashMap<String, String>,
+    listen_base: EventMask,
+    captured_kinds: std::sync::Arc<[EventKind]>,
+    cached_proxy: Option<GameSlot>,
+    published_listen: Option<(EventMask, u64)>,
+}
+
+const MAX_NESTED_DEPTH: u8 = 4;
+const NESTED_EVENT_BUDGET: usize = 4096;
+
+type CapturedEvent = (u8, Event, Option<beichen_plugin_host::GuiOwner>);
+
+thread_local! {
+    static PENDING: std::cell::RefCell<std::collections::VecDeque<CapturedEvent>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static DELIVERY_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static WINDOW_CAPTURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEPTH_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUDGET_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn capture(event: Event, owner: Option<beichen_plugin_host::GuiOwner>) {
+    let depth = DELIVERY_DEPTH.get() + 1;
+    if depth > MAX_NESTED_DEPTH {
+        if !DEPTH_WARNED.replace(true) {
+            tracing::warn!("plugin event dropped: nested deeper than {MAX_NESTED_DEPTH} (later ones this window are not logged)");
+        }
+        return;
+    }
+    let captured = WINDOW_CAPTURED.get();
+    if captured >= NESTED_EVENT_BUDGET {
+        if !BUDGET_WARNED.replace(true) {
+            tracing::warn!("plugin events dropped: a guest call raised more than {NESTED_EVENT_BUDGET} nested gameplay events (later ones this window are not logged)");
+        }
+        return;
+    }
+    WINDOW_CAPTURED.set(captured + 1);
+    PENDING.with_borrow_mut(|q| q.push_back((depth, event, owner)));
+}
+
+fn start_window() {
+    WINDOW_CAPTURED.set(0);
+    DEPTH_WARNED.set(false);
+    BUDGET_WARNED.set(false);
+}
+
+fn deliver_pending(mut deliver: impl FnMut(Event, Option<beichen_plugin_host::GuiOwner>)) {
+    while let Some((depth, event, owner)) = PENDING.with_borrow_mut(std::collections::VecDeque::pop_front) {
+        DELIVERY_DEPTH.set(depth);
+        deliver(event, owner);
+    }
+    DELIVERY_DEPTH.set(0);
+}
+
+/// Kick off the boot-time plugin precompile on a dedicated thread when the
+/// `compiler` (Cranelift JIT) feature is enabled. In runtime-only AOT builds
+/// (`--features wasm-plugins` without `wasm-jit`), plugins are precompiled
+/// ahead of time into `.cwasm` artifacts so prewarm is a no-op returning `None`.
+#[cfg(feature = "compiler")]
+pub fn spawn_prewarm(
+    config: &beichen_net::config::Config,
+    features: &beichen_state::features::FeatureSet,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !features.contains(beichen_state::features::Feature::Plugins) {
+        return None;
+    }
+    let dir = plugins_dir(config);
+    let files: Vec<PathBuf> = discover_plugin_files(&dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let cache_dir = dir.join(".compiled");
+    match std::thread::Builder::new()
+        .name("plugin-prewarm".into())
+        .spawn(move || {
+            let fuel = files
+                .iter()
+                .any(|f| load_manifest_full(f).limits.fuel_per_call.is_some());
+            for (file, result) in
+                beichen_plugin_host::precompile_files(&cache_dir, &files, fuel)
+            {
+                match result {
+                    Ok(true) => {
+                        tracing::info!("plugin precompiled: {}", file.display())
+                    }
+                    Ok(false) => {
+                        tracing::debug!("plugin cache up-to-date: {}", file.display())
+                    }
+                    Err(e) => tracing::warn!(
+                        "plugin precompile failed {}: {e:#}",
+                        file.display()
+                    ),
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            tracing::warn!("plugin prewarm thread could not be spawned: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "compiler"))]
+pub fn spawn_prewarm(
+    _config: &beichen_net::config::Config,
+    _features: &beichen_state::features::FeatureSet,
+) -> Option<std::thread::JoinHandle<()>> {
+    None
+}
+
+fn listen_of(base: EventMask, host: Option<&PluginHost<ServerCtx>>) -> EventMask {
+    let mut mask = base.with(HookKind::Tick).with(HookKind::Command);
+    if let Some(host) = host {
+        for kind in host.listened_kinds() {
+            for k in bridge::wit_kind_mask(*kind) {
+                mask = mask.with(*k);
+            }
+        }
+    }
+    mask
+}
+
+fn publish_listen(base: EventMask, host: &PluginHost<ServerCtx>, server: HostPtr) {
+    let Some(mut ptr) = server else {
+        return;
+    };
+    let mask = listen_of(base, Some(host));
+    // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
+    unsafe { ptr.as_mut().set_listen_mask(mask) };
+}
+
+impl Plugins {
+    /// Create the host + load every `*.cwasm` (preferred) / `*.wasm` in `dir`.
+    pub fn load(server: &mut dyn HostOps, dir: &Path) -> Option<Self> {
+        let rng_seed = server.core().rng_seed;
+        let files = if dir.is_dir() {
+            discover_plugin_files(dir)
+        } else {
+            tracing::debug!("plugins dir {} missing; plugin host idle", dir.display());
+            Vec::new()
+        };
+        let manifests: Vec<_> = files
+            .into_iter()
+            .map(|f| {
+                let manifest = load_manifest_full(&f);
+                (f, manifest)
+            })
+            .collect();
+        let host_limits = Limits {
+            fuel_per_call: manifests
+                .iter()
+                .find_map(|(_, manifest)| manifest.limits.fuel_per_call),
+            ..Limits::default()
+        };
+        let sp = host_ptr(server);
+        let ctx_dir = dir.to_path_buf();
+        let mut host = match PluginHost::with_limits(
+            move |name| ServerCtx::new(name.to_string(), &ctx_dir, rng_seed),
+            host_limits,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::error!("plugin host init failed: {e:#}; plugins disabled");
+                return None;
+            }
+        };
+        // SAFETY: `sp` is the live `&mut dyn HostOps` argument; no guest runs yet.
+        if let Some(h) = unsafe { sp.unwrap().as_mut().take_plugin_prewarm() } {
+            let _ = h.join();
+        }
+        host.set_cache_dir(Some(dir.join(".compiled")));
+        host.set_vanilla_data_dir(mc_data::resolve_data_dir().ok());
+        let mut declared = HashMap::new();
+        for (
+            file,
+            Manifest {
+                commands,
+                limits,
+                mut trees,
+                replaces,
+                mut literals,
+                env_allow,
+                mut subs,
+                perm_defaults,
+                command_permissions,
+                caps,
+            },
+        ) in manifests
+        {
+            let mut permission_cache = None;
+            let recipe_ids = crate::api::recipes::RecipeIds::default();
+            let loaded = host.load_file_with_limits(&file, limits, |ctx| {
+                ctx.state.recipe_ids = recipe_ids.clone();
+                // SAFETY: `sp` outlives this one synchronous on-enable call.
+                unsafe { ctx.install_server(sp) };
+                ctx.state.env_allow = env_allow;
+                ctx.state.perm_defaults = perm_defaults;
+                if !command_permissions.is_empty() {
+                    permission_cache = Some(ctx.state.perm_cache.clone());
+                }
+                ctx.state.egress_allow = caps.egress_allow;
+                ctx.state.udp_allow = caps.udp_allow;
+                ctx.state.console_commands = caps.console_commands;
+                ctx.state.db_connection = caps.db_connection;
+                ctx.state.perms_writer = caps.perms_writer;
+                ctx.state.world_nbt = caps.world_nbt;
+            });
+            host.for_each_ctx(|c| c.clear_server());
+            // SAFETY: on-enable window is closed; no guest context holds `sp`.
+            let server = unsafe { sp.unwrap().as_mut() };
+            match loaded {
+                Ok(()) => {
+                    let name = file
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    tracing::info!("plugin {name} loaded from {}", file.display());
+                    for (cmd, op) in commands {
+                        if let Some(owner) = declared.get(&cmd) {
+                            tracing::warn!(
+                                "plugin {name}: command /{cmd} is already declared by \
+                                 plugin {owner} — the first plugin keeps it"
+                            );
+                            continue;
+                        }
+                        let builtin = server.has_command_root(&cmd);
+                        let merge = builtin && replaces.iter().any(|r| r == &cmd);
+                        if builtin && !merge {
+                            tracing::warn!(
+                                "plugin {name}: command /{cmd} shadows a builtin — \
+                                 the builtin wins; remove it from the manifest or set \
+                                 replaces-builtin = true to merge into it"
+                            );
+                            continue;
+                        }
+                        let spec = PluginCommandSpec {
+                            name: cmd.clone(),
+                            op,
+                            replaces_builtin: merge,
+                            tree: trees.remove(&cmd).unwrap_or_default(),
+                            literals: literals.remove(&cmd).unwrap_or_default(),
+                            subs: subs.remove(&cmd).unwrap_or_default(),
+                        };
+                        server.register_plugin_command(&spec);
+                        declared.insert(cmd, name.clone());
+                    }
+                    if let Some(cache) = permission_cache {
+                        for (path, rule) in command_permissions {
+                            let root = &path[0];
+                            if declared.get(root) != Some(&name)
+                                || replaces.contains(root)
+                                || !server.set_plugin_command_permission(&path, rule, cache.clone())
+                            {
+                                tracing::warn!(
+                                    "plugin {name}: command permission requires a declared, unmerged path: /{}",
+                                    path.join(" ")
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("plugin load failed {}: {e:#}", file.display());
+                    if let Some(stem) = file.file_stem() {
+                        crate::api::recipes::cleanup_plugin_recipes(
+                            &stem.to_string_lossy(),
+                            &recipe_ids,
+                        );
+                    }
+                }
+            }
+        }
+        beichen_state::trim_allocator();
+        Some(Self {
+            host: Some(host),
+            declared,
+            listen_base: EventMask::EMPTY,
+            captured_kinds: std::sync::Arc::from(Vec::new()),
+            cached_proxy: None,
+            published_listen: None,
+        })
+    }
+
+    pub(crate) fn capture(listened: std::sync::Arc<[EventKind]>) -> Self {
+        Self {
+            host: None,
+            declared: HashMap::new(),
+            listen_base: EventMask::EMPTY,
+            captured_kinds: listened,
+            cached_proxy: None,
+            published_listen: None,
+        }
+    }
+
+    pub(crate) fn is_capture(&self) -> bool {
+        self.host.is_none()
+    }
+
+    pub fn declared_commands(&self) -> Vec<String> {
+        self.declared.keys().cloned().collect()
+    }
+
+    pub fn owner_of(&self, label: &str) -> Option<&str> {
+        self.declared.get(&label.to_lowercase()).map(|s| s.as_str())
+    }
+
+    pub fn is_plugin_command(&self, name: &str) -> bool {
+        self.declared.contains_key(&name.to_lowercase())
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.any_enabled())
+    }
+
+    pub fn plugin_count(&self) -> usize {
+        self.host.as_ref().map_or(0, |h| h.plugins().len())
+    }
+
+    pub fn listen_mask(&self) -> EventMask {
+        listen_of(self.listen_base, self.host.as_ref())
+    }
+
+    pub fn has_enabled_handler(&self, kind: EventKind) -> bool {
+        match &self.host {
+            Some(h) => h.has_enabled_handler(kind),
+            None => self.captured_kinds.contains(&kind),
+        }
+    }
+
+    pub fn supports_tick_batch(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.any_supports_tick_batch())
+    }
+
+    pub fn has_unbatched_handler(&self, kind: EventKind) -> bool {
+        match &self.host {
+            Some(h) => h.has_unbatched_handler(kind),
+            None => self.captured_kinds.contains(&kind),
+        }
+    }
+
+    pub fn guest_enabled(&self, name: &str) -> bool {
+        match &self.host {
+            Some(h) => h.is_enabled(name),
+            None => true,
+        }
+    }
+
+    pub fn channel_listened(&self, channel: &str) -> bool {
+        self.host.as_ref().is_none_or(|h| h.channel_listened(channel))
+    }
+
+    pub fn plugin_files(&self) -> Vec<beichen_plugin_host::PluginInfo> {
+        self.host.as_ref().map_or_else(Vec::new, |h| h.plugins())
+    }
+
+    pub fn set_profiling(&mut self, on: bool) {
+        if let Some(h) = self.host.as_mut() {
+            h.set_profiling(on);
+        }
+    }
+
+    pub fn take_stats(&mut self) -> Vec<(String, beichen_plugin_host::PluginStats)> {
+        self.host.as_mut().map_or_else(Vec::new, |h| h.take_stats())
+    }
+
+    pub fn peek_stats(&self) -> Vec<(String, beichen_plugin_host::PluginStats)> {
+        self.host.as_ref().map_or_else(Vec::new, |h| h.peek_stats())
+    }
+
+    #[inline(always)]
+    fn windowed<R>(
+        &mut self,
+        server: HostPtr,
+        f: impl FnOnce(&mut PluginHost<ServerCtx>) -> R,
+    ) -> R {
+        start_window();
+        let out = self.window_once(server, f);
+        self.deliver_captured(server);
+        out
+    }
+
+    #[inline(always)]
+    fn window_once<R>(
+        &mut self,
+        server: HostPtr,
+        f: impl FnOnce(&mut PluginHost<ServerCtx>) -> R,
+    ) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.window_once_dyn(server, &mut |host| {
+            let f = f.take().expect("window_once callback runs once");
+            out = Some(f(host));
+        });
+        out.expect("window_once callback runs once")
+    }
+
+    #[inline(never)]
+    fn window_once_dyn(
+        &mut self,
+        server: HostPtr,
+        f: &mut dyn FnMut(&mut PluginHost<ServerCtx>),
+    ) {
+        let base = self.listen_base;
+        let cached_proxy_slot = &mut self.cached_proxy;
+        let published_listen = &mut self.published_listen;
+        let host = self
+            .host
+            .as_mut()
+            .expect("guest windows open only on the live host, never on the capture proxy");
+        host.for_each_ctx(|c| unsafe { c.install_server(server) });
+        let shadowed = server.map(|mut ptr| {
+            let listened = host.listened_kinds_shared();
+            let proxy_slot = match cached_proxy_slot.take() {
+                Some(mut slot) => {
+                    if let Some(pg) = slot
+                        .as_deref_mut()
+                        .and_then(|g| g.as_any_mut())
+                        .and_then(|a| a.downcast_mut::<PluginGame>())
+                        && !std::sync::Arc::ptr_eq(&pg.plugins.captured_kinds, &listened)
+                    {
+                        pg.plugins.captured_kinds = listened;
+                    }
+                    slot
+                }
+                None => GameSlot::shadow(Some(PluginGame::capture_proxy(listened))),
+            };
+            unsafe { ptr.as_mut().swap_game_slot(proxy_slot) }
+        });
+        struct Window<'a> {
+            host: &'a mut PluginHost<ServerCtx>,
+            server: HostPtr,
+            shadowed: Option<GameSlot>,
+            cached_proxy: &'a mut Option<GameSlot>,
+        }
+        impl Drop for Window<'_> {
+            fn drop(&mut self) {
+                self.host.for_each_ctx(|c| c.clear_server());
+                if let (Some(prev), Some(mut ptr)) = (self.shadowed.take(), self.server) {
+                    let proxy = unsafe { ptr.as_mut().swap_game_slot(prev) };
+                    *self.cached_proxy = Some(proxy);
+                }
+            }
+        }
+        let guard = Window {
+            host,
+            server,
+            shadowed,
+            cached_proxy: cached_proxy_slot,
+        };
+        f(&mut *guard.host);
+        let trapped = guard.host.take_disabled_plugins();
+        if !trapped.is_empty() {
+            Self::cleanup_trapped_plugins(guard.host, &trapped);
+        }
+        if server.is_some() {
+            let key = (base, guard.host.listen_version());
+            if *published_listen != Some(key) {
+                publish_listen(base, &*guard.host, server);
+                *published_listen = Some(key);
+            }
+        }
+    }
+
+    fn deliver_captured(&mut self, server: HostPtr) {
+        if WINDOW_CAPTURED.get() == 0 {
+            return;
+        }
+        if server.is_none() {
+            PENDING.with_borrow_mut(std::collections::VecDeque::clear);
+            return;
+        }
+        deliver_pending(|event, owner| {
+            let _ = self.window_once(server, |host| {
+                host.dispatch_with_gui(event, owner.as_ref(), |_| {})
+            });
+        });
+    }
+
+    fn cleanup_trapped_plugins(host: &mut PluginHost<ServerCtx>, trapped: &[String]) {
+        let is_trapped = |name: &str| trapped.iter().any(|t| t == name);
+        host.for_each_ctx(|c| {
+            if is_trapped(&c.plugin) {
+                crate::api::recipes::cleanup_plugin_recipes(&c.plugin, &c.state.recipe_ids);
+            }
+        });
+    }
+
+    fn ctxs(&mut self, f: impl FnMut(&mut ServerCtx)) {
+        if let Some(host) = self.host.as_mut() {
+            host.for_each_ctx(f);
+        }
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        server: HostPtr,
+        event: Event,
+        inner: impl FnOnce(&mut Event),
+    ) -> Event {
+        self.dispatch_with_gui(server, event, None, inner)
+    }
+
+    pub(crate) fn dispatch_no_inner(&mut self, server: HostPtr, event: Event) -> Event {
+        if self.host.is_none() {
+            capture(event.clone(), None);
+            return event;
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.dispatch_with_gui(event, None, |_| {}));
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    pub(crate) fn dispatch_with_gui(
+        &mut self,
+        server: HostPtr,
+        event: Event,
+        owner: Option<beichen_plugin_host::GuiOwner>,
+        inner: impl FnOnce(&mut Event),
+    ) -> Event {
+        if self.host.is_none() {
+            capture(event.clone(), owner);
+            return event;
+        }
+        let mut win = PluginWindow::new();
+        let out = self.windowed(server, |host| {
+            host.dispatch_with_gui(event, owner.as_ref(), |e| win.native(|| inner(e)))
+        });
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    /// Dispatch one tick's buffered moves and client-tick-end notifications
+    /// through `beichenmc:tick-batch@0.1.0` in a single crossing per batched guest.
+    pub(crate) fn dispatch_tick_batch(
+        &mut self,
+        server: HostPtr,
+        moves: &[MoveBatchItem],
+        tick_ends: &[String],
+    ) -> Vec<MoveBatchVerdict> {
+        if self.host.is_none() {
+            return Vec::new();
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.dispatch_tick_batch(moves, tick_ends));
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    pub(crate) fn command_to(
+        &mut self,
+        server: HostPtr,
+        plugin: &str,
+        sender: &CommandSender,
+        label: &str,
+        args: &[String],
+    ) -> (bool, String) {
+        if self.host.is_none() {
+            return (false, String::new());
+        }
+        self.ctxs(|c| {
+            if c.plugin.as_ref() == plugin {
+                c.state.console_stack.push(Vec::new());
+            }
+        });
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| {
+            host.dispatch_command_to(plugin, sender, label, args)
+        });
+        unsafe { win.close(profile_ptr(server)) };
+        let mut captured = Vec::new();
+        self.ctxs(|c| {
+            if c.plugin.as_ref() == plugin {
+                captured = c.state.console_stack.pop().unwrap_or_default();
+            }
+        });
+        if out {
+            (true, captured.join("\n"))
+        } else {
+            (false, String::new())
+        }
+    }
+
+    pub(crate) fn tab_complete_to(
+        &mut self,
+        server: HostPtr,
+        plugin: &str,
+        sender: &CommandSender,
+        label: &str,
+        args: &[String],
+    ) -> Vec<String> {
+        if self.host.is_none() {
+            return Vec::new();
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| {
+            host.tab_complete_to(plugin, sender, label, args)
+        });
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    pub(crate) fn run_due_tasks(&mut self, server: HostPtr) {
+        let base = self.listen_base;
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let due = host.take_due_tasks();
+        if due.is_empty() {
+            host.run_tasks(due);
+            if server.is_some() {
+                let key = (base, host.listen_version());
+                if self.published_listen != Some(key) {
+                    publish_listen(base, host, server);
+                    self.published_listen = Some(key);
+                }
+            }
+            return;
+        }
+        let win = PluginWindow::new();
+        self.windowed(server, |host| host.run_tasks(due));
+        unsafe { win.close(profile_ptr(server)) };
+    }
+
+    pub(crate) fn shutdown(&mut self, server: HostPtr) {
+        if self.host.is_none() {
+            return;
+        }
+        self.windowed(server, |host| host.shutdown());
+        self.ctxs(|c| {
+            if let Some(sink) = c.state.events.take() {
+                sink.close();
+            }
+        });
+        self.ctxs(|c| c.state.flush_data());
+    }
+
+    pub fn begin_tick(&mut self) {
+        self.ctxs(|c| c.state.begin_tick());
+        self.ctxs(|c| c.state.tick_persistence());
+    }
+
+    pub fn replay_join(&mut self, server: &mut dyn HostOps, eid: i32) {
+        self.ctxs(|c| api::scoreboard::send_mode_state(server, &c.state, eid));
+    }
+
+    pub fn forget_personal_sidebar(&mut self, player: uuid::Uuid) {
+        self.ctxs(|c| c.state.forget_personal_sidebar(player));
+    }
+}
+
+#[inline]
+unsafe fn profile_ptr(server: HostPtr) -> *mut Profile {
+    match server {
+        None => std::ptr::null_mut(),
+        // SAFETY: caller guarantees `ptr` is live and not mutably aliased here.
+        Some(mut ptr) => unsafe { ptr.as_mut().tick_profile_mut() as *mut Profile },
+    }
+}
+
+pub type ManifestArg = PluginManifestArg;
+pub type ManifestSub = PluginManifestSub;
+
+fn collect_subs(
+    entry: &toml::Table,
+    label: &str,
+    manifest: &std::path::Path,
+    subs: &mut HashMap<String, Vec<ManifestSub>>,
+) {
+    let Some(raw) = entry.get("sub") else {
+        return;
+    };
+    let Some(entries) = raw.as_array() else {
+        tracing::warn!(
+            "plugin manifest {}: command {label:?} sub must be an array",
+            manifest.display()
+        );
+        return;
+    };
+    let root = label.trim().to_lowercase();
+    for raw in entries {
+        let Some(entry) = raw.as_table() else {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} sub entry must be a table",
+                manifest.display()
+            );
+            continue;
+        };
+        let Some(path) = entry.get("path").and_then(toml::Value::as_str) else {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} sub entry has no string path",
+                manifest.display()
+            );
+            continue;
+        };
+        let path: Vec<String> = path.split_whitespace().map(str::to_string).collect();
+        if path.is_empty()
+            || path.iter().any(|word| {
+                !word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+        {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} sub entry has an invalid path",
+                manifest.display()
+            );
+            continue;
+        }
+        let executable = match entry.get("exec") {
+            None => true,
+            Some(toml::Value::Boolean(value)) => *value,
+            Some(_) => {
+                tracing::warn!(
+                    "plugin manifest {}: command {label:?} sub exec must be a boolean",
+                    manifest.display()
+                );
+                continue;
+            }
+        };
+        if let Some(raw) = entry.get("args") {
+            let valid = raw.as_array().is_some_and(|args| {
+                args.iter().all(|arg| {
+                    arg.as_table().is_some()
+                        && arg
+                            .get("name")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        && arg.get("type").and_then(toml::Value::as_str).is_some()
+                        && arg.get("exec").is_none_or(|v| v.as_bool().is_some())
+                })
+            });
+            if !valid {
+                tracing::warn!(
+                    "plugin manifest {}: command {label:?} sub args must be typed argument tables",
+                    manifest.display()
+                );
+                continue;
+            }
+        }
+        let args = parse_manifest_args(entry, label, manifest);
+        if entry
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|raw| raw.len() != args.len())
+        {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} skipping sub entry with invalid arguments",
+                manifest.display()
+            );
+            continue;
+        }
+        subs.entry(root.clone()).or_default().push(ManifestSub {
+            path,
+            executable,
+            args,
+        });
+    }
+}
+
+/// Parse a manifest's typed argument list for one command.
+///
+/// `type` accepts the Brigadier argument names the port already models
+/// (`crates/server/src/command/mod.rs` `ArgumentKind`): `word`, `greedy`,
+/// `message`, `integer`, `integer_range` (with `min`/`max`), `float_range`
+/// (`min`/`max`), `double_range`, `bool`, `player`, `entity` (with `single`/
+/// `players_only`), `vec3`, `block_pos`, `rotation`, `item`, `particle`,
+/// `gamemode`, `dimension`, `time`, `resource` (with `registry`).
+///
+/// An unknown `type` is a manifest error: the argument is dropped and the
+/// command root warns, rather than silently degrading to `word` (which would
+/// send the client a tree it then parses differently from the server).
+fn parse_manifest_args(
+    entry: &toml::Table,
+    label: &str,
+    manifest: &std::path::Path,
+) -> Vec<ManifestArg> {
+    use PluginArgKind as ArgumentKind;
+    let Some(arr) = entry.get("args").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, a) in arr.iter().enumerate() {
+        let Some(name) = a.get("name").and_then(|n| n.as_str()) else {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} arg {i} has no name",
+                manifest.display()
+            );
+            continue;
+        };
+        let ty = a.get("type").and_then(|t| t.as_str()).unwrap_or("word");
+        let int = |k: &str| a.get(k).and_then(|v| v.as_integer()).map(|v| v as i32);
+        let flt = |k: &str| a.get(k).and_then(|v| v.as_float()).map(|v| v as f32);
+        let boolean = |k: &str| a.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let kind = match ty {
+            "word" | "string" => ArgumentKind::Word,
+            "greedy" | "greedy_string" => ArgumentKind::Greedy,
+            "phrase" => ArgumentKind::Phrase,
+            "message" => ArgumentKind::Message,
+            "integer" | "int" => ArgumentKind::Integer,
+            "integer_range" | "int_range" => ArgumentKind::IntegerRange {
+                min: int("min"),
+                max: int("max"),
+            },
+            "float_range" | "double_range" | "bounded_float" | "float" => {
+                ArgumentKind::FloatBounded {
+                    min: flt("min").unwrap_or(f32::MIN),
+                    max: flt("max").unwrap_or(f32::MAX),
+                }
+            }
+            "bool" | "boolean" => ArgumentKind::Bool,
+            "player" | "players" => ArgumentKind::Player,
+            "entity" | "entities" => ArgumentKind::Entity {
+                single: boolean("single"),
+                players_only: boolean("players_only"),
+            },
+            "vec3" => ArgumentKind::Vec3,
+            "block_pos" | "blockpos" => ArgumentKind::BlockPos,
+            "rotation" => ArgumentKind::Rotation,
+            "item" | "item_stack" => ArgumentKind::Item,
+            "particle" => ArgumentKind::Particle,
+            "gamemode" => ArgumentKind::Gamemode,
+            "dimension" => ArgumentKind::Dimension,
+            "time" => ArgumentKind::Time {
+                min: int("min").unwrap_or(0),
+            },
+            "resource" => {
+                let Some(registry) = a.get("registry").and_then(|r| r.as_str()) else {
+                    tracing::warn!(
+                        "plugin manifest {}: command {label:?} arg {name:?} type resource needs a registry",
+                        manifest.display()
+                    );
+                    continue;
+                };
+                ArgumentKind::Resource {
+                    registry: registry.to_string(),
+                }
+            }
+            other => {
+                tracing::warn!(
+                    "plugin manifest {}: command {label:?} arg {name:?} has unknown type {other:?}",
+                    manifest.display()
+                );
+                continue;
+            }
+        };
+        out.push(ManifestArg {
+            name: name.to_string(),
+            kind,
+            executable: a.get("exec").and_then(|e| e.as_bool()).unwrap_or(false),
+        });
+    }
+    out
+}
+
+#[derive(Default)]
+struct Manifest {
+    commands: Vec<(String, u8)>,
+    limits: Limits,
+    trees: HashMap<String, Vec<ManifestArg>>,
+    replaces: Vec<String>,
+    literals: HashMap<String, Vec<String>>,
+    env_allow: Vec<String>,
+    subs: HashMap<String, Vec<ManifestSub>>,
+    perm_defaults: HashMap<String, PermDefault>,
+    command_permissions: Vec<(Vec<String>, PluginCommandPermRule)>,
+    caps: ManifestCaps,
+}
+
+fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
+    let manifest = wasm_file.with_extension("toml");
+    let mut trees: std::collections::HashMap<String, Vec<ManifestArg>> =
+        std::collections::HashMap::new();
+    let mut subs: HashMap<String, Vec<ManifestSub>> = HashMap::new();
+    let mut perm_defaults: HashMap<String, PermDefault> = HashMap::new();
+    let mut names: Vec<(String, u8)> = Vec::new();
+    // Roots declared with `replaces-builtin = true` (R92): the plugin's
+    // executable form is merged into the builtin root instead of skipped.
+    let mut replaces: Vec<String> = Vec::new();
+    // `literals = ["leave"]` on a merged root — the words the
+    // plugin owns under a builtin root. They take over the builtin literal of
+    // the same name (Bukkit's plugin registration owns the whole root; the port
+    // keeps the sibling builtin children and lets these win).
+    let mut literals: HashMap<String, Vec<String>> = HashMap::new();
+    let mut limits = Limits::default();
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return Manifest::default();
+    };
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        tracing::warn!("plugin manifest {}: invalid TOML", manifest.display());
+        return Manifest::default();
+    };
+    // `replaces-builtin` on one command entry: only a boolean `true` merges
+    // the root into the builtin; any other value type warns and is ignored,
+    // so a typo cannot silently claim a builtin root.
+    let replace = |entry: &toml::Table, label: &str, replaces: &mut Vec<String>| match entry
+        .get("replaces-builtin")
+    {
+        Some(toml::Value::Boolean(true)) => {
+            let name = label.trim().to_lowercase();
+            if !replaces.iter().any(|r| r == &name) {
+                replaces.push(name);
+            }
+        }
+        Some(toml::Value::Boolean(false)) | None => {}
+        Some(other) => tracing::warn!(
+            "plugin manifest {}: command {label:?} replaces-builtin must be a boolean, got {}",
+            manifest.display(),
+            other.type_str()
+        ),
+    };
+    // `literals = ["leave", …]` on one command entry — the
+    // literal words the plugin owns under that root. A merged root keeps its
+    // builtin children; these names are re-pointed at the plugin's handler.
+    let collect_literals =
+        |entry: &toml::Table, label: &str, out: &mut HashMap<String, Vec<String>>| {
+            let Some(arr) = entry.get("literals").and_then(|v| v.as_array()) else {
+                return;
+            };
+            let root = label.trim().to_lowercase();
+            let words = out.entry(root).or_default();
+            for v in arr {
+                let Some(word) = v.as_str() else {
+                    tracing::warn!(
+                        "plugin manifest {}: command {label:?} literals entry must be a string",
+                        manifest.display()
+                    );
+                    continue;
+                };
+                let word = word.trim().trim_start_matches('/').to_lowercase();
+                if !word.is_empty() && !words.iter().any(|w| w == &word) {
+                    words.push(word);
+                }
+            }
+        };
+    let mut push = |s: &str, op: u8| {
+        let s = s.trim().to_lowercase();
+        // A leading `/` is part of the name (`/set`, WorldEdit's `//set`); the body must be a plain name.
+        let body = s.strip_prefix('/').unwrap_or(&s);
+        if !body.is_empty()
+            && body
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            names.push((s, op));
+        } else {
+            tracing::warn!(
+                "plugin manifest {}: bad command name {s:?}",
+                manifest.display()
+            );
+        }
+    };
+    // commands = ["a", "b"]
+    if let Some(arr) = doc.get("commands").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                push(s, 0);
+            }
+        }
+    }
+    // [commands.<name>] replaces-builtin = true / op = N / args = [...]
+    if let Some(t) = doc.get("commands").and_then(|v| v.as_table()) {
+        for (name, raw) in t {
+            let Some(entry) = raw.as_table() else {
+                tracing::warn!(
+                    "plugin manifest {}: [commands.{name}] must be a table",
+                    manifest.display()
+                );
+                continue;
+            };
+            replace(entry, name, &mut replaces);
+            collect_literals(entry, name, &mut literals);
+            collect_subs(entry, name, &manifest, &mut subs);
+            let op = manifest_op(raw, name, &manifest);
+            let tree = parse_manifest_args(entry, name, &manifest);
+            if !tree.is_empty() {
+                trees.insert(name.trim().to_lowercase(), tree);
+            }
+            push(name, op);
+        }
+    }
+    // [[command]] name = "a" op = N / [[commands]] name = "a"
+    for key in ["command", "commands"] {
+        if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.get("name").and_then(|n| n.as_str()) {
+                    let op = manifest_op(v, s, &manifest);
+                    if let Some(t) = v.as_table() {
+                        replace(t, s, &mut replaces);
+                        collect_literals(t, s, &mut literals);
+                    }
+                    let tree = v
+                        .as_table()
+                        .map(|t| parse_manifest_args(t, s, &manifest))
+                        .unwrap_or_default();
+                    if !tree.is_empty() {
+                        trees.insert(s.trim().to_lowercase(), tree);
+                    }
+                    if let Some(t) = v.as_table() {
+                        collect_subs(t, s, &manifest, &mut subs);
+                    }
+                    push(s, op);
+                }
+            }
+        }
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.dedup_by(|a, b| a.0 == b.0);
+    // [limits] memory_mib / fuel_per_call / call_budget_ms
+    if let Some(t) = doc.get("limits").and_then(|v| v.as_table()) {
+        limits = Limits::from_manifest(
+            t.get("memory_mib")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u32),
+            t.get("fuel_per_call")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u64),
+            t.get("call_budget_ms")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u64),
+        );
+    }
+    // `[env] allow = ["NAME", …]` — the environment variable names
+    // `server.env-var` answers for this plugin (absent → none allowed).
+    // Non-string entries warn and are skipped; a duplicate is kept once.
+    let mut env_allow: Vec<String> = Vec::new();
+    if let Some(t) = doc.get("env").and_then(|v| v.as_table()) {
+        match t.get("allow") {
+            Some(toml::Value::Array(arr)) => {
+                for v in arr {
+                    let Some(name) = v.as_str() else {
+                        tracing::warn!(
+                            "plugin manifest {}: [env] allow entries must be strings",
+                            manifest.display()
+                        );
+                        continue;
+                    };
+                    let name = name.trim();
+                    if !name.is_empty() && !env_allow.iter().any(|n| n == name) {
+                        env_allow.push(name.to_string());
+                    }
+                }
+            }
+            Some(other) => tracing::warn!(
+                "plugin manifest {}: [env] allow must be a string array, got {}",
+                manifest.display(),
+                other.type_str()
+            ),
+            None => {}
+        }
+    }
+    // `[permissions]` — node → default (`"true"` | `"false"` | `"op"`), the
+    // verdict `has-permission` applies when LuckPerms and the cache give
+    // none. An unknown string warns and is treated as absent.
+    if let Some(t) = doc.get("permissions").and_then(|v| v.as_table()) {
+        for (node, raw) in t {
+            let Some(s) = raw.as_str() else {
+                tracing::warn!(
+                    "plugin manifest {}: [permissions] {node:?} must be a string, got {}",
+                    manifest.display(),
+                    raw.type_str()
+                );
+                continue;
+            };
+            let default = match s.trim() {
+                "true" => PermDefault::True,
+                "false" => PermDefault::False,
+                "op" => PermDefault::Op,
+                other => {
+                    tracing::warn!(
+                        "plugin manifest {}: [permissions] {node:?} unknown default \
+                         {other:?} (expected \"true\" | \"false\" | \"op\")",
+                        manifest.display()
+                    );
+                    continue;
+                }
+            };
+            perm_defaults.insert(node.trim().to_lowercase(), default);
+        }
+    }
+    // `[egress] allow-hosts = ["10.0.0.4", "192.168.1.0/24", "host.example"]`:
+    // destinations the private-address egress check re-admits for this plugin
+    // (S13). Entries are validated where the worker parses them; a non-string
+    // entry warns and is skipped.
+    let mut caps = ManifestCaps::default();
+    if let Some(arr) = doc
+        .get("egress")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("allow-hosts"))
+        .and_then(|v| v.as_array())
+    {
+        for v in arr {
+            match v.as_str() {
+                Some(s) if !s.trim().is_empty() => caps.egress_allow.push(s.trim().to_string()),
+                _ => tracing::warn!(
+                    "plugin manifest {}: [egress] allow-hosts entries must be non-empty strings",
+                    manifest.display()
+                ),
+            }
+        }
+    }
+    // `[egress] allow-udp-bind = ["0.0.0.0:25567", "127.0.0.1:*"]`:
+    // UDP bind addresses/ports permitted for `beichenmc:udp@0.1.0` (default refused).
+    if let Some(arr) = doc
+        .get("egress")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("allow-udp-bind"))
+        .and_then(|v| v.as_array())
+    {
+        for v in arr {
+            match v.as_str() {
+                Some(s) if !s.trim().is_empty() => caps.udp_allow.push(s.trim().to_string()),
+                _ => tracing::warn!(
+                    "plugin manifest {}: [egress] allow-udp-bind entries must be non-empty strings",
+                    manifest.display()
+                ),
+            }
+        }
+    }
+    // `[world-nbt] allow = true`: grants `beichenmc:world-nbt@0.1.0` (default refused).
+    match doc
+        .get("world-nbt")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("allow"))
+    {
+        Some(toml::Value::Boolean(granted)) => caps.world_nbt = *granted,
+        Some(other) => tracing::warn!(
+            "plugin manifest {}: [world-nbt] allow must be a boolean, got {}",
+            manifest.display(),
+            other.type_str()
+        ),
+        None => {}
+    }
+    // `[server] allow-console-commands = true` (S15): grants
+    // `server.run-command-as-console`. Absent or false → the call is refused,
+    // so a new guest gets no op-level console access by default.
+    match doc
+        .get("server")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("allow-console-commands"))
+    {
+        Some(toml::Value::Boolean(granted)) => caps.console_commands = *granted,
+        Some(other) => tracing::warn!(
+            "plugin manifest {}: [server] allow-console-commands must be a boolean, got {}",
+            manifest.display(),
+            other.type_str()
+        ),
+        None => {}
+    }
+    // `[db] allow = true` + `connection = "<name>"`: the one database connection `db.query` may use.
+    // Absent or `allow = false` refuses every query.
+    if let Some(db) = doc.get("db").and_then(|v| v.as_table()) {
+        match db.get("allow") {
+            Some(toml::Value::Boolean(true)) => match db.get("connection").and_then(|v| v.as_str()) {
+                Some(name) if !name.trim().is_empty() => caps.db_connection = Some(name.trim().to_string()),
+                _ => tracing::warn!(
+                    "plugin manifest {}: [db] allow = true needs connection = \"<name>\"",
+                    manifest.display()
+                ),
+            },
+            Some(toml::Value::Boolean(false)) | None => {}
+            Some(other) => tracing::warn!(
+                "plugin manifest {}: [db] allow must be a boolean, got {}",
+                manifest.display(),
+                other.type_str()
+            ),
+        }
+    }
+    // `[server] allow-permission-snapshots = true`: the plugin may publish permission snapshots through
+    // `perms.set-player-perms` (the LuckPerms guest). Absent or false refuses the call.
+    match doc.get("server").and_then(|v| v.as_table()).and_then(|t| t.get("allow-permission-snapshots")) {
+        Some(toml::Value::Boolean(granted)) => caps.perms_writer = *granted,
+        Some(other) => tracing::warn!(
+            "plugin manifest {}: [server] allow-permission-snapshots must be a boolean, got {}",
+            manifest.display(),
+            other.type_str()
+        ),
+        None => {}
+    }
+    let command_permissions = parse_command_permissions(&doc, &manifest, &perm_defaults);
+    Manifest {
+        commands: names,
+        limits,
+        trees,
+        replaces,
+        literals,
+        env_allow,
+        subs,
+        perm_defaults,
+        caps,
+        command_permissions,
+    }
+}
+
+/// Resolve a manifest's command permission nodes once when the guest loads.
+fn parse_command_permissions(
+    doc: &toml::Table,
+    manifest: &std::path::Path,
+    defaults: &HashMap<String, PermDefault>,
+) -> Vec<(Vec<String>, PluginCommandPermRule)> {
+    fn node(value: &toml::Value) -> Option<String> {
+        let name = value.as_str()?.trim();
+        (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_ascii_lowercase())
+    }
+
+    let Some(raw) = doc.get("command-permissions") else { return Vec::new() };
+    let Some(table) = raw.as_table() else {
+        tracing::warn!("plugin manifest {}: [command-permissions] must be a table", manifest.display());
+        return Vec::new();
+    };
+    let op = match doc.get("command-permission-op") {
+        None => 1,
+        Some(value) => match value.as_integer() {
+            Some(level @ 1..=4) => level as u8,
+            _ => {
+                tracing::warn!("plugin manifest {}: command-permission-op must be in 1..=4", manifest.display());
+                1
+            }
+        },
+    };
+    table.iter().filter_map(|(path, value)| {
+        let words: Vec<_> = path.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let rule = match value {
+            toml::Value::Array(values) => values.iter().map(node).collect::<Option<Vec<_>>>().map(|nodes| (nodes, None)),
+            toml::Value::Table(entry) => entry.get("node").and_then(node).zip(entry.get("parent").and_then(node))
+                .map(|(node, parent)| (vec![node], Some(parent))),
+            value => node(value).map(|node| (vec![node], None)),
+        };
+        let Some((nodes, parent)) = rule.filter(|(nodes, _)| !nodes.is_empty() && !words.is_empty()) else {
+            tracing::warn!(
+                "plugin manifest {}: invalid command permission for {path:?}",
+                manifest.display()
+            );
+            return None;
+        };
+        let nodes = nodes.into_iter().map(|node| {
+            let default = defaults.get(&node).copied();
+            (node, default)
+        }).collect();
+        Some((words, PluginCommandPermRule { nodes, parent, op }))
+    }).collect()
+}
+
+/// What a manifest grants beyond commands and limits (S13/S15).
+#[derive(Default)]
+struct ManifestCaps {
+    egress_allow: Vec<String>,
+    udp_allow: Vec<String>,
+    console_commands: bool,
+    db_connection: Option<String>,
+    perms_writer: bool,
+    world_nbt: bool,
+}
+
+/// The `op` key of one command entry: 0..=4, clamped with a warning.
+fn manifest_op(entry: &toml::Value, label: &str, manifest: &std::path::Path) -> u8 {
+    match entry.get("op").and_then(|o| o.as_integer()) {
+        Some(o) if (0..=4).contains(&o) => o as u8,
+        Some(o) => {
+            tracing::warn!(
+                "plugin manifest {}: command {label:?} op {o} out of range 0..=4",
+                manifest.display()
+            );
+            o.clamp(0, 4) as u8
+        }
+        None => 0,
+    }
+}
+
+/// `CommandSender` for a player command dispatch.
+pub fn player_sender(eid: Option<i32>, server: &dyn HostOps) -> CommandSender {
+    match eid.and_then(|e| server.players().players.get(&e)) {
+        Some(p) => CommandSender {
+            kind: SenderKind::Player,
+            player: Some(p.identity.uuid.to_string()),
+            name: p.identity.name.clone(),
+        },
+        None => console_sender(),
+    }
+}
+
+/// `CommandSender` for console/RCON dispatch.
+pub fn console_sender() -> CommandSender {
+    CommandSender {
+        kind: SenderKind::Console,
+        player: None,
+        name: "CONSOLE".into(),
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    fn subs(text: &str) -> Vec<ManifestSub> {
+        let entry = text.parse::<toml::Table>().unwrap();
+        let mut trees = HashMap::new();
+        collect_subs(
+            &entry,
+            "/Arena",
+            std::path::Path::new("arena.toml"),
+            &mut trees,
+        );
+        trees.remove("/arena").unwrap_or_default()
+    }
+
+    #[test]
+    fn literal_paths_keep_execution_and_typed_tail_shapes() {
+        let entries = subs(
+            r#"
+            sub = [
+                { path = "lobby spawn" },
+                { path = "restore", args = [{ name = "id", type = "word" }] },
+                { path = "header", exec = false, args = [{ name = "text", type = "greedy" }] },
+                { path = "loot", exec = false, args = [{ name = "table", type = "phrase" }, { name = "rolls", type = "integer_range", min = 1, max = 64 }] },
+            ]
+        "#,
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].path, ["lobby", "spawn"]);
+        assert!(entries[0].executable);
+        assert!(entries[0].args.is_empty());
+        assert!(entries[1].executable);
+        assert!(matches!(entries[1].args[0].kind, PluginArgKind::Word));
+        assert!(!entries[2].executable);
+        assert!(matches!(entries[2].args[0].kind, PluginArgKind::Greedy));
+        assert!(matches!(entries[3].args[0].kind, PluginArgKind::Phrase));
+        assert!(matches!(
+            entries[3].args[1].kind,
+            PluginArgKind::IntegerRange {
+                min: Some(1),
+                max: Some(64)
+            }
+        ));
+    }
+
+    #[test]
+    fn malformed_sub_entries_are_skipped_without_losing_siblings() {
+        let entries = subs(
+            r#"
+            sub = [
+                "not a table",
+                {},
+                { path = "" },
+                { path = "bad/path" },
+                { path = "bad", exec = "false" },
+                { path = "bad", args = "word" },
+                { path = "bad", args = [{ type = "word" }] },
+                { path = "bad", args = [{ name = "value", type = "unknown" }] },
+                { path = "good" },
+            ]
+        "#,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, ["good"]);
+        assert!(subs("sub = false").is_empty());
+        assert!(subs("").is_empty());
+    }
+
+    #[test]
+    fn discover_plugin_files_prefers_cwasm_over_wasm_by_stem() {
+        let dir = std::env::temp_dir().join(format!("beichen-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.wasm"), b"w").unwrap();
+        std::fs::write(dir.join("alpha.cwasm"), b"c").unwrap();
+        std::fs::write(dir.join("beta.wasm"), b"w").unwrap();
+        std::fs::write(dir.join("gamma.cwasm"), b"c").unwrap();
+        std::fs::write(dir.join("alpha.toml"), b"").unwrap();
+        std::fs::write(dir.join("manifest.txt"), b"").unwrap();
+
+        let files = discover_plugin_files(&dir);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["alpha.cwasm", "beta.wasm", "gamma.cwasm"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use beichen_plugin_host::bindings::beichenmc::plugin::events as ev;
+
+    fn tick_end(n: usize) -> Event {
+        Event::ClientTickEnd(ev::ClientTickEndEvent { player: format!("p{n}") })
+    }
+
+    fn drain() -> Vec<CapturedEvent> {
+        PENDING.with_borrow_mut(|q| q.drain(..).collect())
+    }
+
+    /// The capture proxy answers for the kinds its window's live host listened to. An event no guest listens to is not
+    /// captured, so it cannot take a slot from the events a guest does listen to.
+    #[test]
+    fn the_capture_proxy_answers_only_for_the_kinds_its_host_listened_to() {
+        let proxy = Plugins::capture(std::sync::Arc::from(vec![EventKind::PlayerJoin]));
+        assert!(proxy.has_enabled_handler(EventKind::PlayerJoin));
+        assert!(!proxy.has_enabled_handler(EventKind::ClientTickEnd));
+    }
+
+    /// A guest call whose side effects raise more than 256 listened events (a 50-player scatter, a clear of every
+    /// inventory) delivers all of them, in capture order. The queue used to drop the 257th with "256 nested events
+    /// already pending".
+    #[test]
+    fn nested_events_are_all_queued_in_order_past_the_old_256_cap() {
+        drain();
+        start_window();
+        for n in 0..1000 {
+            capture(tick_end(n), None);
+        }
+        let got = drain();
+        assert_eq!(got.len(), 1000);
+        for (i, (depth, event, _)) in got.iter().enumerate() {
+            assert_eq!(*depth, 1);
+            assert!(matches!(event, Event::ClientTickEnd(e) if e.player == format!("p{i}")));
+        }
+    }
+
+    /// The nesting depth is still the loop guard: an event captured one step past it is dropped.
+    #[test]
+    fn events_past_the_nesting_depth_are_dropped() {
+        drain();
+        DELIVERY_DEPTH.set(MAX_NESTED_DEPTH);
+        capture(tick_end(0), None);
+        DELIVERY_DEPTH.set(0);
+        assert!(drain().is_empty());
+    }
+
+    /// A 50-player burst (one event per player, each a single step deeper than the window) is below the budget: every event is
+    /// delivered, in capture order, and no limit is hit.
+    #[test]
+    fn a_fifty_player_burst_is_delivered_whole_and_in_order() {
+        drain();
+        start_window();
+        for n in 0..50 {
+            capture(tick_end(n), None);
+        }
+        let mut seen = Vec::new();
+        deliver_pending(|event, _| seen.push(event));
+        assert_eq!(seen.len(), 50);
+        for (i, event) in seen.iter().enumerate() {
+            assert!(matches!(event, Event::ClientTickEnd(e) if e.player == format!("p{i}")));
+        }
+        assert!(!BUDGET_WARNED.get(), "a burst below the budget logs no limit");
+    }
+
+    /// A handler that raises 50 events on each delivery (a teleport of 50 players on each teleport) would deliver 50^depth events.
+    /// The window's budget stops it at exactly the budget, drops the rest, and logs its WARN once.
+    #[test]
+    fn an_exponential_fan_out_stops_at_the_window_budget_with_one_warning() {
+        drain();
+        start_window();
+        capture(tick_end(0), None);
+        let mut delivered = 0usize;
+        deliver_pending(|_, _| {
+            delivered += 1;
+            for n in 0..50 {
+                capture(tick_end(n), None);
+            }
+        });
+        assert_eq!(delivered, NESTED_EVENT_BUDGET, "delivery stops at the budget");
+        assert!(BUDGET_WARNED.get(), "the budget WARN is armed for this window");
+        assert!(drain().is_empty(), "nothing is left queued");
+
+        // A second flood in the same window is dropped without another WARN: the flag was already set.
+        capture(tick_end(0), None);
+        assert!(drain().is_empty(), "the window stays over budget");
+
+        // The next outer window starts with a fresh budget.
+        start_window();
+        capture(tick_end(1), None);
+        assert_eq!(drain().len(), 1, "a new window captures again");
+    }
+
+    /// The depth-limit WARN is throttled the same way: the first dropped event arms it, the rest of the window does not re-log.
+    #[test]
+    fn the_depth_limit_warning_is_once_per_window() {
+        drain();
+        start_window();
+        DELIVERY_DEPTH.set(MAX_NESTED_DEPTH);
+        capture(tick_end(0), None);
+        assert!(DEPTH_WARNED.get(), "the first drop arms the depth WARN");
+        capture(tick_end(1), None);
+        capture(tick_end(2), None);
+        DELIVERY_DEPTH.set(0);
+        assert!(drain().is_empty());
+    }
+}

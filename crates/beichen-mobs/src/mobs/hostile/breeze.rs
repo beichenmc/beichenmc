@@ -1,0 +1,328 @@
+//! Breeze — `Breeze`.
+//!
+//! Family-module pattern: see the module docs in `mobs/mod.rs`.
+//!
+//! Vanilla drives the breeze with a brain (`BreezeAi`: `Shoot`, `LongJump`,
+//! `Slide`); the port keeps the shoot cycle and documents the rest:
+//! - `Shoot` (`Shoot`): attack range 16 blocks (`ATTACK_RANGE_MAX_SQRT`
+//!   256), a 15-tick initial delay + 1 + 4 recover, `PROJECTILE_MOVEMENT_SCALE`
+//!   0.7 and a 10-tick `BREEZE_SHOOT_COOLDOWN`.
+//! - `LongJump`/`Slide` (`LongJump`, `Slide`): [`super::breeze_jump`],
+//!   run after the shoot cycle. Documented gaps: the `Shoot` gate on
+//!   `BREEZE_SHOOT` (`Shoot`) is not applied, because the IDLE
+//!   `SlideToTargetSink` and `ShootWhenStuck` that set that memory are not
+//!   ported, and enabling the gate alone would stop the breeze shooting at all.
+//!   IDLE's `RunOne`/`RandomStroll` are not ported.
+//! - `Breeze.deflection` (`Breeze`) and `PROJECTILE_DEFLECTION`
+//!   (`Breeze`): a breeze turns arrows, tridents, fireballs, throwables, shulker
+//!   bullets, llama spit and firework rockets around through `deflect_entity_hit`, called from
+//!   each projectile's hit path (`gameplay::entities`, `mobs::fireball`, `mobs::shulker`). Wind
+//!   charges are never turned around (`Breeze`).
+//!
+//! Perf: the per-tick target search scans `server.players` only (`O(P)`), the
+//! same bound as the warden's hearing scan.
+
+use mc_ai::goals::{LookAtPlayerGoal, RandomLookAroundGoal};
+use mc_data::math::Vec3;
+
+use beichen_player::entity::living::MobData;
+use beichen_player::entity::store::{EntData, ThrowableKind};
+use crate::entities::{broadcast_sound, deflect_reverse};
+use beichen_state::level::LevelId;
+use beichen_state::misc_state::SoundSource;
+
+/// `Shoot.ATTACK_RANGE_MAX_SQRT` (`Shoot`) — squared.
+const ATTACK_RANGE_SQR: f64 = 256.0;
+/// `Shoot.SHOOT_INITIAL_DELAY_TICKS` + `SHOOT_RECOVER_DELAY_TICKS`
+/// (`Shoot`).
+const CHARGE_TICKS: i32 = 16;
+/// `Shoot.SHOOT_COOLDOWN_TICKS` (`Shoot`).
+const SHOOT_COOLDOWN: i32 = 10;
+/// `Shoot.PROJECTILE_MOVEMENT_SCALE` (`Shoot`).
+const PROJECTILE_MOVEMENT_SCALE: f64 = 0.7;
+
+/// `Breeze.deflection` (`Breeze`): the breeze turns a projectile around when it is in
+/// `#minecraft:deflects_projectiles` (`EntityTypeTags.DEFLECTS_PROJECTILES`; the tag holds only the
+/// breeze, `tags.json` `[17]`). Wind charges are never turned around.
+pub fn deflects_projectile(server: &beichen_state::ServerState, breeze: i32, projectile: i32) -> bool {
+    let Some(e) = server.entity_of(breeze) else { return false };
+    let is_deflector = matches!(&e.data, EntData::Mob(m) if m.type_name() == "minecraft:breeze")
+        && mc_data::entity::EntityType::from_name(e.kind.type_name()).is_some_and(|ty| {
+            mc_data::tags::contains("minecraft:entity_type", "minecraft:deflects_projectiles", ty.0)
+        });
+    let wind_charge = matches!(
+        server.entity_of(projectile).map(|p| &p.data),
+        Some(EntData::Throwable {
+            kind: ThrowableKind::WindCharge | ThrowableKind::BreezeWindCharge,
+            ..
+        })
+    );
+    is_deflector && !wind_charge
+}
+
+/// `Breeze.PROJECTILE_DEFLECTION` (`Breeze`) through `Projectile.hitTargetOrDeflectSelf`
+/// (`Projectile`). Unless `breeze` already deflected `projectile` (`lastDeflectedBy`,
+/// `Projectile`), play `BREEZE_DEFLECT` from the breeze (source `getSoundSource()`,
+/// HOSTILE for a monster, `Monster`), then `ProjectileDeflection.REVERSE` with power 1
+/// (`ProjectileDeflection`), then `onDeflection(byAttack = false)` (fireballs halve their
+/// push, `AbstractHurtingProjectile`), then resend the projectile (`needsSync`). The
+/// breeze never hurts the projectile's target: the caller stops the hit either way.
+pub fn deflect_projectile(server: &mut beichen_state::ServerState, breeze: i32, projectile: i32) {
+    let Some(last) = server.entity_of(projectile).map(|e| e.last_deflected_by) else { return };
+    if last == Some(breeze) {
+        return;
+    }
+    let Some(pos) = server.entity_of(breeze).map(|e| e.pos) else { return };
+    broadcast_sound(server, server.entity_level(breeze), "minecraft:entity.breeze.deflect", pos, SoundSource::Hostile, 1.0, 1.0);
+    if !deflect_reverse(server, projectile, (1.0, 1.0, 1.0)) {
+        return;
+    }
+    if let Some(e) = server.entity_of_mut(projectile) {
+        e.last_deflected_by = Some(breeze);
+        crate::mobs::fireball::on_deflection(e, false);
+    }
+    if let Some(tr) = server.players_mut().tracker.tracked.get_mut(&projectile) {
+        tr.needs_sync = true;
+    }
+}
+
+/// `Projectile.hitTargetOrDeflectSelf` (`Projectile`) for a projectile that touches
+/// `victim`. Returns `true` when `victim` is a breeze that deflects it: the non-`NONE` result
+/// stops the hit (no `onHit`, no `onHitEntity`) and the projectile keeps flying. Returns `false`
+/// for a plain hit, so the caller runs its normal hit path.
+pub fn deflect_entity_hit(server: &mut beichen_state::ServerState, projectile: i32, victim: i32) -> bool {
+    if !deflects_projectile(server, victim, projectile) {
+        return false;
+    }
+    deflect_projectile(server, victim, projectile);
+    true
+}
+
+/// `Breeze.registerGoals` (`Breeze`) — the brain owns the real set; the
+/// look goals keep the body tracking.
+pub fn register_goals(mob: &mut MobData) {
+    let goals = &mut mob.ai.goals;
+    goals.add_goal(5, Box::new(LookAtPlayerGoal::new(8.0)));
+    goals.add_goal(6, Box::new(RandomLookAroundGoal::new()));
+}
+
+/// The shoot cycle: nearest player in range → charge → `BreezeWindCharge`.
+pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
+    let Some((mut charge, mut cooldown)) = server.entity_of(eid).and_then(|e| match &e.data {
+        EntData::Mob(mob) => match mob.variant {
+            beichen_player::entity::living::MobVariant::Breeze { charge_ticks, cooldown, .. } => Some((charge_ticks, cooldown)),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return;
+    };
+    // `Shoot`'s target is `ATTACK_TARGET`, the nearest attackable player (`attack_target`), aimed at `getY(0.3)`.
+    let target: Option<(i32, Vec3)> = attack_target(server, eid).map(|t| (t.eid, t.aim()));
+    if cooldown > 0 {
+        cooldown -= 1;
+    }
+    if let Some((tid, tpos)) = target {
+        if cooldown <= 0 {
+            if charge <= 0 {
+                charge = CHARGE_TICKS + 1;
+            }
+            charge -= 1;
+            if charge == 0 {
+                shoot(server, eid, tpos);
+                cooldown = SHOOT_COOLDOWN;
+                let _ = tid;
+            }
+        }
+    } else {
+        charge = 0;
+    }
+    if let Some(e) = server.entity_of_mut(eid) {
+        if let EntData::Mob(mob) = &mut e.data {
+            if let beichen_player::entity::living::MobVariant::Breeze { charge_ticks, cooldown: cd, .. } =
+                &mut mob.variant
+            {
+                *charge_ticks = charge;
+                *cd = cooldown;
+            }
+        }
+    }
+    // `BreezeAi` FIGHT's `LongJump`/`Slide` (after `Shoot`, `BreezeAi`).
+    crate::mobs::breeze_jump::tick(server, eid);
+}
+
+/// The player's eye height above the feet (`Player.getEyeHeight` standing, 1.62).
+const PLAYER_EYE_HEIGHT: f64 = 1.62;
+/// `Breeze.getFiringYPosition`'s eye height: `EntityTypes.BREEZE` `eyeHeight(1.3452F)` (`EntityTypes`).
+const BREEZE_EYE_HEIGHT: f64 = 1.3452;
+/// `Breeze.getFiringYPosition` (`Breeze`): `getY() + getBbHeight() / 2.0F + 0.30000001192092896`.
+const FIRING_Y_OFFSET: f64 = 0.30000001192092896;
+/// `target.getY(0.3)` (`Shoot`): the aim anchor is the target's feet plus 0.3 × its bounding-box height.
+const TARGET_ANCHOR_SCALE: f64 = 0.3;
+/// `target.getY(0.8)` for a target that is a passenger (`Shoot`, `target.isPassenger() ? 0.8 : 0.3`).
+const PASSENGER_ANCHOR_SCALE: f64 = 0.8;
+
+/// The breeze's attack target (`ATTACK_TARGET`) as `Shoot` and `LongJump` read it.
+pub struct AttackTarget {
+    pub eid: i32,
+    /// The target's feet (`Entity.position()`).
+    pub feet: Vec3,
+    /// `Entity.yHeadRot`.
+    pub head_yaw: f32,
+    /// The target's bounding-box height for its current pose.
+    pub bb_height: f64,
+    /// `target.isPassenger()`: the target rides a vehicle, which moves the aim anchor up (`Shoot`).
+    pub is_passenger: bool,
+}
+
+impl AttackTarget {
+    /// `target.getY(target.isPassenger() ? 0.8 : 0.3)` in feet/x/z form: where `Shoot` aims (`Shoot`).
+    pub fn aim(&self) -> Vec3 {
+        let scale = if self.is_passenger { PASSENGER_ANCHOR_SCALE } else { TARGET_ANCHOR_SCALE };
+        Vec3::new(self.feet.x, self.feet.y + scale * self.bb_height, self.feet.z)
+    }
+}
+
+/// `Sensor`'s `ATTACK_TARGET_CONDITIONS` (`TargetingConditions.forCombat().range(16)`) over the `NEAREST_LIVING_ENTITIES`
+/// order (nearest first). `Breeze.canAttack` (`Breeze`) limits the targets to a player or an iron golem; each
+/// must have its feet within 16 blocks (`TargetingConditions.test`: `distanceToSqr` against `range²`) and be visible from
+/// the breeze's eyes (`Sensing.hasLineOfSight`). Spectators are excluded (`NO_CREATIVE_OR_SPECTATOR`). Ties keep the
+/// players first (the stable sort over the player scan, then the golem scan).
+pub fn attack_target(server: &beichen_state::ServerState, eid: i32) -> Option<AttackTarget> {
+    let (level, feet) = server.entity_of(eid).map(|e| (e.level, e.feet_pos()))?;
+    let eye = Vec3::new(feet.x, feet.y + BREEZE_EYE_HEIGHT, feet.z);
+    // (distance², eye point of the target, the target)
+    let mut candidates: Vec<(f64, Vec3, AttackTarget)> = Vec::new();
+    for p in server.players().players.values() {
+        if p.dead || p.level != level || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+            continue;
+        }
+        let d = dist_sqr(p.pos, feet);
+        if d > ATTACK_RANGE_SQR {
+            continue;
+        }
+        let target_eye = Vec3::new(p.pos.x, p.pos.y + PLAYER_EYE_HEIGHT, p.pos.z);
+        let bb = beichen_player::movement::player_box(p.pose, p.pos);
+        let t = AttackTarget {
+            eid: p.eid,
+            feet: p.pos,
+            head_yaw: p.y_rot,
+            bb_height: bb.max_y - bb.min_y,
+            is_passenger: beichen_gameplay_world::passengers::vehicle_of(server, p.eid).is_some(),
+        };
+        candidates.push((d, target_eye, t));
+    }
+    for e in server.level(level).entities.iter() {
+        if e.removed || e.kind.type_name() != "minecraft:iron_golem" {
+            continue;
+        }
+        let EntData::Mob(m) = &e.data else { continue };
+        if m.living.dead || m.living.health <= 0.0 {
+            continue;
+        }
+        let golem_feet = e.feet_pos();
+        let d = dist_sqr(golem_feet, feet);
+        if d > ATTACK_RANGE_SQR {
+            continue;
+        }
+        // The iron golem's eye height is 0.85 of its height (the `EntityDimensions` default).
+        let h = m.dims().1;
+        let target_eye = Vec3::new(golem_feet.x, golem_feet.y + 0.85 * h as f64, golem_feet.z);
+        let t = AttackTarget {
+            eid: e.eid,
+            feet: golem_feet,
+            head_yaw: m.ai.state.y_head_rot,
+            bb_height: h as f64,
+            is_passenger: beichen_gameplay_world::passengers::vehicle_of(server, e.eid).is_some(),
+        };
+        candidates.push((d, target_eye, t));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates
+        .into_iter()
+        .find(|(_, target_eye, _)| has_line_of_sight(server, level, eye, *target_eye))
+        .map(|(_, _, t)| t)
+}
+
+fn dist_sqr(a: Vec3, b: Vec3) -> f64 {
+    let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// `Sensing.hasLineOfSight` (eye to eye, colliders only): the segment misses every collision shape.
+fn has_line_of_sight(server: &beichen_state::ServerState, level: LevelId, from: Vec3, to: Vec3) -> bool {
+    let world = &server.level(level).world;
+    let view = crate::mobs::long_jump::BlockView {
+        world,
+        game_time: 0,
+        rng: mc_ai::SimpleRng::new(0),
+    };
+    mc_physics::clip::clip_blocks(from, to, &view, mc_physics::clip::ShapeMode::Collider, mc_physics::clip::FluidMode::None)
+        .is_none()
+}
+
+/// `Shoot.tick`'s spread (`Shoot`): `5 - level.getDifficulty().getId() * 4` (peaceful 5, easy 1, normal -3,
+/// hard -7). The distance does not change it.
+pub fn shot_uncertainty(difficulty_id: i32) -> f32 {
+    (5 - difficulty_id * 4) as f32
+}
+
+/// `Shoot.tick` (`Shoot`): `new BreezeWindCharge(breeze, level)` at the firing point
+/// (`BreezeWindCharge`), launched at `0.7` toward `aim` (the target's `getY(0.3)` anchor) with the difficulty
+/// spread. `aim` is the anchor [`AttackTarget::aim`] returns.
+pub fn shoot(server: &mut beichen_state::ServerState, eid: i32, aim: Vec3) {
+    let Some((feet, height, level)) = server.entity_of(eid).and_then(|e| match &e.data {
+        EntData::Mob(m) => Some((e.feet_pos(), m.dims().1 as f64, e.level)),
+        _ => None,
+    }) else {
+        return;
+    };
+    // `getFiringYPosition()`: the feet plus half the live bounding-box height plus the 0.3 offset.
+    let firing_y = feet.y + height / 2.0 + FIRING_Y_OFFSET;
+    let (xd, yd, zd) = (aim.x - feet.x, aim.y - firing_y, aim.z - feet.z);
+    // The wind charge box is 0.3125 (`Kinematics::default_half_extents`); the store keeps the physics centre, so the
+    // charge is placed at the firing point plus half its height, as the arrow spawn does.
+    let half_y = mc_physics::Kinematics::default_half_extents("minecraft:breeze_wind_charge").y;
+    let spawn = Vec3::new(feet.x, firing_y + half_y, feet.z);
+    let uncertainty = shot_uncertainty(crate::mobs::difficulty_id(beichen_combat::health::difficulty_damage(server)));
+    let stack = beichen_player::entity::living::empty_stack();
+    // The wind charge's own `Entity.random` stream carries the launch spread
+    // (`Projectile.getMovementToShoot`, `Projectile`); the
+    // spawned charge continues that stream (`spawn_entity_built`).
+    crate::entities::spawn_entity_built(server, level, Some(eid), spawn, |rng| {
+        let vel = crate::mobs::shoot_direction(xd, yd, zd, PROJECTILE_MOVEMENT_SCALE as f32, uncertainty, rng);
+        let (yaw, pitch) = crate::mobs::velocity_rotations(vel);
+        (
+            EntData::Throwable {
+                kind: ThrowableKind::BreezeWindCharge,
+                owner: Some(eid),
+                life: 0,
+                stack,
+                accel: 0.0,
+            },
+            vel,
+            yaw,
+            pitch,
+        )
+    });
+    // `breeze.playSound(BREEZE_SHOOT, 1.5F, 1.0F)` (`Shoot`). `Entity.playSound` plays nothing for a silent entity
+    // (`Entity`); the breeze is a `Monster`, so the source is HOSTILE (`Monster`).
+    if server.entity_of(eid).is_some_and(|e| !e.silent) {
+        broadcast_sound(server, level, "minecraft:entity.breeze.shoot", feet, SoundSource::Hostile, 1.5, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shot_uncertainty;
+
+    /// `Shoot`: `5 - level.getDifficulty().getId() * 4` (ids: peaceful 0, easy 1, normal 2, hard 3). The launch
+    /// spread depends on the difficulty alone, never on the distance to the target.
+    #[test]
+    fn the_spread_is_set_by_difficulty_not_distance() {
+        assert_eq!(shot_uncertainty(0), 5.0);
+        assert_eq!(shot_uncertainty(1), 1.0);
+        assert_eq!(shot_uncertainty(2), -3.0);
+        assert_eq!(shot_uncertainty(3), -7.0);
+    }
+}

@@ -1,0 +1,1066 @@
+//! `/profiler` — the built-in sampling profiler's server-side half
+//! (`crates/profiler` does the signal sampling, symbolization and the
+//! `beichen-profile/1` writers; this module owns the live session, the
+//! report assembly and the on-disk/HTTP output).
+//!
+//! A session is a `beichen_profiler::Session` plus the command-line
+//! metadata the report carries (`id`, `comment`, the thread filter, the
+//! optional per-tick floor) and a per-tick wall/cpu/players log for the
+//! report's `ticks[]`. `Server::tick` feeds it `tick_finished` from
+//! `crate::profile::finish_tick`; a `--timeout` session is closed by the
+//! same per-tick check (`tick_nudge`). `stop`/`timeout`/`open`/`report`
+//! write `<server_root>/profiler/<id>/{profile.html,profile.json,report.md}`
+//! and refresh `profiler/latest.{html,json,md}` (`open`/`report` leave the
+//! session running).
+//!
+//! A dedicated worker owns Session startup/teardown, perf maps, symbolizers,
+//! plugin file metadata, rendering and atomic file publication. The tick
+//! thread captures only its own bounded counters/phase summaries and queues
+//! requests. Command replies name the paths immediately; write failures and
+//! the completed findings summary are logged by the worker.
+//!
+//! The live viewer (`beichen.profiler.http-enabled`) is a GET-only
+//! responder on `beichen.profiler.http-bind` running on its own small
+//! runtime (the tick thread owns no tokio context):
+//! `/p/<token>/` serves the single-file viewer (it fetches `data.json`
+//! beside itself every 5 s), `/p/<token>/data.json` a fresh
+//! `beichen-profile/1` document; anything else — and every token but the
+//! live session's random 128-bit one — is a 404.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, atomic::{AtomicU8, Ordering}, mpsc};
+use std::time::{Duration, Instant};
+
+use beichen_profiler::report::{EntryRec, ImportRec, PluginRec, ReportInput, SpikeRec};
+use beichen_profiler::{Meta, PluginMeta, SamplerConfig, Session, ThreadFilter};
+
+use crate::domains::{PlayerSet, RuntimeServices, ServerCore, WorldSet};
+use crate::hooks::PluginProfileStats;
+
+const TICK_LOG: usize = 72_000;
+
+type PluginStatsVec = Vec<PluginProfileStats>;
+
+/// One live `/profiler start` session on `Server` (`Server.profiler`).
+pub struct Profiling {
+    worker: mpsc::Sender<WorkerMsg>,
+    state: Arc<AtomicU8>,
+    /// Report id (`profiler-<utc>`); names `<server_root>/profiler/<id>/`.
+    pub id: String,
+    /// `--comment` text, verbatim into `meta.comment`.
+    pub comment: String,
+    /// `interval_us` of the session, for `meta` and `/profiler info`.
+    pub interval_us: u32,
+    /// `"tick"` | `"all"` — `meta.threads` and `/profiler info`.
+    pub threads_label: &'static str,
+    /// `--only-ticks-over` floor, for `meta` and `/profiler info`.
+    pub only_ticks_over_ms: Option<u32>,
+    /// UTC timestamp the session started, for `meta.started_utc`.
+    pub started_utc: String,
+    started: Instant,
+    /// Wall-clock deadline of a `--timeout` session (`tick_nudge` closes it).
+    deadline: Option<Instant>,
+    /// Set inside `tick_finished` once `deadline` passed; `tick_nudge` reads
+    /// it right after (it needs `&mut Server` for the write-out).
+    timed_out: bool,
+    /// `[tick_no, wall_us, cpu_us, players]` per finished tick — the
+    /// report's `ticks[]` timeline, newest 72 000 kept.
+    tick_log: VecDeque<(u64, u64, u64, u32)>,
+    /// The HTTP viewer's 128-bit path token; `None` when the viewer is off.
+    pub token: Option<u128>,
+    /// Cancel flag for the viewer task: dropped sessions stop serving
+    /// immediately.
+    pub viewer_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The session fields the report needs that are not the `Profile` itself.
+/// `report_input` borrows `&mut Server` for the plugin-stat reads, so it
+/// cannot hold `&Profiling` (a `Server` field) at the same time — the
+/// metadata is cloned out first (`stop` moves it instead).
+struct SessionMeta {
+    id: String,
+    comment: String,
+    interval_us: u32,
+    threads: String,
+    only_ticks_over_ms: Option<u32>,
+    started_utc: String,
+    duration_ms: u64,
+    ticks: Vec<(u64, u64, u64, u32)>,
+}
+
+impl Profiling {
+    /// Whether the background worker has finished preparing the sampler.
+    pub fn is_sampling(&self) -> bool {
+        self.state.load(Ordering::Acquire) == 1
+    }
+
+    /// `Session::tick_finished` forwarder + the per-tick log append —
+    /// called from `crate::profile::finish_tick` once per tick.
+    #[inline]
+    pub fn tick_finished(&mut self, tick: u64, wall_ns: u64, cpu_ns: u64, players: u32) {
+        let _ = self.worker.send(WorkerMsg::Tick(tick, wall_ns));
+        if self.tick_log.len() == TICK_LOG {
+            self.tick_log.pop_front();
+        }
+        self.tick_log
+            .push_back((tick, wall_ns / 1_000, cpu_ns / 1_000, players));
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            // Marked for `tick_nudge` in the same call — `finish_tick` runs
+            // it right after (it needs `&mut Server` for the write-out).
+            self.deadline = None;
+            self.timed_out = true;
+        }
+    }
+
+    /// Milliseconds since the session started (`/profiler info`).
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Clone the report metadata out of the session for a mid-session
+    /// snapshot (`open`/`report`/the live `data.json`).
+    fn meta(&self) -> SessionMeta {
+        SessionMeta {
+            id: self.id.clone(),
+            comment: self.comment.clone(),
+            interval_us: self.interval_us,
+            threads: self.threads_label.to_string(),
+            only_ticks_over_ms: self.only_ticks_over_ms,
+            started_utc: self.started_utc.clone(),
+            duration_ms: self.elapsed_ms(),
+            ticks: self.tick_log.iter().copied().collect(),
+        }
+    }
+}
+impl Drop for Profiling {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.viewer_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let _ = self.worker.send(WorkerMsg::Cancel(self.id.clone()));
+    }
+}
+
+enum WorkerMsg {
+    Start(String, SamplerConfig, Arc<AtomicU8>),
+    Tick(u64, u64),
+    Report(Box<ReportJob>),
+    Cancel(String),
+}
+
+struct ReportJob {
+    id: String,
+    root: PathBuf,
+    input: ReportInput,
+    stats: PluginStatsVec,
+    plugin_files: Vec<(String, PathBuf)>,
+    stop: bool,
+    reply: Option<tokio::sync::oneshot::Sender<Vec<u8>>>,
+}
+
+/// The sampler is process-global, so one worker serializes its lifecycle and
+/// output. No Session/Symbolizer crosses threads. Start, stop, cancel and a
+/// subsequent start stay ordered even while files are being built.
+fn worker() -> Result<mpsc::Sender<WorkerMsg>, String> {
+    static WORKER: LazyLock<Result<mpsc::Sender<WorkerMsg>, String>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("profiler-reports".into()).spawn(move || {
+            let mut live: Option<(String, Session)> = None;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    WorkerMsg::Start(id, config, state) => {
+                        match Session::start(config) {
+                            Ok(session) => {
+                                match beichen_profiler::stack_read_mode() {
+                                    beichen_profiler::StackReadMode::RemoteVm => tracing::info!(
+                                        %id,
+                                        "profiler: stacks are read with process_vm_readv"
+                                    ),
+                                }
+                                live = Some((id, session));
+                                state.store(1, Ordering::Release);
+                            }
+                            Err(error) => {
+                                tracing::error!(%id, %error, "profiler failed to start");
+                                state.store(2, Ordering::Release);
+                            }
+                        }
+                    }
+                    WorkerMsg::Tick(tick, wall) => {
+                        if let Some((_, session)) = &live {
+                            session.tick_finished(tick, wall);
+                        }
+                    }
+                    WorkerMsg::Cancel(id) => {
+                        if live.as_ref().is_some_and(|(current, _)| *current == id) {
+                            // Drop tears down sampling without symbolizing a cancelled session.
+                            live = None;
+                        }
+                    }
+                    WorkerMsg::Report(job) => {
+                        let ReportJob { id, root, mut input, stats, plugin_files, stop, reply } = *job;
+                        if !live.as_ref().is_some_and(|(current, _)| *current == id) {
+                            tracing::error!(%id, "profiler report unavailable: session did not start");
+                            continue;
+                        }
+                        let profile = if stop {
+                            live.take().unwrap().1.stop()
+                        } else {
+                            live.as_ref().unwrap().1.snapshot()
+                        };
+                        input.meta.host = beichen_profiler::HostMeta {
+                            cpu_model: cpu_model(),
+                            cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(0),
+                            mem_total_mb: mem_total_mb(),
+                        };
+                        input.meta.rss_mb = rss_mb();
+                        input.meta.symbols = profile.symbols.as_str().into();
+                        input.meta.dropped_samples = profile.dropped_samples;
+                        input.meta.truncated_stacks_pct = profile.truncated_stacks_pct;
+                        input.profile = profile;
+                        input.plugins = plugin_recs(stats);
+                        input.meta.plugins = plugin_files.into_iter().map(|(name, path)| PluginMeta {
+                            name, wasm_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        }).collect();
+                        if let Some(reply) = reply {
+                            let mut json = Vec::new();
+                            if beichen_profiler::write_json(&input, &mut json).is_ok() {
+                                let _ = reply.send(json);
+                            }
+                        } else {
+                            match write_reports(&root, &id, &input) {
+                                Ok(summary) => tracing::info!("{summary}"),
+                                Err(error) => tracing::error!(%id, %error, "profiler report write failed"),
+                            }
+                        }
+                    }
+                }
+            }
+        }).map_err(|e| format!("spawn profiler worker: {e}"))?;
+        Ok(tx)
+    });
+    WORKER.clone()
+}
+
+fn writing_reply(root: &Path, id: &str) -> String {
+    let dir = root.join("profiler").join(id);
+    format!("profile {id}: {}, {}, {}\nwriting reports in background",
+        dir.join("profile.html").display(), dir.join("profile.json").display(),
+        dir.join("report.md").display())
+}
+
+
+/// Start a session: the sampler config comes from the parsed flags (the
+/// `default_interval_ms` knob is resolved by the caller). Errors are the
+/// command's error line verbatim.
+pub fn start_on(
+    core: &ServerCore,
+    services: &mut RuntimeServices,
+    interval_ms: u32,
+    threads: ThreadFilter,
+    only_ticks_over_ms: Option<u32>,
+    timeout: Option<Duration>,
+    comment: String,
+) -> Result<String, String> {
+    if let Some(p) = &services.profiler {
+        return Err(format!("a profiling session is already running ({})", p.id));
+    }
+    if only_ticks_over_ms.is_some() && threads == ThreadFilter::All {
+        return Err(
+            "--only-ticks-over forces --thread tick: samples are kept per tick of the tick thread"
+                .into(),
+        );
+    }
+    let worker = worker()?;
+    let state = Arc::new(AtomicU8::new(0));
+
+    let id = report_id();
+    let started_utc = utc_now();
+    let pf = &core.knobs.beichen.profiler;
+    let (token, viewer_stop) = if pf.http_enabled {
+        let token = rand_token();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if spawn_viewer(&pf.http_bind, token, stop.clone(), services.viewer_tx.clone()) {
+            (Some(token), Some(stop))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    worker
+        .send(WorkerMsg::Start(
+            id.clone(),
+            SamplerConfig {
+                interval_us: interval_ms.saturating_mul(1000),
+                threads,
+                only_ticks_over_ms,
+                ..SamplerConfig::default()
+            },
+            state.clone(),
+        ))
+        .map_err(|_| "profiler worker stopped")?;
+
+    services.profiler = Some(Profiling {
+        worker,
+        state,
+        id: id.clone(),
+        comment,
+        interval_us: interval_ms.saturating_mul(1000),
+        threads_label: if threads == ThreadFilter::All { "all" } else { "tick" },
+        only_ticks_over_ms,
+        started_utc,
+        started: Instant::now(),
+        deadline: timeout.map(|t| Instant::now() + t),
+        timed_out: false,
+        tick_log: VecDeque::new(),
+        token,
+        viewer_stop,
+    });
+    services.tick_profile.set_profiling(true);
+    plugin_profiling(services, true);
+    Ok(id)
+}
+
+pub fn stop_on(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+) -> Result<String, String> {
+    let Some(p) = services.profiler.take() else {
+        return Err("no profiling session is running".into());
+    };
+    if let Some(stop) = &p.viewer_stop {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    services.tick_profile.set_profiling(false);
+    plugin_profiling(services, false);
+    let stats = take_plugin_stats(services);
+    let plugin_files = plugin_meta(services);
+    let mut meta = p.meta();
+    let input = report_input(core, worlds, players, services, &mut meta);
+    let root = server_root(core);
+    let reply = writing_reply(&root, &meta.id);
+    p.worker
+        .send(WorkerMsg::Report(Box::new(ReportJob {
+            id: meta.id,
+            root,
+            input,
+            stats,
+            plugin_files,
+            stop: true,
+            reply: None,
+        })))
+        .map_err(|_| "profiler worker stopped")?;
+    Ok(reply)
+}
+
+fn snapshot_report(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+    reply: Option<tokio::sync::oneshot::Sender<Vec<u8>>>,
+) -> Result<String, String> {
+    let Some(p) = services.profiler.as_ref() else {
+        return Err("no profiling session is running".into());
+    };
+    let mut meta = p.meta();
+    let worker = p.worker.clone();
+    let stats = peek_plugin_stats(services);
+    let plugin_files = plugin_meta(services);
+    let input = report_input(core, worlds, players, services, &mut meta);
+    let root = server_root(core);
+    let text = writing_reply(&root, &meta.id);
+    worker
+        .send(WorkerMsg::Report(Box::new(ReportJob {
+            id: meta.id,
+            root,
+            input,
+            stats,
+            plugin_files,
+            stop: false,
+            reply,
+        })))
+        .map_err(|_| "profiler worker stopped")?;
+    Ok(text)
+}
+
+pub fn open_on(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+) -> Result<String, String> {
+    let link = services.profiler.as_ref().and_then(|p| {
+        p.token
+            .map(|t| format!("{}/p/{t:032x}/", public_base(&core.knobs.beichen.profiler)))
+    });
+    let summary = snapshot_report(core, worlds, players, services, None)?;
+    Ok(match link {
+        Some(l) => format!("live view: {l}\n{summary}"),
+        None => summary,
+    })
+}
+
+pub fn report_on(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+) -> Result<String, String> {
+    snapshot_report(core, worlds, players, services, None)
+}
+
+pub fn cancel_on(services: &mut RuntimeServices) -> Result<String, String> {
+    let Some(p) = services.profiler.take() else {
+        return Err("no profiling session is running".into());
+    };
+    if let Some(stop) = &p.viewer_stop {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    services.tick_profile.set_profiling(false);
+    plugin_profiling(services, false);
+    take_plugin_stats(services);
+    Ok(format!("profiling session {} cancelled — nothing written", p.id))
+}
+
+pub fn info_on(services: &RuntimeServices) -> String {
+    match &services.profiler {
+        None => "no profiling session is running".into(),
+        Some(p) => format!(
+            "session {}: {:.1}s elapsed, interval {}µs, threads {}, only-ticks-over {}, comment {:?}",
+            p.id,
+            p.elapsed_ms() as f64 / 1000.0,
+            p.interval_us,
+            p.threads_label,
+            p.only_ticks_over_ms.map_or("off".into(), |ms| format!("{ms}ms")),
+            p.comment,
+        ),
+    }
+}
+
+pub fn spikes_on(services: &RuntimeServices) -> String {
+    let ring = services.tick_profile.spikes();
+    if ring.is_empty() {
+        return "no slow ticks recorded".into();
+    }
+    let mut out = String::from("slow ticks (newest first):\n");
+    for r in ring.iter().rev().take(10) {
+        out += &format!(
+            "  tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}) dominant {} | players {} entities {} pending-io {}\n",
+            r.tick, r.wall_ms, r.cpu_ms, r.runq_ms, r.blocked_ms,
+            r.dominant_phase, r.players, r.entities, r.pending_io,
+        );
+    }
+    out
+}
+
+pub fn tick_nudge_on(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+) -> Option<String> {
+    let timed = services.profiler.as_ref().is_some_and(|p| p.timed_out);
+    if services.profiler.as_ref().is_some_and(|p| p.state.load(Ordering::Acquire) == 2) {
+        let _ = cancel_on(services);
+        return Some("profiler failed to start; see server log".into());
+    }
+    if timed {
+        match stop_on(core, worlds, players, services) {
+            Ok(summary) => return Some(format!("session timed out; {summary}")),
+            Err(e) => return Some(format!("session timeout close failed: {e}")),
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+
+/// `profiler-<yyyymmdd>-<hhmmss>` — filesystem- and sort-friendly.
+fn report_id() -> String {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil date from unix seconds (Howard Hinnant's algorithm) — no chrono.
+    let days = (d / 86400) as i64;
+    let secs = d % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "profiler-{year:04}{m:02}{:02}-{:02}{:02}{:02}-{:x}-{:x}",
+        doy - (153 * mp + 2) / 5 + 1,
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// RFC-3339-ish UTC timestamp (`meta.started_utc`).
+fn utc_now() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (d / 86400) as i64;
+    let secs = d % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{m:02}-{:02}T{:02}:{:02}:{:02}Z",
+        doy - (153 * mp + 2) / 5 + 1,
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// `<server_root>` — the directory `world_dir` lives in (`world_dir`
+/// itself when it has no parent, e.g. a bare `world`).
+fn server_root(core: &ServerCore) -> PathBuf {
+    core.config
+        .world_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn plugin_meta(services: &RuntimeServices) -> Vec<(String, PathBuf)> {
+    services
+        .game
+        .as_deref()
+        .map(|g| g.profiler_plugin_files())
+        .unwrap_or_default()
+}
+
+fn plugin_profiling(services: &mut RuntimeServices, on: bool) {
+    if let Some(g) = services.game.as_deref_mut() {
+        g.set_plugin_profiling(on);
+    }
+}
+
+fn take_plugin_stats(services: &mut RuntimeServices) -> PluginStatsVec {
+    services
+        .game
+        .as_deref_mut()
+        .map(|g| g.take_plugin_stats())
+        .unwrap_or_default()
+}
+
+fn peek_plugin_stats(services: &RuntimeServices) -> PluginStatsVec {
+    services
+        .game
+        .as_deref()
+        .map(|g| g.peek_plugin_stats())
+        .unwrap_or_default()
+}
+
+fn plugin_recs(stats: PluginStatsVec) -> Vec<PluginRec> {
+    stats
+        .into_iter()
+        .map(|st| {
+            let mut calls = st.calls;
+            let mut by_entry: Vec<EntryRec> = st
+                .by_entry
+                .into_iter()
+                .map(|(entry, (n, ns))| EntryRec {
+                    entry,
+                    calls: n,
+                    guest_ms: ns as f64 / 1e6,
+                })
+                .collect();
+            by_entry.sort_by(|a, b| a.entry.cmp(&b.entry));
+            calls = calls.max(by_entry.iter().map(|e| e.calls).sum());
+            let mut by_import: Vec<ImportRec> = st
+                .by_import
+                .into_iter()
+                .map(|(import, (n, ns))| ImportRec {
+                    import,
+                    calls: n,
+                    ms: ns as f64 / 1e6,
+                })
+                .collect();
+            by_import.sort_by(|a, b| a.import.cmp(&b.import));
+            PluginRec {
+                name: st.name,
+                calls,
+                guest_cpu_ms: st.guest_cpu_ns as f64 / 1e6,
+                guest_wall_ms: st.guest_wall_ns as f64 / 1e6,
+                host_ms: st.host_ns as f64 / 1e6,
+                by_entry,
+                by_import,
+            }
+        })
+        .collect()
+}
+
+fn report_input(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &RuntimeServices,
+    p: &mut SessionMeta,
+) -> ReportInput {
+    let player_count = players.players.len() as u32;
+    let entities: u32 = worlds.levels.iter().map(|l| l.entities.len() as u32).sum();
+    let chunks: u32 = worlds.levels.iter().map(|l| l.world.chunks.len() as u32).sum();
+    let mut phases: Vec<beichen_profiler::PhaseRec> = Vec::new();
+    let tp = &services.tick_profile;
+    let span = core.tick_count.min(1200) as usize;
+    if span > 0 {
+        let mut total = 0.0f64;
+        let mut rows = Vec::new();
+        let legend: Vec<(u8, String)> = (0..crate::tick_phase::label::SLOTS as u8)
+            .map(|id| (id, crate::tick_phase::phase::name(id)))
+            .collect();
+        for (id, name) in legend {
+            let (avg, max) = tp.slot_stats(core.tick_count, id, 1200);
+            let cpu = tp.cpu_avg(id);
+            let blk = tp.blk_avg(id);
+            if avg == 0.0 && cpu == 0.0 && blk == 0.0 {
+                continue;
+            }
+            total += avg;
+            rows.push(beichen_profiler::PhaseRec {
+                id: id as u32,
+                name,
+                wall_ms_avg: avg,
+                wall_ms_max: max,
+                cpu_ms_avg: cpu,
+                blocked_ms_avg: blk,
+                pct: 0.0,
+            });
+        }
+        for r in rows.iter_mut() {
+            r.pct = 100.0 * r.wall_ms_avg / total.max(1e-9);
+        }
+        phases = rows;
+    }
+    let phase_names: Vec<String> = crate::tick_phase::label::legend()
+        .into_iter()
+        .map(|(id, name)| format!("{id}:{name}"))
+        .collect();
+    let mut spikes: Vec<SpikeRec> = services.tick_profile.spikes().iter().cloned().collect();
+    spikes.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms));
+    spikes.truncate(32);
+    ReportInput {
+        meta: Meta {
+            id: p.id.clone(),
+            server_sha: option_env!("BEICHEN_GIT_SHA").unwrap_or("unknown").to_string(),
+            mc_version: mc_data::GAME_VERSION.to_string(),
+            started_utc: std::mem::take(&mut p.started_utc),
+            duration_ms: p.duration_ms,
+            interval_us: p.interval_us,
+            threads: std::mem::take(&mut p.threads),
+            only_ticks_over_ms: p.only_ticks_over_ms,
+            comment: std::mem::take(&mut p.comment),
+            players: player_count,
+            entities,
+            chunks_loaded: chunks,
+            view_distance: core.config.view_distance.max(0) as u32,
+            simulation_distance: core.config.simulation_distance.max(0) as u32,
+            base: "beichenmc".into(),
+            ..Meta::default()
+        },
+        profile: Default::default(),
+        ticks: std::mem::take(&mut p.ticks),
+        phases,
+        spikes,
+        plugins: Vec::new(),
+        phase_names,
+    }
+}
+
+/// Write `profiler/<id>/{profile.html,profile.json,report.md}` and refresh
+/// `profiler/latest.*`; the reply starts with the session and all three paths,
+/// followed by the ≤ 3,500-char summary (findings, self-time frames, phases).
+fn write_reports(root: &Path, id: &str, input: &ReportInput) -> Result<String, String> {
+    let dir = root.join("profiler").join(id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut html = Vec::new();
+    beichen_profiler::write_html(input, &mut html).map_err(|e| format!("render profile.html: {e}"))?;
+    let mut json = Vec::new();
+    beichen_profiler::write_json(input, &mut json).map_err(|e| format!("render profile.json: {e}"))?;
+    let mut md = Vec::new();
+    beichen_profiler::write_markdown(input, &mut md).map_err(|e| format!("render report.md: {e}"))?;
+    write_file(&dir.join("profile.html"), &html)?;
+    write_file(&dir.join("profile.json"), &json)?;
+    write_file(&dir.join("report.md"), &md)?;
+    let latest = root.join("profiler");
+    write_file(&latest.join("latest.html"), &html)?;
+    write_file(&latest.join("latest.json"), &json)?;
+    write_file(&latest.join("latest.md"), &md)?;
+    Ok(format!(
+        "profile {id}: {}/profile.html, {}/profile.json, {}/report.md\n{}",
+        dir.display(),
+        dir.display(),
+        dir.display(),
+        summary(input, &md)
+    ))
+}
+
+/// The chat-facing summary: the `## Findings` block of the markdown report
+/// (the rules live in `write_markdown` — reusing its text keeps the chat
+/// lines identical to the file), the top 10 frames by self time across
+/// every sampled thread and the top 5 phases. Hard cap 3,500 chars.
+fn summary(input: &ReportInput, md: &[u8]) -> String {
+    let mut out = String::with_capacity(1200);
+    // `## Findings` … up to the next `##` heading.
+    let text = String::from_utf8_lossy(md);
+    if let Some(start) = text.find("## Findings") {
+        let rest = &text[start + "## Findings".len()..];
+        let end = rest.find("\n## ").unwrap_or(rest.len());
+        out += "findings:";
+        for line in rest[..end].lines().take(12) {
+            if !line.trim().is_empty() {
+                out += &format!("\n {}", line.trim());
+            }
+        }
+        out += "\n";
+    }
+    // Self time per frame name over every thread's tree.
+    let mut by_name: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    fn walk<'a>(n: &'a beichen_profiler::Node, out: &mut std::collections::HashMap<&'a str, u64>) {
+        *out.entry(n.name.as_str()).or_default() += n.self_samples;
+        for c in &n.children {
+            walk(c, out);
+        }
+    }
+    for t in &input.profile.threads {
+        for n in &t.tree.roots {
+            walk(n, &mut by_name);
+        }
+    }
+    let total = input
+        .profile
+        .threads
+        .iter()
+        .map(|t| t.samples)
+        .sum::<u64>()
+        .max(1) as f64;
+    let mut tops: Vec<(&str, u64)> = by_name.into_iter().collect();
+    tops.sort_by(|a, b| b.1.cmp(&a.1));
+    out += "top frames (self %):";
+    for (name, n) in tops.iter().take(10) {
+        out += &format!("\n  {name} {:.1}%", *n as f64 / total * 100.0);
+    }
+    let mut phases: Vec<&beichen_profiler::PhaseRec> = input.phases.iter().collect();
+    phases.sort_by(|a, b| b.pct.total_cmp(&a.pct));
+    out += "\ntop phases:";
+    for p in phases.into_iter().take(5) {
+        out += &format!("\n  {} {:.2} ms avg ({:.1}%)", p.name, p.wall_ms_avg, p.pct);
+    }
+    if out.len() > 3_400 {
+        let mut end = 3_400;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Publish complete files so asynchronous writers and live readers never
+    // observe a truncated JSON/HTML document. The single worker owns the temp.
+    let tmp = path.with_extension(format!("{}.tmp", path.extension().unwrap_or_default().to_string_lossy()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("publish {}: {e}", path.display()))
+}
+
+/// Resident set size, MiB (`/proc/self/status` `VmRSS`; 0 off Linux).
+fn rss_mb() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .unwrap_or(0)
+        / 1024
+}
+
+/// First `model name` of `/proc/cpuinfo` (host meta; empty off Linux).
+fn cpu_model() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|c| {
+            c.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|m| m.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// `MemTotal` of `/proc/meminfo` in MiB (0 off Linux).
+fn mem_total_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|c| {
+            c.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+        / 1024
+}
+
+/// 128 bits of OS randomness for the viewer path token.
+fn rand_token() -> u128 {
+    rand::random::<u128>()
+}
+
+/// Constant-time byte-slice equality (for secret token paths).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// The link's public base: `http.public-url` when configured, else
+/// `http://<bind>` (a `0.0.0.0` bind reads as `127.0.0.1` for the link).
+fn public_base(pf: &beichen_paper::BeichenProfiler) -> String {
+    if !pf.http_public_url.is_empty() {
+        return pf.http_public_url.trim_end_matches('/').to_string();
+    }
+    let bind = pf.http_bind.trim_start_matches("http://");
+    let bind = if bind.starts_with("0.0.0.0") {
+        bind.replacen("0.0.0.0", "127.0.0.1", 1)
+    } else {
+        bind.to_string()
+    };
+    format!("http://{bind}")
+}
+
+// ---------------------------------------------------------------------------
+// Live viewer — GET-only responder on `beichen.profiler.http-bind`.
+//
+// The tick thread owns no tokio runtime (the testkit harness drives ticks
+// on the test thread too), so the responder runs its own single-thread
+// runtime on a `beichen-prof-http` thread. The session's token is the whole
+// ACL. `/p/<t>/` serves the embedded viewer, `/p/<t>/data.json` a live
+// `beichen-profile/1` document. The tick thread captures server/plugin counters
+// on demand via viewer_tx; the report worker snapshots and serializes sampling
+// data, so neither sampling nor symbolizer locks can delay a tick.
+// ---------------------------------------------------------------------------
+
+/// Request the tick thread send a fresh snapshot to a waiting viewer.
+/// Carries the oneshot the HTTP task awaits; `Server::pump_events` drains
+/// the channel (`crate::profiler::drain_viewer`).
+pub enum ViewerMsg {
+    /// Respond with the serialized `beichen-profile/1` document.
+    Snapshot(tokio::sync::oneshot::Sender<Vec<u8>>),
+}
+
+/// Spawn the responder thread. `viewer_tx` is the channel the tick thread
+/// drains for `Snapshot` requests. `false` on a spawn failure (the session
+/// then runs with no viewer and `open` prints only the file path).
+pub fn spawn_viewer(
+    bind: &str,
+    token: u128,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    viewer_tx: tokio::sync::mpsc::UnboundedSender<ViewerMsg>,
+) -> bool {
+    let bind = bind.to_string();
+    std::thread::Builder::new()
+        .name("beichen-prof-http".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::warn!("profiler viewer runtime: {e}");
+                    return;
+                }
+            };
+            rt.block_on(viewer_loop(bind, token, stop, viewer_tx));
+        })
+        .is_ok()
+}
+
+/// Accept loop: 500 ms accept timeout so `stop` is observed even on an
+/// idle listener; one connection task per request (close-delimited HTTP/1.1).
+async fn viewer_loop(
+    bind: String,
+    token: u128,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    viewer_tx: tokio::sync::mpsc::UnboundedSender<ViewerMsg>,
+) {
+    use std::sync::atomic::Ordering;
+    let addr: SocketAddr = match bind.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("profiler http bind {bind:?}: {e}");
+            return;
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("profiler http bind {bind}: {e}");
+            return;
+        }
+    };
+    const MAX_CONCURRENT_HTTP: usize = 16;
+    const MAX_INFLIGHT_SNAPSHOTS: usize = 4;
+    const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_HEADER_BYTES: usize = 8192;
+
+    tracing::info!("profiler viewer listening on http://{addr}/p/<redacted>/");
+    let conn_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP));
+    let snap_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_SNAPSHOTS));
+    let viewer_path = format!("/p/{token:032x}/");
+    let data_path = format!("/p/{token:032x}/data.json");
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let accept = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        let Ok(Ok((mut stream, _))) = accept else {
+            continue;
+        };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            use tokio::io::AsyncWriteExt;
+            let resp = b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: 11\r\nconnection: close\r\n\r\nserver busy";
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.write_all(resp)).await;
+            continue;
+        };
+        let viewer_tx = viewer_tx.clone();
+        let snap_sem = snap_sem.clone();
+        let viewer_path = viewer_path.clone();
+        let data_path = data_path.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 1024];
+            let deadline = tokio::time::Instant::now() + HTTP_IO_TIMEOUT;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
+                match tokio::time::timeout(rem, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        if buf.len() + n > MAX_HEADER_BYTES {
+                            let resp = b"HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-type: text/plain\r\ncontent-length: 17\r\nconnection: close\r\n\r\nheaders too large";
+                            let _ = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.write_all(resp)).await;
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                            || buf.windows(2).any(|w| w == b"\n\n")
+                        {
+                            break;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            if buf.is_empty() {
+                return;
+            }
+            let req = String::from_utf8_lossy(&buf);
+            let first_line = req.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let (status, ctype, body): (&str, &str, Vec<u8>) = if !matches!(method, "GET" | "HEAD") {
+                ("405 Method Not Allowed", "text/plain", b"method not allowed".to_vec())
+            } else if ct_eq(path.as_bytes(), viewer_path.as_bytes()) {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    beichen_profiler::report::VIEWER_HTML.as_bytes().to_vec(),
+                )
+            } else if ct_eq(path.as_bytes(), data_path.as_bytes()) {
+                match snap_sem.try_acquire() {
+                    Err(_) => ("503 Service Unavailable", "text/plain", b"server busy".to_vec()),
+                    Ok(_snap_permit) => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if viewer_tx.send(ViewerMsg::Snapshot(tx)).is_err() {
+                            ("503 Service Unavailable", "text/plain", b"server busy".to_vec())
+                        } else {
+                            match tokio::time::timeout(Duration::from_secs(2), rx).await {
+                                Ok(Ok(json)) => ("200 OK", "application/json", json),
+                                _ => (
+                                    "503 Service Unavailable",
+                                    "text/plain",
+                                    b"snapshot timed out".to_vec(),
+                                ),
+                            }
+                        }
+                    }
+                }
+            } else {
+                ("404 Not Found", "text/plain", b"not found".to_vec())
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+                let _ = stream.write_all(head.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = stream.write_all(&body).await;
+                }
+            })
+            .await;
+        });
+    }
+}
+
+/// Tick-thread side: capture server counters for queued viewer requests.
+/// The report worker snapshots the sampler and answers the oneshot.
+/// Called from `Server::pump_events` once per tick.
+pub fn drain_viewer_on(
+    core: &ServerCore,
+    worlds: &WorldSet,
+    players: &PlayerSet,
+    services: &mut RuntimeServices,
+) {
+    while let Ok(msg) = services.viewer_rx.try_recv() {
+        match msg {
+            ViewerMsg::Snapshot(reply) => {
+                let _ = snapshot_report(core, worlds, players, services, Some(reply));
+            }
+        }
+    }
+}

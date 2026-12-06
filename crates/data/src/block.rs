@@ -1,0 +1,479 @@
+//! Block and block-state tables extracted from vanilla 26.3.
+//!
+//! Global block-state ids and property ordering match vanilla exactly:
+//! `Block.BLOCK_STATE_REGISTRY` ids (state_min..=state_max per block, index =
+//! mixed-radix over `property_keys` where the LAST key is least significant —
+//! verified in build.rs against the extractor output) and `StateHolder.getValues()`
+//! iteration order.
+
+use crate::blob;
+use crate::math::Aabb;
+
+/// A global block state id (palette index). Vanilla `BlockState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockState(pub u16);
+
+/// A block type (registry id). Vanilla `Block`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Block(pub u16);
+
+/// Per-state physics/lookup data (array-indexed, `state.physics()`).
+/// Field values are extracted from live vanilla BlockState methods.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockStatePhysics {
+    /// `getDestroySpeed` (hardness; -1 = unbreakable, e.g. bedrock).
+    pub destroy_speed: f32,
+    /// `getBlock().getExplosionResistance()`.
+    pub explosion_resistance: f32,
+    /// `getBlock().getFriction()` (slipperiness; vanilla default 0.6).
+    pub friction: f32,
+    /// `getBlock().getSpeedFactor()` (vanilla default 1.0).
+    pub speed_factor: f32,
+    /// `getBlock().getJumpFactor()` (vanilla default 1.0).
+    pub jump_factor: f32,
+    /// `getBlock().getBounceRestitution()` (26.2): `1.0`
+    /// on slime blocks and `0.75` on beds, `0.0`
+    /// elsewhere; consumed by `Entity.getBlockBounciness`
+    pub bounce_restitution: f32,
+    /// `getLightEmission()` 0..=15.
+    pub light_emission: u8,
+    /// `getLightDampening()` — the "light block" opacity used by the light engine.
+    pub light_dampening: u8,
+    /// `canOcclude()`.
+    pub can_occlude: bool,
+    /// `isSolidRender()` — occlusion shape is a full block.
+    pub solid_render: bool,
+    /// `propagatesSkylightDown()`.
+    pub propagates_skylight_down: bool,
+    /// `useShapeForLightOcclusion()`.
+    pub use_shape_for_light_occlusion: bool,
+    /// `isSolid()` (legacy solid check).
+    pub solid: bool,
+    /// `blocksMotion()`.
+    pub blocks_motion: bool,
+    /// `isAir()`.
+    pub is_air: bool,
+    /// `canBeReplaced()`.
+    pub replaceable: bool,
+    /// `isRandomlyTicking()`.
+    pub randomly_ticking: bool,
+    /// `getMapColor(..).col` — RGB color for maps.
+    pub map_color: u32,
+    /// `getMapColor(..).id` — 0..=63 MapColor id (id 62+ = per-brightness pattern colors).
+    pub map_color_id: u8,
+    /// `liquid()` — deprecated vanilla flag.
+    pub liquid: bool,
+    /// `ignitedByLava()`.
+    pub ignited_by_lava: bool,
+    /// `shouldSpawnTerrainParticles()`.
+    pub spawn_terrain_particles: bool,
+    /// `getPistonPushReaction()`.
+    pub push_reaction: PushReaction,
+    /// index into `INSTRUMENTS` (serialized NoteBlockInstrument name).
+    pub instrument: u8,
+    /// index into `SOUND_TYPES`.
+    pub sound_type: u8,
+    /// `emissiveRendering(EmptyBlockGetter.INSTANCE, ZERO)`.
+    pub emissive_rendering: bool,
+    /// `isRedstoneConductor(EmptyBlockGetter.INSTANCE, ZERO)`.
+    pub is_redstone_conductor: bool,
+    /// `isSuffocating(EmptyBlockGetter.INSTANCE, ZERO)`.
+    pub is_suffocating: bool,
+    /// `isViewBlocking(EmptyBlockGetter.INSTANCE, ZERO)`.
+    pub is_view_blocking: bool,
+    /// `hasOffsetFunction()` — foliage-like random offset.
+    pub has_offset_function: bool,
+    /// `isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, ZERO)`.
+    pub is_collision_shape_full_block: bool,
+    /// `isFaceSturdy(.., d, SupportType.FULL)` per `Direction.values()` ordinal
+    /// (down=bit0, up=bit1, north=bit2, south=bit3, west=bit4, east=bit5).
+    pub sturdy_faces: u8,
+    /// `isFaceSturdy(., d, SupportType.CENTER)` per `Direction.values()` ordinal, same
+    /// bit layout as `sturdy_faces`. Stored in `fl` bits 24..29.
+    pub sturdy_center_faces: u8,
+    /// `isFaceSturdy(., d, SupportType.RIGID)` per `Direction.values()` ordinal, same bit layout as `sturdy_faces`
+    /// (the support shape minus the 12x12 centre column). One byte after the physics row.
+    pub sturdy_rigid_faces: u8,
+    /// `!getCollisionShape(..).getFaceShape(d).isEmpty()` per `Direction.values()` ordinal, same bit layout as
+    /// `sturdy_faces`. One byte after `sturdy_rigid_faces`.
+    pub collision_faces: u8,
+    /// `hasBlockEntity()` — block implements EntityBlock.
+    pub has_block_entity: bool,
+    /// `getFluidState().isEmpty()` is false.
+    pub has_fluid: bool,
+    /// `getFluidState().getType()` fluid registry id (0 = minecraft:empty).
+    pub fluid_type: u16,
+    /// `getFluidState().getAmount()` 0..=8.
+    pub fluid_amount: u8,
+    /// `getFluidState().isSource()`.
+    pub fluid_source: bool,
+    /// `getFluidState().getValue(FlowingFluid.FALLING)` when present.
+    pub fluid_falling: bool,
+    /// `getFluidState().isRandomlyTicking()`.
+    pub fluid_randomly_ticking: bool,
+    /// `getFluidState().is(FluidTags.WATER)` — the vanilla "waterlogged" predicate.
+    pub waterlogged: bool,
+    /// `isPathfindable(level, pos, PathComputationType.LAND)` — `BlockBehaviour` with
+    /// the ~49 block overrides that answer `false` ( and friends). The AI
+    /// pathfinder reads this to decide OPEN vs BLOCKED, so a chest is not walk-through.
+    pub pathfindable_land: bool,
+    /// `isPathfindable(..., PathComputationType.WATER)` — `Waterloggable` blocks and `LiquidBlock`
+    /// (non-lava) answer `true`.
+    pub pathfindable_water: bool,
+}
+
+/// Piston push reaction. `#[repr(u8)]` matches `PushReaction.ordinal()`
+/// (26.3 renamed the
+/// constants from NORMAL/DESTROY/BLOCK/IGNORE/PUSH_ONLY to
+/// PUSH_PULL/PUSH/POPPED/IMMOVEABLE/IGNORE_ENTITY — the ordinals are unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PushReaction {
+    PushPull = 0,
+    Push = 1,
+    Popped = 2,
+    Immoveable = 3,
+    IgnoreEntity = 4,
+}
+
+/// All `NoteBlockInstrument` serialized names indexed by `BlockStatePhysics::instrument`.
+#[inline]
+pub fn instruments() -> &'static [&'static str] {
+    blob::store().instruments
+}
+
+/// All `SoundType` names indexed by `BlockStatePhysics::sound_type`.
+/// (Vanilla SoundTypes have no registry; names are the lowercase static-field names.)
+#[inline]
+pub fn sound_types() -> &'static [&'static str] {
+    blob::store().sound_types
+}
+
+/// Total number of block states (size of the global palette).
+#[inline]
+pub fn state_count() -> usize {
+    blob::store().state_count
+}
+
+/// Total number of registered blocks.
+#[inline]
+pub fn block_count() -> usize {
+    blob::store().block_count
+}
+
+impl BlockState {
+    /// `minecraft:air` default state — global id 0.
+    pub const AIR: BlockState = BlockState(0);
+
+    /// Total number of block states (size of the global palette).
+    #[inline]
+    pub fn count() -> usize {
+        blob::store().state_count
+    }
+
+    /// Wrap a raw global id; `None` if out of range.
+    #[inline]
+    pub fn from_id(id: u16) -> Option<BlockState> {
+        if (id as usize) < blob::store().state_count { Some(BlockState(id)) } else { None }
+    }
+
+    /// The block this state belongs to.
+    #[inline]
+    pub fn block(self) -> Block {
+        Block(blob::store().state_block[self.0 as usize])
+    }
+
+    #[inline]
+    pub fn is_air(self) -> bool {
+        self.physics().is_air
+    }
+
+    /// Value of a named property, e.g. `oak_log.property("axis") == Some("y")`.
+    #[inline]
+    pub fn property(self, name: &str) -> Option<&'static str> {
+        self.properties()
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| *v)
+    }
+
+    /// All `name → value` property pairs of this state, in declaration order
+    /// (vanilla `StateHolder.getValues()` order).
+    #[inline]
+    pub fn properties(self) -> &'static [(&'static str, &'static str)] {
+        let store = blob::store();
+        let (start, end) = store.prop_ranges[self.0 as usize];
+        &store.prop_pairs[start as usize..end as usize]
+    }
+
+    /// State with one property changed. `None` if the block has no such property
+    /// or the value is invalid — vanilla `StateHolder.setValue` semantics.
+    #[inline]
+    pub fn with_property(self, name: &str, value: &str) -> Option<BlockState> {
+        let block = &blob::store().block_tables.blocks[self.block().0 as usize];
+        let idx = self.0 as usize - block.state_min as usize;
+        let keys = block.property_keys;
+        let values = block.property_values;
+        let strides = block.prop_strides;
+        for (i, k) in keys.iter().enumerate() {
+            if *k == name {
+                let vi = values[i].iter().position(|v| *v == value)?;
+                let cur = (idx / strides[i] as usize) % values[i].len();
+                if cur == vi {
+                    return Some(self);
+                }
+                let new_idx = (idx as isize + (vi as isize - cur as isize) * strides[i] as isize) as usize;
+                debug_assert!(new_idx < (block.state_max - block.state_min + 1) as usize);
+                return Some(BlockState(block.state_min + new_idx as u16));
+            }
+        }
+        None
+    }
+
+    /// Physics table for this state.
+    #[inline]
+    pub fn physics(self) -> &'static BlockStatePhysics {
+        &blob::store().physics[self.0 as usize]
+    }
+
+    /// Collision shape AABBs (`getCollisionShape(EmptyBlockGetter.INSTANCE, ZERO)`).
+    /// Empty slice = no collision.
+    #[inline]
+    pub fn collision_shape(self) -> &'static [Aabb] {
+        let store = blob::store();
+        let (s, e) = store.collision[self.0 as usize];
+        &store.shape_flat[s as usize..e as usize]
+    }
+
+    /// Outline/raycast shape AABBs (`getShape`).
+    #[inline]
+    pub fn outline_shape(self) -> &'static [Aabb] {
+        let store = blob::store();
+        let (s, e) = store.shape[self.0 as usize];
+        &store.shape_flat[s as usize..e as usize]
+    }
+
+    /// Occlusion shape AABBs (`getOcclusionShape`) — what the light engine uses
+    /// when `can_occlude`.
+    #[inline]
+    pub fn occlusion_shape(self) -> &'static [Aabb] {
+        let store = blob::store();
+        let (s, e) = store.occlusion[self.0 as usize];
+        &store.shape_flat[s as usize..e as usize]
+    }
+
+    /// `isFaceSturdy(.., direction, SupportType.FULL)`; `direction` is a
+    /// `Direction.values()` ordinal (down=0, up=1, north=2, south=3, west=4, east=5).
+    #[inline]
+    pub fn is_face_sturdy(self, direction: u8) -> bool {
+        self.physics().sturdy_faces & (1 << direction) != 0
+    }
+
+    /// `isFaceSturdy(., direction, SupportType.CENTER)`; same
+    /// `direction` ordinals as [`Self::is_face_sturdy`].
+    #[inline]
+    pub fn is_face_center_sturdy(self, direction: u8) -> bool {
+        self.physics().sturdy_center_faces & (1 << direction) != 0
+    }
+
+    /// `isFaceSturdy(., direction, SupportType.RIGID)`; same `direction` ordinals as
+    /// [`Self::is_face_sturdy`]. `Block.canSupportRigidBlock` reads the UP bit.
+    #[inline]
+    pub fn is_face_rigid_sturdy(self, direction: u8) -> bool {
+        self.physics().sturdy_rigid_faces & (1 << direction) != 0
+    }
+
+    /// `!getCollisionShape(.).getFaceShape(direction).isEmpty()`; same `direction`
+    /// ordinals as [`Self::is_face_sturdy`]. Weaker than FULL sturdy: a face with any collision box in its plane
+    /// counts. `SeaPickleBlock.mayPlaceOn` reads the UP bit.
+    #[inline]
+    pub fn has_collision_face(self, direction: u8) -> bool {
+        self.physics().collision_faces & (1 << direction) != 0
+    }
+
+    /// Tag membership on the state's block (`state.is(tag)` checks block tags).
+    #[inline]
+    pub fn is_in_tag(self, tag_name: &str) -> bool {
+        self.block().is_in_tag(tag_name)
+    }
+}
+
+/// Per-block record (generated table row).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockRecord {
+    /// Block registry id (as in `Block(n)`).
+    pub id: u16,
+    /// Registry name, e.g. "minecraft:stone".
+    pub name: &'static str,
+    /// Block-item form registry name, if any (`Item.BY_BLOCK`).
+    pub item: Option<&'static str>,
+    /// Property names in declaration order.
+    pub property_keys: &'static [&'static str],
+    /// Possible serialized values per property, same order as `property_keys`.
+    pub property_values: &'static [&'static [&'static str]],
+    /// Mixed-radix stride per property: product of `property_values[i+1..]` lengths.
+    /// `global_state_index_in_block = Σ digit[i] * stride[i]` (last key least significant).
+    pub prop_strides: &'static [u16],
+    /// First global state id of this block.
+    pub state_min: u16,
+    /// Last global state id (inclusive).
+    pub state_max: u16,
+    /// Default state id.
+    pub default_state: u16,
+    /// `hasBlockEntity()`.
+    pub has_block_entity: bool,
+    /// Block entity type registry name, if known (via `newBlockEntity` on default state).
+    pub block_entity_type: Option<&'static str>,
+    /// The class's `updateShape` reschedules the water tick when waterlogged (vanilla `if (WATERLOGGED)
+    /// scheduleTick(WATER)`); see `build.rs` `WATER_RESCHEDULE_CLASSES`.
+    pub reschedules_water_on_shape: bool,
+}
+
+impl Block {
+    /// Total number of registered blocks.
+    #[inline]
+    pub fn count() -> usize {
+        blob::store().block_count
+    }
+
+    #[inline]
+    pub fn record(self) -> &'static BlockRecord {
+        &blob::store().block_tables.blocks[self.0 as usize]
+    }
+
+    /// Registry name, e.g. "minecraft:stone".
+    #[inline]
+    pub fn name(self) -> &'static str {
+        self.record().name
+    }
+
+    /// Look up a block by registry name.
+    #[inline]
+    pub fn from_name(name: &str) -> Option<Block> {
+        let by_name = &blob::store().block_tables.blocks_by_name;
+        // `ResourceLocation` codec default: a bare path is `minecraft:<path>`
+        // (datapack JSON legitimately writes `"stone"`).
+        let normalized;
+        let key = if name.contains(':') {
+            name
+        } else {
+            normalized = format!("minecraft:{name}");
+            normalized.as_str()
+        };
+        by_name
+            .binary_search_by(|(n, _)| (*n).cmp(key))
+            .ok()
+            .map(|i| Block(by_name[i].1))
+    }
+
+    /// `block.defaultBlockState()`.
+    #[inline]
+    pub fn default_state(self) -> BlockState {
+        BlockState(self.record().default_state)
+    }
+
+    /// All global state ids of this block (`state_min..=state_max`).
+    #[inline]
+    pub fn states(self) -> core::ops::RangeInclusive<u16> {
+        self.record().state_min..=self.record().state_max
+    }
+
+    /// `Block.byItem(item)` (`item instanceof BlockItem
+    /// ? blockItem.getBlock(): Blocks.AIR`) — `Item.BY_BLOCK` reversed.
+    /// Unlike
+    /// [`Block::from_name`] this resolves the seed/plant block: the
+    /// `minecraft:wheat_seeds` item places `minecraft:wheat`
+    /// ( `new ItemNameBlockItem(Blocks.WHEAT, …)`).
+    #[inline]
+    pub fn by_item(item: crate::item::Item) -> Option<Block> {
+        blob::store()
+            .block_tables
+            .blocks_by_item
+            .get(item.name())
+            .copied()
+            .map(Block)
+    }
+
+    /// The item form of this block (`Item.BY_BLOCK`), if it has one.
+    #[inline]
+    pub fn item(self) -> Option<crate::item::Item> {
+        self.record()
+            .item
+            .and_then(crate::item::Item::from_name)
+    }
+
+    /// Block entity type name if this is an entity block.
+    #[inline]
+    pub fn block_entity_type(self) -> Option<&'static str> {
+        self.record().block_entity_type
+    }
+
+    /// Block-tag membership: `tag_name` like "minecraft:leaves" or "leaves".
+    #[inline]
+    pub fn is_in_tag(self, tag_name: &str) -> bool {
+        crate::tags::block_contains(tag_name, self.0)
+    }
+}
+
+/// Build a block state from a registry name and property overrides; missing
+/// properties take the block's default values. `None` on unknown name/property.
+/// Vanilla `state_from_name_and_props` equivalent.
+pub fn state_from_name_and_props(name: &str, props: &[(&str, &str)]) -> Option<BlockState> {
+    let block = Block::from_name(name)?;
+    let rec = block.record();
+    let mut idx = (rec.default_state - rec.state_min) as usize;
+    for &(k, v) in props {
+        let i = rec.property_keys.iter().position(|key| *key == k)?;
+        let vi = rec.property_values[i].iter().position(|val| *val == v)?;
+        let cur = (idx / rec.prop_strides[i] as usize) % rec.property_values[i].len();
+        idx = ((idx as isize) + (vi as isize - cur as isize) * rec.prop_strides[i] as isize) as usize;
+    }
+    Some(BlockState(rec.state_min + idx as u16))
+}
+
+/// `BlockState.CODEC` encode at 26.3: a state
+/// equal to its block's default state is the bare id; any other state is `{id, properties}`.
+pub fn block_state_to_tag(state: BlockState) -> mc_nbt::Tag {
+    let block = state.block();
+    if state == block.default_state() {
+        return mc_nbt::Tag::String(block.name().to_string());
+    }
+    let mut props = mc_nbt::Compound::new();
+    for &(name, value) in state.properties() {
+        props.put_str(name, value);
+    }
+    let mut c = mc_nbt::Compound::new();
+    c.put_str("id", block.name());
+    c.insert("properties", mc_nbt::Tag::Compound(props));
+    mc_nbt::Tag::Compound(c)
+}
+
+/// `BlockState.CODEC` decode: the bare id, `{id, properties}`, the `{"": id}` wrapper that NbtOps
+/// writes inside compound lists, and the 26.2 `{Name, Properties}` map. `None` on an unknown
+/// name or property.
+pub fn block_state_from_tag(tag: &mc_nbt::Tag) -> Option<BlockState> {
+    let (name, props) = match tag {
+        mc_nbt::Tag::String(name) => (name.as_str(), None),
+        mc_nbt::Tag::Compound(c) => {
+            if let Some(id) = c.get_str("id") {
+                (id, c.get_compound("properties"))
+            } else if let Some(name) = c.get_str("Name") {
+                (name, c.get_compound("Properties"))
+            } else {
+                (c.get_str("")?, None)
+            }
+        }
+        _ => return None,
+    };
+    let props: Vec<(&str, &str)> = props
+        .map(|c| {
+            c.iter()
+                .filter_map(|(k, v)| match v {
+                    mc_nbt::Tag::String(s) => Some((k, s.as_str())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    state_from_name_and_props(name, &props)
+}

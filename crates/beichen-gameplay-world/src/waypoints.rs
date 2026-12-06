@@ -1,0 +1,1750 @@
+//! The locator bar's `ServerWaypointManager` (`waypoints
+//! ServerWaypointManager`) and its `WaypointTransmitter` connections
+//! (`WaypointTransmitter`), driven from the
+//! port's tracking, movement, attribute and gamerule hooks.
+//!
+//! Vanilla keeps one `Connection` object per (receiver, transmitter) pair. The
+//! object remembers what the client was last told (`lastPosition` for block and
+//! chunk waypoints, `lastAngle` for azimuth ones), its `isBroken()` decides
+//! whether the pair is re-made, and its `update()` sends an UPDATE only when the
+//! remembered value changed. [`Connection`] keeps the same state, so the packets
+//! are the packets vanilla sends, not a diff of two snapshots.
+//!
+//! Who evaluates what, as vanilla does it:
+//! - `ServerLevel.onTrackingStart` (`ServerLevel`) adds a
+//!   receiving player ([`tracking_start`]); `onTrackingEnd`
+//!   removes it ([`tracking_end`]).
+//! - `ServerChunkCache.move` (`ServerChunkCache`) re-evaluates the
+//!   moved receiver's own row ([`moved`]). Nothing else runs when a transmitter
+//!   moves: a stationary receiver catches up when it itself moves.
+//! - `LivingEntity.onAttributeUpdated` (`LivingEntity`) tracks or
+//!   untracks a transmitter when `waypoint_transmit_range` changes
+//!   ([`transmit_changed`]); `ServerPlayer.onAttributeUpdated`
+//!   (`ServerPlayer`) adds or removes a receiver when
+//!   `waypoint_receive_range` changes ([`receive_changed`]).
+//! - `MinecraftServer.onGameRuleChanged` (`MinecraftServer`)
+//!   re-evaluates every player of a level, or breaks every connection
+//!   ([`locator_changed`]).
+//!
+//! Every hook runs against a [`WaypointWorld`] and an [`Outbox`]: the server
+//! supplies both, and so does the parity probe (`parity-probe waypoint`), so
+//! the code the harness checks is the code the server runs.
+
+use beichen_player::ConnExt;
+use mc_rules::attributes;
+use mc_protocol::packets::tracked_waypoint::{Operation, TrackedWaypoint, WaypointIcon, WaypointKind};
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+use beichen_state::waypoints::{WaypointManager, WaypointSource};
+use beichen_state::level::LevelId;
+use beichen_player::TrackingView;
+
+/// `WaypointTransmitter.REALLY_FAR_DISTANCE` (`WaypointTransmitter`),
+/// compared as a float (`isReallyFar`, : `distanceTo(receiver) > 332.0F`).
+const REALLY_FAR: f32 = 332.0;
+
+/// `EntityAzimuthConnection.update`'s threshold (`WaypointTransmitter`):
+/// an angle change of at most this much is not sent.
+const AZIMUTH_STEP: f32 = 0.008726646;
+
+/// What the waypoint code reads from one entity: a player, or a transmitting
+/// entity (`WaypointTransmitter`, `WaypointTransmitter`).
+#[derive(Clone, Debug)]
+pub struct Actor<'a> {
+    pub uuid: Uuid,
+    pub pos: (f64, f64, f64),
+    /// `getAttributeValue(Attributes.WAYPOINT_TRANSMIT_RANGE)`, crouch and helmet
+    /// modifiers included.
+    pub transmit_range: f64,
+    /// `getAttributeValue(Attributes.WAYPOINT_RECEIVE_RANGE)`; 0 for entities.
+    pub receive_range: f64,
+    /// `Entity.isSpectator()`.
+    pub spectator: bool,
+    /// `Entity.firstTick`: `makeWaypointConnectionWith` refuses such a source.
+    pub first_tick: bool,
+    /// `ServerPlayer.getChunkTrackingView()`; `None` for entities.
+    pub view: Option<TrackingView>,
+    /// `LivingEntity.locatorBarIcon`: the player's icon, kept across leave and rejoin.
+    pub icon: &'a WaypointIcon,
+    /// `Team.getColor()` mapped the way `Waypoint.Icon.cloneAndAssignStyle` maps it.
+    pub team_rgb: Option<i32>,
+}
+
+/// The entity lookups the waypoint code needs. The server and the parity probe
+/// implement it over their own state.
+pub trait WaypointWorld {
+    fn actor(&self, eid: i32) -> Option<Actor<'_>>;
+    /// `ServerWaypointManager.isLocatorBarEnabledFor`.
+    fn locator_bar(&self) -> bool;
+    /// `Entity.hasIndirectPassenger(receiver)` for `source`.
+    fn has_indirect_passenger(&self, source: i32, receiver: i32) -> bool;
+    /// `Player#hideEntity`: `receiver` hid `source`, so no waypoint links them. Vanished players are hidden from
+    /// viewers without `sv.see`, and their locator-bar waypoint must not show them. Default: nothing is hidden.
+    fn hides(&self, _receiver: i32, _source: i32) -> bool {
+        false
+    }
+}
+
+/// Where one packet for one receiver goes.
+pub type Outbox<'a> = dyn FnMut(i32, TrackedWaypoint) + 'a;
+
+pub use beichen_state::waypoints::{Connection, Kind, ReceiverRows};
+
+fn block_of(p: (f64, f64, f64)) -> (i32, i32, i32) {
+    (p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32)
+}
+
+fn chunk_of(b: (i32, i32, i32)) -> (i32, i32) {
+    (b.0 >> 4, b.2 >> 4)
+}
+
+/// `BlockPos.distManhattan`.
+fn manhattan(a: (i32, i32, i32), b: (i32, i32, i32)) -> i32 {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
+}
+
+/// `ChunkPos.getChessboardDistance`.
+fn chessboard(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
+
+/// `Entity.distanceTo(Entity)` (`Entity`): the components are
+/// floats and so is the square root.
+fn distance(a: (f64, f64, f64), b: (f64, f64, f64)) -> f32 {
+    let xd = (a.0 - b.0) as f32;
+    let yd = (a.1 - b.1) as f32;
+    let zd = (a.2 - b.2) as f32;
+    (xd * xd + yd * yd + zd * zd).sqrt()
+}
+
+/// `WaypointTransmitter.isChunkVisible`: `isInViewDistance`, which
+/// does not include the neighbour ring (`ChunkTrackingView`).
+fn chunk_visible(receiver: &Actor, chunk: (i32, i32)) -> bool {
+    receiver.view.is_some_and(|v| v.contains_inner(chunk.0, chunk.1))
+}
+
+struct ReceiverInfo<'a> {
+    actor: Actor<'a>,
+    hidden: Option<&'a rustc_hash::FxHashSet<i32>>,
+}
+
+struct SourceInfo {
+    pos: (f64, f64, f64),
+    transmit_range: f64,
+    spectator: bool,
+    first_tick: bool,
+    team_rgb: Option<i32>,
+    has_passengers: bool,
+    trust_row_icon: bool,
+}
+
+trait WaypointBackend {
+    fn locator_bar(&self) -> bool;
+    fn receiver_info(&self, eid: i32) -> Option<ReceiverInfo<'_>>;
+    fn source_info(&self, eid: i32) -> Option<SourceInfo>;
+    fn hides(&self, receiver: i32, source: i32, recv_hidden: Option<&rustc_hash::FxHashSet<i32>>) -> bool;
+    fn has_indirect_passenger(&self, source: i32, receiver: i32, has_passengers: bool) -> bool;
+}
+
+impl WaypointBackend for &dyn WaypointWorld {
+    fn locator_bar(&self) -> bool {
+        (*self).locator_bar()
+    }
+
+    fn receiver_info(&self, eid: i32) -> Option<ReceiverInfo<'_>> {
+        (*self).actor(eid).map(|actor| ReceiverInfo { actor, hidden: None })
+    }
+
+    fn source_info(&self, eid: i32) -> Option<SourceInfo> {
+        (*self).actor(eid).map(|a| SourceInfo {
+            pos: a.pos,
+            transmit_range: a.transmit_range,
+            spectator: a.spectator,
+            first_tick: a.first_tick,
+            team_rgb: a.team_rgb,
+            has_passengers: true,
+            trust_row_icon: false,
+        })
+    }
+
+    fn hides(&self, receiver: i32, source: i32, _recv_hidden: Option<&rustc_hash::FxHashSet<i32>>) -> bool {
+        (*self).hides(receiver, source)
+    }
+
+    fn has_indirect_passenger(&self, source: i32, receiver: i32, _has_passengers: bool) -> bool {
+        (*self).has_indirect_passenger(source, receiver)
+    }
+}
+
+#[inline]
+fn dist_or_compute(cached: &mut Option<f32>, a: (f64, f64, f64), b: (f64, f64, f64)) -> f32 {
+    if let Some(d) = *cached {
+        return d;
+    }
+    let d = distance(a, b);
+    *cached = Some(d);
+    d
+}
+
+/// `WaypointTransmitter.isReallyFar`.
+fn really_far(source: &Actor, receiver: &Actor) -> bool {
+    distance(source.pos, receiver.pos) > REALLY_FAR
+}
+
+/// `WaypointTransmitter.doesSourceIgnoreReceiver`.
+fn ignores(world: &dyn WaypointWorld, source_eid: i32, source: &Actor, receiver_eid: i32, receiver: &Actor) -> bool {
+    if world.hides(receiver_eid, source_eid) {
+        return true;
+    }
+    if receiver.spectator {
+        return false;
+    }
+    if !source.spectator && !world.has_indirect_passenger(source_eid, receiver_eid) {
+        let broadcast = source.transmit_range.min(receiver.receive_range);
+        return distance(source.pos, receiver.pos) as f64 >= broadcast;
+    }
+    true
+}
+
+/// `WaypointTransmitter.doesSourceIgnoreReceiver`, caching distance for `really_far`.
+#[inline]
+fn ignores_source<W: WaypointBackend>(
+    world: &W,
+    source_eid: i32,
+    source: &SourceInfo,
+    receiver_eid: i32,
+    receiver: &Actor<'_>,
+    recv_hidden: Option<&rustc_hash::FxHashSet<i32>>,
+) -> (bool, Option<f32>) {
+    if world.hides(receiver_eid, source_eid, recv_hidden) {
+        return (true, None);
+    }
+    if receiver.spectator {
+        return (false, None);
+    }
+    if !source.spectator && !world.has_indirect_passenger(source_eid, receiver_eid, source.has_passengers) {
+        let broadcast = source.transmit_range.min(receiver.receive_range);
+        let xd = (source.pos.0 - receiver.pos.0) as f32;
+        let yd = (source.pos.1 - receiver.pos.1) as f32;
+        let zd = (source.pos.2 - receiver.pos.2) as f32;
+        let d2 = xd * xd + yd * yd + zd * zd;
+        if broadcast <= 0.0 && d2 >= 0.0 {
+            return (true, None);
+        }
+        if d2 < 1.0e12 && broadcast >= 1.0e7 {
+            return (false, None);
+        }
+        let d = d2.sqrt();
+        return (d as f64 >= broadcast, Some(d));
+    }
+    (true, None)
+}
+
+/// `EntityAzimuthConnection`'s angle (`WaypointTransmitter`,
+/// ): `receiver - source`, rotated clockwise (`Vec3.rotateClockwise90`,
+/// `Vec3`), then `Mth.atan2(direction.z, direction.x)`.
+#[inline]
+fn azimuth_pos(source_pos: (f64, f64, f64), receiver_pos: (f64, f64, f64)) -> f32 {
+    let dx = receiver_pos.0 - source_pos.0;
+    let dz = receiver_pos.2 - source_pos.2;
+    mc_rules::mth::atan2(dx, -dz) as f32
+}
+
+/// `Waypoint.Icon.cloneAndAssignStyle` (`Waypoint`): the team colour
+/// stands in when the icon has none.
+fn assigned_icon(icon: &WaypointIcon, team: Option<i32>) -> WaypointIcon {
+    WaypointIcon { style: icon.style.clone(), color: icon.color.or(team) }
+}
+
+/// `LivingEntity.makeWaypointConnectionWith` (`LivingEntity`).
+fn make_connection(world: &dyn WaypointWorld, receiver_eid: i32, source: &WaypointSource) -> Option<Connection> {
+    let receiver = world.actor(receiver_eid)?;
+    let src = world.actor(source.eid)?;
+    if src.first_tick || ignores(world, source.eid, &src, receiver_eid, &receiver) {
+        return None;
+    }
+    let icon = assigned_icon(&source.icon, src.team_rgb);
+    let block = block_of(src.pos);
+    let chunk = chunk_of(block);
+    let kind = if really_far(&src, &receiver) {
+        Kind::Azimuth { last: azimuth_pos(src.pos, receiver.pos) }
+    } else if !chunk_visible(&receiver, chunk) {
+        Kind::Chunk { last: chunk }
+    } else {
+        Kind::Block { last: block }
+    };
+    Some(Connection { receiver: receiver_eid, source: source.eid, uuid: source.uuid, icon, kind })
+}
+
+#[inline]
+fn make_kind(
+    receiver: &Actor<'_>,
+    src: &SourceInfo,
+    src_block: (i32, i32, i32),
+    src_chunk: (i32, i32),
+    dist_opt: &mut Option<f32>,
+) -> Kind {
+    if dist_or_compute(dist_opt, src.pos, receiver.pos) > REALLY_FAR {
+        Kind::Azimuth { last: azimuth_pos(src.pos, receiver.pos) }
+    } else if !chunk_visible(receiver, src_chunk) {
+        Kind::Chunk { last: src_chunk }
+    } else {
+        Kind::Block { last: src_block }
+    }
+}
+
+fn try_make_conn<W: WaypointBackend>(
+    world: &W,
+    receiver_eid: i32,
+    recv: &Actor<'_>,
+    recv_hidden: Option<&rustc_hash::FxHashSet<i32>>,
+    source: &WaypointSource,
+) -> Option<Connection> {
+    let src = world.source_info(source.eid)?;
+    if src.first_tick {
+        return None;
+    }
+    let (ignored, mut dist_opt) = ignores_source(world, source.eid, &src, receiver_eid, recv, recv_hidden);
+    if ignored {
+        return None;
+    }
+    let icon = assigned_icon(&source.icon, src.team_rgb);
+    let src_block = block_of(src.pos);
+    let src_chunk = chunk_of(src_block);
+    let kind = make_kind(recv, &src, src_block, src_chunk, &mut dist_opt);
+    Some(Connection { receiver: receiver_eid, source: source.eid, uuid: source.uuid, icon, kind })
+}
+
+/// The packet of one connection state: `addWaypointAzimuth`/`…Position`/`…Chunk`
+/// (or their `update…` forms) of `ClientboundTrackedWaypointPacket`.
+fn packet(op: Operation, c: &Connection) -> TrackedWaypoint {
+    match c.kind {
+        Kind::Azimuth { last } => TrackedWaypoint::azimuth(op, c.uuid, c.icon.clone(), last),
+        Kind::Block { last } => TrackedWaypoint::position(op, c.uuid, c.icon.clone(), last),
+        Kind::Chunk { last } => TrackedWaypoint {
+            operation: op,
+            uuid: c.uuid,
+            icon: c.icon.clone(),
+            kind: WaypointKind::Chunk { x: last.0, z: last.1 },
+        },
+    }
+}
+
+trait WaypointManagerExt {
+    fn source_index(&self, eid: i32) -> Option<usize>;
+    fn create_at(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, receiver: i32, index: usize);
+    #[allow(clippy::too_many_arguments)]
+    fn update_row_fast<W: WaypointBackend>(
+        world: &W,
+        sources: &[WaypointSource],
+        out: &mut Outbox<'_>,
+        receiver: i32,
+        recv: Option<&Actor<'_>>,
+        recv_hidden: Option<&rustc_hash::FxHashSet<i32>>,
+        rows: &mut ReceiverRows,
+        at: usize,
+    ) -> bool;
+    fn track_source(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, source: WaypointSource);
+    fn untrack_source(&mut self, out: &mut Outbox<'_>, eid: i32);
+    fn add_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32);
+    fn remove_player(&mut self, out: &mut Outbox<'_>, eid: i32);
+    fn update_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32);
+    fn update_player_impl<W: WaypointBackend>(&mut self, world: &W, out: &mut Outbox<'_>, eid: i32);
+    fn update_player_with_recv<W: WaypointBackend>(
+        &mut self,
+        world: &W,
+        out: &mut Outbox<'_>,
+        eid: i32,
+        recv_info: Option<ReceiverInfo<'_>>,
+    );
+    fn remake_connections(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32);
+    fn break_all(&mut self, out: &mut Outbox<'_>);
+}
+
+impl WaypointManagerExt for WaypointManager {
+    fn source_index(&self, eid: i32) -> Option<usize> {
+        self.sources.iter().position(|s| s.eid == eid)
+    }
+
+    /// `ServerWaypointManager.createConnection` for the source at
+    /// `index`: a TRACK when a connection is made, and an UNTRACK when an old
+    /// one is dropped and none is made.
+    fn create_at(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, receiver: i32, index: usize) {
+        if receiver == self.sources[index].eid || !world.locator_bar() {
+            return;
+        }
+        let uuid = self.sources[index].uuid;
+        match make_connection(world, receiver, &self.sources[index]) {
+            Some(conn) => {
+                out(receiver, packet(Operation::Track, &conn));
+                self.rows.entry(receiver).or_default().upsert(conn);
+            }
+            None => {
+                if let Some(rows) = self.rows.get_mut(&receiver) {
+                    if let Some(at) = rows.position(uuid) {
+                        rows.remove_at(at);
+                        out(receiver, TrackedWaypoint::remove(uuid));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ServerWaypointManager.updateConnection` for row `at` of
+    /// `receiver`. Returns whether the row is still there. The locator gate is
+    /// the caller's (`update_player`), so it is not read per row.
+    #[inline]
+    fn update_row_fast<W: WaypointBackend>(
+        world: &W,
+        sources: &[WaypointSource],
+        out: &mut Outbox<'_>,
+        receiver: i32,
+        recv: Option<&Actor<'_>>,
+        recv_hidden: Option<&rustc_hash::FxHashSet<i32>>,
+        rows: &mut ReceiverRows,
+        at: usize,
+    ) -> bool {
+        let (source, uuid, kind) = {
+            let Some(c) = rows.list.get(at) else { return false };
+            (c.source, c.uuid, c.kind)
+        };
+        if let (Some(recv), Some(src)) = (recv, world.source_info(source)) {
+            let (ignored, mut dist_opt) = ignores_source(world, source, &src, receiver, recv, recv_hidden);
+            if !ignored {
+                match kind {
+                    Kind::Azimuth { last } => {
+                        if dist_or_compute(&mut dist_opt, src.pos, recv.pos) > REALLY_FAR
+                            && !chunk_visible(recv, chunk_of(block_of(src.pos)))
+                        {
+                            let current = azimuth_pos(src.pos, recv.pos);
+                            if (current - last).abs() > AZIMUTH_STEP {
+                                rows.list[at].kind = Kind::Azimuth { last: current };
+                                out(receiver, packet(Operation::Update, &rows.list[at]));
+                            }
+                            return true;
+                        }
+                    }
+                    Kind::Block { last } => {
+                        let src_block = block_of(src.pos);
+                        let diff = manhattan(last, src_block);
+                        if diff <= 1 {
+                            if diff > 0 {
+                                rows.list[at].kind = Kind::Block { last: src_block };
+                                out(receiver, packet(Operation::Update, &rows.list[at]));
+                            }
+                            return true;
+                        }
+                    }
+                    Kind::Chunk { last } => {
+                        let src_chunk = chunk_of(block_of(src.pos));
+                        let diff = chessboard(last, src_chunk);
+                        if diff <= 1 && !chunk_visible(recv, last) {
+                            if diff > 0 {
+                                rows.list[at].kind = Kind::Chunk { last: src_chunk };
+                                out(receiver, packet(Operation::Update, &rows.list[at]));
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            if !src.first_tick && !ignored {
+                let src_block = block_of(src.pos);
+                let src_chunk = chunk_of(src_block);
+                if src.team_rgb.is_none() && (src.trust_row_icon || rows.list[at].icon.color.is_none()) {
+                    rows.list[at].kind = make_kind(recv, &src, src_block, src_chunk, &mut dist_opt);
+                    out(receiver, packet(Operation::Track, &rows.list[at]));
+                    return true;
+                }
+                if let Some(s) = sources.iter().find(|s| s.eid == source) {
+                    rows.list[at].icon = assigned_icon(&s.icon, src.team_rgb);
+                    rows.list[at].kind = make_kind(recv, &src, src_block, src_chunk, &mut dist_opt);
+                    out(receiver, packet(Operation::Track, &rows.list[at]));
+                    return true;
+                }
+            }
+        }
+        rows.remove_at(at);
+        out(receiver, TrackedWaypoint::remove(uuid));
+        false
+    }
+
+    /// `ServerWaypointManager.trackWaypoint` ( of the manager's own
+    /// tracking): the transmitter joins the set, then every receiver gets a
+    /// connection to it.
+    fn track_source(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, source: WaypointSource) {
+        let eid = source.eid;
+        match self.source_index(eid) {
+            Some(j) => self.sources[j] = source,
+            None => self.sources.push(source),
+        }
+        let Some(j) = self.source_index(eid) else { return };
+        for r in 0..self.receivers.len() {
+            let receiver = self.receivers[r];
+            self.create_at(world, out, receiver, j);
+        }
+    }
+
+    /// `ServerWaypointManager.untrackWaypoint`: every receiver's
+    /// connection to the transmitter is disconnected, then the transmitter leaves
+    /// the set.
+    fn untrack_source(&mut self, out: &mut Outbox<'_>, eid: i32) {
+        let Some(j) = self.source_index(eid) else { return };
+        let uuid = self.sources[j].uuid;
+        for (&receiver, rows) in self.rows.iter_mut() {
+            if let Some(at) = rows.position(uuid) {
+                rows.remove_at(at);
+                out(receiver, TrackedWaypoint::remove(uuid));
+            }
+        }
+        self.sources.remove(j);
+    }
+
+    /// `ServerWaypointManager.addPlayer`: the player becomes a
+    /// receiver and gets a connection to every transmitter; a transmitting
+    /// player is then tracked.
+    fn add_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+        if !self.receivers.contains(&eid) {
+            self.receivers.push(eid);
+        }
+        for j in 0..self.sources.len() {
+            self.create_at(world, out, eid, j);
+        }
+        let Some(actor) = world.actor(eid) else { return };
+        if actor.transmit_range > 0.0 {
+            self.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon: actor.icon.clone() });
+        }
+    }
+
+    /// `ServerWaypointManager.removePlayer`: the player's own rows
+    /// are disconnected, then the player is untracked as a transmitter.
+    fn remove_player(&mut self, out: &mut Outbox<'_>, eid: i32) {
+        if let Some(rows) = self.rows.remove(&eid) {
+            for c in rows.iter() {
+                out(eid, TrackedWaypoint::remove(c.uuid));
+            }
+        }
+        self.untrack_source(out, eid);
+        self.receivers.retain(|r| *r != eid);
+    }
+
+    /// `ServerWaypointManager.updatePlayer`: every existing row of
+    /// the receiver is updated or re-made, then every transmitter it has no row
+    /// for is tried.
+    fn update_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+        self.update_player_impl(&world, out, eid);
+    }
+
+    fn update_player_impl<W: WaypointBackend>(&mut self, world: &W, out: &mut Outbox<'_>, eid: i32) {
+        if !world.locator_bar() {
+            return;
+        }
+        let recv_info = world.receiver_info(eid);
+        self.update_player_with_recv(world, out, eid, recv_info);
+    }
+
+    fn update_player_with_recv<W: WaypointBackend>(
+        &mut self,
+        world: &W,
+        out: &mut Outbox<'_>,
+        eid: i32,
+        recv_info: Option<ReceiverInfo<'_>>,
+    ) {
+        let recv = recv_info.as_ref().map(|r| &r.actor);
+        let recv_hidden = recv_info.as_ref().and_then(|r| r.hidden);
+        if let Some(rows) = self.rows.get_mut(&eid) {
+            let mut at = 0;
+            while at < rows.len() {
+                if Self::update_row_fast(world, &self.sources, out, eid, recv, recv_hidden, rows, at) {
+                    at += 1;
+                }
+            }
+        }
+        let n_sources = self.sources.len();
+        if n_sources == 0 {
+            return;
+        }
+        let Some(recv) = recv else { return };
+        let row_len = self.rows.get(&eid).map_or(0, |r| r.len());
+        if row_len == n_sources || (row_len + 1 == n_sources && self.sources.iter().any(|s| s.eid == eid)) {
+            return;
+        }
+        match self.rows.get_mut(&eid) {
+            Some(rows) => {
+                for s in &self.sources {
+                    if s.eid == eid || rows.contains(s.uuid) {
+                        continue;
+                    }
+                    if let Some(conn) = try_make_conn(world, eid, recv, recv_hidden, s) {
+                        out(eid, packet(Operation::Track, &conn));
+                        rows.upsert(conn);
+                    }
+                }
+            }
+            None => {
+                let mut new_rows: Option<ReceiverRows> = None;
+                for s in &self.sources {
+                    if s.eid == eid {
+                        continue;
+                    }
+                    if let Some(conn) = try_make_conn(world, eid, recv, recv_hidden, s) {
+                        out(eid, packet(Operation::Track, &conn));
+                        new_rows.get_or_insert_with(ReceiverRows::default).upsert(conn);
+                    }
+                }
+                if let Some(rows) = new_rows {
+                    self.rows.insert(eid, rows);
+                }
+            }
+        }
+    }
+
+    /// `ServerWaypointManager.remakeConnections`: every receiver's
+    /// connection to one transmitter is re-made.
+    fn remake_connections(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+        let Some(j) = self.source_index(eid) else { return };
+        for r in 0..self.receivers.len() {
+            let receiver = self.receivers[r];
+            self.create_at(world, out, receiver, j);
+        }
+    }
+
+    /// `ServerWaypointManager.breakAllConnections`.
+    fn break_all(&mut self, out: &mut Outbox<'_>) {
+        for (receiver, rows) in std::mem::take(&mut self.rows) {
+            for c in rows.iter() {
+                out(receiver, TrackedWaypoint::remove(c.uuid));
+            }
+        }
+    }
+}
+
+/// `ServerLevel.onTrackingStart` (`ServerLevel`): a player that
+/// receives waypoints joins the level's receivers.
+pub fn tracking_start(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+    if world.actor(eid).is_some_and(|a| a.receive_range > 0.0) {
+        m.add_player(world, out, eid);
+    }
+}
+
+/// `ServerLevel.onTrackingEnd` (`ServerLevel`).
+pub fn tracking_end(m: &mut WaypointManager, out: &mut Outbox<'_>, eid: i32) {
+    m.remove_player(out, eid);
+}
+
+/// `ServerChunkCache.move` (`ServerChunkCache`): a moved receiver
+/// re-evaluates its own row.
+pub fn moved(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+    if !world.locator_bar() {
+        return;
+    }
+    if let Some(actor) = world.actor(eid) {
+        if actor.receive_range > 0.0 {
+            m.update_player_with_recv(&world, out, eid, Some(ReceiverInfo { actor, hidden: None }));
+        }
+    }
+}
+
+/// `LivingEntity.onAttributeUpdated` for `waypoint_transmit_range`
+/// (`LivingEntity`): a positive range tracks the transmitter with
+/// its current icon, zero untracks it.
+pub fn transmit_changed(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+    let Some(actor) = world.actor(eid) else { return };
+    if actor.transmit_range > 0.0 {
+        m.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon: actor.icon.clone() });
+    } else {
+        m.untrack_source(out, eid);
+    }
+}
+
+/// `ServerPlayer.onAttributeUpdated` for `waypoint_receive_range`
+/// (`ServerPlayer`): a positive range adds the receiver, zero
+/// removes it.
+pub fn receive_changed(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+    if world.actor(eid).is_some_and(|a| a.receive_range > 0.0) {
+        m.add_player(world, out, eid);
+    } else {
+        m.remove_player(out, eid);
+    }
+}
+
+/// `MinecraftServer.onGameRuleChanged` for `locator_bar` (`MinecraftServer`):
+/// on, every player of the level is updated; off, every connection is broken.
+pub fn locator_changed(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, players: &[i32], enabled: bool) {
+    if enabled {
+        for eid in players {
+            m.update_player(world, out, *eid);
+        }
+    } else {
+        m.break_all(out);
+    }
+}
+
+/// `WaypointCommand.mutateIcon` (`WaypointCommand`): the transmitter
+/// is untracked and tracked again with the edited icon, so every receiver gets
+/// an UNTRACK and a TRACK.
+pub fn modify_icon(m: &mut WaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32, icon: WaypointIcon) {
+    let Some(actor) = world.actor(eid) else { return };
+    m.untrack_source(out, eid);
+    m.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon });
+}
+
+/// The server's view of its entities, read in place.
+struct ServerWorld<'a> {
+    server: &'a beichen_state::ServerState,
+}
+
+/// `LivingEntity.locatorBarIcon` of a non-player entity: `Waypoint.Icon.NULL`. Only
+/// players are added as transmitters by their icon (`add_player`), so it is never read.
+static NULL_ICON: LazyLock<WaypointIcon> = LazyLock::new(WaypointIcon::null);
+
+fn actor_of(server: &beichen_state::ServerState, eid: i32) -> Option<Actor<'_>> {
+    if let Some(p) = server.players().players.get(&eid) {
+        return Some(Actor {
+            uuid: p.identity.uuid,
+            pos: (p.pos.x, p.pos.y, p.pos.z),
+            transmit_range: p.attributes.value_of_now(&attributes::WAYPOINT_TRANSMIT_RANGE),
+            receive_range: p.attributes.value_of_now(&attributes::WAYPOINT_RECEIVE_RANGE),
+            spectator: p.gamemode == 3,
+            first_tick: p.first_tick,
+            view: Some(p.view),
+            icon: &p.locator_icon,
+            team_rgb: None,
+        });
+    }
+    let e = server.entity_of(eid)?;
+    Some(Actor {
+        uuid: e.uuid,
+        pos: (e.pos.x, e.pos.y, e.pos.z),
+        // A transmitting entity is a waypoint only once it has been tracked
+        // explicitly (`/waypoint modify`); it can receive nothing.
+        transmit_range: 6.0E7,
+        receive_range: 0.0,
+        spectator: false,
+        first_tick: e.first_tick,
+        view: None,
+        icon: &NULL_ICON,
+        team_rgb: None,
+    })
+}
+
+fn passengers_contain(server: &beichen_state::ServerState, source: i32, receiver: i32, depth: u32) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(e) = server.entity_of(source) else { return false };
+    e.passengers.iter().any(|&p| p == receiver || passengers_contain(server, p, receiver, depth + 1))
+}
+
+impl WaypointWorld for ServerWorld<'_> {
+    fn actor(&self, eid: i32) -> Option<Actor<'_>> {
+        actor_of(self.server, eid)
+    }
+
+    fn locator_bar(&self) -> bool {
+        beichen_world::gamerules::get_bool(&self.server.core().gamerules, "locator_bar")
+    }
+
+    fn has_indirect_passenger(&self, source: i32, receiver: i32) -> bool {
+        passengers_contain(self.server, source, receiver, 0)
+    }
+
+    fn hides(&self, receiver: i32, source: i32) -> bool {
+        self.server.players().players.get(&receiver).is_some_and(|p| p.hides_entity(source))
+    }
+}
+
+impl WaypointBackend for ServerWorld<'_> {
+    #[inline]
+    fn locator_bar(&self) -> bool {
+        beichen_world::gamerules::get_bool(&self.server.core().gamerules, "locator_bar")
+    }
+
+    #[inline]
+    fn receiver_info(&self, eid: i32) -> Option<ReceiverInfo<'_>> {
+        if let Some(p) = self.server.players().players.get(&eid) {
+            return Some(ReceiverInfo {
+                actor: Actor {
+                    uuid: p.identity.uuid,
+                    pos: (p.pos.x, p.pos.y, p.pos.z),
+                    transmit_range: 0.0,
+                    receive_range: p.attributes.value_of_now(&attributes::WAYPOINT_RECEIVE_RANGE),
+                    spectator: p.gamemode == 3,
+                    first_tick: p.first_tick,
+                    view: Some(p.view),
+                    icon: &p.locator_icon,
+                    team_rgb: None,
+                },
+                hidden: Some(&p.hidden_entities),
+            });
+        }
+        actor_of(self.server, eid).map(|actor| ReceiverInfo { actor, hidden: None })
+    }
+
+    #[inline]
+    fn source_info(&self, eid: i32) -> Option<SourceInfo> {
+        if let Some(p) = self.server.players().players.get(&eid) {
+            return Some(SourceInfo {
+                pos: (p.pos.x, p.pos.y, p.pos.z),
+                transmit_range: p.attributes.value_of_now(&attributes::WAYPOINT_TRANSMIT_RANGE),
+                spectator: p.gamemode == 3,
+                first_tick: p.first_tick,
+                team_rgb: None,
+                has_passengers: false,
+                trust_row_icon: true,
+                });
+        }
+        let e = self.server.entity_of(eid)?;
+        Some(SourceInfo {
+            pos: (e.pos.x, e.pos.y, e.pos.z),
+            transmit_range: 6.0E7,
+            spectator: false,
+            first_tick: e.first_tick,
+            team_rgb: None,
+            has_passengers: !e.passengers.is_empty(),
+            trust_row_icon: true,
+        })
+    }
+
+    #[inline]
+    fn hides(&self, receiver: i32, source: i32, recv_hidden: Option<&rustc_hash::FxHashSet<i32>>) -> bool {
+        match recv_hidden {
+            Some(hidden) => !hidden.is_empty() && hidden.contains(&source),
+            None => self.server.players().players.get(&receiver).is_some_and(|p| p.hides_entity(source)),
+        }
+    }
+
+    #[inline]
+    fn has_indirect_passenger(&self, source: i32, receiver: i32, has_passengers: bool) -> bool {
+        has_passengers && passengers_contain(self.server, source, receiver, 0)
+    }
+}
+
+/// Runs one manager operation for `level` with the server as its world. The
+/// manager is taken out of the level while it runs, so its packets and the
+/// entity reads never alias.
+fn with_manager(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    op: impl FnOnce(&mut WaypointManager, &dyn WaypointWorld, &mut Outbox<'_>),
+) {
+    let mut manager = std::mem::take(server.waypoints_mut(level));
+    {
+        let world = ServerWorld { server };
+        let players = &server.players().players;
+        let mut out = |receiver: i32, packet: TrackedWaypoint| {
+            if let Some(p) = players.get(&receiver) {
+                p.conn.send(TrackedWaypoint::ID, &packet);
+            }
+        };
+        op(&mut manager, &world, &mut out);
+    }
+    *server.waypoints_mut(level) = manager;
+}
+
+/// `ServerLevel.onTrackingStart` for a joining player (`ServerPlayer` constructor
+/// → `PlayerList.placeNewPlayer`). A joining player is a first-tick source until
+/// its first tick (`Entity.firstTick`).
+pub fn on_join(server: &mut beichen_state::ServerState, eid: i32) {
+    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+        p.first_tick = true;
+    }
+    let level = server.player_level(eid);
+    with_manager(server, level, |m, world, out| tracking_start(m, world, out, eid));
+}
+
+/// `Player#hideEntity` / `showEntity` changed `viewer`'s pairs: its waypoint rows are re-evaluated, so a newly
+/// hidden subject's connection is untracked and a shown one is tracked again.
+pub fn hide_changed(server: &mut beichen_state::ServerState, viewer: i32) {
+    let level = server.player_level(viewer);
+    with_manager(server, level, |m, world, out| m.update_player(world, out, viewer));
+}
+
+/// `ServerLevel.onTrackingEnd` for a leaving player.
+pub fn on_leave(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) {
+    with_manager(server, level, |m, _world, out| tracking_end(m, out, eid));
+}
+
+/// `Entity.removeAfterChangingDimensions` (`Entity`): the old
+/// level's tracking ends and the new level's tracking starts.
+pub fn on_dimension_change(server: &mut beichen_state::ServerState, eid: i32, from: LevelId, to: LevelId) {
+    on_leave(server, eid, from);
+    with_manager(server, to, |m, world, out| tracking_start(m, world, out, eid));
+}
+
+/// `ServerChunkCache.move` for a moved player.
+pub fn on_move(server: &mut beichen_state::ServerState, eid: i32) {
+    if !beichen_world::gamerules::get_bool(&server.core().gamerules, "locator_bar") {
+        return;
+    }
+    let Some(p) = server.players().players.get(&eid) else { return };
+    if p.attributes.value_of_now(&attributes::WAYPOINT_RECEIVE_RANGE) <= 0.0 {
+        return;
+    }
+    let level = p.level;
+    let m = server.waypoints(level);
+    if m.sources.is_empty() && m.rows.get(&eid).is_none_or(|r| r.len() == 0) {
+        return;
+    }
+    let mut manager = std::mem::take(server.waypoints_mut(level));
+    {
+        let world = ServerWorld { server };
+        let players = &server.players().players;
+        let mut out = |receiver: i32, packet: TrackedWaypoint| {
+            if let Some(p) = players.get(&receiver) {
+                p.conn.send(TrackedWaypoint::ID, &packet);
+            }
+        };
+        manager.update_player_impl(&world, &mut out, eid);
+    }
+    *server.waypoints_mut(level) = manager;
+}
+
+/// The crouch modifier id (`ServerPlayer.WAYPOINT_TRANSMIT_RANGE_CROUCH_MODIFIER`, `ServerPlayer`).
+const CROUCH_MODIFIER: &str = "minecraft:waypoint_transmit_range_crouch";
+
+/// `ServerPlayer.updatePlayerAttributes`'s crouch half (`ServerPlayer`): a crouching player's transmit
+/// range is multiplied by 0 through `ADD_MULTIPLIED_TOTAL -1`.
+fn crouch_modifier() -> attributes::AttributeModifier {
+    attributes::AttributeModifier {
+        id: CROUCH_MODIFIER.to_string(),
+        amount: -1.0,
+        operation: attributes::ModifierOp::AddMultipliedTotal,
+    }
+}
+
+/// The per-tick waypoint half of a player, run from `Server::player_tick` before the attribute sync:
+/// - the crouch modifier follows the sneak state (`ServerPlayer.updatePlayerAttributes`, `ServerPlayer`);
+/// - every attribute changed since the last tick reaches its hook (`LivingEntity.refreshDirtyAttributes`,
+///   `LivingEntity`): the receive range first (`ServerPlayer.onAttributeUpdated` handles it before its
+///   `super` call, `ServerPlayer`), then the transmit range (`LivingEntity`). A helmet's
+///   hide modifier arrives the same way, through the item modifiers;
+/// - a team join or leave re-makes the player's connections as transmitter
+///   (`ServerScoreboard.updatePlayerWaypoint`, `ServerScoreboard`).
+pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
+    let (receive, transmit, remake) = {
+        let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
+        let inst = p.attributes.ensure(&attributes::WAYPOINT_TRANSMIT_RANGE);
+        if p.input_shift {
+            let already = inst
+                .get_modifier(CROUCH_MODIFIER)
+                .is_some_and(|m| m.amount == -1.0 && m.operation == attributes::ModifierOp::AddMultipliedTotal);
+            if !already {
+                inst.add_or_update_transient_modifier(crouch_modifier());
+            }
+        } else {
+            inst.remove_modifier(CROUCH_MODIFIER);
+        }
+        let dirty = p.attributes.take_pending_update();
+        (
+            dirty.contains(&attributes::WAYPOINT_RECEIVE_RANGE.name),
+            dirty.contains(&attributes::WAYPOINT_TRANSMIT_RANGE.name),
+            std::mem::take(&mut p.waypoint_remake),
+        )
+    };
+    if !receive && !transmit && !remake {
+        return;
+    }
+    let level = server.player_level(eid);
+    with_manager(server, level, |m, world, out| {
+        if receive {
+            receive_changed(m, world, out, eid);
+        }
+        if transmit {
+            transmit_changed(m, world, out, eid);
+        }
+        if remake {
+            m.remake_connections(world, out, eid);
+        }
+    });
+}
+
+
+/// `MinecraftServer.onGameRuleChanged` for `locator_bar` on: every player of
+/// `level` is re-evaluated.
+pub fn refresh_level(server: &mut beichen_state::ServerState, level: LevelId) {
+    let players: Vec<i32> = server.players().players.iter().filter(|(_, p)| p.level == level).map(|(eid, _)| *eid).collect();
+    with_manager(server, level, |m, world, out| locator_changed(m, world, out, &players, true));
+}
+
+/// The off branch of `MinecraftServer.onGameRuleChanged` (`breakAllConnections`).
+pub fn break_connections(server: &mut beichen_state::ServerState, level: LevelId) {
+    with_manager(server, level, |m, world, out| locator_changed(m, world, out, &[], false));
+}
+
+/// `WaypointCommand.mutateIcon` on the server: a player's `locatorBarIcon` is
+/// stored on the player (it survives leave and rejoin), then the transmitter is
+/// re-tracked with it in its level.
+pub fn set_icon(server: &mut beichen_state::ServerState, eid: i32, icon: WaypointIcon) {
+    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+        p.locator_icon = icon.clone();
+    }
+    let level = server.entity_level(eid);
+    with_manager(server, level, |m, world, out| modify_icon(m, world, out, eid, icon));
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::math::ChunkPos;
+    use mc_protocol::packets::tracked_waypoint::{STYLE_BOWTIE, STYLE_DEFAULT};
+    use std::collections::{HashMap, HashSet};
+
+    #[allow(dead_code)]
+    mod baseline_ref {
+        use mc_protocol::packets::tracked_waypoint::{Operation, TrackedWaypoint, WaypointIcon, WaypointKind};
+        use rustc_hash::FxHashMap;
+        use std::collections::BTreeMap;
+        use uuid::Uuid;
+
+        use super::super::{Actor, Connection, Kind, Outbox, WaypointWorld, AZIMUTH_STEP, REALLY_FAR};
+        use beichen_state::waypoints::WaypointSource;
+
+        #[derive(Default)]
+        pub struct BaseWaypointManager {
+            pub sources: Vec<WaypointSource>,
+            pub receivers: Vec<i32>,
+            pub rows: BTreeMap<i32, BaseReceiverRows>,
+        }
+
+        /// One receiver's rows: `ServerBaseWaypointManager.connections.row(player)`
+        /// (`Table<ServerPlayer, WaypointTransmitter, Connection>`). The rows
+        /// keep creation order, which the packet order follows; `at` finds a
+        /// transmitter's row by uuid without scanning the list.
+        #[derive(Default)]
+        pub struct BaseReceiverRows {
+            list: Vec<Connection>,
+            at: FxHashMap<Uuid, usize>,
+        }
+
+        impl BaseReceiverRows {
+            pub fn iter(&self) -> std::slice::Iter<'_, Connection> {
+                self.list.iter()
+            }
+
+            pub(super) fn len(&self) -> usize {
+                self.list.len()
+            }
+
+            fn position(&self, uuid: Uuid) -> Option<usize> {
+                self.at.get(&uuid).copied()
+            }
+
+            fn contains(&self, uuid: Uuid) -> bool {
+                self.at.contains_key(&uuid)
+            }
+
+            /// Replaces the row of the same transmitter, or appends a new one.
+            fn upsert(&mut self, conn: Connection) {
+                match self.position(conn.uuid) {
+                    Some(at) => self.list[at] = conn,
+                    None => {
+                        self.at.insert(conn.uuid, self.list.len());
+                        self.list.push(conn);
+                    }
+                }
+            }
+
+            /// Drops the row at `at`; the rows after it keep their order.
+            fn remove_at(&mut self, at: usize) {
+                let c = self.list.remove(at);
+                self.at.remove(&c.uuid);
+                for (i, row) in self.list.iter().enumerate().skip(at) {
+                    self.at.insert(row.uuid, i);
+                }
+            }
+        }
+
+        fn block_of(p: (f64, f64, f64)) -> (i32, i32, i32) {
+            (p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32)
+        }
+
+        fn chunk_of(b: (i32, i32, i32)) -> (i32, i32) {
+            (b.0 >> 4, b.2 >> 4)
+        }
+
+        /// `BlockPos.distManhattan`.
+        fn manhattan(a: (i32, i32, i32), b: (i32, i32, i32)) -> i32 {
+            (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
+        }
+
+        /// `ChunkPos.getChessboardDistance`.
+        fn chessboard(a: (i32, i32), b: (i32, i32)) -> i32 {
+            (a.0 - b.0).abs().max((a.1 - b.1).abs())
+        }
+
+        /// `Entity.distanceTo(Entity)` (`Entity`): the components are
+        /// floats and so is the square root.
+        fn distance(a: (f64, f64, f64), b: (f64, f64, f64)) -> f32 {
+            let xd = (a.0 - b.0) as f32;
+            let yd = (a.1 - b.1) as f32;
+            let zd = (a.2 - b.2) as f32;
+            (xd * xd + yd * yd + zd * zd).sqrt()
+        }
+
+        /// `WaypointTransmitter.isChunkVisible`: `isInViewDistance`, which
+        /// does not include the neighbour ring (`ChunkTrackingView`).
+        fn chunk_visible(receiver: &Actor, chunk: (i32, i32)) -> bool {
+            receiver.view.is_some_and(|v| v.contains_inner(chunk.0, chunk.1))
+        }
+
+        /// `WaypointTransmitter.isReallyFar`.
+        fn really_far(source: &Actor, receiver: &Actor) -> bool {
+            distance(source.pos, receiver.pos) > REALLY_FAR
+        }
+
+        /// `WaypointTransmitter.doesSourceIgnoreReceiver`.
+        fn ignores(world: &dyn WaypointWorld, source_eid: i32, source: &Actor, receiver_eid: i32, receiver: &Actor) -> bool {
+            if world.hides(receiver_eid, source_eid) {
+                return true;
+            }
+            if receiver.spectator {
+                return false;
+            }
+            if !source.spectator && !world.has_indirect_passenger(source_eid, receiver_eid) {
+                let broadcast = source.transmit_range.min(receiver.receive_range);
+                return distance(source.pos, receiver.pos) as f64 >= broadcast;
+            }
+            true
+        }
+
+        /// `EntityAzimuthConnection`'s angle (`WaypointTransmitter`,
+        /// ): `receiver - source`, rotated clockwise (`Vec3.rotateClockwise90`,
+        /// `Vec3`), then `Mth.atan2(direction.z, direction.x)`.
+        fn azimuth(source: &Actor, receiver: &Actor) -> f32 {
+            let dx = receiver.pos.0 - source.pos.0;
+            let dz = receiver.pos.2 - source.pos.2;
+            mc_rules::mth::atan2(dx, -dz) as f32
+        }
+
+        /// `Waypoint.Icon.cloneAndAssignStyle` (`Waypoint`): the team colour
+        /// stands in when the icon has none.
+        fn assigned_icon(icon: &WaypointIcon, team: Option<i32>) -> WaypointIcon {
+            WaypointIcon { style: icon.style.clone(), color: icon.color.or(team) }
+        }
+
+        /// `LivingEntity.makeWaypointConnectionWith` (`LivingEntity`).
+        fn make_connection(world: &dyn WaypointWorld, receiver_eid: i32, source: &WaypointSource) -> Option<Connection> {
+            let receiver = world.actor(receiver_eid)?;
+            let src = world.actor(source.eid)?;
+            if src.first_tick || ignores(world, source.eid, &src, receiver_eid, &receiver) {
+                return None;
+            }
+            let icon = assigned_icon(&source.icon, src.team_rgb);
+            let chunk = chunk_of(block_of(src.pos));
+            let kind = if really_far(&src, &receiver) {
+                Kind::Azimuth { last: azimuth(&src, &receiver) }
+            } else if !chunk_visible(&receiver, chunk) {
+                Kind::Chunk { last: chunk }
+            } else {
+                Kind::Block { last: block_of(src.pos) }
+            };
+            Some(Connection { receiver: receiver_eid, source: source.eid, uuid: source.uuid, icon, kind })
+        }
+
+        /// `WaypointTransmitter.Connection.isBroken` for each kind (
+        /// and the `ChunkConnection.isBroken` override).
+        /// The caller passes the current state of both ends, read once per row.
+        fn is_broken(world: &dyn WaypointWorld, c: &Connection, receiver: &Actor<'_>, src: &Actor<'_>) -> bool {
+            let ignored = ignores(world, c.source, src, c.receiver, receiver);
+            match c.kind {
+                Kind::Azimuth { .. } => {
+                    ignored || chunk_visible(receiver, chunk_of(block_of(src.pos))) || !really_far(src, receiver)
+                }
+                Kind::Block { last } => manhattan(last, block_of(src.pos)) > 1 || ignored,
+                Kind::Chunk { last } => {
+                    if chessboard(last, chunk_of(block_of(src.pos))) > 1 || ignored {
+                        true
+                    } else {
+                        chunk_visible(receiver, last)
+                    }
+                }
+            }
+        }
+
+        /// `Connection.update()` (`WaypointTransmitter`,
+        ///  of the chunk connection): the state to send, or `None` when the
+        /// remembered value did not move past the kind's threshold.
+        fn next_kind(c: &Connection, receiver: &Actor<'_>, src: &Actor<'_>) -> Option<Kind> {
+            match c.kind {
+                Kind::Azimuth { last } => {
+                    let current = azimuth(src, receiver);
+                    ((current - last).abs() > AZIMUTH_STEP).then_some(Kind::Azimuth { last: current })
+                }
+                Kind::Block { last } => {
+                    let current = block_of(src.pos);
+                    (manhattan(current, last) > 0).then_some(Kind::Block { last: current })
+                }
+                Kind::Chunk { last } => {
+                    let current = chunk_of(block_of(src.pos));
+                    (chessboard(current, last) > 0).then_some(Kind::Chunk { last: current })
+                }
+            }
+        }
+
+        /// The packet of one connection state: `addWaypointAzimuth`/`…Position`/`…Chunk`
+        /// (or their `update…` forms) of `ClientboundTrackedWaypointPacket`.
+        fn packet(op: Operation, c: &Connection) -> TrackedWaypoint {
+            match c.kind {
+                Kind::Azimuth { last } => TrackedWaypoint::azimuth(op, c.uuid, c.icon.clone(), last),
+                Kind::Block { last } => TrackedWaypoint::position(op, c.uuid, c.icon.clone(), last),
+                Kind::Chunk { last } => TrackedWaypoint {
+                    operation: op,
+                    uuid: c.uuid,
+                    icon: c.icon.clone(),
+                    kind: WaypointKind::Chunk { x: last.0, z: last.1 },
+                },
+            }
+        }
+
+        impl BaseWaypointManager {
+            fn source_index(&self, eid: i32) -> Option<usize> {
+                self.sources.iter().position(|s| s.eid == eid)
+            }
+
+            /// `ServerBaseWaypointManager.createConnection` for the source at
+            /// `index`: a TRACK when a connection is made, and an UNTRACK when an old
+            /// one is dropped and none is made.
+            fn create_at(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, receiver: i32, index: usize) {
+                if receiver == self.sources[index].eid || !world.locator_bar() {
+                    return;
+                }
+                let uuid = self.sources[index].uuid;
+                match make_connection(world, receiver, &self.sources[index]) {
+                    Some(conn) => {
+                        out(receiver, packet(Operation::Track, &conn));
+                        self.rows.entry(receiver).or_default().upsert(conn);
+                    }
+                    None => {
+                        if let Some(rows) = self.rows.get_mut(&receiver) {
+                            if let Some(at) = rows.position(uuid) {
+                                rows.remove_at(at);
+                                out(receiver, TrackedWaypoint::remove(uuid));
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// `ServerBaseWaypointManager.updateConnection` for row `at` of
+            /// `receiver`. Returns whether the row is still there. The locator gate is
+            /// the caller's (`update_player`), so it is not read per row.
+            fn update_row(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, receiver: i32, recv: Option<&Actor<'_>>, at: usize) -> bool {
+                let Some(rows) = self.rows.get_mut(&receiver) else { return false };
+                let Some(source) = rows.list.get(at).map(|c| c.source) else { return false };
+                let uuid = rows.list[at].uuid;
+                if let (Some(recv), Some(src)) = (recv, world.actor(source)) {
+                    let c = &rows.list[at];
+                    if !is_broken(world, c, recv, &src) {
+                        if let Some(kind) = next_kind(c, recv, &src) {
+                            rows.list[at].kind = kind;
+                            out(receiver, packet(Operation::Update, &rows.list[at]));
+                        }
+                        return true;
+                    }
+                }
+                let made = self
+                    .sources
+                    .iter()
+                    .position(|s| s.eid == source)
+                    .and_then(|j| make_connection(world, receiver, &self.sources[j]));
+                match made {
+                    Some(conn) => {
+                        out(receiver, packet(Operation::Track, &conn));
+                        rows.upsert(conn);
+                        true
+                    }
+                    None => {
+                        rows.remove_at(at);
+                        out(receiver, TrackedWaypoint::remove(uuid));
+                        false
+                    }
+                }
+            }
+
+            /// `ServerBaseWaypointManager.trackWaypoint` ( of the manager's own
+            /// tracking): the transmitter joins the set, then every receiver gets a
+            /// connection to it.
+            pub fn track_source(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, source: WaypointSource) {
+                let eid = source.eid;
+                match self.source_index(eid) {
+                    Some(j) => self.sources[j] = source,
+                    None => self.sources.push(source),
+                }
+                let Some(j) = self.source_index(eid) else { return };
+                for r in 0..self.receivers.len() {
+                    let receiver = self.receivers[r];
+                    self.create_at(world, out, receiver, j);
+                }
+            }
+
+            /// `ServerBaseWaypointManager.untrackWaypoint`: every receiver's
+            /// connection to the transmitter is disconnected, then the transmitter leaves
+            /// the set.
+            pub fn untrack_source(&mut self, out: &mut Outbox<'_>, eid: i32) {
+                let Some(j) = self.source_index(eid) else { return };
+                let uuid = self.sources[j].uuid;
+                for (&receiver, rows) in self.rows.iter_mut() {
+                    if let Some(at) = rows.position(uuid) {
+                        rows.remove_at(at);
+                        out(receiver, TrackedWaypoint::remove(uuid));
+                    }
+                }
+                self.sources.remove(j);
+            }
+
+            /// `ServerBaseWaypointManager.addPlayer`: the player becomes a
+            /// receiver and gets a connection to every transmitter; a transmitting
+            /// player is then tracked.
+            pub fn add_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+                if !self.receivers.contains(&eid) {
+                    self.receivers.push(eid);
+                }
+                for j in 0..self.sources.len() {
+                    self.create_at(world, out, eid, j);
+                }
+                let Some(actor) = world.actor(eid) else { return };
+                if actor.transmit_range > 0.0 {
+                    self.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon: actor.icon.clone() });
+                }
+            }
+
+            /// `ServerBaseWaypointManager.removePlayer`: the player's own rows
+            /// are disconnected, then the player is untracked as a transmitter.
+            pub fn remove_player(&mut self, out: &mut Outbox<'_>, eid: i32) {
+                if let Some(rows) = self.rows.remove(&eid) {
+                    for c in rows.iter() {
+                        out(eid, TrackedWaypoint::remove(c.uuid));
+                    }
+                }
+                self.untrack_source(out, eid);
+                self.receivers.retain(|r| *r != eid);
+            }
+
+            /// `ServerBaseWaypointManager.updatePlayer`: every existing row of
+            /// the receiver is updated or re-made, then every transmitter it has no row
+            /// for is tried.
+            pub fn update_player(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+                if !world.locator_bar() {
+                    return;
+                }
+                // The receiver's state does not change while its rows are updated (`out` only writes to connections), so
+                // one read serves every row: each `actor` read is two name-keyed attribute scans.
+                let recv = world.actor(eid);
+                let mut at = 0;
+                while self.rows.get(&eid).is_some_and(|rows| at < rows.len()) {
+                    if self.update_row(world, out, eid, recv.as_ref(), at) {
+                        at += 1;
+                    }
+                }
+                for j in 0..self.sources.len() {
+                    let uuid = self.sources[j].uuid;
+                    if !self.rows.get(&eid).is_some_and(|rows| rows.contains(uuid)) {
+                        self.create_at(world, out, eid, j);
+                    }
+                }
+            }
+
+            /// `ServerBaseWaypointManager.remakeConnections`: every receiver's
+            /// connection to one transmitter is re-made.
+            pub fn remake_connections(&mut self, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+                let Some(j) = self.source_index(eid) else { return };
+                for r in 0..self.receivers.len() {
+                    let receiver = self.receivers[r];
+                    self.create_at(world, out, receiver, j);
+                }
+            }
+
+            /// `ServerBaseWaypointManager.breakAllConnections`.
+            pub fn break_all(&mut self, out: &mut Outbox<'_>) {
+                for (receiver, rows) in std::mem::take(&mut self.rows) {
+                    for c in rows.iter() {
+                        out(receiver, TrackedWaypoint::remove(c.uuid));
+                    }
+                }
+            }
+        }
+
+        /// `ServerLevel.onTrackingStart` (`ServerLevel`): a player that
+        /// receives waypoints joins the level's receivers.
+        pub fn tracking_start(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+            if world.actor(eid).is_some_and(|a| a.receive_range > 0.0) {
+                m.add_player(world, out, eid);
+            }
+        }
+
+        /// `ServerLevel.onTrackingEnd` (`ServerLevel`).
+        pub fn tracking_end(m: &mut BaseWaypointManager, out: &mut Outbox<'_>, eid: i32) {
+            m.remove_player(out, eid);
+        }
+
+        /// `ServerChunkCache.move` (`ServerChunkCache`): a moved receiver
+        /// re-evaluates its own row.
+        pub fn moved(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+            if world.actor(eid).is_some_and(|a| a.receive_range > 0.0) {
+                m.update_player(world, out, eid);
+            }
+        }
+
+        /// `LivingEntity.onAttributeUpdated` for `waypoint_transmit_range`
+        /// (`LivingEntity`): a positive range tracks the transmitter with
+        /// its current icon, zero untracks it.
+        pub fn transmit_changed(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+            let Some(actor) = world.actor(eid) else { return };
+            if actor.transmit_range > 0.0 {
+                m.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon: actor.icon.clone() });
+            } else {
+                m.untrack_source(out, eid);
+            }
+        }
+
+        /// `ServerPlayer.onAttributeUpdated` for `waypoint_receive_range`
+        /// (`ServerPlayer`): a positive range adds the receiver, zero
+        /// removes it.
+        pub fn receive_changed(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32) {
+            if world.actor(eid).is_some_and(|a| a.receive_range > 0.0) {
+                m.add_player(world, out, eid);
+            } else {
+                m.remove_player(out, eid);
+            }
+        }
+
+        /// `MinecraftServer.onGameRuleChanged` for `locator_bar` (`MinecraftServer`):
+        /// on, every player of the level is updated; off, every connection is broken.
+        pub fn locator_changed(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, players: &[i32], enabled: bool) {
+            if enabled {
+                for eid in players {
+                    m.update_player(world, out, *eid);
+                }
+            } else {
+                m.break_all(out);
+            }
+        }
+
+        /// `WaypointCommand.mutateIcon` (`WaypointCommand`): the transmitter
+        /// is untracked and tracked again with the edited icon, so every receiver gets
+        /// an UNTRACK and a TRACK.
+        pub fn modify_icon(m: &mut BaseWaypointManager, world: &dyn WaypointWorld, out: &mut Outbox<'_>, eid: i32, icon: WaypointIcon) {
+            let Some(actor) = world.actor(eid) else { return };
+            m.untrack_source(out, eid);
+            m.track_source(world, out, WaypointSource { eid, uuid: actor.uuid, icon });
+        }
+
+    }
+
+    #[derive(Clone)]
+    struct SimActor {
+        uuid: Uuid,
+        pos: (f64, f64, f64),
+        transmit_range: f64,
+        receive_range: f64,
+        spectator: bool,
+        first_tick: bool,
+        view: Option<TrackingView>,
+        icon: WaypointIcon,
+        team_rgb: Option<i32>,
+    }
+
+    #[derive(Default)]
+    struct SimWorld {
+        actors: HashMap<i32, SimActor>,
+        locator: bool,
+        hidden: HashSet<(i32, i32)>,
+        passengers: HashSet<(i32, i32)>,
+    }
+
+    impl WaypointWorld for SimWorld {
+        fn actor(&self, eid: i32) -> Option<Actor<'_>> {
+            let a = self.actors.get(&eid)?;
+            Some(Actor {
+                uuid: a.uuid,
+                pos: a.pos,
+                transmit_range: a.transmit_range,
+                receive_range: a.receive_range,
+                spectator: a.spectator,
+                first_tick: a.first_tick,
+                view: a.view,
+                icon: &a.icon,
+                team_rgb: a.team_rgb,
+            })
+        }
+
+        fn locator_bar(&self) -> bool {
+            self.locator
+        }
+
+        fn has_indirect_passenger(&self, source: i32, receiver: i32) -> bool {
+            self.passengers.contains(&(source, receiver))
+        }
+
+        fn hides(&self, receiver: i32, source: i32) -> bool {
+            self.hidden.contains(&(receiver, source))
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PacketRecord {
+        receiver: i32,
+        op: u8,
+        uuid: Uuid,
+        icon: WaypointIcon,
+        kind: KindTag,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum KindTag {
+        Empty,
+        Position(i32, i32, i32),
+        Chunk(i32, i32),
+        Azimuth(u32),
+    }
+
+    fn record_of(receiver: i32, p: TrackedWaypoint) -> PacketRecord {
+        let op = match p.operation {
+            Operation::Track => 0,
+            Operation::Untrack => 1,
+            Operation::Update => 2,
+        };
+        let kind = match p.kind {
+            WaypointKind::Empty => KindTag::Empty,
+            WaypointKind::Position { x, y, z } => KindTag::Position(x, y, z),
+            WaypointKind::Chunk { x, z } => KindTag::Chunk(x, z),
+            WaypointKind::Azimuth { angle } => KindTag::Azimuth(angle.to_bits()),
+        };
+        PacketRecord { receiver, op, uuid: p.uuid, icon: p.icon, kind }
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn f64(&mut self) -> f64 {
+            (self.next_u32() as f64) / (u32::MAX as f64 + 1.0)
+        }
+    }
+
+    fn sync_rows_snapshot(opt: &WaypointManager, base: &baseline_ref::BaseWaypointManager) {
+        assert_eq!(opt.sources.len(), base.sources.len(), "source len mismatch");
+        assert_eq!(opt.receivers, base.receivers, "receivers mismatch");
+        assert_eq!(opt.rows.len(), base.rows.len(), "row receiver count mismatch");
+        for (eid, opt_rows) in &opt.rows {
+            let base_rows = base.rows.get(eid).expect("missing receiver row in baseline");
+            assert_eq!(opt_rows.len(), base_rows.len(), "row len mismatch for receiver {eid}");
+            for (oc, bc) in opt_rows.iter().zip(base_rows.iter()) {
+                assert_eq!(oc.receiver, bc.receiver);
+                assert_eq!(oc.source, bc.source);
+                assert_eq!(oc.uuid, bc.uuid);
+                assert_eq!(oc.icon, bc.icon);
+                assert_eq!(oc.kind, bc.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn hundred_player_multi_tick_packet_parity() {
+        let mut world = SimWorld { locator: true, ..Default::default() };
+        let mut opt = WaypointManager::default();
+        let mut base = baseline_ref::BaseWaypointManager::default();
+        let mut rng = Lcg(0xBEEF_CAFE_2026_1129);
+
+        let mut opt_pkts: Vec<PacketRecord> = Vec::new();
+        let mut base_pkts: Vec<PacketRecord> = Vec::new();
+
+        macro_rules! check_step {
+            ($step_name:expr, $call_opt:expr, $call_base:expr) => {{
+                opt_pkts.clear();
+                base_pkts.clear();
+                {
+                    let mut out_o = |r, p| opt_pkts.push(record_of(r, p));
+                    $call_opt(&mut opt, &world, &mut out_o);
+                }
+                {
+                    let mut out_b = |r, p| base_pkts.push(record_of(r, p));
+                    $call_base(&mut base, &world, &mut out_b);
+                }
+                assert_eq!(opt_pkts, base_pkts, "packet parity mismatch at {}", $step_name);
+                sync_rows_snapshot(&opt, &base);
+            }};
+        }
+
+        // 100 players scattered across [-450, 450] x [-200, 200] (Block, Chunk, and Azimuth distances)
+        let mut eids = Vec::with_capacity(100);
+        for i in 1..=100_i32 {
+            let x = -450.0 + rng.f64() * 900.0;
+            let z = -200.0 + rng.f64() * 400.0;
+            let cx = (x.floor() as i32) >> 4;
+            let cz = (z.floor() as i32) >> 4;
+            let actor = SimActor {
+                uuid: Uuid::from_u128(0x1000_0000 + i as u128),
+                pos: (x, 64.0 + (i % 10) as f64, z),
+                transmit_range: 6.0e7,
+                receive_range: 6.0e7,
+                spectator: i % 25 == 0,
+                first_tick: true,
+                view: Some(TrackingView { center: ChunkPos::new(cx, cz), view_distance: 4 }),
+                icon: WaypointIcon {
+                    style: if i % 7 == 0 { STYLE_BOWTIE.into() } else { STYLE_DEFAULT.into() },
+                    color: if i % 11 == 0 { Some(0xFF5555) } else { None },
+                },
+                team_rgb: if i % 13 == 0 { Some(0x55FF55) } else { None },
+            };
+            world.actors.insert(i, actor);
+            eids.push(i);
+            check_step!(format!("join_{i}"), |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                tracking_start(m, w, o, i);
+            }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                baseline_ref::tracking_start(m, w, o, i);
+            });
+        }
+
+        // Non-player entity (eid 9001) with passenger eid 2
+        world.actors.insert(9001, SimActor {
+            uuid: Uuid::from_u128(9001),
+            pos: (10.5, 65.0, 10.5),
+            transmit_range: 6.0e7,
+            receive_range: 0.0,
+            spectator: false,
+            first_tick: false,
+            view: None,
+            icon: WaypointIcon::null(),
+            team_rgb: None,
+        });
+        world.passengers.insert((9001, 2));
+        check_step!("track_entity_9001", |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+            m.track_source(w, o, WaypointSource { eid: 9001, uuid: Uuid::from_u128(9001), icon: WaypointIcon::null() });
+        }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+            m.track_source(w, o, WaypointSource { eid: 9001, uuid: Uuid::from_u128(9001), icon: WaypointIcon::null() });
+        });
+
+        // Clear first_tick on tick 1
+        for &id in &eids {
+            world.actors.get_mut(&id).unwrap().first_tick = false;
+        }
+
+        // Run 40 deterministic ticks exercising every branch
+        for tick in 0..40_u32 {
+            // Toggle locator_bar off on tick 15 and back on at tick 18
+            if tick == 15 {
+                world.locator = false;
+                check_step!("locator_off", |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    locator_changed(m, w, o, &eids, false);
+                }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    baseline_ref::locator_changed(m, w, o, &eids, false);
+                });
+            } else if tick == 18 {
+                world.locator = true;
+                check_step!("locator_on", |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    locator_changed(m, w, o, &eids, true);
+                }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    baseline_ref::locator_changed(m, w, o, &eids, true);
+                });
+            }
+
+            // Modify icon on tick 22 (with team_rgb change)
+            if tick == 22 {
+                let new_icon = WaypointIcon { style: STYLE_BOWTIE.into(), color: None };
+                world.actors.get_mut(&15).unwrap().team_rgb = Some(0xAA00AA);
+                check_step!("modify_icon_15", |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    modify_icon(m, w, o, 15, new_icon.clone());
+                }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    baseline_ref::modify_icon(m, w, o, 15, new_icon.clone());
+                });
+            }
+
+            // Mutate crouch, hideEntity, spectator, passengers, and positions per tick
+            for &id in &eids {
+                let a = world.actors.get_mut(&id).unwrap();
+                // Crouch subset (changes every 5 ticks)
+                if id % 10 == 0 {
+                    let prev = a.transmit_range;
+                    a.transmit_range = if (tick / 5 + id as u32) % 2 == 0 { 0.0 } else { 6.0e7 };
+                    if (prev > 0.0) != (a.transmit_range > 0.0) {
+                        check_step!(format!("transmit_t{tick}_p{id}"), |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                            transmit_changed(m, w, o, id);
+                        }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                            baseline_ref::transmit_changed(m, w, o, id);
+                        });
+                    }
+                }
+                // Spectator toggle on player 25
+                if id == 25 && tick % 7 == 0 {
+                    let a = world.actors.get_mut(&id).unwrap();
+                    a.spectator = !a.spectator;
+                }
+                // hideEntity toggles
+                if id <= 5 && tick % 4 == 0 {
+                    let target = ((id + tick as i32) % 20) + 1;
+                    if !world.hidden.insert((id, target)) {
+                        world.hidden.remove(&(id, target));
+                    }
+                }
+                // Move player: mix of sub-block (<0.5), >1 block (~2.5), >1 chunk (~24), and >332 jump
+                let step = match (tick as i32 + id) % 12 {
+                    0 => 0.35,
+                    1..=4 => 1.4,
+                    5..=7 => 22.0,
+                    8 => 360.0,
+                    _ => 0.8,
+                };
+                let ang = rng.f64() * std::f64::consts::TAU;
+                let a = world.actors.get_mut(&id).unwrap();
+                a.pos.0 = (a.pos.0 + ang.cos() * step).clamp(-600.0, 600.0);
+                a.pos.2 = (a.pos.2 + ang.sin() * step).clamp(-600.0, 600.0);
+                let cx = (a.pos.0.floor() as i32) >> 4;
+                let cz = (a.pos.2.floor() as i32) >> 4;
+                a.view = Some(TrackingView { center: ChunkPos::new(cx, cz), view_distance: 4 });
+
+                check_step!(format!("moved_t{tick}_p{id}"), |m: &mut WaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    moved(m, w, o, id);
+                }, |m: &mut baseline_ref::BaseWaypointManager, w: &SimWorld, o: &mut Outbox<'_>| {
+                    baseline_ref::moved(m, w, o, id);
+                });
+            }
+        }
+
+        // Remove 10 players and verify parity
+        for id in 91..=100_i32 {
+            check_step!(format!("leave_{id}"), |m: &mut WaypointManager, _w: &SimWorld, o: &mut Outbox<'_>| {
+                tracking_end(m, o, id);
+            }, |m: &mut baseline_ref::BaseWaypointManager, _w: &SimWorld, o: &mut Outbox<'_>| {
+                baseline_ref::tracking_end(m, o, id);
+            });
+        }
+    }
+
+    #[test]
+    fn crouch_modifier_steady_state_no_dirty_and_server_backend_parity() {
+        let mut map = mc_rules::attributes::AttributeMap::player();
+        {
+            let inst = map.ensure(&attributes::WAYPOINT_TRANSMIT_RANGE);
+            inst.add_or_update_transient_modifier(crouch_modifier());
+        }
+        let dirty1 = map.take_pending_update();
+        assert!(dirty1.contains(&attributes::WAYPOINT_TRANSMIT_RANGE.name));
+
+        {
+            let inst = map.ensure(&attributes::WAYPOINT_TRANSMIT_RANGE);
+            let already = inst
+                .get_modifier(CROUCH_MODIFIER)
+                .is_some_and(|m| m.amount == -1.0 && m.operation == attributes::ModifierOp::AddMultipliedTotal);
+            assert!(already);
+            if !already {
+                inst.add_or_update_transient_modifier(crouch_modifier());
+            }
+        }
+        assert!(map.take_pending_update().is_empty());
+        assert_eq!(map.value_of_now(&attributes::WAYPOINT_TRANSMIT_RANGE), 0.0);
+
+        {
+            let inst = map.ensure(&attributes::WAYPOINT_TRANSMIT_RANGE);
+            inst.remove_modifier(CROUCH_MODIFIER);
+        }
+        let dirty2 = map.take_pending_update();
+        assert!(dirty2.contains(&attributes::WAYPOINT_TRANSMIT_RANGE.name));
+        assert_eq!(map.value_of_now(&attributes::WAYPOINT_TRANSMIT_RANGE), 6.0e7);
+    }
+}

@@ -1,0 +1,207 @@
+//! `NbtPathArgument.parse` (`commands/arguments/NbtPathArgument`): the grammar an NBT path argument is read with,
+//! for its parse-time errors (`Invalid NBT path element`, `Expected '.'`, the index and SNBT errors). The handlers read the
+//! path again with `mc_nbt::path::NbtPath::of`; this module only decides where the argument ends and what it rejects.
+
+use mc_nbt::snbt;
+
+/// `ERROR_INVALID_NODE` (`arguments.nbtpath.node.invalid`).
+const INVALID_NODE: &str = "Invalid NBT path element";
+
+/// A parse error: its message and its byte offset in the argument's text.
+pub(crate) type PathError = (String, usize);
+
+/// The bytes of `text` that the path spans. Nodes are read until a space or the end of the text; a `{…}` compound inside a
+/// node may hold spaces of its own, which is why the caller passes the argument's whole text.
+pub(crate) fn path_extent(text: &str) -> Result<usize, PathError> {
+    let mut r = Reader { s: text, pos: 0 };
+    let mut first = true;
+    while let Some(c) = r.peek() {
+        if c == ' ' {
+            break;
+        }
+        node(&mut r, first)?;
+        first = false;
+        // A node followed by anything but a space, `[` or `{` must be followed by a `.` before the next node.
+        if matches!(r.peek(), Some(next) if !matches!(next, ' ' | '[' | '{')) {
+            r.expect('.')?;
+        }
+    }
+    Ok(r.pos)
+}
+
+struct Reader<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<char> {
+        self.s[self.pos..].chars().next()
+    }
+
+    fn err(&self, message: impl Into<String>) -> PathError {
+        (message.into(), self.pos)
+    }
+
+    /// `StringReader.expect`: the next character must be `want`.
+    fn expect(&mut self, want: char) -> Result<(), PathError> {
+        if self.peek() == Some(want) {
+            self.pos += want.len_utf8();
+            Ok(())
+        } else {
+            Err(self.err(format!("Expected '{want}'")))
+        }
+    }
+
+    /// `TagParser.parseCompoundAsArgument`: an SNBT compound at the cursor, which must be a compound.
+    fn compound(&mut self) -> Result<(), PathError> {
+        let (tag, used) = snbt::parse_prefix(&self.s[self.pos..]).map_err(|e| (e.message, self.pos + e.pos))?;
+        if !matches!(tag, mc_nbt::Tag::Compound(_)) {
+            return Err(("Expected compound tag".to_string(), self.pos + used));
+        }
+        self.pos += used;
+        Ok(())
+    }
+}
+
+/// `parseNode`: one node at the cursor.
+fn node(r: &mut Reader, first: bool) -> Result<(), PathError> {
+    match r.peek() {
+        Some(quote @ ('"' | '\'')) => {
+            let name = quoted(r, quote)?;
+            object_node(r, name)
+        }
+        Some('[') => {
+            r.pos += 1;
+            match r.peek() {
+                Some('{') => {
+                    r.compound()?;
+                    r.expect(']')
+                }
+                Some(']') => {
+                    r.pos += 1;
+                    Ok(())
+                }
+                _ => {
+                    index(r)?;
+                    r.expect(']')
+                }
+            }
+        }
+        Some('{') => {
+            if !first {
+                return Err(r.err(INVALID_NODE));
+            }
+            r.compound()
+        }
+        _ => {
+            let name = unquoted_name(r)?;
+            object_node(r, name)
+        }
+    }
+}
+
+/// `readObjectNode`: a name (an empty one is an error), then an optional compound pattern.
+fn object_node(r: &mut Reader, name: String) -> Result<(), PathError> {
+    if name.is_empty() {
+        return Err(r.err(INVALID_NODE));
+    }
+    if r.peek() == Some('{') {
+        r.compound()
+    } else {
+        Ok(())
+    }
+}
+
+/// `StringReader.readString` on a quoted name (`readStringUntil`): backslash escapes the quote or a backslash.
+fn quoted(r: &mut Reader, quote: char) -> Result<String, PathError> {
+    r.pos += quote.len_utf8();
+    let mut out = String::new();
+    let mut escaped = false;
+    while let Some(c) = r.peek() {
+        let at = r.pos;
+        r.pos += c.len_utf8();
+        if escaped {
+            if c != quote && c != '\\' {
+                return Err((format!("Invalid escape sequence '{c}' in quoted string"), at));
+            }
+            out.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return Ok(out);
+        } else {
+            out.push(c);
+        }
+    }
+    Err(r.err("Unclosed quoted string"))
+}
+
+/// `readUnquotedName`: the characters a bare node name may hold, at least one.
+fn unquoted_name(r: &mut Reader) -> Result<String, PathError> {
+    let start = r.pos;
+    while let Some(c) = r.peek() {
+        if matches!(c, ' ' | '"' | '\'' | '[' | ']' | '.' | '{' | '}') {
+            break;
+        }
+        r.pos += c.len_utf8();
+    }
+    if r.pos == start {
+        return Err(r.err(INVALID_NODE));
+    }
+    Ok(r.s[start..r.pos].to_string())
+}
+
+/// `StringReader.readInt`: digits, `.` and `-` are scanned, and the run must parse as an `int`.
+fn index(r: &mut Reader) -> Result<i32, PathError> {
+    let start = r.pos;
+    while matches!(r.peek(), Some('0'..='9' | '.' | '-')) {
+        r.pos += 1;
+    }
+    let number = &r.s[start..r.pos];
+    if number.is_empty() {
+        return Err(r.err("Expected integer"));
+    }
+    number.parse::<i32>().map_err(|_| (format!("Invalid integer '{number}'"), start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_extent;
+
+    fn err(message: &str, at: usize) -> Result<usize, (String, usize)> {
+        Err((message.to_string(), at))
+    }
+
+    /// The path ends at a space or the end, and a `{…}` pattern may hold spaces of its own.
+    #[test]
+    fn path_ends_at_a_space_outside_a_compound() {
+        assert_eq!(path_extent("foo.bar[0][] x"), Ok(12));
+        assert_eq!(path_extent("{a:1}.b"), Ok(7));
+        assert_eq!(path_extent("foo{a: [1, 2]} x"), Ok(14));
+    }
+
+    /// A `{…}` node is only valid as the first node (`NbtPathArgument`), so `[]{…}` is an error at the brace.
+    #[test]
+    fn compound_node_only_first() {
+        assert_eq!(path_extent("foo.bar[0][]{a:1}"), err("Invalid NBT path element", 12));
+    }
+
+    /// `StringReader.readInt` and `Brigadier` `expect`: the index and separator errors sit where vanilla reports them.
+    #[test]
+    fn index_and_separator_errors() {
+        assert_eq!(path_extent("foo[ 0 ]"), err("Expected integer", 4));
+        assert_eq!(path_extent("a[1.5]"), err("Invalid integer '1.5'", 2));
+        assert_eq!(path_extent("a..b"), err("Invalid NBT path element", 2));
+        assert_eq!(path_extent("a[1]x"), err("Expected '.'", 4));
+    }
+
+    /// `StringReader.readStringUntil`: an unclosed quote runs to the end, a bad escape is reported at its character.
+    #[test]
+    fn quoted_names() {
+        assert_eq!(path_extent("\"abc"), err("Unclosed quoted string", 4));
+        assert_eq!(path_extent("\"a\\q\""), err("Invalid escape sequence 'q' in quoted string", 3));
+        assert_eq!(path_extent("\"a\\\"b\".c"), Ok(8));
+    }
+}

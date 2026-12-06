@@ -1,0 +1,132 @@
+//! `feature/SpringFeature` + `configurations/SpringConfiguration`.
+
+use mc_data::math::BlockPos;
+use serde_json::Value;
+
+use crate::feature::blocks::{set_prop, BlockSet};
+use crate::feature::{FeaturePlaceContext, PosExt};
+
+/// `SpringConfiguration` (`SpringConfiguration`). `state` is a
+/// `FluidState.CODEC` in vanilla; its `createLegacyBlock`
+/// (`FluidState.createLegacyBlock`, `FluidState`) is the fluid
+/// block state, which the JSON spells out (`{"Name": "minecraft:water", ...}`).
+#[derive(Clone, Debug)]
+pub struct SpringConfiguration {
+    pub state: mc_data::block::BlockState,
+    pub requires_block_below: bool,
+    pub rock_count: i32,
+    pub hole_count: i32,
+    pub valid_blocks: BlockSet,
+}
+
+impl SpringConfiguration {
+    pub fn parse(v: &Value) -> Self {
+        Self {
+            // `FluidState.CODEC` (not `BlockState.CODEC`): the block form comes
+            // from `FluidState.createLegacyBlock()` (`FluidState`),
+            // i.e. the fluid block with its `level` mapped across.
+            state: fluid_state_to_block(&v["state"]),
+            requires_block_below: v["requires_block_below"].as_bool().unwrap_or(true),
+            rock_count: v["rock_count"].as_i64().unwrap_or(4) as i32,
+            hole_count: v["hole_count"].as_i64().unwrap_or(1) as i32,
+            valid_blocks: BlockSet::parse(&v["valid_blocks"]),
+        }
+    }
+}
+
+/// `SpringFeature.place` (`SpringFeature`).
+pub fn place_spring(ctx: &mut FeaturePlaceContext, config: &SpringConfiguration) -> bool {
+    let origin = ctx.origin;
+    let valid = |state: mc_data::block::BlockState| config.valid_blocks.matches_state(state);
+    if !valid(ctx.get_block_state(origin.above(1))) {
+        return false;
+    }
+    if config.requires_block_below && !valid(ctx.get_block_state(origin.below(1))) {
+        return false;
+    }
+    let current_state = ctx.get_block_state(origin);
+    if !current_state.is_air() && !valid(current_state) {
+        return false;
+    }
+    let mut rock_count = 0;
+    for dir in [
+        |p: BlockPos| p.west(1),
+        |p: BlockPos| p.east(1),
+        |p: BlockPos| p.north(1),
+        |p: BlockPos| p.south(1),
+        |p: BlockPos| p.below(1),
+    ] {
+        if valid(ctx.get_block_state(dir(origin))) {
+            rock_count += 1;
+        }
+    }
+    let mut hole_count = 0;
+    for dir in [
+        |p: BlockPos| p.west(1),
+        |p: BlockPos| p.east(1),
+        |p: BlockPos| p.north(1),
+        |p: BlockPos| p.south(1),
+        |p: BlockPos| p.below(1),
+    ] {
+        if ctx.get_block_state(dir(origin)).is_air() {
+            hole_count += 1;
+        }
+    }
+    if rock_count == config.rock_count && hole_count == config.hole_count {
+        // `level.setBlock(origin, state.createLegacyBlock(), 2)` then
+        // `level.scheduleTick(origin, state.getType(), 0)` (`SpringFeature`).
+        ctx.level.set_block(origin, config.state, 2);
+        ctx.level.schedule_fluid_tick(origin);
+        return true;
+    }
+    false
+}
+
+/// `FluidState.CODEC` → `FluidState.createLegacyBlock()`
+/// (`FluidState`): the fluid registry's `Name` resolved to its
+/// legacy *block* state — `EmptyFluid.createLegacyBlock` is air
+/// (`EmptyFluid`), `flowing_water`/`flowing_lava` are the same
+/// legacy block as their source fluid, and the fluid `level` maps through
+/// `FlowingFluid.getLegacyLevel` (`FlowingFluid`: a source —
+/// `LEVEL` 8, the state definition default — is legacy level 0).
+fn fluid_state_to_block(v: &serde_json::Value) -> mc_data::block::BlockState {
+    // 26.3 writes the fluid as a state object (`{"id": ..., "properties": ...}`,
+    // `StateHolder.codec`); 26.2 wrote `{"Name": ..., "Properties": ...}`.
+    if let Some(id) = v["id"].as_str() {
+        let level: i32 = v["properties"]["level"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
+        let falling = v["properties"]["falling"].as_str() == Some("true");
+        return fluid_legacy_block(id, level, falling);
+    }
+    let name = v["Name"].as_str().unwrap();
+    let level: i32 = v["Properties"]["level"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let falling = v["Properties"]["falling"].as_str() == Some("true");
+    fluid_legacy_block(name, level, falling)
+}
+
+/// `FluidState.createLegacyBlock` for a fluid registry id. Sources
+/// (`minecraft:water`, `minecraft:lava`) are legacy level 0 whatever their
+/// `falling` flag: `FlowingFluid.getLegacyLevel` returns 0 when `isSource()`
+/// (`FlowingFluid`), and `FALLING` is defined on the source too
+/// (`FlowingFluid`), so `minecraft:lava[falling=true]` is valid
+/// data that maps to the default lava block. Flowing types derive the block
+/// `level` from the fluid `LEVEL` (1..8) and `FALLING`.
+fn fluid_legacy_block(fluid: &str, level: i32, falling: bool) -> mc_data::block::BlockState {
+    let block_name = match fluid {
+        "minecraft:empty" => return crate::feature::blocks::block("minecraft:air"),
+        "minecraft:flowing_water" | "minecraft:water" => "minecraft:water",
+        "minecraft:flowing_lava" | "minecraft:lava" => "minecraft:lava",
+        other => other,
+    };
+    let state = crate::feature::blocks::block(block_name);
+    if !fluid.starts_with("minecraft:flowing_") {
+        return state;
+    }
+    let legacy = 8 - level.clamp(1, 8) + if falling { 8 } else { 0 };
+    set_prop(state, "level", &legacy.to_string())
+}

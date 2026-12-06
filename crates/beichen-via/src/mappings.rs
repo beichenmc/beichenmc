@@ -1,0 +1,1067 @@
+//! Runtime-loaded Mojang-report mapping tables for protocols 763 (1.20.1) .. 777 (26.3).
+//!
+//! Loaded once from `<data-dir>/via/mappings.bin.zlib` (or `BEICHEN_VIA_MAPPINGS`, or
+//! in-memory bytes via [`ViaMappings::init_from_bytes`] for WASM hosts) into a global
+//! `OnceLock<ViaMappings>` and pre-composed for O(1) lookups between any `(src, dst)`
+//! protocol pair.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use flate2::read::ZlibDecoder;
+use mc_nbt::Tag;
+use rustc_hash::FxHashMap;
+
+use crate::generated::{
+    ConfigClientbound, ConfigServerbound, LoginClientbound, LoginServerbound, PlayClientbound,
+    PlayServerbound, ProtocolVersion, RegistryKind,
+};
+
+static MAPPINGS_PATH: OnceLock<PathBuf> = OnceLock::new();
+static INSTANCE: OnceLock<ViaMappings> = OnceLock::new();
+
+/// Protocol phase for packet translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    Login,
+    Configuration,
+    Play,
+}
+
+/// Direction of a Minecraft packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Clientbound,
+    Serverbound,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncedRegistrySpec {
+    pub name: String,
+    /// `(entry_key, json_pool_index)` in canonical vanilla order.
+    pub entries: Vec<(String, u32)>,
+    pub key_to_pool: FxHashMap<String, u32>,
+}
+
+pub struct ViaMappings {
+    /// `true` when loaded from full multi-version `via/mappings.bin.zlib` (`763..=777`);
+    /// `false` when running in native MC 26.3 (`777`) passthrough-only fallback mode.
+    multi_version: bool,
+    /// `[table_idx][ver_idx][canonical_idx] -> raw packet id (-1 if absent)`
+    pkt_canon_to_raw: Vec<Vec<Vec<i16>>>,
+    /// `[table_idx][ver_idx][raw_id] -> canonical_idx (u16::MAX if unknown)`
+    pkt_raw_to_canon: Vec<Vec<Vec<u16>>>,
+    /// Adjacent hops `v -> v+1` (`block_up[v]`) and `v+1 -> v` (`block_down[v]`)
+    block_up: Vec<Vec<u16>>,
+    block_down: Vec<Vec<u16>>,
+    /// Static registries: `[reg_idx][hop]`
+    reg_up: Vec<Vec<Vec<i16>>>,
+    reg_down: Vec<Vec<Vec<i16>>>,
+    /// Per-version entry names for selected named registries
+    named_id_to_name: FxHashMap<RegistryKind, Vec<Vec<String>>>,
+    named_name_to_id: FxHashMap<RegistryKind, Vec<FxHashMap<String, i32>>>,
+    /// Deduplicated JSON payloads for synced registries
+    json_pool: Vec<String>,
+    /// Synced registries per version `[ver_idx]`
+    synced_by_ver: Vec<Vec<SyncedRegistrySpec>>,
+    /// Quick lookup `(ver_idx, reg_name) -> index in synced_by_ver[ver_idx]`
+    synced_index: Vec<FxHashMap<String, usize>>,
+}
+
+impl ViaMappings {
+    /// Initialize global `ViaMappings` from an explicit `mappings.bin.zlib` file path.
+    ///
+    /// Idempotent once initialized.
+    pub fn init(path: &Path) -> Result<(), String> {
+        if INSTANCE.get().is_some() {
+            return Ok(());
+        }
+        let _ = MAPPINGS_PATH.set(path.to_path_buf());
+        let loaded = Self::load_from_path(path)?;
+        let _ = INSTANCE.set(loaded);
+        Ok(())
+    }
+
+    /// Initialize global `ViaMappings` directly from in-memory compressed `mappings.bin.zlib` bytes.
+    ///
+    /// Useful for WASM guests or embedded harnesses without filesystem access. Idempotent once initialized.
+    pub fn init_from_bytes(compressed: &[u8]) -> Result<(), String> {
+        if INSTANCE.get().is_some() {
+            return Ok(());
+        }
+        let loaded = Self::load_from_bytes(compressed, "<memory>")?;
+        let _ = INSTANCE.set(loaded);
+        Ok(())
+    }
+
+    /// Initialize global `ViaMappings` by resolving [`Self::resolve_mappings_path`].
+    ///
+    /// Idempotent once initialized.
+    pub fn init_from_env() -> Result<(), String> {
+        let _ = Self::try_global()?;
+        Ok(())
+    }
+
+    /// Resolve the active `mappings.bin.zlib` file path.
+    ///
+    /// Order:
+    /// 1. Explicit path from [`Self::init`]
+    /// 2. `BEICHEN_VIA_MAPPINGS` environment variable
+    /// 3. `<data-dir>/via/mappings.bin.zlib` (via `mc_data::resolve_asset_path`)
+    /// 4. Local `./vanilla-data/via/mappings.bin.zlib` (or workspace `vanilla-data/via/mappings.bin.zlib`)
+    pub fn resolve_mappings_path() -> Result<PathBuf, String> {
+        if let Some(p) = MAPPINGS_PATH.get() {
+            return Ok(p.clone());
+        }
+        if let Ok(env_path) = std::env::var("BEICHEN_VIA_MAPPINGS") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(p);
+                }
+                return Err(format!(
+                    "BEICHEN_VIA_MAPPINGS points to `{}` which does not exist or is not a file.",
+                    p.display()
+                ));
+            }
+        }
+        if let Ok(env_dir) = std::env::var("BEICHEN_DATA_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed).join("via/mappings.bin.zlib");
+                if p.is_file() {
+                    return Ok(p);
+                }
+                return Err(format!(
+                    "Missing optional multi-version `beichen-via` mappings (`{}`).\n\
+                     Generate locally under the Minecraft EULA via:\n\
+                     \tpython3 tools/via-gen/gen_mappings.py --accept-eula --out {}",
+                    p.display(),
+                    p.display(),
+                ));
+            }
+        }
+        match mc_data::resolve_asset_path("via/mappings.bin.zlib", None) {
+            Ok(p) => Ok(p),
+            Err(err) => {
+                let cwd_local = PathBuf::from("vanilla-data/via/mappings.bin.zlib");
+                if cwd_local.is_file() {
+                    return Ok(cwd_local);
+                }
+                if let Some(ws_local) = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|r| r.join("vanilla-data/via/mappings.bin.zlib"))
+                    && ws_local.is_file()
+                {
+                    return Ok(ws_local);
+                }
+                Err(format!(
+                    "Missing optional runtime `beichen-via` mappings (`via/mappings.bin.zlib`): {err}\n\
+                     Generate local 1.20–26.2 translation tables under the Minecraft EULA via:\n\
+                     \tpython3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib\n\
+                     or set `BEICHEN_VIA_MAPPINGS` / `BEICHEN_DATA_DIR`."
+                ))
+            }
+        }
+    }
+
+    /// Returns `true` when full multi-version (`1.20–26.3`) translation tables were loaded
+    /// from `via/mappings.bin.zlib` (as opposed to native MC 26.3 fallback mode).
+    #[inline]
+    pub fn is_multi_version(&self) -> bool {
+        self.multi_version
+    }
+
+    /// Returns `true` if the global `ViaMappings` instance is initialized with full
+    /// multi-version (`1.20–26.3`) tables.
+    #[inline]
+    pub fn has_multi_version() -> bool {
+        INSTANCE.get().is_some_and(|m| m.multi_version)
+    }
+
+    /// Initialize global `ViaMappings` in native MC 26.3 (`protocol 777`) passthrough-only
+    /// mode using the checked-in `mc-data` wire packet constants (zero Mojang assets).
+    ///
+    /// Idempotent: if full multi-version mappings were already loaded, keeps them.
+    pub fn init_native_26_3_fallback() -> &'static Self {
+        INSTANCE.get_or_init(Self::build_native_26_3_fallback)
+    }
+
+    /// Return the global `ViaMappings` instance, lazily loading from runtime assets if needed.
+    #[inline]
+    pub fn try_global() -> Result<&'static Self, String> {
+        if let Some(inst) = INSTANCE.get() {
+            return Ok(inst);
+        }
+        let path = Self::resolve_mappings_path()?;
+        let _ = MAPPINGS_PATH.set(path.clone());
+        let loaded = Self::load_from_path(&path)?;
+        let _ = INSTANCE.set(loaded);
+        Ok(INSTANCE.get().expect("beichen-via INSTANCE just initialized"))
+    }
+
+    /// Return the global `ViaMappings` instance if full multi-version mappings are available
+    /// (loading from disk if not yet initialized), or `Err` if absent or only native 26.3
+    /// fallback mode is active.
+    pub fn try_multi_version() -> Result<&'static Self, String> {
+        let inst = Self::try_global()?;
+        if inst.multi_version {
+            Ok(inst)
+        } else {
+            Err("beichen-via is initialized in native MC 26.3 fallback mode (via/mappings.bin.zlib not loaded)".into())
+        }
+    }
+
+    #[inline]
+    pub fn global() -> &'static Self {
+        Self::try_global().unwrap_or_else(|e| panic!("beichen-via: {e}"))
+    }
+
+    fn load_from_path(path: &Path) -> Result<Self, String> {
+        let compressed = fs::read(path).map_err(|e| {
+            format!(
+                "beichen-via: failed to read mappings `{}`: {e}",
+                path.display()
+            )
+        })?;
+        Self::load_from_bytes(&compressed, &path.display().to_string())
+    }
+
+    fn load_from_bytes(compressed: &[u8], label: &str) -> Result<Self, String> {
+        let mut decoder = ZlibDecoder::new(compressed);
+        let mut raw = Vec::with_capacity(4 * 1024 * 1024);
+        decoder.read_to_end(&mut raw).map_err(|e| {
+            format!("beichen-via: failed to inflate `{label}`: {e}")
+        })?;
+
+        let mut cur = raw.as_slice();
+        if cur.len() < 16 {
+            return Err(format!(
+                "beichen-via: `{label}` is truncated ({} bytes)",
+                cur.len()
+            ));
+        }
+        let magic = take_bytes(&mut cur, 8);
+        if magic != b"BVIA0002" {
+            return Err(format!("beichen-via: bad mappings archive magic in `{label}`"));
+        }
+
+        let n_vers = read_u32(&mut cur) as usize;
+        if n_vers != ProtocolVersion::COUNT {
+            return Err(format!(
+                "beichen-via: version count mismatch in `{label}`: got {n_vers}, expected {}",
+                ProtocolVersion::COUNT
+            ));
+        }
+        Ok(Self::parse_body(cur, n_vers))
+    }
+
+    fn parse_body(mut cur: &[u8], n_vers: usize) -> Self {
+        let n_tables = read_u32(&mut cur) as usize;
+
+        let mut pkt_canon_to_raw = Vec::with_capacity(n_tables);
+        let mut pkt_raw_to_canon = Vec::with_capacity(n_tables);
+        for _ in 0..n_tables {
+            let n_canon = read_u32(&mut cur) as usize;
+            let mut per_v_c2r = Vec::with_capacity(n_vers);
+            let mut per_v_r2c = Vec::with_capacity(n_vers);
+            for _ in 0..n_vers {
+                let mut c2r = Vec::with_capacity(n_canon);
+                let mut max_raw: i16 = -1;
+                for _ in 0..n_canon {
+                    let id = read_i16(&mut cur);
+                    if id > max_raw {
+                        max_raw = id;
+                    }
+                    c2r.push(id);
+                }
+                let mut r2c = vec![u16::MAX; (max_raw + 1).max(0) as usize];
+                for (ci, &raw_id) in c2r.iter().enumerate() {
+                    if raw_id >= 0 {
+                        r2c[raw_id as usize] = ci as u16;
+                    }
+                }
+                per_v_c2r.push(c2r);
+                per_v_r2c.push(r2c);
+            }
+            pkt_canon_to_raw.push(per_v_c2r);
+            pkt_raw_to_canon.push(per_v_r2c);
+        }
+
+        let n_hops = n_vers - 1;
+        let mut block_up = Vec::with_capacity(n_hops);
+        let mut block_down = Vec::with_capacity(n_hops);
+        for _ in 0..n_hops {
+            let lu = read_u32(&mut cur) as usize;
+            let mut up = Vec::with_capacity(lu);
+            for _ in 0..lu {
+                up.push(read_u16(&mut cur));
+            }
+            let ld = read_u32(&mut cur) as usize;
+            let mut dn = Vec::with_capacity(ld);
+            for _ in 0..ld {
+                dn.push(read_u16(&mut cur));
+            }
+            block_up.push(up);
+            block_down.push(dn);
+        }
+
+        let n_regs = read_u32(&mut cur) as usize;
+        assert_eq!(n_regs, RegistryKind::COUNT, "registry count mismatch");
+        let mut reg_up = Vec::with_capacity(n_regs);
+        let mut reg_down = Vec::with_capacity(n_regs);
+        for _ in 0..n_regs {
+            let mut ups = Vec::with_capacity(n_hops);
+            let mut dns = Vec::with_capacity(n_hops);
+            for _ in 0..n_hops {
+                let lu = read_u32(&mut cur) as usize;
+                let mut u = Vec::with_capacity(lu);
+                for _ in 0..lu {
+                    u.push(read_i16(&mut cur));
+                }
+                let ld = read_u32(&mut cur) as usize;
+                let mut d = Vec::with_capacity(ld);
+                for _ in 0..ld {
+                    d.push(read_i16(&mut cur));
+                }
+                ups.push(u);
+                dns.push(d);
+            }
+            reg_up.push(ups);
+            reg_down.push(dns);
+        }
+
+        let n_named = read_u32(&mut cur) as usize;
+        let mut named_id_to_name = FxHashMap::default();
+        let mut named_name_to_id = FxHashMap::default();
+        for _ in 0..n_named {
+            let rname = read_str(&mut cur);
+            let kind = RegistryKind::from_name(&rname).expect("unknown named registry");
+            let mut per_v_names = Vec::with_capacity(n_vers);
+            let mut per_v_rev = Vec::with_capacity(n_vers);
+            for _ in 0..n_vers {
+                let cnt = read_u32(&mut cur) as usize;
+                let mut arr = Vec::with_capacity(cnt);
+                let mut rev = FxHashMap::default();
+                for id in 0..cnt {
+                    let s = read_str(&mut cur);
+                    if !s.is_empty() {
+                        rev.insert(s.clone(), id as i32);
+                    }
+                    arr.push(s);
+                }
+                per_v_names.push(arr);
+                per_v_rev.push(rev);
+            }
+            named_id_to_name.insert(kind, per_v_names);
+            named_name_to_id.insert(kind, per_v_rev);
+        }
+
+        let pool_len = read_u32(&mut cur) as usize;
+        let mut json_pool = Vec::with_capacity(pool_len);
+        for _ in 0..pool_len {
+            json_pool.push(read_str(&mut cur));
+        }
+
+        let mut synced_by_ver = Vec::with_capacity(n_vers);
+        let mut synced_index = Vec::with_capacity(n_vers);
+        for _ in 0..n_vers {
+            let n_sr = read_u32(&mut cur) as usize;
+            let mut specs = Vec::with_capacity(n_sr);
+            let mut idx_map = FxHashMap::default();
+            for sidx in 0..n_sr {
+                let name = read_str(&mut cur);
+                let n_ent = read_u32(&mut cur) as usize;
+                let mut entries = Vec::with_capacity(n_ent);
+                let mut key_to_pool = FxHashMap::default();
+                for _ in 0..n_ent {
+                    let k = read_str(&mut cur);
+                    let pidx = read_u32(&mut cur);
+                    key_to_pool.insert(k.clone(), pidx);
+                    entries.push((k, pidx));
+                }
+                idx_map.insert(name.clone(), sidx);
+                specs.push(SyncedRegistrySpec { name, entries, key_to_pool });
+            }
+            synced_by_ver.push(specs);
+            synced_index.push(idx_map);
+        }
+
+        debug_assert!(cur.is_empty(), "trailing bytes in mappings.bin");
+
+        Self {
+            multi_version: true,
+            pkt_canon_to_raw,
+            pkt_raw_to_canon,
+            block_up,
+            block_down,
+            reg_up,
+            reg_down,
+            named_id_to_name,
+            named_name_to_id,
+            json_pool,
+            synced_by_ver,
+            synced_index,
+        }
+    }
+
+    /// Construct a lightweight MC 26.3 (`protocol 777`) packet-ID table directly from
+    /// `mc_data::packets` constants so `beichenmc-proxy` runs native 26.3 passthrough,
+    /// Bedrock (`beichen-geyser`), Auth, Bans, and PlHide without requiring `via/mappings.bin.zlib`.
+    fn build_native_26_3_fallback() -> Self {
+        use mc_data::packets::{configuration, login, play};
+
+        let n_vers = ProtocolVersion::COUNT;
+        let v26 = ProtocolVersion::V26_3.idx();
+        let n_hops = n_vers - 1;
+
+        fn build_table(
+            n_vers: usize,
+            v26: usize,
+            n_canon: usize,
+            entries: &[(u16, i32)],
+        ) -> (Vec<Vec<i16>>, Vec<Vec<u16>>) {
+            let mut per_v_c2r = vec![vec![-1i16; n_canon]; n_vers];
+            let mut per_v_r2c = vec![Vec::new(); n_vers];
+            let max_raw = entries.iter().map(|&(_, raw)| raw).max().unwrap_or(-1);
+            let mut r2c = vec![u16::MAX; (max_raw + 1).max(0) as usize];
+            for &(canon, raw) in entries {
+                if (canon as usize) < n_canon && raw >= 0 {
+                    per_v_c2r[v26][canon as usize] = raw as i16;
+                    r2c[raw as usize] = canon;
+                }
+            }
+            per_v_r2c[v26] = r2c;
+            (per_v_c2r, per_v_r2c)
+        }
+
+        let login_s2c_entries: &[(u16, i32)] = &[
+            (LoginClientbound::CookieRequest as u16, login::clientbound::COOKIE_REQUEST),
+            (LoginClientbound::CustomQuery as u16, login::clientbound::CUSTOM_QUERY),
+            (LoginClientbound::Hello as u16, login::clientbound::HELLO),
+            (LoginClientbound::LoginCompression as u16, login::clientbound::LOGIN_COMPRESSION),
+            (LoginClientbound::LoginDisconnect as u16, login::clientbound::LOGIN_DISCONNECT),
+            (LoginClientbound::LoginFinished as u16, login::clientbound::LOGIN_FINISHED),
+        ];
+        let login_c2s_entries: &[(u16, i32)] = &[
+            (LoginServerbound::CookieResponse as u16, login::serverbound::COOKIE_RESPONSE),
+            (LoginServerbound::CustomQueryAnswer as u16, login::serverbound::CUSTOM_QUERY_ANSWER),
+            (LoginServerbound::Hello as u16, login::serverbound::HELLO),
+            (LoginServerbound::Key as u16, login::serverbound::KEY),
+            (LoginServerbound::LoginAcknowledged as u16, login::serverbound::LOGIN_ACKNOWLEDGED),
+        ];
+        let cfg_s2c_entries: &[(u16, i32)] = &[
+            (ConfigClientbound::ClearDialog as u16, configuration::clientbound::CLEAR_DIALOG),
+            (ConfigClientbound::CodeOfConduct as u16, configuration::clientbound::CODE_OF_CONDUCT),
+            (ConfigClientbound::CookieRequest as u16, configuration::clientbound::COOKIE_REQUEST),
+            (ConfigClientbound::CustomPayload as u16, configuration::clientbound::CUSTOM_PAYLOAD),
+            (ConfigClientbound::CustomReportDetails as u16, configuration::clientbound::CUSTOM_REPORT_DETAILS),
+            (ConfigClientbound::Disconnect as u16, configuration::clientbound::DISCONNECT),
+            (ConfigClientbound::FinishConfiguration as u16, configuration::clientbound::FINISH_CONFIGURATION),
+            (ConfigClientbound::KeepAlive as u16, configuration::clientbound::KEEP_ALIVE),
+            (ConfigClientbound::Ping as u16, configuration::clientbound::PING),
+            (ConfigClientbound::PostEffects as u16, configuration::clientbound::POST_EFFECTS),
+            (ConfigClientbound::RegistryData as u16, configuration::clientbound::REGISTRY_DATA),
+            (ConfigClientbound::ResetChat as u16, configuration::clientbound::RESET_CHAT),
+            (ConfigClientbound::ResourcePackPop as u16, configuration::clientbound::RESOURCE_PACK_POP),
+            (ConfigClientbound::ResourcePackPush as u16, configuration::clientbound::RESOURCE_PACK_PUSH),
+            (ConfigClientbound::SelectKnownPacks as u16, configuration::clientbound::SELECT_KNOWN_PACKS),
+            (ConfigClientbound::ServerLinks as u16, configuration::clientbound::SERVER_LINKS),
+            (ConfigClientbound::ShowDialog as u16, configuration::clientbound::SHOW_DIALOG),
+            (ConfigClientbound::StoreCookie as u16, configuration::clientbound::STORE_COOKIE),
+            (ConfigClientbound::Transfer as u16, configuration::clientbound::TRANSFER),
+            (ConfigClientbound::UpdateEnabledFeatures as u16, configuration::clientbound::UPDATE_ENABLED_FEATURES),
+            (ConfigClientbound::UpdateTags as u16, configuration::clientbound::UPDATE_TAGS),
+        ];
+        let cfg_c2s_entries: &[(u16, i32)] = &[
+            (ConfigServerbound::AcceptCodeOfConduct as u16, configuration::serverbound::ACCEPT_CODE_OF_CONDUCT),
+            (ConfigServerbound::ClientInformation as u16, configuration::serverbound::CLIENT_INFORMATION),
+            (ConfigServerbound::CookieResponse as u16, configuration::serverbound::COOKIE_RESPONSE),
+            (ConfigServerbound::CustomClickAction as u16, configuration::serverbound::CUSTOM_CLICK_ACTION),
+            (ConfigServerbound::CustomPayload as u16, configuration::serverbound::CUSTOM_PAYLOAD),
+            (ConfigServerbound::FinishConfiguration as u16, configuration::serverbound::FINISH_CONFIGURATION),
+            (ConfigServerbound::KeepAlive as u16, configuration::serverbound::KEEP_ALIVE),
+            (ConfigServerbound::Pong as u16, configuration::serverbound::PONG),
+            (ConfigServerbound::ResourcePack as u16, configuration::serverbound::RESOURCE_PACK),
+            (ConfigServerbound::SelectKnownPacks as u16, configuration::serverbound::SELECT_KNOWN_PACKS),
+        ];
+        let play_s2c_entries: &[(u16, i32)] = &[
+            (PlayClientbound::AddEntity as u16, play::clientbound::ADD_ENTITY),
+            (PlayClientbound::AddTransientBlock as u16, play::clientbound::ADD_TRANSIENT_BLOCK),
+            (PlayClientbound::Animate as u16, play::clientbound::ANIMATE),
+            (PlayClientbound::AwardStats as u16, play::clientbound::AWARD_STATS),
+            (PlayClientbound::BlockChangedAck as u16, play::clientbound::BLOCK_CHANGED_ACK),
+            (PlayClientbound::BlockDestruction as u16, play::clientbound::BLOCK_DESTRUCTION),
+            (PlayClientbound::BlockEntityData as u16, play::clientbound::BLOCK_ENTITY_DATA),
+            (PlayClientbound::BlockEvent as u16, play::clientbound::BLOCK_EVENT),
+            (PlayClientbound::BlockUpdate as u16, play::clientbound::BLOCK_UPDATE),
+            (PlayClientbound::BossEvent as u16, play::clientbound::BOSS_EVENT),
+            (PlayClientbound::BundleDelimiter as u16, play::clientbound::BUNDLE_DELIMITER),
+            (PlayClientbound::ChangeDifficulty as u16, play::clientbound::CHANGE_DIFFICULTY),
+            (PlayClientbound::ChunkBatchFinished as u16, play::clientbound::CHUNK_BATCH_FINISHED),
+            (PlayClientbound::ChunkBatchStart as u16, play::clientbound::CHUNK_BATCH_START),
+            (PlayClientbound::ChunksBiomes as u16, play::clientbound::CHUNKS_BIOMES),
+            (PlayClientbound::ClearDialog as u16, play::clientbound::CLEAR_DIALOG),
+            (PlayClientbound::ClearTitles as u16, play::clientbound::CLEAR_TITLES),
+            (PlayClientbound::CommandSuggestions as u16, play::clientbound::COMMAND_SUGGESTIONS),
+            (PlayClientbound::Commands as u16, play::clientbound::COMMANDS),
+            (PlayClientbound::ContainerClose as u16, play::clientbound::CONTAINER_CLOSE),
+            (PlayClientbound::ContainerSetContent as u16, play::clientbound::CONTAINER_SET_CONTENT),
+            (PlayClientbound::ContainerSetData as u16, play::clientbound::CONTAINER_SET_DATA),
+            (PlayClientbound::ContainerSetSlot as u16, play::clientbound::CONTAINER_SET_SLOT),
+            (PlayClientbound::CookieRequest as u16, play::clientbound::COOKIE_REQUEST),
+            (PlayClientbound::Cooldown as u16, play::clientbound::COOLDOWN),
+            (PlayClientbound::CustomChatCompletions as u16, play::clientbound::CUSTOM_CHAT_COMPLETIONS),
+            (PlayClientbound::CustomPayload as u16, play::clientbound::CUSTOM_PAYLOAD),
+            (PlayClientbound::CustomReportDetails as u16, play::clientbound::CUSTOM_REPORT_DETAILS),
+            (PlayClientbound::DamageEvent as u16, play::clientbound::DAMAGE_EVENT),
+            (PlayClientbound::DebugBlockValue as u16, play::clientbound::DEBUG_BLOCK_VALUE),
+            (PlayClientbound::DebugChunkValue as u16, play::clientbound::DEBUG_CHUNK_VALUE),
+            (PlayClientbound::DebugEntityValue as u16, play::clientbound::DEBUG_ENTITY_VALUE),
+            (PlayClientbound::DebugEvent as u16, play::clientbound::DEBUG_EVENT),
+            (PlayClientbound::DebugSample as u16, play::clientbound::DEBUG_SAMPLE),
+            (PlayClientbound::DeleteChat as u16, play::clientbound::DELETE_CHAT),
+            (PlayClientbound::Disconnect as u16, play::clientbound::DISCONNECT),
+            (PlayClientbound::DisguisedChat as u16, play::clientbound::DISGUISED_CHAT),
+            (PlayClientbound::EntityEvent as u16, play::clientbound::ENTITY_EVENT),
+            (PlayClientbound::EntityPositionSync as u16, play::clientbound::ENTITY_POSITION_SYNC),
+            (PlayClientbound::Explode as u16, play::clientbound::EXPLODE),
+            (PlayClientbound::ForgetLevelChunk as u16, play::clientbound::FORGET_LEVEL_CHUNK),
+            (PlayClientbound::GameEvent as u16, play::clientbound::GAME_EVENT),
+            (PlayClientbound::GameRuleValues as u16, play::clientbound::GAME_RULE_VALUES),
+            (PlayClientbound::GameTestHighlightPos as u16, play::clientbound::GAME_TEST_HIGHLIGHT_POS),
+            (PlayClientbound::HurtAnimation as u16, play::clientbound::HURT_ANIMATION),
+            (PlayClientbound::InitializeBorder as u16, play::clientbound::INITIALIZE_BORDER),
+            (PlayClientbound::KeepAlive as u16, play::clientbound::KEEP_ALIVE),
+            (PlayClientbound::LevelChunkWithLight as u16, play::clientbound::LEVEL_CHUNK_WITH_LIGHT),
+            (PlayClientbound::LevelEvent as u16, play::clientbound::LEVEL_EVENT),
+            (PlayClientbound::LevelParticles as u16, play::clientbound::LEVEL_PARTICLES),
+            (PlayClientbound::LightUpdate as u16, play::clientbound::LIGHT_UPDATE),
+            (PlayClientbound::Login as u16, play::clientbound::LOGIN),
+            (PlayClientbound::LowDiskSpaceWarning as u16, play::clientbound::LOW_DISK_SPACE_WARNING),
+            (PlayClientbound::MapItemData as u16, play::clientbound::MAP_ITEM_DATA),
+            (PlayClientbound::MerchantOffers as u16, play::clientbound::MERCHANT_OFFERS),
+            (PlayClientbound::MountScreenOpen as u16, play::clientbound::MOUNT_SCREEN_OPEN),
+            (PlayClientbound::MoveEntityPos as u16, play::clientbound::MOVE_ENTITY_POS),
+            (PlayClientbound::MoveEntityPosRot as u16, play::clientbound::MOVE_ENTITY_POS_ROT),
+            (PlayClientbound::MoveEntityRot as u16, play::clientbound::MOVE_ENTITY_ROT),
+            (PlayClientbound::MoveMinecartAlongTrack as u16, play::clientbound::MOVE_MINECART_ALONG_TRACK),
+            (PlayClientbound::MoveVehicle as u16, play::clientbound::MOVE_VEHICLE),
+            (PlayClientbound::OpenBook as u16, play::clientbound::OPEN_BOOK),
+            (PlayClientbound::OpenScreen as u16, play::clientbound::OPEN_SCREEN),
+            (PlayClientbound::OpenSignEditor as u16, play::clientbound::OPEN_SIGN_EDITOR),
+            (PlayClientbound::Ping as u16, play::clientbound::PING),
+            (PlayClientbound::PlaceGhostRecipe as u16, play::clientbound::PLACE_GHOST_RECIPE),
+            (PlayClientbound::PlayerAbilities as u16, play::clientbound::PLAYER_ABILITIES),
+            (PlayClientbound::PlayerChat as u16, play::clientbound::PLAYER_CHAT),
+            (PlayClientbound::PlayerCombatEnd as u16, play::clientbound::PLAYER_COMBAT_END),
+            (PlayClientbound::PlayerCombatEnter as u16, play::clientbound::PLAYER_COMBAT_ENTER),
+            (PlayClientbound::PlayerCombatKill as u16, play::clientbound::PLAYER_COMBAT_KILL),
+            (PlayClientbound::PlayerInfoRemove as u16, play::clientbound::PLAYER_INFO_REMOVE),
+            (PlayClientbound::PlayerInfoUpdate as u16, play::clientbound::PLAYER_INFO_UPDATE),
+            (PlayClientbound::PlayerLookAt as u16, play::clientbound::PLAYER_LOOK_AT),
+            (PlayClientbound::PlayerPosition as u16, play::clientbound::PLAYER_POSITION),
+            (PlayClientbound::PlayerRotation as u16, play::clientbound::PLAYER_ROTATION),
+            (PlayClientbound::PongResponse as u16, play::clientbound::PONG_RESPONSE),
+            (PlayClientbound::PostEffects as u16, play::clientbound::POST_EFFECTS),
+            (PlayClientbound::ProjectilePower as u16, play::clientbound::PROJECTILE_POWER),
+            (PlayClientbound::RecipeBookAdd as u16, play::clientbound::RECIPE_BOOK_ADD),
+            (PlayClientbound::RecipeBookRemove as u16, play::clientbound::RECIPE_BOOK_REMOVE),
+            (PlayClientbound::RecipeBookSettings as u16, play::clientbound::RECIPE_BOOK_SETTINGS),
+            (PlayClientbound::RemoveEntities as u16, play::clientbound::REMOVE_ENTITIES),
+            (PlayClientbound::RemoveMobEffect as u16, play::clientbound::REMOVE_MOB_EFFECT),
+            (PlayClientbound::ResetScore as u16, play::clientbound::RESET_SCORE),
+            (PlayClientbound::ResourcePackPop as u16, play::clientbound::RESOURCE_PACK_POP),
+            (PlayClientbound::ResourcePackPush as u16, play::clientbound::RESOURCE_PACK_PUSH),
+            (PlayClientbound::Respawn as u16, play::clientbound::RESPAWN),
+            (PlayClientbound::RotateHead as u16, play::clientbound::ROTATE_HEAD),
+            (PlayClientbound::SectionBlocksUpdate as u16, play::clientbound::SECTION_BLOCKS_UPDATE),
+            (PlayClientbound::SelectAdvancementsTab as u16, play::clientbound::SELECT_ADVANCEMENTS_TAB),
+            (PlayClientbound::ServerData as u16, play::clientbound::SERVER_DATA),
+            (PlayClientbound::ServerLinks as u16, play::clientbound::SERVER_LINKS),
+            (PlayClientbound::SetActionBarText as u16, play::clientbound::SET_ACTION_BAR_TEXT),
+            (PlayClientbound::SetBorderCenter as u16, play::clientbound::SET_BORDER_CENTER),
+            (PlayClientbound::SetBorderLerpSize as u16, play::clientbound::SET_BORDER_LERP_SIZE),
+            (PlayClientbound::SetBorderSize as u16, play::clientbound::SET_BORDER_SIZE),
+            (PlayClientbound::SetBorderWarningDelay as u16, play::clientbound::SET_BORDER_WARNING_DELAY),
+            (PlayClientbound::SetBorderWarningDistance as u16, play::clientbound::SET_BORDER_WARNING_DISTANCE),
+            (PlayClientbound::SetCamera as u16, play::clientbound::SET_CAMERA),
+            (PlayClientbound::SetChunkCacheCenter as u16, play::clientbound::SET_CHUNK_CACHE_CENTER),
+            (PlayClientbound::SetChunkCacheRadius as u16, play::clientbound::SET_CHUNK_CACHE_RADIUS),
+            (PlayClientbound::SetCursorItem as u16, play::clientbound::SET_CURSOR_ITEM),
+            (PlayClientbound::SetDefaultSpawnPosition as u16, play::clientbound::SET_DEFAULT_SPAWN_POSITION),
+            (PlayClientbound::SetDisplayObjective as u16, play::clientbound::SET_DISPLAY_OBJECTIVE),
+            (PlayClientbound::SetEntityData as u16, play::clientbound::SET_ENTITY_DATA),
+            (PlayClientbound::SetEntityLink as u16, play::clientbound::SET_ENTITY_LINK),
+            (PlayClientbound::SetEntityMotion as u16, play::clientbound::SET_ENTITY_MOTION),
+            (PlayClientbound::SetEquipment as u16, play::clientbound::SET_EQUIPMENT),
+            (PlayClientbound::SetExperience as u16, play::clientbound::SET_EXPERIENCE),
+            (PlayClientbound::SetHealth as u16, play::clientbound::SET_HEALTH),
+            (PlayClientbound::SetHeldSlot as u16, play::clientbound::SET_HELD_SLOT),
+            (PlayClientbound::SetObjective as u16, play::clientbound::SET_OBJECTIVE),
+            (PlayClientbound::SetPassengers as u16, play::clientbound::SET_PASSENGERS),
+            (PlayClientbound::SetPlayerInventory as u16, play::clientbound::SET_PLAYER_INVENTORY),
+            (PlayClientbound::SetPlayerTeam as u16, play::clientbound::SET_PLAYER_TEAM),
+            (PlayClientbound::SetScore as u16, play::clientbound::SET_SCORE),
+            (PlayClientbound::SetSimulationDistance as u16, play::clientbound::SET_SIMULATION_DISTANCE),
+            (PlayClientbound::SetSubtitleText as u16, play::clientbound::SET_SUBTITLE_TEXT),
+            (PlayClientbound::SetTime as u16, play::clientbound::SET_TIME),
+            (PlayClientbound::SetTitleText as u16, play::clientbound::SET_TITLE_TEXT),
+            (PlayClientbound::SetTitlesAnimation as u16, play::clientbound::SET_TITLES_ANIMATION),
+            (PlayClientbound::ShowDialog as u16, play::clientbound::SHOW_DIALOG),
+            (PlayClientbound::Sound as u16, play::clientbound::SOUND),
+            (PlayClientbound::SoundEntity as u16, play::clientbound::SOUND_ENTITY),
+            (PlayClientbound::StartConfiguration as u16, play::clientbound::START_CONFIGURATION),
+            (PlayClientbound::StopSound as u16, play::clientbound::STOP_SOUND),
+            (PlayClientbound::StoreCookie as u16, play::clientbound::STORE_COOKIE),
+            (PlayClientbound::SwingAnimation as u16, play::clientbound::SWING_ANIMATION),
+            (PlayClientbound::SystemChat as u16, play::clientbound::SYSTEM_CHAT),
+            (PlayClientbound::TabList as u16, play::clientbound::TAB_LIST),
+            (PlayClientbound::TagQuery as u16, play::clientbound::TAG_QUERY),
+            (PlayClientbound::TakeItemEntity as u16, play::clientbound::TAKE_ITEM_ENTITY),
+            (PlayClientbound::TeleportEntity as u16, play::clientbound::TELEPORT_ENTITY),
+            (PlayClientbound::TestInstanceBlockStatus as u16, play::clientbound::TEST_INSTANCE_BLOCK_STATUS),
+            (PlayClientbound::TickingState as u16, play::clientbound::TICKING_STATE),
+            (PlayClientbound::TickingStep as u16, play::clientbound::TICKING_STEP),
+            (PlayClientbound::Transfer as u16, play::clientbound::TRANSFER),
+            (PlayClientbound::UpdateAdvancements as u16, play::clientbound::UPDATE_ADVANCEMENTS),
+            (PlayClientbound::UpdateAttributes as u16, play::clientbound::UPDATE_ATTRIBUTES),
+            (PlayClientbound::UpdateMobEffect as u16, play::clientbound::UPDATE_MOB_EFFECT),
+            (PlayClientbound::UpdateRecipes as u16, play::clientbound::UPDATE_RECIPES),
+            (PlayClientbound::UpdateTags as u16, play::clientbound::UPDATE_TAGS),
+            (PlayClientbound::Waypoint as u16, play::clientbound::WAYPOINT),
+        ];
+        let play_c2s_entries: &[(u16, i32)] = &[
+            (PlayServerbound::AcceptTeleportation as u16, play::serverbound::ACCEPT_TELEPORTATION),
+            (PlayServerbound::Attack as u16, play::serverbound::ATTACK),
+            (PlayServerbound::BlockEntityTagQuery as u16, play::serverbound::BLOCK_ENTITY_TAG_QUERY),
+            (PlayServerbound::BundleItemSelected as u16, play::serverbound::BUNDLE_ITEM_SELECTED),
+            (PlayServerbound::ChangeDifficulty as u16, play::serverbound::CHANGE_DIFFICULTY),
+            (PlayServerbound::ChangeGameMode as u16, play::serverbound::CHANGE_GAME_MODE),
+            (PlayServerbound::Chat as u16, play::serverbound::CHAT),
+            (PlayServerbound::ChatAck as u16, play::serverbound::CHAT_ACK),
+            (PlayServerbound::ChatCommand as u16, play::serverbound::CHAT_COMMAND),
+            (PlayServerbound::ChatCommandSigned as u16, play::serverbound::CHAT_COMMAND_SIGNED),
+            (PlayServerbound::ChatSessionUpdate as u16, play::serverbound::CHAT_SESSION_UPDATE),
+            (PlayServerbound::ChunkBatchReceived as u16, play::serverbound::CHUNK_BATCH_RECEIVED),
+            (PlayServerbound::ClientCommand as u16, play::serverbound::CLIENT_COMMAND),
+            (PlayServerbound::ClientInformation as u16, play::serverbound::CLIENT_INFORMATION),
+            (PlayServerbound::ClientTickEnd as u16, play::serverbound::CLIENT_TICK_END),
+            (PlayServerbound::CommandSuggestion as u16, play::serverbound::COMMAND_SUGGESTION),
+            (PlayServerbound::ConfigurationAcknowledged as u16, play::serverbound::CONFIGURATION_ACKNOWLEDGED),
+            (PlayServerbound::ContainerButtonClick as u16, play::serverbound::CONTAINER_BUTTON_CLICK),
+            (PlayServerbound::ContainerClick as u16, play::serverbound::CONTAINER_CLICK),
+            (PlayServerbound::ContainerClose as u16, play::serverbound::CONTAINER_CLOSE),
+            (PlayServerbound::ContainerSlotStateChanged as u16, play::serverbound::CONTAINER_SLOT_STATE_CHANGED),
+            (PlayServerbound::CookieResponse as u16, play::serverbound::COOKIE_RESPONSE),
+            (PlayServerbound::CustomClickAction as u16, play::serverbound::CUSTOM_CLICK_ACTION),
+            (PlayServerbound::CustomPayload as u16, play::serverbound::CUSTOM_PAYLOAD),
+            (PlayServerbound::DebugSubscriptionRequest as u16, play::serverbound::DEBUG_SUBSCRIPTION_REQUEST),
+            (PlayServerbound::EditBook as u16, play::serverbound::EDIT_BOOK),
+            (PlayServerbound::EntityTagQuery as u16, play::serverbound::ENTITY_TAG_QUERY),
+            (PlayServerbound::Interact as u16, play::serverbound::INTERACT),
+            (PlayServerbound::JigsawGenerate as u16, play::serverbound::JIGSAW_GENERATE),
+            (PlayServerbound::KeepAlive as u16, play::serverbound::KEEP_ALIVE),
+            (PlayServerbound::LockDifficulty as u16, play::serverbound::LOCK_DIFFICULTY),
+            (PlayServerbound::MovePlayerPos as u16, play::serverbound::MOVE_PLAYER_POS),
+            (PlayServerbound::MovePlayerPosRot as u16, play::serverbound::MOVE_PLAYER_POS_ROT),
+            (PlayServerbound::MovePlayerRot as u16, play::serverbound::MOVE_PLAYER_ROT),
+            (PlayServerbound::MovePlayerStatusOnly as u16, play::serverbound::MOVE_PLAYER_STATUS_ONLY),
+            (PlayServerbound::MoveVehicle as u16, play::serverbound::MOVE_VEHICLE),
+            (PlayServerbound::PaddleBoat as u16, play::serverbound::PADDLE_BOAT),
+            (PlayServerbound::PickItemFromBlock as u16, play::serverbound::PICK_ITEM_FROM_BLOCK),
+            (PlayServerbound::PickItemFromEntity as u16, play::serverbound::PICK_ITEM_FROM_ENTITY),
+            (PlayServerbound::PingRequest as u16, play::serverbound::PING_REQUEST),
+            (PlayServerbound::PlaceRecipe as u16, play::serverbound::PLACE_RECIPE),
+            (PlayServerbound::PlayerAbilities as u16, play::serverbound::PLAYER_ABILITIES),
+            (PlayServerbound::PlayerAction as u16, play::serverbound::PLAYER_ACTION),
+            (PlayServerbound::PlayerCommand as u16, play::serverbound::PLAYER_COMMAND),
+            (PlayServerbound::PlayerInput as u16, play::serverbound::PLAYER_INPUT),
+            (PlayServerbound::PlayerLoaded as u16, play::serverbound::PLAYER_LOADED),
+            (PlayServerbound::Pong as u16, play::serverbound::PONG),
+            (PlayServerbound::Punch as u16, play::serverbound::PUNCH),
+            (PlayServerbound::RecipeBookChangeSettings as u16, play::serverbound::RECIPE_BOOK_CHANGE_SETTINGS),
+            (PlayServerbound::RecipeBookSeenRecipe as u16, play::serverbound::RECIPE_BOOK_SEEN_RECIPE),
+            (PlayServerbound::RenameItem as u16, play::serverbound::RENAME_ITEM),
+            (PlayServerbound::ResourcePack as u16, play::serverbound::RESOURCE_PACK),
+            (PlayServerbound::SeenAdvancements as u16, play::serverbound::SEEN_ADVANCEMENTS),
+            (PlayServerbound::SelectTrade as u16, play::serverbound::SELECT_TRADE),
+            (PlayServerbound::SetBeacon as u16, play::serverbound::SET_BEACON),
+            (PlayServerbound::SetCarriedItem as u16, play::serverbound::SET_CARRIED_ITEM),
+            (PlayServerbound::SetCommandBlock as u16, play::serverbound::SET_COMMAND_BLOCK),
+            (PlayServerbound::SetCommandMinecart as u16, play::serverbound::SET_COMMAND_MINECART),
+            (PlayServerbound::SetCreativeModeSlot as u16, play::serverbound::SET_CREATIVE_MODE_SLOT),
+            (PlayServerbound::SetGameRule as u16, play::serverbound::SET_GAME_RULE),
+            (PlayServerbound::SetJigsawBlock as u16, play::serverbound::SET_JIGSAW_BLOCK),
+            (PlayServerbound::SetStructureBlock as u16, play::serverbound::SET_STRUCTURE_BLOCK),
+            (PlayServerbound::SetTestBlock as u16, play::serverbound::SET_TEST_BLOCK),
+            (PlayServerbound::SignUpdate as u16, play::serverbound::SIGN_UPDATE),
+            (PlayServerbound::SpectatorAction as u16, play::serverbound::SPECTATOR_ACTION),
+            (PlayServerbound::TeleportToEntity as u16, play::serverbound::TELEPORT_TO_ENTITY),
+            (PlayServerbound::TestInstanceBlockAction as u16, play::serverbound::TEST_INSTANCE_BLOCK_ACTION),
+            (PlayServerbound::UseItem as u16, play::serverbound::USE_ITEM),
+            (PlayServerbound::UseItemOn as u16, play::serverbound::USE_ITEM_ON),
+        ];
+
+        let tables = [
+            build_table(n_vers, v26, LoginClientbound::COUNT, login_s2c_entries),
+            build_table(n_vers, v26, LoginServerbound::COUNT, login_c2s_entries),
+            build_table(n_vers, v26, ConfigClientbound::COUNT, cfg_s2c_entries),
+            build_table(n_vers, v26, ConfigServerbound::COUNT, cfg_c2s_entries),
+            build_table(n_vers, v26, PlayClientbound::COUNT, play_s2c_entries),
+            build_table(n_vers, v26, PlayServerbound::COUNT, play_c2s_entries),
+        ];
+        let mut pkt_canon_to_raw = Vec::with_capacity(tables.len());
+        let mut pkt_raw_to_canon = Vec::with_capacity(tables.len());
+        for (c2r, r2c) in tables {
+            pkt_canon_to_raw.push(c2r);
+            pkt_raw_to_canon.push(r2c);
+        }
+
+        Self {
+            multi_version: false,
+            pkt_canon_to_raw,
+            pkt_raw_to_canon,
+            block_up: vec![Vec::new(); n_hops],
+            block_down: vec![Vec::new(); n_hops],
+            reg_up: vec![vec![Vec::new(); n_hops]; RegistryKind::COUNT],
+            reg_down: vec![vec![Vec::new(); n_hops]; RegistryKind::COUNT],
+            named_id_to_name: FxHashMap::default(),
+            named_name_to_id: FxHashMap::default(),
+            json_pool: Vec::new(),
+            synced_by_ver: vec![Vec::new(); n_vers],
+            synced_index: vec![FxHashMap::default(); n_vers],
+        }
+    }
+
+    #[inline]
+    pub const fn table_idx(phase: Phase, dir: Direction) -> usize {
+        match (phase, dir) {
+            (Phase::Login, Direction::Clientbound) => LoginClientbound::TABLE_IDX,
+            (Phase::Login, Direction::Serverbound) => LoginServerbound::TABLE_IDX,
+            (Phase::Configuration, Direction::Clientbound) => ConfigClientbound::TABLE_IDX,
+            (Phase::Configuration, Direction::Serverbound) => ConfigServerbound::TABLE_IDX,
+            (Phase::Play, Direction::Clientbound) => PlayClientbound::TABLE_IDX,
+            (Phase::Play, Direction::Serverbound) => PlayServerbound::TABLE_IDX,
+        }
+    }
+
+    #[inline]
+    pub fn raw_to_canonical(
+        &self,
+        phase: Phase,
+        dir: Direction,
+        ver: ProtocolVersion,
+        raw_id: i32,
+    ) -> Option<u16> {
+        if raw_id < 0 {
+            return None;
+        }
+        let table = &self.pkt_raw_to_canon[Self::table_idx(phase, dir)][ver.idx()];
+        let c = *table.get(raw_id as usize)?;
+        (c != u16::MAX).then_some(c)
+    }
+
+    #[inline]
+    pub fn canonical_to_raw(
+        &self,
+        phase: Phase,
+        dir: Direction,
+        ver: ProtocolVersion,
+        canonical: u16,
+    ) -> Option<i32> {
+        let table = &self.pkt_canon_to_raw[Self::table_idx(phase, dir)][ver.idx()];
+        let id = *table.get(canonical as usize)?;
+        (id >= 0).then_some(id as i32)
+    }
+
+    #[inline]
+    pub fn remap_packet_id(
+        &self,
+        phase: Phase,
+        dir: Direction,
+        src: ProtocolVersion,
+        dst: ProtocolVersion,
+        raw_id: i32,
+    ) -> Option<i32> {
+        let canon = self.raw_to_canonical(phase, dir, src, raw_id)?;
+        self.canonical_to_raw(phase, dir, dst, canon)
+    }
+
+    /// Map a block state ID across any `(src, dst)` pair in `763..=777`.
+    #[inline]
+    pub fn map_block_state(&self, src: ProtocolVersion, dst: ProtocolVersion, state_id: i32) -> i32 {
+        if src == dst || state_id < 0 {
+            return state_id;
+        }
+        let mut cur = state_id as usize;
+        let mut v = src.idx();
+        let target = dst.idx();
+        while v < target {
+            let tbl = &self.block_up[v];
+            cur = tbl.get(cur).copied().unwrap_or(0) as usize;
+            v += 1;
+        }
+        while v > target {
+            let tbl = &self.block_down[v - 1];
+            cur = tbl.get(cur).copied().unwrap_or(0) as usize;
+            v -= 1;
+        }
+        cur as i32
+    }
+
+    /// Map a static registry ID across any `(src, dst)` pair in `763..=777`.
+    /// Returns `None` if the entry does not exist and has no fallback in `dst`.
+    #[inline]
+    pub fn map_registry(
+        &self,
+        kind: RegistryKind,
+        src: ProtocolVersion,
+        dst: ProtocolVersion,
+        raw_id: i32,
+    ) -> Option<i32> {
+        if raw_id < 0 {
+            return None;
+        }
+        if src == dst {
+            return Some(raw_id);
+        }
+        let mut cur = raw_id as usize;
+        let mut v = src.idx();
+        let target = dst.idx();
+        let ridx = kind as usize;
+        while v < target {
+            let next = *self.reg_up[ridx][v].get(cur)?;
+            if next < 0 {
+                return None;
+            }
+            cur = next as usize;
+            v += 1;
+        }
+        while v > target {
+            let next = *self.reg_down[ridx][v - 1].get(cur)?;
+            if next < 0 {
+                return None;
+            }
+            cur = next as usize;
+            v -= 1;
+        }
+        Some(cur as i32)
+    }
+
+    /// Total number of entries in static registry `kind` for protocol `ver`.
+    #[inline]
+    pub fn registry_len(&self, kind: RegistryKind, ver: ProtocolVersion) -> usize {
+        let ridx = kind as usize;
+        let v = ver.idx();
+        if let Some(table) = self.reg_up.get(ridx).and_then(|hops| hops.get(v)) {
+            table.len()
+        } else if v > 0 {
+            self.reg_down
+                .get(ridx)
+                .and_then(|hops| hops.get(v - 1))
+                .map_or(0, Vec::len)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn registry_name(&self, kind: RegistryKind, ver: ProtocolVersion, id: i32) -> Option<&str> {
+        if id < 0 {
+            return None;
+        }
+        if let Some(s) = self
+            .named_id_to_name
+            .get(&kind)
+            .and_then(|v| v.get(ver.idx()))
+            .and_then(|arr| arr.get(id as usize))
+        {
+            return (!s.is_empty()).then_some(s.as_str());
+        }
+        if ver == ProtocolVersion::V26_3
+            && (mc_data::is_initialized() || mc_data::init_from_env().is_ok())
+        {
+            return mc_data::registry::entry_name(kind.name(), id);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn registry_id_by_name(
+        &self,
+        kind: RegistryKind,
+        ver: ProtocolVersion,
+        name: &str,
+    ) -> Option<i32> {
+        if let Some(map) = self
+            .named_name_to_id
+            .get(&kind)
+            .and_then(|v| v.get(ver.idx()))
+        {
+            if let Some(&id) = map.get(name) {
+                return Some(id);
+            }
+            if !name.contains(':') {
+                let prefixed = format!("minecraft:{name}");
+                return map.get(&prefixed).copied();
+            }
+            return None;
+        }
+        if ver == ProtocolVersion::V26_3
+            && (mc_data::is_initialized() || mc_data::init_from_env().is_ok())
+        {
+            if let Some(id) = mc_data::registry::protocol_id(kind.name(), name) {
+                return Some(id);
+            }
+            if !name.contains(':') {
+                let prefixed = format!("minecraft:{name}");
+                return mc_data::registry::protocol_id(kind.name(), &prefixed);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn synced_registries(&self, ver: ProtocolVersion) -> &[SyncedRegistrySpec] {
+        &self.synced_by_ver[ver.idx()]
+    }
+
+    pub fn synced_registry(&self, ver: ProtocolVersion, name: &str) -> Option<&SyncedRegistrySpec> {
+        let key = if name.contains(':') {
+            name.to_owned()
+        } else {
+            format!("minecraft:{name}")
+        };
+        let &idx = self.synced_index[ver.idx()].get(&key)?;
+        self.synced_by_ver[ver.idx()].get(idx)
+    }
+
+    pub fn synced_entry_json(&self, pool_idx: u32) -> Option<&str> {
+        self.json_pool.get(pool_idx as usize).map(String::as_str)
+    }
+
+    /// Convert a vanilla synced registry entry into exact network NBT for `ver`.
+    pub fn synced_entry_nbt(&self, ver: ProtocolVersion, reg_name: &str, entry_key: &str) -> Option<Tag> {
+        let spec = self.synced_registry(ver, reg_name)?;
+        let key = if entry_key.contains(':') {
+            entry_key.to_owned()
+        } else {
+            format!("minecraft:{entry_key}")
+        };
+        let &pool_idx = spec.key_to_pool.get(&key)?;
+        let json_str = self.synced_entry_json(pool_idx)?;
+        let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        Some(mc_nbt::json_to_nbt(&val))
+    }
+
+    /// Extract vanilla `height` (in blocks, e.g. 384 or 256) for a `dimension_type` key.
+    pub fn dimension_height(&self, ver: ProtocolVersion, dim_key: &str) -> Option<usize> {
+        let spec = self.synced_registry(ver, "minecraft:dimension_type")?;
+        let key = if dim_key.contains(':') {
+            dim_key.to_owned()
+        } else {
+            format!("minecraft:{dim_key}")
+        };
+        let &pool_idx = spec.key_to_pool.get(&key)?;
+        let json_str = self.synced_entry_json(pool_idx)?;
+        let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        val.get("height").and_then(|v| v.as_u64()).map(|h| h as usize)
+    }
+
+    /// Quick helper for PlayClientbound enum → raw ID in `ver`.
+    #[inline]
+    pub fn play_s2c(&self, ver: ProtocolVersion, pkt: PlayClientbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Play, Direction::Clientbound, ver, pkt as u16)
+    }
+
+    #[inline]
+    pub fn play_c2s(&self, ver: ProtocolVersion, pkt: PlayServerbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Play, Direction::Serverbound, ver, pkt as u16)
+    }
+
+    #[inline]
+    pub fn config_s2c(&self, ver: ProtocolVersion, pkt: ConfigClientbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Configuration, Direction::Clientbound, ver, pkt as u16)
+    }
+
+    #[inline]
+    pub fn config_c2s(&self, ver: ProtocolVersion, pkt: ConfigServerbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Configuration, Direction::Serverbound, ver, pkt as u16)
+    }
+
+    #[inline]
+    pub fn login_s2c(&self, ver: ProtocolVersion, pkt: LoginClientbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Login, Direction::Clientbound, ver, pkt as u16)
+    }
+
+    #[inline]
+    pub fn login_c2s(&self, ver: ProtocolVersion, pkt: LoginServerbound) -> Option<i32> {
+        self.canonical_to_raw(Phase::Login, Direction::Serverbound, ver, pkt as u16)
+    }
+}
+
+fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> &'a [u8] {
+    let (h, t) = cur.split_at(n);
+    *cur = t;
+    h
+}
+fn read_u16(cur: &mut &[u8]) -> u16 {
+    u16::from_le_bytes(take_bytes(cur, 2).try_into().unwrap())
+}
+fn read_i16(cur: &mut &[u8]) -> i16 {
+    i16::from_le_bytes(take_bytes(cur, 2).try_into().unwrap())
+}
+fn read_u32(cur: &mut &[u8]) -> u32 {
+    u32::from_le_bytes(take_bytes(cur, 4).try_into().unwrap())
+}
+fn read_str(cur: &mut &[u8]) -> String {
+    let n = read_u32(cur) as usize;
+    String::from_utf8(take_bytes(cur, n).to_vec()).expect("utf8")
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn native_26_3_fallback_populates_v26_3_packets() {
+        let m = ViaMappings::build_native_26_3_fallback();
+        assert!(!m.is_multi_version());
+        assert_eq!(
+            m.login_c2s(ProtocolVersion::V26_3, LoginServerbound::Hello),
+            Some(mc_data::packets::login::serverbound::HELLO)
+        );
+        assert_eq!(
+            m.login_s2c(ProtocolVersion::V26_3, LoginClientbound::LoginFinished),
+            Some(mc_data::packets::login::clientbound::LOGIN_FINISHED)
+        );
+        assert_eq!(
+            m.config_s2c(ProtocolVersion::V26_3, ConfigClientbound::FinishConfiguration),
+            Some(mc_data::packets::configuration::clientbound::FINISH_CONFIGURATION)
+        );
+        assert_eq!(
+            m.play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelChunkWithLight),
+            Some(mc_data::packets::play::clientbound::LEVEL_CHUNK_WITH_LIGHT)
+        );
+        assert_eq!(
+            m.play_c2s(ProtocolVersion::V26_3, PlayServerbound::ChatCommand),
+            Some(mc_data::packets::play::serverbound::CHAT_COMMAND)
+        );
+        assert_eq!(
+            m.raw_to_canonical(
+                Phase::Play,
+                Direction::Clientbound,
+                ProtocolVersion::V26_3,
+                mc_data::packets::play::clientbound::COMMANDS
+            ),
+            Some(PlayClientbound::Commands as u16)
+        );
+        // Non-26.3 versions have no packet mappings in native-26.3 fallback mode.
+        assert_eq!(m.login_c2s(ProtocolVersion::V1_20, LoginServerbound::Hello), None);
+    }
+}
