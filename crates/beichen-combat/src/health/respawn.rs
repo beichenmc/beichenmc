@@ -861,7 +861,8 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
                 game_type: wp::GameType(gamemode),
                 previous_game_type: p.previous_gamemode.map(wp::GameType),
                 is_debug: false,
-                is_flat: false,
+                is_flat: target_level == beichen_state::level::LevelId::OVERWORLD
+                    && server.core().config.is_flat_world(),
                 // `ClientboundRespawnPacket`'s `CommonPlayerSpawnInfo` carries
                 // `Player.lastDeathLocation` (`Player`): the client's
                 // death screen and recovery compass read it.

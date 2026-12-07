@@ -21,13 +21,219 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
+use mc_world::heightmap::HEIGHTMAP_KINDS;
 use mc_world::section::Section;
 use mc_world::{Chunk, ContainerKind, HeightmapKind, PalettedContainer, SkyLightSources};
 use mc_worldgen::chunkgen::{GenCache, GenDriver};
 use mc_worldgen::chunkgen::cache::{MAINTAIN_BUDGET, MAINTAIN_PERIOD};
 use mc_worldgen::feature::region::FeatureChunk;
 use rustc_hash::FxHashMap;
+
+/// One horizontal block stratum of a `minecraft:flat` world
+/// (`FlatLayerInfo` in vanilla `FlatLevelGeneratorSettings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatLayer {
+    pub block: String,
+    pub height: u32,
+}
+
+/// Parsed `minecraft:flat` superflat generator configuration (`FlatLevelGeneratorSettings`).
+///
+/// Defaults to vanilla's classic flat preset: 1 layer of `minecraft:bedrock`,
+/// 2 layers of `minecraft:dirt`, and 1 layer of `minecraft:grass_block` starting
+/// at `level_min_y` (`-64`), with uniform biome `minecraft:plains`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatGeneratorConfig {
+    pub biome: String,
+    pub layers: Vec<FlatLayer>,
+}
+
+impl FlatGeneratorConfig {
+    /// Vanilla's classic flat preset (`FlatLevelGeneratorSettings.getDefault`).
+    pub fn classic_default() -> Self {
+        Self {
+            biome: "minecraft:plains".into(),
+            layers: vec![
+                FlatLayer {
+                    block: "minecraft:bedrock".into(),
+                    height: 1,
+                },
+                FlatLayer {
+                    block: "minecraft:dirt".into(),
+                    height: 2,
+                },
+                FlatLayer {
+                    block: "minecraft:grass_block".into(),
+                    height: 1,
+                },
+            ],
+        }
+    }
+
+    /// Parse vanilla's `server.properties` `generator-settings` JSON for a flat world.
+    /// An empty string or `{}` selects [`Self::classic_default`].
+    pub fn from_generator_settings(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            return Self::classic_default();
+        }
+        let val: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    "generator-settings is not valid JSON ({e}); using classic flat preset"
+                );
+                return Self::classic_default();
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            tracing::warn!(
+                "generator-settings must be a JSON object; using classic flat preset"
+            );
+            return Self::classic_default();
+        };
+        let normalize_id = |s: &str| {
+            let s = s.trim();
+            if s.contains(':') {
+                s.to_string()
+            } else {
+                format!("minecraft:{s}")
+            }
+        };
+        let biome = obj
+            .get("biome")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_id)
+            .unwrap_or_else(|| "minecraft:plains".into());
+        let layers = match obj.get("layers").and_then(|v| v.as_array()) {
+            Some(arr) => arr
+                .iter()
+                .filter_map(|entry| {
+                    let e = entry.as_object()?;
+                    let block = e.get("block")?.as_str()?.trim();
+                    let height = e.get("height")?.as_u64()? as u32;
+                    if block.is_empty() || height == 0 {
+                        return None;
+                    }
+                    Some(FlatLayer {
+                        block: normalize_id(block),
+                        height,
+                    })
+                })
+                .collect(),
+            None => Self::classic_default().layers,
+        };
+        Self { biome, layers }
+    }
+
+    fn resolve(&self, level_min_y: i32, level_height: i32) -> ResolvedFlat {
+        let range = mc_world::chunk::HeightRange {
+            min_y: level_min_y,
+            height: level_height.max(16) as usize,
+        };
+        let mut column = vec![BlockState::AIR; range.height];
+        let mut cursor = 0usize;
+        for layer in &self.layers {
+            if cursor >= range.height {
+                break;
+            }
+            let state = mc_data::block::Block::from_name(&layer.block)
+                .map(|b| b.default_state())
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        "flat worldgen: unknown block {:?}, substituting minecraft:air",
+                        layer.block
+                    );
+                    BlockState::AIR
+                });
+            let take = (layer.height as usize).min(range.height - cursor);
+            for slot in &mut column[cursor..cursor + take] {
+                *slot = state;
+            }
+            cursor += take;
+        }
+        let biome_id = mc_data::synced::biome_id(&self.biome)
+            .or_else(|| mc_data::synced::biome_id("minecraft:plains"))
+            .unwrap_or(0);
+        let section_count = range.section_count();
+        let mut sections = Vec::with_capacity(section_count);
+        for s in 0..section_count {
+            let base = s * 16;
+            let slice = &column[base..base + 16];
+            let first = slice[0].0;
+            let uniform = slice.iter().all(|st| st.0 == first);
+            let blocks = if uniform {
+                PalettedContainer::new(ContainerKind::Blocks, first)
+            } else {
+                let mut states = [0u16; 4096];
+                for (ly, st) in slice.iter().enumerate() {
+                    let id = st.0;
+                    let start = ly << 8;
+                    states[start..start + 256].fill(id);
+                }
+                PalettedContainer::from_yzx_slice(ContainerKind::Blocks, 0, &states)
+            };
+            let biomes = PalettedContainer::new(ContainerKind::Biomes, biome_id);
+            if blocks.bits_per_entry() == 0 && biomes.bits_per_entry() == 0 && biome_id == 0 {
+                sections.push(None);
+            } else {
+                sections.push(Some(Arc::new(Section::new(blocks, biomes))));
+            }
+        }
+        let bits_per_entry = mc_world::Heightmap::height_bits(range.height);
+        let mut heightmap_raw = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (idx, &kind) in HEIGHTMAP_KINDS.iter().enumerate() {
+            let first_avail_rel = column
+                .iter()
+                .rposition(|&st| kind.counts_block(st))
+                .map(|top| (top + 1) as u32)
+                .unwrap_or(0);
+            let mut bits = mc_world::bits::BitStorage::new(bits_per_entry, 256);
+            for col in 0..256 {
+                bits.set(col, first_avail_rel);
+            }
+            heightmap_raw[idx] = bits.raw().iter().map(|&v| v as i64).collect();
+        }
+        let spawn_height = column
+            .iter()
+            .rposition(|st| !st.is_air())
+            .map(|top| level_min_y + top as i32 + 1)
+            .unwrap_or_else(|| level_min_y.max(0));
+        ResolvedFlat {
+            range,
+            biome_id,
+            sections,
+            heightmap_raw,
+            spawn_height,
+        }
+    }
+}
+
+struct ResolvedFlat {
+    range: mc_world::chunk::HeightRange,
+    biome_id: u16,
+    sections: Vec<Option<Arc<Section>>>,
+    heightmap_raw: [Vec<i64>; 4],
+    spawn_height: i32,
+}
+
+fn generate_flat_chunk(pos: ChunkPos, flat: &ResolvedFlat) -> (Chunk, u16) {
+    let mut chunk = Chunk::new(pos, flat.range);
+    chunk.sections = flat.sections.clone();
+    for (idx, &kind) in HEIGHTMAP_KINDS.iter().enumerate() {
+        chunk.set_heightmap_raw(kind, &flat.heightmap_raw[idx]);
+    }
+    chunk.extra.insert(
+        "structures",
+        mc_nbt::Tag::Compound(structures_nbt(&FxHashMap::default())),
+    );
+    chunk.sky_sources = SkyLightSources::fill_from_new(&chunk);
+    chunk.set_dirty(true);
+    (chunk, flat.biome_id)
+}
 
 /// `[world]` generation settings from the profile.
 #[derive(Clone)]
@@ -58,6 +264,8 @@ pub struct GenerateSpec {
     pub cache_budget_bytes: u64,
     /// Directory of the spill file: the world directory. `None` uses the OS temp dir.
     pub spill_dir: Option<std::path::PathBuf>,
+    /// `Some` for `level-type=minecraft:flat` superflat generation instead of noise terrain.
+    pub flat: Option<FlatGeneratorConfig>,
 }
 
 impl GenerateSpec {
@@ -85,7 +293,14 @@ impl GenerateSpec {
             deco_order,
             cache_budget_bytes,
             spill_dir,
+            flat: None,
         }
+    }
+
+    /// Attach an optional superflat preset (`level-type=minecraft:flat`).
+    pub fn with_flat(mut self, flat: Option<FlatGeneratorConfig>) -> Self {
+        self.flat = flat;
+        self
     }
 
     /// The profile default: half the machine's cores, at least one.
@@ -188,6 +403,8 @@ pub struct ChunkGenerator {
     /// The driver the tick thread runs the structure checks on ([`Self::structure_start_present`]),
     /// built on first use.
     locator: Arc<std::sync::Mutex<Option<GenDriver>>>,
+    /// Precomputed superflat chunk template (`Some` when `level-type=minecraft:flat`).
+    flat: Option<Arc<ResolvedFlat>>,
 }
 
 /// The locator driver as a handle that outlives any borrow of the world, so the
@@ -203,6 +420,8 @@ pub struct LocatorHandle {
     level_height: i32,
     /// The biome source and sampler for [`Self::uncached_noise_biome`], built on first use.
     biome_probe: Arc<std::sync::Mutex<Option<mc_worldgen::chunkgen::driver::BiomeProbe>>>,
+    /// Uniform biome id when backed by a superflat generator.
+    flat_biome: Option<u16>,
 }
 
 impl LocatorHandle {
@@ -225,6 +444,7 @@ impl LocatorHandle {
             level_min_y,
             level_height,
             biome_probe: Arc::new(std::sync::Mutex::new(None)),
+            flat_biome: None,
         }
     }
 
@@ -247,12 +467,18 @@ impl LocatorHandle {
     /// source and climate sampler only. Going through [`Self::with`] would build the whole driver, including
     /// the structure state, on the tick thread; no biome lookup reads that state.
     pub fn uncached_noise_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> u16 {
+        if let Some(flat_biome) = self.flat_biome {
+            return flat_biome;
+        }
         self.with_biome_probe(|probe| probe.uncached_noise_biome(quart_x, quart_y, quart_z))
     }
 
     /// Build the cold-chunk biome lookup tables without sampling a coordinate
     /// or building the much heavier structure locator.
     pub fn prewarm_biome_probe(&self) {
+        if self.flat_biome.is_some() {
+            return;
+        }
         self.with_biome_probe(|_| ());
     }
 
@@ -270,6 +496,17 @@ impl LocatorHandle {
 }
 
 impl ChunkGenerator {
+    /// Whether this generator pool produces superflat (`minecraft:flat`) chunks.
+    pub fn is_flat(&self) -> bool {
+        self.flat.is_some()
+    }
+
+    /// Expected standable Y coordinate for a superflat world (one block above the
+    /// highest non-air layer, or `max(min_y, 0)` for a void flat preset).
+    pub fn flat_spawn_height(&self) -> Option<i32> {
+        self.flat.as_ref().map(|f| f.spawn_height)
+    }
+
     /// A [`LocatorHandle`] on this generator's locator driver.
     pub fn locator(&self) -> LocatorHandle {
         LocatorHandle {
@@ -280,12 +517,17 @@ impl ChunkGenerator {
             level_min_y: self.level_min_y,
             level_height: self.level_height,
             biome_probe: Arc::new(std::sync::Mutex::new(None)),
+            flat_biome: self.flat.as_ref().map(|f| f.biome_id),
         }
     }
 
     /// Spawn the configured threads (`0` = every available core), each owning a
     /// [`GenDriver`] (its `RandomState` compiles once per thread).
     pub fn spawn(spec: GenerateSpec) -> Self {
+        let flat = spec
+            .flat
+            .as_ref()
+            .map(|cfg| Arc::new(cfg.resolve(spec.level_min_y, spec.level_height)));
         let cache = Arc::new(GenCache::new_with(spec.seed, false, spec.deco_order));
         let idle_after = match std::env::var("BEICHEN_GEN_CACHE_IDLE_SECS").ok().as_deref() {
             Some("0" | "off" | "none" | "false") => None,
@@ -324,13 +566,27 @@ impl ChunkGenerator {
             let preset = spec.preset;
             let data = spec.data.clone();
             let old_chunks = spec.old_chunks.clone();
+            let flat = flat.clone();
             let (level_min_y, level_height) = (spec.level_min_y, spec.level_height);
             workers.push(
                 std::thread::Builder::new()
                     .name(format!("chunk-gen-{i}"))
                     .spawn(move || {
                         beichen_profiler::register_current_thread(&format!("chunk-gen-{i}"));
-                        worker(cache, preset, data, level_min_y, level_height, old_chunks, rx, pregen, i, tx, cancel)
+                        worker(
+                            cache,
+                            preset,
+                            data,
+                            level_min_y,
+                            level_height,
+                            old_chunks,
+                            flat,
+                            rx,
+                            pregen,
+                            i,
+                            tx,
+                            cancel,
+                        )
                     })
                     .expect("spawn chunk-gen"),
             );
@@ -366,11 +622,14 @@ impl ChunkGenerator {
             level_height: spec.level_height,
             data: spec.data,
             locator: Arc::new(std::sync::Mutex::new(None)),
+            flat,
         };
         // `ChunkGeneratorStructureState` is built with the level (`ServerChunkCache`), before any
         // tick: the ring positions are computed here, so the first eye of ender or cartographer
-        // trade does not pay for them on the tick thread.
-        this.structure_state();
+        // trade does not pay for them on the tick thread. Superflat worlds skip noise structure rings.
+        if this.flat.is_none() {
+            this.structure_state();
+        }
         this
     }
 
@@ -378,6 +637,10 @@ impl ChunkGenerator {
     /// caller thread (for offline `beichen-pregen`, where workers immediately populate the
     /// shared `StructureState` themselves).
     pub fn spawn_for_pregen(spec: GenerateSpec) -> Self {
+        let flat = spec
+            .flat
+            .as_ref()
+            .map(|cfg| Arc::new(cfg.resolve(spec.level_min_y, spec.level_height)));
         let cache = Arc::new(GenCache::new_with(spec.seed, false, spec.deco_order));
         let idle_after = match std::env::var("BEICHEN_GEN_CACHE_IDLE_SECS").ok().as_deref() {
             Some("0" | "off" | "none" | "false") => None,
@@ -416,13 +679,27 @@ impl ChunkGenerator {
             let preset = spec.preset;
             let data = spec.data.clone();
             let old_chunks = spec.old_chunks.clone();
+            let flat = flat.clone();
             let (level_min_y, level_height) = (spec.level_min_y, spec.level_height);
             workers.push(
                 std::thread::Builder::new()
                     .name(format!("chunk-gen-{i}"))
                     .spawn(move || {
                         beichen_profiler::register_current_thread(&format!("chunk-gen-{i}"));
-                        worker(cache, preset, data, level_min_y, level_height, old_chunks, rx, pregen, i, tx, cancel)
+                        worker(
+                            cache,
+                            preset,
+                            data,
+                            level_min_y,
+                            level_height,
+                            old_chunks,
+                            flat,
+                            rx,
+                            pregen,
+                            i,
+                            tx,
+                            cancel,
+                        )
                     })
                     .expect("spawn chunk-gen"),
             );
@@ -457,6 +734,7 @@ impl ChunkGenerator {
             level_height: spec.level_height,
             data: spec.data,
             locator: Arc::new(std::sync::Mutex::new(None)),
+            flat,
         }
     }
 
@@ -465,6 +743,9 @@ impl ChunkGenerator {
     pub fn structure_state(
         &self,
     ) -> Option<Arc<mc_worldgen::structure::set::StructureState>> {
+        if self.flat.is_some() {
+            return None;
+        }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
         slot.get_or_insert_with(|| {
             GenDriver::new(
@@ -483,6 +764,9 @@ impl ChunkGenerator {
     /// `canCreateStructure`, then the chunk's STRUCTURE_STARTS where it has already run. No chunk
     /// is generated past that status and no terrain is computed.
     pub fn structure_start_present(&self, pos: ChunkPos, set_index: usize, structure_id: &str) -> bool {
+        if self.flat.is_some() {
+            return false;
+        }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| {
             GenDriver::new(
@@ -509,6 +793,9 @@ impl ChunkGenerator {
         max_y: i32,
         allowed: &dyn Fn(u16) -> bool,
     ) -> Option<((i32, i32, i32), u16)> {
+        if let Some(ref flat) = self.flat {
+            return allowed(flat.biome_id).then_some((origin, flat.biome_id));
+        }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| {
             GenDriver::new(
@@ -524,6 +811,9 @@ impl ChunkGenerator {
 
     /// The structures whose start lies in `pos`, sorted by id (the STRUCTURE_STARTS status of `pos`).
     pub fn started_structures(&self, pos: ChunkPos) -> Vec<String> {
+        if self.flat.is_some() {
+            return Vec::new();
+        }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| {
             GenDriver::new(
@@ -543,6 +833,9 @@ impl ChunkGenerator {
     /// reference map and the published starts (the piece bounding boxes are
     /// generator-side in the port, see `GenDriver::structure_piece_at`).
     pub fn structure_piece_at(&self, pos: BlockPos, match_: &dyn Fn(&str) -> bool) -> bool {
+        if self.flat.is_some() {
+            return false;
+        }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| {
             GenDriver::new(
@@ -776,6 +1069,7 @@ fn worker(
     level_min_y: i32,
     level_height: i32,
     old_chunks: Option<Arc<dyn mc_worldgen::old_chunks::OldChunkSource>>,
+    flat: Option<Arc<ResolvedFlat>>,
     rx: Receiver<GenReq>,
     pregen: Arc<PregenDispatch>,
     index: usize,
@@ -796,26 +1090,14 @@ fn worker(
                 Ok(GenReq::Stop) | Err(_) => return,
                 Ok(GenReq::Generate(_)) if cancel.load(Ordering::Acquire) => {}
                 Ok(GenReq::Generate(pos)) => {
-                    let d = ensure_worker_driver(
-                        &mut driver,
-                        &cache,
-                        preset,
-                        &data,
-                        level_min_y,
-                        level_height,
-                        &old_chunks,
-                        seed,
-                    );
-                    answer(d, pos, &resp);
-                }
-            },
-            recv(wake) -> token => {
-                if token.is_err() {
-                    return;
-                }
-                // One claim per wake-up, so the shared queue is polled again before the next pregen chunk.
-                if let Some(pos) = pregen.claim(index) {
-                    if !cancel.load(Ordering::Acquire) {
+                    if let Some(ref flat) = flat {
+                        let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
+                        let _ = resp.send(GenResp::Generated {
+                            chunk,
+                            entities: Vec::new(),
+                            spawn_biome,
+                        });
+                    } else {
                         let d = ensure_worker_driver(
                             &mut driver,
                             &cache,
@@ -827,6 +1109,36 @@ fn worker(
                             seed,
                         );
                         answer(d, pos, &resp);
+                    }
+                }
+            },
+            recv(wake) -> token => {
+                if token.is_err() {
+                    return;
+                }
+                // One claim per wake-up, so the shared queue is polled again before the next pregen chunk.
+                if let Some(pos) = pregen.claim(index) {
+                    if !cancel.load(Ordering::Acquire) {
+                        if let Some(ref flat) = flat {
+                            let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
+                            let _ = resp.send(GenResp::Generated {
+                                chunk,
+                                entities: Vec::new(),
+                                spawn_biome,
+                            });
+                        } else {
+                            let d = ensure_worker_driver(
+                                &mut driver,
+                                &cache,
+                                preset,
+                                &data,
+                                level_min_y,
+                                level_height,
+                                &old_chunks,
+                                seed,
+                            );
+                            answer(d, pos, &resp);
+                        }
                     }
                     pregen.release(index);
                 }
@@ -1122,6 +1434,7 @@ mod shutdown_tests {
             old_chunks: None,
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
+            flat: None,
         });
         for x in 0..QUEUED {
             generator.request(ChunkPos::new(x, 0));
@@ -1133,6 +1446,35 @@ mod shutdown_tests {
         let delivered = responses.try_iter().count();
         assert!(delivered < QUEUED as usize, "every queued chunk was generated: {delivered}");
         assert!(elapsed < std::time::Duration::from_secs(60), "shutdown waited {elapsed:?} for the backlog");
+    }
+
+    #[test]
+    fn flat_generator_settings_parses_default_custom_and_void() {
+        let def = FlatGeneratorConfig::from_generator_settings("{}");
+        assert_eq!(def, FlatGeneratorConfig::classic_default());
+        assert_eq!(def.biome, "minecraft:plains");
+        assert_eq!(def.layers.len(), 3);
+        assert_eq!(def.layers[0].block, "minecraft:bedrock");
+        assert_eq!(def.layers[0].height, 1);
+        assert_eq!(def.layers[1].block, "minecraft:dirt");
+        assert_eq!(def.layers[1].height, 2);
+        assert_eq!(def.layers[2].block, "minecraft:grass_block");
+        assert_eq!(def.layers[2].height, 1);
+
+        let custom = FlatGeneratorConfig::from_generator_settings(
+            r#"{"biome":"desert","layers":[{"block":"bedrock","height":1},{"block":"minecraft:sandstone","height":8}]}"#,
+        );
+        assert_eq!(custom.biome, "minecraft:desert");
+        assert_eq!(custom.layers.len(), 2);
+        assert_eq!(custom.layers[0].block, "minecraft:bedrock");
+        assert_eq!(custom.layers[1].block, "minecraft:sandstone");
+        assert_eq!(custom.layers[1].height, 8);
+
+        let void_cfg = FlatGeneratorConfig::from_generator_settings(
+            r#"{"biome":"minecraft:the_void","layers":[]}"#,
+        );
+        assert_eq!(void_cfg.biome, "minecraft:the_void");
+        assert!(void_cfg.layers.is_empty());
     }
 }
 
@@ -1242,6 +1584,7 @@ mod structure_save_tests {
             old_chunks: None,
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
+            flat: None,
         });
         // A start chunk whose references are non-empty: those are what a reload must keep.
         let mut found = None;

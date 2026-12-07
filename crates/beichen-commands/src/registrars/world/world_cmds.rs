@@ -245,20 +245,50 @@ pub fn register(d: &mut Dispatcher) {
     let rem_all = d.child(fcl_rem, NodeKind::Literal("all".into()), 2);
     d.on(rem_all, 2, force_load_remove_all);
     d.on(fcl_qry, 2, |ctx| {
-        // `listForceLoad` (ForceLoadCommand).
+        // `listForceLoad` (ForceLoadCommand): sorts chunks by signed 64-bit
+        // `ChunkPos.asLong(x, z)` (`LongSet.stream().sorted()`) and emits
+        // `commands.forceload.added.none` / `.list.single` / `.list.multiple`.
         let level = ctx.source_level();
         let dim = dim_name(ctx, level);
-        let mut list: Vec<String> = ctx.server.level(level).world
+        let mut chunks: Vec<ChunkPos> = ctx
+            .server
+            .level(level)
+            .world
             .force_loaded
             .iter()
-            .map(|cp| format!("[{}, {}]", cp.x, cp.z))
+            .copied()
             .collect();
-        list.sort();
-        if list.is_empty() {
-            ctx.output.push(format!("No chunks are marked for force loading in {dim}"));
-        } else {
-            ctx.output.push(format!("Force loaded chunks in {dim}: {}", list.join(", ")));
-        }
+        chunks.sort_unstable_by_key(|&cp| {
+            ((cp.x as u32 as u64) | ((cp.z as u32 as u64) << 32)) as i64
+        });
+        let count = chunks.len();
+        let msg = match count {
+            0 => Text::translatable_with("commands.forceload.added.none", vec![Text::literal(dim)]),
+            1 => Text::translatable_with(
+                "commands.forceload.list.single",
+                vec![
+                    Text::literal(dim),
+                    Text::literal(format!("[{}, {}]", chunks[0].x, chunks[0].z)),
+                ],
+            ),
+            _ => {
+                let joined = chunks
+                    .iter()
+                    .map(|cp| format!("[{}, {}]", cp.x, cp.z))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Text::translatable_with(
+                    "commands.forceload.list.multiple",
+                    vec![
+                        Text::literal(count.to_string()),
+                        Text::literal(dim),
+                        Text::literal(joined),
+                    ],
+                )
+            }
+        };
+        player_cmds::send_feedback(ctx, msg);
+        ctx.result = Some((true, count as i32));
         Ok(())
     });
     let qry_pos = d.child(fcl_qry, NodeKind::Argument { name: "pos".into(), arg: ArgumentKind::ColumnPos }, 2);
@@ -269,17 +299,19 @@ pub fn register(d: &mut Dispatcher) {
         let cp = ChunkPos::new(x >> 4, z >> 4);
         let level = ctx.source_level();
         let dim = dim_name(ctx, level);
+        let coords = format!("[{}, {}]", cp.x, cp.z);
         if ctx.server.level(level).world.force_loaded.contains(&cp) {
-            ctx.output.push(format!(
-                "Chunk [{}, {}] is marked for force loading in {dim}",
-                cp.x, cp.z
-            ));
+            player_cmds::send_feedback(
+                ctx,
+                Text::translatable_with(
+                    "commands.forceload.query.success",
+                    vec![Text::literal(coords), Text::literal(dim)],
+                ),
+            );
+            ctx.result = Some((true, 1));
             Ok(())
         } else {
-            Err(format!(
-                "Chunk [{}, {}] is not marked for force loading in {dim}",
-                cp.x, cp.z
-            ))
+            Err(lang_msg("commands.forceload.query.failure", &[&coords, &dim]))
         }
     });
 }

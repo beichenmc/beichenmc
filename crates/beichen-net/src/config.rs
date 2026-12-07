@@ -130,6 +130,12 @@ pub struct Config {
     /// Vanilla `level-seed` (`server.properties`): empty/unset keeps the
     /// profile's `[world] seed`; set it overrides that seed.
     pub level_seed: Option<i64>,
+    /// Vanilla `level-type` (`server.properties`): `"minecraft:normal"` (default)
+    /// or `"minecraft:flat"` / `"flat"` for superflat overworld generation.
+    pub level_type: String,
+    /// Vanilla `generator-settings` (`server.properties`): JSON flat preset
+    /// (`{"layers":[...],"biome":"minecraft:plains"}`) or `"{}"` for classic flat.
+    pub generator_settings: String,
     /// Vanilla `allow-nether` (`server.properties`): the nether level loads.
     pub allow_nether: bool,
     /// Vanilla `spawn-protection` (`server.properties`): radius in blocks
@@ -236,6 +242,8 @@ impl Default for Config {
             enforce_whitelist: false,
             op_permission_level: 4,
             level_seed: None,
+            level_type: "minecraft:normal".into(),
+            generator_settings: "{}".into(),
             allow_nether: true,
             spawn_protection: 16,
             entity_broadcast_range_percentage: 100,
@@ -656,7 +664,12 @@ impl Config {
             "gamemode" => self.gamemode = value.into(),
             "difficulty" => self.difficulty = value.into(),
             "allow-flight" => self.allow_flight = boolean(value),
-            "max-tick-time" => self.max_tick_time_ms = int(value)?,
+            "max-tick-time" => {
+                // Vanilla (`DedicatedServerProperties` + `ServerWatchdog`) accepts any
+                // signed 64-bit integer; `<= 0` (commonly `-1` or `0`) disables the watchdog.
+                let n: i64 = int(value)?;
+                self.max_tick_time_ms = if n <= 0 { 0 } else { n as u64 };
+            }
             "white-list" => self.white_list = boolean(value),
             "enforce-whitelist" => self.enforce_whitelist = boolean(value),
             "op-permission-level" => self.op_permission_level = int(value)?,
@@ -669,6 +682,20 @@ impl Config {
                     None
                 } else {
                     Some(int(value)?)
+                };
+            }
+            "level-type" => {
+                self.level_type = if value.is_empty() {
+                    "minecraft:normal".into()
+                } else {
+                    value.into()
+                };
+            }
+            "generator-settings" => {
+                self.generator_settings = if value.is_empty() {
+                    "{}".into()
+                } else {
+                    value.into()
                 };
             }
             "allow-nether" => self.allow_nether = boolean(value),
@@ -727,6 +754,8 @@ impl Config {
             "rcon.password" => self.rcon.password.clone(),
             "level-name" => self.world_dir.display().to_string(),
             "level-seed" => self.level_seed.map(|s| s.to_string()).unwrap_or_default(),
+            "level-type" => self.level_type.clone(),
+            "generator-settings" => self.generator_settings.clone(),
             "allow-nether" => self.allow_nether.to_string(),
             "spawn-protection" => self.spawn_protection.to_string(),
             "entity-broadcast-range-percentage" => {
@@ -757,6 +786,17 @@ impl Config {
     /// generation never uses the `level.dat` seed of an existing world.
     pub fn world_seed(&self, profile_seed: i64) -> i64 {
         self.level_seed.unwrap_or(profile_seed)
+    }
+
+    /// True when `server.properties` requests a superflat overworld
+    /// (`level-type=minecraft:flat`, `minecraft\:flat`, `flat`, or `FLAT`).
+    pub fn is_flat_world(&self) -> bool {
+        let raw = self.level_type.trim();
+        let stripped = raw
+            .strip_prefix("minecraft:")
+            .or_else(|| raw.strip_prefix("MINECRAFT:"))
+            .unwrap_or(raw);
+        stripped.eq_ignore_ascii_case("flat")
     }
 
     /// `DedicatedServerProperties.getServerPackInfo`
@@ -1016,12 +1056,17 @@ const RESOURCE_PACK_KEYS: &[&str] = &[
     "resource-pack-sha1",
 ];
 
+/// World generation keys mapped from `server.properties` (`level-type` and
+/// `generator-settings`).
+const WORLD_GEN_KEYS: &[&str] = &["level-type", "generator-settings"];
+
 /// Every `server.properties` key `Config` maps, in file-emission order.
 pub fn property_key_order() -> Vec<&'static str> {
     MOVED_KEYS
         .iter()
         .map(|(_, p)| *p)
         .chain(MOVED_RCON_KEYS.iter().map(|(_, p)| *p))
+        .chain(WORLD_GEN_KEYS.iter().copied())
         .chain(RESOURCE_PACK_KEYS.iter().copied())
         .collect()
 }
@@ -2008,6 +2053,43 @@ level = 2
         assert!(cfg.prevent_proxy_connections);
         assert_eq!(cfg.bind, "0.0.0.0");
         assert!(cfg.exposure_warning().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_tick_time_negative_one_disables_watchdog() {
+        let dir = temp_dir("props-max-tick-time-neg1");
+        std::fs::write(dir.join("server.properties"), "max-tick-time=-1\n").unwrap();
+        let cfg = Config::load(&dir.join("server.toml")).unwrap();
+        assert_eq!(cfg.max_tick_time_ms, 0);
+
+        std::fs::write(dir.join("server.properties"), "max-tick-time=0\n").unwrap();
+        let cfg0 = Config::load(&dir.join("server.toml")).unwrap();
+        assert_eq!(cfg0.max_tick_time_ms, 0);
+
+        std::fs::write(dir.join("server.properties"), "max-tick-time=15000\n").unwrap();
+        let cfg_pos = Config::load(&dir.join("server.toml")).unwrap();
+        assert_eq!(cfg_pos.max_tick_time_ms, 15_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_type_flat_and_generator_settings_parse() {
+        let dir = temp_dir("props-level-type-flat");
+        std::fs::write(
+            dir.join("server.properties"),
+            "level-type=minecraft\\:flat\ngenerator-settings={\"biome\":\"minecraft:desert\"}\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("server.toml")).unwrap();
+        assert_eq!(cfg.level_type, "minecraft:flat");
+        assert!(cfg.is_flat_world());
+        assert_eq!(cfg.generator_settings, "{\"biome\":\"minecraft:desert\"}");
+
+        let mut cfg_plain = Config::default();
+        assert!(!cfg_plain.is_flat_world());
+        cfg_plain.apply_server_property("level-type", "FLAT").unwrap();
+        assert!(cfg_plain.is_flat_world());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

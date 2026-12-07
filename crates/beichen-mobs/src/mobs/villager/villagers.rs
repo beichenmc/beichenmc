@@ -3880,14 +3880,48 @@ pub fn spawn_celebrate_firework(server: &mut beichen_state::ServerState, eid: i3
     );
 }
 
-/// `Villager.die` (`Villager`): `tellWitnessesThatIWasMurdered`
-/// (a `VILLAGER_KILLED` reputation event — `MAJOR_NEGATIVE` 25 — for every
-/// villager witness; vanilla walks `NEAREST_VISIBLE_LIVING_ENTITIES`, the
-/// port a bounded 16-block radius scan, the villager `FOLLOW_RANGE`) and
-/// `releaseAllPois`.
+/// `Villager.die` (`Villager`): logs the vanilla villager death line
+/// (`"Villager ... died, message: '...'"`), notifies nearby villager witnesses
+/// (`tellWitnessesThatIWasMurdered`, `MAJOR_NEGATIVE` 25 within 16 blocks), and
+/// releases all claimed POIs (`releaseAllPois`).
 pub fn on_death(server: &mut beichen_state::ServerState, eid: i32, killer: Option<i32>) {
     let level = server.entity_level(eid);
-    let Some(center) = server.entity_of(eid).map(|e| e.pos) else { return };
+    let (center, feet_y, display_name, death_msg, level_name) = {
+        let Some(e) = server.entity_of(eid) else { return };
+        let EntData::Mob(mob) = &e.data else { return };
+        if mob.type_name() != "minecraft:villager" {
+            return;
+        }
+        let (_, h) = mob.dims();
+        let feet_y = e.pos.y - h as f64 / 2.0;
+        let victim = beichen_combat::combat_tracker_support::entity_name_of(server, eid);
+        let kill_credit = killer
+            .and_then(|k| beichen_combat::combat_tracker_support::entity_name_of(server, k));
+        let default_tracker = mc_rules::combat_tracker::CombatTracker::default();
+        let tracker = mob.combat.as_ref().unwrap_or(&default_tracker);
+        let (display_name, death_msg) = match victim {
+            Some(victim) => (
+                victim.name.to_plain(),
+                tracker.death_message(&victim, kill_credit.as_ref()).to_plain(),
+            ),
+            None => ("Villager".to_string(), "Villager died".to_string()),
+        };
+        let level_name = server
+            .level(level)
+            .world
+            .dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("world")
+            .to_string();
+        (e.pos, feet_y, display_name, death_msg, level_name)
+    };
+    tracing::info!(
+        "Villager Villager['{display_name}'/{eid}, l='ServerLevel[{level_name}]', x={:.2}, y={:.2}, z={:.2}] died, message: '{death_msg}'",
+        center.x,
+        feet_y,
+        center.z,
+    );
     if let Some(uuid) = killer.and_then(|k| server.players().players.get(&k).map(|p| p.identity.uuid)) {
         let witnesses: Vec<i32> = server
             .level(level)

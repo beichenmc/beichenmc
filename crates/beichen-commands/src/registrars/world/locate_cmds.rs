@@ -105,11 +105,23 @@ fn block_pos_of(p: (f64, f64, f64)) -> BlockPos {
     BlockPos::new(p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32)
 }
 
-/// `LocateCommand.showLocateResult` (LocateCommand): the found position in square
-/// brackets (`chat.coordinates`), the distance in blocks (floored), and the `key` line. `include_y`
-/// (biome) measures the 3D distance and shows the Y; otherwise `~` and the horizontal distance.
+/// `LocateCommand.showLocateResult` (LocateCommand): logs elapsed search time,
+/// formats the found position in square brackets (`chat.coordinates`), the distance
+/// in blocks (floored), and the `key` line. `include_y` (biome) measures the 3D
+/// distance and shows the Y; otherwise `~` and the horizontal distance.
 /// `sendSuccess(..., false)` and the command returns the distance (`LocateCommand`).
-fn show(ctx: &mut CommandCtx, name: &str, origin: BlockPos, found: BlockPos, key: &str, include_y: bool) {
+#[allow(clippy::too_many_arguments)]
+fn show(
+    ctx: &mut CommandCtx,
+    element: &str,
+    elapsed: std::time::Duration,
+    name: &str,
+    origin: BlockPos,
+    found: BlockPos,
+    key: &str,
+    include_y: bool,
+) {
+    tracing::info!("Locating element {element} took {} ms", elapsed.as_millis());
     let distance = if include_y {
         let (dx, dy, dz) = ((found.x - origin.x) as i64, (found.y - origin.y) as i64, (found.z - origin.z) as i64);
         // `Mth.floor(Mth.sqrt((float) sourcePos.distSqr(foundPos)))`.
@@ -156,12 +168,23 @@ fn locate_structure(ctx: &mut CommandCtx) -> Result<(), String> {
         .ok_or_else(|| lang_msg("commands.locate.structure.invalid", &[&wanted.printable()]))?;
     let level = ctx.source_level();
     let origin = block_pos_of(ctx.source_position());
+    let started = std::time::Instant::now();
     let found = ctx.server.find_nearest_structures(level, origin, ids, STRUCTURE_RADIUS, false);
+    let elapsed = started.elapsed();
     let Some(found) = found else {
         return Err(lang_msg("commands.locate.structure.not_found", &[&wanted.printable()]));
     };
     let name = wanted.found_name(&found.structure);
-    show(ctx, &name, origin, found.pos, "commands.locate.structure.success", false);
+    show(
+        ctx,
+        &wanted.printable(),
+        elapsed,
+        &name,
+        origin,
+        found.pos,
+        "commands.locate.structure.success",
+        false,
+    );
     Ok(())
 }
 
@@ -195,6 +218,7 @@ fn locate_biome(ctx: &mut CommandCtx) -> Result<(), String> {
         let spec = &ctx.server.level(level).spec;
         (spec.min_y, spec.max_y)
     };
+    let started = std::time::Instant::now();
     let found = match ctx.server.level(level).world.generator.as_ref() {
         Some(generator) => generator.find_closest_biome_3d(
             (origin.x, origin.y, origin.z),
@@ -208,11 +232,21 @@ fn locate_biome(ctx: &mut CommandCtx) -> Result<(), String> {
         ),
         None => None,
     };
+    let elapsed = started.elapsed();
     let Some(((x, y, z), biome)) = found else {
         return Err(not_found());
     };
     let name = wanted.found_name(mc_worldgen::biome_source::biome_name(biome));
-    show(ctx, &name, origin, BlockPos::new(x, y, z), "commands.locate.biome.success", true);
+    show(
+        ctx,
+        &wanted.printable(),
+        elapsed,
+        &name,
+        origin,
+        BlockPos::new(x, y, z),
+        "commands.locate.biome.success",
+        true,
+    );
     Ok(())
 }
 
@@ -224,6 +258,7 @@ fn locate_poi(ctx: &mut CommandCtx) -> Result<(), String> {
     // `PoiManager.findClosestWithType(holder, …)`: the predicate is the type itself, or its
     // membership in the POI tag (`tags.json` `minecraft:point_of_interest_type`, whose ids are
     // the `PoiTypes.bootstrap` order, i.e. the index in `POI_TYPES`).
+    let started = std::time::Instant::now();
     let found = match &wanted {
         Wanted::Element(id) => {
             let Some(name) = POI_TYPES.iter().find(|d| d.name == id.as_str()).map(|d| d.name) else {
@@ -253,10 +288,20 @@ fn locate_poi(ctx: &mut CommandCtx) -> Result<(), String> {
             )
         }
     };
+    let elapsed = started.elapsed();
     let Some((pos, def)) = found else {
         return Err(lang_msg("commands.locate.poi.not_found", &[&wanted.printable()]));
     };
     let name = wanted.found_name(def.name);
-    show(ctx, &name, origin, pos, "commands.locate.poi.success", false);
+    show(
+        ctx,
+        &wanted.printable(),
+        elapsed,
+        &name,
+        origin,
+        pos,
+        "commands.locate.poi.success",
+        false,
+    );
     Ok(())
 }

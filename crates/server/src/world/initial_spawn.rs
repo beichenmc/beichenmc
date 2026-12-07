@@ -48,6 +48,26 @@ pub fn set_initial_spawn(server: &mut Server) {
     // work (`LevelLoadListener`), and this line is the port's only account of
     // how long the spawn search took and how many chunk generations it cost.
     let started = std::time::Instant::now();
+    if let Some(flat_y) = server
+        .overworld()
+        .world
+        .generator
+        .as_ref()
+        .and_then(|g| g.flat_spawn_height())
+    {
+        let spawn = spawn_pos_in_chunk(server, ChunkPos::new(0, 0))
+            .unwrap_or_else(|| BlockPos::new(8, flat_y, 8));
+        let dat = &mut server.overworld_mut().world.level_dat;
+        dat.spawn = spawn;
+        dat.spawn_yaw = 0.0;
+        dat.spawn_pitch = 0.0;
+        dat.initialized = true;
+        tracing::info!(
+            "new flat world: initial spawn {spawn:?} ({} ms)",
+            started.elapsed().as_millis()
+        );
+        return;
+    }
     let (x, z) = climate_spawn(server);
     let climate_ms = started.elapsed().as_millis();
     let spawn_chunk = ChunkPos::new(x >> 4, z >> 4);

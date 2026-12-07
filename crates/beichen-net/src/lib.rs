@@ -25,6 +25,7 @@ pub mod rcon;
 pub mod tcp_info;
 pub mod velocity;
 
+pub use beichen_online_auth::install_default_crypto_provider;
 pub use tcp_info::{
     CLIENT_META_CHANNEL, EdgeClientMeta, EdgeTcpTelemetry, TCP_INFO_CHANNEL,
     decode_and_verify_client_meta, decode_and_verify_tcp_info, encode_client_meta_payload,

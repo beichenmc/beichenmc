@@ -65,7 +65,7 @@ pub fn change_level_with(
             game_type: wp::GameType(gamemode),
             previous_game_type: previous_gamemode.map(wp::GameType),
             is_debug: false,
-            is_flat: false,
+            is_flat: to == LevelId::OVERWORLD && server.core().config.is_flat_world(),
             // `Player.lastDeathLocation` (`Player`) rides every
             // respawn, including a dimension change.
             last_death_location: server

@@ -30,6 +30,7 @@ fn parse_schema_arg(s: &str) -> Result<AuthSchema> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    beichen_online_auth::install_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -152,6 +153,7 @@ async fn main() -> Result<()> {
             "--extract" => {
                 extract_only = true;
             }
+            "nogui" | "--nogui" | "-nogui" => {}
             "--data-dir" => {
                 i += 1;
                 data_dir = Some(PathBuf::from(

@@ -1965,6 +1965,7 @@ pub fn fetch_update_manifest(url: &str, timeout_secs: u64) -> Option<String> {
     {
         return None;
     }
+    beichen_net::install_default_crypto_provider();
     let resp = minreq::get(url)
         .with_timeout(timeout_secs)
         .with_max_redirects(2)

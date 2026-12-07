@@ -508,6 +508,9 @@ fn send(req: &HttpRequest, allow: &[AllowEntry]) -> Attempt {
     } else {
         (req.url.clone(), None)
     };
+    if endpoint.https {
+        beichen_net::install_default_crypto_provider();
+    }
     let mut r = minreq::Request::new(method, connect_url)
         .with_timeout(u64::from(req.timeout_secs).max(1))
         // Never follow: the pre-validated hop is the only permitted one.

@@ -223,7 +223,16 @@ fn spawn_update_checker(server: &Server) {
         .spawn(move || {
             let mut last_logged = Vec::new();
             loop {
-                if let Some(body) = crate::boot_plugins::fetch_update_manifest(&url, 5)
+                let fetched = match beichen_fault::recoverable(|| {
+                    crate::boot_plugins::fetch_update_manifest(&url, 5)
+                }) {
+                    Ok(body) => body,
+                    Err(panic_msg) => {
+                        tracing::warn!("update-checker panicked while fetching manifest: {panic_msg}");
+                        None
+                    }
+                };
+                if let Some(body) = fetched
                     && let Ok(manifest) =
                         serde_json::from_str::<beichen_state::update_check::VersionsManifest>(&body)
                 {

@@ -522,6 +522,58 @@ pub fn hurt_mob_dealt(
         return None;
     }
 
+    // Record `LivingEntity.combatTracker` for mobs that emit vanilla death messages
+    // (villagers on console via `Villager.die`, tamed pets to their owner via
+    // `TamableAnimal.die`). Runs before health is reduced to 0 so `recordDamage`
+    // sees the victim alive, matching `LivingEntity.actuallyHurt`.
+    if result.dealt != 0.0
+        && !wolf_absorbs
+        && matches!(
+            server.entity_of(eid).map(|e| &e.data),
+            Some(EntData::Mob(m))
+                if matches!(
+                    m.variant,
+                    MobVariant::Villager { .. }
+                        | MobVariant::Wolf { owner: Some(_), .. }
+                        | MobVariant::Cat { owner: Some(_), .. }
+                        | MobVariant::Parrot { owner: Some(_), .. }
+                )
+        )
+    {
+        use beichen_combat::combat_tracker_support::{
+            entity_name_of, fall_location_of, held_custom_item_of, record_combat_damage,
+        };
+        use mc_rules::combat_tracker::{CombatEntryOwned, EntityName};
+        if let Some((fall_location, fall_distance)) = fall_location_of(server, eid) {
+            let causing = attacker.and_then(|a| entity_name_of(server, a));
+            let direct = match (&causing, source.direct_type_name) {
+                (None, Some(ty)) => Some(EntityName {
+                    type_id: ty.to_string(),
+                    uuid: uuid::Uuid::nil(),
+                    name: mc_protocol::text::Text::translatable(format!(
+                        "entity.{}",
+                        ty.replace(':', ".")
+                    )),
+                    player_name: None,
+                }),
+                _ => None,
+            };
+            let causing_item = attacker.and_then(|a| held_custom_item_of(server, a));
+            let causing_living = causing.is_some();
+            let entry = CombatEntryOwned::record(
+                &source,
+                result.dealt,
+                fall_location,
+                fall_distance,
+                causing,
+                direct,
+                causing_item,
+                causing_living,
+            );
+            record_combat_damage(server, eid, entry);
+        }
+    }
+
     let new_health = if wolf_absorbs {
         // `Wolf.actuallyHurt`'s armour branch: the armour takes the damage, the health and
         // absorption are left as they were (`Wolf`).

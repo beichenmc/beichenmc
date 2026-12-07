@@ -519,7 +519,10 @@ impl Dispatcher {
             ctx.server.broadcast_chat(&line);
             if ctx.player.is_some() {
                 record_feedback(&mc_protocol::text::Text::literal(line));
-            } else {
+            } else if ctx.source_name != "Server" {
+                // Console stdin (`source_name == "Server"`) logs every non-empty command
+                // reply via `tracing::info!` (`console.rs`), so pushing `line` there too
+                // would print `[Server] <msg>` twice. RCON and test harnesses keep it.
                 ctx.output.push(line);
             }
             ctx.result = Some((true, 1));

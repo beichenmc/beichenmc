@@ -1135,6 +1135,7 @@ fn runtime_generate(
         // A plugin-created dimension has no profile section of its own: the default budget, temp-dir spill.
         cache_budget_bytes: beichen_world::chunkgen::DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
         spill_dir: None,
+        flat: None,
     })
 }
 

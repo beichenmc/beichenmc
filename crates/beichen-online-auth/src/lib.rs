@@ -259,8 +259,20 @@ struct RawProp {
 /// Shared pooled HTTP client type returned by [`build_http_client`].
 pub use reqwest::Client as HttpClient;
 
+/// Ensure a process-wide `rustls` `CryptoProvider` (`ring`) is installed.
+///
+/// When both `ring` (via `reqwest/rustls-tls`) and `aws-lc-rs` (via `minreq/https-rustls`
+/// when `beichen-plugin-bridge/tls` is enabled) are unified into the same binary,
+/// `rustls 0.23` cannot auto-select a provider and panics on the first HTTPS request
+/// unless one has been explicitly installed. Calling this at startup and before building
+/// HTTPS clients makes TLS deterministic across the whole process.
+pub fn install_default_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Construct a shared pooled HTTPS client configured for Mojang session verification.
 pub fn build_http_client() -> Result<HttpClient> {
+    install_default_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -517,5 +529,13 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, HasJoinedError::InvalidResponse(_)), "got {err:?}");
         let _ = t3.await;
+    }
+
+    #[test]
+    fn install_default_crypto_provider_is_idempotent() {
+        install_default_crypto_provider();
+        install_default_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        assert!(build_http_client().is_ok());
     }
 }

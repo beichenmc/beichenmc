@@ -248,23 +248,39 @@ impl Server {
         // the pool instead of synthesizing an empty chunk) — which is what the
         // production `region` nether/end need, since their region folders are
         // absent and every chunk they serve is generated.
+        let flat_gen = config.is_flat_world().then(|| {
+            beichen_world::chunkgen::FlatGeneratorConfig::from_generator_settings(
+                &config.generator_settings,
+            )
+        });
         let want_generator =
-            profile.world.source == "generate" || profile.world.generate_missing;
+            profile.world.source == "generate" || profile.world.generate_missing || flat_gen.is_some();
         let generate = if want_generator {
-            Some(beichen_world::chunkgen::GenerateSpec::overworld(
-                profile.world.seed,
-                profile.world.gen_threads,
-                datapack_runtime.as_ref().map(|rt| rt.data.clone()),
-                // The running world's own region storage: new chunks blend with its old chunks.
-                beichen_world::old_chunks::open_for_generation(
-                    &config.world_dir,
-                    beichen_world::dimension::DimensionSpec::for_dimension("minecraft:overworld").height_range(),
-                ),
-                // Live generation keeps vanilla's unspecified pass order.
-                mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
-                profile.world.gen_cache_budget_mb * 1024 * 1024,
-                Some(config.world_dir.clone()),
-            ))
+            Some(
+                beichen_world::chunkgen::GenerateSpec::overworld(
+                    profile.world.seed,
+                    profile.world.gen_threads,
+                    datapack_runtime.as_ref().map(|rt| rt.data.clone()),
+                    // The running world's own region storage: new chunks blend with its old chunks
+                    // (skipped for superflat worlds).
+                    if flat_gen.is_some() {
+                        None
+                    } else {
+                        beichen_world::old_chunks::open_for_generation(
+                            &config.world_dir,
+                            beichen_world::dimension::DimensionSpec::for_dimension(
+                                "minecraft:overworld",
+                            )
+                            .height_range(),
+                        )
+                    },
+                    // Live generation keeps vanilla's unspecified pass order.
+                    mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+                    profile.world.gen_cache_budget_mb * 1024 * 1024,
+                    Some(config.world_dir.clone()),
+                )
+                .with_flat(flat_gen),
+            )
         } else {
             None
         };
@@ -370,6 +386,7 @@ impl Server {
                     deco_order: mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
                     cache_budget_bytes: profile.world.gen_cache_budget_mb * 1024 * 1024,
                     spill_dir: Some(dir.clone()),
+                    flat: None,
                 })
             } else {
                 None
@@ -2605,7 +2622,8 @@ impl Server {
                 game_type: wp::GameType(player.gamemode),
                 previous_game_type: player.previous_gamemode.map(wp::GameType),
                 is_debug: false,
-                is_flat: false,
+                is_flat: player.level == crate::level::LevelId::OVERWORLD
+                    && self.0.core.config.is_flat_world(),
                 // The join also carries `Player.lastDeathLocation`
                 // (`Player`); a fresh player has none.
                 last_death_location: player.last_death_location.clone(),

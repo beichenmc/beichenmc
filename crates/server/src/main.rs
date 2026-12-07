@@ -54,11 +54,71 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    perf_map: bool,
+    accept_eula: bool,
+    extract_only: bool,
+    data_dir: Option<PathBuf>,
+    cfg_path: PathBuf,
+}
+
+fn parse_cli_args<I>(args: I, env_perf_map: bool, env_accept_eula: bool) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut perf_map = env_perf_map;
+    let mut accept_eula = env_accept_eula;
+    let mut extract_only = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut cli_args = args.into_iter();
+    while let Some(arg) = cli_args.next() {
+        if arg == "--perf-map" {
+            perf_map = true;
+        } else if arg == "--accept-eula" {
+            accept_eula = true;
+        } else if arg == "--extract" {
+            extract_only = true;
+        } else if arg.eq_ignore_ascii_case("nogui")
+            || arg.eq_ignore_ascii_case("--nogui")
+            || arg.eq_ignore_ascii_case("-nogui")
+        {
+            // Vanilla/Paper panels and startup scripts pass `nogui` (or `--nogui`).
+            // BeichenMC is always headless, so accept it as a no-op instead of
+            // treating it as a positional `server.toml` config path.
+        } else if arg == "--data-dir" {
+            let Some(val) = cli_args.next() else {
+                return Err("--data-dir requires a directory path".into());
+            };
+            data_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            data_dir = Some(PathBuf::from(val));
+        } else {
+            positional.push(arg);
+        }
+    }
+    let cfg_path = positional
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("server.toml"));
+    Ok(CliArgs {
+        perf_map,
+        accept_eula,
+        extract_only,
+        data_dir,
+        cfg_path,
+    })
+}
+
 fn main() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     init_mimalloc_defaults();
     // Panics unwind to their recovery boundaries; anywhere else the hook aborts.
     beichen_fault::install_hook();
+    // Install `ring` as the process-level rustls CryptoProvider before any worker
+    // thread spawns (required when both `ring` and `aws-lc-rs` features are enabled).
+    beichen_server::net::install_default_crypto_provider();
     // Process start for vanilla's boot-completion line (`boot::line`).
     boot::start();
 
@@ -79,44 +139,31 @@ fn main() {
         tracing_subscriber::registry().with(filter).with(console).with(file).init();
     }
 
-    let mut perf_map = matches!(
+    let env_perf_map = matches!(
         std::env::var("BEICHEN_PERF_MAP").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes" | "YES")
     );
-    let mut accept_eula = matches!(
+    let env_accept_eula = matches!(
         std::env::var("BEICHEN_ACCEPT_EULA").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes" | "YES")
     );
-    let mut extract_only = false;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut cli_args = std::env::args().skip(1);
-    while let Some(arg) = cli_args.next() {
-        if arg == "--perf-map" {
-            perf_map = true;
-        } else if arg == "--accept-eula" {
-            accept_eula = true;
-        } else if arg == "--extract" {
-            extract_only = true;
-        } else if arg == "--data-dir" {
-            let Some(val) = cli_args.next() else {
-                eprintln!("--data-dir requires a directory path");
-                exit(2);
-            };
-            data_dir = Some(PathBuf::from(val));
-        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
-            data_dir = Some(PathBuf::from(val));
-        } else {
-            positional.push(arg);
+    let cli = match parse_cli_args(std::env::args().skip(1), env_perf_map, env_accept_eula) {
+        Ok(cli) => cli,
+        Err(msg) => {
+            eprintln!("{msg}");
+            exit(2);
         }
-    }
+    };
+    let CliArgs {
+        perf_map,
+        accept_eula,
+        extract_only,
+        data_dir,
+        cfg_path,
+    } = cli;
 
     beichen_server::boot_plugins::init_process(perf_map);
 
-    let cfg_path = positional
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("server.toml"));
     let cfg_dir = cfg_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -505,5 +552,24 @@ mod eula_tests {
         assert!(check_or_init_eula(&dir, false).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_ignores_nogui_and_keeps_server_toml() {
+        let parse = |items: &[&str]| {
+            parse_cli_args(items.iter().map(|s| s.to_string()), false, false).unwrap()
+        };
+        assert_eq!(parse(&["nogui"]).cfg_path, PathBuf::from("server.toml"));
+        assert_eq!(parse(&["--nogui"]).cfg_path, PathBuf::from("server.toml"));
+        assert_eq!(parse(&["-nogui"]).cfg_path, PathBuf::from("server.toml"));
+        assert_eq!(parse(&["NOGUI"]).cfg_path, PathBuf::from("server.toml"));
+        assert_eq!(
+            parse(&["nogui", "custom.toml"]).cfg_path,
+            PathBuf::from("custom.toml")
+        );
+        assert_eq!(
+            parse(&["custom.toml", "--nogui"]).cfg_path,
+            PathBuf::from("custom.toml")
+        );
     }
 }
