@@ -1,0 +1,125 @@
+name: Windows Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+    tags-ignore:
+      - "*-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach Windows binaries to (e.g. v0.2.4)"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Resolve target tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v[0-9]') { throw "Expected version tag starting with v, got '$tag'" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Windows x86_64 release assets for tag: $tag"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build beichenmc.exe (standalone server + WASM JIT + TLS)
+        shell: pwsh
+        run: |
+          cargo build --locked --profile dist --target x86_64-pc-windows-msvc `
+            -p beichen-server --bin beichenmc `
+            --no-default-features --features wasm-plugins,wasm-jit,tls
+
+      - name: Build beichenmc-proxy.exe (Java 1.20-26.3 + Bedrock/WebRTC)
+        shell: pwsh
+        run: |
+          cargo build --locked --profile dist --target x86_64-pc-windows-msvc `
+            -p beichen-proxy --bin beichenmc-proxy `
+            --no-default-features
+
+      - name: Build beichen-plugin-compile.exe
+        shell: pwsh
+        run: |
+          cargo build --locked --profile dist --target x86_64-pc-windows-msvc `
+            -p beichen-plugin-compile --bin beichen-plugin-compile
+
+      - name: Stage assets, smoke test, and write SHA256SUMS-windows.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $out = "dist-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $tdir = "target/x86_64-pc-windows-msvc/dist"
+          $bins = @(
+            @{ Src = "$tdir/beichenmc.exe";              Dst = "beichenmc-$tag-windows-x86_64.exe" },
+            @{ Src = "$tdir/beichenmc-proxy.exe";        Dst = "beichenmc-proxy-$tag-windows-x86_64.exe" },
+            @{ Src = "$tdir/beichen-plugin-compile.exe"; Dst = "beichen-plugin-compile-$tag-windows-x86_64.exe" }
+          )
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          foreach ($b in $bins) {
+            $dstPath = Join-Path $out $b.Dst
+            Copy-Item -Force $b.Src $dstPath
+            $hash = (Get-FileHash -Algorithm SHA256 $dstPath).Hash.ToLower()
+            $lines.Add("$hash  $($b.Dst)")
+          }
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $out "SHA256SUMS-windows.txt"), (($lines | Sort-Object) -join "`n") + "`n", $utf8NoBom)
+
+          Get-ChildItem $out | Format-Table Name, @{N='MiB';E={[math]::Round($_.Length/1MB,1)}}
+          Get-Content (Join-Path $out "SHA256SUMS-windows.txt")
+
+          # Smoke tests (zero-asset --help checks)
+          & (Join-Path $out "beichenmc-proxy-$tag-windows-x86_64.exe") --help | Select-Object -First 5
+          & (Join-Path $out "beichen-plugin-compile-$tag-windows-x86_64.exe") --help | Select-Object -First 5
+
+      - name: Upload Windows assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $files = @(
+            "dist-windows/beichenmc-$tag-windows-x86_64.exe",
+            "dist-windows/beichenmc-proxy-$tag-windows-x86_64.exe",
+            "dist-windows/beichen-plugin-compile-$tag-windows-x86_64.exe",
+            "dist-windows/SHA256SUMS-windows.txt"
+          )
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "BeichenMC $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

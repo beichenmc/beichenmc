@@ -14,8 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://beichen.uhce.top/"><strong>Website</strong></a> ·
-  <a href="https://beichen.uhce.top/tech"><strong>Tech Report</strong></a> ·
+  <a href="https://beichen.uhce.top"><strong>Website</strong></a> ·
   <a href="https://github.com/beichenmc/beichenmc/releases/latest"><strong>Releases</strong></a> ·
   <a href="docs/perf/v0.2.0-benchmarks.md"><strong>Benchmarks</strong></a> ·
   <a href="ARCHITECTURE.md"><strong>Architecture</strong></a> ·
