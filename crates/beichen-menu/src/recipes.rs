@@ -1807,7 +1807,7 @@ fn craft_result<M: MapSource + ?Sized>(r: &Recipe, input: &CraftInput, maps: Opt
                         }
                         None => {
                             if res.patch.get(mc_data::components::BANNER_PATTERNS).is_some() {
-                                res.patch.remove(mc_data::components::BANNER_PATTERNS);
+                                res.patch.clear(mc_data::components::BANNER_PATTERNS);
                             }
                         }
                     }

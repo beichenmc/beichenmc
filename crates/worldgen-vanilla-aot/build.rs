@@ -847,17 +847,30 @@ fn collect_files(dir: &Path, root: &Path, out: &mut BTreeMap<String, Value>) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=BEICHEN_DATA_DIR");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let assets_root = manifest_dir.join("../worldgen/assets/worldgen");
-    if !assets_root.join("density_function").is_dir() {
-        panic!(
-            "Missing locally extracted Minecraft worldgen assets in `crates/worldgen/assets/`.\n\
-             BeichenMC does not redistribute Mojang assets in git (Minecraft EULA compliance).\n\
-             Extract them locally first:\n\
-             \n\
-             \tcargo run -p beichen-vanilla-extract -- extract --accept-eula\n"
-        );
+    let mut candidates = Vec::new();
+    if let Ok(dir) = env::var("BEICHEN_DATA_DIR")
+        && !dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(dir).join("worldgen/worldgen"));
     }
+    candidates.push(manifest_dir.join("../../vanilla-data/worldgen/worldgen"));
+    candidates.push(manifest_dir.join("../worldgen/assets/worldgen"));
+
+    let assets_root = candidates
+        .into_iter()
+        .find(|p| p.join("density_function").is_dir())
+        .unwrap_or_else(|| {
+            panic!(
+                "Missing locally extracted Minecraft worldgen assets in `vanilla-data/worldgen/worldgen/` \
+                 (or `BEICHEN_DATA_DIR/worldgen/worldgen/` / `crates/worldgen/assets/worldgen/`).\n\
+                 BeichenMC does not redistribute Mojang assets in git (Minecraft EULA compliance).\n\
+                 Extract them locally first:\n\
+                 \n\
+                 \tcargo run -p beichen-vanilla-extract -- extract --accept-eula --out ./vanilla-data\n"
+            );
+        });
     println!("cargo:rerun-if-changed={}", assets_root.join("noise_settings/overworld.json").display());
     println!("cargo:rerun-if-changed={}", assets_root.join("noise_settings/nether.json").display());
 

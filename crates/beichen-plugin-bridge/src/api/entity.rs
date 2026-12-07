@@ -249,6 +249,18 @@ impl Api<'_> {
                         explosion_power: 2,
                         biden_blast: None,
                     }),
+                    "wind_charge" => Some(EntData::Throwable {
+                        kind: beichen_player::entity::store::ThrowableKind::WindCharge,
+                        owner: None,
+                        life: 0,
+                        stack: mc_protocol::item::ItemStack {
+                            item: mc_data::item::Item::from_name("minecraft:wind_charge")
+                                .unwrap_or(mc_data::item::Item::AIR),
+                            count: 1,
+                            patch: Default::default(),
+                        },
+                        accel: 0.0,
+                    }),
                     _ => None,
                 };
                 match data {
@@ -743,30 +755,65 @@ impl SpawnOutcome {
 /// `true` when `entity.summon` may materialize `type_name`: the type must be
 /// `status = "ported"` in `coverage/entities.toml` (embedded at build time —
 /// the allowlist is a compile-time policy) *and* have a constructible
-/// model. Only the marker armor stand qualifies today.
+/// non-mob model.
 pub fn plugin_spawnable(type_name: &str) -> bool {
-    type_name == "minecraft:armor_stand" && coverage_ported_entities().contains(type_name)
+    spawn_data_for(type_name).is_some()
 }
 
-/// `EntData` for a plugin-spawnable type — `None` for anything the host has
-/// no model for.
+/// `EntData` for a plugin-spawnable non-mob type — `None` for anything the
+/// host handles via mob summoning or has no model for.
 pub fn spawn_data_for(type_name: &str) -> Option<EntData> {
-    match type_name {
-        "minecraft:armor_stand" if coverage_ported_entities().contains(type_name) => {
-            Some(EntData::ArmorStand {
-                invisible: true,
-                marker: true,
-                no_gravity: true,
-                small: false,
-                show_arms: false,
-                no_base_plate: false,
-                disabled_slots: 0,
-                health: beichen_player::entity::store::ARMOR_STAND_MAX_HEALTH,
-                last_hit: 0,
-                equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())),
-                pose: beichen_player::entity::store::ARMOR_STAND_DEFAULT_POSE,
-            })
+    if !coverage_ported_entities().contains(type_name) {
+        return None;
+    }
+    let throwable = |kind, item_name| {
+        EntData::Throwable {
+            kind,
+            owner: None,
+            life: 0,
+            stack: mc_protocol::item::ItemStack {
+                item: mc_data::item::Item::from_name(item_name)
+                    .unwrap_or(mc_data::item::Item::AIR),
+                count: 1,
+                patch: Default::default(),
+            },
+            accel: 0.0,
         }
+    };
+    match type_name {
+        "minecraft:armor_stand" => Some(EntData::ArmorStand {
+            invisible: true,
+            marker: true,
+            no_gravity: true,
+            small: false,
+            show_arms: false,
+            no_base_plate: false,
+            disabled_slots: 0,
+            health: beichen_player::entity::store::ARMOR_STAND_MAX_HEALTH,
+            last_hit: 0,
+            equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())),
+            pose: beichen_player::entity::store::ARMOR_STAND_DEFAULT_POSE,
+        }),
+        "minecraft:snowball" => Some(throwable(
+            beichen_player::entity::store::ThrowableKind::Snowball,
+            "minecraft:snowball",
+        )),
+        "minecraft:egg" => Some(throwable(
+            beichen_player::entity::store::ThrowableKind::Egg,
+            "minecraft:egg",
+        )),
+        "minecraft:ender_pearl" => Some(throwable(
+            beichen_player::entity::store::ThrowableKind::EnderPearl,
+            "minecraft:ender_pearl",
+        )),
+        "minecraft:wind_charge" => Some(throwable(
+            beichen_player::entity::store::ThrowableKind::WindCharge,
+            "minecraft:wind_charge",
+        )),
+        "minecraft:tnt" => Some(EntData::Tnt {
+            fuse: 80,
+            owner: None,
+        }),
         _ => None,
     }
 }
@@ -926,9 +973,14 @@ impl wit::entity::Host for ServerCtx {
             return Ok(None);
         };
         let feet = Vec3::new(pos.x, pos.y, pos.z);
-        if let Some(data) = spawn_data_for(&kind) {
+        let canonical = if kind.contains(':') {
+            kind.clone()
+        } else {
+            format!("minecraft:{kind}")
+        };
+        if let Some(data) = spawn_data_for(&canonical) {
             let eid = api.server.alloc_eid();
-            let half_y = mc_physics::Kinematics::default_half_extents(&kind).y;
+            let half_y = mc_physics::Kinematics::default_half_extents(&canonical).y;
             api.server.spawn_entity_reserved(
                 level,
                 eid,
@@ -941,11 +993,6 @@ impl wit::entity::Host for ServerCtx {
             );
             return Ok(Some(eid));
         }
-        let canonical = if kind.contains(':') {
-            kind.clone()
-        } else {
-            format!("minecraft:{kind}")
-        };
         if canonical == "minecraft:ender_dragon" {
             return Ok(api.server.spawn_dragon_at(level, feet, false, 0.0));
         }
@@ -2025,8 +2072,17 @@ mod tests {
     /// (embedded at build time): armor_stand ported, everything else out.
     #[test]
     fn spawn_allowlist_follows_coverage() {
-        assert!(plugin_spawnable("minecraft:armor_stand"));
-        assert!(spawn_data_for("minecraft:armor_stand").is_some());
+        for ported in [
+            "minecraft:armor_stand",
+            "minecraft:snowball",
+            "minecraft:egg",
+            "minecraft:ender_pearl",
+            "minecraft:wind_charge",
+            "minecraft:tnt",
+        ] {
+            assert!(plugin_spawnable(ported), "{ported} should be spawnable");
+            assert!(spawn_data_for(ported).is_some(), "{ported} data");
+        }
         assert!(!plugin_spawnable("minecraft:zombie"));
         assert!(spawn_data_for("minecraft:zombie").is_none());
         assert_eq!(pose_id("sitting"), Some(10));

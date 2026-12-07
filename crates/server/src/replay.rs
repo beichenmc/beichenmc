@@ -8,10 +8,10 @@
 //! - **Block deltas:** recorded inline in `World::write_block` / `World::set_blocks_impl`
 //!   into each active level slot's pre-reserved `Vec<BlockDelta>`.
 //! - **Incremental live-world terrain capture (UHC):** captures resident chunks within
-//!   `LIVE_CAPTURE_RADIUS` (3 chunks) of alive participants ONLY when a player crosses
+//!   `LIVE_CAPTURE_RADIUS` (2 chunks, 5×5) of alive participants ONLY when a player crosses
 //!   into a new chunk (O(1) `Arc<Section>` refcount bumps, ~200 ns/new chunk, 0 block copies;
-//!   `< 1 µs/tick` amortized at 50 players). Pre-capture block deltas are rewound off-thread
-//!   for mathematically exact tick-0 terrain.
+//!   `< 1 µs/tick` amortized at 50 players). Only captured chunks register block deltas, and
+//!   pre-capture block deltas are rewound off-thread for mathematically exact tick-0 terrain.
 //! - **Adaptive UHC poses:** 4 Hz (every 5 ticks) during calm mining/caving + automatic
 //!   **20 Hz combat burst** whenever a player is within 36 blocks of an enemy, within 5 s of
 //!   damage, actively swinging/hurt, or changing dimension. Keeps 60–90 min 50p replays compact
@@ -28,8 +28,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use beichen_replay::{
-    BlockDelta, MatchRecorder, MobSample, PoseSample, ProjectileSample, ReplayEvent, ReplayRegion,
-    dimension, mob_flags, mob_kind, pose_flags, projectile_kind,
+    BlockDelta, HudState, INV_SLOTS, ItemSlot, MatchRecorder, MobSample, PoseSample,
+    ProjectileSample, ReplayEvent, ReplayRegion, dimension, mob_flags, mob_kind, pose_flags,
+    projectile_kind,
 };
 use mc_world::chunk::HeightRange;
 #[cfg(test)]
@@ -41,7 +42,8 @@ pub use beichen_state::replay::{
     LiveWorldCapture, MAX_LIVE_CHUNKS, MAX_MOBS_PER_TICK_MATCH, MAX_MOBS_PER_TICK_PVE,
     MAX_MOBS_PER_TICK_UHC, MEETUP_PRECAPTURE_RADIUS, ReplayLevelBinding, ReplayUploader,
     DeleteRunJob, ServerReplayState, UHC_CALM_POSE_STRIDE, UHC_COMBAT_BURST_TICKS,
-    UHC_ENEMY_BURST_DIST_SQ, UHC_MOB_NEAR_DIST_SQ, UHC_PROJ_NEAR_DIST_SQ, WriteRunJob,
+    UHC_ENEMY_BURST_DIST_SQ, UHC_MOB_NEAR_DIST_SQ, UHC_MOB_NEAR_OVERWORLD_DIST_SQ,
+    UHC_PROJ_NEAR_DIST_SQ, WriteRunJob,
     WriterJob, build_live_arena, effective_upload_base, hex_sha256, parse_delete_request,
     sanitize_mode_slug, sanitize_run_id,
 };
@@ -197,6 +199,7 @@ pub fn start_pve_run(
         offset_z,
         meta_json,
     );
+    recorder.set_seed(dimension::OVERWORLD, level_world_seed(&server.level(level_id).world));
     recorder.intern_player(runner_uuid, &canonical_name, team_color_for(&canonical_name));
 
     let mut participants = FxHashSet::default();
@@ -292,6 +295,7 @@ pub fn start_match(
         offset_z,
         meta_json,
     );
+    recorder.set_seed(dimension::OVERWORLD, level_world_seed(&server.level(level_id).world));
 
     let mut participants = FxHashSet::default();
     let mut participant_team = FxHashMap::default();
@@ -352,9 +356,32 @@ pub fn start_match(
     true
 }
 
+/// Effective worldgen seed for a level: prefers the live `ChunkGenerator`'s seed
+/// (required for Nether/End sub-dimensions and plugin-created UHC worlds that have
+/// no `level.dat` of their own), falling back to `level_dat.seed`.
+#[inline]
+fn level_world_seed(world: &beichen_world::state::World) -> i64 {
+    world
+        .generator
+        .as_ref()
+        .map(|g| g.cache.seed)
+        .unwrap_or(world.level_dat.seed)
+}
+
+/// True unless explicitly disabled via `BEICHEN_REPLAY_SEED_ONLY=0|false`.
+#[inline]
+fn seed_only_replay_enabled() -> bool {
+    !matches!(
+        std::env::var("BEICHEN_REPLAY_SEED_ONLY").as_deref(),
+        Ok("0" | "false" | "FALSE" | "no" | "NO")
+    )
+}
+
 /// Start recording a live-world multi-dimension 3D match replay (e.g. UHC) without a
-/// pre-baked arena snapshot. Captures visited chunks incrementally across all resolved
-/// `level_dims` (`(LevelId, dim)`) and rewinds pre-capture deltas off-thread.
+/// pre-baked arena snapshot. When all bound levels are vanilla-generated (`seed != 0`),
+/// uses Seed-Only Nuclear Mode (0 KB `.bcarena`, unlimited chunks, pre-match edits such
+/// as `(0, 0)` water fill captured as `tick = 0` diffs). Falls back automatically to
+/// incremental `.bcarena` capture for void/custom/non-vanilla worlds.
 #[allow(clippy::too_many_arguments)]
 pub fn start_live_match(
     server: &mut Server,
@@ -389,14 +416,31 @@ pub fn start_live_match(
         max_z: half,
     };
 
-    // Deduplicate levels and arm a BlockDeltaSink slot on each dimension.
+    // Deduplicate levels and inspect generator seeds to decide Seed-Only Nuclear Mode
+    // vs incremental `.bcarena` fallback.
     let mut seen_levels: FxHashSet<LevelId> = FxHashSet::default();
-    let mut bindings: Vec<ReplayLevelBinding> = Vec::with_capacity(level_dims.len());
+    let mut resolved_levels: Vec<(LevelId, u8, i64, bool)> = Vec::with_capacity(level_dims.len());
     for (lid, raw_dim) in level_dims {
         if !seen_levels.insert(lid) {
             continue;
         }
         let dim = dimension::clamp(raw_dim);
+        let w = &server.level(lid).world;
+        let seed = level_world_seed(w);
+        let has_vanilla_gen = w.generator.is_some();
+        resolved_levels.push((lid, dim, seed, has_vanilla_gen));
+    }
+
+    let use_seed_only = seed_only_replay_enabled()
+        && !resolved_levels.is_empty()
+        && resolved_levels
+            .iter()
+            .all(|&(_, _, seed, has_gen)| has_gen && seed != 0);
+
+    let mut seeds = [0i64; 3];
+    let mut bindings: Vec<ReplayLevelBinding> = Vec::with_capacity(resolved_levels.len());
+    for (lid, dim, seed, _) in resolved_levels {
+        seeds[dim as usize] = seed;
         let range: HeightRange = server.level(lid).world.range;
         let region = ReplayRegion {
             min_x: -half,
@@ -407,11 +451,21 @@ pub fn start_live_match(
             max_z: half,
         };
         let sink_id = server.0.services.replay.alloc_sink_id();
-        server
-            .level_mut(lid)
-            .world
-            .replay_deltas
-            .begin_slot_with_dim(sink_id, dim, region, 0, 0);
+        if use_seed_only {
+            // Seed-only nuclear mode: every chunk in the world can regenerate from seed,
+            // so record deltas anywhere inside the border without an allowed_chunks cap.
+            server
+                .level_mut(lid)
+                .world
+                .replay_deltas
+                .begin_slot_with_dim(sink_id, dim, region, 0, 0);
+        } else {
+            server
+                .level_mut(lid)
+                .world
+                .replay_deltas
+                .begin_live_slot_with_dim(sink_id, dim, region, 0, 0);
+        }
         bindings.push(ReplayLevelBinding {
             level_id: lid,
             dim,
@@ -437,6 +491,7 @@ pub fn start_live_match(
         0,
         meta_json,
     );
+    recorder.set_seeds(seeds);
 
     let mut participants = FxHashSet::default();
     let mut participant_team = FxHashMap::default();
@@ -453,8 +508,12 @@ pub fn start_live_match(
         participant_team.insert(bytes, item.team_key);
     }
 
-    // Record initial world borders and pre-capture meetup center + initial player chunks.
+    // Record initial world borders and pre-capture chunks:
+    // - In Seed-Only mode: capture ONLY pre-match modified chunks (e.g. hosta's
+    //   `(0, 0)` water fill) + `(0, 0)` Overworld safety radius for off-thread tick-0 diffing.
+    // - In LiveWorld fallback mode: pre-capture `(0, 0)` + initial participant chunks.
     let mut capture = LiveWorldCapture::default();
+    let mut initial_allowed: Vec<(LevelId, u64, Vec<(i32, i32)>)> = Vec::new();
     for bnd in &bindings {
         let lvl = server.level(bnd.level_id);
         recorder.sample_border_dim(
@@ -468,8 +527,28 @@ pub fn start_live_match(
         let max_cx = bnd.region.max_x >> 4;
         let min_cz = bnd.region.min_z >> 4;
         let max_cz = bnd.region.max_z >> 4;
-        if bnd.dim == dimension::OVERWORLD {
-            capture.capture_radius(
+        if use_seed_only {
+            for &cp in &lvl.world.pre_match_modified_chunks {
+                if cp.x >= min_cx && cp.x <= max_cx && cp.z >= min_cz && cp.z <= max_cz {
+                    capture.capture_single(&lvl.world, bnd.dim, cp.x, cp.z, 0);
+                }
+            }
+            if bnd.dim == dimension::OVERWORLD {
+                capture.capture_radius(
+                    &lvl.world,
+                    bnd.dim,
+                    0,
+                    0,
+                    MEETUP_PRECAPTURE_RADIUS,
+                    min_cx,
+                    max_cx,
+                    min_cz,
+                    max_cz,
+                    0,
+                );
+            }
+        } else if bnd.dim == dimension::OVERWORLD {
+            let added = capture.capture_radius(
                 &lvl.world,
                 bnd.dim,
                 0,
@@ -481,43 +560,71 @@ pub fn start_live_match(
                 max_cz,
                 0,
             );
+            if !added.is_empty() {
+                initial_allowed.push((bnd.level_id, bnd.sink_id, added));
+            }
         }
     }
 
-    // Capture initial chunk neighborhood for every already-present participant.
-    for p in server.0.players.players.values() {
-        let uuid_bytes = *p.identity.uuid.as_bytes();
-        if !participants.contains(&uuid_bytes) {
-            continue;
+    if !use_seed_only {
+        // Capture initial chunk neighborhood for every already-present participant.
+        for p in server.0.players.players.values() {
+            let uuid_bytes = *p.identity.uuid.as_bytes();
+            if !participants.contains(&uuid_bytes) {
+                continue;
+            }
+            let Some(bnd) = bindings.iter().find(|b| b.level_id == p.level) else {
+                continue;
+            };
+            let cx = (p.pos.x.floor() as i32) >> 4;
+            let cz = (p.pos.z.floor() as i32) >> 4;
+            let lvl = server.level(bnd.level_id);
+            let added = capture.capture_radius(
+                &lvl.world,
+                bnd.dim,
+                cx,
+                cz,
+                LIVE_CAPTURE_RADIUS,
+                bnd.region.min_x >> 4,
+                bnd.region.max_x >> 4,
+                bnd.region.min_z >> 4,
+                bnd.region.max_z >> 4,
+                0,
+            );
+            if !added.is_empty() {
+                initial_allowed.push((bnd.level_id, bnd.sink_id, added));
+            }
+            capture.last_player_chunk.insert(uuid_bytes, (bnd.dim, cx, cz));
         }
-        let Some(bnd) = bindings.iter().find(|b| b.level_id == p.level) else {
-            continue;
-        };
-        let cx = (p.pos.x.floor() as i32) >> 4;
-        let cz = (p.pos.z.floor() as i32) >> 4;
-        let lvl = server.level(bnd.level_id);
-        capture.capture_radius(
-            &lvl.world,
-            bnd.dim,
-            cx,
-            cz,
-            LIVE_CAPTURE_RADIUS,
-            bnd.region.min_x >> 4,
-            bnd.region.max_x >> 4,
-            bnd.region.min_z >> 4,
-            bnd.region.max_z >> 4,
-            0,
-        );
-        capture.last_player_chunk.insert(uuid_bytes, (bnd.dim, cx, cz));
+        for (lid, sink_id, chunks) in initial_allowed {
+            server
+                .level_mut(lid)
+                .world
+                .replay_deltas
+                .allow_chunks(sink_id, &chunks);
+        }
     }
+
+    let arena_source = if use_seed_only {
+        ArenaBuildSource::SeedOnly {
+            seeds,
+            pre_match_capture: capture,
+        }
+    } else {
+        ArenaBuildSource::LiveWorld {
+            mc_data_version: mc_world::DATA_VERSION as u32,
+            capture,
+        }
+    };
 
     tracing::info!(
         run_id = %run_id,
         mode = %mode_clean,
+        seed_only = use_seed_only,
+        seeds = ?seeds,
         levels = bindings.len(),
         players = participants.len(),
         half_size = half,
-        initial_chunks = capture.chunks.len(),
         "started live-world multi-dimension 3D replay recording"
     );
 
@@ -525,10 +632,7 @@ pub fn start_live_match(
         run_id,
         ActiveRunReplay {
             levels: bindings,
-            arena_source: ArenaBuildSource::LiveWorld {
-                mc_data_version: mc_world::DATA_VERSION as u32,
-                capture,
-            },
+            arena_source,
             participants,
             participant_team,
             combat_until_tick: FxHashMap::default(),
@@ -823,6 +927,181 @@ pub fn record_death(server: &mut Server, victim_eid: i32) {
     }
 }
 
+fn enchant_entries() -> &'static [&'static str] {
+    static ENCHANTS: std::sync::LazyLock<&'static [&'static str]> = std::sync::LazyLock::new(|| {
+        mc_data::synced::ALL
+            .iter()
+            .find(|r| r.name == "minecraft:enchantment")
+            .map(|r| r.entries)
+            .unwrap_or(&[])
+    });
+    *ENCHANTS
+}
+
+fn potion_entries() -> &'static [&'static str] {
+    static POTIONS: std::sync::LazyLock<&'static [&'static str]> = std::sync::LazyLock::new(|| {
+        mc_data::registry::registry_table("minecraft:potion")
+            .map(|t| t.entries_by_id)
+            .unwrap_or(&[])
+    });
+    *POTIONS
+}
+
+fn roman_level(lvl: i32) -> &'static str {
+    match lvl {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        6 => "VI",
+        7 => "VII",
+        8 => "VIII",
+        9 => "IX",
+        10 => "X",
+        _ => "",
+    }
+}
+
+fn pretty_registry_name(raw: &str) -> String {
+    let short = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    let mut out = String::with_capacity(short.len());
+    for (idx, word) in short.split('_').filter(|w| !w.is_empty()).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+/// Extract optional `(custom_name, detail, glint)` from a non-empty `ItemStack`.
+/// Fast path: returns `None` with zero allocations for plain items (`patch.is_empty()`).
+fn extract_item_meta(stack: &mc_protocol::item::ItemStack) -> Option<(String, String, bool)> {
+    use mc_protocol::item::DataComponent;
+    if stack.patch.is_empty() {
+        return None;
+    }
+
+    let mut custom_name = String::new();
+    if let Some(DataComponent::Component(txt)) = stack
+        .patch
+        .get_named("custom_name")
+        .or_else(|| stack.patch.get_named("item_name"))
+    {
+        let plain = txt.to_plain();
+        let trimmed = plain.trim();
+        if !trimmed.is_empty() {
+            custom_name = trimmed.chars().take(48).collect();
+        }
+    }
+
+    let mut details: Vec<String> = Vec::new();
+    let mut glint = false;
+
+    for key in ["enchantments", "stored_enchantments"] {
+        if let Some(DataComponent::Enchantments(list)) = stack.patch.get_named(key)
+            && !list.is_empty()
+        {
+            glint = true;
+            let entries = enchant_entries();
+            for &(eid, lvl) in list.iter().take(6) {
+                if let Some(&raw) = entries.get(eid as usize) {
+                    let name = pretty_registry_name(raw);
+                    let r = roman_level(lvl);
+                    if r.is_empty() {
+                        details.push(format!("{name} {lvl}"));
+                    } else {
+                        details.push(format!("{name} {r}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(DataComponent::PotionContents(pc)) = stack.patch.get_named("potion_contents") {
+        if let Some(pid) = pc.potion
+            && let Some(&raw) = potion_entries().get(pid as usize)
+        {
+            details.push(pretty_registry_name(raw));
+        } else if let Some(ref cn) = pc.custom_name
+            && !cn.is_empty()
+        {
+            details.push(pretty_registry_name(cn));
+        }
+    }
+
+    if let Some(DataComponent::Bool(override_glint)) =
+        stack.patch.get_named("enchantment_glint_override")
+    {
+        glint = *override_glint;
+    }
+
+    let detail = details.join(", ");
+    if custom_name.is_empty() && detail.is_empty() && !glint {
+        None
+    } else {
+        Some((custom_name, detail, glint))
+    }
+}
+
+/// Snapshot a player's 41 survival inventory slots into replay-v6 layout:
+/// `0..9` = hotbar (`slots[36..45]`), `9..36` = main (`slots[9..36]`),
+/// `36..40` = armor `[H, C, L, B]` (`slots[5..9]`), `40` = offhand (`slots[45]`).
+fn capture_player_inventory(
+    p: &crate::player::Player,
+) -> (
+    [ItemSlot; INV_SLOTS],
+    Vec<(usize, String, String, bool)>,
+) {
+    let mut out = [ItemSlot::EMPTY; INV_SLOTS];
+    let mut metas: Vec<(usize, String, String, bool)> = Vec::new();
+    let mut fill = |dst: usize, container_slot: usize| {
+        if let Some(st) = p
+            .inventory
+            .slots
+            .get(container_slot)
+            .and_then(|s| s.0.as_ref())
+            .filter(|st| !st.is_empty())
+        {
+            out[dst] = ItemSlot {
+                item_id: st.item.0,
+                count: st.count.clamp(0, 255) as u8,
+                meta_id: 0,
+            };
+            if let Some((cn, det, glint)) = extract_item_meta(st) {
+                metas.push((dst, cn, det, glint));
+            }
+        }
+    };
+    for i in 0..9 {
+        fill(i, 36 + i);
+    }
+    for i in 0..27 {
+        fill(9 + i, 9 + i);
+    }
+    for i in 0..4 {
+        fill(36 + i, 5 + i);
+    }
+    fill(40, 45);
+    (out, metas)
+}
+
+#[inline]
+fn sample_player_hud(p: &crate::player::Player) -> HudState {
+    HudState {
+        selected_hotbar: p.inventory.selected.clamp(0, 8) as u8,
+        food: p.food.clamp(0, 20) as u8,
+        xp_level: p.xp_level.clamp(0, u16::MAX as i32) as u16,
+    }
+}
+
 fn sample_player_pose(
     p: &crate::player::Player,
     rel_tick: u32,
@@ -1002,7 +1281,7 @@ pub fn tick(server: &mut Server) {
         }
 
         // 0b. Incremental visited-chunk capture for live-world UHC (checked every 4 ticks, only
-        //     scans 7x7 neighborhood when an alive participant enters a new chunk).
+        //     scans 5x5 neighborhood when an alive participant enters a new chunk).
         if m.is_live_world && (m.rel_tick % 4 == 0) {
             let mut moved_players: Vec<([u8; 16], ReplayLevelBinding, i32, i32)> = Vec::new();
             if let Some(run_ref) = server.0.services.replay.runs.get(&m.key)
@@ -1028,6 +1307,7 @@ pub fn tick(server: &mut Server) {
                 }
             }
             if !moved_players.is_empty() {
+                let mut newly_allowed: Vec<(LevelId, u64, Vec<(i32, i32)>)> = Vec::new();
                 // Split borrows: read worlds from `server.levels`, mutate `server.replay.runs`.
                 let levels = &server.0.worlds.levels;
                 if let Some(run_mut) = server.0.services.replay.runs.get_mut(&m.key)
@@ -1035,7 +1315,7 @@ pub fn tick(server: &mut Server) {
                 {
                     for (u, bnd, cx, cz) in moved_players {
                         let lvl = &levels[bnd.level_id.0 as usize];
-                        capture.capture_radius(
+                        let added = capture.capture_radius(
                             &lvl.world,
                             bnd.dim,
                             cx,
@@ -1047,15 +1327,33 @@ pub fn tick(server: &mut Server) {
                             bnd.region.max_z >> 4,
                             m.rel_tick,
                         );
+                        if !added.is_empty() {
+                            newly_allowed.push((bnd.level_id, bnd.sink_id, added));
+                        }
                         capture.last_player_chunk.insert(u, (bnd.dim, cx, cz));
                     }
+                }
+                for (lid, sink_id, chunks) in newly_allowed {
+                    server
+                        .level_mut(lid)
+                        .world
+                        .replay_deltas
+                        .allow_chunks(sink_id, &chunks);
                 }
             }
         }
 
         // 1. Sample player poses across all bound levels (adaptive 4 Hz/20 Hz for live-world; 20 Hz for PvE/arena).
+        //    Also track v6 per-player HUD state and state_id-gated 41-slot inventory snapshots.
         let mut poses: Vec<PoseSample> = Vec::new();
         let mut dim_updates: Vec<([u8; 16], u8)> = Vec::new();
+        let mut hud_updates: Vec<(u16, HudState)> = Vec::new();
+        let mut inv_updates: Vec<(
+            u16,
+            i32,
+            [ItemSlot; INV_SLOTS],
+            Vec<(usize, String, String, bool)>,
+        )> = Vec::new();
         // Alive participant positions per level for UHC proximity filtering of mobs/projectiles.
         let mut alive_anchors_by_level: Vec<(LevelId, Vec<(f64, f64)>)> = Vec::new();
         if let Some(run_ref) = server.0.services.replay.runs.get(&m.key) {
@@ -1104,6 +1402,15 @@ pub fn tick(server: &mut Server) {
                     if dim_changed {
                         dim_updates.push((uuid_bytes, dim));
                     }
+                }
+                // v6 HUD + state_id-gated 41-slot inventory diff (O(1) single i32 compare when unchanged)
+                hud_updates.push((slot, sample_player_hud(p)));
+                if run_ref
+                    .recorder
+                    .inventory_needs_sample(slot, p.inventory.state_id)
+                {
+                    let (inv, metas) = capture_player_inventory(p);
+                    inv_updates.push((slot, p.inventory.state_id, inv, metas));
                 }
             }
         }
@@ -1204,6 +1511,11 @@ pub fn tick(server: &mut Server) {
                 }
 
                 if sample_mobs && mobs.len() < m.max_mobs {
+                    let mob_near_dist_sq = if bnd.dim == dimension::OVERWORLD {
+                        UHC_MOB_NEAR_OVERWORLD_DIST_SQ
+                    } else {
+                        UHC_MOB_NEAR_DIST_SQ
+                    };
                     match &e.data {
                         EntData::Mob(mob) => {
                             if mob.living.is_dead_or_dying() {
@@ -1216,7 +1528,7 @@ pub fn tick(server: &mut Server) {
                                     continue;
                                 }
                                 // Fall through for PvE generic mobs below.
-                                if !near_any(e.pos.x, e.pos.z, UHC_MOB_NEAR_DIST_SQ) {
+                                if !near_any(e.pos.x, e.pos.z, mob_near_dist_sq) {
                                     continue;
                                 }
                                 let feet = e.feet_pos();
@@ -1248,7 +1560,7 @@ pub fn tick(server: &mut Server) {
                                 });
                                 continue;
                             };
-                            if !near_any(e.pos.x, e.pos.z, UHC_MOB_NEAR_DIST_SQ) {
+                            if !near_any(e.pos.x, e.pos.z, mob_near_dist_sq) {
                                 continue;
                             }
                             let feet = e.feet_pos();
@@ -1313,6 +1625,17 @@ pub fn tick(server: &mut Server) {
             }
             for pose in poses {
                 run.recorder.push_pose(pose);
+            }
+            for (slot, hud) in hud_updates {
+                run.recorder.sample_hud(m.rel_tick, slot, hud);
+            }
+            for (slot, state_id, mut inv, metas) in inv_updates {
+                for (dst, cn, det, glint) in metas {
+                    let mid = run.recorder.intern_item_meta(&cn, &det, glint);
+                    inv[dst].meta_id = mid;
+                }
+                run.recorder
+                    .record_inventory_snapshot(m.rel_tick, slot, state_id, inv);
             }
             for (dim, bx, bz, bsz) in border_samples {
                 run.recorder.sample_border_dim(m.rel_tick, dim, bx, bz, bsz);
@@ -1587,7 +1910,12 @@ mod tests {
                 },
             );
         }
-        let arena = build_live_arena(4700, &capture, &replay.deltas);
+        let arena = beichen_state::replay::build_live_arena_with_poses(
+            4700,
+            &capture,
+            &replay.deltas,
+            &replay.poses,
+        );
         let arena_gz = arena.encode_gzip().expect("encode 400-chunk UHC arena");
         let arena_elapsed = t1.elapsed();
 
@@ -1616,5 +1944,66 @@ mod tests {
         assert!(is_replay_too_short(400, r#"{"elapsed_ms":0}"#));
         assert!(!is_replay_too_short(300, r#"{"elapsed_ms":15000}"#));
         assert!(!is_replay_too_short(300, ""));
+    }
+
+    #[test]
+    fn seed_only_tick0_diff_captures_only_pre_match_edits() {
+        let _ = mc_data::init_from_env();
+        let _ = mc_worldgen::init();
+        if !mc_worldgen::is_initialized() {
+            return;
+        }
+        let seed = 424242i64;
+        let cache = Arc::new(mc_worldgen::chunkgen::GenCache::new_with(
+            seed,
+            false,
+            mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+        ));
+        let mut drv = mc_worldgen::chunkgen::GenDriver::new(cache, "overworld", None, -64, 384);
+        drv.set_shape_updater(Some(Arc::new(
+            beichen_world::worldgen_shape::HostShapeUpdater::new("minecraft:overworld", seed),
+        )));
+        let pos = mc_data::math::ChunkPos::new(0, 0);
+        let (mut chunk, _) = drv
+            .generate_with(pos, |proto, _, _| beichen_world::chunkgen::proto_to_chunk(pos, proto))
+            .expect("generate chunk (0,0)");
+
+        // Simulate hosta filling 16 blocks at Y=62 with stone (state 1) before match start.
+        let fill_state = mc_data::block::BlockState(1);
+        let mut expected_changes = 0usize;
+        for lx in 0..16i32 {
+            let bpos = mc_data::math::BlockPos::new(lx, 62, 0);
+            let prev = chunk.get_block(bpos);
+            if prev != fill_state {
+                chunk.set_block(bpos, fill_state);
+                expected_changes += 1;
+            }
+        }
+        assert!(expected_changes > 0);
+
+        let mut pre_capture = LiveWorldCapture::default();
+        pre_capture.chunks.insert(
+            (dimension::OVERWORLD, 0, 0),
+            CapturedLiveChunk {
+                dim: dimension::OVERWORLD,
+                cx: 0,
+                cz: 0,
+                min_y: -64,
+                captured_at_tick: 0,
+                sections: chunk.sections.clone(),
+            },
+        );
+        let diffs = beichen_state::replay::diff_pre_match_capture_against_seed(
+            [seed, 0, 0],
+            &pre_capture,
+        );
+        assert_eq!(diffs.len(), expected_changes, "only hosta's pre-match edited blocks should emit tick-0 deltas");
+        for d in &diffs {
+            assert_eq!(d.tick, 0);
+            assert_eq!(d.dim, dimension::OVERWORLD);
+            assert_eq!(d.y, 62);
+            assert_eq!(d.z, 0);
+            assert_eq!(d.new_state, fill_state.0);
+        }
     }
 }

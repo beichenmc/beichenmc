@@ -26,8 +26,8 @@ pub mod palette;
 use std::cell::RefCell;
 
 use beichen_replay::{
-    ArenaSnapshot, MobSample, PoseSample, ProjectileSample, ReplayEvent, ReplayFile, dimension,
-    pose_flags,
+    ArenaSnapshot, HudState, INV_SLOTS, ItemSlot, MobSample, PoseSample, ProjectileSample,
+    ReplayEvent, ReplayFile, dimension, item_meta_flags, pose_flags,
 };
 use serde::Serialize;
 
@@ -70,6 +70,13 @@ struct MetaMarker {
 }
 
 #[derive(Serialize)]
+struct MetaItemMeta {
+    name: String,
+    detail: String,
+    glint: bool,
+}
+
+#[derive(Serialize)]
 struct MetaJson {
     round_id: String,
     mode: String,
@@ -88,6 +95,8 @@ struct MetaJson {
     projectile_count: usize,
     mob_count: usize,
     has_arena: bool,
+    has_inventory: bool,
+    inv_delta_count: usize,
     arena_sha256: String,
     roster: Vec<MetaRoster>,
     deaths: Vec<MetaDeath>,
@@ -95,7 +104,13 @@ struct MetaJson {
     markers: Vec<MetaMarker>,
     pve_meta: serde_json::Value,
     items: std::collections::BTreeMap<u16, String>,
+    item_meta: Vec<MetaItemMeta>,
+    seeds: [String; 3],
 }
+
+/// Number of `u32` words written by `sample_player_inv`:
+/// `[selected_hotbar, food, xp_level, 41 * (item_id, count, meta_id)]`.
+pub const PLAYER_INV_WORDS: usize = 3 + INV_SLOTS * 3;
 
 /// Per-meshed-section header packed as 11 `i32`s.
 pub const DESC_INTS: usize = 11;
@@ -144,6 +159,16 @@ struct Engine {
     trail_out: Vec<f32>,
     minimap_rgba: Vec<u8>,
     minimap_size: usize,
+    // v6: live per-player 41-slot inventory & HUD state synced in O(Δ) during seek_tick
+    player_inv: Vec<[ItemSlot; INV_SLOTS]>,
+    player_hud: Vec<HudState>,
+    inv_cursor: usize,
+    hud_cursor: usize,
+    inv_rev: u32,
+    inv_out: [u32; PLAYER_INV_WORDS],
+    // v7: distant heightmap LOD skirt buffers ([x, y, z, rgba_bits])
+    lod_verts: Vec<f32>,
+    lod_indices: Vec<u32>,
 }
 
 impl Engine {
@@ -179,6 +204,14 @@ impl Engine {
             trail_out: Vec::new(),
             minimap_rgba: Vec::new(),
             minimap_size: 128,
+            player_inv: Vec::new(),
+            player_hud: Vec::new(),
+            inv_cursor: 0,
+            hud_cursor: 0,
+            inv_rev: 0,
+            inv_out: [0u32; PLAYER_INV_WORDS],
+            lod_verts: Vec::new(),
+            lod_indices: Vec::new(),
         }
     }
 
@@ -240,6 +273,11 @@ impl Engine {
         self.swings_by_slot = vec![Vec::new(); slot_count];
         self.hurts_by_slot = vec![Vec::new(); slot_count];
         self.blocks_by_slot = vec![Vec::new(); slot_count];
+        self.player_inv = vec![[ItemSlot::EMPTY; INV_SLOTS]; slot_count];
+        self.player_hud = vec![HudState::default(); slot_count];
+        self.inv_cursor = 0;
+        self.hud_cursor = 0;
+        self.inv_rev = self.inv_rev.wrapping_add(1);
         let mut mask: u8 = 0;
         for d in 0..3 {
             if !self.worlds[d].is_empty() {
@@ -401,6 +439,23 @@ impl Engine {
                 }
             }
         }
+        for d in &rep.inv_deltas {
+            for id in [d.old_item.item_id, d.new_item.item_id] {
+                if id != 0 {
+                    items.entry(id).or_insert_with(|| mesher::item_name(id));
+                }
+            }
+        }
+        let item_meta: Vec<MetaItemMeta> = rep
+            .item_meta
+            .iter()
+            .map(|m| MetaItemMeta {
+                name: m.custom_name.clone(),
+                detail: m.detail.clone(),
+                glint: (m.flags & item_meta_flags::GLINT) != 0,
+            })
+            .collect();
+        let has_inventory = !rep.inv_deltas.is_empty() || !rep.hud_deltas.is_empty();
 
         let pve_meta: serde_json::Value = if rep.meta_json.trim().is_empty() {
             serde_json::Value::Null
@@ -469,6 +524,8 @@ impl Engine {
             projectile_count: rep.projectiles.len(),
             mob_count: self.mobs_by_id.len(),
             has_arena: self.arena_loaded,
+            has_inventory,
+            inv_delta_count: rep.inv_deltas.len(),
             arena_sha256: hex_sha256(&rep.header.arena_sha256),
             roster: rep
                 .header
@@ -485,6 +542,12 @@ impl Engine {
             markers,
             pve_meta,
             items,
+            item_meta,
+            seeds: [
+                rep.header.seeds[0].to_string(),
+                rep.header.seeds[1].to_string(),
+                rep.header.seeds[2].to_string(),
+            ],
         };
         self.meta_json = serde_json::to_vec(&meta).unwrap_or_default();
         self.rebuild_minimap();
@@ -532,6 +595,43 @@ impl Engine {
         }
     }
 
+    /// Incrementally merge an 8×8-chunk region tile `.bcarena` into the worlds
+    /// without clearing already-loaded tiles, replaying already-applied deltas
+    /// inside newly loaded chunks. Returns number of chunks added (`>= 0`) or `-1`.
+    fn load_arena_tile_bytes(&mut self, bytes: &[u8]) -> i32 {
+        let Ok(arena) = ArenaSnapshot::decode_gzip(bytes) else {
+            return -1;
+        };
+        let deltas_prefix: &[beichen_replay::BlockDelta] = self
+            .replay
+            .as_ref()
+            .map(|r| &r.deltas[..self.delta_cursor.min(r.deltas.len())])
+            .unwrap_or(&[]);
+        let mut added = 0u32;
+        for d in 0..3 {
+            let n = self.worlds[d].merge_arena_tile(&arena, d as u8, deltas_prefix);
+            if n > 0 {
+                added += n;
+                self.dims_mask |= 1u8 << d;
+            }
+        }
+        self.arena_loaded = true;
+        added as i32
+    }
+
+    fn evict_far_chunks(&mut self, center_cx: i32, center_cz: i32, max_dist: i32) -> u32 {
+        self.worlds[self.active_dim].evict_far_chunks(center_cx, center_cz, max_dist)
+    }
+
+    fn build_lod_skirt(&mut self) -> u32 {
+        let is_nether = self.active_dim == dimension::NETHER as usize
+            || (self.dims_mask <= 1 && self.single_dim_theme == "nether");
+        let (verts, idxs) = self.worlds[self.active_dim].build_lod_skirt(is_nether);
+        self.lod_verts = verts;
+        self.lod_indices = idxs;
+        self.lod_indices.len() as u32
+    }
+
     fn set_dimension(&mut self, dim: u32) -> u32 {
         let d = (dim.min(2)) as usize;
         if d != self.active_dim {
@@ -546,23 +646,89 @@ impl Engine {
         let Some(ref rep) = self.replay else {
             return 0;
         };
-        if !self.arena_loaded {
-            return 0;
+
+        // v6: Always sync bidirectional inventory & HUD cursors even before arena loads.
+        let mut inv_changed = false;
+        let inv_deltas = &rep.inv_deltas;
+        while self.inv_cursor < inv_deltas.len() && inv_deltas[self.inv_cursor].tick <= tick {
+            let d = inv_deltas[self.inv_cursor];
+            if let Some(inv) = self.player_inv.get_mut(d.player_slot as usize)
+                && (d.inv_slot as usize) < INV_SLOTS
+            {
+                inv[d.inv_slot as usize] = d.new_item;
+                inv_changed = true;
+            }
+            self.inv_cursor += 1;
         }
+        while self.inv_cursor > 0 && inv_deltas[self.inv_cursor - 1].tick > tick {
+            self.inv_cursor -= 1;
+            let d = inv_deltas[self.inv_cursor];
+            if let Some(inv) = self.player_inv.get_mut(d.player_slot as usize)
+                && (d.inv_slot as usize) < INV_SLOTS
+            {
+                inv[d.inv_slot as usize] = d.old_item;
+                inv_changed = true;
+            }
+        }
+        let hud_deltas = &rep.hud_deltas;
+        while self.hud_cursor < hud_deltas.len() && hud_deltas[self.hud_cursor].tick <= tick {
+            let h = hud_deltas[self.hud_cursor];
+            if let Some(st) = self.player_hud.get_mut(h.player_slot as usize) {
+                *st = h.new;
+                inv_changed = true;
+            }
+            self.hud_cursor += 1;
+        }
+        while self.hud_cursor > 0 && hud_deltas[self.hud_cursor - 1].tick > tick {
+            self.hud_cursor -= 1;
+            let h = hud_deltas[self.hud_cursor];
+            if let Some(st) = self.player_hud.get_mut(h.player_slot as usize) {
+                *st = h.old;
+                inv_changed = true;
+            }
+        }
+        if inv_changed {
+            self.inv_rev = self.inv_rev.wrapping_add(1);
+        }
+
         let deltas = &rep.deltas;
         while self.delta_cursor < deltas.len() && deltas[self.delta_cursor].tick <= tick {
             let d = deltas[self.delta_cursor];
-            let wi = dimension::clamp(d.dim) as usize;
-            self.worlds[wi].set_block(d.x, d.y as i32, d.z, d.new_state);
+            if self.arena_loaded {
+                let wi = dimension::clamp(d.dim) as usize;
+                self.worlds[wi].set_block_in_loaded_chunk(d.x, d.y as i32, d.z, d.new_state);
+            }
             self.delta_cursor += 1;
         }
         while self.delta_cursor > 0 && deltas[self.delta_cursor - 1].tick > tick {
             self.delta_cursor -= 1;
-            let d = deltas[self.delta_cursor];
-            let wi = dimension::clamp(d.dim) as usize;
-            self.worlds[wi].set_block(d.x, d.y as i32, d.z, d.old_state);
+            if self.arena_loaded {
+                let d = deltas[self.delta_cursor];
+                let wi = dimension::clamp(d.dim) as usize;
+                self.worlds[wi].set_block_in_loaded_chunk(d.x, d.y as i32, d.z, d.old_state);
+            }
+        }
+        if !self.arena_loaded {
+            return 0;
         }
         self.worlds[self.active_dim].dirty.len() as u32
+    }
+
+    fn sample_player_inv(&mut self, slot: usize) -> u32 {
+        let Some(inv) = self.player_inv.get(slot) else {
+            return 0;
+        };
+        let hud = self.player_hud.get(slot).copied().unwrap_or_default();
+        self.inv_out[0] = hud.selected_hotbar as u32;
+        self.inv_out[1] = hud.food as u32;
+        self.inv_out[2] = hud.xp_level as u32;
+        for (i, st) in inv.iter().enumerate() {
+            let o = 3 + i * 3;
+            self.inv_out[o] = st.item_id as u32;
+            self.inv_out[o + 1] = st.count as u32;
+            self.inv_out[o + 2] = st.meta_id as u32;
+        }
+        1
     }
 
     fn pack_meshes(&mut self, meshes: Vec<crate::mesher::SectionMesh>) -> u32 {
@@ -1106,6 +1272,74 @@ pub extern "C" fn trail_ptr() -> *const f32 {
     ENGINE.with(|e| e.borrow().trail_out.as_ptr())
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn has_inventory() -> u32 {
+    ENGINE.with(|e| {
+        let eng = e.borrow();
+        let has = eng
+            .replay
+            .as_ref()
+            .is_some_and(|r| !r.inv_deltas.is_empty() || !r.hud_deltas.is_empty());
+        u32::from(has)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn inv_rev() -> u32 {
+    ENGINE.with(|e| e.borrow().inv_rev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sample_player_inv(slot: u32) -> u32 {
+    ENGINE.with(|e| e.borrow_mut().sample_player_inv(slot as usize))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn player_inv_ptr() -> *const u32 {
+    ENGINE.with(|e| e.borrow().inv_out.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn load_arena_tile(ptr: *const u8, len: usize) -> i32 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    ENGINE.with(|e| e.borrow_mut().load_arena_tile_bytes(bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn evict_far_chunks(center_cx: i32, center_cz: i32, max_dist: i32) -> u32 {
+    ENGINE.with(|e| e.borrow_mut().evict_far_chunks(center_cx, center_cz, max_dist))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loaded_chunk_count() -> u32 {
+    ENGINE.with(|e| e.borrow().active_world().loaded_chunk_count())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn build_lod_skirt() -> u32 {
+    ENGINE.with(|e| e.borrow_mut().build_lod_skirt())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lod_verts_ptr() -> *const f32 {
+    ENGINE.with(|e| e.borrow().lod_verts.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lod_verts_len() -> u32 {
+    ENGINE.with(|e| e.borrow().lod_verts.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lod_indices_ptr() -> *const u32 {
+    ENGINE.with(|e| e.borrow().lod_indices.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lod_indices_len() -> u32 {
+    ENGINE.with(|e| e.borrow().lod_indices.len() as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,6 +1392,7 @@ mod tests {
                     name: "PlayerOne".into(),
                     team_color_rgb: 0xef4444,
                 }],
+                seeds: [0; 3],
             },
             deltas: vec![BlockDelta {
                 tick: 20,
@@ -1206,6 +1441,9 @@ mod tests {
             }],
             meta_json: r#"{"dimension":"nether","structure_name":"Bastion Treasure","score":1800}"#.into(),
             embedded_arena: None,
+            item_meta: vec![],
+            inv_deltas: vec![],
+            hud_deltas: vec![],
         };
         let rep_gz = rep.encode_gzip().unwrap();
         let arena_gz = arena.encode_gzip().unwrap();
@@ -1280,6 +1518,7 @@ mod tests {
                     name: "PlayerOne".into(),
                     team_color_rgb: 0xef4444,
                 }],
+                seeds: [0; 3],
             },
             deltas: vec![],
             poses: vec![
@@ -1347,6 +1586,9 @@ mod tests {
             markers: vec![],
             meta_json: r#"{"kind":"uhc","team_mode":"FFA"}"#.into(),
             embedded_arena: Some(arena),
+            item_meta: vec![],
+            inv_deltas: vec![],
+            hud_deltas: vec![],
         };
         let gz = rep.encode_gzip().unwrap();
         assert_eq!(eng.load_replay_bytes(&gz), 0);
@@ -1373,5 +1615,226 @@ mod tests {
         eng.sample_border(50.0);
         assert!((eng.border_out[2] - 250.0).abs() < 0.1);
         assert_eq!(eng.mesh_dirty_near(2, 2, 10, 64), 1);
+    }
+
+    #[test]
+    fn wasm_engine_v6_inventory_and_hud_bidirectional_scrub() {
+        use beichen_replay::{HudDelta, InvDelta, ItemMetaEntry};
+        let mut eng = Engine::new();
+        let rep = ReplayFile {
+            header: ReplayHeader {
+                mc_data_version: 4700,
+                round_id: "uhc-v6-inv".into(),
+                mode: "uhc".into(),
+                started_at_ms: 0,
+                duration_ticks: 100,
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 200,
+                arena_sha256: [0; 32],
+                roster: vec![RosterEntry {
+                    slot: 0,
+                    uuid: [1; 16],
+                    name: "Alice".into(),
+                    team_color_rgb: 0x38bdf8,
+                }],
+                seeds: [0; 3],
+            },
+            deltas: vec![],
+            poses: vec![],
+            events: vec![],
+            projectiles: vec![],
+            mobs: vec![],
+            markers: vec![],
+            meta_json: r#"{"kind":"uhc"}"#.into(),
+            embedded_arena: None,
+            item_meta: vec![ItemMetaEntry {
+                custom_name: "Golden Head".into(),
+                detail: "Regen III".into(),
+                flags: item_meta_flags::GLINT,
+            }],
+            inv_deltas: vec![
+                InvDelta {
+                    tick: 0,
+                    player_slot: 0,
+                    inv_slot: 0,
+                    old_item: ItemSlot::EMPTY,
+                    new_item: ItemSlot { item_id: 750, count: 1, meta_id: 0 },
+                },
+                InvDelta {
+                    tick: 0,
+                    player_slot: 0,
+                    inv_slot: 2,
+                    old_item: ItemSlot::EMPTY,
+                    new_item: ItemSlot { item_id: 803, count: 3, meta_id: 1 },
+                },
+                InvDelta {
+                    tick: 40,
+                    player_slot: 0,
+                    inv_slot: 2,
+                    old_item: ItemSlot { item_id: 803, count: 3, meta_id: 1 },
+                    new_item: ItemSlot { item_id: 803, count: 2, meta_id: 1 },
+                },
+            ],
+            hud_deltas: vec![
+                HudDelta {
+                    tick: 0,
+                    player_slot: 0,
+                    old: HudState::default(),
+                    new: HudState { selected_hotbar: 0, food: 20, xp_level: 1 },
+                },
+                HudDelta {
+                    tick: 40,
+                    player_slot: 0,
+                    old: HudState { selected_hotbar: 0, food: 20, xp_level: 1 },
+                    new: HudState { selected_hotbar: 2, food: 18, xp_level: 5 },
+                },
+            ],
+        };
+        let gz = rep.encode_gzip().unwrap();
+        assert_eq!(eng.load_replay_bytes(&gz), 0);
+
+        // Scrub forward to tick 0
+        eng.seek_tick(0);
+        assert_eq!(eng.sample_player_inv(0), 1);
+        assert_eq!(eng.inv_out[0], 0); // selected_hotbar
+        assert_eq!(eng.inv_out[1], 20); // food
+        assert_eq!(eng.inv_out[2], 1); // xp_level
+        assert_eq!(eng.inv_out[3 + 2 * 3 + 1], 3); // 3 golden heads in slot 2
+        assert_eq!(eng.inv_out[3 + 2 * 3 + 2], 1); // meta_id = 1
+
+        // Scrub forward to tick 50
+        eng.seek_tick(50);
+        assert_eq!(eng.sample_player_inv(0), 1);
+        assert_eq!(eng.inv_out[0], 2); // hotbar slot 2
+        assert_eq!(eng.inv_out[1], 18); // food 18
+        assert_eq!(eng.inv_out[2], 5); // xp 5
+        assert_eq!(eng.inv_out[3 + 2 * 3 + 1], 2); // ate 1 -> 2 left
+
+        // Scrub BACKWARD to tick 10 -> exact rewind!
+        eng.seek_tick(10);
+        assert_eq!(eng.sample_player_inv(0), 1);
+        assert_eq!(eng.inv_out[0], 0);
+        assert_eq!(eng.inv_out[1], 20);
+        assert_eq!(eng.inv_out[2], 1);
+        assert_eq!(eng.inv_out[3 + 2 * 3 + 1], 3);
+    }
+
+    #[test]
+    fn greedy_meshing_tile_streaming_eviction_and_lod_skirt() {
+        let mut eng = Engine::new();
+        // Build a flat 16x16 stone slab in chunk (0, 0) and chunk (10, 0).
+        let mut flat = [0u16; SECTION_VOXELS];
+        for z in 0..16 {
+            for x in 0..16 {
+                flat[(z << 4) | x] = 1; // stone
+            }
+        }
+        let sec = ArenaSection::from_voxels(4, &flat).unwrap();
+
+        // Replay with a delta at tick 25 inside chunk (10, 0) BEFORE chunk (10, 0) tile streams in!
+        let rep = ReplayFile {
+            header: ReplayHeader {
+                mc_data_version: 4700,
+                round_id: "v7-greedy-tile".into(),
+                mode: "uhc".into(),
+                started_at_ms: 0,
+                duration_ticks: 100,
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 512,
+                arena_sha256: [0; 32],
+                roster: vec![],
+                seeds: [111, 222, 333],
+            },
+            deltas: vec![BlockDelta {
+                tick: 25,
+                dim: dimension::OVERWORLD,
+                x: 165, // chunk (10, 0), lx=5
+                y: 64,
+                z: 5,
+                old_state: 1,
+                new_state: 0,
+            }],
+            poses: vec![],
+            events: vec![],
+            projectiles: vec![],
+            mobs: vec![],
+            markers: vec![],
+            meta_json: String::new(),
+            embedded_arena: None,
+            item_meta: vec![],
+            inv_deltas: vec![],
+            hud_deltas: vec![],
+        };
+        assert_eq!(eng.load_replay_bytes(&rep.encode_gzip().unwrap()), 0);
+        let meta_str = std::str::from_utf8(&eng.meta_json).unwrap();
+        assert!(meta_str.contains("\"seeds\":[\"111\",\"222\",\"333\"]"));
+
+        // Tile 1: chunk (0, 0)
+        let tile1 = ArenaSnapshot {
+            mc_data_version: 4700,
+            origin_x: 0,
+            origin_z: 0,
+            min_cx: 0,
+            max_cx: 0,
+            min_cz: 0,
+            max_cz: 0,
+            chunks: vec![ArenaChunk {
+                dim: dimension::OVERWORLD,
+                cx: 0,
+                cz: 0,
+                biomes_4x4: [0; 16],
+                sections: vec![sec.clone()],
+            }],
+        };
+        assert_eq!(eng.load_arena_tile_bytes(&tile1.encode_gzip().unwrap()), 1);
+
+        // Greedy meshing: a 16x16x1 flat stone slab has 6 outer faces ONLY (6 quads = 36 indices)
+        // instead of 256*2 + 64 = 576 quads = 3,456 indices!
+        assert_eq!(eng.mesh_dirty(16), 1);
+        let op_idx_count = eng.batch_descs[6] as usize;
+        assert_eq!(
+            op_idx_count, 36,
+            "16x16x1 flat slab should greedy-merge into exactly 6 quads (36 indices), got {op_idx_count}"
+        );
+
+        // Scrub to tick 50 BEFORE tile 2 arrives -> chunk (10, 0) is unloaded so no ghost chunk!
+        eng.seek_tick(50);
+        assert_eq!(eng.active_world().loaded_chunk_count(), 1);
+
+        // Stream tile 2: chunk (10, 0). Its delta at tick 25 MUST be applied automatically!
+        let tile2 = ArenaSnapshot {
+            mc_data_version: 4700,
+            origin_x: 0,
+            origin_z: 0,
+            min_cx: 10,
+            max_cx: 10,
+            min_cz: 0,
+            max_cz: 0,
+            chunks: vec![ArenaChunk {
+                dim: dimension::OVERWORLD,
+                cx: 10,
+                cz: 0,
+                biomes_4x4: [0; 16],
+                sections: vec![sec],
+            }],
+        };
+        assert_eq!(eng.load_arena_tile_bytes(&tile2.encode_gzip().unwrap()), 1);
+        assert_eq!(eng.active_world().loaded_chunk_count(), 2);
+        assert_eq!(
+            eng.active_world().get_block(165, 64, 5),
+            0,
+            "delta at tick 25 must be replayed onto streamed tile"
+        );
+
+        // Build distant heightmap LOD skirt across both loaded chunks (2 chunks * 4 quads * 6 indices = 48)
+        let lod_idxs = eng.build_lod_skirt();
+        assert_eq!(lod_idxs, 48);
+        assert_eq!(eng.lod_verts.len(), 2 * 4 * 4 * 4);
+
+        // Evict far chunks around (0, 0) max_dist 4 -> drops chunk (10, 0)
+        assert_eq!(eng.evict_far_chunks(0, 0, 4), 1);
+        assert_eq!(eng.active_world().loaded_chunk_count(), 1);
     }
 }

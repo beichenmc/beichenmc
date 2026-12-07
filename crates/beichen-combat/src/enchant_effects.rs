@@ -92,17 +92,18 @@ pub fn apply_for_slot(
         }
         AppliedEffect::Explode(outcome) => explode(server, target, owner, outcome, position),
         AppliedEffect::Ignite { duration_seconds } => {
+            let before = server.entity_of(target).and_then(|e| e.meta_value_at(0));
             server.ignite_entity_seconds(target, *duration_seconds);
             // `Entity.setRemainingFireTicks` also raises the shared on-fire
-            // flag the client renders.
+            // flag the client renders without clobbering other shared flags
+            // (invisibility, glowing, fall-flying).
             if let Some(p) = server.players_mut().players.get_mut(&target) {
-                p.shared_flag_bits |= beichen_player::shared_flags::ON_FIRE;
-                p.meta_dirty = true;
+                if p.fire_ticks > 0 {
+                    p.shared_flag_bits |= beichen_player::shared_flags::ON_FIRE;
+                    p.meta_dirty = true;
+                }
             } else if let Some(e) = server.entity_of_mut(target) {
-                e.push_meta(mc_protocol::metadata::EntityDataItem::new(
-                    0,
-                    mc_protocol::metadata::EntityDataValue::Byte(1),
-                ));
+                e.push_meta_if_changed(0, before);
             }
         }
         AppliedEffect::PlaySound { sound, volume, pitch } => {
@@ -620,7 +621,7 @@ pub fn run_tick(server: &mut ServerState, eid: i32) {
         .players().players
         .get(&eid)
         .map(|p| p.pos)
-        .or_else(|| server.entity_of(eid).map(|e| e.pos))
+        .or_else(|| server.entity_of(eid).map(|e| e.feet_pos()))
         .unwrap_or_default();
     let mut rng = crate::health::McRand(server.game_rng());
     let mut per_slot_outcomes = Vec::new();
@@ -788,5 +789,107 @@ pub fn hurt_by_enchantment(server: &mut ServerState, target: i32, owner: Option<
         crate::health::hurt_player_full(server, target, src, amount, None, owner);
     } else if server.entity_of(target).is_some() {
         server.hurt_mob(target, &src, amount, owner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beichen_player::entity::living::MobData;
+    use beichen_player::entity::store::{INITIAL_ACCELERATION_POWER, NonPlayerEntity};
+    use mc_protocol::metadata::EntityDataValue;
+    use uuid::Uuid;
+
+    fn test_zombie(eid: i32, center_pos: Vec3) -> NonPlayerEntity {
+        let data = EntData::Mob(Box::new(MobData::new("minecraft:zombie").expect("zombie")));
+        let kind = data.kind();
+        NonPlayerEntity {
+            eid,
+            uuid: Uuid::from_u128(eid as u128),
+            kind,
+            data,
+            random: mc_random::GameRng::stream(0, eid as u64),
+            pos: center_pos,
+            vel: Vec3::default(),
+            level: LevelId(0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            on_ground: true,
+            owner: None,
+            owner_uuid: None,
+            left_owner: false,
+            last_deflected_by: None,
+            acceleration_power: INITIAL_ACCELERATION_POWER,
+            passengers: Vec::new(),
+            passenger_save_order: Vec::new(),
+            vehicle: None,
+            meta_dirty: Vec::new(),
+            meta_rev: 0,
+            removed: false,
+            spawn_data: 0,
+            tick_count: 0,
+            remaining_fire_ticks: 0,
+            fire_bit_sent: false,
+            ticks_frozen: 0,
+            is_in_powder_snow: false,
+            stuck_speed_multiplier: Vec3::default(),
+            first_tick: true,
+            item_last_move: None,
+            last_known_speed: Vec3::ZERO,
+            last_known_position: None,
+            recent_kinetic_enemies: Default::default(),
+            fall_distance: 0.0,
+            step: beichen_world::game_event::StepTracker::default(),
+            experience_consumed: false,
+            custom_name: None,
+            custom_name_visible: false,
+            silent: false,
+            no_gravity: false,
+            glowing: false,
+            collidable: true,
+            permanently_invulnerable: false,
+            invulnerable_time: 0,
+            portal_cooldown: 0,
+            portal_process: None,
+            tags: Vec::new(),
+            check_interval: 0,
+        }
+    }
+
+    /// Igniting a mob that is already invisible and glowing must preserve both
+    /// shared-flag bits when queueing metadata index 0 (not clobber with `1`).
+    #[test]
+    fn ignite_meta_preserves_invisibility_and_glowing_flags() {
+        let mut z = test_zombie(1, Vec3::new(0.0, 65.0, 0.0));
+        z.glowing = true;
+        if let EntData::Mob(m) = &mut z.data {
+            let invis = MobEffect::from_name("minecraft:invisibility").expect("invisibility");
+            m.living.effects.insert(invis.id, MobEffectInstance::new(invis, 200));
+        }
+
+        let before = z.meta_value_at(0);
+        z.remaining_fire_ticks = 80;
+        z.push_meta_if_changed(0, before);
+
+        assert_eq!(z.meta_dirty.len(), 1);
+        assert_eq!(z.meta_dirty[0].index, 0);
+        let EntityDataValue::Byte(flags) = z.meta_dirty[0].value else {
+            panic!("expected Byte at meta index 0");
+        };
+        let bits = flags as u8;
+        assert_ne!(bits & beichen_player::shared_flags::ON_FIRE, 0);
+        assert_ne!(bits & beichen_player::shared_flags::INVISIBLE, 0);
+        assert_ne!(bits & beichen_player::shared_flags::GLOWING, 0);
+    }
+
+    /// Non-player entities store physics center in `pos`; `feet_pos()` subtracts
+    /// half the live hitbox height so enchantment effects target feet, not chest.
+    #[test]
+    fn mob_feet_pos_is_below_physics_center() {
+        let z = test_zombie(2, Vec3::new(10.0, 65.0, -4.0));
+        let feet = z.feet_pos();
+        assert_eq!(feet.x, 10.0);
+        assert_eq!(feet.z, -4.0);
+        assert!(feet.y < z.pos.y - 0.9, "zombie feet {} should be ~0.975 below center {}", feet.y, z.pos.y);
     }
 }

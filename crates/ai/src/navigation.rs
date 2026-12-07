@@ -233,6 +233,10 @@ impl PathNavigation {
 
     /// `PathNavigation.recomputePath` — `PathNavigation`.
     pub fn recompute_path(&mut self, world: &dyn MobWorld, mob: &PathMob) {
+        if !world.update_pathfinding_on_block_update() {
+            self.has_delayed_recomputation = false;
+            return;
+        }
         if world.game_time() - self.time_last_recompute <= 20 || !self.can_update_path(mob) {
             self.has_delayed_recomputation = true;
         } else if let Some(target) = self.target_pos {

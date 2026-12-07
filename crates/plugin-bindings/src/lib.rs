@@ -86,7 +86,35 @@ pub mod bindings {
             Guest as TickBatchGuest, MoveBatchItem, MoveBatchVerdict, Vec3,
         };
     }
+
+    /// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
+    /// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
+    /// `on-block-spread`).
+    pub mod block_physics {
+        wit_bindgen::generate!({
+            world: "block-physics-extension",
+            path: "../plugin-host/wit-block-physics",
+            pub_export_macro: true,
+            export_macro_name: "export_block_physics",
+        });
+
+        pub use exports::beichenmc::block_physics::block_physics::{
+            BlockPos, Guest as BlockPhysicsGuest,
+        };
+    }
+
+    /// Optional host import (`beichenmc:item-meta@0.1.0`) for reading item
+    /// display metadata on the host without loading `mc-data` in guest WASM.
+    pub mod item_meta {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-item-meta",
+        });
+
+        pub use beichenmc::item_meta::item_meta::get_item_name;
+    }
 }
 
+pub use bindings::block_physics::BlockPhysicsGuest;
 pub use bindings::tick_batch::TickBatchGuest;
 pub use bindings::Guest;

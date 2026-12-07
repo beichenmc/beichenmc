@@ -20,10 +20,10 @@ use super::decoration;
 use super::render::{inventory_stacks, same_dimension, FEET_FLAT, HEAD_FLAT};
 use beichen_player::Inventory;
 
-/// `MapItem.getSavedData` matcher (`MapItemSavedData.mapMatcher`): a filled
-/// map with this id.
+/// `MapItem.getSavedData` matcher (`MapItemSavedData.mapMatcher`): a filled or
+/// explorer map item with this id.
 fn holds_map(stack: &ItemStack, map_id: i32) -> bool {
-    stack.item.name() == "minecraft:filled_map"
+    super::render::is_map_item(stack.item.name())
         && matches!(stack.patch.get(mc_data::components::MAP_ID), Some(DataComponent::MapId(id)) if *id == map_id)
 }
 

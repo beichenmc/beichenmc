@@ -266,6 +266,7 @@ async fn main() -> Result<()> {
 
     // Interactive stdin console (Pterodactyl / terminal operator commands)
     spawn_console(proxy.state.clone(), stop_tx.clone(), stop_rx.clone());
+    spawn_proxy_update_checker(stop_rx.clone());
 
     // Unix SIGHUP hot-reload handler (`kill -HUP <pid>`)
     #[cfg(unix)]
@@ -332,6 +333,88 @@ async fn main() -> Result<()> {
     let _ = stop_tx.send(true);
     proxy.shutdown().await;
     Ok(())
+}
+
+/// Non-blocking update check for `beichenmc-proxy` and its embedded modules
+/// (`beichen-via`, `beichen-geyser`, `beichen-auth`, `beichen-bans`).
+fn spawn_proxy_update_checker(mut stop_rx: watch::Receiver<bool>) {
+    if matches!(
+        std::env::var("BEICHEN_DISABLE_UPDATE_CHECK").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    ) {
+        return;
+    }
+    let url = std::env::var("BEICHEN_UPDATE_CHECK_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://beichen.uhce.top/versions.json".to_string());
+
+    #[derive(serde::Deserialize)]
+    struct RemoteVer {
+        version: String,
+        #[serde(default)]
+        url: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        modules: std::collections::HashMap<String, RemoteVer>,
+    }
+    fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+        let core = raw.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+        ))
+    }
+
+    tokio::spawn(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .user_agent("BeichenProxy-UpdateCheck")
+            .build()
+        else {
+            return;
+        };
+        let current = env!("CARGO_PKG_VERSION");
+        let modules = [
+            "beichen-proxy",
+            "beichen-via",
+            "beichen-geyser",
+            "beichen-auth",
+            "beichen-bans",
+        ];
+        loop {
+            if let Ok(resp) = client.get(&url).send().await
+                && resp.status().is_success()
+                && let Ok(manifest) = resp.json::<Manifest>().await
+            {
+                for name in modules {
+                    if let Some(remote) = manifest.modules.get(name)
+                        && let (Some(cur), Some(lat)) =
+                            (parse_semver(current), parse_semver(&remote.version))
+                        && lat > cur
+                    {
+                        tracing::info!(
+                            "[{name}] There is a newer version available: {} (current: {current}) — {}",
+                            remote.version,
+                            remote.url
+                        );
+                    }
+                }
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(21_600)) => {}
+            }
+        }
+    });
 }
 
 const MOJANG_EULA_URL: &str = "https://aka.ms/MinecraftEULA";

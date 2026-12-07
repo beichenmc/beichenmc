@@ -226,3 +226,74 @@ mod clamp_health_tests {
         assert_eq!(clamp_health(f32::NAN, 16.0), 16.0, "a NaN value lands on the cap, never NaN");
     }
 }
+
+#[cfg(test)]
+mod component_patch_removal_tests {
+    use super::{effective_death_protection, has_blocks_attacks, stack_attribute_modifiers};
+    use mc_data::item::Item;
+    use mc_protocol::item::{DataComponentPatch, ItemStack};
+
+    fn stack_with_removed(item_name: &str, removed_id: i32) -> ItemStack {
+        let mut patch = DataComponentPatch::EMPTY;
+        patch.removed_mut().push(removed_id);
+        ItemStack {
+            item: Item::from_name(item_name).expect(item_name),
+            count: 1,
+            patch,
+        }
+    }
+
+    #[test]
+    fn removed_death_protection_suppresses_totem_default() {
+        let removed = stack_with_removed(
+            "minecraft:totem_of_undying",
+            mc_data::components::DEATH_PROTECTION,
+        );
+        assert!(effective_death_protection(&removed).is_none());
+    }
+
+    #[test]
+    fn removed_attribute_modifiers_suppresses_weapon_default() {
+        let removed = stack_with_removed(
+            "minecraft:diamond_sword",
+            mc_data::components::ATTRIBUTE_MODIFIERS,
+        );
+        assert!(stack_attribute_modifiers(&removed).is_empty());
+    }
+
+    #[test]
+    fn removed_blocks_attacks_suppresses_shield_default() {
+        let removed = stack_with_removed(
+            "minecraft:shield",
+            mc_data::components::BLOCKS_ATTACKS,
+        );
+        assert!(!has_blocks_attacks(&removed));
+    }
+
+    #[test]
+    fn removed_weapon_and_blocks_attacks_omitted_from_weapon_components() {
+        let reg = mc_rules::enchant::registry();
+        let axe = stack_with_removed("minecraft:iron_axe", mc_data::components::WEAPON);
+        let comps = crate::combat::weapon_components(reg, &axe);
+        assert!(!comps.contains_key("minecraft:weapon"));
+
+        let shield = stack_with_removed("minecraft:shield", mc_data::components::BLOCKS_ATTACKS);
+        let comps = crate::combat::weapon_components(reg, &shield);
+        assert!(!comps.contains_key("minecraft:blocks_attacks"));
+    }
+
+    #[test]
+    fn removed_piercing_and_kinetic_weapon_suppress_spear_defaults() {
+        let no_pierce = stack_with_removed(
+            "minecraft:iron_spear",
+            mc_data::components::PIERCING_WEAPON,
+        );
+        assert!(!crate::spear::is_piercing_weapon(&no_pierce));
+
+        let no_kinetic = stack_with_removed(
+            "minecraft:iron_spear",
+            mc_data::components::KINETIC_WEAPON,
+        );
+        assert!(!crate::spear::is_kinetic_weapon(&no_kinetic));
+    }
+}

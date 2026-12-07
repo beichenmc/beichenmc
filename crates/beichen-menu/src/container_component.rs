@@ -332,7 +332,7 @@ impl ComponentMut {
                 stack.patch.set_named(name, v);
             }
             None => {
-                stack.patch.remove_named(name);
+                stack.patch.clear_named(name);
             }
         }
     }
@@ -378,6 +378,7 @@ mod tests {
         m.set_item(0, empty_stack());
         m.commit(&mut chest);
         assert!(chest.patch.get_named("container").is_none());
+        assert!(chest.patch.removed().is_empty(), "empty container reverts to default without `!container`");
     }
 
     /// A full bundle (weight 1) refuses growth: `canInsertNewSlots` is false and `addSlotWithItem`

@@ -1,10 +1,12 @@
 //! `ExplorationMapFunction.run` (`ExplorationMapFunction`)
-//! for a trader's trade: `ServerLevel.findNearestMapStructure` from the trader (the loot origin),
+//! for a trader's trade or loot chest: `ServerLevel.findNearestMapStructure` from the loot origin,
 //! `MapItem.create` at the structure, `MapItem.renderBiomePreviewMap` and
 //! `MapItemSavedData.addTargetDecoration`.
 //!
-//! Deviation: the biome preview reads loaded chunks only. An unloaded chunk reads as plains
-//! (`spawning::biome_at`), so a preview over unloaded terrain has no water outline.
+//! The biome preview reads loaded chunks first and falls back to the level's
+//! `ChunkGenerator::uncached_noise_biome` for unloaded chunks (matching vanilla's
+//! `Level.getUncachedNoiseBiome`), so distant treasure/explorer maps immediately show
+//! water stripes and shoreline outlines even before the area is visited.
 
 use mc_data::item::Item;
 use mc_data::math::BlockPos;
@@ -16,12 +18,21 @@ use super::locate;
 use super::render::{packed, same_dimension, Brightness, COLOR_BROWN, COLOR_ORANGE, NONE};
 use beichen_state::level::LevelId;
 
+/// Where an exploration map is being generated, controlling Paper's
+/// `environment.treasure-maps.find-already-discovered` override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplorerMapSource {
+    LootTable,
+    VillagerTrade,
+}
+
 /// The loot origin of one trader (`LootContextParams.ORIGIN`): the server, the trader's
 /// level and position. Answers that trader's explorer-map modifiers.
 pub struct TraderExplorer<'a> {
     pub server: &'a mut beichen_state::ServerState,
     pub level: LevelId,
     pub origin: [f64; 3],
+    pub source: ExplorerMapSource,
 }
 
 impl ExplorerMaps for TraderExplorer<'_> {
@@ -33,6 +44,25 @@ impl ExplorerMaps for TraderExplorer<'_> {
             z: self.origin[2].floor() as i32,
         };
         let decoration: &'static MapDecorationType = decoration::by_name(&spec.decoration)?;
+        let skip_existing = {
+            let pw = &self.server.level_knobs(self.level).paper_world;
+            match self.source {
+                ExplorerMapSource::LootTable => {
+                    match pw.treasure_maps_find_already_discovered_loot_tables {
+                        Some(true) => false,
+                        Some(false) => true,
+                        None => spec.skip_existing,
+                    }
+                }
+                ExplorerMapSource::VillagerTrade => {
+                    if pw.treasure_maps_find_already_discovered_villager_trade {
+                        false
+                    } else {
+                        spec.skip_existing
+                    }
+                }
+            }
+        };
         let located = {
             let level = &self.server.worlds().levels[self.level.0 as usize];
             let generator = level.world.generator.as_ref()?;
@@ -42,7 +72,7 @@ impl ExplorerMaps for TraderExplorer<'_> {
                 from,
                 &spec.destination,
                 spec.search_radius,
-                spec.skip_existing,
+                skip_existing,
             )?
         };
         // `StructureManager.addReference` for every start the search referenced (`ChunkGenerator`).
@@ -96,8 +126,9 @@ fn add_target_decoration(patch: &mut DataComponentPatch, at: BlockPos, ty: &MapD
 }
 
 /// `MapItem.renderBiomePreviewMap` (`MapItem`): the water outline and shore of
-/// the 128×128 area the map shows, from the biomes of `level`.
-fn render_biome_preview(server: &mut beichen_state::ServerState, level: LevelId, map_id: i32) {
+/// the 128×128 area the map shows, from the biomes of `level` (falling back to
+/// `ChunkGenerator::uncached_noise_biome` for unloaded chunks).
+pub fn render_biome_preview(server: &mut beichen_state::ServerState, level: LevelId, map_id: i32) {
     let (scale, center_x, center_z, dimension) = match super::data(server, map_id) {
         Some(d) => (1i32 << d.scale, d.x_center, d.z_center, d.dimension.clone()),
         None => return,
@@ -113,15 +144,39 @@ fn render_biome_preview(server: &mut beichen_state::ServerState, level: LevelId,
     let start_x = center_x / scale - 64;
     let start_z = center_z / scale - 64;
     let mut watery = vec![false; 128 * 128];
-    for row in 0..128 {
-        for column in 0..128 {
-            let pos = BlockPos {
-                x: (start_x + column) * scale,
-                y: sea_level,
-                z: (start_z + row) * scale,
-            };
-            watery[(row * 128 + column) as usize] =
-                server.biome_is(level, pos, "minecraft:water_on_map_outlines");
+    if let Some(watery_biomes) =
+        mc_data::tags::sorted("minecraft:worldgen/biome", "minecraft:water_on_map_outlines")
+    {
+        let world = &server.worlds().levels[level.0 as usize].world;
+        let locator = world.generator.as_ref().map(|g| g.locator());
+        let qy = sea_level >> 2;
+        let mut last_unloaded: Option<(i32, i32, bool)> = None;
+        for row in 0..128 {
+            let wz = (start_z + row) * scale;
+            let qz = wz >> 2;
+            for column in 0..128 {
+                let wx = (start_x + column) * scale;
+                let pos = BlockPos { x: wx, y: sea_level, z: wz };
+                let is_watery = if let Some(biome) = world.biome_at(pos) {
+                    watery_biomes.binary_search(&biome).is_ok()
+                } else if let Some(loc) = locator.as_ref() {
+                    let qx = wx >> 2;
+                    if let Some((lx, lz, lw)) = last_unloaded
+                        && lx == qx
+                        && lz == qz
+                    {
+                        lw
+                    } else {
+                        let biome = loc.uncached_noise_biome(qx, qy, qz);
+                        let lw = watery_biomes.binary_search(&biome).is_ok();
+                        last_unloaded = Some((qx, qz, lw));
+                        lw
+                    }
+                } else {
+                    false
+                };
+                watery[(row * 128 + column) as usize] = is_watery;
+            }
         }
     }
     let watery_at = |x: i32, z: i32| watery[(z * 128 + x) as usize];

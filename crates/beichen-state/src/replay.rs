@@ -7,13 +7,17 @@ use std::sync::{Arc, Mutex};
 
 use beichen_net::config::ReplayServerConfig;
 use beichen_replay::{
-    ArenaChunk, ArenaSection, ArenaSnapshot, BlockDelta, MatchRecorder, ReplayFile, ReplayRegion,
-    SECTION_VOXELS, dimension,
+    ArenaChunk, ArenaSection, ArenaSnapshot, BlockDelta, MatchRecorder, PoseSample, ReplayFile,
+    ReplayRegion, SECTION_VOXELS, coalesce_block_deltas, dimension,
 };
 use beichen_world::snapshot::RegionSnapshot;
+use beichen_world::worldgen_shape::HostShapeUpdater;
 use crossbeam_channel::{Sender, bounded};
+use mc_data::block::BlockState;
 use mc_data::math::ChunkPos;
 use mc_world::section::Section;
+use mc_worldgen::chunkgen::{DecoOrder, GenCache, GenDriver};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::level::LevelId;
@@ -24,15 +28,19 @@ pub const MAX_MOBS_PER_TICK_PVE: usize = 96;
 pub const MAX_MOBS_PER_TICK_MATCH: usize = 48;
 /// Cap mobs sampled per UHC match per 5 Hz tick.
 pub const MAX_MOBS_PER_TICK_UHC: usize = 32;
-/// Hard cap on incrementally captured chunks for a single live-world UHC match.
-pub const MAX_LIVE_CHUNKS: usize = 3_072;
-/// Chunk radius around each alive participant captured incrementally.
-pub const LIVE_CAPTURE_RADIUS: i32 = 3;
+/// Hard cap on incrementally captured chunks for a single live-world UHC match
+/// (v7 bit-packing + buried solid-section collapse + tile streaming make 8k chunks lightweight).
+pub const MAX_LIVE_CHUNKS: usize = 8_192;
+/// Chunk radius around each alive participant captured incrementally (5×5 chunks).
+pub const LIVE_CAPTURE_RADIUS: i32 = 2;
 /// Overworld chunk radius around `(0, 0)` pre-captured at UHC match start.
 pub const MEETUP_PRECAPTURE_RADIUS: i32 = 6;
 pub const UHC_CALM_POSE_STRIDE: u32 = 5;
 pub const UHC_COMBAT_BURST_TICKS: u32 = 100;
 pub const UHC_ENEMY_BURST_DIST_SQ: f64 = 36.0 * 36.0;
+/// Overworld UHC mob proximity radius (16 blocks = 1 chunk) to skip distant cave/surface mobs.
+pub const UHC_MOB_NEAR_OVERWORLD_DIST_SQ: f64 = 16.0 * 16.0;
+/// Nether/End UHC mob proximity radius (28 blocks) so Blaze/Ghast snipes & Bastion mobs stay visible.
 pub const UHC_MOB_NEAR_DIST_SQ: f64 = 28.0 * 28.0;
 pub const UHC_PROJ_NEAR_DIST_SQ: f64 = 48.0 * 48.0;
 pub const KILLER_WINDOW_TICKS: u64 = 200;
@@ -70,6 +78,9 @@ pub struct LiveWorldCapture {
 }
 
 impl LiveWorldCapture {
+    /// Capture resident chunks within `radius` around `(center_cx, center_cz)` and
+    /// return the newly captured `(cx, cz)` coordinates so the caller can register
+    /// them on the level's live `BlockDeltaSink`.
     #[allow(clippy::too_many_arguments)]
     pub fn capture_radius(
         &mut self,
@@ -83,9 +94,10 @@ impl LiveWorldCapture {
         min_cz: i32,
         max_cz: i32,
         rel_tick: u32,
-    ) {
+    ) -> Vec<(i32, i32)> {
+        let mut newly_captured = Vec::new();
         if self.chunks.len() >= MAX_LIVE_CHUNKS {
-            return;
+            return newly_captured;
         }
         let min_y = world.range.min_y;
         let x0 = (center_cx - radius).max(min_cx);
@@ -106,7 +118,7 @@ impl LiveWorldCapture {
                             "live-world 3D replay chunk cap reached; keeping captured chunks"
                         );
                     }
-                    return;
+                    return newly_captured;
                 }
                 let Some(lc) = world.chunks.get(&ChunkPos::new(cx, cz)) else {
                     continue;
@@ -122,8 +134,40 @@ impl LiveWorldCapture {
                         sections: lc.chunk.sections.clone(),
                     },
                 );
+                newly_captured.push((cx, cz));
             }
         }
+        newly_captured
+    }
+
+    /// Capture one specific resident chunk `(cx, cz)` if present and not yet captured.
+    pub fn capture_single(
+        &mut self,
+        world: &beichen_world::state::World,
+        dim: u8,
+        cx: i32,
+        cz: i32,
+        rel_tick: u32,
+    ) -> bool {
+        let key = (dim, cx, cz);
+        if self.chunks.contains_key(&key) || self.chunks.len() >= MAX_LIVE_CHUNKS {
+            return false;
+        }
+        let Some(lc) = world.chunks.get(&ChunkPos::new(cx, cz)) else {
+            return false;
+        };
+        self.chunks.insert(
+            key,
+            CapturedLiveChunk {
+                dim,
+                cx,
+                cz,
+                min_y: world.range.min_y,
+                captured_at_tick: rel_tick,
+                sections: lc.chunk.sections.clone(),
+            },
+        );
+        true
     }
 }
 
@@ -136,6 +180,14 @@ pub enum ArenaBuildSource {
     LiveWorld {
         mc_data_version: u32,
         capture: LiveWorldCapture,
+    },
+    /// Seed-only nuclear mode: no `.bcarena` is stored or uploaded (0 KB!).
+    /// Client/server streams 8×8 chunks on demand from `seeds`, while any
+    /// pre-match edits captured in `pre_match_capture` (e.g. `(0, 0)` water
+    /// fill) are diffed off-thread against `mc-worldgen` into `tick = 0` deltas.
+    SeedOnly {
+        seeds: [i64; 3],
+        pre_match_capture: LiveWorldCapture,
     },
 }
 
@@ -344,16 +396,94 @@ pub fn hex_sha256(sha: &[u8; 32]) -> String {
     s
 }
 
+/// Canonicalize visually-invariant non-waterlogged block states (e.g. leaves
+/// `distance=1..7`, farmland `moisture=0..7`, crop/fire `age`) to their block's
+/// default state so section palettes collapse to a single entry for v7 bit-packing.
+#[inline]
+fn canonicalize_replay_state(raw: u16) -> u16 {
+    let Some(st) = BlockState::from_id(raw) else {
+        return raw;
+    };
+    let blk = st.block();
+    if beichen_world::state::is_replay_visual_invariant_block(blk) && !st.physics().waterlogged {
+        blk.default_state().0
+    } else {
+        raw
+    }
+}
+
+/// If all 4,096 voxels in `vox` are 100% opaque full-cube solid blocks
+/// (`solid_render && can_occlude`), return the dominant (most frequent) block
+/// state ID so untouched buried sections collapse into a 0-index-byte uniform
+/// section. Returns `None` if ANY voxel is air, fluid, transparent, or non-full.
+fn buried_solid_dominant_state(vox: &[u16; SECTION_VOXELS]) -> Option<u16> {
+    let mut counts: FxHashMap<u16, u16> = FxHashMap::default();
+    let mut best_st = 0u16;
+    let mut best_cnt = 0u16;
+    for &raw in vox.iter() {
+        let Some(st) = BlockState::from_id(raw) else {
+            return None;
+        };
+        let phys = st.physics();
+        if !phys.solid_render || !phys.can_occlude || phys.is_air {
+            return None;
+        }
+        let e = counts.entry(raw).or_insert(0);
+        *e += 1;
+        if *e > best_cnt {
+            best_cnt = *e;
+            best_st = raw;
+        }
+    }
+    if best_cnt > 0 { Some(best_st) } else { None }
+}
+
 pub fn build_live_arena(
     mc_data_version: u32,
     capture: &LiveWorldCapture,
     deltas: &[BlockDelta],
 ) -> ArenaSnapshot {
+    build_live_arena_with_poses(mc_data_version, capture, deltas, &[])
+}
+
+pub fn build_live_arena_with_poses(
+    mc_data_version: u32,
+    capture: &LiveWorldCapture,
+    deltas: &[BlockDelta],
+    poses: &[PoseSample],
+) -> ArenaSnapshot {
     let mut deltas_by_chunk: FxHashMap<(u8, i32, i32), Vec<&BlockDelta>> = FxHashMap::default();
+    // Sections near any block delta or player pose MUST keep full voxel detail
+    // (never buried-collapsed) so caving walls, tunnels, and break targets stay
+    // 100% exact.
+    let mut visited_sections: FxHashSet<(u8, i32, i8, i32)> = FxHashSet::default();
     for d in deltas {
-        let key = (d.dim, d.x >> 4, d.z >> 4);
+        let cx = d.x >> 4;
+        let cz = d.z >> 4;
+        let key = (d.dim, cx, cz);
         if capture.chunks.contains_key(&key) {
             deltas_by_chunk.entry(key).or_default().push(d);
+            let sy = ((d.y as i32) >> 4).clamp(i8::MIN as i32, i8::MAX as i32) as i8;
+            for dsy in -1i8..=1 {
+                if let Some(nsy) = sy.checked_add(dsy) {
+                    visited_sections.insert((d.dim, cx, nsy, cz));
+                }
+            }
+        }
+    }
+    for p in poses {
+        let dim = beichen_replay::pose_flags::dim_of(p.flags);
+        let cx = (p.x.floor() as i32) >> 4;
+        let cz = (p.z.floor() as i32) >> 4;
+        let sy = ((p.y.floor() as i32) >> 4).clamp(i8::MIN as i32, i8::MAX as i32) as i8;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for dsy in -1i8..=1 {
+                    if let Some(nsy) = sy.checked_add(dsy) {
+                        visited_sections.insert((dim, cx + dx, nsy, cz + dz));
+                    }
+                }
+            }
         }
     }
 
@@ -410,7 +540,7 @@ pub fn build_live_arena(
                 for z in 0..16 {
                     let yz_off = y_off | (z << 4);
                     for x in 0..16 {
-                        vox[yz_off | x] = sec.get_block(x, y, z).0;
+                        vox[yz_off | x] = canonicalize_replay_state(sec.get_block(x, y, z).0);
                     }
                 }
             }
@@ -430,12 +560,28 @@ pub fn build_live_arena(
 
         let mut sy_keys: Vec<i8> = sec_voxels.keys().copied().collect();
         sy_keys.sort_unstable();
+        let top_sy = sy_keys.last().copied().unwrap_or(i8::MIN);
         let mut out_secs = Vec::with_capacity(sy_keys.len());
         for sy in sy_keys {
-            if let Some(vox) = sec_voxels.get(&sy)
-                && let Some(as_sec) = ArenaSection::from_voxels(sy, vox)
-            {
-                out_secs.push(as_sec);
+            if let Some(vox) = sec_voxels.get(&sy) {
+                // Buried solid-section collapse: if this section is strictly below
+                // the topmost non-air section, was never visited by any player or
+                // block delta (within ±1 chunk/section), AND all 4,096 blocks are
+                // opaque full solids, collapse to a 1-entry uniform section (0 index bytes!).
+                if sy < top_sy
+                    && !visited_sections.contains(&(ch.dim, ch.cx, sy, ch.cz))
+                    && let Some(dom) = buried_solid_dominant_state(vox)
+                {
+                    out_secs.push(ArenaSection {
+                        sy,
+                        palette: vec![dom],
+                        indices: Vec::new(),
+                    });
+                    continue;
+                }
+                if let Some(as_sec) = ArenaSection::from_voxels(sy, vox) {
+                    out_secs.push(as_sec);
+                }
             }
         }
 
@@ -475,36 +621,192 @@ pub fn build_live_arena(
     }
 }
 
+/// Off-thread pre-match diff for seed-only nuclear UHC replays: regenerates only
+/// the chunks captured at tick 0 (`pre_match_modified_chunks` + `(0, 0)` safety
+/// radius) via `mc-worldgen` and emits `tick = 0` `BlockDelta`s for every voxel
+/// that differs from vanilla (e.g. hosta's `(0, 0)` water fill or spawn edits).
+pub fn diff_pre_match_capture_against_seed(
+    seeds: [i64; 3],
+    capture: &LiveWorldCapture,
+) -> Vec<BlockDelta> {
+    if capture.chunks.is_empty() || !mc_worldgen::is_initialized() {
+        return Vec::new();
+    }
+    let mut by_dim: [Vec<&CapturedLiveChunk>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for ch in capture.chunks.values() {
+        let d = dimension::clamp(ch.dim) as usize;
+        if seeds[d] != 0 {
+            by_dim[d].push(ch);
+        }
+    }
+
+    let mut all_diffs: Vec<BlockDelta> = Vec::new();
+    for (dim_idx, chunks) in by_dim.into_iter().enumerate() {
+        if chunks.is_empty() {
+            continue;
+        }
+        let dim = dim_idx as u8;
+        let seed = seeds[dim_idx];
+        let (preset, dim_id, min_y, height) = match dim {
+            dimension::NETHER => ("nether", "minecraft:the_nether", 0i32, 256i32),
+            dimension::END => ("end", "minecraft:the_end", 0i32, 256i32),
+            _ => ("overworld", "minecraft:overworld", -64i32, 384i32),
+        };
+        let cache = Arc::new(GenCache::new_with(seed, false, DecoOrder::ClaimOrWait));
+        let min_sy = min_y >> 4;
+        let sec_count = (height as usize) / 16;
+
+        let per_chunk: Vec<Vec<BlockDelta>> = chunks
+            .into_par_iter()
+            .map_init(
+                || {
+                    let mut drv = GenDriver::new(cache.clone(), preset, None, min_y, height);
+                    drv.set_shape_updater(Some(Arc::new(HostShapeUpdater::new(dim_id, seed))));
+                    drv
+                },
+                |driver, actual| {
+                    let pos = ChunkPos::new(actual.cx, actual.cz);
+                    let Ok((diffs, _)) = driver.generate_with(pos, |proto, _, _| {
+                        let mut out = Vec::new();
+                        let actual_min_sy = actual.min_y >> 4;
+                        for i in 0..sec_count {
+                            let sy = min_sy + i as i32;
+                            let v_states = proto.sections.section(i);
+                            let a_idx = sy - actual_min_sy;
+                            let a_sec = if a_idx >= 0 && (a_idx as usize) < actual.sections.len() {
+                                actual.sections[a_idx as usize].as_deref()
+                            } else {
+                                None
+                            };
+                            let v_empty = v_states.iter().all(|&s| s == 0);
+                            let a_empty = a_sec.is_none_or(|s| s.has_only_air());
+                            if v_empty && a_empty {
+                                continue;
+                            }
+                            let base_x = actual.cx * 16;
+                            let base_y = sy * 16;
+                            let base_z = actual.cz * 16;
+                            for ly in 0..16usize {
+                                let wy = (base_y + ly as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                                let y_off = ly << 8;
+                                for lz in 0..16usize {
+                                    let wz = base_z + lz as i32;
+                                    let yz_off = y_off | (lz << 4);
+                                    for lx in 0..16usize {
+                                        let v_raw = v_states[yz_off | lx];
+                                        let a_raw = a_sec
+                                            .map(|s| s.get_block(lx, ly, lz).0)
+                                            .unwrap_or(0);
+                                        if v_raw == a_raw {
+                                            continue;
+                                        }
+                                        let v_can = canonicalize_replay_state(v_raw);
+                                        let a_can = canonicalize_replay_state(a_raw);
+                                        if v_can != a_can {
+                                            out.push(BlockDelta {
+                                                tick: 0,
+                                                dim,
+                                                x: base_x + lx as i32,
+                                                y: wy,
+                                                z: wz,
+                                                old_state: v_can,
+                                                new_state: a_can,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    }) else {
+                        return Vec::new();
+                    };
+                    diffs
+                },
+            )
+            .collect();
+
+        for mut chunk_diffs in per_chunk {
+            all_diffs.append(&mut chunk_diffs);
+        }
+    }
+    all_diffs.sort_unstable_by_key(|d| (d.dim, d.x, d.y, d.z));
+    all_diffs
+}
+
 pub fn write_and_upload_run(
     mut job: WriteRunJob,
     arena_cache: &mut FxHashMap<u64, ([u8; 32], Vec<u8>)>,
     uploaded_arenas: &mut FxHashSet<(String, [u8; 32])>,
     last_written: &Arc<Mutex<Option<PathBuf>>>,
 ) -> anyhow::Result<()> {
-    let (arena_sha, arena_gz, chunk_count) = match job.arena_source {
-        ArenaBuildSource::Snapshot { snapshot_id, snapshot } => match arena_cache.get(&snapshot_id) {
-            Some((sha, gz)) => (*sha, gz.clone(), snapshot.chunks.len()),
-            None => {
-                let arena = snapshot.to_replay_arena();
-                let count = arena.chunks.len();
-                let sha = arena.sha256();
-                let gz = arena.encode_gzip()?;
-                if arena_cache.len() >= 128 {
-                    arena_cache.clear();
+    // Coalesce same-tick A->B->C block cascades and drop A->B->A transient no-ops
+    // off-thread before arena rewind and gzip compression.
+    job.replay.deltas = coalesce_block_deltas(std::mem::take(&mut job.replay.deltas));
+
+    let arena_bundle: Option<([u8; 32], Vec<u8>, usize)> = match job.arena_source {
+        ArenaBuildSource::Snapshot { snapshot_id, snapshot } => {
+            let (sha, gz, count) = match arena_cache.get(&snapshot_id) {
+                Some((sha, gz)) => (*sha, gz.clone(), snapshot.chunks.len()),
+                None => {
+                    let arena = snapshot.to_replay_arena();
+                    let count = arena.chunks.len();
+                    let sha = arena.sha256();
+                    let gz = arena.encode_gzip()?;
+                    if arena_cache.len() >= 128 {
+                        arena_cache.clear();
+                    }
+                    arena_cache.insert(snapshot_id, (sha, gz.clone()));
+                    (sha, gz, count)
                 }
-                arena_cache.insert(snapshot_id, (sha, gz.clone()));
-                (sha, gz, count)
-            }
-        },
+            };
+            Some((sha, gz, count))
+        }
         ArenaBuildSource::LiveWorld { mc_data_version, capture } => {
-            let arena = build_live_arena(mc_data_version, &capture, &job.replay.deltas);
+            let arena = build_live_arena_with_poses(
+                mc_data_version,
+                &capture,
+                &job.replay.deltas,
+                &job.replay.poses,
+            );
             let count = arena.chunks.len();
             let sha = arena.sha256();
             let gz = arena.encode_gzip()?;
-            (sha, gz, count)
+            Some((sha, gz, count))
+        }
+        ArenaBuildSource::SeedOnly { seeds, pre_match_capture } => {
+            let t0 = std::time::Instant::now();
+            let pre_chunks = pre_match_capture.chunks.len();
+            let mut tick0_diffs = diff_pre_match_capture_against_seed(seeds, &pre_match_capture);
+            let tick0_count = tick0_diffs.len();
+            if !tick0_diffs.is_empty() {
+                let mut match_deltas = std::mem::take(&mut job.replay.deltas);
+                let budget = beichen_replay::MAX_DELTAS.saturating_sub(match_deltas.len());
+                if tick0_diffs.len() > budget {
+                    tracing::warn!(
+                        tick0_diffs = tick0_diffs.len(),
+                        budget,
+                        "truncating tick-0 pre-match diffs to MAX_DELTAS budget"
+                    );
+                    tick0_diffs.truncate(budget);
+                }
+                tick0_diffs.append(&mut match_deltas);
+                job.replay.deltas = coalesce_block_deltas(tick0_diffs);
+            }
+            tracing::info!(
+                pre_chunks,
+                tick0_diffs = tick0_count,
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "seed-only 3D replay pre-match tick-0 diff complete (0 KB .bcarena)"
+            );
+            None
         }
     };
 
+    let (arena_sha, arena_bytes, chunk_count) = match &arena_bundle {
+        Some((sha, gz, count)) => (*sha, gz.len(), *count),
+        None => ([0u8; 32], 0usize, 0usize),
+    };
     job.replay.header.arena_sha256 = arena_sha;
     let hex = hex_sha256(&arena_sha);
     let mode = job.replay.header.mode.clone();
@@ -512,12 +814,14 @@ pub fn write_and_upload_run(
     let arenas_dir = job.out_dir.join("arenas");
     let runs_subdir = sanitize_mode_slug(&mode).unwrap_or("pve");
     let runs_dir = job.out_dir.join(runs_subdir);
-    std::fs::create_dir_all(&arenas_dir)?;
     std::fs::create_dir_all(&runs_dir)?;
 
-    let arena_path = arenas_dir.join(format!("{hex}.bcarena"));
-    if !arena_path.exists() {
-        std::fs::write(&arena_path, &arena_gz)?;
+    if let Some((_, ref arena_gz, _)) = arena_bundle {
+        std::fs::create_dir_all(&arenas_dir)?;
+        let arena_path = arenas_dir.join(format!("{hex}.bcarena"));
+        if !arena_path.exists() {
+            std::fs::write(&arena_path, arena_gz)?;
+        }
     }
 
     let safe_id = sanitize_run_id(&job.replay.header.round_id);
@@ -529,7 +833,7 @@ pub fn write_and_upload_run(
         mode = %mode,
         run_id = %safe_id,
         replay_bytes = replay_gz.len(),
-        arena_bytes = arena_gz.len(),
+        arena_bytes,
         arena_chunks = chunk_count,
         arena_sha = %&hex[..12],
         players = job.replay.header.roster.len(),
@@ -548,33 +852,35 @@ pub fn write_and_upload_run(
     if let (Some(raw_base), Some(uploader)) = (job.upload_url.as_deref(), job.uploader.as_deref()) {
         let base = effective_upload_base(raw_base, &mode);
         let secret = job.upload_secret.as_deref().unwrap_or("");
-        let cache_key = (base.clone(), arena_sha);
         let arena_timeout = if mode == "uhc" { 60 } else { 30 };
         let run_timeout = if mode == "uhc" { 45 } else { 20 };
 
-        if !uploaded_arenas.contains(&cache_key) {
-            let arena_url = format!("{base}/arena/{hex}");
-            if uploader.head_exists(&arena_url, secret, 8) {
-                uploaded_arenas.insert(cache_key);
-            } else {
-                match uploader.post_bytes(&arena_url, secret, arena_timeout, arena_gz) {
-                    Ok(status) if (200..300).contains(&status) => {
-                        if uploaded_arenas.len() >= 512 {
-                            uploaded_arenas.clear();
+        if let Some((_, arena_gz, _)) = arena_bundle {
+            let cache_key = (base.clone(), arena_sha);
+            if !uploaded_arenas.contains(&cache_key) {
+                let arena_url = format!("{base}/arena/{hex}");
+                if uploader.head_exists(&arena_url, secret, 8) {
+                    uploaded_arenas.insert(cache_key);
+                } else {
+                    match uploader.post_bytes(&arena_url, secret, arena_timeout, arena_gz) {
+                        Ok(status) if (200..300).contains(&status) => {
+                            if uploaded_arenas.len() >= 512 {
+                                uploaded_arenas.clear();
+                            }
+                            uploaded_arenas.insert(cache_key);
+                            tracing::info!(mode = %mode, arena_sha = %&hex[..12], "uploaded .bcarena to replay server");
                         }
-                        uploaded_arenas.insert(cache_key);
-                        tracing::info!(mode = %mode, arena_sha = %&hex[..12], "uploaded .bcarena to replay server");
-                    }
-                    Ok(status) => {
-                        tracing::warn!(
-                            mode = %mode,
-                            status,
-                            arena_sha = %&hex[..12],
-                            "failed to upload .bcarena to replay server"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(mode = %mode, error = %err, "error uploading .bcarena to replay server");
+                        Ok(status) => {
+                            tracing::warn!(
+                                mode = %mode,
+                                status,
+                                arena_sha = %&hex[..12],
+                                "failed to upload .bcarena to replay server"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(mode = %mode, error = %err, "error uploading .bcarena to replay server");
+                        }
                     }
                 }
             }
@@ -698,5 +1004,10 @@ mod delete_tests {
         })
         .expect("delete missing is idempotent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_capture_radius_is_two_chunks() {
+        assert_eq!(LIVE_CAPTURE_RADIUS, 2);
     }
 }

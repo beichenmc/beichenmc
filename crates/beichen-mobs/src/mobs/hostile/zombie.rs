@@ -94,10 +94,13 @@ pub fn register_goals(name: &str, mob: &mut MobData) {
             );
             targets.add_goal(
                 3,
-                Box::new(NearestAttackableTargetGoal::new(
-                    TargetKind::TypeId(type_id("minecraft:villager")),
-                    false,
-                )),
+                Box::new(
+                    NearestAttackableTargetGoal::new(
+                        TargetKind::TypeId(type_id("minecraft:villager")),
+                        false,
+                    )
+                    .with_zombie_villager_lag_gate(),
+                ),
             );
             targets.add_goal(
                 3,
@@ -151,10 +154,13 @@ pub fn register_goals(name: &str, mob: &mut MobData) {
             );
             targets.add_goal(
                 3,
-                Box::new(NearestAttackableTargetGoal::new(
-                    TargetKind::TypeId(type_id("minecraft:villager")),
-                    false,
-                )),
+                Box::new(
+                    NearestAttackableTargetGoal::new(
+                        TargetKind::TypeId(type_id("minecraft:villager")),
+                        false,
+                    )
+                    .with_zombie_villager_lag_gate(),
+                ),
             );
             targets.add_goal(
                 3,

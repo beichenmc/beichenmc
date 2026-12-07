@@ -894,6 +894,7 @@ fn before_destroying_block(server: &mut impl LevelAccess, kind: FluidKind, pos: 
 fn spread_to(
     server: &mut impl LevelAccess,
     kind: FluidKind,
+    from_pos: BlockPos,
     pos: BlockPos,
     state: BlockState,
     dir: u8,
@@ -901,6 +902,14 @@ fn spread_to(
     falling: bool,
     source: bool,
 ) {
+    let fluid_name = if kind.is_lava() {
+        "minecraft:lava"
+    } else {
+        "minecraft:water"
+    };
+    if !server.block_from_to_allowed(from_pos, pos, fluid_name) {
+        return;
+    }
     // `LavaFluid.spreadTo` DOWN override: flowing lava spreading down into
     // water → stone (+ fizz), no fluid write.
     if dir == DOWN && kind.is_lava() && cell_at(server, pos).is_some_and(|c| c.kind.is_water()) {
@@ -989,7 +998,7 @@ fn spread(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: 
             if can_be_replaced_with(server, below_pos, below_state, below_cell.as_ref(), new_kind, DOWN)
                 && can_hold_specific_fluid(below_state, new_kind)
             {
-                spread_to(server, kind, below_pos, below_state, DOWN, amount, falling, source);
+                spread_to(server, kind, pos, below_pos, below_state, DOWN, amount, falling, source);
                 // `sourceNeighborCount >= 3` fast path: spread sideways too.
                 if source_neighbor_count(server, pos, kind) >= 3 {
                     spread_to_sides(server, kind, pos, state, cell);
@@ -1016,7 +1025,7 @@ fn spread_to_sides(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos
     for (face, amount, falling, source) in spreads {
         let np = step(pos, face);
         let nstate = server.get_block(np);
-        spread_to(server, kind, np, nstate, face, amount, falling, source);
+        spread_to(server, kind, pos, np, nstate, face, amount, falling, source);
     }
 }
 
@@ -1461,7 +1470,9 @@ pub fn random_tick(server: &mut impl LevelAccess, pos: BlockPos, kind: FluidKind
             }
             let st = server.get_block(test);
             if st.is_air() {
-                if has_flammable_neighbours(server, test) {
+                if has_flammable_neighbours(server, test)
+                    && server.block_spread_allowed(pos, test, "minecraft:lava")
+                {
                     let fire = crate::fire::state_for_position(server, test);
                     server.set_block(test, fire, flags::UPDATE_ALL);
                     return;
@@ -1483,6 +1494,7 @@ pub fn random_tick(server: &mut impl LevelAccess, pos: BlockPos, kind: FluidKind
             if server.get_block(above).is_air()
                 && is_flammable(server, test)
                 && is_loaded(server, above)
+                && server.block_spread_allowed(pos, above, "minecraft:lava")
             {
                 let fire = crate::fire::state_for_position(server, above);
                 server.set_block(above, fire, flags::UPDATE_ALL);

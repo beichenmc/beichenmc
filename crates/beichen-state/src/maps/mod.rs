@@ -152,7 +152,7 @@ impl MapSource for ServerMaps<'_> {
             Some(DataComponent::MapPostProcessing(post)) => *post,
             _ => return,
         };
-        stack.patch.remove(mc_data::components::MAP_POST_PROCESSING);
+        stack.patch.clear(mc_data::components::MAP_POST_PROCESSING);
         let old = match stack.patch.get(mc_data::components::MAP_ID) {
             Some(DataComponent::MapId(id)) => *id,
             _ => return,

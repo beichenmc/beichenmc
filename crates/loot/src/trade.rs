@@ -422,7 +422,7 @@ impl TradeRegistry {
             Some(DataComponent::Int(v)) => *v,
             _ => 0,
         };
-        result.patch.remove(mc_data::components::ADDITIONAL_TRADE_COST);
+        result.patch.clear(mc_data::components::ADDITIONAL_TRADE_COST);
         if let Some(tag_names) = &trade.double_trade_price {
             let enchants = result.patch.get(mc_data::components::STORED_ENCHANTMENTS);
             if let Some(DataComponent::Enchantments(list)) = enchants

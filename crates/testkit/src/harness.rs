@@ -198,6 +198,78 @@ impl TestServer {
         Self::boot_seeded(profile, repo_profiles_dir(), seed)
     }
 
+    /// Boot `profile` with an explicit pre-staged `plugins_dir` (e.g. a
+    /// simulation stack of compiled `.wasm` / `.cwasm` plugins + `*.toml`
+    /// manifests) and explicit RNG seed.
+    pub fn with_profile_plugins_dir(
+        profile: &str,
+        plugins_dir: impl Into<PathBuf>,
+        seed: u64,
+    ) -> anyhow::Result<Self> {
+        let dir = stage_world()?;
+        Self::boot_inner(
+            profile,
+            repo_profiles_dir(),
+            dir.path().to_path_buf(),
+            Some(dir),
+            seed,
+            false,
+            Some(plugins_dir.into()),
+            ResourcePackConfig::default(),
+        )
+    }
+
+    /// Boot `profile` over a caller-owned world directory AND explicit
+    /// `plugins_dir` (neither is deleted on drop, so reboot/persistence tests
+    /// can cleanly stop Server #1 and boot Server #2 over the exact same files).
+    pub fn with_profile_over_world_plugins(
+        profile: &str,
+        world: impl Into<PathBuf>,
+        plugins_dir: impl Into<PathBuf>,
+        seed: u64,
+    ) -> anyhow::Result<Self> {
+        Self::with_profile_dir_over_world_plugins(
+            profile,
+            repo_profiles_dir(),
+            world,
+            plugins_dir,
+            seed,
+        )
+    }
+
+    /// Like [`Self::with_profile_over_world_plugins`], resolving `profile` from
+    /// an explicit directory (e.g. an external profile bundle).
+    pub fn with_profile_dir_over_world_plugins(
+        profile: &str,
+        profile_dir: impl Into<PathBuf>,
+        world: impl Into<PathBuf>,
+        plugins_dir: impl Into<PathBuf>,
+        seed: u64,
+    ) -> anyhow::Result<Self> {
+        Self::boot_inner(
+            profile,
+            profile_dir.into(),
+            world.into(),
+            None,
+            seed,
+            false,
+            Some(plugins_dir.into()),
+            ResourcePackConfig::default(),
+        )
+    }
+
+    /// Cleanly stop this server using the production shutdown path:
+    /// runs plugin `on_disable` / mode `on_shutdown`, saves players and worlds,
+    /// closes every level's region I/O pool, and drains queued `fswriter` writes.
+    pub fn clean_shutdown(mut self) {
+        beichen_server::tick::save_on_stop(&mut self.server);
+        for l in self.server.worlds.levels.drain(..) {
+            l.world.io.shutdown();
+        }
+        beichen_world::fswriter::drain();
+        // `Drop` then cancels the network runtime cleanly.
+    }
+
     /// Boot with `profile` over an **empty** world directory (no region
     /// data): `[world] source = "generate"` profiles generate their terrain
     /// on demand (the W9 acceptance path).
@@ -242,6 +314,7 @@ impl TestServer {
             Some(dir),
             seed,
             false,
+            None,
             ResourcePackConfig::default(),
         )
     }
@@ -253,14 +326,14 @@ impl TestServer {
         dir: Option<TempWorld>,
         rng_seed: u64,
     ) -> anyhow::Result<Self> {
-        Self::boot_inner(profile, profiles_dir, addr_path, dir, rng_seed, true, ResourcePackConfig::default())
+        Self::boot_inner(profile, profiles_dir, addr_path, dir, rng_seed, true, None, ResourcePackConfig::default())
     }
 
     /// Boot the named profile with a `server.properties` resource-pack config
     /// (`ServerResourcePackConfigurationTask` / the play-phase decline check read it at boot).
     pub fn with_profile_resource_pack(profile: &str, pack: ResourcePackConfig) -> anyhow::Result<Self> {
         let dir = stage_world()?;
-        Self::boot_inner(profile, repo_profiles_dir(), dir.path().to_path_buf(), Some(dir), TEST_RNG_SEED, true, pack)
+        Self::boot_inner(profile, repo_profiles_dir(), dir.path().to_path_buf(), Some(dir), TEST_RNG_SEED, true, None, pack)
     }
 
     fn boot_inner(
@@ -270,6 +343,7 @@ impl TestServer {
         dir: Option<TempWorld>,
         rng_seed: u64,
         stage_guests: bool,
+        explicit_plugins_dir: Option<PathBuf>,
         resource_pack: ResourcePackConfig,
     ) -> anyhow::Result<Self> {
         // A reboot over a world dir must see every write the previous session queued on the fs-writer
@@ -290,8 +364,10 @@ impl TestServer {
         } else {
             Vec::new()
         };
-        let guest_permit = (!guests.is_empty()).then(GuestPermit::acquire);
-        if !guests.is_empty() {
+        let guest_permit = (!guests.is_empty() || explicit_plugins_dir.is_some()).then(GuestPermit::acquire);
+        if let Some(pdir) = explicit_plugins_dir {
+            config.plugins_dir = Some(pdir);
+        } else if !guests.is_empty() {
             let dest = addr_path.join("plugins");
             for name in &guests {
                 stage_plugin(&dest, name, &addr_path)?;
@@ -1117,6 +1193,18 @@ impl TestServer {
 /// Copy the default test world (`oracle-copy`) into a fresh temp dir.
 fn stage_world() -> anyhow::Result<TempWorld> {
     copy_world(&source_world())
+}
+
+/// Public helper for reboot/persistence suites that own a [`TempWorld`] across
+/// multiple sequential [`TestServer`] boots.
+pub fn stage_world_copy() -> anyhow::Result<TempWorld> {
+    stage_world()
+}
+
+/// Create an empty temporary world directory (no pre-existing region files),
+/// suitable for void / schematic-bootstrapped profiles.
+pub fn stage_empty_world() -> anyhow::Result<TempWorld> {
+    TempWorld::empty()
 }
 
 /// The workspace root (the crate is `crates/testkit`).

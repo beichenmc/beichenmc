@@ -1044,20 +1044,51 @@ mod tests {
     }
 
     #[test]
-    fn busy_lane_waits_for_its_chunk() {
+    fn occupied_multi_lane_pipelines_up_to_fair_per_lane_cap() {
         let sel = Selection { level: LevelId::OVERWORLD, shape: Shape::Square, center_x: 0.0, center_z: 0.0, radius: 300 };
         let mut task = Task::new(sel, String::new(), 8, 2, 0, Duration::ZERO);
-        let a = task.next_pos(false).expect("lane 0 issues");
-        task.in_flight.push(a);
-        let b = task.next_pos(false).expect("lane 1 issues");
-        task.in_flight.push(b);
-        // Both lanes hold a chunk in flight: nothing issues and the walk is not finished.
+        assert_eq!(task.occupied_lane_cap(), 4);
+        let mut lane0 = Vec::new();
+        let mut lane1 = Vec::new();
+        for _ in 0..8 {
+            let pos = task.next_pos(false).expect("occupied multi-lane fills window evenly");
+            if lane_of(&task, pos) == 0 {
+                lane0.push(pos);
+            } else {
+                lane1.push(pos);
+            }
+            task.in_flight.push(pos);
+        }
+        assert_eq!(lane0.len(), 4, "lane 0 pipelines up to its fair share");
+        assert_eq!(lane1.len(), 4, "lane 1 pipelines up to its fair share");
+        // Both lanes hit their per-lane cap (4): nothing issues and the walk is not finished.
         assert!(task.next_pos(false).is_none());
         assert!(!task.walk_done());
-        // Lane 0 frees when its chunk completes; its next chunk is not `b`, which lane 1 owns.
-        task.in_flight.retain(|p| *p != a);
-        let c = task.next_pos(false).expect("lane 0 issues again");
-        assert_ne!(c, b);
+        // Completing one chunk in lane 0 frees a slot in lane 0 immediately.
+        let done = lane0[0];
+        task.in_flight.retain(|p| *p != done);
+        let next = task.next_pos(false).expect("lane 0 issues again once below cap");
+        assert_eq!(lane_of(&task, next), 0);
+        assert!(!lane1.contains(&next));
+    }
+
+    #[test]
+    fn fast_mode_exit_keeps_multi_lane_pipelined_after_draining_to_occupied_cap() {
+        let sel = Selection { level: LevelId::OVERWORLD, shape: Shape::Square, center_x: 0.0, center_z: 0.0, radius: 300 };
+        let mut task = Task::new(sel, String::new(), 32, 1, 0, Duration::ZERO);
+        task.expand_lanes(2);
+        assert_eq!(task.occupied_lane_cap(), 16);
+        let mut issued = 0;
+        while let Some(pos) = task.next_pos(false) {
+            task.in_flight.push(pos);
+            issued += 1;
+            if issued >= 32 {
+                break;
+            }
+        }
+        assert_eq!(issued, 32, "a fast-expanded 2-lane task must not stall at 2 chunks in occupied mode");
+        assert_eq!(task.lane_in_flight(0), 16);
+        assert_eq!(task.lane_in_flight(1), 16);
     }
 
     #[test]
@@ -1081,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_frontiers_pipeline_and_exit_waits_for_every_outstanding_chunk() {
+    fn fast_frontiers_pipeline_and_exit_waits_for_lane_to_drain_below_occupied_cap() {
         let sel = Selection { level: LevelId::OVERWORLD, shape: Shape::Square, center_x: 0.0, center_z: 0.0, radius: 300 };
         let mut task = Task::new(sel, String::new(), 128, 4, 0, Duration::ZERO);
         let mut issued = vec![Vec::new(); 4];
@@ -1092,10 +1123,13 @@ mod tests {
             task.in_flight.push(pos);
         }
         assert!(issued.iter().all(|lane| lane.len() == per_lane), "the full window spans all workers");
-        assert!(task.next_pos(false).is_none(), "occupied mode waits for the fast frontiers");
+        assert!(task.next_pos(false).is_none(), "occupied mode waits while every lane exceeds its occupied cap");
         let lane = &issued[0];
+        let cap = task.occupied_lane_cap();
+        // Draining just one chunk still leaves `per_lane - 1 >= cap` in flight.
         task.in_flight.retain(|pos| *pos != *lane.last().unwrap());
-        assert!(task.next_pos(false).is_none(), "last completion does not hide earlier pending replay");
+        assert!(task.next_pos(false).is_none(), "lane still above occupied cap ({cap})");
+        // Draining the lane completely resumes tick-safe operation on lane 0.
         task.in_flight.retain(|pos| !lane.contains(pos));
         let next = task.next_pos(false).expect("the drained lane resumes tick-safe operation");
         assert_eq!(lane_of(&task, next), 0);

@@ -3824,6 +3824,58 @@ impl GameHooks for PluginGame {
         allow
     }
 
+    fn block_piston_allowed(
+        &mut self,
+        world_key: &str,
+        piston: BlockPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[BlockPos],
+        moved_to: &[BlockPos],
+        destroyed: &[BlockPos],
+    ) -> bool {
+        if let Some(g) = self.inner.as_mut()
+            && !g.block_piston_allowed(
+                world_key,
+                piston,
+                direction,
+                extending,
+                moved_from,
+                moved_to,
+                destroyed,
+            )
+        {
+            return false;
+        }
+        self.plugins.block_piston_allowed(
+            world_key,
+            piston,
+            direction,
+            extending,
+            moved_from,
+            moved_to,
+            destroyed,
+        )
+    }
+
+    fn block_from_to_allowed(&mut self, world_key: &str, from: BlockPos, to: BlockPos, fluid: &str) -> bool {
+        if let Some(g) = self.inner.as_mut()
+            && !g.block_from_to_allowed(world_key, from, to, fluid)
+        {
+            return false;
+        }
+        self.plugins.block_from_to_allowed(world_key, from, to, fluid)
+    }
+
+    fn block_spread_allowed(&mut self, world_key: &str, source: BlockPos, target: BlockPos, block: &str) -> bool {
+        if let Some(g) = self.inner.as_mut()
+            && !g.block_spread_allowed(world_key, source, target, block)
+        {
+            return false;
+        }
+        self.plugins.block_spread_allowed(world_key, source, target, block)
+    }
+
     /// `hopper_pickup_allowed` (`InventoryPickupItemEvent`) — forwarded here.
     /// The guest half is dispatched from the call site that holds the
     /// `Server` ([`dispatch_hopper_pickup_to_guests`], R79).
@@ -3992,6 +4044,18 @@ impl GameHooks for PluginGame {
             }
         }
         allow
+    }
+
+    fn plugin_admin(
+        &mut self,
+        host: &mut dyn HostOps,
+        op: beichen_state::hooks::PluginAdminOp,
+    ) -> Result<String, String> {
+        self.plugins.admin(host, op)
+    }
+
+    fn loaded_plugin_versions(&self) -> Vec<(String, String)> {
+        self.plugins.loaded_plugin_versions()
     }
 }
 

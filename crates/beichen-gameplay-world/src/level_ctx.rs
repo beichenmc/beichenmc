@@ -142,6 +142,15 @@ impl LevelAccess for LevelCtx<'_> {
     fn dimension_spec(&self) -> beichen_world::dimension::DimensionSpec {
         self.level.spec
     }
+    fn grass_spread_rate(&self) -> i32 {
+        self.sim.knobs.paper_world.tick_rates.grass_spread
+    }
+    fn dry_farmland_rate(&self) -> i32 {
+        self.sim.knobs.paper_world.tick_rates.dry_farmland
+    }
+    fn wet_farmland_rate(&self) -> i32 {
+        self.sim.knobs.paper_world.tick_rates.wet_farmland
+    }
     fn min_y(&self) -> i32 {
         self.level.spec.min_y
     }
@@ -591,6 +600,66 @@ impl LevelAccess for LevelCtx<'_> {
         let allow = g
             .as_mut()
             .map(|g| g.portal_create_allowed_in(level, pos, reason))
+            .unwrap_or(true);
+        *self.game = g;
+        allow
+    }
+
+    fn block_piston_allowed(
+        &mut self,
+        piston: BlockPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[BlockPos],
+        moved_to: &[BlockPos],
+        destroyed: &[BlockPos],
+    ) -> bool {
+        if self.game.is_none() {
+            return true;
+        }
+        let world_key = self.level.dimension_name.clone();
+        let mut g = self.game.take();
+        let allow = g
+            .as_mut()
+            .map(|g| {
+                g.block_piston_allowed(
+                    &world_key,
+                    piston,
+                    direction,
+                    extending,
+                    moved_from,
+                    moved_to,
+                    destroyed,
+                )
+            })
+            .unwrap_or(true);
+        *self.game = g;
+        allow
+    }
+
+    fn block_from_to_allowed(&mut self, from: BlockPos, to: BlockPos, fluid: &str) -> bool {
+        if self.game.is_none() {
+            return true;
+        }
+        let world_key = self.level.dimension_name.clone();
+        let mut g = self.game.take();
+        let allow = g
+            .as_mut()
+            .map(|g| g.block_from_to_allowed(&world_key, from, to, fluid))
+            .unwrap_or(true);
+        *self.game = g;
+        allow
+    }
+
+    fn block_spread_allowed(&mut self, source: BlockPos, target: BlockPos, block: &str) -> bool {
+        if self.game.is_none() {
+            return true;
+        }
+        let world_key = self.level.dimension_name.clone();
+        let mut g = self.game.take();
+        let allow = g
+            .as_mut()
+            .map(|g| g.block_spread_allowed(&world_key, source, target, block))
             .unwrap_or(true);
         *self.game = g;
         allow

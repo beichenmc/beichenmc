@@ -52,9 +52,32 @@ pub fn translate_particle_split(
         .unwrap_or("minecraft:cloud");
     let src_short = src_name.strip_prefix("minecraft:").unwrap_or(src_name);
 
-    let dst_id = maps
-        .map_registry(RegistryKind::ParticleType, src, dst, src_id)
-        .unwrap_or(0);
+    let poplar_downgrade_color: Option<i32> = if src >= ProtocolVersion::V26_3
+        && dst < ProtocolVersion::V26_3
+    {
+        match src_short {
+            "red_poplar_leaves" => Some(0xFF_C8_38_28u32 as i32),
+            "orange_poplar_leaves" => Some(0xFF_E0_78_20u32 as i32),
+            "yellow_poplar_leaves" => Some(0xFF_E8_C8_30u32 as i32),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let dst_id = if poplar_downgrade_color.is_some() {
+        let fallback_name = if dst >= ProtocolVersion::V1_21_5 {
+            "minecraft:tinted_leaves"
+        } else {
+            "minecraft:cherry_leaves"
+        };
+        maps.registry_id_by_name(RegistryKind::ParticleType, dst, fallback_name)
+            .or_else(|| maps.map_registry(RegistryKind::ParticleType, src, dst, src_id))
+            .unwrap_or(0)
+    } else {
+        maps.map_registry(RegistryKind::ParticleType, src, dst, src_id)
+            .unwrap_or(0)
+    };
     let dst_name = maps
         .registry_name(RegistryKind::ParticleType, dst, dst_id)
         .unwrap_or("minecraft:cloud");
@@ -284,7 +307,7 @@ pub fn translate_particle_split(
         "tinted_leaves" if dst >= ProtocolVersion::V1_21_5 => {
             let color = match extra {
                 Extra::ColorI32(c) => c,
-                _ => -1,
+                _ => poplar_downgrade_color.unwrap_or(-1),
             };
             color.encode(&mut out);
         }

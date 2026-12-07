@@ -1335,7 +1335,7 @@ fn crossbow_shoot(server: &mut ServerState, eid: i32, hand: u8) {
             };
             let pickup_item = Some(Box::new({
                 let mut p = ItemStack { count: 1, ..shot.clone() };
-                p.patch.remove_named("intangible_projectile");
+                p.patch.clear(mc_data::components::INTANGIBLE_PROJECTILE);
                 p
             }));
             let bolt_eid = crate::host::spawn_entity_built(server, level, Some(eid), spawn, |rng| {

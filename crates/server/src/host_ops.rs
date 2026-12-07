@@ -210,6 +210,21 @@ impl HostOps for Server {
         }
     }
 
+    fn reset_plugin_commands(&mut self) {
+        let rebuilt = Dispatcher::new();
+        if !self.commands().is_empty() {
+            rebuilt.set_parse_registries_arc(self.commands().parse_registries());
+        }
+        *self.commands_mut() = rebuilt;
+        self.0.services.plugin_commands.clear();
+    }
+
+    fn broadcast_command_trees(&self) {
+        for p in self.0.players.players.values() {
+            self.send_command_tree(p);
+        }
+    }
+
     fn set_plugin_command_permission(
         &mut self,
         path: &[String],
@@ -976,10 +991,38 @@ fn register_merged_plugin_command(
         for word in words {
             let node = cmds.child(root, NodeKind::Literal(word.clone()), op);
             let label = name.to_string();
-            let word = word.clone();
+            let word_bare = word.clone();
             cmds.on(node, op, move |ctx| {
-                let mut args = vec![word.clone()];
+                let mut args = vec![word_bare.clone()];
                 args.extend(ctx.parsed.args.iter().cloned());
+                let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+                if !handled {
+                    return Err(crate::command::UNKNOWN_COMMAND.to_string());
+                }
+                if !out.is_empty() {
+                    ctx.output.push(out);
+                }
+                Ok(())
+            });
+            // Also accept trailing arguments under the literal subcommand (e.g. `/team create Foo`).
+            // Without this child, Brigadier prefers `Literal("create")` over `root`'s sibling
+            // `Greedy` argument and rejects any extra tokens as "Incorrect argument for command".
+            let sub_args = cmds.child(
+                node,
+                NodeKind::Argument {
+                    name: "args".into(),
+                    arg: ArgumentKind::Greedy,
+                },
+                op,
+            );
+            cmds.mark_executable(sub_args);
+            let label = name.to_string();
+            let word_with_args = word.clone();
+            cmds.on(sub_args, op, move |ctx| {
+                let mut args = vec![word_with_args.clone()];
+                if let Some(tail) = ctx.parsed.args.first() {
+                    args.extend(tail.split_whitespace().map(|t| t.to_string()));
+                }
                 let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
                 if !handled {
                     return Err(crate::command::UNKNOWN_COMMAND.to_string());

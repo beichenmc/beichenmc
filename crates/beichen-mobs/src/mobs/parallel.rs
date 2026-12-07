@@ -49,7 +49,7 @@ use beichen_player::entity::living::{
     SLOT_OFFHAND, SLOT_SADDLE,
 };
 use beichen_player::entity::store::{
-    EntData, EntityKind, ItemGrid, NO_DESPAWN_DISTANCE, NonPlayerEntity, PlayerGrid, RemovalCause,
+    EntData, EntityKind, ItemGrid, NonPlayerEntity, PlayerGrid, RemovalCause,
 };
 use beichen_state::effects::{EffectBatch, PostEntityHook, StatusEffectOp};
 use beichen_state::features::Feature;
@@ -69,7 +69,7 @@ use crate::mobs::core::base::{
     tick_one_mob_effect_into,
 };
 use crate::mobs::core::damage_death::{mob_is_baby_vanilla, voice_pitch_of};
-use crate::mobs::core::despawn::{despawn_distance_of_mob, is_persistent};
+use crate::mobs::core::despawn::{despawn_distances_of_mob, is_persistent};
 use crate::mobs::core::ear::ear_check_if_active;
 use crate::mobs::core::query_index::MobQueryIndex;
 use crate::mobs::core::summon::door_walker_view;
@@ -489,6 +489,7 @@ pub(crate) struct LevelParallelSnapshots {
     pub item_despawn_rate: i32,
     pub arrow_despawn_rate: i32,
     pub max_arrow_despawn_invuln: i32,
+    pub despawn_ranges: beichen_paper::DespawnRanges,
     pub feature_mobs: bool,
     pub feature_mob_ai: bool,
     pub adult_villager_schedule: Option<Activity>,
@@ -539,6 +540,7 @@ impl Default for LevelParallelSnapshots {
             item_despawn_rate: 6000,
             arrow_despawn_rate: 1200,
             max_arrow_despawn_invuln: -1,
+            despawn_ranges: beichen_paper::DespawnRanges::default(),
             feature_mobs: true,
             feature_mob_ai: true,
             adult_villager_schedule: None,
@@ -636,6 +638,8 @@ struct ParallelMobWorld<'a, 'w> {
     display_offers: Vec<mc_ai::world::DisplayOffer>,
     dimension: &'a mc_protocol::Identifier,
     raining: bool,
+    knobs: &'a beichen_paper::Knobs,
+    server_lagging: bool,
 }
 
 impl ParallelMobWorld<'_, '_> {
@@ -674,6 +678,31 @@ impl MobWorld for ParallelMobWorld<'_, '_> {
     #[inline]
     fn game_time(&self) -> i64 {
         self.game_time
+    }
+    #[inline]
+    fn paper_sensor_rate(&self, mob_type: &str, sensor: &str) -> Option<i64> {
+        let short = mob_type.strip_prefix("minecraft:").unwrap_or(mob_type);
+        self.knobs
+            .paper_world
+            .tick_rates
+            .sensor_rate(short, sensor)
+            .map(i64::from)
+    }
+    #[inline]
+    fn update_pathfinding_on_block_update(&self) -> bool {
+        self.knobs.paper_world.update_pathfinding_on_block_update
+    }
+    #[inline]
+    fn zombies_target_turtle_eggs(&self) -> bool {
+        self.knobs.paper_world.zombies_target_turtle_eggs
+    }
+    #[inline]
+    fn dolphin_disable_treasure_searching(&self) -> bool {
+        self.knobs.purpur.dolphin_disable_treasure_searching
+    }
+    #[inline]
+    fn zombie_aggressive_towards_villager(&self) -> bool {
+        !self.server_lagging || self.knobs.purpur.zombie_aggressive_towards_villager_when_lagging
     }
     #[inline]
     fn home_pois(&self) -> &[BlockPos] {
@@ -1456,6 +1485,7 @@ pub fn tick_level_entities_parallel(
         } else {
             -1
         };
+        snapshots.despawn_ranges = lk.paper_world.despawn_ranges;
         snapshots.feature_mobs = core.features.contains(Feature::Mobs);
         snapshots.feature_mob_ai = core.features.contains(Feature::MobAi);
         snapshots.adult_villager_schedule = villager_schedule_at(day_time, false);
@@ -1673,7 +1703,7 @@ pub fn tick_level_entities_parallel(
     }
 
     {
-        let (_, worlds, players_dom, _) = server.state_split_mut();
+        let (core, worlds, players_dom, _) = server.state_split_mut();
         let mob_ai = worlds
             .mob_ai
             .get_mut::<MobAiScratch>()
@@ -1728,6 +1758,8 @@ pub fn tick_level_entities_parallel(
             dimension: &*dimension,
             snapshots: &snapshots,
             scratch_pool,
+            knobs: beichen_state::level::knobs_of_level(&core.level_knobs, &core.knobs, snapshots.level_id),
+            server_lagging: core.stats.tps < 19.0,
         };
 
         pool.install(|| {
@@ -1837,6 +1869,8 @@ struct ParallelSharedCtx<'a> {
     dimension: &'a mc_protocol::Identifier,
     snapshots: &'a LevelParallelSnapshots,
     scratch_pool: &'a MobWorkerScratchPool,
+    knobs: &'a beichen_paper::Knobs,
+    server_lagging: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2236,11 +2270,39 @@ fn tick_mob_parallel(
         return;
     }
 
-    // 7b. `sun_burn` (100% parallel over `CachedWorld4x4` — 0 serial fallback at dawn!)
+    // 7b. `isImmobile()` (`isDeadOrDying()`) and `NoAI` gate:
+    // - A dying mob zeroes AI steering and skips `sun_burn` + `server_ai_step`,
+    //   while still running `travel` (unless `NoAI`) so knockback/gravity resolve.
+    // - A `NoAI` mob refreshes fluid state and skips AI & `travel`.
+    let is_no_ai = matches!(&e.data, EntData::Mob(m) if m.no_ai);
+    if dying {
+        let (feet, w) = match &e.data {
+            EntData::Mob(m) => {
+                let (w, h) = m.dims();
+                (Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w)
+            }
+            _ => return,
+        };
+        let (in_water, fluid_height, feet_state) = sample_mob_fluids(cached, feet, w);
+        let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+        if let EntData::Mob(mob) = &mut e.data {
+            mob.ai.state.zza = 0.0;
+            mob.ai.state.xxa = 0.0;
+            mob.ai.state.jumping = false;
+            mob.ai.state.target = None;
+            mob.ai.state.in_water = in_water;
+            mob.ai.state.in_lava = in_lava;
+            mob.ai.state.in_liquid = in_water || in_lava;
+            mob.ai.state.fluid_height = fluid_height;
+            mob.living.fall_fly_ticks = 0;
+        }
+        finish_or_defer_travel(slot, e, cached, shared, 0, 0, false, false, is_no_ai, out);
+        return;
+    }
+
+    // 7c. `sun_burn` (100% parallel over `CachedWorld4x4` — 0 serial fallback at dawn!)
     sun_burn_parallel(e, cached, snap, &mut out.effects);
 
-    // 7c. NoAI gate: refresh fluid state via `CachedWorld4x4` and skip AI & travel.
-    let is_no_ai = matches!(&e.data, EntData::Mob(m) if m.no_ai);
     if is_no_ai {
         let (feet, w) = match &e.data {
             EntData::Mob(m) => {
@@ -2318,7 +2380,9 @@ fn finish_or_defer_travel(
         }
         _ => return,
     };
+    let is_dying = matches!(&e.data, EntData::Mob(m) if m.living.is_dead_or_dying());
     let needs_push = e.collidable
+        && !is_dying
         && shared
             .query
             .has_overlapping_push_candidate(eid, my_box, shared.mob_snapshot, shared.players);
@@ -2370,7 +2434,7 @@ fn evaluate_despawn_parallel(
     player_grid: &PlayerGrid,
     effects: &mut EffectBatch,
 ) -> bool {
-    let (is_wither, persist, remove_far, no_action, peaceful_purge, despawn_dist, nearest) = {
+    let (is_wither, persist, remove_far, no_action, peaceful_purge, soft_dist, hard_dist, nearest) = {
         let EntData::Mob(mob) = &e.data else {
             return false;
         };
@@ -2382,6 +2446,7 @@ fn evaluate_despawn_parallel(
         let (_w, h) = mob.dims();
         let feet_y = e.pos.y - h as f64 / 2.0;
         let nearest = player_grid.nearest_dist_sqr(e.pos.x, feet_y, e.pos.z);
+        let (soft_dist, hard_dist) = despawn_distances_of_mob(mob, &snap.despawn_ranges);
         (
             is_wither,
             is_persistent(e, mob),
@@ -2392,7 +2457,8 @@ fn evaluate_despawn_parallel(
             ),
             mob.no_action_time,
             peaceful_purge,
-            despawn_distance_of_mob(mob),
+            soft_dist,
+            hard_dist,
             nearest,
         )
     };
@@ -2408,8 +2474,8 @@ fn evaluate_despawn_parallel(
         return false;
     }
     let Some(d2) = nearest else { return false };
-    let despawn_sqr = despawn_dist * despawn_dist;
-    let no_despawn_sqr = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
+    let despawn_sqr = hard_dist * hard_dist;
+    let no_despawn_sqr = soft_dist * soft_dist;
     if !persist && d2 > despawn_sqr && remove_far {
         e.removed = true;
         effects.push_removal(snap.level_id, e.eid, RemovalCause::Despawn);
@@ -4133,6 +4199,8 @@ fn run_mob_ai_step_parallel(
         display_offers,
         dimension: shared.dimension,
         raining: snap.rain,
+        knobs: shared.knobs,
+        server_lagging: shared.server_lagging,
     };
 
     ws.tmp_actions.clear();
@@ -4401,6 +4469,8 @@ fn run_inactive_selector_parallel(
         display_offers,
         dimension: shared.dimension,
         raining: snap.rain,
+        knobs: shared.knobs,
+        server_lagging: shared.server_lagging,
     };
 
     ws.tmp_actions.clear();

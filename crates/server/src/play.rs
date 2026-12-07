@@ -860,6 +860,21 @@ fn move_player(
         return;
     }
     let start = p.pos;
+    let p_level = p.level;
+    if pos.is_some()
+        && (target.x != start.x || target.z != start.z)
+        && server.level_knobs(p_level).paper_world.prevent_moving_into_unloaded_chunks
+    {
+        let target_chunk = mc_data::math::ChunkPos::new(
+            target.x.floor() as i32 >> 4,
+            target.z.floor() as i32 >> 4,
+        );
+        if !server.level(p_level).world.chunks.contains_key(&target_chunk) {
+            server.send_connection_teleport(eid, start, y_rot, x_rot);
+            return;
+        }
+    }
+    let p = server.0.players.players.get_mut(&eid).unwrap();
     let dist_first = (target.x - p.first_good.x, target.y - p.first_good.y, target.z - p.first_good.z);
     let moved_dist = dist_first.0 * dist_first.0 + dist_first.1 * dist_first.1 + dist_first.2 * dist_first.2;
     if !moved_dist.is_finite() {
@@ -1188,7 +1203,7 @@ fn move_player(
     // (`LivingEntity.hasLandedInLiquid`, `LivingEntity`), is on a climbable,
     // is a spectator, is gliding or is spinning. Inputs are read from the post-move box and
     // the pre-move delta, before the `&mut Player` borrow.
-    let impulse_reset = match server.0.players.players.get(&eid) {
+    let (in_liquid, impulse_reset) = match server.0.players.players.get(&eid) {
         Some(p0) => {
             let world = &server.level(p0.level).world;
             let getter = crate::entity::store::PhysicsWorld { world };
@@ -1211,9 +1226,11 @@ fn move_player(
             );
             let on_climbable =
                 crate::gameplay::vehicle::living_on_climbable(world, feet, spectator, fall_flying);
-            on_ground || landed_in_liquid || on_climbable || spectator || fall_flying || p0.auto_spin_attack_ticks > 0
+            let reset =
+                on_ground || landed_in_liquid || on_climbable || spectator || fall_flying || p0.auto_spin_attack_ticks > 0;
+            (in_liquid, reset)
         }
-        None => false,
+        None => (false, false),
     };
     // `Entity.move` → `recordMovement(moverType, movement)` (Entity, 787-789, 26.3): a PLAYER
     // move feeds the player's stepped tracker as predicted movement (`applyPredictedMovement`). The
@@ -1418,6 +1435,12 @@ fn move_player(
         };
         if move_in.y != movement.y {
             p.delta.y = 0.0;
+        } else if !knockback_pending && (delta.y > 1.0e-7 || (in_liquid && delta.y.abs() > 1.0e-7)) {
+            // Track upward jumps/climbs and fluid vertical movement so lava/fire
+            // `markHurt` velocity syncs never overwrite an ascending or swimming
+            // player with stale free-fall gravity. Standing-still moves keep
+            // `p.delta.y` untouched (`-0.0784` on ground).
+            p.delta.y = delta.y;
         }
         step_clipped = Some(movement);
     }
@@ -1802,8 +1825,35 @@ fn chat_command(server: &mut Server, eid: i32, command: &str) {
     }
     // `handleChatCommand`/`handleSignedChatCommand`
     // (`ServerGamePacketListenerImpl`, 26.2): every dispatched
-    // chat command consumes the command spam budget.
-    detect_rate_spam(server, eid, false);
+    // chat command consumes the command spam budget unless exempted by
+    // Spigot `commands.enable-spam-exclusions` / `commands.spam-exclusions`.
+    let excluded = server.0.core.knobs.spigot.enable_spam_exclusions
+        && is_spam_excluded(command, &server.0.core.knobs.spigot.spam_exclusions);
+    if !excluded {
+        detect_rate_spam(server, eid, false);
+    }
+}
+
+fn is_spam_excluded(command: &str, exclusions: &[String]) -> bool {
+    let trimmed = command.trim_start();
+    let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    for excl in exclusions {
+        let ex = excl.trim();
+        if ex.is_empty() {
+            continue;
+        }
+        let ex_no_slash = ex.strip_prefix('/').unwrap_or(ex);
+        if without_slash.len() >= ex_no_slash.len()
+            && without_slash[..ex_no_slash.len()].eq_ignore_ascii_case(ex_no_slash)
+            && without_slash[ex_no_slash.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Vanilla `detectRateSpam` (`ServerGamePacketListenerImpl`,

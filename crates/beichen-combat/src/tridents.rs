@@ -113,7 +113,7 @@ pub fn trident_hit_entity(server: &mut ServerState, eid: i32, victim: i32) -> bo
         .players().players
         .get(&victim)
         .map(|p| (p.pos, p.level))
-        .or_else(|| server.entity_of(victim).map(|e| (e.pos, e.level)));
+        .or_else(|| server.entity_of(victim).map(|e| (e.feet_pos(), e.level)));
     let location =
         victim_pos.map(|(p, level)| crate::enchant_effects::location_query(server, level, p));
     let source = DamageSource {

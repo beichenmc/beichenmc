@@ -40,12 +40,39 @@ fn parse_code(rest: &str, set: CodeSet) -> Option<(usize, Code)> {
     let mut chars = rest.chars();
     let marker = chars.next()?;
     let code = chars.next()?;
-    if set.rgb && marker == '&' && code == '#' {
-        let hex = rest.get(2..8)?;
+    let mlen = marker.len_utf8();
+    if set.rgb && code == '#' {
+        let hex = rest.get(mlen + 1..mlen + 7)?;
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        return Some((8, Code::Rgb(u32::from_str_radix(hex, 16).ok()?)));
+        return Some((mlen + 7, Code::Rgb(u32::from_str_radix(hex, 16).ok()?)));
+    }
+    if set.rgb && code.eq_ignore_ascii_case(&'x') {
+        let mut off = mlen + 1;
+        let mut digits = [0u8; 6];
+        let mut ok = true;
+        for slot in &mut digits {
+            if !rest[off..].starts_with(marker) {
+                ok = false;
+                break;
+            }
+            off += mlen;
+            match rest.as_bytes().get(off).copied() {
+                Some(b) if b.is_ascii_hexdigit() => {
+                    *slot = b;
+                    off += 1;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let hex = std::str::from_utf8(&digits).ok()?;
+            return Some((off, Code::Rgb(u32::from_str_radix(hex, 16).ok()?)));
+        }
     }
     if !set.legacy {
         return None;
@@ -60,7 +87,7 @@ fn parse_code(rest: &str, set: CodeSet) -> Option<(usize, Code)> {
         'r' => Code::Reset,
         _ => return None,
     };
-    Some((marker.len_utf8() + code.len_utf8(), parsed))
+    Some((mlen + code.len_utf8(), parsed))
 }
 
 /// Accumulates one styled line the way Bukkit's legacy-code translation
@@ -197,6 +224,15 @@ mod tests {
         let t = line.finish();
         assert_eq!(plain(&t), "x");
         assert_eq!(leaves(&t)[0].1, Some(TextColor::Rgb(0x37cfec)));
+
+        let mut line = Line::default();
+        line.coded("§#FF0000a&x&0&0&F&F&0&0b§x§0§0§0§0§f§fc", TRUSTED);
+        let t = line.finish();
+        assert_eq!(plain(&t), "abc");
+        let got = leaves(&t);
+        assert_eq!(got[0].1, Some(TextColor::Rgb(0xff0000)));
+        assert_eq!(got[1].1, Some(TextColor::Rgb(0x00ff00)));
+        assert_eq!(got[2].1, Some(TextColor::Rgb(0x0000ff)));
     }
 
     #[test]

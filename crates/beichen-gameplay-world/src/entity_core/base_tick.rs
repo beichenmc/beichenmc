@@ -293,6 +293,11 @@ pub(super) fn tick_entity_kind(server: &mut beichen_state::ServerState, eid: i32
             // client-side, and the override never calls `super.tick()`
             // (so no `baseTick` either).
             EntData::Display { .. } => return,
+            EntData::ArmorStand { .. }
+                if !server.level_knobs(level).paper_world.armor_stands_tick =>
+            {
+                return;
+            }
             _ => {}
         }
         // `ArmorStand` has no AI or move input: a `NoGravity`/marker stand
@@ -2451,7 +2456,7 @@ pub fn item_on_destroyed(server: &mut beichen_state::ServerState, eid: i32) {
         if let EntData::Item { stack, .. } = &mut e.data {
             beichen_menu::bundle::set_contents(stack, &[]);
             if block_container {
-                stack.patch.remove_named("container");
+                stack.patch.clear_named("container");
             }
         }
     }

@@ -118,7 +118,13 @@ pub fn weapon_components(
 ) -> mc_nbt::Compound {
     let mut c = health::stack_components(reg, stack);
     let defaults = beichen_menu::defaults::for_item(stack.item);
-    for key in ["minecraft:weapon", "minecraft:blocks_attacks"] {
+    for (key, comp_id) in [
+        ("minecraft:weapon", mc_data::components::WEAPON),
+        ("minecraft:blocks_attacks", mc_data::components::BLOCKS_ATTACKS),
+    ] {
+        if stack.patch.removed().contains(&comp_id) {
+            continue;
+        }
         if let Some(t) = defaults.patch.get(key) {
             if !c.contains_key(key) {
                 c.insert(key.to_string(), t.clone());
@@ -192,7 +198,7 @@ fn entity_feet(server: &ServerState, eid: i32) -> Vec3 {
         .players().players
         .get(&eid)
         .map(|p| p.pos)
-        .or_else(|| server.entity_of(eid).map(|e| e.pos))
+        .or_else(|| server.entity_of(eid).map(|e| e.feet_pos()))
         .unwrap_or_default()
 }
 
@@ -391,7 +397,7 @@ pub fn victim_location(server: &ServerState, victim: i32) -> Option<mc_rules::en
         .players().players
         .get(&victim)
         .map(|p| (p.pos, p.level))
-        .or_else(|| server.entity_of(victim).map(|e| (e.pos, e.level)))?;
+        .or_else(|| server.entity_of(victim).map(|e| (e.feet_pos(), e.level)))?;
     Some(crate::enchant_effects::location_query(server, level, pos))
 }
 

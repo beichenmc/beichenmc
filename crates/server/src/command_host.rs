@@ -969,6 +969,16 @@ impl CommandHost for Server {
     fn anticheat_sync_world_xray_encoders(&mut self) {
         crate::anticheat_bridge::sync_world_xray_encoders(self);
     }
+
+    fn plugin_admin(&mut self, op: beichen_state::hooks::PluginAdminOp) -> Result<String, String> {
+        let mut slot = self.take_game_slot();
+        let res = match slot.as_mut() {
+            Some(game) => game.plugin_admin(self, op),
+            None => Err("Cannot manage plugins from inside a plugin callback.".into()),
+        };
+        let _ = self.swap_game_slot(slot);
+        res
+    }
 }
 
 /// Source-compatible inherent forwarders for datapack function helpers that

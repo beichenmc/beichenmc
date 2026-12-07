@@ -273,5 +273,13 @@ pub fn food_consume_sounds(
     let pos = server.players().players.get(&eid).map(|p| p.pos).unwrap_or_default();
     let level = server.player_level(eid);
     server.broadcast_actor_sound(level, &consumable.sound, pos, SOUND_SOURCE_NEUTRAL, 1.0, eat_pitch, Some(eid));
-    server.broadcast_actor_sound(level, "minecraft:entity.player.burp", pos, SOUND_SOURCE_PLAYERS, 0.5, burp_pitch, Some(eid));
+    let burp_delay = server.level_knobs(level).purpur.player_burp_delay;
+    if burp_delay > 0 {
+        if let Some(p) = server.players_mut().players.get_mut(&eid) {
+            p.burp_delay_ticks = burp_delay;
+            p.burp_pitch = burp_pitch;
+        }
+    } else {
+        server.broadcast_actor_sound(level, "minecraft:entity.player.burp", pos, SOUND_SOURCE_PLAYERS, 0.5, burp_pitch, Some(eid));
+    }
 }

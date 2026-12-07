@@ -528,4 +528,5 @@ pub trait CommandHost: HostOps {
     fn save_everything(&mut self, flush: bool);
     fn anticheat_format_status(&self) -> String;
     fn anticheat_sync_world_xray_encoders(&mut self);
+    fn plugin_admin(&mut self, op: beichen_state::hooks::PluginAdminOp) -> Result<String, String>;
 }

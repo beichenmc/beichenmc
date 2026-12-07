@@ -458,11 +458,20 @@ fn inventory_tick(server: &mut beichen_state::ServerState, eid: i32, flat: usize
     }
 }
 
-/// The map id in an inventory slot, when the slot holds a `minecraft:filled_map` with a
-/// `map_id` component (`MapItem.getSavedData(ItemStack, Level)`, `MapItem`).
+/// Whether `name` is a filled/explorer map item (MC 26.3: `minecraft:filled_map`
+/// plus the 16 dedicated explorer/treasure map items such as
+/// `minecraft:buried_treasure_map`, `minecraft:ocean_monument_map`,
+/// `minecraft:woodland_mansion_map`, etc.; excludes empty `minecraft:map`).
+#[inline]
+pub(super) fn is_map_item(name: &str) -> bool {
+    name == "minecraft:filled_map" || (name != "minecraft:map" && name.ends_with("_map"))
+}
+
+/// The map id in an inventory slot, when the slot holds a filled/explorer map
+/// with a `map_id` component (`MapItem.getSavedData(ItemStack, Level)`, `MapItem`).
 pub(super) fn map_id_at(inv: &Inventory, flat: usize) -> Option<i32> {
     let stack = inv.slots.get(flat)?.0.as_ref()?;
-    if stack.item.name() != "minecraft:filled_map" {
+    if !is_map_item(stack.item.name()) {
         return None;
     }
     match stack.patch.get(mc_data::components::MAP_ID)? {

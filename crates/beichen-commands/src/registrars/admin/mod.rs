@@ -2,6 +2,7 @@ pub mod access_cmds;
 pub mod admin_cmds;
 pub mod anticheat_cmds;
 pub mod help_cmd;
+pub mod plugin_cmds;
 pub mod profiler_cmds;
 pub mod response;
 pub mod suggest;

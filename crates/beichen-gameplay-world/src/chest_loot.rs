@@ -447,7 +447,12 @@ pub fn fill_pending(
         };
         // `ExplorationMapFunction.run` needs the level (`findNearestMapStructure`
         // + `MapItem.create`): the `ORIGIN` is the container, not a trader.
-        let explorer = RefCell::new(TraderExplorer { server, level, origin });
+        let explorer = RefCell::new(TraderExplorer {
+            server,
+            level,
+            origin,
+            source: crate::maps::explorer::ExplorerMapSource::LootTable,
+        });
         let make = |spec: &ExplorationMap, item| explorer.borrow_mut().explorer_map(spec, item);
         let ctx = LootContext {
             origin: Some(origin),

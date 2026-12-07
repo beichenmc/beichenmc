@@ -712,6 +712,8 @@ fn translate_component_patch_inner(
     let mut out_added: Vec<(i32, Vec<u8>)> =
         Vec::with_capacity(bounded_cap(added_count, r.len(), 2));
     let mut hide_tooltip_1214 = false;
+    let mut saw_hide_tooltip_1215 = false;
+    let mut saw_hide_additional_1215 = false;
     let mut total_bytes: usize = 0;
 
     for _ in 0..added_count {
@@ -724,6 +726,7 @@ fn translate_component_patch_inner(
         let short = cname.strip_prefix("minecraft:").unwrap_or(cname);
 
         if src <= ProtocolVersion::V1_21_4 && dst >= ProtocolVersion::V1_21_5 && short == "hide_tooltip" {
+            saw_hide_tooltip_1215 = true;
             if let Some(td_id) =
                 maps.registry_id_by_name(RegistryKind::DataComponentType, dst, "minecraft:tooltip_display")
             {
@@ -735,21 +738,25 @@ fn translate_component_patch_inner(
             continue;
         }
         if src <= ProtocolVersion::V1_21_4 && dst >= ProtocolVersion::V1_21_5 && short == "hide_additional_tooltip" {
+            saw_hide_additional_1215 = true;
             continue;
         }
         if src <= ProtocolVersion::V1_21 && dst >= ProtocolVersion::V1_21_2 && short == "fire_resistant" {
-            // `fire_resistant` (unit) -> `damage_resistant("#minecraft:is_fire")`
+            // `fire_resistant` (unit) -> `damage_resistant`: TagKey in 1.21.2..=1.21.11, HolderSet in 26.1+
             if let Some(dr_id) =
                 maps.registry_id_by_name(RegistryKind::DataComponentType, dst, "minecraft:damage_resistant")
             {
                 let mut buf = Vec::new();
-                write_str(&mut buf, "#minecraft:is_fire");
+                if dst >= ProtocolVersion::V26_1 {
+                    write_varint(&mut buf, 0); // HolderSet::NamedTag
+                }
+                write_str(&mut buf, "minecraft:is_fire");
                 out_added.push((dr_id, buf));
             }
             continue;
         }
         if src >= ProtocolVersion::V1_21_2 && dst <= ProtocolVersion::V1_21 && short == "damage_resistant" {
-            let tag = if src_delimited {
+            let is_fire = if src_delimited {
                 let comp_len = read_varint(r)?;
                 if comp_len < 0 || comp_len > MAX_UNTRUSTED_COMPONENT_BYTES {
                     return Err(DecodeError::InvalidLength {
@@ -758,11 +765,11 @@ fn translate_component_patch_inner(
                     });
                 }
                 let mut cs = read_bytes(r, comp_len as usize)?;
-                read_str(&mut cs)?
+                read_damage_resistant_is_fire(&mut cs, src)?
             } else {
-                read_str(r)?
+                read_damage_resistant_is_fire(r, src)?
             };
-            if tag == "#minecraft:is_fire" || tag == "minecraft:is_fire" {
+            if is_fire {
                 if let Some(fr_id) =
                     maps.registry_id_by_name(RegistryKind::DataComponentType, dst, "minecraft:fire_resistant")
                 {
@@ -851,6 +858,54 @@ fn translate_component_patch_inner(
             if !untrusted || !out_removed.contains(&dcid) {
                 out_removed.push(dcid);
             }
+        }
+    }
+
+    // Translate `<=1.21.4` `hide_additional_tooltip` into `>=1.21.5` `tooltip_display.hidden_components`,
+    // excluding any components that were explicitly removed in this patch.
+    if saw_hide_additional_1215
+        && !saw_hide_tooltip_1215
+        && dst >= ProtocolVersion::V1_21_5
+        && let Some(td_id) =
+            maps.registry_id_by_name(RegistryKind::DataComponentType, dst, "minecraft:tooltip_display")
+    {
+        const ADDITIONAL_TOOLTIP_COMPS: [&str; 17] = [
+            "minecraft:banner_patterns",
+            "minecraft:bees",
+            "minecraft:block_entity_data",
+            "minecraft:block_state",
+            "minecraft:bundle_contents",
+            "minecraft:charged_projectiles",
+            "minecraft:container",
+            "minecraft:container_loot",
+            "minecraft:firework_explosion",
+            "minecraft:fireworks",
+            "minecraft:instrument",
+            "minecraft:map_id",
+            "minecraft:pot_decorations",
+            "minecraft:potion_contents",
+            "minecraft:written_book_content",
+            "minecraft:ominous_bottle_amplifier",
+            "minecraft:jukebox_playable",
+        ];
+        let mut hidden: Vec<i32> = Vec::with_capacity(ADDITIONAL_TOOLTIP_COMPS.len());
+        for name in ADDITIONAL_TOOLTIP_COMPS {
+            if let Some(dcid) = maps.registry_id_by_name(RegistryKind::DataComponentType, dst, name)
+                && !out_removed.contains(&dcid)
+            {
+                hidden.push(dcid);
+            }
+        }
+        let mut buf = Vec::with_capacity(1 + hidden.len() * 2);
+        write_bool(&mut buf, false);
+        write_varint(&mut buf, hidden.len() as i32);
+        for dcid in hidden {
+            write_varint(&mut buf, dcid);
+        }
+        if let Some(slot) = out_added.iter_mut().find(|(id, _)| *id == td_id) {
+            slot.1 = buf;
+        } else {
+            out_added.push((td_id, buf));
         }
     }
 
@@ -1023,8 +1078,6 @@ fn translate_single_component(
         | "base_color"
         | "dye"
         | "villager/variant"
-        | "wolf/variant"
-        | "wolf/sound_variant"
         | "wolf/collar"
         | "fox/variant"
         | "salmon/size"
@@ -1034,20 +1087,15 @@ fn translate_single_component(
         | "tropical_fish/pattern_color"
         | "mooshroom/variant"
         | "rabbit/variant"
-        | "pig/variant"
-        | "pig/sound_variant"
-        | "cow/variant"
-        | "cow/sound_variant"
-        | "frog/variant"
         | "horse/variant"
         | "llama/variant"
         | "axolotl/variant"
-        | "cat/variant"
-        | "cat/sound_variant"
         | "cat/collar"
         | "sheep/color"
         | "shulker/color"
-        | "cushion/color" => {
+        | "cushion/color"
+        | "provides_pottery_pattern"
+        | "block_transformer" => {
             let v = read_varint(r)?;
             if untrusted {
                 match short {
@@ -1072,15 +1120,69 @@ fn translate_single_component(
             }
             write_varint(w, v);
         }
-        "chicken/variant"
-        | "chicken/sound_variant"
-        | "zombie_nautilus/variant"
-        | "provides_pottery_pattern"
-        | "block_transformer" => {
+        "wolf/variant"
+        | "wolf/sound_variant"
+        | "pig/variant"
+        | "pig/sound_variant"
+        | "cow/variant"
+        | "cow/sound_variant"
+        | "frog/variant"
+        | "cat/variant"
+        | "cat/sound_variant"
+        | "chicken/sound_variant" => {
             let v = read_varint(r)?;
-            write_varint(w, v);
-            if v == 0 {
-                copy_str(r, w)?;
+            let reg_name = match short {
+                "wolf/variant" => "minecraft:wolf_variant",
+                "wolf/sound_variant" => "minecraft:wolf_sound_variant",
+                "pig/variant" => "minecraft:pig_variant",
+                "pig/sound_variant" => "minecraft:pig_sound_variant",
+                "cow/variant" => "minecraft:cow_variant",
+                "cow/sound_variant" => "minecraft:cow_sound_variant",
+                "frog/variant" => "minecraft:frog_variant",
+                "cat/variant" => "minecraft:cat_variant",
+                "cat/sound_variant" => "minecraft:cat_sound_variant",
+                "chicken/sound_variant" => "minecraft:chicken_sound_variant",
+                _ => unreachable!(),
+            };
+            let mapped = cfg.map_or(v, |c| c.map_dynamic(reg_name, v));
+            write_varint(w, mapped);
+        }
+        "chicken/variant" | "zombie_nautilus/variant" => {
+            // `EitherHolder` (`bool` + `holderRegistry` VarInt / `ResourceKey` String) in 1.21.5..=1.21.11;
+            // plain `holderRegistry` VarInt in 26.1+.
+            let reg_name = if short == "chicken/variant" {
+                "minecraft:chicken_variant"
+            } else {
+                "minecraft:zombie_nautilus_variant"
+            };
+            let src_either = src < ProtocolVersion::V26_1;
+            let dst_either = dst < ProtocolVersion::V26_1;
+            if src_either {
+                let has_holder = read_bool(r)?;
+                if has_holder {
+                    let id = read_varint(r)?;
+                    let mapped = cfg.map_or(id, |c| c.map_dynamic(reg_name, id));
+                    if dst_either {
+                        write_bool(w, true);
+                    }
+                    write_varint(w, mapped);
+                } else {
+                    let key = read_str(r)?;
+                    if dst_either {
+                        write_bool(w, false);
+                        write_str(w, &key);
+                    } else {
+                        let resolved = resolve_synced_key_id(maps, dst, reg_name, &key).unwrap_or(0);
+                        write_varint(w, resolved);
+                    }
+                }
+            } else {
+                let id = read_varint(r)?;
+                let mapped = cfg.map_or(id, |c| c.map_dynamic(reg_name, id));
+                if dst_either {
+                    write_bool(w, true);
+                }
+                write_varint(w, mapped);
             }
         }
         "enchantment_glint_override" => {
@@ -1114,12 +1216,30 @@ fn translate_single_component(
                 write_bool(w, show);
             }
         }
-        "item_model"
-        | "damage_resistant"
-        | "tooltip_style"
-        | "provides_banner_patterns"
-        | "note_block_sound" => {
+        "item_model" | "tooltip_style" | "note_block_sound" => {
             copy_str(r, w)?;
+        }
+        "damage_resistant" => {
+            translate_tag_or_holder_set(
+                r,
+                w,
+                src,
+                dst,
+                "minecraft:damage_type",
+                "minecraft:is_fire",
+                cfg,
+            )?;
+        }
+        "provides_banner_patterns" => {
+            translate_tag_or_holder_set(
+                r,
+                w,
+                src,
+                dst,
+                "minecraft:banner_pattern",
+                "minecraft:no_item_required",
+                cfg,
+            )?;
         }
         "lore" => {
             let n = read_count(r, 256)?;
@@ -1200,7 +1320,7 @@ fn translate_single_component(
                 if src >= ProtocolVersion::V1_21_6 {
                     disp_type = read_varint(r)?;
                     if disp_type == 2 {
-                        copy_nbt(r, &mut disp_nbt)?;
+                        crate::text::copy_text_nbt(r, &mut disp_nbt, src, dst)?;
                     }
                 }
                 if let Some(mapped_attr) =
@@ -1229,16 +1349,43 @@ fn translate_single_component(
             for (aid, uopt, mid, amt, op, slot, dt, dnbt) in entries {
                 write_varint(w, aid);
                 if dst == ProtocolVersion::V1_20_5 {
-                    let u = uopt.unwrap_or_else(|| Uuid::new_v3(&Uuid::NAMESPACE_OID, mid.as_bytes()));
+                    let u = uopt
+                        .or_else(|| {
+                            mid.strip_prefix("beichen:mod_")
+                                .and_then(|hex| Uuid::parse_str(hex).ok())
+                        })
+                        .unwrap_or_else(|| Uuid::new_v3(&Uuid::NAMESPACE_OID, mid.as_bytes()));
                     u.encode(w);
                     write_str(w, &mid);
                 } else {
-                    let id = if mid.contains(':') {
+                    let valid_rl = mid.contains(':')
+                        && mid.split_once(':').is_some_and(|(ns, path)| {
+                            !ns.is_empty()
+                                && !path.is_empty()
+                                && ns.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+                                && path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+                        });
+                    let id = if valid_rl {
                         mid
                     } else if let Some(u) = uopt {
                         format!("beichen:mod_{}", u.simple())
                     } else {
-                        format!("minecraft:{}", mid.to_ascii_lowercase().replace(' ', "_"))
+                        let sanitized: String = mid
+                            .to_ascii_lowercase()
+                            .chars()
+                            .map(|ch| {
+                                if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-' | '.' | '/') {
+                                    ch
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        if sanitized.is_empty() {
+                            "beichen:mod_attr".to_owned()
+                        } else {
+                            format!("minecraft:{sanitized}")
+                        }
                     };
                     write_str(w, &id);
                 }
@@ -1534,7 +1681,7 @@ fn translate_single_component(
                 let ht = read_bool(r)?;
                 write_bool(w, ht);
                 if ht {
-                    translate_id_set(r, w, src, dst, None)?;
+                    translate_dynamic_id_set(r, w, "minecraft:damage_type", cfg)?;
                 }
                 copy_bytes(r, w, 8)?;
             }
@@ -1549,7 +1696,15 @@ fn translate_single_component(
             let hb = read_bool(r)?;
             write_bool(w, hb);
             if hb {
-                copy_str(r, w)?;
+                translate_tag_or_holder_set(
+                    r,
+                    w,
+                    src,
+                    dst,
+                    "minecraft:damage_type",
+                    "minecraft:bypasses_shield",
+                    cfg,
+                )?;
             }
             for _ in 0..2 {
                 let hs = read_bool(r)?;
@@ -1610,25 +1765,56 @@ fn translate_single_component(
             write_varint(w, dur);
         }
         "damage_type" => {
-            let has_holder = read_bool(r)?;
-            write_bool(w, has_holder);
-            if has_holder {
-                let h = read_varint(r)?;
-                let mapped_h = if h > 0 {
-                    cfg.map_or(h, |c| c.map_dynamic("minecraft:damage_type", h - 1) + 1)
-                } else {
-                    0
-                };
-                write_varint(w, mapped_h);
-                if h == 0 {
-                    copy_str(r, w)?;
-                    write_varint(w, read_varint(r)?);
-                    copy_bytes(r, w, 4)?;
-                    write_varint(w, read_varint(r)?);
-                    write_varint(w, read_varint(r)?);
-                }
+            // 1.21.11: `EitherHolder<DamageType>` (`bool` + `Holder` or `ResourceKey` String);
+            // 26.1+: plain `holderRegistry` VarInt (`0..N-1`).
+            let src_either = src < ProtocolVersion::V26_1;
+            let dst_either = dst < ProtocolVersion::V26_1;
+            if !src_either && !dst_either {
+                let id = read_varint(r)?;
+                let mapped = cfg.map_or(id, |c| c.map_dynamic("minecraft:damage_type", id));
+                write_varint(w, mapped);
+            } else if !src_either {
+                let id = read_varint(r)?;
+                let mapped = cfg.map_or(id, |c| c.map_dynamic("minecraft:damage_type", id));
+                write_bool(w, true);
+                write_varint(w, mapped.saturating_add(1).max(1));
             } else {
-                copy_str(r, w)?;
+                let has_holder = read_bool(r)?;
+                if has_holder {
+                    let h = read_varint(r)?;
+                    if h == 0 {
+                        let mut inline_buf = Vec::new();
+                        copy_str(r, &mut inline_buf)?;
+                        write_varint(&mut inline_buf, read_varint(r)?);
+                        copy_bytes(r, &mut inline_buf, 4)?;
+                        write_varint(&mut inline_buf, read_varint(r)?);
+                        write_varint(&mut inline_buf, read_varint(r)?);
+                        if dst_either {
+                            write_bool(w, true);
+                            write_varint(w, 0);
+                            w.extend_from_slice(&inline_buf);
+                        } else {
+                            write_varint(w, 0);
+                        }
+                    } else {
+                        let mapped_id = cfg.map_or(h - 1, |c| c.map_dynamic("minecraft:damage_type", h - 1));
+                        if dst_either {
+                            write_bool(w, true);
+                            write_varint(w, mapped_id.saturating_add(1).max(1));
+                        } else {
+                            write_varint(w, mapped_id);
+                        }
+                    }
+                } else {
+                    let key = read_str(r)?;
+                    if dst_either {
+                        write_bool(w, false);
+                        write_str(w, &key);
+                    } else {
+                        let resolved = resolve_synced_key_id(maps, dst, "minecraft:damage_type", &key).unwrap_or(0);
+                        write_varint(w, resolved);
+                    }
+                }
             }
         }
         "charged_projectiles" | "bundle_contents" => {
@@ -1711,14 +1897,14 @@ fn translate_single_component(
             let n = read_count(r, 256)?;
             write_varint(w, n as i32);
             for _ in 0..n {
-                copy_nbt(r, w)?;
-                copy_opt_nbt(r, w)?;
+                crate::text::copy_text_nbt(r, w, src, dst)?;
+                crate::text::copy_opt_text_nbt(r, w, src, dst)?;
             }
             write_bool(w, read_bool(r)?);
         }
         "trim" => {
-            translate_trim_material_holder(r, w, src, dst)?;
-            translate_trim_pattern_holder(r, w, src, dst)?;
+            translate_trim_material_holder(r, w, src, dst, cfg)?;
+            translate_trim_pattern_holder(r, w, src, dst, cfg)?;
             let show = if src <= ProtocolVersion::V1_21_4 {
                 read_bool(r)?
             } else {
@@ -1729,56 +1915,96 @@ fn translate_single_component(
             }
         }
         "provides_trim_material" => {
-            let hh = read_bool(r)?;
-            write_bool(w, hh);
-            if hh {
-                translate_trim_material_holder(r, w, src, dst)?;
-            } else {
-                copy_str(r, w)?;
-            }
-        }
-        "instrument" => {
-            if src >= ProtocolVersion::V1_21_5 {
+            // 1.21.5..=1.21.11: `EitherHolder<TrimMaterial>`; 26.1+: `Holder<TrimMaterial>`
+            let src_either = src < ProtocolVersion::V26_1;
+            let dst_either = dst < ProtocolVersion::V26_1;
+            if src_either {
                 let hh = read_bool(r)?;
-                if dst >= ProtocolVersion::V1_21_5 {
-                    write_bool(w, hh);
-                }
                 if hh {
-                    translate_instrument_holder(r, w, src, dst)?;
+                    if dst_either {
+                        write_bool(w, true);
+                    }
+                    translate_trim_material_holder(r, w, src, dst, cfg)?;
                 } else {
-                    let s = read_str(r)?;
-                    if dst >= ProtocolVersion::V1_21_5 {
-                        write_str(w, &s);
+                    let key = read_str(r)?;
+                    if dst_either {
+                        write_bool(w, false);
+                        write_str(w, &key);
                     } else {
-                        write_varint(w, 1);
+                        let resolved = resolve_synced_key_id(maps, dst, "minecraft:trim_material", &key)
+                            .map(|id| id + 1)
+                            .unwrap_or(1);
+                        write_varint(w, resolved);
                     }
                 }
             } else {
-                if dst >= ProtocolVersion::V1_21_5 {
+                if dst_either {
                     write_bool(w, true);
                 }
-                translate_instrument_holder(r, w, src, dst)?;
+                translate_trim_material_holder(r, w, src, dst, cfg)?;
+            }
+        }
+        "instrument" => {
+            // 1.20.5..=1.21.4 & 26.1+: `Holder<Instrument>`; 1.21.5..=1.21.11: `EitherHolder<Instrument>`
+            let src_either =
+                src >= ProtocolVersion::V1_21_5 && src < ProtocolVersion::V26_1;
+            let dst_either =
+                dst >= ProtocolVersion::V1_21_5 && dst < ProtocolVersion::V26_1;
+            if src_either {
+                let hh = read_bool(r)?;
+                if hh {
+                    if dst_either {
+                        write_bool(w, true);
+                    }
+                    translate_instrument_holder(r, w, src, dst, cfg)?;
+                } else {
+                    let s = read_str(r)?;
+                    if dst_either {
+                        write_bool(w, false);
+                        write_str(w, &s);
+                    } else {
+                        let resolved = resolve_synced_key_id(maps, dst, "minecraft:instrument", &s)
+                            .map(|id| id + 1)
+                            .unwrap_or(1);
+                        write_varint(w, resolved);
+                    }
+                }
+            } else {
+                if dst_either {
+                    write_bool(w, true);
+                }
+                translate_instrument_holder(r, w, src, dst, cfg)?;
             }
         }
         "jukebox_playable" => {
-            let hh = read_bool(r)?;
-            write_bool(w, hh);
-            if hh {
-                let h = read_varint(r)?;
-                let mapped_h = if h > 0 {
-                    cfg.map_or(h, |c| c.map_dynamic("minecraft:jukebox_song", h - 1) + 1)
+            // 1.21..=1.21.11: `EitherHolder<JukeboxSong>` (+ `show_in_tooltip` in <=1.21.4);
+            // 26.1+: `Holder<JukeboxSong>` (no `bool` prefix).
+            let src_either = src < ProtocolVersion::V26_1;
+            let dst_either = dst < ProtocolVersion::V26_1;
+            if src_either {
+                let hh = read_bool(r)?;
+                if hh {
+                    if dst_either {
+                        write_bool(w, true);
+                    }
+                    translate_jukebox_holder(r, w, src, dst, cfg)?;
                 } else {
-                    0
-                };
-                write_varint(w, mapped_h);
-                if h == 0 {
-                    translate_sound_holder(r, w, src, dst)?;
-                    copy_nbt(r, w)?;
-                    copy_bytes(r, w, 4)?;
-                    write_varint(w, read_varint(r)?);
+                    let key = read_str(r)?;
+                    if dst_either {
+                        write_bool(w, false);
+                        write_str(w, &key);
+                    } else {
+                        let resolved = resolve_synced_key_id(maps, dst, "minecraft:jukebox_song", &key)
+                            .map(|id| id + 1)
+                            .unwrap_or(1);
+                        write_varint(w, resolved);
+                    }
                 }
             } else {
-                copy_str(r, w)?;
+                if dst_either {
+                    write_bool(w, true);
+                }
+                translate_jukebox_holder(r, w, src, dst, cfg)?;
             }
             let show = if src <= ProtocolVersion::V1_21_4 {
                 read_bool(r)?
@@ -1817,7 +2043,12 @@ fn translate_single_component(
             write_varint(w, n as i32);
             for _ in 0..n {
                 let h = read_varint(r)?;
-                write_varint(w, h);
+                let mapped_h = if h > 0 {
+                    cfg.map_or(h, |c| c.map_dynamic("minecraft:banner_pattern", h - 1) + 1)
+                } else {
+                    0
+                };
+                write_varint(w, mapped_h);
                 if h == 0 {
                     copy_str(r, w)?;
                     copy_str(r, w)?;
@@ -1901,7 +2132,22 @@ fn translate_single_component(
         "bees" => {
             let n = read_count(r, 256)?;
             write_varint(w, n as i32);
+            let bee_dst_et = maps
+                .registry_id_by_name(RegistryKind::EntityType, dst, "minecraft:bee")
+                .unwrap_or(0);
             for _ in 0..n {
+                // 1.21.9+ switched BeeOccupant.entityData from CustomData (NBT) to TypedEntityData (EntityType + NBT).
+                if src >= ProtocolVersion::V1_21_9 {
+                    let et = read_varint(r)?;
+                    if dst >= ProtocolVersion::V1_21_9 {
+                        let mapped = maps
+                            .map_registry(RegistryKind::EntityType, src, dst, et)
+                            .unwrap_or(bee_dst_et);
+                        write_varint(w, mapped);
+                    }
+                } else if dst >= ProtocolVersion::V1_21_9 {
+                    write_varint(w, bee_dst_et);
+                }
                 copy_nbt(r, w)?;
                 write_varint(w, read_varint(r)?);
                 write_varint(w, read_varint(r)?);
@@ -1936,21 +2182,22 @@ fn translate_single_component(
             };
             write_varint(w, mapped_h);
             if h == 0 {
-                copy_bytes(r, w, 8)?;
-                copy_str(r, w)?;
-                copy_opt_nbt(r, w)?;
-                copy_opt_nbt(r, w)?;
+                write_varint(w, read_varint(r)?); // width
+                write_varint(w, read_varint(r)?); // height
+                copy_str(r, w)?; // asset_id
+                crate::text::copy_opt_text_nbt(r, w, src, dst)?; // title
+                crate::text::copy_opt_text_nbt(r, w, src, dst)?; // author
             }
         }
         "sign_text_front" | "sign_text_back" => {
             for _ in 0..4 {
-                copy_nbt(r, w)?;
+                crate::text::copy_text_nbt(r, w, src, dst)?;
             }
             let has_filt = read_bool(r)?;
             write_bool(w, has_filt);
             if has_filt {
                 for _ in 0..4 {
-                    copy_nbt(r, w)?;
+                    crate::text::copy_text_nbt(r, w, src, dst)?;
                 }
             }
             write_varint(w, read_varint(r)?);
@@ -2075,10 +2322,150 @@ fn translate_consume_effect(
                     "Value must be positive: {diameter}"
                 )));
             }
+            // 26.3 added `directional_particles: bool` (default true) to `TeleportRandomlyConsumeEffect`.
+            let directional_particles = if src >= ProtocolVersion::V26_3 {
+                read_bool(r)?
+            } else {
+                true
+            };
             diameter.encode(w);
+            if dst >= ProtocolVersion::V26_3 {
+                write_bool(w, directional_particles);
+            }
         }
         4 => translate_sound_holder(r, w, src, dst)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn read_damage_resistant_is_fire(r: &mut &[u8], src: ProtocolVersion) -> WireResult<bool> {
+    if src >= ProtocolVersion::V26_1 {
+        let tag_or_len = read_varint(r)?;
+        if tag_or_len == 0 {
+            let tag = read_str(r)?;
+            Ok(tag == "minecraft:is_fire" || tag == "#minecraft:is_fire")
+        } else {
+            let count = tag_or_len
+                .checked_sub(1)
+                .filter(|&c| (0..=65536).contains(&c))
+                .ok_or(DecodeError::InvalidLength { len: tag_or_len, max: 65536 })?;
+            for _ in 0..count {
+                let _ = read_varint(r)?;
+            }
+            Ok(false)
+        }
+    } else {
+        let tag = read_str(r)?;
+        Ok(tag == "minecraft:is_fire" || tag == "#minecraft:is_fire")
+    }
+}
+
+fn translate_dynamic_id_set(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    reg_name: &str,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
+    let tag_or_len = read_varint(r)?;
+    if tag_or_len == 0 {
+        write_varint(w, 0);
+        copy_str(r, w)?;
+    } else {
+        let count_i32 = tag_or_len
+            .checked_sub(1)
+            .filter(|&c| (0..=65536).contains(&c))
+            .ok_or(DecodeError::InvalidLength { len: tag_or_len, max: 65536 })?;
+        let count = count_i32 as usize;
+        write_varint(w, tag_or_len);
+        for _ in 0..count {
+            let id = read_varint(r)?;
+            let mapped = cfg.map_or(id, |c| c.map_dynamic(reg_name, id));
+            write_varint(w, mapped);
+        }
+    }
+    Ok(())
+}
+
+fn translate_tag_or_holder_set(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    reg_name: &str,
+    fallback_tag: &str,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
+    let src_hs = src >= ProtocolVersion::V26_1;
+    let dst_hs = dst >= ProtocolVersion::V26_1;
+    match (src_hs, dst_hs) {
+        (true, true) => translate_dynamic_id_set(r, w, reg_name, cfg),
+        (false, false) => copy_str(r, w),
+        (false, true) => {
+            let raw = read_str(r)?;
+            let tag = raw.strip_prefix('#').unwrap_or(&raw);
+            write_varint(w, 0);
+            write_str(w, tag);
+            Ok(())
+        }
+        (true, false) => {
+            let tag_or_len = read_varint(r)?;
+            if tag_or_len == 0 {
+                let raw = read_str(r)?;
+                let tag = raw.strip_prefix('#').unwrap_or(&raw);
+                write_str(w, tag);
+            } else {
+                let count = tag_or_len
+                    .checked_sub(1)
+                    .filter(|&c| (0..=65536).contains(&c))
+                    .ok_or(DecodeError::InvalidLength { len: tag_or_len, max: 65536 })?;
+                for _ in 0..count {
+                    let _ = read_varint(r)?;
+                }
+                write_str(w, fallback_tag);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_synced_key_id(
+    maps: &ViaMappings,
+    ver: ProtocolVersion,
+    reg_name: &str,
+    key: &str,
+) -> Option<i32> {
+    let spec = maps.synced_registry(ver, reg_name)?;
+    let full = if key.contains(':') {
+        std::borrow::Cow::Borrowed(key)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{key}"))
+    };
+    spec.entries
+        .iter()
+        .position(|(k, _)| k == full.as_ref())
+        .map(|i| i as i32)
+}
+
+fn translate_jukebox_holder(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
+    let h = read_varint(r)?;
+    let mapped_h = if h > 0 {
+        cfg.map_or(h, |c| c.map_dynamic("minecraft:jukebox_song", h - 1) + 1)
+    } else {
+        0
+    };
+    write_varint(w, mapped_h);
+    if h == 0 {
+        translate_sound_holder(r, w, src, dst)?;
+        crate::text::copy_text_nbt(r, w, src, dst)?;
+        copy_bytes(r, w, 4)?;
+        write_varint(w, read_varint(r)?);
     }
     Ok(())
 }
@@ -2088,11 +2475,32 @@ fn translate_trim_material_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
-    write_varint(w, h);
+    let mapped_h = if h > 0 {
+        cfg.map_or(h, |c| c.map_dynamic("minecraft:trim_material", h - 1) + 1)
+    } else {
+        0
+    };
+    write_varint(w, mapped_h);
     if h == 0 {
-        copy_str(r, w)?;
+        // 26.3 replaced `asset_name` + `override_armor_assets` with a single `palette_id: Identifier` + `description: Text`.
+        let src_263 = src >= ProtocolVersion::V26_3;
+        let dst_263 = dst >= ProtocolVersion::V26_3;
+        let raw_id = read_str(r)?;
+        let out_id = match (src_263, dst_263) {
+            (true, false) => raw_id.rsplit('/').next().unwrap_or(&raw_id).to_owned(),
+            (false, true) => {
+                if raw_id.contains(':') {
+                    raw_id
+                } else {
+                    format!("minecraft:trims/color_palettes/{raw_id}")
+                }
+            }
+            _ => raw_id,
+        };
+        write_str(w, &out_id);
         let ing = if src <= ProtocolVersion::V1_21_4 {
             let src_ing = read_varint(r)?;
             ViaMappings::global()
@@ -2112,13 +2520,22 @@ fn translate_trim_material_holder(
         if dst <= ProtocolVersion::V1_21_2 {
             model_idx.encode(w);
         }
-        let n = read_count(r, 256)?;
-        write_varint(w, n as i32);
-        for _ in 0..n {
-            copy_str(r, w)?;
-            copy_str(r, w)?;
+        let mut overrides: Vec<(String, String)> = Vec::new();
+        if !src_263 {
+            let n = read_count(r, 256)?;
+            overrides.reserve(bounded_cap(n, r.len(), 2));
+            for _ in 0..n {
+                overrides.push((read_str(r)?, read_str(r)?));
+            }
         }
-        copy_nbt(r, w)?;
+        if !dst_263 {
+            write_varint(w, overrides.len() as i32);
+            for (k, v) in overrides {
+                write_str(w, &k);
+                write_str(w, &v);
+            }
+        }
+        crate::text::copy_text_nbt(r, w, src, dst)?;
     }
     Ok(())
 }
@@ -2128,9 +2545,15 @@ fn translate_trim_pattern_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
-    write_varint(w, h);
+    let mapped_h = if h > 0 {
+        cfg.map_or(h, |c| c.map_dynamic("minecraft:trim_pattern", h - 1) + 1)
+    } else {
+        0
+    };
+    write_varint(w, mapped_h);
     if h == 0 {
         copy_str(r, w)?;
         let tpl = if src <= ProtocolVersion::V1_21_4 {
@@ -2144,7 +2567,7 @@ fn translate_trim_pattern_holder(
         if dst <= ProtocolVersion::V1_21_4 {
             write_varint(w, tpl);
         }
-        copy_nbt(r, w)?;
+        crate::text::copy_text_nbt(r, w, src, dst)?;
         write_bool(w, read_bool(r)?);
     }
     Ok(())
@@ -2155,9 +2578,15 @@ fn translate_instrument_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
-    write_varint(w, h);
+    let mapped_h = if h > 0 {
+        cfg.map_or(h, |c| c.map_dynamic("minecraft:instrument", h - 1) + 1)
+    } else {
+        0
+    };
+    write_varint(w, mapped_h);
     if h == 0 {
         translate_sound_holder(r, w, src, dst)?;
         let use_dur_f32 = if src <= ProtocolVersion::V1_21 {
@@ -2388,7 +2817,18 @@ pub fn translate_slot_display(
     src: ProtocolVersion,
     dst: ProtocolVersion,
 ) -> WireResult<()> {
-    translate_slot_display_inner(r, out, src, dst, 0)
+    translate_slot_display_inner(r, out, src, dst, 0, None)
+}
+
+/// Translate `SlotDisplay` with optional `ConfigState` for synced registry remapping.
+pub fn translate_slot_display_with_cfg(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
+    translate_slot_display_inner(r, out, src, dst, 0, cfg)
 }
 
 fn translate_slot_display_inner(
@@ -2397,6 +2837,7 @@ fn translate_slot_display_inner(
     src: ProtocolVersion,
     dst: ProtocolVersion,
     depth: usize,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     let maps = ViaMappings::global();
@@ -2423,7 +2864,7 @@ fn translate_slot_display_inner(
             write_varint(out, dst_ty);
             let sf = if src >= ProtocolVersion::V26_1 { SlotForm::ItemStackTemplate } else { SlotForm::Slot };
             let df = if dst >= ProtocolVersion::V26_1 { SlotForm::ItemStackTemplate } else { SlotForm::Slot };
-            translate_item_template_or_slot_inner(r, out, src, dst, sf, df, false, next, None)?;
+            translate_item_template_or_slot_inner(r, out, src, dst, sf, df, false, next, cfg)?;
         }
         "tag" => {
             // 26.3 changed `TagSlotDisplay` from bare `TagKey` (String) to `HolderSet<Item>`!
@@ -2449,8 +2890,12 @@ fn translate_slot_display_inner(
                     let tag_or_len = read_varint(r)?;
                     if tag_or_len == 0 {
                         let tag = read_str(r)?;
-                        write_varint(out, dst_ty);
-                        write_str(out, &tag);
+                        if tag.is_empty() {
+                            write_varint(out, 0); // minecraft:empty
+                        } else {
+                            write_varint(out, dst_ty);
+                            write_str(out, &tag);
+                        }
                     } else {
                         let cnt_i32 = tag_or_len
                             .checked_sub(1)
@@ -2486,11 +2931,11 @@ fn translate_slot_display_inner(
         "smithing_trim" => {
             let mut base = Vec::new();
             let mut mat = Vec::new();
-            translate_slot_display_inner(r, &mut base, src, dst, next)?;
-            translate_slot_display_inner(r, &mut mat, src, dst, next)?;
+            translate_slot_display_inner(r, &mut base, src, dst, next, cfg)?;
+            translate_slot_display_inner(r, &mut mat, src, dst, next, cfg)?;
             if src <= ProtocolVersion::V1_21_4 {
                 let mut pat = Vec::new();
-                translate_slot_display_inner(r, &mut pat, src, dst, next)?;
+                translate_slot_display_inner(r, &mut pat, src, dst, next, cfg)?;
                 write_varint(out, dst_ty);
                 out.extend_from_slice(&base);
                 out.extend_from_slice(&mat);
@@ -2501,7 +2946,7 @@ fn translate_slot_display_inner(
                 }
             } else {
                 let mut pat_holder = Vec::new();
-                translate_trim_pattern_holder(r, &mut pat_holder, src, dst)?;
+                translate_trim_pattern_holder(r, &mut pat_holder, src, dst, cfg)?;
                 write_varint(out, dst_ty);
                 out.extend_from_slice(&base);
                 out.extend_from_slice(&mat);
@@ -2514,22 +2959,22 @@ fn translate_slot_display_inner(
         }
         "with_remainder" => {
             write_varint(out, dst_ty);
-            translate_slot_display_inner(r, out, src, dst, next)?;
-            translate_slot_display_inner(r, out, src, dst, next)?;
+            translate_slot_display_inner(r, out, src, dst, next, cfg)?;
+            translate_slot_display_inner(r, out, src, dst, next, cfg)?;
         }
         "composite" => {
             let n = read_count(r, 4096)?;
             write_varint(out, dst_ty);
             write_varint(out, n as i32);
             for _ in 0..n {
-                translate_slot_display_inner(r, out, src, dst, next)?;
+                translate_slot_display_inner(r, out, src, dst, next, cfg)?;
             }
         }
         "dyed" => {
             let mut a = Vec::new();
             let mut b = Vec::new();
-            translate_slot_display_inner(r, &mut a, src, dst, next)?;
-            translate_slot_display_inner(r, &mut b, src, dst, next)?;
+            translate_slot_display_inner(r, &mut a, src, dst, next, cfg)?;
+            translate_slot_display_inner(r, &mut b, src, dst, next, cfg)?;
             if mapped_ty.is_some() {
                 write_varint(out, dst_ty);
                 out.extend_from_slice(&a);
@@ -2540,7 +2985,7 @@ fn translate_slot_display_inner(
         }
         "with_any_potion" => {
             let mut inner = Vec::new();
-            translate_slot_display_inner(r, &mut inner, src, dst, next)?;
+            translate_slot_display_inner(r, &mut inner, src, dst, next, cfg)?;
             if mapped_ty.is_some() {
                 write_varint(out, dst_ty);
                 out.extend_from_slice(&inner);
@@ -2550,7 +2995,7 @@ fn translate_slot_display_inner(
         }
         "only_with_component" => {
             let mut inner = Vec::new();
-            translate_slot_display_inner(r, &mut inner, src, dst, next)?;
+            translate_slot_display_inner(r, &mut inner, src, dst, next, cfg)?;
             let cid = read_varint(r)?;
             if let (Some(dt), Some(dcid)) = (
                 mapped_ty,
@@ -2577,6 +3022,17 @@ pub fn translate_recipe_display(
     src: ProtocolVersion,
     dst: ProtocolVersion,
 ) -> WireResult<()> {
+    translate_recipe_display_with_cfg(r, out, src, dst, None)
+}
+
+/// Translate `RecipeDisplay` (`RecipeBookAdd`) with optional `ConfigState`.
+pub fn translate_recipe_display_with_cfg(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
     let ty = read_varint(r)?;
     write_varint(out, ty);
     match ty {
@@ -2584,10 +3040,10 @@ pub fn translate_recipe_display(
             let n = read_count(r, 4096)?;
             write_varint(out, n as i32);
             for _ in 0..n {
-                translate_slot_display(r, out, src, dst)?;
+                translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
             }
-            translate_slot_display(r, out, src, dst)?;
-            translate_slot_display(r, out, src, dst)?;
+            translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
+            translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
         }
         1 => {
             write_varint(out, read_varint(r)?);
@@ -2595,26 +3051,26 @@ pub fn translate_recipe_display(
             let n = read_count(r, 4096)?;
             write_varint(out, n as i32);
             for _ in 0..n {
-                translate_slot_display(r, out, src, dst)?;
+                translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
             }
-            translate_slot_display(r, out, src, dst)?;
-            translate_slot_display(r, out, src, dst)?;
+            translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
+            translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
         }
         2 => {
             for _ in 0..4 {
-                translate_slot_display(r, out, src, dst)?;
+                translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
             }
             write_varint(out, read_varint(r)?);
             copy_bytes(r, out, 4)?;
         }
         3 => {
             for _ in 0..3 {
-                translate_slot_display(r, out, src, dst)?;
+                translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
             }
         }
         4 => {
             for _ in 0..5 {
-                translate_slot_display(r, out, src, dst)?;
+                translate_slot_display_with_cfg(r, out, src, dst, cfg)?;
             }
         }
         _ => {}
@@ -2629,6 +3085,17 @@ pub fn translate_merchant_offers(
     src: ProtocolVersion,
     dst: ProtocolVersion,
 ) -> WireResult<()> {
+    translate_merchant_offers_with_cfg(r, out, src, dst, None)
+}
+
+/// Translate `MerchantOffers` with optional `ConfigState` for synced registry remapping.
+pub fn translate_merchant_offers_with_cfg(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
     write_varint(out, read_varint(r)?); // container_id
     let n = read_count(r, 1024)?;
     write_varint(out, n as i32);
@@ -2637,32 +3104,32 @@ pub fn translate_merchant_offers(
     for _ in 0..n {
         match (src_comp, dst_comp) {
             (true, true) => {
-                translate_item_cost(r, out, src, dst)?;
-                translate_slot(r, out, src, dst)?;
+                translate_item_cost(r, out, src, dst, cfg)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
                 let has_b = read_bool(r)?;
                 write_bool(out, has_b);
                 if has_b {
-                    translate_item_cost(r, out, src, dst)?;
+                    translate_item_cost(r, out, src, dst, cfg)?;
                 }
             }
             (false, false) => {
-                translate_slot(r, out, src, dst)?;
-                translate_slot(r, out, src, dst)?;
-                translate_slot(r, out, src, dst)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
             }
             (true, false) => {
-                legacy_items::translate_item_cost_to_legacy(r, out, src, dst, None)?;
-                translate_slot(r, out, src, dst)?;
+                legacy_items::translate_item_cost_to_legacy(r, out, src, dst, cfg)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
                 if read_bool(r)? {
-                    legacy_items::translate_item_cost_to_legacy(r, out, src, dst, None)?;
+                    legacy_items::translate_item_cost_to_legacy(r, out, src, dst, cfg)?;
                 } else {
                     write_bool(out, false);
                 }
             }
             (false, true) => {
-                legacy_items::translate_legacy_to_item_cost(r, out, src, dst, false, None)?;
-                translate_slot(r, out, src, dst)?;
-                legacy_items::translate_legacy_to_item_cost(r, out, src, dst, true, None)?;
+                legacy_items::translate_legacy_to_item_cost(r, out, src, dst, false, cfg)?;
+                translate_slot_with_cfg(r, out, src, dst, cfg)?;
+                legacy_items::translate_legacy_to_item_cost(r, out, src, dst, true, cfg)?;
             }
         }
         copy_bytes(r, out, 1 + 4 + 4 + 4 + 4 + 4 + 4)?;
@@ -2678,6 +3145,7 @@ fn translate_item_cost(
     out: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let maps = ViaMappings::global();
     let item_id = read_varint(r)?;
@@ -2685,5 +3153,5 @@ fn translate_item_cost(
     let count = read_varint(r)?;
     write_varint(out, mapped);
     write_varint(out, count);
-    translate_exact_component_matcher(r, out, src, dst)
+    translate_exact_component_matcher_inner(r, out, src, dst, false, 0, cfg)
 }

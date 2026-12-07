@@ -40,6 +40,13 @@ pub fn tick(server: &mut beichen_state::ServerState) {
         if !server.worlds().levels[i].entities_tick() {
             continue;
         }
+        let spawner_rate = server.level_knobs(id).paper_world.tick_rates.mob_spawner;
+        if spawner_rate <= 0
+            || (spawner_rate > 1
+                && server.worlds().levels[i].world_ticks.game_time() % spawner_rate as i64 != 0)
+        {
+            continue;
+        }
         // `DistanceManager`-style probe snapshot (same shape `level_ctx`
         // builds): world simulation reads position + spectator/alive/creative.
         let probes: Vec<PlayerProbe> = server

@@ -1075,7 +1075,7 @@ pub fn strip_named_enchants(stack: &mut ItemStack, names: &[&str]) -> bool {
         };
         if let Some(keep) = cleaned {
             if keep.is_empty() {
-                stack.patch.remove_named(comp_name);
+                stack.patch.clear_named(comp_name);
                 if comp_name == "minecraft:stored_enchantments"
                     && stack.item.name() == "minecraft:enchanted_book"
                 {

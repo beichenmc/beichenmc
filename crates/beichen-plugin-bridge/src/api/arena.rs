@@ -559,10 +559,23 @@ impl Api<'_> {
         let Some(e) = self.server.entity_of_mut(eid) else {
             return false;
         };
-        let before = e.meta_value_at(0);
-        let EntData::Mob(m) = &mut e.data else {
-            return false;
-        };
+        apply_entity_glowing(e, glowing)
+    }
+}
+
+/// Toggle the glowing outline on any non-player entity.
+///
+/// For `EntData::Mob`, maintains the `minecraft:glowing` effect (and clears
+/// `e.glowing` when disabling so NBT-loaded `Glowing:1b` mobs also stop
+/// glowing). For all other `EntData` variants (displays, item frames, end
+/// crystals, armor stands, etc.), toggles `e.glowing` directly so `base_meta`
+/// emits the shared `GLOWING` flag bit (index 0, bit 6).
+fn apply_entity_glowing(
+    e: &mut beichen_player::entity::store::NonPlayerEntity,
+    glowing: bool,
+) -> bool {
+    let before = e.meta_value_at(0);
+    if let EntData::Mob(m) = &mut e.data {
         let Some(eff) = MobEffect::from_name("minecraft:glowing") else {
             return false;
         };
@@ -573,10 +586,13 @@ impl Api<'_> {
             m.living.effects.insert(eff.id, inst);
         } else {
             m.living.effects.remove(&eff.id);
+            e.glowing = false;
         }
-        e.push_meta_if_changed(0, before);
-        true
+    } else {
+        e.glowing = glowing;
     }
+    e.push_meta_if_changed(0, before);
+    true
 }
 
 impl arena_wit::Host for ServerCtx {
@@ -865,3 +881,169 @@ impl arena_wit::Host for ServerCtx {
 
 
 pub use beichen_state::schematic_baker::SchematicBaker;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beichen_player::entity::crystal::CrystalData;
+    use beichen_player::entity::living::MobData;
+    use beichen_player::entity::store::{
+        DisplayKind, INITIAL_ACCELERATION_POWER, NonPlayerEntity,
+    };
+    use mc_protocol::metadata::EntityDataValue;
+
+    fn entity_for_test(eid: i32, data: EntData) -> NonPlayerEntity {
+        let kind = data.kind();
+        NonPlayerEntity {
+            eid,
+            uuid: Uuid::from_u128(eid as u128),
+            kind,
+            data,
+            random: mc_random::GameRng::stream(0, eid as u64),
+            pos: Vec3::new(0.0, 64.0, 0.0),
+            vel: Vec3::default(),
+            level: LevelId(0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            on_ground: false,
+            owner: None,
+            owner_uuid: None,
+            left_owner: false,
+            last_deflected_by: None,
+            acceleration_power: INITIAL_ACCELERATION_POWER,
+            passengers: Vec::new(),
+            passenger_save_order: Vec::new(),
+            vehicle: None,
+            meta_dirty: Vec::new(),
+            meta_rev: 0,
+            removed: false,
+            spawn_data: 0,
+            tick_count: 0,
+            remaining_fire_ticks: 0,
+            fire_bit_sent: false,
+            ticks_frozen: 0,
+            is_in_powder_snow: false,
+            stuck_speed_multiplier: Vec3::default(),
+            first_tick: true,
+            item_last_move: None,
+            last_known_speed: Vec3::ZERO,
+            last_known_position: None,
+            recent_kinetic_enemies: Default::default(),
+            fall_distance: 0.0,
+            step: beichen_world::game_event::StepTracker::default(),
+            experience_consumed: false,
+            custom_name: None,
+            custom_name_visible: false,
+            silent: false,
+            no_gravity: false,
+            glowing: false,
+            collidable: true,
+            permanently_invulnerable: false,
+            invulnerable_time: 0,
+            portal_cooldown: 0,
+            portal_process: None,
+            tags: Vec::new(),
+            check_interval: 0,
+        }
+    }
+
+    fn shared_flags(e: &NonPlayerEntity) -> u8 {
+        match e.meta_value_at(0) {
+            Some(EntityDataValue::Byte(b)) => b as u8,
+            other => panic!("expected Byte at meta index 0, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_glowing_toggles_non_mob_entities_and_queues_meta() {
+        let non_mobs = vec![
+            entity_for_test(
+                1,
+                EntData::Display {
+                    kind: Box::new(DisplayKind::Block(mc_data::block::BlockState::AIR)),
+                    interpolation_start: 0,
+                    interpolation_duration: 0,
+                    pos_rot_interpolation_duration: 0,
+                    translation: [0.0; 3],
+                    scale: [1.0; 3],
+                    left_rotation: [0.0, 0.0, 0.0, 1.0],
+                    right_rotation: [0.0, 0.0, 0.0, 1.0],
+                    billboard: 0,
+                    brightness: -1,
+                    view_range: 1.0,
+                    shadow_radius: 0.0,
+                    shadow_strength: 1.0,
+                    width: 0.0,
+                    height: 0.0,
+                    glow_color: -1,
+                },
+            ),
+            entity_for_test(
+                2,
+                EntData::ItemFrame {
+                    glow: false,
+                    block_pos: BlockPos::new(0, 64, 0),
+                    facing: 2,
+                    item: None,
+                    rotation: 0,
+                    invisible: false,
+                    fixed: true,
+                    drop_chance: 1.0,
+                },
+            ),
+            entity_for_test(3, EntData::Crystal(Box::new(CrystalData::default()))),
+        ];
+
+        for mut ent in non_mobs {
+            assert_eq!(shared_flags(&ent) & beichen_player::shared_flags::GLOWING, 0);
+
+            assert!(apply_entity_glowing(&mut ent, true));
+            assert!(ent.glowing);
+            assert_ne!(shared_flags(&ent) & beichen_player::shared_flags::GLOWING, 0);
+            assert_eq!(ent.meta_dirty.len(), 1);
+            assert_eq!(ent.meta_dirty[0].index, 0);
+
+            // Re-applying true does not emit redundant dirty metadata.
+            ent.meta_dirty.clear();
+            assert!(apply_entity_glowing(&mut ent, true));
+            assert!(ent.meta_dirty.is_empty());
+
+            // Disabling clears both `glowing` and the shared flag bit.
+            assert!(apply_entity_glowing(&mut ent, false));
+            assert!(!ent.glowing);
+            assert_eq!(shared_flags(&ent) & beichen_player::shared_flags::GLOWING, 0);
+            assert_eq!(ent.meta_dirty.len(), 1);
+            assert_eq!(ent.meta_dirty[0].index, 0);
+        }
+    }
+
+    #[test]
+    fn set_glowing_toggles_mob_effect_and_clears_nbt_glowing_tag() {
+        let mut mob = entity_for_test(
+            10,
+            EntData::Mob(Box::new(MobData::new("minecraft:zombie").expect("zombie"))),
+        );
+        mob.glowing = true; // e.g., loaded from NBT `Glowing:1b`
+
+        assert!(apply_entity_glowing(&mut mob, true));
+        let eff_id = MobEffect::from_name("minecraft:glowing").unwrap().id;
+        if let EntData::Mob(m) = &mob.data {
+            assert!(m.living.effects.contains_key(&eff_id));
+        } else {
+            unreachable!();
+        }
+        assert_ne!(shared_flags(&mob) & beichen_player::shared_flags::GLOWING, 0);
+
+        mob.meta_dirty.clear();
+        assert!(apply_entity_glowing(&mut mob, false));
+        assert!(!mob.glowing);
+        if let EntData::Mob(m) = &mob.data {
+            assert!(!m.living.effects.contains_key(&eff_id));
+        } else {
+            unreachable!();
+        }
+        assert_eq!(shared_flags(&mob) & beichen_player::shared_flags::GLOWING, 0);
+        assert_eq!(mob.meta_dirty.len(), 1);
+        assert_eq!(mob.meta_dirty[0].index, 0);
+    }
+}

@@ -152,6 +152,15 @@ pub struct PluginCommandSpec {
     pub subs: Vec<PluginManifestSub>,
 }
 
+/// Administrative runtime WASM plugin lifecycle operations (`/plugin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginAdminOp {
+    List,
+    Load(String),
+    Reload(String),
+    Unload(String),
+}
+
 /// Menu / inventory synchronization verbs exposed on [`HostOps`].
 #[derive(Clone, Copy, Debug)]
 pub enum MenuSyncOp {
@@ -510,6 +519,8 @@ pub trait HostOps {
     fn has_command_root(&self, name: &str) -> bool;
     fn command_root_names(&self) -> Vec<String>;
     fn register_plugin_command(&mut self, spec: &PluginCommandSpec);
+    fn reset_plugin_commands(&mut self);
+    fn broadcast_command_trees(&self);
     fn set_plugin_command_permission(
         &mut self,
         path: &[String],
@@ -2008,6 +2019,31 @@ pub trait GameHooks: Send {
         self.portal_create_allowed(pos, reason)
     }
 
+    /// Synchronous piston push/retract veto for protection plugins (`beichenmc:block-physics`).
+    #[allow(clippy::too_many_arguments)]
+    fn block_piston_allowed(
+        &mut self,
+        _world_key: &str,
+        _piston: BlockPos,
+        _direction: u8,
+        _extending: bool,
+        _moved_from: &[BlockPos],
+        _moved_to: &[BlockPos],
+        _destroyed: &[BlockPos],
+    ) -> bool {
+        true
+    }
+
+    /// Synchronous fluid-flow veto (`water` / `lava`) for protection plugins (`beichenmc:block-physics`).
+    fn block_from_to_allowed(&mut self, _world_key: &str, _from: BlockPos, _to: BlockPos, _fluid: &str) -> bool {
+        true
+    }
+
+    /// Synchronous fire spread / burnout / lava-ignition veto for protection plugins (`beichenmc:block-physics`).
+    fn block_spread_allowed(&mut self, _world_key: &str, _source: BlockPos, _target: BlockPos, _block: &str) -> bool {
+        true
+    }
+
     /// `InventoryPickupItemEvent` — a hopper is about to pull `stack` off the
     /// ground at `pos`. Return `false` to leave it there.
     fn hopper_pickup_allowed(&mut self, _pos: BlockPos, _stack: &mc_protocol::item::ItemStack) -> bool {
@@ -2106,6 +2142,20 @@ pub trait GameHooks: Send {
         _tick_ends: &[i32],
     ) -> Vec<bool> {
         vec![true; moves.len()]
+    }
+
+    /// Execute a runtime WASM plugin administration command (`/plugin list|load|reload|unload`).
+    fn plugin_admin(
+        &mut self,
+        _host: &mut dyn HostOps,
+        _op: PluginAdminOp,
+    ) -> Result<String, String> {
+        Err("WASM plugins are not enabled on this server.".into())
+    }
+
+    /// `(plugin_name, version)` pairs for loaded WASM plugins that declare `version = "..."` in their manifest.
+    fn loaded_plugin_versions(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
 

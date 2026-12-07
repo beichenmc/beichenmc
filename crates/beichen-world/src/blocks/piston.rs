@@ -325,14 +325,38 @@ pub fn do_block_event_dyn(server: &mut dyn LevelAccess, pos: BlockPos, b0: u8, b
 fn move_blocks(mut server: &mut dyn LevelAccess, piston_pos: BlockPos, d: u8, extending: bool) -> bool {
     let server = &mut server;
     let arm = offset(piston_pos, d);
-    if !extending && is_piston_head(server.get_block(arm)) {
+    let removed_arm = if !extending && is_piston_head(server.get_block(arm)) {
+        let prev = server.get_block(arm);
         server.set_block(arm, BlockState::AIR, 276);
-    }
+        Some(prev)
+    } else {
+        None
+    };
     let Some(res) = resolve(&*server, piston_pos, d, extending) else {
         return false;
     };
     let sticky = is_sticky_base(server.get_block(piston_pos));
     let push_dir = if extending { d } else { dir::opposite(d) };
+
+    // Synchronous protection hook: allow plugins to veto piston moves crossing borders
+    // before any block is mutated.
+    let mut moved_to: Vec<BlockPos> = res.to_push.iter().map(|&p| offset(p, push_dir)).collect();
+    if extending {
+        moved_to.push(arm);
+    }
+    if !server.block_piston_allowed(
+        piston_pos,
+        d,
+        extending,
+        &res.to_push,
+        &moved_to,
+        &res.to_destroy,
+    ) {
+        if let Some(prev_arm) = removed_arm {
+            server.set_block(arm, prev_arm, 276);
+        }
+        return false;
+    }
 
     // Snapshot every pushed block before any cell is overwritten.
     let shapes: Vec<BlockState> = res.to_push.iter().map(|&p| server.get_block(p)).collect();

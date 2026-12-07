@@ -3233,10 +3233,68 @@ pub fn tick_random(server: &mut impl LevelAccess, pos: BlockPos, state: BlockSta
     tick_random_dyn(server, pos, state);
 }
 
+/// Returns `true` when a block's random-tick behavior is passive/cosmetic
+/// growth or spread (kelp, grass/mycelium/podzol/farmland/nylium, vines,
+/// crops, stems, sugar cane, cactus, bamboo, mushrooms, dripstone, amethyst,
+/// etc.) whose mutations should be ignored by the 3D replay block-delta sink.
+///
+/// Leaf decay (`Kind::Leaf`), sapling tree growth, and ice/snow melt remain
+/// recorded, and player-initiated placement/breaking of any block is unaffected.
+pub fn suppress_replay_deltas_for_random_tick(
+    behaviors: &BlockBehaviors,
+    state: BlockState,
+) -> bool {
+    let block = state.block();
+    let kind = behaviors.kind(block);
+    if kind == Leaf {
+        return false;
+    }
+    if kind == Soil || kind == Speleothem {
+        return true;
+    }
+    let name = block.name();
+    if matches!(
+        name,
+        "minecraft:kelp"
+            | "minecraft:vine"
+            | "minecraft:cave_vines"
+            | "minecraft:twisting_vines"
+            | "minecraft:weeping_vines"
+            | "minecraft:bamboo"
+            | "minecraft:bamboo_sapling"
+            | "minecraft:sugar_cane"
+            | "minecraft:cactus"
+            | "minecraft:sweet_berry_bush"
+            | "minecraft:nether_wart"
+            | "minecraft:cocoa"
+            | "minecraft:pitcher_crop"
+            | "minecraft:chorus_flower"
+            | "minecraft:budding_amethyst"
+            | "minecraft:mangrove_propagule"
+    ) {
+        return true;
+    }
+    misc::is_mushroom(name)
+        || misc::is_nylium(name)
+        || misc::crop(name).is_some()
+        || misc::stem(name).is_some()
+}
+
 /// Non-generic core of [`tick_random`], compiled once inside `libbeichen_world.rlib`.
 #[inline(never)]
 pub fn tick_random_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockState) {
-    let server = &mut server;
+    let suppress = server.world().replay_deltas.active()
+        && suppress_replay_deltas_for_random_tick(server.behaviors(), state);
+    if suppress {
+        server.world_mut().replay_deltas.push_suppress();
+    }
+    tick_random_inner(&mut server, pos, state);
+    if suppress {
+        server.world_mut().replay_deltas.pop_suppress();
+    }
+}
+
+fn tick_random_inner(server: &mut &mut dyn LevelAccess, pos: BlockPos, state: BlockState) {
     // `TurtleEggBlock.randomTick` (`TurtleEggBlock`).
     if state.block().name() == "minecraft:turtle_egg" {
         turtle_egg::random_tick(server, pos, state);
@@ -3602,6 +3660,60 @@ mod block_tag_set_tests {
             for id in 0..Block::count() as u16 {
                 assert_eq!(set.contains(Block(id)), mc_data::tags::block_contains(tag, id), "{tag} block {id}");
             }
+        }
+    }
+
+    #[test]
+    fn replay_random_tick_suppression_skips_growth_and_keeps_leaf_decay() {
+        let behaviors = super::BlockBehaviors::vanilla();
+        for name in [
+            "minecraft:kelp",
+            "minecraft:grass_block",
+            "minecraft:mycelium",
+            "minecraft:podzol",
+            "minecraft:farmland",
+            "minecraft:crimson_nylium",
+            "minecraft:warped_nylium",
+            "minecraft:vine",
+            "minecraft:cave_vines",
+            "minecraft:twisting_vines",
+            "minecraft:weeping_vines",
+            "minecraft:sugar_cane",
+            "minecraft:cactus",
+            "minecraft:bamboo",
+            "minecraft:bamboo_sapling",
+            "minecraft:wheat",
+            "minecraft:pumpkin_stem",
+            "minecraft:sweet_berry_bush",
+            "minecraft:nether_wart",
+            "minecraft:cocoa",
+            "minecraft:red_mushroom",
+            "minecraft:pointed_dripstone",
+            "minecraft:budding_amethyst",
+        ] {
+            let st = Block::from_name(name)
+                .unwrap_or_else(|| panic!("missing block {name}"))
+                .default_state();
+            assert!(
+                super::suppress_replay_deltas_for_random_tick(&behaviors, st),
+                "expected {name} random tick to be suppressed from replay deltas"
+            );
+        }
+
+        for name in [
+            "minecraft:oak_leaves",
+            "minecraft:spruce_leaves",
+            "minecraft:oak_sapling",
+            "minecraft:ice",
+            "minecraft:snow",
+        ] {
+            let st = Block::from_name(name)
+                .unwrap_or_else(|| panic!("missing block {name}"))
+                .default_state();
+            assert!(
+                !super::suppress_replay_deltas_for_random_tick(&behaviors, st),
+                "expected {name} random tick to remain recorded in replay deltas"
+            );
         }
     }
 }

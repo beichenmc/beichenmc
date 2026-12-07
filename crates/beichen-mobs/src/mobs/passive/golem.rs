@@ -114,6 +114,9 @@ pub fn iron_golem_attack(server: &mut beichen_state::ServerState, eid: i32, targ
     let Some((damage_attr, src_pos)) = ({
         let Some(e) = server.entity_of(eid) else { return false };
         let EntData::Mob(mob) = &e.data else { return false };
+        if mob.living.is_dead_or_dying() {
+            return false;
+        }
         // `DamageSources.mobAttack(this)` (`IronGolem`): the golem is the direct entity, so its feet.
         Some((mob.living.attributes.value_now("attack_damage") as f32, e.feet_pos()))
     }) else {

@@ -477,12 +477,22 @@ pub fn translate_s2c_registry_data(
             // but not in vanilla `client_ver`: map to a safe existing client entry ID!
             id_map.push(-1); // resolved right below once all entries are indexed
         } else {
-            // Custom server entry (non-vanilla namespace or custom datapack entry): keep it!
+            // Custom server entry (non-vanilla namespace or custom datapack entry): keep and
+            // translate/sanitize its NBT schema for `client_ver`!
             let cid = client_entries.len() as i32;
             key_to_client_idx.insert(key.clone(), cid);
-            let payload = backend_nbt
-                .clone()
-                .or_else(|| maps.synced_entry_nbt(client_ver, &reg_name, &client_spec.entries[0].0));
+            if reg_name == "minecraft:dimension_type" {
+                state.dimension_name_to_id.insert(key.clone(), cid);
+            }
+            let payload = match backend_nbt.clone() {
+                Some(mut tag) => {
+                    if backend_ver != client_ver {
+                        sanitize_registry_entry_nbt(&reg_name, &mut tag, backend_ver, client_ver);
+                    }
+                    Some(tag)
+                }
+                None => maps.synced_entry_nbt(client_ver, &reg_name, &client_spec.entries[0].0),
+            };
             client_entries.push((key.clone(), payload));
             id_map.push(cid);
         }
@@ -837,6 +847,14 @@ pub fn translate_config_clientbound(
             }
             return Ok(Vec::new());
         }
+        // Backend (`1.21.9+`) sends `CodeOfConduct` to a `<=1.21.8` client that lacks it:
+        // auto-queue unit `AcceptCodeOfConduct` back to the backend so Configuration does not stall.
+        ConfigClientbound::CodeOfConduct if client_ver < ProtocolVersion::V1_21_9 => {
+            if let Some(acc_c2s) = maps.config_c2s(backend_ver, ConfigServerbound::AcceptCodeOfConduct) {
+                state.pending_backend_packets.push((acc_c2s, Vec::new()));
+            }
+            return Ok(Vec::new());
+        }
         // `ResourcePackPush` (765+) -> `ResourcePack` (764)
         ConfigClientbound::ResourcePackPush if client_ver == ProtocolVersion::V1_20_2 => {
             let Some(rp_id) = maps.config_s2c(client_ver, ConfigClientbound::ResourcePack) else {
@@ -1061,5 +1079,1300 @@ pub fn translate_config_serverbound(
             Ok(vec![(dst_id, out)])
         }
         _ => Ok(vec![(dst_id, body.to_vec())]),
+    }
+}
+
+// ============================================================================
+// Custom RegistryData NBT Schema Sanitization (`1.20.1 ..= 26.3`)
+// ============================================================================
+
+const MAX_REG_NBT_DEPTH: usize = 32;
+
+/// Translate and sanitize a custom synced-registry entry NBT compound from `src` to `dst`
+/// so custom server/datapack entries (`dimension_type`, `worldgen/biome`, `timeline`,
+/// `enchantment`, `painting_variant`, `wolf_variant`, `wolf_sound_variant`, trims, etc.)
+/// decode cleanly across all supported protocol versions (`1.20.1 ..= 26.3`).
+pub fn sanitize_registry_entry_nbt(
+    reg_name: &str,
+    tag: &mut Tag,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+) {
+    if src == dst {
+        return;
+    }
+    let Tag::Compound(root) = tag else {
+        return;
+    };
+    let canon = canonical_reg_name(reg_name);
+    match canon.as_str() {
+        "minecraft:dimension_type" => sanitize_dimension_type(root, src, dst),
+        "minecraft:worldgen/biome" => sanitize_biome(root, src, dst),
+        "minecraft:timeline" => sanitize_timeline(root, src, dst),
+        "minecraft:enchantment" => sanitize_enchantment(root, src, dst),
+        "minecraft:painting_variant" => sanitize_painting_variant(root, src, dst),
+        "minecraft:jukebox_song" => {
+            if let Some(desc) = root.get_mut("description") {
+                crate::text::translate_text_tag(desc, src, dst);
+            }
+        }
+        "minecraft:trim_material" => sanitize_trim_material(root, src, dst),
+        "minecraft:trim_pattern" => sanitize_trim_pattern(root, src, dst),
+        "minecraft:wolf_variant" => sanitize_wolf_variant(root, src, dst),
+        "minecraft:wolf_sound_variant" => sanitize_wolf_sound_variant(root, src, dst),
+        "minecraft:cat_variant"
+        | "minecraft:chicken_variant"
+        | "minecraft:cow_variant"
+        | "minecraft:pig_variant" => {
+            if dst < ProtocolVersion::V26_1 {
+                root.remove("baby_asset_id");
+            } else if !root.contains_key("baby_asset_id")
+                && let Some(asset) = root.get_str("asset_id").map(str::to_owned)
+            {
+                root.put_str("baby_asset_id", asset);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tag_bool(t: &Tag) -> Option<bool> {
+    match t {
+        Tag::Byte(b) => Some(*b != 0),
+        Tag::Int(i) => Some(*i != 0),
+        _ => None,
+    }
+}
+
+fn parse_color_int(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Int(v) => Some(*v & 0x00FF_FFFF),
+        Tag::Long(v) => Some((*v as i32) & 0x00FF_FFFF),
+        Tag::String(s) => {
+            let hex = s.trim().strip_prefix('#')?;
+            if hex.len() == 6 {
+                u32::from_str_radix(hex, 16).ok().map(|v| (v & 0x00FF_FFFF) as i32)
+            } else if hex.len() == 8 {
+                u32::from_str_radix(hex, 16).ok().map(|v| (v & 0x00FF_FFFF) as i32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn format_rgb_hex(rgb: i32) -> String {
+    format!("#{:06x}", (rgb as u32) & 0x00FF_FFFF)
+}
+
+fn unwrap_attr_value(t: &Tag) -> &Tag {
+    if let Tag::Compound(c) = t
+        && let Some(arg) = c.get("argument")
+    {
+        return arg;
+    }
+    t
+}
+
+fn is_env_attr_supported(key: &str, dst: ProtocolVersion) -> bool {
+    let bare = key.strip_prefix("minecraft:").unwrap_or(key);
+    match bare {
+        "visual/ambient_light_color" => dst >= ProtocolVersion::V26_1,
+        "gameplay/straw_bed_rule"
+        | "gameplay/creature_world_gen_spawn_probability"
+        | "gameplay/natural_mob_spawns" => dst >= ProtocolVersion::V26_3,
+        _ => true,
+    }
+}
+
+/// Sanitize an `attributes` or timeline `tracks` compound containing environment attributes.
+fn sanitize_environment_attributes(
+    attrs: &mut Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+) {
+    let unsupported: Vec<String> = attrs
+        .keys()
+        .filter(|k| !is_env_attr_supported(k, dst))
+        .cloned()
+        .collect();
+    for k in unsupported {
+        attrs.remove(&k);
+    }
+
+    for (key, val) in attrs.iter_mut() {
+        let bare = key.strip_prefix("minecraft:").unwrap_or(key);
+        match bare {
+            "gameplay/bed_rule" => sanitize_bed_rule_value(val, src, dst),
+            "visual/ambient_particles" | "visual/default_dripstone_particle" => {
+                sanitize_nbt_particles(val, src, dst, 0);
+            }
+            _ => {
+                // Timeline tracks or custom attributes may also hold particle payloads in keyframes.
+                sanitize_nbt_particles(val, src, dst, 0);
+            }
+        }
+    }
+}
+
+fn sanitize_bed_rule_value(val: &mut Tag, src: ProtocolVersion, dst: ProtocolVersion) {
+    let Tag::Compound(c) = val else {
+        return;
+    };
+    if let Some(arg) = c.get_mut("argument") {
+        sanitize_bed_rule_value(arg, src, dst);
+        return;
+    }
+    if let Some(Tag::List(kfs)) = c.get_mut("keyframes") {
+        for kf in &mut kfs.0 {
+            if let Tag::Compound(kc) = kf
+                && let Some(v) = kc.get_mut("value")
+            {
+                sanitize_bed_rule_value(v, src, dst);
+            }
+        }
+        return;
+    }
+    if src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3 {
+        if let Some(v) = c.remove("destroy_on_use") {
+            c.insert("explodes", v);
+        }
+        c.remove("destroy_on_leave");
+    } else if src < ProtocolVersion::V26_3 && dst >= ProtocolVersion::V26_3
+        && let Some(v) = c.remove("explodes")
+    {
+        c.insert("destroy_on_use", v);
+    }
+    if let Some(err) = c.get_mut("error_message") {
+        crate::text::translate_text_tag(err, src, dst);
+    }
+}
+
+/// Recursively sanitize NBT particle options (`{type: "minecraft:...", ...}`), block states,
+/// and item references inside registry NBT (biomes, dimension attributes, timelines, enchantments).
+fn sanitize_nbt_particles(
+    tag: &mut Tag,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) {
+    if depth >= MAX_REG_NBT_DEPTH {
+        return;
+    }
+    let maps = ViaMappings::global();
+    match tag {
+        Tag::Compound(c) => {
+            if let Some(raw_ty) = c.get_str("type").map(str::to_owned) {
+                let canon_ty = canonical_reg_name(&raw_ty);
+                if maps
+                    .registry_id_by_name(RegistryKind::ParticleType, src, &canon_ty)
+                    .is_some()
+                    || matches!(
+                        canon_ty.as_str(),
+                        "minecraft:red_poplar_leaves"
+                            | "minecraft:orange_poplar_leaves"
+                            | "minecraft:yellow_poplar_leaves"
+                    )
+                {
+                    sanitize_single_particle_compound(c, &canon_ty, src, dst);
+                }
+            }
+            for (_, v) in c.iter_mut() {
+                sanitize_nbt_particles(v, src, dst, depth + 1);
+            }
+        }
+        Tag::List(list) => {
+            for item in &mut list.0 {
+                sanitize_nbt_particles(item, src, dst, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_single_particle_compound(
+    c: &mut Compound,
+    canon_ty: &str,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+) {
+    let maps = ViaMappings::global();
+    // 26.3 poplar leaf particles -> tinted_leaves (1.21.5..=26.2) / cherry_leaves (<=1.21.4)
+    if src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3 {
+        let leaf_color: Option<i32> = match canon_ty {
+            "minecraft:red_poplar_leaves" => Some(0xFF_B83227u32 as i32),
+            "minecraft:orange_poplar_leaves" => Some(0xFF_E07A22u32 as i32),
+            "minecraft:yellow_poplar_leaves" => Some(0xFF_E5C138u32 as i32),
+            _ => None,
+        };
+        if let Some(argb) = leaf_color {
+            if dst >= ProtocolVersion::V1_21_5 {
+                c.put_str("type", "minecraft:tinted_leaves");
+                c.put_int("color", argb);
+            } else {
+                c.put_str("type", "minecraft:cherry_leaves");
+                c.remove("color");
+            }
+            return;
+        }
+    }
+
+    // Check if the particle type exists in `dst`; if not, remap via registry table or fall back to ash.
+    if maps
+        .registry_id_by_name(RegistryKind::ParticleType, dst, canon_ty)
+        .is_none()
+    {
+        let mapped_name = maps
+            .registry_id_by_name(RegistryKind::ParticleType, src, canon_ty)
+            .and_then(|sid| maps.map_registry(RegistryKind::ParticleType, src, dst, sid))
+            .and_then(|did| maps.registry_name(RegistryKind::ParticleType, dst, did))
+            .map(str::to_owned);
+        if let Some(name) = mapped_name {
+            c.put_str("type", name);
+        } else {
+            c.put_str("type", "minecraft:ash");
+            for field in [
+                "block_state",
+                "item",
+                "color",
+                "scale",
+                "power",
+                "duration",
+                "destination",
+                "arrival_in_ticks",
+                "roll",
+                "target",
+                "from_color",
+                "to_color",
+                "delay",
+            ] {
+                c.remove(field);
+            }
+            return;
+        }
+    }
+
+    // Sanitize block_state payload on block-bearing particles so unknown blocks/properties don't fail decode.
+    if let Some(bs) = c.get_mut("block_state") {
+        sanitize_nbt_block_state(bs, src, dst);
+    }
+    if let Some(it) = c.get_mut("item") {
+        sanitize_nbt_item_ref(it, src, dst);
+    }
+}
+
+fn sanitize_nbt_block_state(bs: &mut Tag, src: ProtocolVersion, dst: ProtocolVersion) {
+    let maps = ViaMappings::global();
+    match bs {
+        Tag::String(name) => {
+            let canon = canonical_reg_name(name);
+            if maps.registry_id_by_name(RegistryKind::Block, dst, &canon).is_none() {
+                let mapped = maps
+                    .registry_id_by_name(RegistryKind::Block, src, &canon)
+                    .and_then(|sid| maps.map_registry(RegistryKind::Block, src, dst, sid))
+                    .and_then(|did| maps.registry_name(RegistryKind::Block, dst, did))
+                    .unwrap_or("minecraft:stone");
+                *name = mapped.to_owned();
+            }
+        }
+        Tag::Compound(c) => {
+            if let Some(raw_name) = c.get_str("Name").map(str::to_owned) {
+                let canon = canonical_reg_name(&raw_name);
+                if maps.registry_id_by_name(RegistryKind::Block, dst, &canon).is_none() {
+                    let mapped = maps
+                        .registry_id_by_name(RegistryKind::Block, src, &canon)
+                        .and_then(|sid| maps.map_registry(RegistryKind::Block, src, dst, sid))
+                        .and_then(|did| maps.registry_name(RegistryKind::Block, dst, did))
+                        .unwrap_or("minecraft:stone");
+                    c.put_str("Name", mapped);
+                    c.remove("Properties");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_nbt_item_ref(it: &mut Tag, src: ProtocolVersion, dst: ProtocolVersion) {
+    let maps = ViaMappings::global();
+    match it {
+        Tag::String(name) => {
+            let canon = canonical_reg_name(name);
+            if maps.registry_id_by_name(RegistryKind::Item, dst, &canon).is_none() {
+                let mapped = maps
+                    .registry_id_by_name(RegistryKind::Item, src, &canon)
+                    .and_then(|sid| maps.map_registry(RegistryKind::Item, src, dst, sid))
+                    .and_then(|did| maps.registry_name(RegistryKind::Item, dst, did))
+                    .unwrap_or("minecraft:stone");
+                *name = mapped.to_owned();
+            }
+        }
+        Tag::Compound(c) => {
+            if let Some(raw_id) = c.get_str("id").map(str::to_owned) {
+                let canon = canonical_reg_name(&raw_id);
+                if maps.registry_id_by_name(RegistryKind::Item, dst, &canon).is_none() {
+                    let mapped = maps
+                        .registry_id_by_name(RegistryKind::Item, src, &canon)
+                        .and_then(|sid| maps.map_registry(RegistryKind::Item, src, dst, sid))
+                        .and_then(|did| maps.registry_name(RegistryKind::Item, dst, did))
+                        .unwrap_or("minecraft:stone");
+                    c.put_str("id", mapped);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_dimension_type(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    let src_env = src >= ProtocolVersion::V1_21_11;
+    let dst_env = dst >= ProtocolVersion::V1_21_11;
+
+    match (src_env, dst_env) {
+        (true, false) => {
+            // Downgrade 1.21.11+ environment-attribute schema -> <=1.21.10 flat fields
+            let skybox = root.get_str("skybox").unwrap_or("overworld").to_owned();
+            let has_fixed_time = root.get("has_fixed_time").and_then(tag_bool).unwrap_or(false);
+            let attrs = root.remove("attributes");
+            let attrs_c = attrs.as_ref().and_then(Tag::as_compound);
+
+            let bed_works = attrs_c
+                .and_then(|a| a.get("minecraft:gameplay/bed_rule"))
+                .map(unwrap_attr_value)
+                .and_then(Tag::as_compound)
+                .and_then(|b| b.get_str("can_sleep"))
+                .map(|s| s != "never")
+                .unwrap_or(skybox != "none" && skybox != "end");
+            let respawn_anchor_works = attrs_c
+                .and_then(|a| a.get("minecraft:gameplay/respawn_anchor_works"))
+                .map(unwrap_attr_value)
+                .and_then(tag_bool)
+                .unwrap_or(false);
+            let ultrawarm = attrs_c
+                .and_then(|a| a.get("minecraft:gameplay/water_evaporates"))
+                .map(unwrap_attr_value)
+                .and_then(tag_bool)
+                .unwrap_or(false);
+            let piglin_safe = attrs_c
+                .and_then(|a| a.get("minecraft:gameplay/piglins_zombify"))
+                .map(unwrap_attr_value)
+                .and_then(tag_bool)
+                .map(|z| !z)
+                .unwrap_or(false);
+            let has_raids = attrs_c
+                .and_then(|a| a.get("minecraft:gameplay/can_start_raid"))
+                .map(unwrap_attr_value)
+                .and_then(tag_bool)
+                .unwrap_or(true);
+            let cloud_height = attrs_c
+                .and_then(|a| a.get("minecraft:visual/cloud_height"))
+                .map(unwrap_attr_value)
+                .and_then(Tag::as_f64)
+                .map(|v| v.round() as i32);
+
+            let effects = match skybox.as_str() {
+                "none" => "minecraft:the_nether",
+                "end" => "minecraft:the_end",
+                _ => "minecraft:overworld",
+            };
+            root.put_str("effects", effects);
+            root.put_byte("natural", i8::from(!has_fixed_time));
+            root.put_byte("bed_works", i8::from(bed_works));
+            root.put_byte("respawn_anchor_works", i8::from(respawn_anchor_works));
+            root.put_byte("ultrawarm", i8::from(ultrawarm));
+            root.put_byte("piglin_safe", i8::from(piglin_safe));
+            root.put_byte("has_raids", i8::from(has_raids));
+            if has_fixed_time {
+                let ft = if skybox == "none" { 18000i64 } else { 6000i64 };
+                root.put_long("fixed_time", ft);
+            }
+            if dst >= ProtocolVersion::V1_21_6
+                && let Some(ch) = cloud_height
+            {
+                root.put_int("cloud_height", ch);
+            }
+            for k in [
+                "skybox",
+                "cardinal_light",
+                "has_fixed_time",
+                "timelines",
+                "default_clock",
+                "has_ender_dragon_fight",
+            ] {
+                root.remove(k);
+            }
+        }
+        (false, true) => {
+            // Upgrade <=1.21.10 flat dimension_type -> 1.21.11+ environment-attribute schema
+            let effects = root
+                .remove("effects")
+                .and_then(|t| t.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "minecraft:overworld".to_owned());
+            let bed_works = root.remove("bed_works").and_then(|t| tag_bool(&t)).unwrap_or(true);
+            let respawn_anchor = root
+                .remove("respawn_anchor_works")
+                .and_then(|t| tag_bool(&t))
+                .unwrap_or(false);
+            let ultrawarm = root.remove("ultrawarm").and_then(|t| tag_bool(&t)).unwrap_or(false);
+            let piglin_safe = root.remove("piglin_safe").and_then(|t| tag_bool(&t)).unwrap_or(false);
+            let has_raids = root.remove("has_raids").and_then(|t| tag_bool(&t)).unwrap_or(true);
+            let _natural = root.remove("natural");
+            let had_fixed_time = root.remove("fixed_time").is_some();
+            let cloud_height = root.remove("cloud_height").and_then(|t| t.as_f64());
+
+            let (skybox, cardinal_light, timelines) = match effects.as_str() {
+                "minecraft:the_nether" => (Some("none"), Some("nether"), "#minecraft:in_nether"),
+                "minecraft:the_end" => (Some("end"), None, "#minecraft:in_end"),
+                _ => (None, None, "#minecraft:in_overworld"),
+            };
+            if let Some(sb) = skybox {
+                root.put_str("skybox", sb);
+            }
+            if let Some(cl) = cardinal_light {
+                root.put_str("cardinal_light", cl);
+            }
+            if had_fixed_time {
+                root.put_byte("has_fixed_time", 1);
+            }
+            if !root.contains_key("timelines") {
+                root.put_str("timelines", timelines);
+            }
+
+            let mut attrs = Compound::new();
+            let mut bed_rule = Compound::new();
+            if bed_works {
+                bed_rule.put_str("can_set_spawn", "always");
+                bed_rule.put_str("can_sleep", "when_dark");
+            } else {
+                bed_rule.put_str("can_set_spawn", "never");
+                bed_rule.put_str("can_sleep", "never");
+                if dst >= ProtocolVersion::V26_3 {
+                    bed_rule.put_byte("destroy_on_use", 1);
+                } else {
+                    bed_rule.put_byte("explodes", 1);
+                }
+            }
+            attrs.insert("minecraft:gameplay/bed_rule", Tag::Compound(bed_rule));
+            attrs.put_byte("minecraft:gameplay/respawn_anchor_works", i8::from(respawn_anchor));
+            if ultrawarm {
+                attrs.put_byte("minecraft:gameplay/water_evaporates", 1);
+                attrs.put_byte("minecraft:gameplay/fast_lava", 1);
+                attrs.put_byte("minecraft:gameplay/snow_golem_melts", 1);
+            }
+            if piglin_safe {
+                attrs.put_byte("minecraft:gameplay/piglins_zombify", 0);
+            }
+            if !has_raids {
+                attrs.put_byte("minecraft:gameplay/can_start_raid", 0);
+            }
+            if let Some(ch) = cloud_height {
+                attrs.put_float("minecraft:visual/cloud_height", ch as f32);
+            }
+            root.insert("attributes", Tag::Compound(attrs));
+
+            if dst >= ProtocolVersion::V26_1 {
+                let is_end = skybox == Some("end");
+                root.put_byte("has_ender_dragon_fight", i8::from(is_end));
+                if skybox != Some("none") {
+                    root.put_str(
+                        "default_clock",
+                        if is_end { "minecraft:the_end" } else { "minecraft:overworld" },
+                    );
+                }
+            }
+        }
+        (true, true) => {
+            if let Some(Tag::Compound(attrs)) = root.get_mut("attributes") {
+                sanitize_environment_attributes(attrs, src, dst);
+            }
+            if dst < ProtocolVersion::V26_1 {
+                root.remove("default_clock");
+                root.remove("has_ender_dragon_fight");
+            } else if src < ProtocolVersion::V26_1 {
+                let skybox = root.get_str("skybox").unwrap_or("overworld");
+                let is_end = skybox == "end";
+                let is_none = skybox == "none";
+                if !root.contains_key("has_ender_dragon_fight") {
+                    root.put_byte("has_ender_dragon_fight", i8::from(is_end));
+                }
+                if !is_none && !root.contains_key("default_clock") {
+                    root.put_str(
+                        "default_clock",
+                        if is_end { "minecraft:the_end" } else { "minecraft:overworld" },
+                    );
+                }
+            }
+        }
+        (false, false) => {
+            if dst < ProtocolVersion::V1_21_6 {
+                root.remove("cloud_height");
+            }
+        }
+    }
+}
+
+fn sanitize_biome(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    let src_env = src >= ProtocolVersion::V1_21_11;
+    let dst_env = dst >= ProtocolVersion::V1_21_11;
+
+    match (src_env, dst_env) {
+        (true, false) => {
+            let attrs = root.remove("attributes");
+            let attrs_c = attrs.as_ref().and_then(Tag::as_compound);
+
+            if src >= ProtocolVersion::V26_3
+                && let Some(prob) = attrs_c
+                    .and_then(|a| a.get("minecraft:gameplay/creature_world_gen_spawn_probability"))
+                    .map(unwrap_attr_value)
+                    .and_then(Tag::as_f64)
+            {
+                root.put_float("creature_spawn_probability", prob as f32);
+            }
+
+            let fog = attrs_c
+                .and_then(|a| a.get("minecraft:visual/fog_color"))
+                .map(unwrap_attr_value)
+                .and_then(parse_color_int)
+                .unwrap_or(12638463);
+            let sky = attrs_c
+                .and_then(|a| a.get("minecraft:visual/sky_color"))
+                .map(unwrap_attr_value)
+                .and_then(parse_color_int)
+                .unwrap_or(7907327);
+            let water_fog = attrs_c
+                .and_then(|a| a.get("minecraft:visual/water_fog_color"))
+                .map(unwrap_attr_value)
+                .and_then(parse_color_int)
+                .unwrap_or(329011);
+
+            if !matches!(root.get("effects"), Some(Tag::Compound(_))) {
+                root.insert("effects", Tag::Compound(Compound::new()));
+            }
+            if let Some(Tag::Compound(eff)) = root.get_mut("effects") {
+                if !eff.contains_key("water_color") {
+                    eff.put_int("water_color", 4159204);
+                }
+                eff.put_int("fog_color", fog);
+                eff.put_int("sky_color", sky);
+                eff.put_int("water_fog_color", water_fog);
+
+                if dst < ProtocolVersion::V1_21_5 {
+                    eff.remove("dry_foliage_color");
+                }
+                if dst >= ProtocolVersion::V1_21_4
+                    && let Some(vol) = attrs_c
+                        .and_then(|a| a.get("minecraft:audio/music_volume"))
+                        .map(unwrap_attr_value)
+                        .and_then(Tag::as_f64)
+                {
+                    eff.put_float("music_volume", vol as f32);
+                }
+                if let Some(Tag::Compound(amb)) = attrs_c
+                    .and_then(|a| a.get("minecraft:audio/ambient_sounds"))
+                    .map(unwrap_attr_value)
+                {
+                    if let Some(l) = amb.get("loop") {
+                        eff.insert("ambient_sound", l.clone());
+                    }
+                    if let Some(m) = amb.get("mood") {
+                        eff.insert("mood_sound", m.clone());
+                    }
+                    if let Some(Tag::List(adds)) = amb.get("additions")
+                        && let Some(first) = adds.0.first()
+                    {
+                        eff.insert("additions_sound", first.clone());
+                    }
+                }
+                if let Some(Tag::Compound(bg)) = attrs_c
+                    .and_then(|a| a.get("minecraft:audio/background_music"))
+                    .map(unwrap_attr_value)
+                    && let Some(def_music) = bg.get("default")
+                {
+                    if dst >= ProtocolVersion::V1_21_4 {
+                        let mut entry = Compound::new();
+                        entry.insert("data", def_music.clone());
+                        entry.put_int("weight", 1);
+                        eff.insert("music", Tag::List(List(vec![Tag::Compound(entry)])));
+                    } else {
+                        eff.insert("music", def_music.clone());
+                    }
+                }
+                if let Some(Tag::List(parts)) = attrs_c
+                    .and_then(|a| a.get("minecraft:visual/ambient_particles"))
+                    .map(unwrap_attr_value)
+                    && let Some(Tag::Compound(first)) = parts.0.first()
+                    && let Some(mut p) = first.get("particle").cloned()
+                {
+                    sanitize_nbt_particles(&mut p, src, dst, 0);
+                    let mut pcomp = Compound::new();
+                    pcomp.insert("options", p);
+                    pcomp.put_float(
+                        "probability",
+                        first.get("probability").and_then(Tag::as_f64).unwrap_or(0.01) as f32,
+                    );
+                    eff.insert("particle", Tag::Compound(pcomp));
+                }
+            }
+        }
+        (false, true) => {
+            let mut attrs = Compound::new();
+            if let Some(Tag::Compound(eff)) = root.get_mut("effects") {
+                if let Some(fog) = eff.remove("fog_color").and_then(|t| parse_color_int(&t)) {
+                    attrs.put_str("minecraft:visual/fog_color", format_rgb_hex(fog));
+                }
+                if let Some(sky) = eff.remove("sky_color").and_then(|t| parse_color_int(&t)) {
+                    attrs.put_str("minecraft:visual/sky_color", format_rgb_hex(sky));
+                }
+                if let Some(wf) = eff.remove("water_fog_color").and_then(|t| parse_color_int(&t)) {
+                    attrs.put_str("minecraft:visual/water_fog_color", format_rgb_hex(wf));
+                }
+                if let Some(vol) = eff.remove("music_volume") {
+                    attrs.insert("minecraft:audio/music_volume", vol);
+                }
+                let mut amb = Compound::new();
+                if let Some(s) = eff.remove("ambient_sound") {
+                    amb.insert("loop", s);
+                }
+                if let Some(m) = eff.remove("mood_sound") {
+                    amb.insert("mood", m);
+                }
+                if let Some(a) = eff.remove("additions_sound") {
+                    amb.insert("additions", Tag::List(List(vec![a])));
+                }
+                if !amb.is_empty() {
+                    attrs.insert("minecraft:audio/ambient_sounds", Tag::Compound(amb));
+                }
+                if let Some(music) = eff.remove("music") {
+                    let single = match music {
+                        Tag::List(mut list) => list
+                            .0
+                            .drain(..)
+                            .next()
+                            .and_then(|t| match t {
+                                Tag::Compound(mut mc) => mc.remove("data"),
+                                _ => None,
+                            }),
+                        other => Some(other),
+                    };
+                    if let Some(m) = single {
+                        let mut bg = Compound::new();
+                        bg.insert("default", m);
+                        attrs.insert("minecraft:audio/background_music", Tag::Compound(bg));
+                    }
+                }
+                if let Some(Tag::Compound(mut p)) = eff.remove("particle")
+                    && let Some(mut opts) = p.remove("options")
+                {
+                    sanitize_nbt_particles(&mut opts, src, dst, 0);
+                    let mut entry = Compound::new();
+                    entry.insert("particle", opts);
+                    entry.put_float(
+                        "probability",
+                        p.get("probability").and_then(Tag::as_f64).unwrap_or(0.01) as f32,
+                    );
+                    attrs.insert(
+                        "minecraft:visual/ambient_particles",
+                        Tag::List(List(vec![Tag::Compound(entry)])),
+                    );
+                }
+                if !eff.contains_key("water_color") {
+                    eff.put_int("water_color", 4159204);
+                }
+            }
+            if dst >= ProtocolVersion::V26_3
+                && let Some(prob) = root.remove("creature_spawn_probability")
+            {
+                attrs.insert("minecraft:gameplay/creature_world_gen_spawn_probability", prob);
+            }
+            if !attrs.is_empty() {
+                root.insert("attributes", Tag::Compound(attrs));
+            }
+        }
+        (true, true) => {
+            if src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3 {
+                if let Some(Tag::Compound(attrs)) = root.get_mut("attributes")
+                    && let Some(prob) =
+                        attrs.remove("minecraft:gameplay/creature_world_gen_spawn_probability")
+                    && let Some(f) = unwrap_attr_value(&prob).as_f64()
+                {
+                    root.put_float("creature_spawn_probability", f as f32);
+                }
+            } else if src < ProtocolVersion::V26_3 && dst >= ProtocolVersion::V26_3
+                && let Some(prob) = root.remove("creature_spawn_probability")
+            {
+                if !matches!(root.get("attributes"), Some(Tag::Compound(_))) {
+                    root.insert("attributes", Tag::Compound(Compound::new()));
+                }
+                if let Some(Tag::Compound(attrs)) = root.get_mut("attributes") {
+                    attrs.insert("minecraft:gameplay/creature_world_gen_spawn_probability", prob);
+                }
+            }
+            if let Some(Tag::Compound(attrs)) = root.get_mut("attributes") {
+                sanitize_environment_attributes(attrs, src, dst);
+            }
+        }
+        (false, false) => {
+            if let Some(Tag::Compound(eff)) = root.get_mut("effects") {
+                if dst < ProtocolVersion::V1_21_5 {
+                    eff.remove("dry_foliage_color");
+                }
+                if dst < ProtocolVersion::V1_21_4 {
+                    eff.remove("music_volume");
+                    if let Some(Tag::List(mut list)) = eff.remove("music")
+                        && let Some(Tag::Compound(mut first)) = list.0.drain(..).next()
+                        && let Some(data) = first.remove("data")
+                    {
+                        eff.insert("music", data);
+                    }
+                } else if src < ProtocolVersion::V1_21_4
+                    && let Some(Tag::Compound(single)) = eff.remove("music")
+                {
+                    let mut entry = Compound::new();
+                    entry.insert("data", Tag::Compound(single));
+                    entry.put_int("weight", 1);
+                    eff.insert("music", Tag::List(List(vec![Tag::Compound(entry)])));
+                }
+                if let Some(p) = eff.get_mut("particle") {
+                    sanitize_nbt_particles(p, src, dst, 0);
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_timeline(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    if dst < ProtocolVersion::V26_1 {
+        root.remove("clock");
+        root.remove("time_markers");
+    } else if !root.contains_key("clock") {
+        root.put_str("clock", "minecraft:overworld");
+    }
+    if let Some(Tag::Compound(tracks)) = root.get_mut("tracks") {
+        sanitize_environment_attributes(tracks, src, dst);
+    }
+}
+
+fn sanitize_enchantment(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    if let Some(desc) = root.get_mut("description") {
+        crate::text::translate_text_tag(desc, src, dst);
+    }
+    if let Some(effects) = root.get_mut("effects") {
+        sanitize_enchantment_tree(effects, src, dst, 0);
+    }
+}
+
+fn sanitize_enchantment_tree(
+    tag: &mut Tag,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) {
+    if depth >= MAX_REG_NBT_DEPTH {
+        return;
+    }
+    match tag {
+        Tag::Compound(c) => {
+            // Fix null/missing `predicate` on `minecraft:entity_properties` conditions (26.2 -> 26.1)
+            if let Some(cond) = c.get_str("condition") {
+                let canon = canonical_reg_name(cond);
+                if canon == "minecraft:entity_properties"
+                    && !matches!(c.get("predicate"), Some(Tag::Compound(_)))
+                {
+                    c.insert("predicate", Tag::Compound(Compound::new()));
+                }
+            }
+            // Strip 26.3+ `enchantment_active_check` / unknown predicate tags on older clients
+            if dst < ProtocolVersion::V26_3
+                && let Some(Tag::Compound(pred)) = c.get_mut("predicate")
+            {
+                pred.remove("components");
+                pred.remove("predicates");
+            }
+            if let Some(raw_ty) = c.get_str("type").map(str::to_owned) {
+                let canon_ty = canonical_reg_name(&raw_ty);
+                if ViaMappings::global()
+                    .registry_id_by_name(RegistryKind::ParticleType, src, &canon_ty)
+                    .is_some()
+                    || matches!(
+                        canon_ty.as_str(),
+                        "minecraft:red_poplar_leaves"
+                            | "minecraft:orange_poplar_leaves"
+                            | "minecraft:yellow_poplar_leaves"
+                    )
+                {
+                    sanitize_single_particle_compound(c, &canon_ty, src, dst);
+                }
+            }
+            for (_, v) in c.iter_mut() {
+                sanitize_enchantment_tree(v, src, dst, depth + 1);
+            }
+        }
+        Tag::List(list) => {
+            if dst < ProtocolVersion::V26_3 {
+                list.0.retain(|el| {
+                    let Some(c) = el.as_compound() else {
+                        return true;
+                    };
+                    if let Some(cond) = c.get_str("condition") {
+                        let canon = canonical_reg_name(cond);
+                        if canon == "minecraft:enchantment_active_check" {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            for item in &mut list.0 {
+                sanitize_enchantment_tree(item, src, dst, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_painting_variant(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    if dst < ProtocolVersion::V1_21_2 {
+        root.remove("title");
+        root.remove("author");
+    } else {
+        if let Some(t) = root.get_mut("title") {
+            crate::text::translate_text_tag(t, src, dst);
+        }
+        if let Some(a) = root.get_mut("author") {
+            crate::text::translate_text_tag(a, src, dst);
+        }
+    }
+}
+
+fn sanitize_trim_material(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    if let Some(desc) = root.get_mut("description") {
+        crate::text::translate_text_tag(desc, src, dst);
+    }
+    if src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3 {
+        if let Some(pal) = root.remove("palette_id")
+            && !root.contains_key("asset_name")
+            && let Some(s) = pal.as_str()
+        {
+            let name = s.rsplit('/').next().unwrap_or(s);
+            root.put_str("asset_name", name);
+        }
+    } else if src < ProtocolVersion::V26_3 && dst >= ProtocolVersion::V26_3 {
+        if let Some(an) = root.remove("asset_name")
+            && !root.contains_key("palette_id")
+            && let Some(s) = an.as_str()
+        {
+            root.put_str("palette_id", format!("minecraft:trims/color_palettes/{s}"));
+        }
+        root.remove("override_armor_assets");
+        root.remove("override_armor_materials");
+        root.remove("item_model_index");
+        root.remove("ingredient");
+    }
+    if dst >= ProtocolVersion::V1_21_5 {
+        root.remove("ingredient");
+    } else if !root.contains_key("ingredient") {
+        root.put_str("ingredient", "minecraft:iron_ingot");
+    }
+    if dst < ProtocolVersion::V1_21_4 {
+        if let Some(ov) = root.remove("override_armor_assets") {
+            root.insert("override_armor_materials", ov);
+        }
+        if !root.contains_key("item_model_index") {
+            root.put_float("item_model_index", 0.2);
+        }
+    } else if dst < ProtocolVersion::V26_3 {
+        root.remove("item_model_index");
+        if let Some(ov) = root.remove("override_armor_materials") {
+            root.insert("override_armor_assets", ov);
+        }
+    }
+}
+
+fn sanitize_trim_pattern(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    if let Some(desc) = root.get_mut("description") {
+        crate::text::translate_text_tag(desc, src, dst);
+    }
+    if dst < ProtocolVersion::V1_20_2 {
+        root.remove("decal");
+    } else if !root.contains_key("decal") {
+        root.put_byte("decal", 0);
+    }
+    if dst >= ProtocolVersion::V1_21_5 {
+        root.remove("template_item");
+    } else if !root.contains_key("template_item") {
+        root.put_str("template_item", "minecraft:coast_armor_trim_smithing_template");
+    }
+}
+
+fn sanitize_wolf_variant(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    let src_assets = src >= ProtocolVersion::V1_21_5;
+    let dst_assets = dst >= ProtocolVersion::V1_21_5;
+    if src_assets && !dst_assets {
+        if let Some(Tag::Compound(assets)) = root.remove("assets") {
+            root.put_str("wild_texture", assets.get_str("wild").unwrap_or("minecraft:entity/wolf/wolf"));
+            root.put_str("tame_texture", assets.get_str("tame").unwrap_or("minecraft:entity/wolf/wolf_tame"));
+            root.put_str("angry_texture", assets.get_str("angry").unwrap_or("minecraft:entity/wolf/wolf_angry"));
+        }
+        root.remove("baby_assets");
+        root.remove("spawn_conditions");
+        if !root.contains_key("biomes") {
+            root.put_str("biomes", "minecraft:taiga");
+        }
+    } else if !src_assets && dst_assets {
+        let mut assets = Compound::new();
+        assets.put_str(
+            "wild",
+            root.remove("wild_texture")
+                .and_then(|t| t.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "minecraft:entity/wolf/wolf".to_owned()),
+        );
+        assets.put_str(
+            "tame",
+            root.remove("tame_texture")
+                .and_then(|t| t.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "minecraft:entity/wolf/wolf_tame".to_owned()),
+        );
+        assets.put_str(
+            "angry",
+            root.remove("angry_texture")
+                .and_then(|t| t.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "minecraft:entity/wolf/wolf_angry".to_owned()),
+        );
+        root.remove("biomes");
+        if dst >= ProtocolVersion::V26_1 {
+            root.insert("baby_assets", Tag::Compound(assets.clone()));
+        }
+        root.insert("assets", Tag::Compound(assets));
+        root.insert("spawn_conditions", Tag::List(List::new()));
+    } else if dst_assets {
+        if dst < ProtocolVersion::V26_1 {
+            root.remove("baby_assets");
+        } else if !root.contains_key("baby_assets")
+            && let Some(assets) = root.get("assets").cloned()
+        {
+            root.insert("baby_assets", assets);
+        }
+    }
+}
+
+fn sanitize_wolf_sound_variant(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
+    const KEYS: [&str; 6] = [
+        "ambient_sound",
+        "death_sound",
+        "growl_sound",
+        "hurt_sound",
+        "pant_sound",
+        "whine_sound",
+    ];
+    let src_nested = src >= ProtocolVersion::V26_1;
+    let dst_nested = dst >= ProtocolVersion::V26_1;
+    if src_nested && !dst_nested {
+        if let Some(Tag::Compound(mut adult)) = root.remove("adult_sounds") {
+            for k in KEYS {
+                if let Some(v) = adult.remove(k) {
+                    root.insert(k, v);
+                }
+            }
+        }
+        root.remove("baby_sounds");
+    } else if !src_nested && dst_nested {
+        let mut adult = Compound::new();
+        for k in KEYS {
+            if let Some(v) = root.remove(k) {
+                adult.insert(k, v);
+            }
+        }
+        root.insert("baby_sounds", Tag::Compound(adult.clone()));
+        root.insert("adult_sounds", Tag::Compound(adult));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_registry_data_sanitizes_dimension_biome_timeline_enchantment_and_variants() {
+        if ViaMappings::try_multi_version().is_err() {
+            return;
+        }
+
+        // 1. Custom 26.3 dimension_type -> 1.21.11 and -> 1.21.9, and 1.21.9 -> 26.3
+        let mut dim_263 = Compound::new();
+        dim_263.put_int("height", 384);
+        dim_263.put_int("min_y", -64);
+        dim_263.put_int("logical_height", 384);
+        dim_263.put_str("skybox", "none");
+        dim_263.put_byte("has_fixed_time", 1);
+        dim_263.put_str("default_clock", "minecraft:overworld");
+        dim_263.put_byte("has_ender_dragon_fight", 0);
+        let mut attrs = Compound::new();
+        attrs.put_str("minecraft:visual/ambient_light_color", "#302821");
+        attrs.put_byte("minecraft:gameplay/respawn_anchor_works", 1);
+        attrs.put_byte("minecraft:gameplay/water_evaporates", 1);
+        attrs.put_byte("minecraft:gameplay/piglins_zombify", 0);
+        let mut bed_rule = Compound::new();
+        bed_rule.put_str("can_sleep", "never");
+        bed_rule.put_str("can_set_spawn", "never");
+        bed_rule.put_byte("destroy_on_use", 1);
+        attrs.insert("minecraft:gameplay/bed_rule", Tag::Compound(bed_rule));
+        attrs.insert("minecraft:gameplay/straw_bed_rule", Tag::Compound(Compound::new()));
+        dim_263.insert("attributes", Tag::Compound(attrs));
+
+        // Wire round-trip via translate_s2c_registry_data (26.3 -> 1.21.11)
+        let mut raw_body = Vec::new();
+        write_str(&mut raw_body, "minecraft:dimension_type");
+        write_varint(&mut raw_body, 1);
+        write_str(&mut raw_body, "custom:inferno");
+        write_bool(&mut raw_body, true);
+        write_nbt(&mut raw_body, &Tag::Compound(dim_263.clone()));
+
+        let mut cfg = ConfigState::default();
+        let mut out_12111 = Vec::new();
+        let mut r = raw_body.as_slice();
+        assert!(translate_s2c_registry_data(
+            &mut r,
+            &mut out_12111,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+        )
+        .unwrap());
+        assert_eq!(cfg.dimension_name_to_id.get("custom:inferno"), Some(&0));
+
+        let mut rr = out_12111.as_slice();
+        assert_eq!(read_str(&mut rr).unwrap(), "minecraft:dimension_type");
+        assert_eq!(read_varint(&mut rr).unwrap(), 1);
+        assert_eq!(read_str(&mut rr).unwrap(), "custom:inferno");
+        assert!(read_bool(&mut rr).unwrap());
+        let Tag::Compound(c12111) = read_nbt(&mut rr).unwrap() else {
+            panic!("expected compound");
+        };
+        assert!(!c12111.contains_key("default_clock"));
+        assert!(!c12111.contains_key("has_ender_dragon_fight"));
+        let a12111 = c12111.get("attributes").unwrap().as_compound().unwrap();
+        assert!(!a12111.contains_key("minecraft:visual/ambient_light_color"));
+        assert!(!a12111.contains_key("minecraft:gameplay/straw_bed_rule"));
+        let br12111 = a12111.get("minecraft:gameplay/bed_rule").unwrap().as_compound().unwrap();
+        assert_eq!(br12111.get_byte("explodes"), Some(1));
+        assert!(!br12111.contains_key("destroy_on_use"));
+
+        // Downgrade 26.3 -> 1.21.9 (pre-environment-attributes)
+        let mut t1219 = Tag::Compound(dim_263);
+        sanitize_registry_entry_nbt(
+            "minecraft:dimension_type",
+            &mut t1219,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_9,
+        );
+        let c1219 = t1219.as_compound().unwrap();
+        assert!(!c1219.contains_key("attributes"));
+        assert_eq!(c1219.get_str("effects"), Some("minecraft:the_nether"));
+        assert_eq!(c1219.get_byte("respawn_anchor_works"), Some(1));
+        assert_eq!(c1219.get_byte("ultrawarm"), Some(1));
+        assert_eq!(c1219.get_byte("piglin_safe"), Some(1));
+        assert_eq!(c1219.get_byte("bed_works"), Some(0));
+        assert_eq!(c1219.get_long("fixed_time"), Some(18000));
+
+        // Upgrade 1.21.9 -> 26.3
+        sanitize_registry_entry_nbt(
+            "minecraft:dimension_type",
+            &mut t1219,
+            ProtocolVersion::V1_21_9,
+            ProtocolVersion::V26_3,
+        );
+        let c_up = t1219.as_compound().unwrap();
+        assert_eq!(c_up.get_str("skybox"), Some("none"));
+        assert_eq!(c_up.get_byte("has_ender_dragon_fight"), Some(0));
+        let br_up = c_up
+            .get("attributes")
+            .unwrap()
+            .as_compound()
+            .unwrap()
+            .get("minecraft:gameplay/bed_rule")
+            .unwrap()
+            .as_compound()
+            .unwrap();
+        assert_eq!(br_up.get_byte("destroy_on_use"), Some(1));
+
+        // 2. Custom 26.3 biome with poplar leaves particle & 26.3 attributes -> 26.2 and 1.21.4
+        let mut biome = Compound::new();
+        let mut b_eff = Compound::new();
+        b_eff.put_int("water_color", 4159204);
+        b_eff.put_int("dry_foliage_color", 123456);
+        biome.insert("effects", Tag::Compound(b_eff));
+        let mut b_attrs = Compound::new();
+        b_attrs.put_str("minecraft:visual/fog_color", "#c0d8ff");
+        b_attrs.put_str("minecraft:visual/sky_color", "#78a7ff");
+        b_attrs.put_float("minecraft:gameplay/creature_world_gen_spawn_probability", 0.25);
+        b_attrs.put_byte("minecraft:gameplay/natural_mob_spawns", 1);
+        let mut p_opt = Compound::new();
+        p_opt.put_str("type", "minecraft:red_poplar_leaves");
+        let mut p_entry = Compound::new();
+        p_entry.insert("particle", Tag::Compound(p_opt));
+        p_entry.put_float("probability", 0.05);
+        b_attrs.insert(
+            "minecraft:visual/ambient_particles",
+            Tag::List(List(vec![Tag::Compound(p_entry)])),
+        );
+        biome.insert("attributes", Tag::Compound(b_attrs));
+
+        let mut b_262 = Tag::Compound(biome.clone());
+        sanitize_registry_entry_nbt(
+            "minecraft:worldgen/biome",
+            &mut b_262,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_2,
+        );
+        let bc262 = b_262.as_compound().unwrap();
+        assert_eq!(bc262.get_float("creature_spawn_probability"), Some(0.25));
+        let ba262 = bc262.get("attributes").unwrap().as_compound().unwrap();
+        assert!(!ba262.contains_key("minecraft:gameplay/natural_mob_spawns"));
+        let p262 = ba262
+            .get("minecraft:visual/ambient_particles")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .get_compound(0)
+            .unwrap()
+            .get("particle")
+            .unwrap()
+            .as_compound()
+            .unwrap();
+        assert_eq!(p262.get_str("type"), Some("minecraft:tinted_leaves"));
+        assert!(p262.get_int("color").is_some());
+
+        let mut b_1214 = Tag::Compound(biome);
+        sanitize_registry_entry_nbt(
+            "minecraft:worldgen/biome",
+            &mut b_1214,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_4,
+        );
+        let bc1214 = b_1214.as_compound().unwrap();
+        assert!(!bc1214.contains_key("attributes"));
+        let eff1214 = bc1214.get("effects").unwrap().as_compound().unwrap();
+        assert!(!eff1214.contains_key("dry_foliage_color"));
+        assert_eq!(eff1214.get_int("fog_color"), Some(0x00C0_D8FF));
+        let p1214 = eff1214
+            .get("particle")
+            .unwrap()
+            .as_compound()
+            .unwrap()
+            .get("options")
+            .unwrap()
+            .as_compound()
+            .unwrap();
+        assert_eq!(p1214.get_str("type"), Some("minecraft:cherry_leaves"));
+
+        // 3. Custom 26.3 timeline -> 1.21.11 (strips clock/time_markers/26.1+ tracks, translates track particles)
+        let mut tl = Compound::new();
+        tl.put_str("clock", "minecraft:overworld");
+        tl.insert("time_markers", Tag::Compound(Compound::new()));
+        let mut tracks = Compound::new();
+        tracks.insert("minecraft:visual/ambient_light_color", Tag::Compound(Compound::new()));
+        let mut kf_val = Compound::new();
+        kf_val.put_str("type", "minecraft:orange_poplar_leaves");
+        let mut kf = Compound::new();
+        kf.put_int("ticks", 0);
+        kf.insert("value", Tag::Compound(kf_val));
+        let mut pt_track = Compound::new();
+        pt_track.insert("keyframes", Tag::List(List(vec![Tag::Compound(kf)])));
+        tracks.insert("minecraft:visual/default_dripstone_particle", Tag::Compound(pt_track));
+        tl.insert("tracks", Tag::Compound(tracks));
+
+        let mut tl_tag = Tag::Compound(tl);
+        sanitize_registry_entry_nbt(
+            "minecraft:timeline",
+            &mut tl_tag,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_11,
+        );
+        let tlc = tl_tag.as_compound().unwrap();
+        assert!(!tlc.contains_key("clock"));
+        assert!(!tlc.contains_key("time_markers"));
+        let tr = tlc.get("tracks").unwrap().as_compound().unwrap();
+        assert!(!tr.contains_key("minecraft:visual/ambient_light_color"));
+        let kfv = tr
+            .get("minecraft:visual/default_dripstone_particle")
+            .unwrap()
+            .as_compound()
+            .unwrap()
+            .get("keyframes")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .get_compound(0)
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_compound()
+            .unwrap();
+        assert_eq!(kfv.get_str("type"), Some("minecraft:tinted_leaves"));
+
+        // 4. Custom 26.3 enchantment -> 1.21.4 (repairs missing entity_properties predicate, drops active_check)
+        let mut ench = Compound::new();
+        let mut desc = Compound::new();
+        desc.put_str("text", "Custom");
+        let mut click = Compound::new();
+        click.put_str("action", "run_command");
+        click.put_str("command", "/say hi");
+        desc.insert("click_event", Tag::Compound(click));
+        ench.insert("description", Tag::Compound(desc));
+        let mut cond1 = Compound::new();
+        cond1.put_str("condition", "minecraft:entity_properties");
+        let mut cond2 = Compound::new();
+        cond2.put_str("condition", "minecraft:enchantment_active_check");
+        let mut effects = Compound::new();
+        effects.insert(
+            "minecraft:tick",
+            Tag::List(List(vec![Tag::Compound(cond1), Tag::Compound(cond2)])),
+        );
+        ench.insert("effects", Tag::Compound(effects));
+        let mut ench_tag = Tag::Compound(ench);
+        sanitize_registry_entry_nbt(
+            "minecraft:enchantment",
+            &mut ench_tag,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_4,
+        );
+        let ec = ench_tag.as_compound().unwrap();
+        assert!(ec.get("description").unwrap().as_compound().unwrap().contains_key("clickEvent"));
+        let tick_list = ec
+            .get("effects")
+            .unwrap()
+            .as_compound()
+            .unwrap()
+            .get("minecraft:tick")
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(tick_list.len(), 1);
+        assert!(tick_list.get_compound(0).unwrap().get("predicate").unwrap().as_compound().is_some());
+
+        // 5. Custom wolf_sound_variant 26.3 <-> 1.21.11
+        let mut ws = Compound::new();
+        let mut adult = Compound::new();
+        adult.put_str("ambient_sound", "minecraft:entity.wolf.ambient");
+        adult.put_str("death_sound", "minecraft:entity.wolf.death");
+        adult.put_str("growl_sound", "minecraft:entity.wolf.growl");
+        adult.put_str("hurt_sound", "minecraft:entity.wolf.hurt");
+        adult.put_str("pant_sound", "minecraft:entity.wolf.pant");
+        adult.put_str("whine_sound", "minecraft:entity.wolf.whine");
+        ws.insert("adult_sounds", Tag::Compound(adult.clone()));
+        ws.insert("baby_sounds", Tag::Compound(adult));
+        let mut ws_tag = Tag::Compound(ws);
+        sanitize_registry_entry_nbt(
+            "minecraft:wolf_sound_variant",
+            &mut ws_tag,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_21_11,
+        );
+        assert_eq!(
+            ws_tag.as_compound().unwrap().get_str("ambient_sound"),
+            Some("minecraft:entity.wolf.ambient")
+        );
+        assert!(!ws_tag.as_compound().unwrap().contains_key("adult_sounds"));
     }
 }

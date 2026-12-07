@@ -315,6 +315,9 @@ pub fn hurt_player_full(
             None => (false, 0, None),
         };
         let ba = stack.and_then(|s| {
+            if s.patch.removed().contains(&mc_data::components::BLOCKS_ATTACKS) {
+                return None;
+            }
             beichen_menu::defaults::for_item(s.item)
                 .patch
                 .get("minecraft:blocks_attacks")
@@ -887,6 +890,9 @@ pub fn effective_death_protection(stack: &ItemStack) -> Option<Vec<mc_rules::con
     {
         return Some(list.iter().filter_map(beichen_state::entity_util::wire_consume_effect).collect());
     }
+    if stack.patch.removed().contains(&mc_data::components::DEATH_PROTECTION) {
+        return None;
+    }
     beichen_menu::defaults::for_item(stack.item)
         .patch
         .get_compound("minecraft:death_protection")
@@ -1298,6 +1304,9 @@ pub fn stack_attribute_modifiers(stack: &ItemStack) -> Vec<attributes::ItemModif
                 slot_group: Some(slot_group_name(e.slot).to_string()),
             });
         }
+        return out;
+    }
+    if stack.patch.removed().contains(&mc_data::components::ATTRIBUTE_MODIFIERS) {
         return out;
     }
     if let Some(tag) = beichen_menu::defaults::for_item(stack.item)

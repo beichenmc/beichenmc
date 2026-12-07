@@ -189,12 +189,32 @@ pub fn is_vehicle(server: &beichen_state::ServerState, eid: i32) -> bool {
 /// entity-ticking clause; mobs and every other living entity take it
 /// (`Entity.isAlwaysTicking`, `Entity`).
 pub fn is_pushable(server: &beichen_state::ServerState, eid: i32) -> bool {
+    is_pushable_inner(server, eid, false)
+}
+
+/// Same as [`is_pushable`], except entities on a climbable block still count
+/// (Paper `collisions.fix-climbing-bypassing-cramming-rule`).
+pub fn is_pushable_ignoring_climbable(server: &beichen_state::ServerState, eid: i32) -> bool {
+    is_pushable_inner(server, eid, true)
+}
+
+fn is_pushable_inner(
+    server: &beichen_state::ServerState,
+    eid: i32,
+    ignore_climbable: bool,
+) -> bool {
     if let Some(p) = server.players().players.get(&eid) {
         let spectator = p.gamemode == GAMEMODE_SPECTATOR;
+        if p.dead || spectator {
+            return false;
+        }
+        if ignore_climbable {
+            return true;
+        }
         let feet = BlockPos::new(p.pos.x.floor() as i32, p.pos.y.floor() as i32, p.pos.z.floor() as i32);
         let fall_flying = p.shared_flag_bits & shared_flags::FALL_FLYING != 0;
         let world = &server.level(p.level).world;
-        return !p.dead && !spectator && !living_on_climbable(world, feet, spectator, fall_flying);
+        return !living_on_climbable(world, feet, spectator, fall_flying);
     }
     if server.entity_of(eid).is_some_and(|e| !e.collidable) {
         return false;
@@ -237,9 +257,13 @@ pub fn is_pushable(server: &beichen_state::ServerState, eid: i32) -> bool {
                 if !(world.is_ticking(cp) && world.is_entity_ticking(cp)) {
                     return false;
                 }
-                let climbable = match beichen_state::entity_util::spider_on_climbable(m) {
-                    Some(flag) => flag,
-                    None => living_on_climbable(world, feet, false, m.living.fall_flying),
+                let climbable = if ignore_climbable {
+                    false
+                } else {
+                    match beichen_state::entity_util::spider_on_climbable(m) {
+                        Some(flag) => flag,
+                        None => living_on_climbable(world, feet, false, m.living.fall_flying),
+                    }
                 };
                 // `Warden.isPushable` (`Warden`): `!isDiggingOrEmerging() && super`.
                 let warden_busy = matches!(

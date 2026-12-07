@@ -784,6 +784,21 @@ impl Dispatcher {
         d
     }
 
+    /// Whether this dispatcher is an empty placeholder (`Dispatcher::default()`).
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Clone the shared datapack parse registries handle.
+    pub fn parse_registries(&self) -> std::sync::Arc<ParseRegistries> {
+        self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the shared datapack parse registries handle directly.
+    pub fn set_parse_registries_arc(&self, registries: std::sync::Arc<ParseRegistries>) {
+        *self.parse_registries.write().unwrap_or_else(|e| e.into_inner()) = registries;
+    }
+
     /// `reload_functions` hands the parser the registries of the datapacks it just loaded.
     pub fn set_parse_registries(&self, registries: ParseRegistries) {
         *self.parse_registries.write().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(registries);

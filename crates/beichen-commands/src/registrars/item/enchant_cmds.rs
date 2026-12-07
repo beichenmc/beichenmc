@@ -49,7 +49,7 @@ fn enchant(ctx: &mut CommandCtx, level: i32) -> Result<(), String> {
     let def = registry.get(&raw_enchantment).ok_or_else(|| lang_msg("argument.id.unknown", &[&raw_enchantment]))?;
     let name = def.name.as_str();
     let max_level = def.max_level;
-    if level > max_level {
+    if ctx.server.core().knobs.purpur.enchantment_clamp_levels && level > max_level {
         return Err(lang_msg("commands.enchant.failed.level", &[&level.to_string(), &max_level.to_string()]));
     }
     let raw_targets = ctx.parsed.args[0].clone();

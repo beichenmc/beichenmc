@@ -1827,6 +1827,13 @@ pub fn set_last_hurt_mob(server: &mut beichen_state::ServerState, owner: i32, ta
 /// `pub` for the testkit: the family tails (the bee's sting, the husk's, …) are only reachable through this
 /// method, and a test that drives a mob's attack has no AI goal of its own to steer.
 pub fn do_hurt_target(server: &mut beichen_state::ServerState, eid: i32, target: i32) -> bool {
+    // A dying mob (`health <= 0` / death animation) must never land a melee hit.
+    if server
+        .entity_of(eid)
+        .is_some_and(|e| matches!(&e.data, EntData::Mob(m) if m.living.is_dead_or_dying()))
+    {
+        return false;
+    }
     // (The record is made only when the hit lands; see below.)
     // `IronGolem.doHurtTarget` (`IronGolem`) rolls its own
     // damage (`attackDamage / 2 + random.nextInt(int(attackDamage))`) and

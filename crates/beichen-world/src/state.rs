@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use bytes::Bytes;
 use mc_data::block::BlockState;
@@ -18,6 +19,87 @@ use crate::chunk_map::ChunkMap;
 pub use crate::chunk_map::CachedWorld4x4;
 use crate::chunkio::{ChunkIo, IoResp};
 use crate::ticks::{PendingTickKeys, WorldTicks};
+
+/// Lookup table indexed by `Block(u16)` for blocks whose same-block property
+/// transitions (leaf `distance`/`persistent`, fire/crop/plant `age`, farmland
+/// `moisture`, sapling `stage`, redstone-ore `lit`, etc.) produce zero visual
+/// change in 3D replays. Built once on first use; O(1) slice lookup per write.
+static REPLAY_VISUAL_INVARIANT: LazyLock<Vec<bool>> = LazyLock::new(|| {
+    let count = mc_data::block::Block::count();
+    let mut flags = vec![false; count];
+    for id in 0..count {
+        let name = mc_data::block::Block(id as u16).name();
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        flags[id] = short.ends_with("_leaves")
+            || short.ends_with("_sapling")
+            || short.ends_with("_stem")
+            || matches!(
+                short,
+                "fire"
+                    | "soul_fire"
+                    | "farmland"
+                    | "sugar_cane"
+                    | "cactus"
+                    | "bamboo"
+                    | "bamboo_sapling"
+                    | "kelp"
+                    | "kelp_plant"
+                    | "vine"
+                    | "cave_vines"
+                    | "cave_vines_plant"
+                    | "twisting_vines"
+                    | "twisting_vines_plant"
+                    | "weeping_vines"
+                    | "weeping_vines_plant"
+                    | "wheat"
+                    | "carrots"
+                    | "potatoes"
+                    | "beetroots"
+                    | "nether_wart"
+                    | "cocoa"
+                    | "sweet_berry_bush"
+                    | "torchflower_crop"
+                    | "pitcher_crop"
+                    | "mangrove_propagule"
+                    | "chorus_flower"
+                    | "chorus_plant"
+                    | "redstone_ore"
+                    | "deepslate_redstone_ore"
+                    | "sculk_sensor"
+                    | "calibrated_sculk_sensor"
+                    | "sculk_shrieker"
+                    | "note_block"
+                    | "tripwire"
+                    | "jukebox"
+                    | "tnt"
+            );
+    }
+    flags
+});
+
+/// True if same-block property changes (preserving waterlogged state) on
+/// `block` are visually invisible in 3D replays.
+#[inline]
+pub fn is_replay_visual_invariant_block(block: mc_data::block::Block) -> bool {
+    REPLAY_VISUAL_INVARIANT
+        .get(block.0 as usize)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Fast tick-thread guard before `BlockDeltaSink::record`: drops visually
+/// invariant same-block property transitions (Timber leaf-distance cascades,
+/// fire/plant age ticks, farmland moisture, caving redstone-ore `lit` flips)
+/// while always preserving real block changes and waterlogging toggles.
+#[inline]
+fn is_replay_visual_noop(old: BlockState, new: BlockState) -> bool {
+    let ob = old.block();
+    if ob != new.block() {
+        return false;
+    }
+    is_replay_visual_invariant_block(ob)
+        && old.physics().waterlogged == new.physics().waterlogged
+}
 
 /// `DayTime`/`RandomSeed`/spawn read from `level.dat`.
 #[derive(Clone, Debug)]
@@ -704,6 +786,13 @@ pub struct World {
     /// tick by `World::drain_autosave`. Positions only: a chunk that was saved or
     /// unloaded before its turn is skipped when it comes up.
     pub autosave_backlog: VecDeque<ChunkPos>,
+    /// Maximum dirty chunks drained per tick during an autosave sweep
+    /// (Paper `chunks.max-auto-save-chunks-per-tick`). Defaults to
+    /// [`AUTOSAVE_CHUNKS_PER_TICK`].
+    pub max_auto_save_chunks_per_tick: usize,
+    /// Periodic chunk-GC cadence in ticks (`bukkit.chunk-gc.period-in-ticks`).
+    /// `<= 0` disables periodic GC trimming; default `600`.
+    pub chunk_gc_period_in_ticks: i32,
     /// Block-entity persists queued by `begin_autosave`, drained a few per tick
     /// alongside `autosave_backlog` (`SerializableChunkData.copyOf` runs the
     /// `BlockEntity.saveWithoutMetadata` encode on the tick thread per saved
@@ -753,6 +842,10 @@ pub struct World {
     pub journal: crate::journal::BlockJournal,
     /// Multi-slot 3D replay block-delta sink (0-cost when idle).
     pub replay_deltas: beichen_replay::BlockDeltaSink,
+    /// Chunks mutated while no replay was active (e.g., pre-match `(0, 0)` water
+    /// fill or spawn edits) so seed-only 3D replays diff only these chunks into
+    /// `tick = 0` deltas.
+    pub pre_match_modified_chunks: FxHashSet<ChunkPos>,
     /// Originals a journal restore has taken but not yet written back, in
     /// record order. [`Self::journal_restore_step`] writes them a bounded batch
     /// per server tick, so a reset of a full journal (65 536 entries) never
@@ -1209,6 +1302,8 @@ impl World {
             ephemeral_void: false,
             stamped_footprints: FxHashMap::default(),
             autosave_backlog: VecDeque::new(),
+            max_auto_save_chunks_per_tick: AUTOSAVE_CHUNKS_PER_TICK,
+            chunk_gc_period_in_ticks: 600,
             autosave_be_backlog: VecDeque::new(),
             sweep_active: false,
             autosave_hold: false,
@@ -1220,6 +1315,7 @@ impl World {
             generated_fresh: FxHashSet::default(),
             journal: crate::journal::BlockJournal::default(),
             replay_deltas: beichen_replay::BlockDeltaSink::default(),
+            pre_match_modified_chunks: FxHashSet::default(),
             journal_restore_queue: VecDeque::new(),
             recorded_structure_refs: FxHashMap::default(),
             unapplied_structure_refs: FxHashMap::default(),
@@ -1339,6 +1435,8 @@ impl World {
             ephemeral_void: true,
             stamped_footprints: FxHashMap::default(),
             autosave_backlog: VecDeque::new(),
+            max_auto_save_chunks_per_tick: AUTOSAVE_CHUNKS_PER_TICK,
+            chunk_gc_period_in_ticks: 600,
             autosave_be_backlog: VecDeque::new(),
             sweep_active: false,
             autosave_hold: false,
@@ -1350,6 +1448,7 @@ impl World {
             generated_fresh: FxHashSet::default(),
             journal: crate::journal::BlockJournal::default(),
             replay_deltas: beichen_replay::BlockDeltaSink::default(),
+            pre_match_modified_chunks: FxHashSet::default(),
             journal_restore_queue: VecDeque::new(),
             recorded_structure_refs: FxHashMap::default(),
             unapplied_structure_refs: FxHashMap::default(),
@@ -2947,8 +3046,16 @@ impl World {
                 .is_none_or(|s| s.has_only_air());
             (old, now_empty)
         };
-        if self.replay_deltas.active() && old != state {
-            self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
+        if old != state {
+            if self.replay_deltas.active() {
+                if !is_replay_visual_noop(old, state) {
+                    self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
+                }
+            } else if !self.pre_match_modified_chunks.contains(&cp)
+                && self.pre_match_modified_chunks.len() < 4_096
+            {
+                self.pre_match_modified_chunks.insert(cp);
+            }
         }
         // `LevelChunk.setBlockState` light half (LevelChunk):
         // queue `checkBlock` (+ sky sources) when light properties differ,
@@ -3040,8 +3147,16 @@ impl World {
             let now_nonempty = !now_empty;
             let delta: i32 = (!state.is_air()) as i32 - (!old.is_air()) as i32;
             let was_empty = (now_nonempty as i32 - delta) == 0;
-            if self.replay_deltas.active() && old != state {
-                self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
+            if old != state {
+                if self.replay_deltas.active() {
+                    if !is_replay_visual_noop(old, state) {
+                        self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
+                    }
+                } else if !self.pre_match_modified_chunks.contains(&cp)
+                    && self.pre_match_modified_chunks.len() < 4_096
+                {
+                    self.pre_match_modified_chunks.insert(cp);
+                }
             }
             changed.push((pos, old, state, previous_id));
             let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
@@ -4424,7 +4539,8 @@ impl World {
             self.persist_be_one(job);
         }
         let mut saved = 0;
-        while saved < AUTOSAVE_CHUNKS_PER_TICK {
+        let max_chunks = self.max_auto_save_chunks_per_tick.max(1);
+        while saved < max_chunks {
             let Some(pos) = self.autosave_backlog.pop_front() else { break };
             let Some(lc) = self.chunks.get_mut(&pos) else { continue };
             if !lc.chunk.is_dirty() {

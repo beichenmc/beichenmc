@@ -883,10 +883,18 @@ impl ViaMappings {
         {
             return (!s.is_empty()).then_some(s.as_str());
         }
-        if ver == ProtocolVersion::V26_3
-            && (mc_data::is_initialized() || mc_data::init_from_env().is_ok())
-        {
-            return mc_data::registry::entry_name(kind.name(), id);
+        let id_26_3 = if ver == ProtocolVersion::V26_3 {
+            Some(id)
+        } else {
+            self.map_registry(kind, ver, ProtocolVersion::V26_3, id)
+        }?;
+        if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
+            if let Some(name) = mc_data::registry::entry_name(kind.name(), id_26_3) {
+                return Some(name);
+            }
+        }
+        if kind == RegistryKind::Menu {
+            return v26_3_menu_name(id_26_3);
         }
         None
     }
@@ -912,18 +920,24 @@ impl ViaMappings {
             }
             return None;
         }
-        if ver == ProtocolVersion::V26_3
-            && (mc_data::is_initialized() || mc_data::init_from_env().is_ok())
-        {
-            if let Some(id) = mc_data::registry::protocol_id(kind.name(), name) {
-                return Some(id);
-            }
-            if !name.contains(':') {
-                let prefixed = format!("minecraft:{name}");
-                return mc_data::registry::protocol_id(kind.name(), &prefixed);
-            }
+        let mut id_26_3 = None;
+        if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
+            id_26_3 = mc_data::registry::protocol_id(kind.name(), name).or_else(|| {
+                (!name.contains(':')).then(|| {
+                    let prefixed = format!("minecraft:{name}");
+                    mc_data::registry::protocol_id(kind.name(), &prefixed)
+                })?
+            });
         }
-        None
+        if id_26_3.is_none() && kind == RegistryKind::Menu {
+            id_26_3 = v26_3_menu_id_by_name(name);
+        }
+        let id_26_3 = id_26_3?;
+        if ver == ProtocolVersion::V26_3 {
+            Some(id_26_3)
+        } else {
+            self.map_registry(kind, ProtocolVersion::V26_3, ver, id_26_3)
+        }
     }
 
     #[inline]
@@ -1003,6 +1017,48 @@ impl ViaMappings {
     pub fn login_c2s(&self, ver: ProtocolVersion, pkt: LoginServerbound) -> Option<i32> {
         self.canonical_to_raw(Phase::Login, Direction::Serverbound, ver, pkt as u16)
     }
+}
+
+/// Fallback `minecraft:menu` names in MC 26.3 protocol ID order for `mappings.bin.zlib` files
+/// generated before `minecraft:menu` was added to `NAMED_REGISTRIES` when `mc_data` is uninitialized.
+const V26_3_MENU_NAMES: [&str; 25] = [
+    "minecraft:generic_9x1",
+    "minecraft:generic_9x2",
+    "minecraft:generic_9x3",
+    "minecraft:generic_9x4",
+    "minecraft:generic_9x5",
+    "minecraft:generic_9x6",
+    "minecraft:generic_3x3",
+    "minecraft:crafter_3x3",
+    "minecraft:anvil",
+    "minecraft:beacon",
+    "minecraft:blast_furnace",
+    "minecraft:brewing_stand",
+    "minecraft:crafting",
+    "minecraft:enchantment",
+    "minecraft:furnace",
+    "minecraft:grindstone",
+    "minecraft:hopper",
+    "minecraft:lectern",
+    "minecraft:loom",
+    "minecraft:merchant",
+    "minecraft:shulker_box",
+    "minecraft:smithing",
+    "minecraft:smoker",
+    "minecraft:cartography_table",
+    "minecraft:stonecutter",
+];
+
+fn v26_3_menu_name(id: i32) -> Option<&'static str> {
+    usize::try_from(id).ok().and_then(|i| V26_3_MENU_NAMES.get(i).copied())
+}
+
+fn v26_3_menu_id_by_name(name: &str) -> Option<i32> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    V26_3_MENU_NAMES
+        .iter()
+        .position(|&entry| entry.strip_prefix("minecraft:") == Some(bare))
+        .map(|i| i as i32)
 }
 
 fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> &'a [u8] {

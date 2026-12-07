@@ -147,44 +147,89 @@ pub fn legacy(input: &str) -> Text {
 }
 
 /// Bukkit `&`-coded legacy text (`LegacyComponentSerializer.legacyAmpersand`,
-/// the form LuckPerms prefixes are stored in) → [`Text`]. Each code maps onto
-/// the tag this parser knows: `&0`-`&9`/`&a`-`&f` colors, `&k` `&l` `&m` `&n`
-/// `&o` decorations. `&r` is `ChatFormatting.RESET`: it clears the colour *and*
-/// every decoration opened so far (`crates/server/src/chat.rs:181-194`), so a
-/// prefix that ends in `&r` does not leave bold/italic on the name that follows
-/// it. Any other `&x` pair stays literal.
+/// the form LuckPerms prefixes/suffixes are stored in) → [`Text`]. Maps
+/// `&0`-`&9`/`&a`-`&f` colors, `&k` `&l` `&m` `&n` `&o` decorations, `&#rrggbb`
+/// hex shorthand, `&x&r&r&g&g&b&b` Bungee hex, and `&r` (`ChatFormatting.RESET`,
+/// clearing colour and decorations). Any other `&?` sequence stays literal.
 pub fn legacy_ampersand(input: &str) -> Text {
     legacy_codes(input, '&')
 }
 
 /// Bukkit `§`-coded legacy text (`LegacyComponentSerializer.legacySection`)
-/// → [`Text`], same code map and `§r` reset as [`legacy_ampersand`].
+/// → [`Text`], same code map, hex forms, and `§r` reset as [`legacy_ampersand`].
 pub fn legacy_section(input: &str) -> Text {
     legacy_codes(input, '§')
 }
 
+/// Parse a Bungee-style expanded hex sequence starting right after `<sigil>x`
+/// (i.e. 6 repetitions of `<sigil><hexdigit>`). Returns `(consumed_bytes, hex6)`.
+fn parse_bungee_hex(after_x: &str, sigil: char) -> Option<(usize, [u8; 6])> {
+    let mut off = 0;
+    let mut digits = [0u8; 6];
+    let sigil_len = sigil.len_utf8();
+    for slot in &mut digits {
+        if !after_x[off..].starts_with(sigil) {
+            return None;
+        }
+        off += sigil_len;
+        let b = *after_x.as_bytes().get(off)?;
+        if !b.is_ascii_hexdigit() {
+            return None;
+        }
+        *slot = b;
+        off += 1;
+    }
+    Some((off, digits))
+}
+
 fn legacy_codes(input: &str, sigil: char) -> Text {
     let mut out = String::with_capacity(input.len() + 16);
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
+    let sigil_len = sigil.len_utf8();
+    let mut i = 0;
+    while let Some(c) = input[i..].chars().next() {
         if c == sigil {
-            if let Some(&code) = chars.peek() {
-                if code.to_ascii_lowercase() == 'r' {
-                    chars.next();
+            let after = &input[i + sigil_len..];
+            // `&#rrggbb` / `§#rrggbb` shorthand hex color.
+            if let Some(hex) = after.strip_prefix('#').and_then(|s| s.get(..6))
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.push_str("<#");
+                out.push_str(hex);
+                out.push('>');
+                i += sigil_len + 1 + 6;
+                continue;
+            }
+            if let Some(code) = after.chars().next() {
+                let lower = code.to_ascii_lowercase();
+                // `&x&r&r&g&g&b&b` / `§x§r§r§g§g§b§b` Bungee hex color.
+                if lower == 'x'
+                    && let Some((consumed, digits)) = parse_bungee_hex(&after[1..], sigil)
+                {
+                    out.push_str("<#");
+                    if let Ok(hex) = std::str::from_utf8(&digits) {
+                        out.push_str(hex);
+                    }
+                    out.push('>');
+                    i += sigil_len + 1 + consumed;
+                    continue;
+                }
+                if lower == 'r' {
                     // `ChatFormatting.RESET` → `Style.default()`: no colour, no
                     // decoration (`crates/server/src/chat.rs:186`). `<reset>`
                     // closes every open frame, which is the tag-level equivalent.
                     out.push_str("<reset>");
+                    i += sigil_len + code.len_utf8();
                     continue;
                 }
-                if let Some(tag) = legacy_tag(code.to_ascii_lowercase()) {
-                    chars.next();
+                if let Some(tag) = legacy_tag(lower) {
                     out.push_str(tag);
+                    i += sigil_len + code.len_utf8();
                     continue;
                 }
             }
         }
         out.push(c);
+        i += c.len_utf8();
     }
     parse(&out)
 }
@@ -926,6 +971,39 @@ mod tests {
         );
         // Section text keeps `&` literal (the ampersand serializer is not used).
         assert_eq!(flatten(&legacy("§cx&lY")), "x&lY");
+    }
+
+    #[test]
+    fn legacy_parses_hex_shorthand_and_bungee_hex() {
+        // LuckPerms ampersand hex suffix (e.g. ` &#FF0000‡`).
+        let amp = legacy(" &#FF0000‡");
+        assert_eq!(flatten(&amp), " ‡");
+        let glyph = amp.extra.iter().find(|c| flatten(c) == "‡").expect("glyph run");
+        assert_eq!(glyph.style.color, Some(TextColor::rgb(0xff0000)));
+
+        // Section hex shorthand.
+        let sec = legacy("§#00ff88X");
+        assert_eq!(flatten(&sec), "X");
+        assert_eq!(sec.extra[0].style.color, Some(TextColor::rgb(0x00ff88)));
+
+        // Bungee `&x&R&R&G&G&B&B` and `§x§R§R§G§G§B§B`.
+        let bungee_amp = legacy("&x&3&7&C&F&E&C★");
+        assert_eq!(flatten(&bungee_amp), "★");
+        assert_eq!(bungee_amp.extra[0].style.color, Some(TextColor::rgb(0x37cfec)));
+
+        let bungee_sec = legacy("§x§a§b§c§d§e§f★");
+        assert_eq!(flatten(&bungee_sec), "★");
+        assert_eq!(bungee_sec.extra[0].style.color, Some(TextColor::rgb(0xabcdef)));
+
+        // Invalid or truncated hex stays literal (valid trailing legacy codes still apply).
+        assert_eq!(flatten(&legacy("&#12345")), "&#12345");
+        assert_eq!(flatten(&legacy("&#GGGGGG")), "&#GGGGGG");
+        assert_eq!(flatten(&legacy("&x&z")), "&x&z");
+        let trunc = legacy("&x&1&2&3ok");
+        assert_eq!(flatten(&trunc), "&xok");
+        assert_eq!(trunc.extra[1].style.color, Some(TextColor::named("dark_aqua").unwrap()));
+        // Section mode still leaves `&`-hex literal.
+        assert_eq!(flatten(&legacy("§#FF0000A&#00FF00B")), "A&#00FF00B");
     }
 
     /// The UHC prefix ends its own styles at `</b>`, which also closes the

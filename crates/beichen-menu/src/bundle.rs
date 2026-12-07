@@ -161,6 +161,9 @@ impl Sound {
 /// otherwise the item default (`minecraft:bundle_contents: []`) — `Some(empty)`
 /// for every bundle, `None` for anything else.
 pub fn contents_of(stack: &ItemStack) -> Option<Vec<ItemStackTemplate>> {
+    if stack.patch.removed().contains(&mc_data::components::BUNDLE_CONTENTS) {
+        return None;
+    }
     match stack.patch.get(mc_data::components::BUNDLE_CONTENTS) {
         Some(DataComponent::ItemStackTemplates(v)) => return Some(v.clone()),
         Some(_) => return None,
@@ -183,7 +186,7 @@ pub fn contents_of(stack: &ItemStack) -> Option<Vec<ItemStackTemplate>> {
 /// wire payload).
 pub fn set_contents(stack: &mut ItemStack, items: &[ItemStackTemplate]) {
     if items.is_empty() {
-        stack.patch.remove(mc_data::components::BUNDLE_CONTENTS);
+        stack.patch.clear(mc_data::components::BUNDLE_CONTENTS);
     } else {
         stack
             .patch
@@ -512,5 +515,16 @@ mod tests {
         let taken = m.remove_one().expect("one removed");
         assert_eq!(taken.item.name(), "minecraft:stone");
         assert_eq!(m.selected_item, NO_SELECTED_ITEM_INDEX);
+    }
+
+    /// Emptying a bundle clears the `bundle_contents` patch override without recording
+    /// `!minecraft:bundle_contents` in `removed`.
+    #[test]
+    fn emptying_bundle_preserves_prototype_component() {
+        let mut b = stack("minecraft:bundle", 1);
+        set_contents(&mut b, &[stack_to_template(&stack("minecraft:stone", 1))]);
+        set_contents(&mut b, &[]);
+        assert!(b.patch.is_empty(), "empty bundle should revert to empty patch: {:?}", b.patch);
+        assert_eq!(contents_of(&b), Some(Vec::new()));
     }
 }

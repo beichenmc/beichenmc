@@ -203,7 +203,12 @@ pub fn draw_trade_sets(
         .iter()
         .map(|set| reg.random_sequence(set).unwrap_or("").to_string())
         .collect();
-    let mut explorers = beichen_gameplay_world::maps::explorer::TraderExplorer { server, level, origin };
+    let mut explorers = beichen_gameplay_world::maps::explorer::TraderExplorer {
+        server,
+        level,
+        origin,
+        source: beichen_gameplay_world::maps::explorer::ExplorerMapSource::VillagerTrade,
+    };
     for (set, sequence_rng) in sets.iter().zip(sequence_rngs.iter_mut()) {
         // `AbstractVillager.addOffersFromTradeSet` (`AbstractVillager`):
         // `new LootContext.Builder(...).create(tradeSet.randomSequence())`,

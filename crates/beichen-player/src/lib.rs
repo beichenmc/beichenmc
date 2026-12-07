@@ -337,6 +337,10 @@ pub struct Player {
     /// (`ServerGamePacketListenerImpl`). 60-tick fallback so a
     /// missing `player_loaded` never deadlocks the client.
     pub client_load_timeout: i32,
+    /// Pending delayed burp countdown (ticks) for Purpur `player.burp-delay`.
+    pub burp_delay_ticks: i32,
+    /// Pitch to use when `burp_delay_ticks` reaches 0.
+    pub burp_pitch: f32,
     /// `ServerGamePacketListenerImpl.nextChatIndex`: next `PlayerChat`
     /// globalIndex this connection receives (starts at 0, +1 per message).
     pub next_chat_index: i32,

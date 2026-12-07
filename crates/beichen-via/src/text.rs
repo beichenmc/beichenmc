@@ -10,7 +10,8 @@
 
 use mc_nbt::{Compound, Tag};
 
-use crate::generated::ProtocolVersion;
+use crate::generated::{ProtocolVersion, RegistryKind};
+use crate::mappings::ViaMappings;
 use crate::wire::{
     copy_nbt, copy_opt_nbt, copy_str_max, read_bool, read_nbt, read_str_max, try_write_nbt,
     write_bool, write_str_max, WireResult,
@@ -19,12 +20,17 @@ use crate::wire::{
 /// Maximum UTF-8 character count for Minecraft JSON chat components (`262144`).
 pub const MAX_JSON_TEXT_CHARS: usize = 262_144;
 
-/// Returns `true` iff `src` and `dst` differ in text wire format (JSON vs NBT) or event schema
-/// (`<= 1.21.4` camelCase vs `>= 1.21.5` snake_case).
+/// Returns `true` iff `src` and `dst` differ in text wire format (JSON vs NBT), event schema
+/// (`<= 1.21.4` camelCase vs `>= 1.21.5` snake_case), or require version-specific downgrading
+/// (`show_dialog`/`custom` click events, `1.21.9+` object/atlas components, `shadow_color`,
+/// or `show_item`/`show_entity` hover sanitization).
 #[inline]
 pub fn needs_text_rewrite(src: ProtocolVersion, dst: ProtocolVersion) -> bool {
-    (src.has_nbt_text() != dst.has_nbt_text())
-        || ((src >= ProtocolVersion::V1_21_5) != (dst >= ProtocolVersion::V1_21_5))
+    src != dst
+        && ((src.has_nbt_text() != dst.has_nbt_text())
+            || ((src >= ProtocolVersion::V1_21_5) != (dst >= ProtocolVersion::V1_21_5))
+            || dst < src
+            || (src < ProtocolVersion::V1_20_5 && dst >= ProtocolVersion::V1_20_5))
 }
 
 /// Returns `true` iff `src` and `dst` straddle the `<= 1.21.4` <-> `>= 1.21.5` event-schema boundary.
@@ -93,6 +99,11 @@ pub fn copy_text_nbt(
             copy_str_max(r, out, MAX_JSON_TEXT_CHARS)
         };
     }
+    // Zero-alloc fast path: a bare TAG_String (0x08) network NBT text component has no events,
+    // objects, or styles, so it is byte-identical across all NBT-text versions (1.20.3..=26.3).
+    if src.has_nbt_text() && dst.has_nbt_text() && r.first() == Some(&0x08) {
+        return copy_nbt(r, out);
+    }
     let mut tag = read_text_ver(r, src)?;
     translate_text_tag(&mut tag, src, dst);
     write_text_ver(out, &tag, dst)
@@ -118,11 +129,10 @@ pub fn copy_opt_text_nbt(
 
 /// Rewrite a decoded NBT text component `Tag` in-place between `src` and `dst`.
 pub fn translate_text_tag(tag: &mut Tag, src: ProtocolVersion, dst: ProtocolVersion) {
-    if !needs_event_schema_rewrite(src, dst) {
+    if !needs_text_rewrite(src, dst) {
         return;
     }
-    let to_modern = dst >= ProtocolVersion::V1_21_5;
-    rewrite_tag_inner(tag, to_modern, 0);
+    rewrite_tag_versioned(tag, src, dst, 0);
 }
 
 /// Convert a text component NBT [`Tag`] into a vanilla-1.20-compatible JSON [`serde_json::Value`],
@@ -174,22 +184,56 @@ pub fn text_nbt_to_json(tag: &Tag, depth: usize) -> serde_json::Value {
 /// Normalize a JSON-decoded NBT text component (whose origin version may be unknown, e.g. BungeeCord
 /// `MessageRaw`) into the exact target schema required by `dst` (`1.21.4` vs `1.21.5+`).
 pub fn normalize_text_tag_for(tag: &mut Tag, dst: ProtocolVersion) {
-    rewrite_tag_inner(tag, dst >= ProtocolVersion::V1_21_5, 0);
+    rewrite_tag_versioned(tag, ProtocolVersion::MAX, dst, 0);
 }
 
 const MAX_DEPTH: usize = 64;
 
-fn rewrite_tag_inner(tag: &mut Tag, to_modern: bool, depth: usize) {
+fn rewrite_tag_versioned(tag: &mut Tag, src: ProtocolVersion, dst: ProtocolVersion, depth: usize) {
     if depth >= MAX_DEPTH {
         return;
     }
+    let to_modern = dst >= ProtocolVersion::V1_21_5;
     match tag {
         Tag::List(list) => {
             for item in &mut list.0 {
-                rewrite_tag_inner(item, to_modern, depth + 1);
+                rewrite_tag_versioned(item, src, dst, depth + 1);
             }
         }
         Tag::Compound(c) => {
+            if dst < ProtocolVersion::V1_21_4 {
+                c.remove("shadow_color");
+            }
+
+            // 1.21.9+ `object` text components (`atlas`/`sprite` & `player` head) do not exist in <=1.21.8.
+            if dst < ProtocolVersion::V1_21_9
+                && (c.contains_key("object")
+                    || c.contains_key("sprite")
+                    || c.contains_key("atlas")
+                    || (c.contains_key("player")
+                        && !c.contains_key("text")
+                        && !c.contains_key("translate")))
+            {
+                c.remove("object");
+                c.remove("atlas");
+                c.remove("sprite");
+                c.remove("player");
+                c.remove("hat");
+                if !c.contains_key("text")
+                    && !c.contains_key("translate")
+                    && !c.contains_key("keybind")
+                    && !c.contains_key("score")
+                    && !c.contains_key("selector")
+                    && !c.contains_key("nbt")
+                {
+                    if let Some(Tag::String(fb)) = c.remove("fallback") {
+                        c.put_str("text", fb);
+                    } else {
+                        c.put_str("text", "");
+                    }
+                }
+            }
+
             if to_modern {
                 if let Some(Tag::Compound(ce)) = c.remove("clickEvent")
                     && let Some(converted) = click_1214_to_modern(ce)
@@ -197,9 +241,22 @@ fn rewrite_tag_inner(tag: &mut Tag, to_modern: bool, depth: usize) {
                     c.insert("click_event", Tag::Compound(converted));
                 }
                 if let Some(Tag::Compound(he)) = c.remove("hoverEvent")
-                    && let Some(converted) = hover_1214_to_modern(he, depth + 1)
+                    && let Some(converted) = hover_1214_to_modern(he, src, dst, depth + 1)
                 {
                     c.insert("hover_event", Tag::Compound(converted));
+                }
+                // Strip 1.21.6+ click actions (`show_dialog`, `custom`) when targeting 1.21.5.
+                if dst < ProtocolVersion::V1_21_6
+                    && let Some(Tag::Compound(ce)) = c.get("click_event")
+                    && matches!(ce.get_str("action"), Some("show_dialog" | "custom"))
+                {
+                    c.remove("click_event");
+                }
+                // Sanitize existing modern `hover_event` when src != dst.
+                if let Some(Tag::Compound(he)) = c.remove("hover_event")
+                    && let Some(sanitized) = sanitize_modern_hover(he, src, dst, depth + 1)
+                {
+                    c.insert("hover_event", Tag::Compound(sanitized));
                 }
             } else {
                 if let Some(Tag::Compound(ce)) = c.remove("click_event")
@@ -208,32 +265,175 @@ fn rewrite_tag_inner(tag: &mut Tag, to_modern: bool, depth: usize) {
                     c.insert("clickEvent", Tag::Compound(converted));
                 }
                 if let Some(Tag::Compound(he)) = c.remove("hover_event")
-                    && let Some(converted) = hover_modern_to_1214(he, depth + 1)
+                    && let Some(converted) = hover_modern_to_1214(he, src, dst, depth + 1)
                 {
                     c.insert("hoverEvent", Tag::Compound(converted));
+                }
+                if let Some(Tag::Compound(he)) = c.remove("hoverEvent")
+                    && let Some(sanitized) = sanitize_legacy_hover(he, src, dst, depth + 1)
+                {
+                    c.insert("hoverEvent", Tag::Compound(sanitized));
                 }
             }
 
             // Recurse into nested component fields (`extra`, `with`, `separator`, `fallback`)
             if let Some(Tag::List(extra)) = c.get_mut("extra") {
                 for item in &mut extra.0 {
-                    rewrite_tag_inner(item, to_modern, depth + 1);
+                    rewrite_tag_versioned(item, src, dst, depth + 1);
                 }
             }
             if let Some(Tag::List(with)) = c.get_mut("with") {
                 for item in &mut with.0 {
-                    rewrite_tag_inner(item, to_modern, depth + 1);
+                    rewrite_tag_versioned(item, src, dst, depth + 1);
                 }
             }
             if let Some(sep) = c.get_mut("separator") {
-                rewrite_tag_inner(sep, to_modern, depth + 1);
+                rewrite_tag_versioned(sep, src, dst, depth + 1);
             }
             if let Some(fb) = c.get_mut("fallback") {
-                rewrite_tag_inner(fb, to_modern, depth + 1);
+                rewrite_tag_versioned(fb, src, dst, depth + 1);
             }
         }
         _ => {}
     }
+}
+
+fn sanitize_show_item_fields(item: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) -> bool {
+    let Some(raw_id) = item.get_str("id").map(str::to_owned) else {
+        return false;
+    };
+    let bare = raw_id.strip_prefix("minecraft:").unwrap_or(&raw_id);
+    // 1.20.5+ ItemStack codec rejects `minecraft:air` and non-positive counts in show_item hover events.
+    if dst >= ProtocolVersion::V1_20_5 && bare == "air" {
+        return false;
+    }
+    if dst >= ProtocolVersion::V1_20_5 {
+        let count_val = match item.get("count") {
+            Some(Tag::Int(n)) => Some(*n),
+            Some(Tag::Byte(n)) => Some(i32::from(*n)),
+            Some(Tag::Short(n)) => Some(i32::from(*n)),
+            Some(Tag::Long(n)) => Some(*n as i32),
+            _ => None,
+        };
+        if let Some(n) = count_val
+            && !(1..=99).contains(&n)
+        {
+            item.put_int("count", n.clamp(1, 99));
+        }
+    }
+    // Remap item identifier across versions when full ViaMappings are loaded.
+    if src != dst && ViaMappings::has_multi_version() {
+        let maps = ViaMappings::global();
+        if let Some(src_id) = maps.registry_id_by_name(RegistryKind::Item, src, &raw_id)
+            && let Some(dst_id) = maps.map_registry(RegistryKind::Item, src, dst, src_id)
+            && let Some(dst_name) = maps.registry_name(RegistryKind::Item, dst, dst_id)
+        {
+            if dst >= ProtocolVersion::V1_20_5 && dst_name == "minecraft:air" {
+                return false;
+            }
+            if dst_name != raw_id {
+                item.put_str("id", dst_name);
+            }
+        }
+    }
+    // Strip `components` when downgrading across component-schema boundaries so unknown/changed
+    // data components inside hover_event never trigger DecoderException on older clients.
+    if dst < src {
+        let crosses_component_era = dst < ProtocolVersion::V1_20_5
+            || (src >= ProtocolVersion::V1_21_5 && dst < ProtocolVersion::V1_21_5)
+            || (src >= ProtocolVersion::V1_21_9 && dst < ProtocolVersion::V1_21_9)
+            || (src >= ProtocolVersion::V26_1 && dst < ProtocolVersion::V26_1)
+            || (src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3);
+        if crosses_component_era {
+            item.remove("components");
+        }
+    }
+    if dst >= ProtocolVersion::V1_20_5 {
+        // 1.20.5+ hover show_item uses `components`, not legacy SNBT `tag`.
+        item.remove("tag");
+    }
+    true
+}
+
+fn sanitize_show_entity_type(ent: &mut Compound, key: &str, src: ProtocolVersion, dst: ProtocolVersion) {
+    if src == dst || !ViaMappings::has_multi_version() {
+        return;
+    }
+    let Some(raw_ty) = ent.get_str(key).map(str::to_owned) else {
+        return;
+    };
+    let maps = ViaMappings::global();
+    if let Some(src_id) = maps.registry_id_by_name(RegistryKind::EntityType, src, &raw_ty)
+        && let Some(dst_id) = maps.map_registry(RegistryKind::EntityType, src, dst, src_id)
+        && let Some(dst_name) = maps.registry_name(RegistryKind::EntityType, dst, dst_id)
+        && dst_name != raw_ty
+    {
+        ent.put_str(key, dst_name);
+    }
+}
+
+fn sanitize_modern_hover(
+    mut he: Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) -> Option<Compound> {
+    let action = he.get_str("action")?.to_owned();
+    match action.as_str() {
+        "show_text" => {
+            if let Some(val) = he.get_mut("value") {
+                rewrite_tag_versioned(val, src, dst, depth);
+            }
+        }
+        "show_item" => {
+            if !sanitize_show_item_fields(&mut he, src, dst) {
+                return None;
+            }
+        }
+        "show_entity" => {
+            sanitize_show_entity_type(&mut he, "id", src, dst);
+            if let Some(name) = he.get_mut("name") {
+                rewrite_tag_versioned(name, src, dst, depth);
+            }
+        }
+        _ => return None,
+    }
+    Some(he)
+}
+
+fn sanitize_legacy_hover(
+    mut he: Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) -> Option<Compound> {
+    let action = he.get_str("action")?.to_owned();
+    match action.as_str() {
+        "show_text" => {
+            if let Some(val) = he.get_mut("contents") {
+                rewrite_tag_versioned(val, src, dst, depth);
+            } else if let Some(val) = he.get_mut("value") {
+                rewrite_tag_versioned(val, src, dst, depth);
+            }
+        }
+        "show_item" => {
+            if let Some(Tag::Compound(contents)) = he.get_mut("contents")
+                && !sanitize_show_item_fields(contents, src, dst)
+            {
+                return None;
+            }
+        }
+        "show_entity" => {
+            if let Some(Tag::Compound(contents)) = he.get_mut("contents") {
+                sanitize_show_entity_type(contents, "type", src, dst);
+                if let Some(name) = contents.get_mut("name") {
+                    rewrite_tag_versioned(name, src, dst, depth);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(he)
 }
 
 fn click_1214_to_modern(mut ce: Compound) -> Option<Compound> {
@@ -308,14 +508,19 @@ fn click_modern_to_1214(mut ce: Compound) -> Option<Compound> {
     Some(out)
 }
 
-fn hover_1214_to_modern(mut he: Compound, depth: usize) -> Option<Compound> {
+fn hover_1214_to_modern(
+    mut he: Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) -> Option<Compound> {
     let action = he.get_str("action")?.to_owned();
     let mut out = Compound::new();
     out.put_str("action", action.as_str());
     match action.as_str() {
         "show_text" => {
             let mut val = he.remove("contents").or_else(|| he.remove("value"))?;
-            rewrite_tag_inner(&mut val, true, depth);
+            rewrite_tag_versioned(&mut val, src, dst, depth);
             out.insert("value", val);
         }
         "show_item" => {
@@ -330,6 +535,9 @@ fn hover_1214_to_modern(mut he: Compound, depth: usize) -> Option<Compound> {
                 }
                 _ => return None,
             }
+            if !sanitize_show_item_fields(&mut out, src, dst) {
+                return None;
+            }
         }
         "show_entity" => {
             let Some(Tag::Compound(mut ent)) = he.remove("contents") else {
@@ -339,8 +547,9 @@ fn hover_1214_to_modern(mut he: Compound, depth: usize) -> Option<Compound> {
             let uuid = ent.remove("id")?;
             out.insert("id", etype);
             out.insert("uuid", uuid);
+            sanitize_show_entity_type(&mut out, "id", src, dst);
             if let Some(mut name) = ent.remove("name") {
-                rewrite_tag_inner(&mut name, true, depth);
+                rewrite_tag_versioned(&mut name, src, dst, depth);
                 out.insert("name", name);
             }
         }
@@ -349,14 +558,19 @@ fn hover_1214_to_modern(mut he: Compound, depth: usize) -> Option<Compound> {
     Some(out)
 }
 
-fn hover_modern_to_1214(mut he: Compound, depth: usize) -> Option<Compound> {
+fn hover_modern_to_1214(
+    mut he: Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) -> Option<Compound> {
     let action = he.get_str("action")?.to_owned();
     let mut out = Compound::new();
     out.put_str("action", action.as_str());
     match action.as_str() {
         "show_text" => {
             let mut val = he.remove("value").or_else(|| he.remove("contents"))?;
-            rewrite_tag_inner(&mut val, false, depth);
+            rewrite_tag_versioned(&mut val, src, dst, depth);
             out.insert("contents", val);
         }
         "show_item" => {
@@ -366,7 +580,7 @@ fn hover_modern_to_1214(mut he: Compound, depth: usize) -> Option<Compound> {
                     contents.insert(k, v);
                 }
             }
-            if !contents.contains_key("id") {
+            if !sanitize_show_item_fields(&mut contents, src, dst) {
                 return None;
             }
             out.insert("contents", Tag::Compound(contents));
@@ -377,8 +591,9 @@ fn hover_modern_to_1214(mut he: Compound, depth: usize) -> Option<Compound> {
             let mut contents = Compound::new();
             contents.insert("type", etype);
             contents.insert("id", uuid);
+            sanitize_show_entity_type(&mut contents, "type", src, dst);
             if let Some(mut name) = he.remove("name") {
-                rewrite_tag_inner(&mut name, false, depth);
+                rewrite_tag_versioned(&mut name, src, dst, depth);
                 contents.insert("name", name);
             }
             out.insert("contents", Tag::Compound(contents));
@@ -505,5 +720,60 @@ mod tests {
                 .get_str("uuid"),
             Some("2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8")
         );
+    }
+
+    #[test]
+    fn downgrades_atlas_object_dialog_click_and_sanitizes_item_hovers() {
+        let modern_json = serde_json::json!({
+            "text": "Status ",
+            "shadow_color": 0x55000000i32,
+            "click_event": { "action": "show_dialog", "dialog": "minecraft:test" },
+            "hover_event": { "action": "show_item", "id": "minecraft:air", "count": 1 },
+            "extra": [
+                {
+                    "object": "atlas",
+                    "atlas": "minecraft:items",
+                    "sprite": "minecraft:item/diamond",
+                    "fallback": "[Diamond]"
+                },
+                {
+                    "text": "Sword",
+                    "click_event": { "action": "custom", "id": "my:action" },
+                    "hover_event": {
+                        "action": "show_item",
+                        "id": "minecraft:diamond_sword",
+                        "count": 0,
+                        "components": { "minecraft:damage_resistant": "#minecraft:is_fire" }
+                    }
+                }
+            ]
+        });
+
+        // 26.3 -> 1.21.5: drops show_dialog & custom, drops minecraft:air hover, clamps count 0->1,
+        // strips 26.3 hover components, and degrades atlas object to fallback text "[Diamond]".
+        let mut tag_1215 = mc_nbt::json_to_nbt(&modern_json);
+        translate_text_tag(&mut tag_1215, ProtocolVersion::V26_3, ProtocolVersion::V1_21_5);
+        let c = tag_1215.as_compound().unwrap();
+        assert!(c.get("click_event").is_none(), "show_dialog must be stripped for 1.21.5");
+        assert!(c.get("hover_event").is_none(), "minecraft:air show_item must be dropped for 1.20.5+");
+        assert!(c.get("shadow_color").is_some(), "1.21.5 keeps shadow_color");
+
+        let extra = c.get_list("extra").unwrap();
+        let atlas = extra.get_compound(0).unwrap();
+        assert!(atlas.get("object").is_none());
+        assert!(atlas.get("atlas").is_none());
+        assert!(atlas.get("sprite").is_none());
+        assert_eq!(atlas.get_str("text"), Some("[Diamond]"));
+
+        let sword = extra.get_compound(1).unwrap();
+        assert!(sword.get("click_event").is_none(), "custom click action must be stripped for 1.21.5");
+        let he = sword.get_compound("hover_event").unwrap();
+        assert_eq!(he.get_int("count"), Some(1), "count=0 must be clamped to 1");
+        assert!(he.get("components").is_none(), "cross-era hover components must be stripped");
+
+        // 26.3 -> 1.21.2 also strips shadow_color
+        let mut tag_1212 = mc_nbt::json_to_nbt(&modern_json);
+        translate_text_tag(&mut tag_1212, ProtocolVersion::V26_3, ProtocolVersion::V1_21_2);
+        assert!(tag_1212.as_compound().unwrap().get("shadow_color").is_none());
     }
 }

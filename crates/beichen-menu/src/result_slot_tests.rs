@@ -274,7 +274,7 @@ impl MapSource for TestMaps {
             panic!("cartography result has no map id");
         };
         self.post_processed.push(*id);
-        stack.patch.remove_named("map_post_processing");
+        stack.patch.clear_named("map_post_processing");
     }
 }
 

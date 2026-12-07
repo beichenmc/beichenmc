@@ -9,9 +9,10 @@ use mc_data::math::ChunkPos;
 use crate::level::LevelId;
 
 /// Occupied request-window allowance per selected generator thread, capped
-/// by the shared pool width ([`worker_window`]). Several lanes additionally
-/// wait for their outstanding chunk before issuing another one; fast mode
-/// uses [`FAST_IN_FLIGHT`] and the pool's guard-band pregeneration dispatch instead.
+/// by the shared pool width ([`worker_window`]). Multi-lane occupied tasks
+/// split `window` evenly across lanes (`occupied_lane_cap`) so workers stay
+/// pipelined without starving on per-tick round trips; fast mode uses
+/// [`FAST_IN_FLIGHT`] and the pool's guard-band pregeneration dispatch instead.
 pub const IN_FLIGHT_PER_THREAD: usize = 32;
 
 /// Empty-server request window per world. Every lane stays in the window, so the pool always has a chunk
@@ -358,15 +359,18 @@ impl Task {
         }
     }
 
-    /// Round-robin over spatially separate lanes. Occupied operation retains
-    /// one outstanding chunk per lane; fast operation issues from every lane, and the pool's guard-band dispatch
+    /// Round-robin over spatially separate lanes. Occupied operation splits
+    /// `self.window` evenly across lanes (`occupied_lane_cap`) so multi-lane
+    /// tasks keep worker threads pipelined instead of stalling at 1 chunk/lane;
+    /// fast operation issues from every lane, and the pool's guard-band dispatch
     /// keeps the frontiers from waiting on one another.
     pub fn next_pos(&mut self, fast: bool) -> Option<ChunkPos> {
         let n = self.lanes.len();
+        let cap = self.occupied_lane_cap();
         for _ in 0..n {
             let i = self.lane_idx % n;
             self.lane_idx = (self.lane_idx + 1) % n;
-            if !fast && n > 1 && self.lane_busy(i) {
+            if !fast && n > 1 && self.lane_in_flight(i) >= cap {
                 continue;
             }
             let lane = &mut self.lanes[i];
@@ -381,14 +385,28 @@ impl Task {
         None
     }
 
+    /// Maximum outstanding chunks allowed per lane in occupied mode (`fast == false`).
+    pub fn occupied_lane_cap(&self) -> usize {
+        (self.window / self.lanes.len().max(1)).max(1)
+    }
+
+    /// Count of outstanding requests in lane `i`.
+    pub fn lane_in_flight(&self, i: usize) -> usize {
+        let lane = &self.lanes[i];
+        self.in_flight
+            .iter()
+            .chain(self.retry.iter())
+            .filter(|pos| {
+                let slot = self.walk.slot_of(**pos);
+                slot >= lane.start && slot < lane.end
+            })
+            .count()
+    }
+
     /// Any outstanding request in lane `i`. After a fast-mode exit the last
     /// issued chunk may finish before an earlier chunk's replay.
     pub fn lane_busy(&self, i: usize) -> bool {
-        let lane = &self.lanes[i];
-        self.in_flight.iter().chain(self.retry.iter()).any(|pos| {
-            let slot = self.walk.slot_of(*pos);
-            slot >= lane.start && slot < lane.end
-        })
+        self.lane_in_flight(i) > 0
     }
 
     /// Every lane has issued its last cell.

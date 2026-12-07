@@ -243,11 +243,16 @@ pub fn use_duration_ticks(stack: &ItemStack) -> i32 {
 
 /// Whether the item carries `minecraft:blocks_attacks` (shield & kin).
 pub fn has_blocks_attacks(stack: &ItemStack) -> bool {
+    if stack.patch.get(mc_data::components::BLOCKS_ATTACKS).is_some() {
+        return true;
+    }
+    if stack.patch.removed().contains(&mc_data::components::BLOCKS_ATTACKS) {
+        return false;
+    }
     beichen_menu::defaults::for_item(stack.item)
         .patch
         .get("minecraft:blocks_attacks")
         .is_some()
-        || stack.patch.get(mc_data::components::BLOCKS_ATTACKS).is_some()
 }
 
 /// `ItemStack.causeUseVibration` (`ItemStack`): the effective

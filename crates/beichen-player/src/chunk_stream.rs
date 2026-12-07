@@ -162,6 +162,16 @@ pub struct ChunkSender {
     batch_quota: f32,
     unacknowledged_batches: i32,
     max_unacknowledged_batches: i32,
+    /// Paper `paper-global.chunk-loading-basic.player-max-chunk-send-rate`
+    /// (chunks/sec; `<= 0.0` = unlimited).
+    pub max_send_rate_per_sec: f64,
+    /// Paper `paper-global.chunk-loading-basic.player-max-chunk-load-rate`
+    /// (chunks/sec; `<= 0.0` = unlimited).
+    pub max_load_rate_per_sec: f64,
+    /// Fractional token bucket for `player-max-chunk-load-rate`.
+    pub load_quota: f64,
+    /// Deferred chunk-load requests queued when `max_load_rate_per_sec` throttles.
+    pub pending_loads: std::collections::VecDeque<ChunkPos>,
     /// Current tracking view.
     pub view: Option<TrackingView>,
     /// Chunks the player currently sees (post-diff); used for the world
@@ -181,6 +191,10 @@ impl Default for ChunkSender {
             batch_quota: 0.0,
             unacknowledged_batches: 0,
             max_unacknowledged_batches: 1,
+            max_send_rate_per_sec: -1.0,
+            max_load_rate_per_sec: -1.0,
+            load_quota: 0.0,
+            pending_loads: std::collections::VecDeque::new(),
             view: None,
             seen: FxHashSet::default(),
             candidates: Vec::new(),
@@ -216,6 +230,7 @@ impl ChunkSender {
     /// `ServerPlayer.teleport` re-sends the new dimension's view from scratch.
     pub fn reset_for_dimension_change(&mut self, center: ChunkPos, view_distance: i32) {
         self.pending.clear();
+        self.pending_loads.clear();
         self.seen.clear();
         self.view = Some(TrackingView { center, view_distance });
     }
@@ -378,8 +393,14 @@ impl ChunkSender {
         if self.unacknowledged_batches >= self.max_unacknowledged_batches {
             return 0;
         }
-        let max_batch = self.desired_chunks_per_tick.max(1.0);
-        self.batch_quota = (self.batch_quota + self.desired_chunks_per_tick).min(max_batch);
+        let rate_cap = if self.max_send_rate_per_sec > 0.0 {
+            (self.max_send_rate_per_sec / 20.0) as f32
+        } else {
+            f32::INFINITY
+        };
+        let per_tick = self.desired_chunks_per_tick.min(rate_cap);
+        let max_batch = per_tick.max(1.0);
+        self.batch_quota = (self.batch_quota + per_tick).min(max_batch);
         if self.batch_quota < 1.0 || self.pending.is_empty() {
             return 0;
         }

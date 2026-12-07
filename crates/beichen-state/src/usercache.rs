@@ -128,6 +128,7 @@ pub struct UserCache {
     shared: Arc<Shared>,
     jobs: mpsc::Sender<Job>,
     worker: Option<JoinHandle<()>>,
+    save_on_stop_only: std::sync::atomic::AtomicBool,
 }
 
 impl UserCache {
@@ -146,7 +147,19 @@ impl UserCache {
             .name("usercache-io".into())
             .spawn(move || io_loop(&worker_shared, rx))
             .expect("spawn usercache-io thread");
-        Self { shared, jobs, worker: Some(worker) }
+        Self {
+            shared,
+            jobs,
+            worker: Some(worker),
+            save_on_stop_only: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Spigot `settings.save-user-cache-on-stop-only`: when `true`, suppress
+    /// eager background writes on add/expiry and persist only on [`Self::flush`].
+    pub fn set_save_on_stop_only(&self, on_stop_only: bool) {
+        self.save_on_stop_only
+            .store(on_stop_only, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `CachedUserNameToIdResolver.add` on join (`PlayerList`): the
@@ -204,7 +217,9 @@ impl UserCache {
     }
 
     fn request_save(&self) {
-        let _ = self.jobs.send(Job::Save);
+        if !self.save_on_stop_only.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.jobs.send(Job::Save);
+        }
     }
 }
 

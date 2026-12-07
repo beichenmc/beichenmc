@@ -51,7 +51,7 @@ use beichen_plugin_host::{
     SenderKind,
 };
 use beichen_state::hooks::{
-    EventKind as HookKind, EventMask, GameSlot, HostOps, LootInfo, PluginArgKind,
+    EventKind as HookKind, EventMask, GameSlot, HostOps, LootInfo, PluginAdminOp, PluginArgKind,
     PluginCommandPermRule, PluginCommandSpec, PluginManifestArg, PluginManifestSub,
 };
 use beichen_state::profile::{PluginWindow, Profile};
@@ -131,13 +131,15 @@ pub fn install(server: &mut dyn HostOps) {
         return;
     };
     server.set_plugin_commands(plugins.declared_commands());
-    if plugins.plugin_count() == 0 {
-        return;
-    }
+    let count = plugins.plugin_count();
     let prev = server.swap_game_slot(GameSlot::new(None));
     let wrapped = PluginGame::new(prev.into_inner(), plugins);
     server.set_game_hooks(Box::new(wrapped));
-    tracing::info!("wasm plugins: game mode wrapped (PluginGame)");
+    if count > 0 {
+        tracing::info!("wasm plugins: game mode wrapped (PluginGame, {count} loaded)");
+    } else {
+        tracing::debug!("wasm plugins: game mode wrapped (PluginGame, 0 loaded; hot-load ready)");
+    }
 }
 
 /// Plugins dir resolution: `config.plugins_dir` or `<cwd>/plugins`.
@@ -186,10 +188,26 @@ pub fn load_plugins(server: &mut dyn HostOps, dir: &Path) -> Option<Plugins> {
     Plugins::load(server, dir)
 }
 
+/// Command-tree metadata retained per loaded plugin so `/plugin load|reload|unload`
+/// can rebuild the server's Brigadier command tree cleanly without restarting.
+struct StoredPluginManifest {
+    version: Option<String>,
+    commands: Vec<(String, u8)>,
+    trees: HashMap<String, Vec<ManifestArg>>,
+    replaces: Vec<String>,
+    literals: HashMap<String, Vec<String>>,
+    subs: HashMap<String, Vec<ManifestSub>>,
+    command_permissions: Vec<(Vec<String>, PluginCommandPermRule)>,
+    permission_cache: Option<beichen_state::permissions::PermissionCache>,
+}
+
 /// The plugin subsystem owned by [`PluginGame`] (tick thread): the
-/// `PluginHost<ServerCtx>` plus the declared-command table.
+/// `PluginHost<ServerCtx>` plus the declared-command table and per-plugin
+/// command manifests.
 pub struct Plugins {
     host: Option<PluginHost<ServerCtx>>,
+    dir: PathBuf,
+    manifests: BTreeMap<String, StoredPluginManifest>,
     declared: HashMap<String, String>,
     listen_base: EventMask,
     captured_kinds: std::sync::Arc<[EventKind]>,
@@ -367,16 +385,18 @@ impl Plugins {
         host.set_cache_dir(Some(dir.join(".compiled")));
         host.set_vanilla_data_dir(mc_data::resolve_data_dir().ok());
         let mut declared = HashMap::new();
+        let mut stored_manifests = BTreeMap::new();
         for (
             file,
             Manifest {
+                version,
                 commands,
                 limits,
-                mut trees,
+                trees,
                 replaces,
-                mut literals,
+                literals,
                 env_allow,
-                mut subs,
+                subs,
                 perm_defaults,
                 command_permissions,
                 caps,
@@ -385,13 +405,14 @@ impl Plugins {
         {
             let mut permission_cache = None;
             let recipe_ids = crate::api::recipes::RecipeIds::default();
+            let has_cmd_perms = !command_permissions.is_empty();
             let loaded = host.load_file_with_limits(&file, limits, |ctx| {
                 ctx.state.recipe_ids = recipe_ids.clone();
                 // SAFETY: `sp` outlives this one synchronous on-enable call.
                 unsafe { ctx.install_server(sp) };
                 ctx.state.env_allow = env_allow;
                 ctx.state.perm_defaults = perm_defaults;
-                if !command_permissions.is_empty() {
+                if has_cmd_perms {
                     permission_cache = Some(ctx.state.perm_cache.clone());
                 }
                 ctx.state.egress_allow = caps.egress_allow;
@@ -411,49 +432,18 @@ impl Plugins {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     tracing::info!("plugin {name} loaded from {}", file.display());
-                    for (cmd, op) in commands {
-                        if let Some(owner) = declared.get(&cmd) {
-                            tracing::warn!(
-                                "plugin {name}: command /{cmd} is already declared by \
-                                 plugin {owner} — the first plugin keeps it"
-                            );
-                            continue;
-                        }
-                        let builtin = server.has_command_root(&cmd);
-                        let merge = builtin && replaces.iter().any(|r| r == &cmd);
-                        if builtin && !merge {
-                            tracing::warn!(
-                                "plugin {name}: command /{cmd} shadows a builtin — \
-                                 the builtin wins; remove it from the manifest or set \
-                                 replaces-builtin = true to merge into it"
-                            );
-                            continue;
-                        }
-                        let spec = PluginCommandSpec {
-                            name: cmd.clone(),
-                            op,
-                            replaces_builtin: merge,
-                            tree: trees.remove(&cmd).unwrap_or_default(),
-                            literals: literals.remove(&cmd).unwrap_or_default(),
-                            subs: subs.remove(&cmd).unwrap_or_default(),
-                        };
-                        server.register_plugin_command(&spec);
-                        declared.insert(cmd, name.clone());
-                    }
-                    if let Some(cache) = permission_cache {
-                        for (path, rule) in command_permissions {
-                            let root = &path[0];
-                            if declared.get(root) != Some(&name)
-                                || replaces.contains(root)
-                                || !server.set_plugin_command_permission(&path, rule, cache.clone())
-                            {
-                                tracing::warn!(
-                                    "plugin {name}: command permission requires a declared, unmerged path: /{}",
-                                    path.join(" ")
-                                );
-                            }
-                        }
-                    }
+                    let stored = StoredPluginManifest {
+                        version,
+                        commands,
+                        trees,
+                        replaces,
+                        literals,
+                        subs,
+                        command_permissions,
+                        permission_cache,
+                    };
+                    register_manifest_commands(server, &name, &stored, &mut declared);
+                    stored_manifests.insert(name, stored);
                 }
                 Err(e) => {
                     tracing::warn!("plugin load failed {}: {e:#}", file.display());
@@ -469,6 +459,8 @@ impl Plugins {
         beichen_state::trim_allocator();
         Some(Self {
             host: Some(host),
+            dir: dir.to_path_buf(),
+            manifests: stored_manifests,
             declared,
             listen_base: EventMask::EMPTY,
             captured_kinds: std::sync::Arc::from(Vec::new()),
@@ -480,6 +472,8 @@ impl Plugins {
     pub(crate) fn capture(listened: std::sync::Arc<[EventKind]>) -> Self {
         Self {
             host: None,
+            dir: PathBuf::new(),
+            manifests: BTreeMap::new(),
             declared: HashMap::new(),
             listen_base: EventMask::EMPTY,
             captured_kinds: listened,
@@ -509,7 +503,7 @@ impl Plugins {
     }
 
     pub fn plugin_count(&self) -> usize {
-        self.host.as_ref().map_or(0, |h| h.plugins().len())
+        self.host.as_ref().map_or(0, |h| h.plugin_count())
     }
 
     pub fn listen_mask(&self) -> EventMask {
@@ -525,6 +519,90 @@ impl Plugins {
 
     pub fn supports_tick_batch(&self) -> bool {
         self.host.as_ref().is_some_and(|h| h.any_supports_tick_batch())
+    }
+
+    pub fn supports_block_physics(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.any_supports_block_physics())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_piston_allowed(
+        &mut self,
+        world: &str,
+        piston: mc_data::math::BlockPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[mc_data::math::BlockPos],
+        moved_to: &[mc_data::math::BlockPos],
+        destroyed: &[mc_data::math::BlockPos],
+    ) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return true;
+        };
+        if !host.any_supports_block_physics() {
+            return true;
+        }
+        let to_wit = |p: mc_data::math::BlockPos| beichen_plugin_host::BlockPhysicsPos {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+        };
+        let mf: Vec<_> = moved_from.iter().copied().map(to_wit).collect();
+        let mt: Vec<_> = moved_to.iter().copied().map(to_wit).collect();
+        let ds: Vec<_> = destroyed.iter().copied().map(to_wit).collect();
+        !host.dispatch_block_piston(world, to_wit(piston), direction, extending, &mf, &mt, &ds)
+    }
+
+    pub fn block_from_to_allowed(
+        &mut self,
+        world: &str,
+        from: mc_data::math::BlockPos,
+        to: mc_data::math::BlockPos,
+        fluid: &str,
+    ) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return true;
+        };
+        if !host.any_supports_block_physics() {
+            return true;
+        }
+        let f = beichen_plugin_host::BlockPhysicsPos {
+            x: from.x,
+            y: from.y,
+            z: from.z,
+        };
+        let t = beichen_plugin_host::BlockPhysicsPos {
+            x: to.x,
+            y: to.y,
+            z: to.z,
+        };
+        !host.dispatch_block_from_to(world, f, t, fluid)
+    }
+
+    pub fn block_spread_allowed(
+        &mut self,
+        world: &str,
+        source: mc_data::math::BlockPos,
+        target: mc_data::math::BlockPos,
+        block: &str,
+    ) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return true;
+        };
+        if !host.any_supports_block_physics() {
+            return true;
+        }
+        let s = beichen_plugin_host::BlockPhysicsPos {
+            x: source.x,
+            y: source.y,
+            z: source.z,
+        };
+        let t = beichen_plugin_host::BlockPhysicsPos {
+            x: target.x,
+            y: target.y,
+            z: target.z,
+        };
+        !host.dispatch_block_spread(world, s, t, block)
     }
 
     pub fn has_unbatched_handler(&self, kind: EventKind) -> bool {
@@ -547,6 +625,14 @@ impl Plugins {
 
     pub fn plugin_files(&self) -> Vec<beichen_plugin_host::PluginInfo> {
         self.host.as_ref().map_or_else(Vec::new, |h| h.plugins())
+    }
+
+    /// `(plugin_name, version)` pairs for every loaded plugin that declared `version = "..."` in its manifest.
+    pub fn loaded_plugin_versions(&self) -> Vec<(String, String)> {
+        self.manifests
+            .iter()
+            .filter_map(|(name, m)| m.version.as_ref().map(|v| (name.clone(), v.clone())))
+            .collect()
     }
 
     pub fn set_profiling(&mut self, on: bool) {
@@ -824,12 +910,24 @@ impl Plugins {
         }
         self.windowed(server, |host| host.shutdown());
         self.ctxs(|c| {
+            crate::api::recipes::cleanup_plugin_recipes(&c.plugin, &c.state.recipe_ids);
             if let Some(sink) = c.state.events.take() {
                 sink.close();
             }
         });
         self.ctxs(|c| c.state.flush_data());
     }
+}
+
+impl Drop for Plugins {
+    fn drop(&mut self) {
+        self.ctxs(|c| {
+            crate::api::recipes::cleanup_plugin_recipes(&c.plugin, &c.state.recipe_ids);
+        });
+    }
+}
+
+impl Plugins {
 
     pub fn begin_tick(&mut self) {
         self.ctxs(|c| c.state.begin_tick());
@@ -843,6 +941,393 @@ impl Plugins {
     pub fn forget_personal_sidebar(&mut self, player: uuid::Uuid) {
         self.ctxs(|c| c.state.forget_personal_sidebar(player));
     }
+
+    /// Execute a runtime WASM plugin administration operation (`/plugin list|load|reload|unload`).
+    pub fn admin(
+        &mut self,
+        server: &mut dyn HostOps,
+        op: PluginAdminOp,
+    ) -> Result<String, String> {
+        if self.host.is_none() {
+            return Err("Cannot manage plugins from inside a plugin callback.".into());
+        }
+        match op {
+            PluginAdminOp::List => {
+                let list = self.host.as_ref().unwrap().plugins();
+                if list.is_empty() {
+                    return Ok("Loaded plugins (0): none".into());
+                }
+                let mut lines = Vec::with_capacity(list.len() + 1);
+                lines.push(format!("Loaded plugins ({}):", list.len()));
+                for info in list {
+                    let state = if info.enabled { "enabled" } else { "disabled" };
+                    let cmds = self
+                        .declared
+                        .values()
+                        .filter(|owner| owner.as_str() == info.name.as_str())
+                        .count();
+                    lines.push(format!(
+                        "- {} [{state}] (calls={}, traps={}, cmds={cmds})",
+                        info.name, info.calls, info.traps
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+            PluginAdminOp::Load(raw) => self.admin_load(server, &raw),
+            PluginAdminOp::Reload(raw) => self.admin_reload(server, &raw),
+            PluginAdminOp::Unload(raw) => self.admin_unload(server, &raw),
+        }
+    }
+
+    fn admin_load(&mut self, server: &mut dyn HostOps, raw: &str) -> Result<String, String> {
+        let stem = validate_plugin_name(raw)?;
+        let file = resolve_plugin_file(&self.dir, &stem).ok_or_else(|| {
+            format!(
+                "No plugin artifact found for '{stem}' in {} (expected {stem}.cwasm or {stem}.wasm)",
+                self.dir.display()
+            )
+        })?;
+        let name = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| stem.clone());
+        let Manifest {
+            version,
+            commands,
+            limits,
+            trees,
+            replaces,
+            literals,
+            env_allow,
+            subs,
+            perm_defaults,
+            command_permissions,
+            caps,
+        } = load_manifest_full(&file);
+        let mut permission_cache = None;
+        let has_cmd_perms = !command_permissions.is_empty();
+        let recipe_ids = crate::api::recipes::RecipeIds::default();
+        let sp = host_ptr(server);
+        let loaded = {
+            let host = self.host.as_mut().unwrap();
+            let res = host.load_file_with_limits(&file, limits, |ctx| {
+                ctx.state.recipe_ids = recipe_ids.clone();
+                // SAFETY: `sp` outlives this synchronous on-enable call.
+                unsafe { ctx.install_server(sp) };
+                ctx.state.env_allow = env_allow;
+                ctx.state.perm_defaults = perm_defaults;
+                if has_cmd_perms {
+                    permission_cache = Some(ctx.state.perm_cache.clone());
+                }
+                ctx.state.egress_allow = caps.egress_allow;
+                ctx.state.udp_allow = caps.udp_allow;
+                ctx.state.console_commands = caps.console_commands;
+                ctx.state.db_connection = caps.db_connection;
+                ctx.state.perms_writer = caps.perms_writer;
+                ctx.state.world_nbt = caps.world_nbt;
+            });
+            host.for_each_ctx(|c| c.clear_server());
+            res
+        };
+        // SAFETY: guest call window closed; no guest context holds `sp`.
+        let server = unsafe { sp.unwrap().as_mut() };
+        match loaded {
+            Ok(()) => {
+                let stored = StoredPluginManifest {
+                    version,
+                    commands,
+                    trees,
+                    replaces,
+                    literals,
+                    subs,
+                    command_permissions,
+                    permission_cache,
+                };
+                self.manifests.insert(name.clone(), stored);
+                self.rebuild_all_commands(server);
+                self.sync_listen_mask(server);
+                beichen_state::trim_allocator();
+                let cmds = self
+                    .declared
+                    .values()
+                    .filter(|owner| owner.as_str() == name.as_str())
+                    .count();
+                Ok(format!(
+                    "Loaded plugin '{name}' from {} ({cmds} command(s)).",
+                    file.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            }
+            Err(e) => {
+                crate::api::recipes::cleanup_plugin_recipes(&name, &recipe_ids);
+                Err(format!("Failed to load plugin '{name}': {e:#}"))
+            }
+        }
+    }
+
+    fn admin_reload(&mut self, server: &mut dyn HostOps, raw: &str) -> Result<String, String> {
+        let stem = validate_plugin_name(raw)?;
+        let canonical = self
+            .host
+            .as_ref()
+            .unwrap()
+            .canonical_name(&stem)
+            .ok_or_else(|| format!("Plugin '{stem}' is not loaded (use /plugin load {stem})."))?;
+        let file = resolve_plugin_file(&self.dir, &canonical).ok_or_else(|| {
+            format!(
+                "No plugin artifact found for '{canonical}' in {} (expected {canonical}.cwasm or {canonical}.wasm)",
+                self.dir.display()
+            )
+        })?;
+        let Manifest {
+            version,
+            commands,
+            limits,
+            trees,
+            replaces,
+            literals,
+            env_allow,
+            subs,
+            perm_defaults,
+            command_permissions,
+            caps,
+        } = load_manifest_full(&file);
+        let mut permission_cache = None;
+        let has_cmd_perms = !command_permissions.is_empty();
+        let recipe_ids = crate::api::recipes::RecipeIds::default();
+        let sp = host_ptr(server);
+        let reloaded = {
+            let host = self.host.as_mut().unwrap();
+            let res = host.reload_file_with_limits(
+                &canonical,
+                &file,
+                limits,
+                |ctx| {
+                    // SAFETY: `sp` outlives this synchronous on-disable call.
+                    unsafe { ctx.install_server(sp) };
+                },
+                cleanup_plugin_ctx,
+                |ctx| {
+                    ctx.state.recipe_ids = recipe_ids.clone();
+                    // SAFETY: `sp` outlives this synchronous on-enable call.
+                    unsafe { ctx.install_server(sp) };
+                    ctx.state.env_allow = env_allow;
+                    ctx.state.perm_defaults = perm_defaults;
+                    if has_cmd_perms {
+                        permission_cache = Some(ctx.state.perm_cache.clone());
+                    }
+                    ctx.state.egress_allow = caps.egress_allow;
+                    ctx.state.udp_allow = caps.udp_allow;
+                    ctx.state.console_commands = caps.console_commands;
+                    ctx.state.db_connection = caps.db_connection;
+                    ctx.state.perms_writer = caps.perms_writer;
+                    ctx.state.world_nbt = caps.world_nbt;
+                },
+            );
+            host.for_each_ctx(|c| c.clear_server());
+            res
+        };
+        // SAFETY: guest call window closed; no guest context holds `sp`.
+        let server = unsafe { sp.unwrap().as_mut() };
+        match reloaded {
+            Ok(()) => {
+                let stored = StoredPluginManifest {
+                    version,
+                    commands,
+                    trees,
+                    replaces,
+                    literals,
+                    subs,
+                    command_permissions,
+                    permission_cache,
+                };
+                self.manifests.insert(canonical.clone(), stored);
+                self.rebuild_all_commands(server);
+                self.sync_listen_mask(server);
+                beichen_state::trim_allocator();
+                let cmds = self
+                    .declared
+                    .values()
+                    .filter(|owner| owner.as_str() == canonical.as_str())
+                    .count();
+                Ok(format!(
+                    "Reloaded plugin '{canonical}' from {} ({cmds} command(s)).",
+                    file.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            }
+            Err(e) => {
+                let still_loaded = self.host.as_ref().unwrap().is_loaded(&canonical);
+                if still_loaded {
+                    Err(format!(
+                        "Reload aborted for '{canonical}' (live instance kept): {e:#}"
+                    ))
+                } else {
+                    crate::api::recipes::cleanup_plugin_recipes(&canonical, &recipe_ids);
+                    self.manifests.remove(&canonical);
+                    self.rebuild_all_commands(server);
+                    self.sync_listen_mask(server);
+                    beichen_state::trim_allocator();
+                    Err(format!(
+                        "Reload of '{canonical}' failed during on-enable (plugin is now unloaded): {e:#}"
+                    ))
+                }
+            }
+        }
+    }
+
+    fn admin_unload(&mut self, server: &mut dyn HostOps, raw: &str) -> Result<String, String> {
+        let stem = validate_plugin_name(raw)?;
+        let canonical = self
+            .host
+            .as_ref()
+            .unwrap()
+            .canonical_name(&stem)
+            .ok_or_else(|| format!("Plugin '{stem}' is not loaded."))?;
+        let sp = host_ptr(server);
+        let res = {
+            let host = self.host.as_mut().unwrap();
+            let r = host.unload_with(
+                &canonical,
+                |ctx| {
+                    // SAFETY: `sp` outlives this synchronous on-disable call.
+                    unsafe { ctx.install_server(sp) };
+                },
+                cleanup_plugin_ctx,
+            );
+            host.for_each_ctx(|c| c.clear_server());
+            r
+        };
+        // SAFETY: guest call window closed; no guest context holds `sp`.
+        let server = unsafe { sp.unwrap().as_mut() };
+        res.map_err(|e| format!("Failed to unload plugin '{canonical}': {e:#}"))?;
+        self.manifests.remove(&canonical);
+        self.rebuild_all_commands(server);
+        self.sync_listen_mask(server);
+        beichen_state::trim_allocator();
+        Ok(format!("Unloaded plugin '{canonical}'."))
+    }
+
+    fn rebuild_all_commands(&mut self, server: &mut dyn HostOps) {
+        server.reset_plugin_commands();
+        self.declared.clear();
+        for (name, stored) in &self.manifests {
+            register_manifest_commands(server, name, stored, &mut self.declared);
+        }
+        server.set_plugin_commands(self.declared_commands());
+        server.broadcast_command_trees();
+    }
+
+    fn sync_listen_mask(&mut self, server: &mut dyn HostOps) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let mask = listen_of(self.listen_base, Some(host));
+        server.set_listen_mask(mask);
+        self.published_listen = Some((self.listen_base, host.listen_version()));
+    }
+}
+
+fn cleanup_plugin_ctx(ctx: &mut ServerCtx) {
+    if let Some(sink) = ctx.state.events.take() {
+        sink.close();
+    }
+    ctx.state.flush_data();
+    crate::api::recipes::cleanup_plugin_recipes(&ctx.plugin, &ctx.state.recipe_ids);
+    ctx.clear_server();
+}
+
+fn register_manifest_commands(
+    server: &mut dyn HostOps,
+    name: &str,
+    stored: &StoredPluginManifest,
+    declared: &mut HashMap<String, String>,
+) {
+    for &(ref cmd, op) in &stored.commands {
+        if let Some(owner) = declared.get(cmd) {
+            tracing::warn!(
+                "plugin {name}: command /{cmd} is already declared by \
+                 plugin {owner} — the first plugin keeps it"
+            );
+            continue;
+        }
+        let builtin = server.has_command_root(cmd);
+        let merge = builtin && stored.replaces.iter().any(|r| r == cmd);
+        if builtin && !merge {
+            tracing::warn!(
+                "plugin {name}: command /{cmd} shadows a builtin — \
+                 the builtin wins; remove it from the manifest or set \
+                 replaces-builtin = true to merge into it"
+            );
+            continue;
+        }
+        let spec = PluginCommandSpec {
+            name: cmd.clone(),
+            op,
+            replaces_builtin: merge,
+            tree: stored.trees.get(cmd).cloned().unwrap_or_default(),
+            literals: stored.literals.get(cmd).cloned().unwrap_or_default(),
+            subs: stored.subs.get(cmd).cloned().unwrap_or_default(),
+        };
+        server.register_plugin_command(&spec);
+        declared.insert(cmd.clone(), name.to_string());
+    }
+    if let Some(cache) = stored.permission_cache.as_ref() {
+        for (path, rule) in &stored.command_permissions {
+            let root = &path[0];
+            if declared.get(root).map(String::as_str) != Some(name)
+                || stored.replaces.contains(root)
+                || !server.set_plugin_command_permission(path, rule.clone(), cache.clone())
+            {
+                tracing::warn!(
+                    "plugin {name}: command permission requires a declared, unmerged path: /{}",
+                    path.join(" ")
+                );
+            }
+        }
+    }
+}
+
+/// Validate a user-supplied plugin name, stripping an optional `.cwasm`/`.wasm`
+/// suffix and rejecting path traversal or non-filename characters.
+fn validate_plugin_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = if lower.ends_with(".cwasm") {
+        &trimmed[..trimmed.len() - 6]
+    } else if lower.ends_with(".wasm") {
+        &trimmed[..trimmed.len() - 5]
+    } else {
+        trimmed
+    };
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.contains("..")
+        || stem.contains('/')
+        || stem.contains('\\')
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!("Invalid plugin name {raw:?}."));
+    }
+    Ok(stem.to_string())
+}
+
+/// Resolve `<stem>.cwasm` (preferred) or `<stem>.wasm` inside `dir`, falling
+/// back to a case-insensitive stem match in `dir`.
+fn resolve_plugin_file(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let cwasm = dir.join(format!("{stem}.cwasm"));
+    if cwasm.is_file() {
+        return Some(cwasm);
+    }
+    let wasm = dir.join(format!("{stem}.wasm"));
+    if wasm.is_file() {
+        return Some(wasm);
+    }
+    discover_plugin_files(dir).into_iter().find(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+    })
 }
 
 #[inline]
@@ -1051,6 +1536,7 @@ fn parse_manifest_args(
 
 #[derive(Default)]
 struct Manifest {
+    version: Option<String>,
     commands: Vec<(String, u8)>,
     limits: Limits,
     trees: HashMap<String, Vec<ManifestArg>>,
@@ -1374,7 +1860,14 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
         None => {}
     }
     let command_permissions = parse_command_permissions(&doc, &manifest, &perm_defaults);
+    let version = doc
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Manifest {
+        version,
         commands: names,
         limits,
         trees,
@@ -1461,6 +1954,31 @@ fn manifest_op(entry: &toml::Value, label: &str, manifest: &std::path::Path) -> 
         }
         None => 0,
     }
+}
+
+/// Fetch a bounded (<= 256 KiB) JSON version manifest over HTTPS/HTTP for the update checker.
+pub fn fetch_update_manifest(url: &str, timeout_secs: u64) -> Option<String> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let resp = minreq::get(url)
+        .with_timeout(timeout_secs)
+        .with_max_redirects(2)
+        .with_header("User-Agent", "BeichenMC-UpdateCheck")
+        .send()
+        .ok()?;
+    if resp.status_code != 200 {
+        return None;
+    }
+    let bytes = resp.as_bytes();
+    if bytes.len() > 256 * 1024 {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
 }
 
 /// `CommandSender` for a player command dispatch.
@@ -1571,6 +2089,61 @@ mod manifest_tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["alpha.cwasm", "beta.wasm", "gamma.cwasm"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_plugin_name_rejects_traversal_and_strips_extension() {
+        assert_eq!(validate_plugin_name("uhc").unwrap(), "uhc");
+        assert_eq!(validate_plugin_name("uhc.cwasm").unwrap(), "uhc");
+        assert_eq!(validate_plugin_name("my_plugin-v2.wasm").unwrap(), "my_plugin-v2");
+        assert_eq!(validate_plugin_name("foo.bar").unwrap(), "foo.bar");
+
+        for bad in [
+            "",
+            "   ",
+            ".cwasm",
+            ".wasm",
+            ".hidden",
+            "..",
+            "../uhc",
+            "sub/uhc",
+            "sub\\uhc",
+            "/etc/passwd",
+            "a..b",
+            "bad name",
+        ] {
+            assert!(
+                validate_plugin_name(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_plugin_file_prefers_cwasm_and_matches_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("beichen-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Alpha.wasm"), b"w").unwrap();
+        std::fs::write(dir.join("Alpha.cwasm"), b"c").unwrap();
+        std::fs::write(dir.join("Beta.wasm"), b"w").unwrap();
+
+        assert_eq!(
+            resolve_plugin_file(&dir, "alpha")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "Alpha.cwasm"
+        );
+        assert_eq!(
+            resolve_plugin_file(&dir, "beta")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "Beta.wasm"
+        );
+        assert!(resolve_plugin_file(&dir, "missing").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

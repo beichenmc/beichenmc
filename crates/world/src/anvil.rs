@@ -626,23 +626,44 @@ impl RegionFile {
 /// Owns the `dir` the handles live under so every owner of a private
 /// region set (chunkio/entityio workers, `ChunkStore`, the pregen export)
 /// shares the "one `RegionFile` per file, one writer at a time" rule.
+use std::sync::atomic::AtomicUsize;
+
+static DEFAULT_REGION_CACHE_CAP: AtomicUsize = AtomicUsize::new(RegionCache::CAP);
+
 pub struct RegionCache {
     dir: PathBuf,
     files: FxHashMap<(i32, i32), RegionFile>,
     /// Oldest → newest access (eviction victim is `pop_front`), vanilla's
     /// `getAndMoveToFirst`/`removeLast` over its linked map.
     recency: VecDeque<(i32, i32)>,
+    cap: usize,
 }
 
 impl RegionCache {
     /// `MAX_CACHE_SIZE` (`RegionFileStorage`).
     pub const CAP: usize = 256;
 
+    /// Set the default cache capacity for newly created [`RegionCache`]
+    /// instances (Paper `paper-global.misc.region-file-cache-size`).
+    pub fn set_default_cap(cap: usize) {
+        DEFAULT_REGION_CACHE_CAP.store(cap.max(1), Ordering::Relaxed);
+    }
+
+    /// Current default capacity used by [`RegionCache::new`].
+    pub fn default_cap() -> usize {
+        DEFAULT_REGION_CACHE_CAP.load(Ordering::Relaxed).max(1)
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::with_cap(dir, Self::default_cap())
+    }
+
+    pub fn with_cap(dir: impl Into<PathBuf>, cap: usize) -> Self {
         Self {
             dir: dir.into(),
             files: FxHashMap::default(),
             recency: VecDeque::new(),
+            cap: cap.max(1),
         }
     }
 
@@ -673,7 +694,7 @@ impl RegionCache {
         let rf = RegionFile::open(&path, &self.dir, create)?;
         self.files.insert(key, rf);
         self.recency.push_back(key);
-        while self.files.len() > Self::CAP {
+        while self.files.len() > self.cap {
             let Some(victim) = self.recency.pop_front() else {
                 break;
             };

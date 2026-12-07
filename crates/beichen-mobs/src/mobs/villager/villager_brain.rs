@@ -487,6 +487,10 @@ impl Sensor for SecondaryPoiSensor {
         40
     }
 
+    fn paper_sensor_name(&self) -> Option<&'static str> {
+        Some("secondarypoisensor")
+    }
+
     fn do_tick(
         &mut self,
         brain: &mut Brain,

@@ -96,7 +96,12 @@ pub fn soil_tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState
 /// `is_near_water` scan is vanilla's own 9x2x9 box and only runs for
 /// farmland, never for the other `Soil` members.
 pub fn soil_random_tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) {
+    let game_time = server.world_ticks().game_time();
     if state.block().name() != "minecraft:farmland" {
+        let rate = server.grass_spread_rate();
+        if rate <= 0 || (rate > 1 && game_time % rate as i64 != 0) {
+            return;
+        }
         // Only `FarmlandBlock` has a moisture state; the other soil blocks
         // take the grass spread/decay pass.
         return grass_random_tick(server, pos, state);
@@ -107,6 +112,14 @@ pub fn soil_random_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Blo
         .map(|d| d as i32)
         .unwrap_or(0);
     let wet = is_near_water(server, pos) || raining_at_above(server, pos);
+    let rate = if wet {
+        server.wet_farmland_rate()
+    } else {
+        server.dry_farmland_rate()
+    };
+    if rate <= 0 || (rate > 1 && game_time % rate as i64 != 0) {
+        return;
+    }
     if !wet {
         if moisture > 0 {
             if let Some(new_state) = state.with_property("moisture", MOISTURE_NAMES[moisture as usize - 1]) {

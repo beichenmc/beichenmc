@@ -71,6 +71,7 @@ STATIC_REGISTRIES: List[Tuple[str, str]] = [
 NAMED_REGISTRIES: List[str] = [
     "minecraft:entity_type",
     "minecraft:particle_type",
+    "minecraft:menu",
     "minecraft:attribute",
     "minecraft:data_component_type",
     "minecraft:block_entity_type",

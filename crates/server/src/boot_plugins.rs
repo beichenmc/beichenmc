@@ -137,6 +137,19 @@ pub fn install(server: &mut Server) {
     let _ = server;
 }
 
+/// Fetch a bounded version manifest JSON string for the background update checker.
+pub fn fetch_update_manifest(url: &str, timeout_secs: u64) -> Option<String> {
+    #[cfg(feature = "wasm-plugins")]
+    {
+        beichen_plugin_bridge::fetch_update_manifest(url, timeout_secs)
+    }
+    #[cfg(not(feature = "wasm-plugins"))]
+    {
+        let _ = (url, timeout_secs);
+        None
+    }
+}
+
 /// Load an optional `beichenmc:anticheat@0.1.0` WASM/CWASM guest from `path`.
 pub fn load_guest_wasm(rt: &mut AnticheatRuntime, path: &Path) -> anyhow::Result<()> {
     #[cfg(feature = "wasm-plugins")]

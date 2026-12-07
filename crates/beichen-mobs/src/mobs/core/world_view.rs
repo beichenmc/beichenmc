@@ -317,6 +317,10 @@ pub(crate) struct LevelMobWorld<'a> {
     pub(crate) dimension: &'a mc_protocol::Identifier,
     /// `level.isRaining()`: rain sets `BEES_STAY_IN_HIVE` (`WeatherAttributes`).
     pub(crate) raining: bool,
+    /// Per-level Paper/Purpur knobs.
+    pub(crate) knobs: &'a beichen_paper::Knobs,
+    /// Whether server TPS is below Purpur's lagging threshold (19.0 TPS).
+    pub(crate) server_lagging: bool,
 }
 
 impl LevelMobWorld<'_> {
@@ -362,6 +366,31 @@ impl MobWorld for LevelMobWorld<'_> {
     }
     fn game_time(&self) -> i64 {
         self.game_time
+    }
+
+    fn paper_sensor_rate(&self, mob_type: &str, sensor: &str) -> Option<i64> {
+        let short = mob_type.strip_prefix("minecraft:").unwrap_or(mob_type);
+        self.knobs
+            .paper_world
+            .tick_rates
+            .sensor_rate(short, sensor)
+            .map(i64::from)
+    }
+
+    fn update_pathfinding_on_block_update(&self) -> bool {
+        self.knobs.paper_world.update_pathfinding_on_block_update
+    }
+
+    fn zombies_target_turtle_eggs(&self) -> bool {
+        self.knobs.paper_world.zombies_target_turtle_eggs
+    }
+
+    fn dolphin_disable_treasure_searching(&self) -> bool {
+        self.knobs.purpur.dolphin_disable_treasure_searching
+    }
+
+    fn zombie_aggressive_towards_villager(&self) -> bool {
+        !self.server_lagging || self.knobs.purpur.zombie_aggressive_towards_villager_when_lagging
     }
 
     fn home_pois(&self) -> &[BlockPos] {

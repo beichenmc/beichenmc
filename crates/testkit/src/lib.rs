@@ -62,4 +62,7 @@ pub fn coord(value: f64) -> String {
 }
 
 pub use client::{EntityState, FakeClient, Wire};
-pub use harness::{plugin_wasm_dir, repo_profiles_dir, TempWorld, TestServer, HANG_GUARD, IO_WAIT_TICKS, TEST_RNG_SEED};
+pub use harness::{
+    plugin_wasm_dir, repo_profiles_dir, stage_empty_world, stage_world_copy, TempWorld,
+    TestServer, HANG_GUARD, IO_WAIT_TICKS, TEST_RNG_SEED,
+};

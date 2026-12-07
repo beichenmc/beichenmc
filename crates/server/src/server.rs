@@ -271,6 +271,12 @@ impl Server {
         if let Some(level) = profile.world.region_zlib_level {
             mc_world::anvil::set_region_zlib_level_default(level);
         }
+        mc_world::RegionCache::set_default_cap(
+            knobs.paper_global.region_file_cache_size.max(1) as usize,
+        );
+        beichen_menu::enchant::set_enchantment_clamp_levels(
+            knobs.purpur.enchantment_clamp_levels,
+        );
         let io_threads = profile.world.io_threads;
         let overworld_spec = beichen_world::dimension::DimensionSpec::for_dimension("minecraft:overworld");
         let mut world = World::open_at(
@@ -435,6 +441,14 @@ impl Server {
         let rng_seed = config.rng_seed;
         let rng_base = rng_seed.unwrap_or_else(rand::random::<u64>);
         for (i, level) in levels.iter_mut().enumerate() {
+            let lk = level_knobs
+                .get(i)
+                .and_then(|o| o.as_ref())
+                .unwrap_or(&knobs);
+            level.world.max_auto_save_chunks_per_tick =
+                lk.paper_world.max_auto_save_chunks_per_tick.max(1) as usize;
+            level.world.chunk_gc_period_in_ticks = knobs.bukkit.chunk_gc_period_in_ticks;
+            level.entity_save_limits = lk.paper_world.entity_per_chunk_save_limit.clone();
             level.world_ticks = WorldTicks::seeded(rng_base, i as u64);
             // The level's saved `WeatherData` (`saveddata/WeatherData`):
             // a fresh world has the all-zero default, so its first tick
@@ -447,6 +461,7 @@ impl Server {
             level.world.o_thunder_level = level.world.thunder_level;
         }
         let usercache = crate::usercache::UserCache::load(&config.server_root.join(crate::usercache::FILE_NAME));
+        usercache.set_save_on_stop_only(knobs.spigot.save_user_cache_on_stop_only);
         let scoreboard = crate::scoreboard::read(&config.world_dir);
         // `RandomSequences.TYPE` (`random_sequences.dat`) is server-wide saved
         // data: a stream advanced by `/random`/loot must resume, not restart.
@@ -593,12 +608,14 @@ impl Server {
                 game: GameSlot::new(Some(Box::new(NoopHooks))),
                 listen_mask: crate::gameplay::EventMask::EMPTY,
                 plugin_commands: Vec::new(),
+                command_aliases: std::collections::BTreeMap::new(),
                 plugin_guis: Default::default(),
                 plugin_prewarm,
                 schematic_baker: beichen_state::schematic_baker::SchematicBaker::with_cache_dir(
                     snapshot_cache_dir,
                 ),
                 db: crate::boot_plugins::default_db_slot(),
+                updates: beichen_state::update_check::UpdateState::default(),
             },
             effects: crate::domains::EffectQueue::default(),
         });
@@ -1856,6 +1873,71 @@ impl Server {
         Text::translatable("disconnect.genericReason").arg(TextArg::Primitive(arg))
     }
 
+    /// Load Bukkit/Paper `commands.yml` aliases from the server directory
+    /// (beside `ops.json`), if the file exists. Called once at boot right
+    /// after plugins have registered their own command trees.
+    pub fn load_command_aliases(&mut self) {
+        let dir = self
+            .0
+            .core
+            .config
+            .ops_file
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let path = dir.join("commands.yml");
+        self.load_command_aliases_from(&path);
+    }
+
+    /// Load Bukkit/Paper `commands.yml` aliases from `path`. Aliases whose
+    /// root already exists in the command tree (vanilla or plugin) are skipped
+    /// so real commands take precedence.
+    pub fn load_command_aliases_from(&mut self, path: &std::path::Path) {
+        let parsed = match beichen_paper::commands_yml::load_commands_yml(path) {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("commands.yml: {e}");
+                return;
+            }
+        };
+        let mut loaded = 0usize;
+        for (alias, templates) in parsed.aliases {
+            if self.commands().root_of(&alias).is_some() {
+                tracing::debug!(
+                    "commands.yml: skipping alias '/{alias}' (command already registered)"
+                );
+                continue;
+            }
+            let inherited_op = beichen_paper::commands_yml::first_target_root(&templates)
+                .and_then(|target| self.commands().root_of(&target))
+                .map(|node| self.commands().op_of(node))
+                .unwrap_or(0);
+            let cmds = self.commands_mut();
+            let root = cmds.literal(&alias);
+            cmds.mark_executable(root);
+            let arg_node = cmds.child(
+                root,
+                crate::command::NodeKind::Argument {
+                    name: "args".into(),
+                    arg: crate::command::ArgumentKind::Greedy,
+                },
+                inherited_op,
+            );
+            cmds.mark_executable(arg_node);
+            // Attach op-gated no-op handlers so `root` carries `inherited_op`
+            // in the client DeclareCommands packet (direct execution expands
+            // in `dispatch_line_from` before Brigadier runs).
+            cmds.on(root, inherited_op, |_| Ok(()));
+            cmds.on(arg_node, inherited_op, |_| Ok(()));
+            self.0.services.command_aliases.insert(alias, templates);
+            loaded += 1;
+        }
+        if loaded > 0 {
+            tracing::info!("commands.yml: registered {loaded} command alias(es) from {}", path.display());
+        }
+    }
+
     /// Run a command line for a player or console. Returns output text.
     /// Two-phase: `parse` borrows `self.commands`; `dispatch` needs `&mut
     /// self` — take the dispatcher out, run, put it back.
@@ -1902,6 +1984,61 @@ impl Server {
         };
         if cancel {
             return crate::command::CommandRun::default();
+        }
+        // Bukkit/Paper `commands.yml` alias expansion (non-colliding aliases
+        // registered by `load_command_aliases_from`, bounded against recursion).
+        let alias_key = name.to_ascii_lowercase();
+        if let Some(templates) = self.0.services.command_aliases.get(&alias_key).cloned() {
+            const MAX_ALIAS_DEPTH: u8 = 8;
+            thread_local! {
+                static ALIAS_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+            }
+            let depth = ALIAS_DEPTH.with(|d| d.get());
+            if depth >= MAX_ALIAS_DEPTH {
+                let err = format!("Command alias recursion limit exceeded for '/{alias_key}'");
+                return crate::command::CommandRun {
+                    text: err.clone(),
+                    lines: vec![Text::literal(err).named("red")],
+                    result: Some((false, 0)),
+                    feedback: Vec::new(),
+                };
+            }
+            match beichen_paper::commands_yml::expand_alias(&templates, &args) {
+                Ok(expanded) => {
+                    ALIAS_DEPTH.with(|d| d.set(depth + 1));
+                    let mut combined = crate::command::CommandRun::default();
+                    let mut texts = Vec::new();
+                    for sub_line in expanded {
+                        let sub = self.dispatch_line_from(
+                            player,
+                            source_name,
+                            &sub_line,
+                            op_level,
+                            capture,
+                            base.clone(),
+                        );
+                        if !sub.text.is_empty() {
+                            texts.push(sub.text);
+                        }
+                        combined.lines.extend(sub.lines);
+                        combined.feedback.extend(sub.feedback);
+                        combined.result = sub.result;
+                    }
+                    ALIAS_DEPTH.with(|d| d.set(depth));
+                    combined.text = texts.join("\n");
+                    return combined;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let colored = Text::literal(msg.clone()).named("red");
+                    return crate::command::CommandRun {
+                        text: msg,
+                        lines: vec![colored],
+                        result: Some((false, 0)),
+                        feedback: Vec::new(),
+                    };
+                }
+            }
         }
         // The dispatch line reflects a gate rewrite (no leading `/`).
         let rewritten;
@@ -1979,7 +2116,11 @@ impl Server {
             },
             None => (Err(cmds.parse_error_source(line, &src)), Vec::new(), None),
         };
-        *self.commands_mut() = cmds;
+        if self.commands().is_empty() {
+            *self.commands_mut() = cmds;
+        } else {
+            self.commands().set_parse_registries_arc(cmds.parse_registries());
+        }
         self.flush_permission_levels();
         let raw = match res {
             Ok(()) => output.join("\n"),
@@ -2185,6 +2326,8 @@ impl Server {
             waiting_for_respawn: false,
             respawn_chunk_wait: None,
             client_load_timeout: 60,
+            burp_delay_ticks: 0,
+            burp_pitch: 0.95,
             next_chat_index: 0,
             received_move_packet_count: 0,
             received_position_this_tick: false,
@@ -2193,7 +2336,12 @@ impl Server {
             previous_gamemode: None,
             requested_view_distance: vd,
             view: TrackingView { center: player_chunk(pos), view_distance: vd },
-            chunk_sender: Default::default(),
+            chunk_sender: {
+                let mut cs = beichen_player::chunk_stream::ChunkSender::default();
+                cs.max_send_rate_per_sec = self.0.core.knobs.paper_global.player_max_chunk_send_rate;
+                cs.max_load_rate_per_sec = self.0.core.knobs.paper_global.player_max_chunk_load_rate;
+                cs
+            },
             view_loads: true,
             keepalive: KeepAliveState::default(),
             last_action: std::time::Instant::now(),
@@ -2766,6 +2914,19 @@ impl Server {
             }
         }
         self.0.services.game = g;
+        if let Some(p) = self.0.players.players.get(&eid)
+            && p.op_level >= 2
+        {
+            let updates = self.0.services.updates.snapshot();
+            if !updates.is_empty() {
+                for content in beichen_state::update_check::format_chat_lines(&updates) {
+                    p.conn.send(
+                        up::SystemChat::ID,
+                        &up::SystemChat { content, overlay: false },
+                    );
+                }
+            }
+        }
         self.refresh_status();
         tracing::info!("{} joined (eid {eid}, conn {conn})", self.0.players.players.get(&eid).unwrap().identity.name);
     }
@@ -4110,7 +4271,8 @@ impl Server {
                 // The entity store drains the same way:
                 // `PersistentEntitySectionManager.autoSave`'s queued chunks.
                 if !hold {
-                    probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(ENTITY_AUTOSAVE_PER_TICK));
+                    let budget = self.level_knobs(lid).paper_world.max_auto_save_chunks_per_tick.max(1) as usize;
+                    probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(budget.max(ENTITY_AUTOSAVE_PER_TICK)));
                 }
                 // `WanderingTraderSpawner.tick` (a per-level `CustomSpawner`).
                 probe!("wandering-trader", crate::gameplay::wandering_trader::tick(self, lid));
@@ -4184,7 +4346,11 @@ impl Server {
             probe!("level-autosave", self.level_autosave(i));
             self.note_autosave_sweep(i);
         }
-        if total_unloaded_chunks >= 16 {
+        let chunk_gc_period = self.0.core.knobs.bukkit.chunk_gc_period_in_ticks;
+        let gc_due = chunk_gc_period > 0
+            && self.0.core.tick_count > 0
+            && self.0.core.tick_count % chunk_gc_period as u64 == 0;
+        if total_unloaded_chunks >= 16 || gc_due {
             crate::trim_allocator();
         }
         if let Some(t_all) = t_all {
@@ -4435,11 +4601,15 @@ impl Server {
         let snap = {
             let Some(p) = self.0.players.players.get(&id) else { return };
             let feet = crate::gameplay::entities::block_pos_of(p.pos);
-            let st = self.level(p.level).world.block_state(feet);
-            let (in_fluid, on_climbable) = (
-                st.physics().has_fluid,
-                mc_data::tags::block_contains("climbable", st.block().0),
-            );
+            let world = &self.level(p.level).world;
+            let st = world.block_state(feet);
+            let aabb = crate::player::movement::player_box(p.pose, p.pos);
+            let getter = crate::entity::store::PhysicsWorld { world };
+            let in_water = mc_physics::is_in_water(aabb, &getter);
+            let in_lava = !in_water && mc_physics::is_in_lava(aabb, &getter);
+            let lava_shallow = in_lava
+                && mc_physics::fluid_height(aabb, &getter, mc_physics::FluidKind::Lava) <= 0.4;
+            let on_climbable = mc_data::tags::block_contains("climbable", st.block().0);
             // `EntityCollisionContext.of(player)` (the `new
             // EntityCollisionContext(entity, false, false)` branch):
             // `entityBottom` = feet y, `descending` = shift.
@@ -4468,9 +4638,7 @@ impl Server {
             // deferred motion send (0.4 * 0.546 = 0.2184
             // on ground, matching the oracle).
             let friction = if p.on_ground {
-                mc_physics::fluid::block_friction(p.pos, &crate::entity::store::PhysicsWorld {
-                    world: &self.level(p.level).world,
-                }) as f64 * 0.91
+                mc_physics::fluid::block_friction(p.pos, &getter) as f64 * 0.91
             } else {
                 0.91
             };
@@ -4484,7 +4652,9 @@ impl Server {
                 .map(|l| l.amplifier);
             (
                 dy,
-                in_fluid,
+                in_water,
+                in_lava,
+                lava_shallow,
                 p.vehicle.is_some(),
                 p.gamemode == crate::player::GAMEMODE_SPECTATOR,
                 p.pose == crate::player::pose::FALL_FLYING,
@@ -4492,16 +4662,20 @@ impl Server {
                 slow_falling,
                 levitation,
                 p.attributes.value_now("gravity"),
-                crate::player::movement::player_box(p.pose, p.pos),
+                aabb,
                 ctx,
                 p.level,
+                dx_pre,
+                dz_pre,
                 dx_pre * friction,
                 dz_pre * friction,
             )
         };
         let (
             dy_pre,
-            in_fluid,
+            in_water,
+            in_lava,
+            lava_shallow,
             riding,
             spectator,
             fall_flying,
@@ -4512,15 +4686,63 @@ impl Server {
             aabb,
             ctx,
             level_id,
+            dx_pre,
+            dz_pre,
             dx_friction,
             dz_friction,
         ) = snap;
-        if !(riding || spectator || fall_flying || in_fluid) {
+        if !(riding || spectator || fall_flying) {
             if flying {
                 // `Player.travel` flying tail (Player):
                 // `originalY * 0.6`, no normalization.
                 if let Some(p) = self.0.players.players.get_mut(&id) {
                     p.delta.y = dy_pre * 0.6;
+                }
+            } else if in_water || in_lava {
+                // `LivingEntity.travelInFluid` (`travelInWater` / `travelInLava`):
+                // decay velocity under fluid drag instead of leaving pre-entry fall
+                // velocity frozen on `p.delta` (otherwise lava/fire `markHurt`
+                // resends stale `-0.9+` fall velocity via `SetEntityMotion`).
+                let getter = crate::entity::store::PhysicsWorld {
+                    world: &self.level(level_id).world,
+                };
+                let (movement, _) =
+                    mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
+                let v_collided = dy_pre != movement.y;
+                let dy_move = if v_collided { 0.0 } else { movement.y };
+                let grav =
+                    mc_rules::effects::effective_gravity(grav_attr, dy_pre <= 0.0, slow_falling);
+                let fluid_fall_adj = |y: f64| -> f64 {
+                    if grav == 0.0 {
+                        return y;
+                    }
+                    if dy_pre <= 0.0 && (y - 0.005).abs() >= 0.003 && (y - grav / 16.0).abs() < 0.003 {
+                        -0.003
+                    } else {
+                        y - grav / 16.0
+                    }
+                };
+                let (dx, dy, dz) = if in_lava {
+                    let mut y = if lava_shallow {
+                        fluid_fall_adj(dy_move * 0.800_000_011_920_929)
+                    } else {
+                        dy_move * 0.5
+                    };
+                    if grav != 0.0 {
+                        y -= grav / 4.0;
+                    }
+                    (dx_pre * 0.5, y, dz_pre * 0.5)
+                } else {
+                    let y = fluid_fall_adj(dy_move * 0.800_000_011_920_929);
+                    (dx_pre * 0.8, y, dz_pre * 0.8)
+                };
+                if let Some(p) = self.0.players.players.get_mut(&id) {
+                    if dy_pre.abs() > 0.0 {
+                        p.on_ground = v_collided && dy_pre < 0.0;
+                    }
+                    p.delta.x = dx;
+                    p.delta.y = dy;
+                    p.delta.z = dz;
                 }
             } else {
                 // `move(SELF, (0, dy, 0))`: a shortened move = vertical
@@ -4561,9 +4783,33 @@ impl Server {
 
     /// Keepalive + chunk-center + view-diff + chunk send for one player (`tickPlayer`); `physics` runs `doTick` first.
     pub(crate) fn player_tick_with(&mut self, id: i32, physics: bool) {
-        if let Some(p) = self.0.players.players.get_mut(&id) {
+        let fire_burp = if let Some(p) = self.0.players.players.get_mut(&id) {
             // `Entity.firstTick` is cleared by the first tick (`Entity`).
             p.first_tick = false;
+            if p.burp_delay_ticks > 0 {
+                p.burp_delay_ticks -= 1;
+                if p.burp_delay_ticks == 0 {
+                    Some((p.level, p.pos, p.burp_pitch))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((b_level, b_pos, b_pitch)) = fire_burp {
+            use beichen_combat::CombatOps as _;
+            self.broadcast_actor_sound(
+                b_level,
+                "minecraft:entity.player.burp",
+                b_pos,
+                beichen_state::misc_state::SoundSource::Players,
+                0.5,
+                b_pitch,
+                Some(id),
+            );
         }
         let now_ms = self.millis();
         // `ServerEntity.sendChanges` (`ServerLevel.tick` → `chunkSource.tick`, `ServerLevel`) drains the dirty
@@ -4578,7 +4824,16 @@ impl Server {
         crate::gameplay::health::flush_attribute_sync(self, id);
         // Menu slots read live shared backing, before any click/diff can use
         // a stale copy left by another viewer or a hopper.
-        crate::gameplay::containers::refresh_open_menu(self, id);
+        let container_rate = self
+            .0
+            .players
+            .players
+            .get(&id)
+            .map(|p| self.level_knobs(p.level).paper_world.tick_rates.container_update)
+            .unwrap_or(1);
+        if container_rate <= 1 || self.0.core.tick_count % container_rate as u64 == 0 {
+            crate::gameplay::containers::refresh_open_menu(self, id);
+        }
         beichen_state::gui::team_inventory_sync_on(
             &mut self.0.players,
             &mut self.0.services.plugin_guis,
@@ -4843,10 +5098,15 @@ impl Server {
                 dx * dx + dz * dz
             });
             let p_level = p.level;
+            let throttle_loads = p.chunk_sender.max_load_rate_per_sec > 0.0;
             for pos in &enters {
                 let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
                 if loads {
-                    world.request_load(*pos);
+                    if throttle_loads {
+                        p.chunk_sender.pending_loads.push_back(*pos);
+                    } else {
+                        world.request_load(*pos);
+                    }
                 }
                 // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
                 // loading is marked by `handle_ready_chunk`.
@@ -4861,6 +5121,34 @@ impl Server {
             }
             self.0.players.tracker.mark_dirty(id);
             self.0.players.tracker.mark_viewer_dirty(id);
+        }
+        // Drain any rate-limited chunk-load requests (`player-max-chunk-load-rate`).
+        if loads && !p.chunk_sender.pending_loads.is_empty() {
+            let p_level = p.level;
+            let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
+            if p.chunk_sender.max_load_rate_per_sec > 0.0 {
+                let per_tick = p.chunk_sender.max_load_rate_per_sec / 20.0;
+                p.chunk_sender.load_quota = (p.chunk_sender.load_quota + per_tick).min(per_tick.max(1.0));
+                let mut budget = p.chunk_sender.load_quota.floor() as usize;
+                while budget > 0 {
+                    let Some(pos) = p.chunk_sender.pending_loads.pop_front() else { break };
+                    if !p.view.contains(pos.x, pos.z) {
+                        continue;
+                    }
+                    world.request_load(pos);
+                    if world.is_ticking(pos) {
+                        p.chunk_sender.mark_pending(pos);
+                    }
+                    p.chunk_sender.load_quota -= 1.0;
+                    budget -= 1;
+                }
+            } else {
+                while let Some(pos) = p.chunk_sender.pending_loads.pop_front() {
+                    if p.view.contains(pos.x, pos.z) {
+                        world.request_load(pos);
+                    }
+                }
+            }
         }
         // `PlayerChunkSender.sendNextChunks` — framed variant: the chunk's
         // framed bytes are cached per chunk per threshold, so a chunk shared

@@ -1049,6 +1049,15 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
         let (_, h) = mob.dims();
         let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
         let killer = mob.living.last_hurt_by_player.map(|(id, _)| id);
+        let game_time = server.level(level).world_ticks.game_time();
+        let angry_piglin_player_kill = server
+            .level_knobs(level)
+            .purpur
+            .zombified_piglin_count_as_player_kill_when_angry
+            && matches!(
+                mob.variant,
+                MobVariant::ZombifiedPiglin { anger_end_time, .. } if anger_end_time > game_time
+            );
         let flags = (
             match mob.variant {
                 MobVariant::Slime { size, .. } | MobVariant::SulfurCube { size, .. } => Some(size),
@@ -1071,7 +1080,7 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
             feet,
             mob.type_name(),
             killer,
-            killer.is_some(),
+            killer.is_some() || angry_piglin_player_kill,
             mob.living.equipment.clone(),
             mob.living.drop_chances,
             flags,

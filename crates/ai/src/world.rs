@@ -1273,6 +1273,32 @@ pub trait MobWorld: BlockGetter {
         Vec::new()
     }
 
+    /// Paper `tick-rates.sensor.<mob>.<sensor>` override (ticks; `None` = vanilla default).
+    fn paper_sensor_rate(&self, _mob_type: &str, _sensor: &str) -> Option<i64> {
+        None
+    }
+
+    /// Paper `misc.update-pathfinding-on-block-update` (default `true`).
+    fn update_pathfinding_on_block_update(&self) -> bool {
+        true
+    }
+
+    /// Paper `entities.behavior.zombies-target-turtle-eggs` (default `true`).
+    fn zombies_target_turtle_eggs(&self) -> bool {
+        true
+    }
+
+    /// Purpur `mobs.dolphin.disable-treasure-searching` (default `false`).
+    fn dolphin_disable_treasure_searching(&self) -> bool {
+        false
+    }
+
+    /// Purpur `mobs.zombie.aggressive-towards-villager-when-lagging`:
+    /// returns `false` when the server is lagging and the knob disables villager targeting.
+    fn zombie_aggressive_towards_villager(&self) -> bool {
+        true
+    }
+
     /// `Villager.wantsToSpawnGolem(level.getGameTime())` (`Villager`):
     /// slept recently and no `GOLEM_DETECTED_RECENTLY` memory. Read by
     /// `GolemRandomStrollInVillageGoal`.

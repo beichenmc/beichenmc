@@ -13,11 +13,13 @@ pub mod recorder;
 
 pub use format::{
     ArenaChunk, ArenaSection, ArenaSnapshot, BCARENA_MAGIC, BCREPLAY_MAGIC, BlockDelta,
-    FORMAT_VERSION, MobSample, PoseSample, ProjectileSample, ReplayError, ReplayEvent, ReplayFile,
-    ReplayHeader, ReplayMarker, RosterEntry, SECTION_VOXELS, dimension, mob_flags, mob_kind,
-    pose_flags, projectile_kind,
+    FORMAT_VERSION, HudDelta, HudState, INV_SLOTS, InvDelta, ItemMetaEntry, ItemSlot, MobSample,
+    PoseSample, ProjectileSample, ReplayError, ReplayEvent, ReplayFile, ReplayHeader, ReplayMarker,
+    RosterEntry, SECTION_VOXELS, arena_bits_per_entry, dimension, item_meta_flags, mob_flags,
+    mob_kind, pose_flags, projectile_kind,
 };
 pub use recorder::{
-    BlockDeltaSink, MAX_DELTAS, MAX_EVENTS, MAX_MARKERS, MAX_MOBS, MAX_POSES, MAX_PROJECTILES,
-    MatchRecorder, ReplayRegion,
+    BlockDeltaSink, MAX_DELTAS, MAX_EVENTS, MAX_HUD_DELTAS, MAX_INV_DELTAS, MAX_ITEM_META,
+    MAX_MARKERS, MAX_MOBS, MAX_POSES, MAX_PROJECTILES, MatchRecorder, ReplayRegion,
+    coalesce_block_deltas,
 };

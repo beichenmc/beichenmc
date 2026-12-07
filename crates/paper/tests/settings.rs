@@ -510,3 +510,207 @@ fn worlds_block_survives_render_and_reload() {
         300
     );
 }
+
+#[test]
+fn paper_spigot_bukkit_purpur_parity_knobs_load_and_round_trip_without_warnings() {
+    let yaml = r#"base: purpur
+bukkit:
+  chunk-gc:
+    period-in-ticks: 400
+  ticks-per:
+    animal-spawns: 15
+    monster-spawns: 15
+    water-spawns: 400
+    water-ambient-spawns: 400
+    water-underground-creature-spawns: 400
+    axolotl-spawns: 10
+    ambient-spawns: 20
+spigot:
+  settings:
+    save-user-cache-on-stop-only: true
+  commands:
+    enable-spam-exclusions: true
+    spam-exclusions:
+      - /skill
+      - /fill
+      - /setblock
+paper-global:
+  chunk-loading-basic:
+    player-max-chunk-load-rate: 30.0
+    player-max-chunk-send-rate: 40.0
+  misc:
+    region-file-cache-size: 512
+paper-world:
+  chunks:
+    max-auto-save-chunks-per-tick: 100
+    prevent-moving-into-unloaded-chunks: true
+    entity-per-chunk-save-limit:
+      area_effect_cloud: 8
+      arrow: 16
+      breeze_wind_charge: 8
+      dragon_fireball: 3
+      egg: 8
+      ender_pearl: 8
+      experience_bottle: 3
+      experience_orb: 16
+      eye_of_ender: 8
+      fireball: 8
+      firework_rocket: 8
+      lingering_potion: 8
+      llama_spit: 3
+      shulker_bullet: 8
+      small_fireball: 8
+      snowball: 8
+      spectral_arrow: 16
+      splash_potion: 8
+      trident: 16
+      wind_charge: 8
+      wither_skull: 4
+  collisions:
+    allow-player-cramming-damage: false
+    fix-climbing-bypassing-cramming-rule: true
+    max-entity-collisions: 4
+  entities:
+    armor-stands:
+      do-collision-entity-lookups: false
+      tick: false
+    behavior:
+      pillager-patrols:
+        disable: true
+      zombies-target-turtle-eggs: false
+    spawning:
+      despawn-ranges:
+        ambient:
+          soft: 30
+          hard: 72
+        axolotls:
+          soft: default
+          hard: 72
+        creature:
+          soft: 30
+          hard: 72
+        misc:
+          soft: 30
+          hard: 72
+        monster:
+          soft: 30
+          hard: 72
+        underground_water_creature:
+          soft: 30
+          hard: 72
+        water_ambient:
+          soft: 30
+          hard: 72
+        water_creature:
+          soft: 30
+          hard: 72
+      spawn-limits:
+        ambient: 1
+        axolotls: 1
+        creature: 8
+        monster: 8
+        underground_water_creature: 1
+        water_ambient: 1
+        water_creature: 1
+      ticks-per-spawn:
+        ambient: 400
+        axolotls: 400
+        creature: 15
+        monster: 15
+        underground_water_creature: 400
+        water_ambient: 400
+        water_creature: 400
+  environment:
+    treasure-maps:
+      find-already-discovered:
+        loot-tables: "true"
+        villager-trade: true
+  misc:
+    disable-end-credits: true
+    update-pathfinding-on-block-update: false
+  tick-rates:
+    behavior:
+      villager:
+        acquirepoi: 120
+        validatenearbypoi: 60
+    container-update: 3
+    dry-farmland: 4
+    grass-spread: 4
+    mob-spawner: 3
+    sensor:
+      villager:
+        nearestbedsensor: 80
+        nearestlivingentitysensor: 40
+        playersensor: 40
+        secondarypoisensor: 80
+        villagerbabiessensor: 40
+    wet-farmland: 1
+purpur:
+  settings:
+    enchantment:
+      clamp-levels: false
+  world-settings:
+    default:
+      gameplay-mechanics:
+        player:
+          burp-delay: 10
+      mobs:
+        dolphin:
+          disable-treasure-searching: true
+        zombie:
+          aggressive-towards-villager-when-lagging: false
+        zombified_piglin:
+          count-as-player-kill-when-angry: true
+"#;
+    let file = temp_file("full-parity.yml", yaml);
+    let first = load_settings(None, Some(&file)).expect("full parity config loads");
+    assert!(first.warnings.is_empty(), "unexpected warnings: {:?}", first.warnings);
+
+    let k = &first.knobs;
+    assert_eq!(k.bukkit.chunk_gc_period_in_ticks, 400);
+    assert_eq!(k.bukkit.ticks_per.water_spawns, 400);
+    assert!(k.spigot.save_user_cache_on_stop_only);
+    assert!(k.spigot.enable_spam_exclusions);
+    assert_eq!(k.spigot.spam_exclusions, vec!["/skill", "/fill", "/setblock"]);
+    assert_eq!(k.paper_global.player_max_chunk_load_rate, 30.0);
+    assert_eq!(k.paper_global.player_max_chunk_send_rate, 40.0);
+    assert_eq!(k.paper_global.region_file_cache_size, 512);
+    assert_eq!(k.paper_world.max_auto_save_chunks_per_tick, 100);
+    assert!(k.paper_world.prevent_moving_into_unloaded_chunks);
+    assert_eq!(k.paper_world.entity_per_chunk_save_limit.len(), 21);
+    assert_eq!(k.paper_world.entity_per_chunk_save_limit.get("trident"), Some(&16));
+    assert!(!k.paper_world.allow_player_cramming_damage);
+    assert!(k.paper_world.fix_climbing_bypassing_cramming_rule);
+    assert_eq!(k.paper_world.max_entity_collisions, 4);
+    assert!(!k.paper_world.armor_stands_tick);
+    assert!(!k.paper_world.armor_stands_do_collision_entity_lookups);
+    assert!(k.paper_world.disable_pillager_patrols);
+    assert!(!k.paper_world.zombies_target_turtle_eggs);
+    assert_eq!(k.paper_world.despawn_ranges.monster.soft, Some(30));
+    assert_eq!(k.paper_world.despawn_ranges.monster.hard, Some(72));
+    assert_eq!(k.paper_world.despawn_ranges.axolotls.soft, None);
+    assert_eq!(k.paper_world.spawn_limits.monster, 8);
+    assert_eq!(k.paper_world.ticks_per_spawn.monster, 15);
+    assert_eq!(k.paper_world.treasure_maps_find_already_discovered_loot_tables, Some(true));
+    assert!(k.paper_world.treasure_maps_find_already_discovered_villager_trade);
+    assert!(k.paper_world.disable_end_credits);
+    assert!(!k.paper_world.update_pathfinding_on_block_update);
+    assert_eq!(k.paper_world.tick_rates.grass_spread, 4);
+    assert_eq!(k.paper_world.tick_rates.dry_farmland, 4);
+    assert_eq!(k.paper_world.tick_rates.mob_spawner, 3);
+    assert_eq!(k.paper_world.tick_rates.container_update, 3);
+    assert_eq!(k.paper_world.tick_rates.behavior_rate("villager", "acquirepoi"), Some(120));
+    assert_eq!(k.paper_world.tick_rates.sensor_rate("villager", "secondarypoisensor"), Some(80));
+    assert!(!k.purpur.enchantment_clamp_levels);
+    assert_eq!(k.purpur.player_burp_delay, 10);
+    assert!(k.purpur.dolphin_disable_treasure_searching);
+    assert!(!k.purpur.zombie_aggressive_towards_villager_when_lagging);
+    assert!(k.purpur.zombified_piglin_count_as_player_kill_when_angry);
+
+    // Render and reload: every wired key stays clean and identical.
+    let rendered = render_file(&first.tree);
+    let again = temp_file("full-parity-roundtrip.yml", &rendered);
+    let second = load_settings(None, Some(&again)).expect("rendered full parity reloads");
+    assert!(second.warnings.is_empty(), "round-trip warnings: {:?}", second.warnings);
+    assert_eq!(second.knobs, first.knobs);
+}

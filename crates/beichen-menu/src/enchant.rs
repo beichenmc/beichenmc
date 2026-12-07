@@ -297,6 +297,21 @@ fn translated_item_name(item: &mc_data::item::Item) -> String {
 /// same-item durability merge, enchantment merge from `enchantments` /
 /// `stored_enchantments`), rename, cost + repair-cost computation.
 /// `creative` maps to `player.hasInfiniteMaterials()` for the 40-cap.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ENCHANTMENT_CLAMP_LEVELS: AtomicBool = AtomicBool::new(true);
+
+/// Configure whether anvil combines clamp enchantment levels to vanilla `max_level`
+/// (Purpur `settings.enchantment.clamp-levels`, default `true`).
+pub fn set_enchantment_clamp_levels(clamp: bool) {
+    ENCHANTMENT_CLAMP_LEVELS.store(clamp, Ordering::Relaxed);
+}
+
+/// Current Purpur `settings.enchantment.clamp-levels` flag.
+pub fn enchantment_clamp_levels() -> bool {
+    ENCHANTMENT_CLAMP_LEVELS.load(Ordering::Relaxed)
+}
+
 pub fn anvil_result(
     reg: &mc_rules::enchant::Enchantments,
     left: &ItemStack,
@@ -404,7 +419,7 @@ pub fn anvil_result(
                 } else {
                     any_compatible = true;
                     if let Some(d) = def {
-                        if level > d.max_level {
+                        if enchantment_clamp_levels() && level > d.max_level {
                             level = d.max_level;
                         }
                     }
@@ -437,7 +452,7 @@ pub fn anvil_result(
     } else if crate::has_component_id(left, mc_data::components::CUSTOM_NAME) {
         naming_cost = 1;
         price += naming_cost;
-        remove_component(&mut result, "custom_name");
+        result.patch.clear(mc_data::components::CUSTOM_NAME);
     }
 
     let final_price = if price <= 0 { 0 } else { (tax + price).clamp(0, i32::MAX as i64) as i32 };
@@ -459,7 +474,11 @@ pub fn anvil_result(
         if naming_cost != price || naming_cost == 0 {
             base_cost = increased_repair_cost(base_cost);
         }
-        result.patch.set(mc_data::components::REPAIR_COST, DataComponent::Int(base_cost));
+        if base_cost == 0 {
+            result.patch.clear(mc_data::components::REPAIR_COST);
+        } else {
+            result.patch.set(mc_data::components::REPAIR_COST, DataComponent::Int(base_cost));
+        }
         write_ench_map(&mut result, &ench);
     }
     let _ = &mut tax;
@@ -543,7 +562,11 @@ fn remove_non_curses(mut item: ItemStack) -> ItemStack {
     for _ in 0..kept.len() {
         repair_cost = increased_repair_cost(repair_cost);
     }
-    item.patch.set(mc_data::components::REPAIR_COST, DataComponent::Int(repair_cost));
+    if repair_cost == 0 {
+        item.patch.clear(mc_data::components::REPAIR_COST);
+    } else {
+        item.patch.set(mc_data::components::REPAIR_COST, DataComponent::Int(repair_cost));
+    }
     item
 }
 
@@ -617,26 +640,24 @@ fn upsert_ench(map: &mut Vec<(i32, i32)>, id: i32, level: i32) {
 }
 
 /// Write the enchantment map back: `stored_enchantments` for
-/// `enchanted_book`, `enchantments` otherwise (empty list → remove).
+/// `enchanted_book`, `enchantments` otherwise. When empty, clear the patch
+/// override so the item reverts to its prototype default (`{}`) without
+/// recording a `!enchantments` removal marker.
 fn write_ench_map(stack: &mut ItemStack, map: &[(i32, i32)]) {
-    let name = if stack.item.name() == "minecraft:enchanted_book" {
-        "stored_enchantments"
+    let comp = if stack.item.name() == "minecraft:enchanted_book" {
+        mc_data::components::STORED_ENCHANTMENTS
     } else {
-        "enchantments"
+        mc_data::components::ENCHANTMENTS
     };
     if map.is_empty() {
-        stack.patch.remove_named(name);
+        stack.patch.clear(comp);
     } else {
-        stack.patch.set_named(name, DataComponent::Enchantments(map.to_vec()));
+        stack.patch.set(comp, DataComponent::Enchantments(map.to_vec()));
     }
 }
 
 fn set_damage(stack: &mut ItemStack, v: i32) {
     stack.patch.set(mc_data::components::DAMAGE, DataComponent::Int(v.max(0)));
-}
-
-fn remove_component(stack: &mut ItemStack, name: &str) {
-    stack.patch.remove_named(name);
 }
 
 /// Whether a smithing template item is acceptable in the template slot —
@@ -848,5 +869,100 @@ mod table_tests {
             }
         }
         assert!(sword_offers > 0 && boots_offers > 0, "both sweeps produced offers");
+    }
+
+    /// Regression: disenchanting an item in a grindstone must clear the `enchantments`
+    /// patch override back to the prototype default (`{}`) rather than recording
+    /// `!minecraft:enchantments`, so the item can be re-enchanted in an enchanting table
+    /// and reused in an anvil.
+    #[test]
+    fn grindstone_disenchanted_item_can_be_re_enchanted_and_used_in_anvil() {
+        let reg = mc_rules::enchant::registry();
+        let sharp = reg.id_of("minecraft:sharpness").expect("sharpness");
+        let mut sword = item("minecraft:diamond_sword");
+        enchant(&mut sword, sharp, 1);
+
+        let disenchanted = grindstone_result(&sword, &empty_stack()).expect("grindstone accepts enchanted sword");
+        assert!(
+            disenchanted.patch.removed().is_empty(),
+            "disenchanting must not add `!enchantments`: {:?}",
+            disenchanted.patch
+        );
+        assert!(crate::is_enchantable(&disenchanted));
+        let (costs, clues) = enchantment_costs(reg, &disenchanted, 15, 42);
+        assert!(costs.iter().all(|&c| c > 0), "re-enchanting must show offers, got {costs:?}");
+        assert!(clues.iter().all(|&(id, lvl)| id >= 0 && lvl > 0), "clues must be populated, got {clues:?}");
+
+        let renamed = anvil_result(reg, &disenchanted, &empty_stack(), "Blade", false)
+            .expect("anvil accepts disenchanted sword");
+        assert_eq!(renamed.cost, 1);
+        assert!(!renamed.stack.is_empty());
+    }
+
+    /// Regression: merging two damaged unenchanted tools in a grindstone must not add
+    /// `!minecraft:enchantments` to the result.
+    #[test]
+    fn grindstone_merged_unenchanted_tools_stay_enchantable() {
+        let reg = mc_rules::enchant::registry();
+        let mut a = item("minecraft:diamond_sword");
+        let mut b = item("minecraft:diamond_sword");
+        set_damage(&mut a, 100);
+        set_damage(&mut b, 100);
+
+        let merged = grindstone_result(&a, &b).expect("grindstone merges two damaged swords");
+        assert!(merged.patch.removed().is_empty(), "merge must not record removals: {:?}", merged.patch);
+        let (costs, _) = enchantment_costs(reg, &merged, 15, 42);
+        assert!(costs.iter().all(|&c| c > 0), "merged sword must still get offers, got {costs:?}");
+        assert!(anvil_result(reg, &merged, &empty_stack(), "Merged", false).is_some());
+    }
+
+    /// Regression: renaming or repairing an unenchanted item in an anvil calls `write_ench_map`
+    /// with an empty list; it must keep the item enchantable and reusable in an anvil (including
+    /// when clearing a custom name back to default).
+    #[test]
+    fn anvil_renamed_or_repaired_unenchanted_item_stays_enchantable() {
+        let reg = mc_rules::enchant::registry();
+        let sword = item("minecraft:diamond_sword");
+        let renamed = anvil_result(reg, &sword, &empty_stack(), "Excalibur", false)
+            .expect("anvil renames unenchanted sword");
+        assert!(
+            renamed.stack.patch.removed().is_empty(),
+            "anvil rename must not record removals: {:?}",
+            renamed.stack.patch
+        );
+        let (costs, _) = enchantment_costs(reg, &renamed.stack, 15, 42);
+        assert!(costs.iter().all(|&c| c > 0), "renamed sword must get offers, got {costs:?}");
+
+        // Clearing the custom name in an anvil also leaves no `!custom_name` or `!enchantments`.
+        let cleared = anvil_result(reg, &renamed.stack, &empty_stack(), "", false)
+            .expect("anvil clears custom_name");
+        assert!(
+            cleared.stack.patch.removed().is_empty(),
+            "clearing custom_name must not record removals: {:?}",
+            cleared.stack.patch
+        );
+        let (costs2, _) = enchantment_costs(reg, &cleared.stack, 15, 42);
+        assert!(costs2.iter().all(|&c| c > 0), "un-renamed sword must still get offers, got {costs2:?}");
+    }
+
+    /// Regression: disenchanting an enchanted book produces a clean `minecraft:book` that stacks
+    /// with normal books and can be enchanted again.
+    #[test]
+    fn grindstone_disenchanted_book_stacks_with_plain_book_and_is_enchantable() {
+        let reg = mc_rules::enchant::registry();
+        let sharp = reg.id_of("minecraft:sharpness").expect("sharpness");
+        let mut book = item("minecraft:enchanted_book");
+        enchant(&mut book, sharp, 1);
+
+        let disenchanted = grindstone_result(&book, &empty_stack()).expect("grindstone disenchants book");
+        assert_eq!(disenchanted.item.name(), "minecraft:book");
+        assert!(
+            disenchanted.patch.is_empty(),
+            "disenchanted book should have an empty patch, got {:?}",
+            disenchanted.patch
+        );
+        assert!(crate::same_item_same_components(&disenchanted, &item("minecraft:book")));
+        let (costs, _) = enchantment_costs(reg, &disenchanted, 15, 7);
+        assert!(costs.iter().any(|&c| c > 0), "disenchanted book must get offers, got {costs:?}");
     }
 }

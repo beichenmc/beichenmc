@@ -160,8 +160,11 @@ pub fn portal_tick(server: &mut beichen_state::ServerState, eid: i32) {
         // credits instead of travelling (`ServerPlayer.showEndCredits`).
         let credits = kind == PortalKind::End && {
             let p = server.players().players.get(&eid);
-            let d = &server.level(p.map(|p| p.level).unwrap_or(LevelId::OVERWORLD)).dimension;
-            d.namespace == "minecraft" && d.path == "the_end"
+            let lvl = p.map(|p| p.level).unwrap_or(LevelId::OVERWORLD);
+            let d = &server.level(lvl).dimension;
+            d.namespace == "minecraft"
+                && d.path == "the_end"
+                && !server.level_knobs(lvl).paper_world.disable_end_credits
         } && !server.players().players.get(&eid).map(|p| p.seen_credits).unwrap_or(true);
         if credits {
             // `ServerPlayer.showEndCredits` (`ServerPlayer`):

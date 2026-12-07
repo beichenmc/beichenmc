@@ -569,6 +569,11 @@ impl Goal for RemoveBlockGoal {
         if !ctx.world.mob_griefing() {
             return false;
         }
+        if self.block_to_remove.name() == "minecraft:turtle_egg"
+            && !ctx.world.zombies_target_turtle_eggs()
+        {
+            return false;
+        }
         if self.base.next_start_tick > 0 {
             self.base.next_start_tick -= 1;
             return false;

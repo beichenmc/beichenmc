@@ -95,6 +95,18 @@ pub trait LevelAccess {
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec {
         crate::dimension::DimensionSpec::for_dimension(self.dimension_name())
     }
+    /// Paper `tick-rates.grass-spread` (default `1`; `<= 0` disables).
+    fn grass_spread_rate(&self) -> i32 {
+        1
+    }
+    /// Paper `tick-rates.dry-farmland` (default `1`; `<= 0` disables).
+    fn dry_farmland_rate(&self) -> i32 {
+        1
+    }
+    /// Paper `tick-rates.wet-farmland` (default `1`; `<= 0` disables).
+    fn wet_farmland_rate(&self) -> i32 {
+        1
+    }
     /// `Level.getMinY()` — the level's build floor (`DimensionType.minY`).
     fn min_y(&self) -> i32;
     /// `Level.getMaxY()` — exclusive content ceiling.
@@ -387,6 +399,37 @@ pub trait LevelAccess {
         extra_drops: &mut Vec<mc_protocol::item::ItemStack>,
     ) {
         let _ = (pos, state, extra_drops);
+    }
+
+    /// Synchronous piston push/retract veto for protection plugins.
+    /// Returns `true` to allow the piston move, `false` to cancel it before
+    /// any world block is mutated.
+    #[allow(clippy::too_many_arguments)]
+    fn block_piston_allowed(
+        &mut self,
+        piston: BlockPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[BlockPos],
+        moved_to: &[BlockPos],
+        destroyed: &[BlockPos],
+    ) -> bool {
+        let _ = (piston, direction, extending, moved_from, moved_to, destroyed);
+        true
+    }
+
+    /// Synchronous fluid-flow veto (`water` / `lava`) for protection plugins.
+    /// Returns `true` to allow flow from `from` into `to`, `false` to cancel.
+    fn block_from_to_allowed(&mut self, from: BlockPos, to: BlockPos, fluid: &str) -> bool {
+        let _ = (from, to, fluid);
+        true
+    }
+
+    /// Synchronous fire spread / burnout / lava-ignition veto for protection plugins.
+    /// Returns `true` to allow `source` to ignite/burn `target`, `false` to cancel.
+    fn block_spread_allowed(&mut self, source: BlockPos, target: BlockPos, block: &str) -> bool {
+        let _ = (source, target, block);
+        true
     }
 
     /// The `GameEvent.Context.sourceEntity` flags `VibrationSystem.User
@@ -796,6 +839,26 @@ impl LevelAccess for &mut (dyn LevelAccess + '_) {
         extra_drops: &mut Vec<mc_protocol::item::ItemStack>,
     ) {
         (**self).leaves_decay_hook(pos, state, extra_drops)
+    }
+    #[inline(always)]
+    fn block_piston_allowed(
+        &mut self,
+        piston: BlockPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[BlockPos],
+        moved_to: &[BlockPos],
+        destroyed: &[BlockPos],
+    ) -> bool {
+        (**self).block_piston_allowed(piston, direction, extending, moved_from, moved_to, destroyed)
+    }
+    #[inline(always)]
+    fn block_from_to_allowed(&mut self, from: BlockPos, to: BlockPos, fluid: &str) -> bool {
+        (**self).block_from_to_allowed(from, to, fluid)
+    }
+    #[inline(always)]
+    fn block_spread_allowed(&mut self, source: BlockPos, target: BlockPos, block: &str) -> bool {
+        (**self).block_spread_allowed(source, target, block)
     }
     #[inline(always)]
     fn game_event_source(&self, eid: EntityId) -> Option<SourceFlags> { (**self).game_event_source(eid) }

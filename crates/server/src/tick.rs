@@ -170,6 +170,9 @@ fn debug_fault_tick(host: &mut dyn HostOps) {
 pub fn run(mut server: Server) -> Server {
     // Install the configured game mode (a profile's wasm guests load here).
     crate::boot_plugins::install(&mut server);
+    // Load Bukkit/Paper `commands.yml` aliases after plugins register theirs.
+    server.load_command_aliases();
+    spawn_update_checker(&server);
     tracing::info!("tick thread started");
     if let Some(fault) = debug_fault_from_env() {
         server.core.systems.insert(0, fault);
@@ -187,6 +190,65 @@ pub fn run(mut server: Server) -> Server {
         }
         Err(fault) => fail_stop(server, fault),
     }
+}
+
+/// Non-blocking background update checker: polls the single `versions.json` manifest
+/// on boot and periodically, logging available core/plugin updates to console and
+/// populating `server.services.updates` for OP join notices.
+fn spawn_update_checker(server: &Server) {
+    let cfg = &server.core.config.update_check;
+    if !cfg.enabled || server.core.config.settings_file.is_none() {
+        return;
+    }
+    if matches!(
+        std::env::var("BEICHEN_DISABLE_UPDATE_CHECK").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    ) {
+        return;
+    }
+    let url = cfg.url.clone();
+    let interval_secs = cfg.interval_secs.max(300);
+    let stopping = server.core.stopping.clone();
+    let updates_state = server.services.updates.clone();
+    let installed_modules = vec![("beichenmc".to_string(), env!("CARGO_PKG_VERSION").to_string())];
+    let installed_plugins = server
+        .services
+        .game
+        .as_deref()
+        .map(|g| g.loaded_plugin_versions())
+        .unwrap_or_default();
+
+    let _ = std::thread::Builder::new()
+        .name("update-checker".into())
+        .spawn(move || {
+            let mut last_logged = Vec::new();
+            loop {
+                if let Some(body) = crate::boot_plugins::fetch_update_manifest(&url, 5)
+                    && let Ok(manifest) =
+                        serde_json::from_str::<beichen_state::update_check::VersionsManifest>(&body)
+                {
+                    let found = beichen_state::update_check::diff_updates(
+                        &manifest,
+                        &installed_modules,
+                        &installed_plugins,
+                    );
+                    if found != last_logged {
+                        for line in beichen_state::update_check::format_console_lines(&found) {
+                            tracing::info!("{line}");
+                        }
+                        last_logged = found.clone();
+                    }
+                    updates_state.set(found);
+                }
+                let steps = (interval_secs / 5).max(1);
+                for _ in 0..steps {
+                    if stopping.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        });
 }
 
 /// A panic that ended the tick loop: the tick that was in flight, the phase

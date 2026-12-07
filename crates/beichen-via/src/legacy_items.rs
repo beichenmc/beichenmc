@@ -764,10 +764,105 @@ fn read_one_component_into_nbt(
             let hide = read_bool(cur)?;
             let n = read_count(cur, 512)?;
             for _ in 0..n {
-                let _ = read_varint(cur)?;
+                let hcid = read_varint(cur)?;
+                if let Some(hname) = maps.registry_name(RegistryKind::DataComponentType, src, hcid) {
+                    let hshort = hname.strip_prefix("minecraft:").unwrap_or(hname);
+                    match hshort {
+                        "enchantments" => *hide_flags |= 1,
+                        "attribute_modifiers" => *hide_flags |= 2,
+                        "unbreakable" => *hide_flags |= 4,
+                        "can_break" => *hide_flags |= 8,
+                        "can_place_on" => *hide_flags |= 16,
+                        "dyed_color" => *hide_flags |= 64,
+                        "trim" => *hide_flags |= 128,
+                        "potion_contents"
+                        | "stored_enchantments"
+                        | "banner_patterns"
+                        | "fireworks"
+                        | "firework_explosion"
+                        | "written_book_content"
+                        | "bundle_contents"
+                        | "ominous_bottle_amplifier"
+                        | "jukebox_playable"
+                        | "instrument" => *hide_flags |= 32,
+                        _ => {}
+                    }
+                }
             }
             if hide {
                 *hide_flags |= 0xFF;
+            }
+        }
+        "trim" => {
+            let mat_h = read_varint(cur)?;
+            let mat_key: Option<String> = if mat_h > 0 {
+                maps.synced_registry(src, "minecraft:trim_material")
+                    .and_then(|s| s.entries.get((mat_h - 1) as usize))
+                    .map(|(k, _)| k.clone())
+            } else {
+                let raw_id = read_str(cur)?;
+                if src <= ProtocolVersion::V1_21_4 {
+                    let _ing = read_varint(cur)?;
+                }
+                if src <= ProtocolVersion::V1_21_2 {
+                    let _idx = read_f32(cur)?;
+                }
+                if src < ProtocolVersion::V26_3 {
+                    let n = read_count(cur, 256)?;
+                    for _ in 0..n {
+                        let _ = read_str(cur)?;
+                        let _ = read_str(cur)?;
+                    }
+                }
+                let _desc = read_nbt(cur)?;
+                let asset = raw_id.rsplit('/').next().unwrap_or(&raw_id);
+                Some(if asset.contains(':') {
+                    asset.to_owned()
+                } else {
+                    format!("minecraft:{asset}")
+                })
+            };
+            let pat_h = read_varint(cur)?;
+            let pat_key: Option<String> = if pat_h > 0 {
+                maps.synced_registry(src, "minecraft:trim_pattern")
+                    .and_then(|s| s.entries.get((pat_h - 1) as usize))
+                    .map(|(k, _)| k.clone())
+            } else {
+                let asset = read_str(cur)?;
+                if src <= ProtocolVersion::V1_21_4 {
+                    let _tpl = read_varint(cur)?;
+                }
+                let _desc = read_nbt(cur)?;
+                let _decal = read_bool(cur)?;
+                Some(if asset.contains(':') {
+                    asset
+                } else {
+                    format!("minecraft:{asset}")
+                })
+            };
+            let show = if src <= ProtocolVersion::V1_21_4 {
+                read_bool(cur)?
+            } else {
+                true
+            };
+            if !show {
+                *hide_flags |= 128;
+            }
+            // Only emit legacy `Trim` when both material and pattern exist in `dst` (drops
+            // 1.20.5+ `flow`/`bolt` patterns and 1.21.4+ `resin` material for <=1.20.4 clients).
+            if let (Some(mk), Some(pk)) = (mat_key, pat_key) {
+                let mat_ok = maps
+                    .synced_registry(dst, "minecraft:trim_material")
+                    .is_some_and(|s| s.key_to_pool.contains_key(&mk));
+                let pat_ok = maps
+                    .synced_registry(dst, "minecraft:trim_pattern")
+                    .is_some_and(|s| s.key_to_pool.contains_key(&pk));
+                if mat_ok && pat_ok {
+                    let mut trim = Compound::new();
+                    trim.put_str("material", mk);
+                    trim.put_str("pattern", pk);
+                    nbt.insert("Trim", Tag::Compound(trim));
+                }
             }
         }
         "attribute_modifiers" => {
@@ -781,7 +876,10 @@ fn read_one_component_into_nbt(
                     (u, nm)
                 } else {
                     let id = read_str(cur)?;
-                    let u = Uuid::new_v3(&Uuid::NAMESPACE_OID, id.as_bytes());
+                    let u = id
+                        .strip_prefix("beichen:mod_")
+                        .and_then(|hex| Uuid::parse_str(hex).ok())
+                        .unwrap_or_else(|| Uuid::new_v3(&Uuid::NAMESPACE_OID, id.as_bytes()));
                     (u, id)
                 };
                 let amt = read_f64(cur)?;
@@ -1325,7 +1423,39 @@ fn write_legacy_nbt_as_component_patch(
         }
     }
 
-    // 14. HideFlags -> hide_tooltip / tooltip_display
+    // 14. Trim (`Trim: { material, pattern }` -> `minecraft:trim`)
+    if let Some(trim) = c.get_compound("Trim") {
+        consumed_keys.insert("Trim");
+        if let (Some(raw_mat), Some(raw_pat)) = (trim.get_str("material"), trim.get_str("pattern")) {
+            let mat_key = if raw_mat.contains(':') {
+                raw_mat.to_owned()
+            } else {
+                format!("minecraft:{raw_mat}")
+            };
+            let pat_key = if raw_pat.contains(':') {
+                raw_pat.to_owned()
+            } else {
+                format!("minecraft:{raw_pat}")
+            };
+            let mat_idx = maps
+                .synced_registry(dst, "minecraft:trim_material")
+                .and_then(|s| s.entries.iter().position(|(k, _)| k == &mat_key));
+            let pat_idx = maps
+                .synced_registry(dst, "minecraft:trim_pattern")
+                .and_then(|s| s.entries.iter().position(|(k, _)| k == &pat_key));
+            if let (Some(mi), Some(pi)) = (mat_idx, pat_idx) {
+                let mut buf = Vec::new();
+                write_varint(&mut buf, (mi as i32) + 1);
+                write_varint(&mut buf, (pi as i32) + 1);
+                if dst <= ProtocolVersion::V1_21_4 {
+                    write_bool(&mut buf, (hide_flags & 128) == 0);
+                }
+                push_comp("minecraft:trim", buf);
+            }
+        }
+    }
+
+    // 15. HideFlags -> hide_tooltip / hide_additional_tooltip / tooltip_display
     if hide_flags != 0 {
         consumed_keys.insert("HideFlags");
         if (hide_flags & 0x7F) == 0x7F {
@@ -1335,6 +1465,62 @@ fn write_legacy_nbt_as_component_patch(
                 let mut buf = Vec::new();
                 write_bool(&mut buf, true);
                 write_varint(&mut buf, 0);
+                push_comp("minecraft:tooltip_display", buf);
+            }
+        } else if dst <= ProtocolVersion::V1_21_4 {
+            if (hide_flags & 32) != 0 {
+                push_comp("minecraft:hide_additional_tooltip", Vec::new());
+            }
+        } else {
+            let mut hidden = Vec::new();
+            let mut add_hidden = |name: &str| {
+                if let Some(dcid) = maps.registry_id_by_name(RegistryKind::DataComponentType, dst, name)
+                    && !hidden.contains(&dcid)
+                {
+                    hidden.push(dcid);
+                }
+            };
+            if (hide_flags & 1) != 0 {
+                add_hidden("minecraft:enchantments");
+            }
+            if (hide_flags & 2) != 0 {
+                add_hidden("minecraft:attribute_modifiers");
+            }
+            if (hide_flags & 4) != 0 {
+                add_hidden("minecraft:unbreakable");
+            }
+            if (hide_flags & 8) != 0 {
+                add_hidden("minecraft:can_break");
+            }
+            if (hide_flags & 16) != 0 {
+                add_hidden("minecraft:can_place_on");
+            }
+            if (hide_flags & 32) != 0 {
+                for n in [
+                    "minecraft:potion_contents",
+                    "minecraft:stored_enchantments",
+                    "minecraft:banner_patterns",
+                    "minecraft:fireworks",
+                    "minecraft:firework_explosion",
+                    "minecraft:written_book_content",
+                    "minecraft:bundle_contents",
+                ] {
+                    add_hidden(n);
+                }
+            }
+            if (hide_flags & 64) != 0 {
+                add_hidden("minecraft:dyed_color");
+            }
+            if (hide_flags & 128) != 0 {
+                add_hidden("minecraft:trim");
+            }
+            if !hidden.is_empty() {
+                let mut buf = Vec::with_capacity(1 + hidden.len() * 2);
+                write_bool(&mut buf, false);
+                write_varint(&mut buf, hidden.len() as i32);
+                for dcid in hidden {
+                    write_varint(&mut buf, dcid);
+                }
                 push_comp("minecraft:tooltip_display", buf);
             }
         }

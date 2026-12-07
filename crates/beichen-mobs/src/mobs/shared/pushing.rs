@@ -238,6 +238,9 @@ fn pusher_box(server: &beichen_state::ServerState, level: LevelId, eid: i32) -> 
         return None;
     }
     let EntData::Mob(mob) = &e.data else { return None };
+    if mob.living.is_dead_or_dying() {
+        return None;
+    }
     let (w, h) = mob.dims();
     let feet = e.feet_pos();
     let type_name = e.kind.type_name();
@@ -369,17 +372,49 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
     // Player)) super.doPush(entity)` — a parrot never pushes a player. It is
     // the one mob that overrides `doPush` to skip players outright.
     let has_teams = server.players().scoreboard.member_names().len() > 0;
+    let lk = server.level_knobs(level);
+    let fix_climbing_cramming = lk.paper_world.fix_climbing_bypassing_cramming_rule;
+    let allow_player_cramming = lk.paper_world.allow_player_cramming_damage;
+    let max_collisions = lk.paper_world.max_entity_collisions;
+    let armor_stand_collisions = lk.paper_world.armor_stands_do_collision_entity_lookups;
     let mut pushable = std::mem::take(&mut server.mob_ai_mut().push_pushable);
     pushable.clear();
+    let mut extra_cramming_climbable = 0usize;
     // A player pusher never shoves another player (`push_players` false — module docs), but the
     // other player is still part of `getPushableEntities`, so it stays in the list and counts
     // toward `maxEntityCramming`; the push loop below skips it.
     for &other in &candidates {
+        if !armor_stand_collisions
+            && server
+                .entity_of(other)
+                .is_some_and(|e| matches!(e.data, EntData::ArmorStand { .. }))
+        {
+            continue;
+        }
         let is_player = server.players().players.contains_key(&other);
         if parrot && is_player {
             continue;
         }
-        if !beichen_gameplay_world::vehicle::is_pushable(server, other) {
+        let normal_pushable = beichen_gameplay_world::vehicle::is_pushable(server, other);
+        if !normal_pushable {
+            if fix_climbing_cramming
+                && beichen_gameplay_world::vehicle::is_pushable_ignoring_climbable(server, other)
+                && !is_passenger(server, other)
+            {
+                let team_ok = if has_teams {
+                    match (push_key_for(server, level, eid), push_key_for(server, level, other)) {
+                        (Some(pk), Some(tk)) => {
+                            can_push(&server.players().scoreboard, pk.as_str(), tk.as_str())
+                        }
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                if team_ok {
+                    extra_cramming_climbable += 1;
+                }
+            }
             continue;
         }
         if has_teams {
@@ -395,7 +430,7 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
         pushable.push(other);
     }
     server.mob_ai_mut().push_candidates = candidates;
-    if pushable.is_empty() {
+    if pushable.is_empty() && extra_cramming_climbable == 0 {
         server.mob_ai_mut().push_pushable = pushable;
         return;
     }
@@ -407,18 +442,20 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
         &server.core().gamerules,
         beichen_world::gamerules::rules::MAX_ENTITY_CRAMMING,
     );
-    if max_cramming > 0 && pushable.len() as i64 > max_cramming - 1 {
+    if max_cramming > 0 && (pushable.len() + extra_cramming_climbable) as i64 > max_cramming - 1 {
         let roll = server.entity_random(eid).map(|r| r.next_int(4)).unwrap_or(1);
         if roll == 0 {
             // `if (!entity.isPassenger()) count++` (`LivingEntity`).
             let riding = pushable.iter().filter(|o| is_passenger(server, **o)).count();
-            let count = pushable.len() - riding;
+            let count = pushable.len() - riding + extra_cramming_climbable;
             if count as i64 > max_cramming - 1 {
                 // `damageSources().cramming()`. A player is a `LivingEntity` too: `ServerPlayer.doTick`
                 // → `aiStep` → `pushEntities` reaches this on the player the same as on a mob.
                 let src = beichen_combat::health::mk_simple_source("minecraft:cramming");
                 if server.players().players.contains_key(&eid) {
-                    beichen_combat::health::hurt_player(server, eid, src, 6.0, None);
+                    if allow_player_cramming {
+                        beichen_combat::health::hurt_player(server, eid, src, 6.0, None);
+                    }
                 } else {
                     crate::mobs::hurt_mob(server, eid, &src, 6.0, None);
                 }
@@ -428,7 +465,11 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
 
     // `IronGolem.doPush` runs on the golem for each pushable entity before `super.doPush`
     // (`LivingEntity`).
+    let mut collisions = 0i32;
     for &other in &pushable {
+        if max_collisions >= 0 && collisions >= max_collisions {
+            break;
+        }
         if !push_players && server.players().players.contains_key(&other) {
             continue;
         }
@@ -448,6 +489,7 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
             iron_golem_target_enemy(server, eid, other);
         }
         push_pair_with_level(server, Some(level), eid, other, true, true);
+        collisions += 1;
     }
     server.mob_ai_mut().push_pushable = pushable;
 }

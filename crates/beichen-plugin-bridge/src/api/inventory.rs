@@ -655,6 +655,69 @@ impl wit::inventory::Host for ServerCtx {
     }
 }
 
+fn text_to_json_value(t: &mc_protocol::text::Text) -> serde_json::Value {
+    use mc_protocol::text::TextContent;
+    let mut map = serde_json::Map::new();
+    match &t.content {
+        TextContent::Text(s) => {
+            map.insert("text".into(), serde_json::Value::String(s.clone()));
+        }
+        TextContent::Translatable { key, fallback, .. } => {
+            map.insert("translate".into(), serde_json::Value::String(key.clone()));
+            if let Some(fb) = fallback {
+                map.insert("fallback".into(), serde_json::Value::String(fb.clone()));
+            }
+        }
+        _ => {
+            map.insert("text".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    if let Some(color) = t.style.color {
+        map.insert("color".into(), serde_json::Value::String(color.serialize()));
+    }
+    if let Some(v) = t.style.bold {
+        map.insert("bold".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = t.style.italic {
+        map.insert("italic".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = t.style.underlined {
+        map.insert("underlined".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = t.style.strikethrough {
+        map.insert("strikethrough".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = t.style.obfuscated {
+        map.insert("obfuscated".into(), serde_json::Value::Bool(v));
+    }
+    if !t.extra.is_empty() {
+        map.insert(
+            "extra".into(),
+            serde_json::Value::Array(t.extra.iter().map(text_to_json_value).collect()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+impl beichen_plugin_host::item_meta::beichenmc::item_meta::item_meta::Host for ServerCtx {
+    fn get_item_name(&mut self, stack: Vec<u8>) -> R<Option<String>> {
+        beichen_plugin_host::stats::name_host_call("item_meta.get_item_name");
+        let Some(stack) = stack_from_bytes(&stack) else {
+            return Ok(None);
+        };
+        let found = stack.patch.added().iter().find_map(|(id, dc)| {
+            if *id == mc_protocol::item::comp::CUSTOM_NAME
+                && let mc_protocol::item::DataComponent::Component(t) = dc
+            {
+                Some(text_to_json_value(t).to_string())
+            } else {
+                None
+            }
+        });
+        Ok(found)
+    }
+}
+
 /// The `food` / `consumable` numbers of `set-item-edible` as the item codecs accept them (`FoodProperties.DIRECT_CODEC`,
 /// `Consumable.CODEC`): nutrition is a non-negative int, `consume_seconds` a non-negative float, and a NaN or infinite
 /// value would be stored in the stack (and so in every inventory, chest and save that holds it). The creative-slot path

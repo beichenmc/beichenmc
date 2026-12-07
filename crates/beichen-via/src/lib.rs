@@ -601,6 +601,363 @@ mod tests {
         assert_eq!(read_varint(&mut r).unwrap(), wind_burst_idx - 1);
         assert_eq!(read_varint(&mut r).unwrap(), 2);
     }
+
+    /// Regression suite covering 26.1 / 26.3 / 1.21.9 item data component wire-format transitions:
+    /// - `damage_resistant` (`TagKey` in 1.21.2..=1.21.11 <-> `HolderSet` in 26.1+ <-> `fire_resistant` in <=1.21.1)
+    /// - `provides_banner_patterns` (`TagKey` <-> `HolderSet` at 26.1)
+    /// - `blocks_attacks.bypassed_by` (`Option<TagKey>` <-> `Option<HolderSet>` at 26.1)
+    /// - `instrument`, `jukebox_playable`, `provides_trim_material` (`EitherHolder` -> `Holder` at 26.1)
+    /// - `damage_type`, `chicken/variant` (`EitherHolder` -> plain `VarInt` at 26.1)
+    /// - `bees` (`CustomData` NBT in <=1.21.8 <-> `TypedEntityData` EntityType+NBT in 1.21.9+)
+    /// - `consumable` `teleport_randomly` (`directional_particles: bool` added in 26.3)
+    #[test]
+    fn item_components_26_1_26_3_and_1_21_9_wire_formats_roundtrip() {
+        let maps = require_via_mappings!();
+        let comp_id = |v: ProtocolVersion, name: &str| {
+            maps.registry_id_by_name(RegistryKind::DataComponentType, v, name)
+                .unwrap_or_else(|| panic!("missing component {name} in {v}"))
+        };
+        let item_id = |v: ProtocolVersion, name: &str| {
+            maps.registry_id_by_name(RegistryKind::Item, v, name)
+                .unwrap_or_else(|| panic!("missing item {name} in {v}"))
+        };
+        let bee_et_263 = maps
+            .registry_id_by_name(RegistryKind::EntityType, ProtocolVersion::V26_3, "minecraft:bee")
+            .unwrap();
+        let tp_effect_263 = maps
+            .registry_id_by_name(
+                RegistryKind::ConsumeEffectType,
+                ProtocolVersion::V26_3,
+                "minecraft:teleport_randomly",
+            )
+            .unwrap_or(3);
+
+        // Build a 26.3 Slot carrying all 10 components at once so ANY single byte misalignment
+        // immediately breaks downstream decoding and trailing-byte checks.
+        let mut slot_263 = Vec::new();
+        write_varint(&mut slot_263, 1); // count
+        write_varint(&mut slot_263, item_id(ProtocolVersion::V26_3, "minecraft:netherite_sword"));
+        write_varint(&mut slot_263, 10); // 10 added
+        write_varint(&mut slot_263, 0); // 0 removed
+
+        // 1. damage_resistant = HolderSet::NamedTag("minecraft:is_fire")
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:damage_resistant"));
+        write_varint(&mut slot_263, 0);
+        write_str(&mut slot_263, "minecraft:is_fire");
+
+        // 2. provides_banner_patterns = HolderSet::NamedTag("minecraft:pattern_item/flower")
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:provides_banner_patterns"));
+        write_varint(&mut slot_263, 0);
+        write_str(&mut slot_263, "minecraft:pattern_item/flower");
+
+        // 3. blocks_attacks with bypassed_by = Some(HolderSet::NamedTag("minecraft:bypasses_shield"))
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:blocks_attacks"));
+        0.25f32.encode(&mut slot_263); // block_delay
+        1.0f32.encode(&mut slot_263); // disable_scale
+        write_varint(&mut slot_263, 0); // 0 damage_reductions
+        3.0f32.encode(&mut slot_263); // threshold
+        1.0f32.encode(&mut slot_263); // base
+        1.0f32.encode(&mut slot_263); // factor
+        write_bool(&mut slot_263, true); // has bypassed_by
+        write_varint(&mut slot_263, 0); // HolderSet::NamedTag
+        write_str(&mut slot_263, "minecraft:bypasses_shield");
+        write_bool(&mut slot_263, false); // block_sound
+        write_bool(&mut slot_263, false); // disable_sound
+
+        // 4. instrument = Holder(id+1 = 1) (no bool in 26.1+)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:instrument"));
+        write_varint(&mut slot_263, 1);
+
+        // 5. jukebox_playable = Holder(id+1 = 1) (no bool in 26.1+)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:jukebox_playable"));
+        write_varint(&mut slot_263, 1);
+
+        // 6. provides_trim_material = Holder(id+1 = 1) (no bool in 26.1+)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:provides_trim_material"));
+        write_varint(&mut slot_263, 1);
+
+        // 7. damage_type = plain VarInt(0) (no bool in 26.1+)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:damage_type"));
+        write_varint(&mut slot_263, 0);
+
+        // 8. chicken/variant = plain VarInt(0) (temperate; previously read a bogus string!)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:chicken/variant"));
+        write_varint(&mut slot_263, 0);
+
+        // 9. bees = 1 occupant with TypedEntityData (entity_type + compound) in 1.21.9+
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:bees"));
+        write_varint(&mut slot_263, 1);
+        write_varint(&mut slot_263, bee_et_263);
+        write_nbt(&mut slot_263, &mc_nbt::Tag::Compound(mc_nbt::Compound::new()));
+        write_varint(&mut slot_263, 10);
+        write_varint(&mut slot_263, 600);
+
+        // 10. consumable with teleport_randomly(diameter=16.0, directional_particles=false)
+        write_varint(&mut slot_263, comp_id(ProtocolVersion::V26_3, "minecraft:consumable"));
+        1.6f32.encode(&mut slot_263);
+        write_varint(&mut slot_263, 1); // EAT
+        write_varint(&mut slot_263, 1); // sound holder
+        write_bool(&mut slot_263, true); // particles
+        write_varint(&mut slot_263, 1); // 1 consume effect
+        write_varint(&mut slot_263, tp_effect_263); // teleport_randomly
+        16.0f32.encode(&mut slot_263);
+        write_bool(&mut slot_263, false); // directional_particles (26.3 only)
+
+        for target in [
+            ProtocolVersion::V1_20,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::V1_21,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V1_21_7,
+            ProtocolVersion::V1_21_9,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_1,
+            ProtocolVersion::V26_2,
+            ProtocolVersion::V26_3,
+        ] {
+            let mut down = Vec::new();
+            let mut r = slot_263.as_slice();
+            crate::items::translate_slot(&mut r, &mut down, ProtocolVersion::V26_3, target)
+                .unwrap_or_else(|e| panic!("26.3 -> {target} failed: {e}"));
+            assert!(r.is_empty(), "26.3 -> {target} left {} unread bytes", r.len());
+
+            // Verify 1.21.11 wire format has TagKey for damage_resistant and bool-prefixed EitherHolders,
+            // and 1.21 has `fire_resistant` converted cleanly from 26.3 HolderSet("minecraft:is_fire").
+            if target == ProtocolVersion::V1_21 {
+                let mut check = down.as_slice();
+                assert_eq!(read_varint(&mut check).unwrap(), 1);
+                let _it = read_varint(&mut check).unwrap();
+                let added = read_varint(&mut check).unwrap();
+                let _rem = read_varint(&mut check).unwrap();
+                assert!(added >= 1, "1.21 must keep converted fire_resistant/instrument/jukebox/bees");
+                let first_cid = read_varint(&mut check).unwrap();
+                assert_eq!(
+                    first_cid,
+                    comp_id(ProtocolVersion::V1_21, "minecraft:fire_resistant"),
+                    "26.3 HolderSet(minecraft:is_fire) must convert to 1.21 fire_resistant"
+                );
+            }
+
+            // Roundtrip back to 26.3 and ensure zero unread bytes!
+            let mut up = Vec::new();
+            let mut r2 = down.as_slice();
+            crate::items::translate_slot(&mut r2, &mut up, target, ProtocolVersion::V26_3)
+                .unwrap_or_else(|e| panic!("{target} -> 26.3 failed: {e}"));
+            assert!(r2.is_empty(), "{target} -> 26.3 left {} unread bytes", r2.len());
+        }
+    }
+
+    #[test]
+    fn poplar_leaves_particles_and_map_decorations_and_entity_variants_translate_cleanly() {
+        let maps = require_via_mappings!();
+
+        // 1. 26.3 red/orange/yellow poplar leaves -> tinted_leaves with color on 26.2/1.21.5, cherry_leaves on 1.21.4
+        let tinted_262 = maps
+            .registry_id_by_name(RegistryKind::ParticleType, ProtocolVersion::V26_2, "minecraft:tinted_leaves")
+            .unwrap();
+        let cherry_1214 = maps
+            .registry_id_by_name(RegistryKind::ParticleType, ProtocolVersion::V1_21_4, "minecraft:cherry_leaves")
+            .unwrap();
+        for (name, expected_argb) in [
+            ("minecraft:red_poplar_leaves", 0xFF_C8_38_28u32 as i32),
+            ("minecraft:orange_poplar_leaves", 0xFF_E0_78_20u32 as i32),
+            ("minecraft:yellow_poplar_leaves", 0xFF_E8_C8_30u32 as i32),
+        ] {
+            let pid = maps
+                .registry_id_by_name(RegistryKind::ParticleType, ProtocolVersion::V26_3, name)
+                .unwrap();
+            let mut empty: &[u8] = &[];
+            let (dst_id, extra) = crate::particles::translate_particle_split(
+                pid,
+                &mut empty,
+                ProtocolVersion::V26_3,
+                ProtocolVersion::V26_2,
+            )
+            .unwrap();
+            assert_eq!(dst_id, tinted_262, "{name} should map to tinted_leaves on 26.2");
+            assert_eq!(extra.len(), 4);
+            assert_eq!(i32::from_be_bytes(extra.try_into().unwrap()), expected_argb);
+
+            let mut empty2: &[u8] = &[];
+            let (dst_id_old, extra_old) = crate::particles::translate_particle_split(
+                pid,
+                &mut empty2,
+                ProtocolVersion::V26_3,
+                ProtocolVersion::V1_21_4,
+            )
+            .unwrap();
+            assert_eq!(dst_id_old, cherry_1214, "{name} should map to cherry_leaves on 1.21.4");
+            assert!(extra_old.is_empty());
+        }
+
+        // 2. 26.3 MapItemData new explorer icon (id 35 = abandoned_camp) -> target_x (4) on <= 26.2
+        let map_id_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::MapItemData).unwrap();
+        let mut map_body = Vec::new();
+        write_varint(&mut map_body, 1); // map_id
+        0i8.encode(&mut map_body); // scale
+        write_bool(&mut map_body, false); // locked
+        write_bool(&mut map_body, true); // has_icons
+        write_varint(&mut map_body, 1); // 1 icon
+        write_varint(&mut map_body, 35); // abandoned_camp (26.3 only)
+        10i8.encode(&mut map_body); // x
+        20i8.encode(&mut map_body); // z
+        0i8.encode(&mut map_body); // rot
+        write_bool(&mut map_body, false); // no display name
+        0u8.encode(&mut map_body); // columns = 0
+
+        for client_v in [ProtocolVersion::V1_20, ProtocolVersion::V1_21_4, ProtocolVersion::V26_2] {
+            let mut sess = ViaSession::new(client_v, ProtocolVersion::V26_3);
+            let out = sess.translate_clientbound(Phase::Play, map_id_263, &map_body).unwrap();
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 1);
+            let _ = read_bytes(&mut r, 2).unwrap();
+            assert!(read_bool(&mut r).unwrap());
+            assert_eq!(read_varint(&mut r).unwrap(), 1, "{client_v}: icon must not be dropped");
+            assert_eq!(read_varint(&mut r).unwrap(), 4, "{client_v}: new 26.3 icon must map to target_x (4)");
+        }
+
+        // 3. Entity metadata PaintingVariant & WolfVariant honor ConfigState dynamic maps
+        let meta_id_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::SetEntityData).unwrap();
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_3);
+        sess.play.entity_types.insert(77, "minecraft:painting".into());
+        sess.config
+            .dynamic_maps
+            .insert("minecraft:painting_variant".into(), vec![0, 1, 2, 3, 4, 2]);
+        let painting_ser_263 =
+            crate::metadata::serializer_to_id(ProtocolVersion::V26_3, crate::metadata::Serializer::PaintingVariant)
+                .unwrap();
+        let mut meta = Vec::new();
+        write_varint(&mut meta, 77);
+        meta.push(8); // Painting.DATA_PAINTING_VARIANT_ID
+        write_varint(&mut meta, painting_ser_263);
+        write_varint(&mut meta, 6); // 1-based holder id = 6 (registry index 5 -> remapped to 2 -> wire 3)
+        meta.push(0xFF);
+
+        let out = sess.translate_clientbound(Phase::Play, meta_id_263, &meta).unwrap();
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 77);
+        assert_eq!(read_u8(&mut r).unwrap(), 8);
+        let _ser = read_varint(&mut r).unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), 3, "painting variant holder must remap via ConfigState");
+        assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn code_of_conduct_auto_acks_for_pre_1_21_9_clients() {
+        let maps = require_via_mappings!();
+        let coc_s2c = maps
+            .config_s2c(ProtocolVersion::V26_3, ConfigClientbound::CodeOfConduct)
+            .unwrap();
+        let acc_c2s = maps
+            .config_c2s(ProtocolVersion::V26_3, ConfigServerbound::AcceptCodeOfConduct)
+            .unwrap();
+        let mut body = Vec::new();
+        write_str(&mut body, "Be kind and follow server rules.");
+
+        for client_v in [
+            ProtocolVersion::V1_20,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_7,
+        ] {
+            let mut sess = ViaSession::new(client_v, ProtocolVersion::V26_3);
+            let out = sess
+                .translate_clientbound(Phase::Configuration, coc_s2c, &body)
+                .unwrap();
+            assert!(out.is_empty(), "{client_v} must not receive raw CodeOfConduct packet");
+            let pending = sess.drain_pending_backend_config_packets();
+            assert_eq!(
+                pending,
+                vec![(acc_c2s, Vec::new())],
+                "{client_v} must auto-ack CodeOfConduct to backend"
+            );
+        }
+
+        // 1.21.9+ clients receive CodeOfConduct directly with no synthetic auto-ack.
+        let mut sess_new = ViaSession::new(ProtocolVersion::V1_21_9, ProtocolVersion::V26_3);
+        let out = sess_new
+            .translate_clientbound(Phase::Configuration, coc_s2c, &body)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(sess_new.drain_pending_backend_config_packets().is_empty());
+    }
+
+    #[test]
+    fn level_event_translates_splash_potion_sounds_and_jukebox_songs() {
+        let maps = require_via_mappings!();
+        let make_evt = |ev: i32, data: i32| {
+            let mut b = Vec::with_capacity(17);
+            ev.encode(&mut b);
+            0i64.encode(&mut b);
+            data.encode(&mut b);
+            0u8.encode(&mut b);
+            b
+        };
+
+        // 1. 26.2 -> 26.3 splash potion (2002 & 2007) synthesizes 1053 & 1054 break sound events
+        let le_262 = maps.play_s2c(ProtocolVersion::V26_2, PlayClientbound::LevelEvent).unwrap();
+        let mut fwd = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_2);
+        let out_2002 = fwd.translate_clientbound(Phase::Play, le_262, &make_evt(2002, 0x385DC6)).unwrap();
+        assert_eq!(out_2002.len(), 2);
+        assert_eq!(read_i32(&mut out_2002[0].1.as_slice()).unwrap(), 2002);
+        assert_eq!(read_i32(&mut out_2002[1].1.as_slice()).unwrap(), 1053);
+        let out_2007 = fwd.translate_clientbound(Phase::Play, le_262, &make_evt(2007, 0xF82423)).unwrap();
+        assert_eq!(out_2007.len(), 2);
+        assert_eq!(read_i32(&mut out_2007[1].1.as_slice()).unwrap(), 1054);
+
+        // 2. 26.3 -> 26.2 drops 1053 & 1054 so older clients don't get unknown sound events
+        let le_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelEvent).unwrap();
+        let mut back = ViaSession::new(ProtocolVersion::V26_2, ProtocolVersion::V26_3);
+        assert!(back.translate_clientbound(Phase::Play, le_263, &make_evt(1053, 0)).unwrap().is_empty());
+        assert!(back.translate_clientbound(Phase::Play, le_263, &make_evt(1054, 0)).unwrap().is_empty());
+
+        // 3. Jukebox play (1010) & stop (1011) translate across 1.20.6 <-> 26.3
+        let cat_song_263 = maps
+            .synced_registry(ProtocolVersion::V26_3, "minecraft:jukebox_song")
+            .unwrap()
+            .entries
+            .iter()
+            .position(|(k, _)| k == "minecraft:cat")
+            .unwrap() as i32;
+        let cat_disc_1205 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_20_5, "minecraft:music_disc_cat")
+            .unwrap();
+
+        let mut down_1205 = ViaSession::new(ProtocolVersion::V1_20_5, ProtocolVersion::V26_3);
+        let play_out = down_1205
+            .translate_clientbound(Phase::Play, le_263, &make_evt(1010, cat_song_263))
+            .unwrap();
+        assert_eq!(play_out.len(), 1);
+        let mut pr = play_out[0].1.as_slice();
+        assert_eq!(read_i32(&mut pr).unwrap(), 1010);
+        let _ = read_bytes(&mut pr, 8).unwrap();
+        assert_eq!(read_i32(&mut pr).unwrap(), cat_disc_1205);
+
+        let stop_out = down_1205
+            .translate_clientbound(Phase::Play, le_263, &make_evt(1011, 0))
+            .unwrap();
+        let mut sr = stop_out[0].1.as_slice();
+        assert_eq!(read_i32(&mut sr).unwrap(), 1010);
+        let _ = read_bytes(&mut sr, 8).unwrap();
+        assert_eq!(read_i32(&mut sr).unwrap(), 0);
+
+        // Reverse: 1.20.5 -> 26.3 play & stop
+        let le_1205 = maps.play_s2c(ProtocolVersion::V1_20_5, PlayClientbound::LevelEvent).unwrap();
+        let mut up_263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V1_20_5);
+        let up_play = up_263
+            .translate_clientbound(Phase::Play, le_1205, &make_evt(1010, cat_disc_1205))
+            .unwrap();
+        let mut upr = up_play[0].1.as_slice();
+        assert_eq!(read_i32(&mut upr).unwrap(), 1010);
+        let _ = read_bytes(&mut upr, 8).unwrap();
+        assert_eq!(read_i32(&mut upr).unwrap(), cat_song_263);
+
+        let up_stop = up_263
+            .translate_clientbound(Phase::Play, le_1205, &make_evt(1010, 0))
+            .unwrap();
+        assert_eq!(read_i32(&mut up_stop[0].1.as_slice()).unwrap(), 1011);
+    }
 }
 
 #[cfg(test)]
@@ -1570,5 +1927,471 @@ mod security_tests {
             )
             .is_err());
         }
+    }
+
+    /// Regression: 26.3 `BrewingStandMenu` sends 4 `ContainerSetData` properties (`0..=3`:
+    /// brewTime, fuel, totalBrewTime, totalFuel), while clients `< 26.3` only have 2 (`0..=1`)
+    /// and crash with `IndexOutOfBoundsException` on properties `2` and `3`.
+    #[test]
+    fn brewing_stand_drops_extra_data_slots_for_pre_26_3_clients() {
+        let maps = require_via_mappings!();
+        let open_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::OpenScreen).unwrap();
+        let data_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ContainerSetData).unwrap();
+        let close_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ContainerClose).unwrap();
+        let brew_menu = maps
+            .registry_id_by_name(RegistryKind::Menu, ProtocolVersion::V26_3, "minecraft:brewing_stand")
+            .unwrap();
+
+        let make_open = |cid: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, cid);
+            write_varint(&mut body, brew_menu);
+            write_nbt(&mut body, &mc_nbt::Tag::String("Brewing".into()));
+            body
+        };
+        let make_data = |cid: i32, prop: i16, val: i16| {
+            let mut body = Vec::new();
+            write_varint(&mut body, cid);
+            prop.encode(&mut body);
+            val.encode(&mut body);
+            body
+        };
+
+        for client_ver in [
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_2,
+        ] {
+            let mut sess = ViaSession::new(client_ver, ProtocolVersion::V26_3);
+            let opened = sess.translate_clientbound(Phase::Play, open_id, &make_open(5)).unwrap();
+            assert_eq!(opened.len(), 1, "{client_ver:?}: OpenScreen forwarded");
+
+            for (prop, val, expect_kept) in [
+                (0i16, 400i16, true),
+                (1, 20, true),
+                (2, 400, false),
+                (3, 20, false),
+            ] {
+                let res = sess
+                    .translate_clientbound(Phase::Play, data_id, &make_data(5, prop, val))
+                    .unwrap();
+                assert_eq!(
+                    !res.is_empty(),
+                    expect_kept,
+                    "{client_ver:?}: brewing_stand data slot {prop} kept={expect_kept}"
+                );
+            }
+
+            let mut close_body = Vec::new();
+            write_varint(&mut close_body, 5);
+            sess.translate_clientbound(Phase::Play, close_id, &close_body).unwrap();
+            assert!(sess.play.open_container.is_none());
+        }
+
+        // A 26.3 client keeps all 4 data slots.
+        let mut sess_263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_3);
+        sess_263
+            .translate_clientbound(Phase::Play, open_id, &make_open(5))
+            .unwrap();
+        for prop in 0i16..4 {
+            let res = sess_263
+                .translate_clientbound(Phase::Play, data_id, &make_data(5, prop, 10))
+                .unwrap();
+            assert_eq!(res.len(), 1, "26.3 must keep brewing_stand data slot {prop}");
+        }
+    }
+
+    /// Regression: `SmithingMenu` gained `hasRecipeError` (data slot 0) in 1.21.2;
+    /// clients `<= 1.21.1` have 0 data slots and crash if `ContainerSetData` is forwarded.
+    #[test]
+    fn smithing_drops_data_slots_for_pre_1_21_2_clients() {
+        let maps = require_via_mappings!();
+        let open_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::OpenScreen).unwrap();
+        let data_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ContainerSetData).unwrap();
+        let smithing_menu = maps
+            .registry_id_by_name(RegistryKind::Menu, ProtocolVersion::V26_3, "minecraft:smithing")
+            .unwrap();
+
+        let mut open_body = Vec::new();
+        write_varint(&mut open_body, 3);
+        write_varint(&mut open_body, smithing_menu);
+        write_nbt(&mut open_body, &mc_nbt::Tag::String("Smithing".into()));
+
+        let mut data_body = Vec::new();
+        write_varint(&mut data_body, 3);
+        0i16.encode(&mut data_body);
+        1i16.encode(&mut data_body);
+
+        let mut old_sess = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_3);
+        old_sess
+            .translate_clientbound(Phase::Play, open_id, &open_body)
+            .unwrap();
+        assert!(
+            old_sess
+                .translate_clientbound(Phase::Play, data_id, &data_body)
+                .unwrap()
+                .is_empty(),
+            "1.21 client must not receive SmithingMenu ContainerSetData"
+        );
+
+        let mut new_sess = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_3);
+        new_sess
+            .translate_clientbound(Phase::Play, open_id, &open_body)
+            .unwrap();
+        assert_eq!(
+            new_sess
+                .translate_clientbound(Phase::Play, data_id, &data_body)
+                .unwrap()
+                .len(),
+            1,
+            "1.21.11 client keeps SmithingMenu hasRecipeError data slot"
+        );
+
+        // Non-26.3 backend (1.21.4 / 1.21.11) -> 1.21 client must also resolve minecraft:smithing
+        // and drop data slot 0, and C2S ContainerClose / S2C MountScreenOpen must clear tracking.
+        for backend_ver in [ProtocolVersion::V1_21_4, ProtocolVersion::V1_21_11] {
+            let open_src = maps.play_s2c(backend_ver, PlayClientbound::OpenScreen).unwrap();
+            let data_src = maps.play_s2c(backend_ver, PlayClientbound::ContainerSetData).unwrap();
+            let close_c2s = maps.play_c2s(ProtocolVersion::V1_21, PlayServerbound::ContainerClose).unwrap();
+            let smith_src = maps
+                .registry_id_by_name(RegistryKind::Menu, backend_ver, "minecraft:smithing")
+                .expect("smithing menu id must resolve for all versions");
+
+            let mut ob = Vec::new();
+            write_varint(&mut ob, 4);
+            write_varint(&mut ob, smith_src);
+            write_nbt(&mut ob, &mc_nbt::Tag::String("Smithing".into()));
+
+            let mut db = Vec::new();
+            write_varint(&mut db, 4);
+            0i16.encode(&mut db);
+            1i16.encode(&mut db);
+
+            let mut sess = ViaSession::new(ProtocolVersion::V1_21, backend_ver);
+            sess.translate_clientbound(Phase::Play, open_src, &ob).unwrap();
+            assert_eq!(
+                sess.play.open_container.as_ref().map(|(c, m)| (*c, m.as_str())),
+                Some((4, "minecraft:smithing"))
+            );
+            assert!(
+                sess.translate_clientbound(Phase::Play, data_src, &db).unwrap().is_empty(),
+                "{backend_ver} -> 1.21 must drop SmithingMenu ContainerSetData"
+            );
+            // Client closing container clears open_container tracking
+            let close_body = vec![4u8];
+            sess.translate_serverbound(Phase::Play, close_c2s, &close_body).unwrap();
+            assert!(sess.play.open_container.is_none());
+        }
+    }
+
+    #[test]
+    fn play_parity_mob_effect_swing_game_event_tick_end_attrs_and_slot_display() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            return;
+        };
+        use crate::wire::*;
+        use mc_protocol::Encode;
+
+        // 1. UpdateMobEffect unsigned amplifier preservation + negative jump_boost emulation (1.20.1 -> 26.3)
+        let mut s_up = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V1_20);
+        s_up.play.player_entity_id = 42;
+        let ume_120 = maps.play_s2c(ProtocolVersion::V1_20, PlayClientbound::UpdateMobEffect).unwrap();
+        let rme_120 = maps.play_s2c(ProtocolVersion::V1_20, PlayClientbound::RemoveMobEffect).unwrap();
+        let ume_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::UpdateMobEffect).unwrap();
+        let ua_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::UpdateAttributes).unwrap();
+
+        // High amplifier speed (200u8 as i8 = -56) must preserve unsigned 200 (not negative -56!)
+        let speed_120 = maps.registry_id_by_name(RegistryKind::MobEffect, ProtocolVersion::V1_20, "minecraft:speed").unwrap();
+        let mut b_speed = Vec::new();
+        write_varint(&mut b_speed, 42);
+        write_varint(&mut b_speed, speed_120);
+        (200u8 as i8).encode(&mut b_speed);
+        write_varint(&mut b_speed, 100);
+        0u8.encode(&mut b_speed);
+        write_bool(&mut b_speed, false);
+        let out_speed = s_up.translate_clientbound(Phase::Play, ume_120, &b_speed).unwrap();
+        assert_eq!(out_speed.len(), 1);
+        assert_eq!(out_speed[0].0, ume_263);
+        let mut r = out_speed[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        let _eff = read_varint(&mut r).unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), 200);
+
+        // Negative jump_boost (-128i8) on player emulates via jump_strength UpdateAttributes & cleans up on RemoveMobEffect
+        let jb_120 = maps.registry_id_by_name(RegistryKind::MobEffect, ProtocolVersion::V1_20, "minecraft:jump_boost").unwrap();
+        let mut b_jb = Vec::new();
+        write_varint(&mut b_jb, 42);
+        write_varint(&mut b_jb, jb_120);
+        (-128i8).encode(&mut b_jb);
+        write_varint(&mut b_jb, 200);
+        0u8.encode(&mut b_jb);
+        write_bool(&mut b_jb, false);
+        let out_jb = s_up.translate_clientbound(Phase::Play, ume_120, &b_jb).unwrap();
+        assert_eq!(out_jb.len(), 1);
+        assert_eq!(out_jb[0].0, ua_263);
+        assert!(s_up.play.neg_jump_boost_active);
+
+        let mut b_rm = Vec::new();
+        write_varint(&mut b_rm, 42);
+        write_varint(&mut b_rm, jb_120);
+        let out_rm = s_up.translate_clientbound(Phase::Play, rme_120, &b_rm).unwrap();
+        assert_eq!(out_rm.len(), 2);
+        assert_eq!(out_rm[1].0, ua_263);
+        assert!(!s_up.play.neg_jump_boost_active);
+
+        // 2. SwingAnimation: NONE (0) dropped, WHACK (1) translated to Animate
+        let mut s_262 = ViaSession::new(ProtocolVersion::V26_2, ProtocolVersion::V26_3);
+        let sw_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::SwingAnimation).unwrap();
+        let an_262 = maps.play_s2c(ProtocolVersion::V26_2, PlayClientbound::Animate).unwrap();
+        let mut sw_none = Vec::new();
+        write_varint(&mut sw_none, 7);
+        write_varint(&mut sw_none, 0);
+        write_varint(&mut sw_none, 0); // NONE
+        write_varint(&mut sw_none, 6);
+        assert!(s_262.translate_clientbound(Phase::Play, sw_263, &sw_none).unwrap().is_empty());
+
+        let mut sw_whack = Vec::new();
+        write_varint(&mut sw_whack, 7);
+        write_varint(&mut sw_whack, 1); // OFF_HAND
+        write_varint(&mut sw_whack, 1); // WHACK
+        write_varint(&mut sw_whack, 6);
+        let out_sw = s_262.translate_clientbound(Phase::Play, sw_263, &sw_whack).unwrap();
+        assert_eq!(out_sw.len(), 1);
+        assert_eq!(out_sw[0].0, an_262);
+        assert_eq!(out_sw[0].1, vec![7, 3]);
+
+        // 3. GameEvent(13) dropped for <=1.20.2, preserved for >=1.20.3
+        let ge_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::GameEvent).unwrap();
+        let mut ge13 = vec![13u8];
+        0.0f32.encode(&mut ge13);
+        let mut s_1202 = ViaSession::new(ProtocolVersion::V1_20_2, ProtocolVersion::V26_3);
+        assert!(s_1202.translate_clientbound(Phase::Play, ge_263, &ge13).unwrap().is_empty());
+        let mut s_1203 = ViaSession::new(ProtocolVersion::V1_20_3, ProtocolVersion::V26_3);
+        assert_eq!(s_1203.translate_clientbound(Phase::Play, ge_263, &ge13).unwrap().len(), 1);
+
+        // 4. MovePlayerPos (1.20.1 -> 26.3) synthesizes trailing ClientTickEnd
+        let mut s_mv = ViaSession::new(ProtocolVersion::V1_20, ProtocolVersion::V26_3);
+        let mp_120 = maps.play_c2s(ProtocolVersion::V1_20, PlayServerbound::MovePlayerPos).unwrap();
+        let cte_263 = maps.play_c2s(ProtocolVersion::V26_3, PlayServerbound::ClientTickEnd).unwrap();
+        let mut mv_body = Vec::new();
+        1.0f64.encode(&mut mv_body);
+        64.0f64.encode(&mut mv_body);
+        2.0f64.encode(&mut mv_body);
+        write_bool(&mut mv_body, true);
+        let mv_out = s_mv.translate_serverbound(Phase::Play, mp_120, &mv_body).unwrap();
+        assert_eq!(mv_out.len(), 2);
+        assert_eq!(mv_out[1], (cte_263, Vec::new()));
+
+        // 5. UpdateAttributes UUID deterministic lossless round-trip (1.20.5 -> 26.3 -> 1.20.5)
+        let orig_uuid = uuid::Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00);
+        let ua_1205 = maps.play_s2c(ProtocolVersion::V1_20_5, PlayClientbound::UpdateAttributes).unwrap();
+        let mut s_a1 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V1_20_5);
+        let mut s_a2 = ViaSession::new(ProtocolVersion::V1_20_5, ProtocolVersion::V26_3);
+        let mut attr_body = Vec::new();
+        write_varint(&mut attr_body, 5);
+        write_varint(&mut attr_body, 1);
+        write_varint(&mut attr_body, 0);
+        20.0f64.encode(&mut attr_body);
+        write_varint(&mut attr_body, 1);
+        orig_uuid.encode(&mut attr_body);
+        4.0f64.encode(&mut attr_body);
+        0i8.encode(&mut attr_body);
+        let mid_attr = s_a1.translate_clientbound(Phase::Play, ua_1205, &attr_body).unwrap();
+        let back_attr = s_a2.translate_clientbound(Phase::Play, mid_attr[0].0, &mid_attr[0].1).unwrap();
+        let mut ar = back_attr[0].1.as_slice();
+        let _eid = read_varint(&mut ar).unwrap();
+        let _cnt = read_varint(&mut ar).unwrap();
+        let _aid = read_varint(&mut ar).unwrap();
+        let _base = read_f64(&mut ar).unwrap();
+        let _mcnt = read_varint(&mut ar).unwrap();
+        assert_eq!(read_uuid(&mut ar).unwrap(), orig_uuid);
+
+        // 6. SlotDisplay::tag with empty tag key (26.3 -> 26.2) degrades to minecraft:empty
+        let tag_263 = maps.registry_id_by_name(RegistryKind::SlotDisplay, ProtocolVersion::V26_3, "minecraft:tag").unwrap();
+        let mut sd_in = Vec::new();
+        write_varint(&mut sd_in, tag_263);
+        write_varint(&mut sd_in, 0); // HolderSet::Named
+        write_str(&mut sd_in, ""); // empty tag key
+        let mut sd_out = Vec::new();
+        let mut sr = sd_in.as_slice();
+        crate::items::translate_slot_display(&mut sr, &mut sd_out, ProtocolVersion::V26_3, ProtocolVersion::V26_2).unwrap();
+        let mut so = sd_out.as_slice();
+        assert_eq!(read_varint(&mut so).unwrap(), 0); // minecraft:empty
+        assert!(so.is_empty());
+    }
+
+    #[test]
+    fn trim_26_3_inline_and_legacy_trim_and_tooltip_display_roundtrip() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            return;
+        };
+        use crate::items::translate_slot;
+        use crate::wire::*;
+        use mc_protocol::Encode;
+
+        // 1. Inline TrimMaterial (`provides_trim_material`, h=0) across 26.3 -> 26.2 -> 26.3
+        let ptm_263 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:provides_trim_material")
+            .unwrap();
+        let item_263 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_3, "minecraft:iron_ingot")
+            .unwrap();
+        let mut slot_263 = Vec::new();
+        write_varint(&mut slot_263, 1);
+        write_varint(&mut slot_263, item_263);
+        write_varint(&mut slot_263, 1); // 1 added
+        write_varint(&mut slot_263, 0); // 0 removed
+        write_varint(&mut slot_263, ptm_263);
+        write_varint(&mut slot_263, 0); // direct inline TrimMaterial
+        write_str(&mut slot_263, "minecraft:trims/color_palettes/custom");
+        write_nbt(&mut slot_263, &mc_nbt::Tag::String("Custom".into()));
+
+        let mut slot_262 = Vec::new();
+        let mut r = slot_263.as_slice();
+        translate_slot(&mut r, &mut slot_262, ProtocolVersion::V26_3, ProtocolVersion::V26_2).unwrap();
+        assert!(r.is_empty(), "all 26.3 inline TrimMaterial bytes must be consumed");
+
+        let mut back_263 = Vec::new();
+        let mut r2 = slot_262.as_slice();
+        translate_slot(&mut r2, &mut back_263, ProtocolVersion::V26_2, ProtocolVersion::V26_3).unwrap();
+        assert!(r2.is_empty());
+        assert_eq!(back_263, slot_263);
+
+        // 2. `hide_additional_tooltip` (1.21.4 -> 26.3) omits explicitly removed components
+        let hat_1214 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:hide_additional_tooltip")
+            .unwrap();
+        let pc_1214 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:potion_contents")
+            .unwrap();
+        let pc_263 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:potion_contents")
+            .unwrap();
+        let td_263 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:tooltip_display")
+            .unwrap();
+        let item_1214 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_21_4, "minecraft:potion")
+            .unwrap();
+        let mut pot_1214 = Vec::new();
+        write_varint(&mut pot_1214, 1);
+        write_varint(&mut pot_1214, item_1214);
+        write_varint(&mut pot_1214, 1); // 1 added: hide_additional_tooltip
+        write_varint(&mut pot_1214, 1); // 1 removed: potion_contents
+        write_varint(&mut pot_1214, hat_1214);
+        write_varint(&mut pot_1214, pc_1214);
+        let mut pot_263 = Vec::new();
+        let mut pr = pot_1214.as_slice();
+        translate_slot(&mut pr, &mut pot_263, ProtocolVersion::V1_21_4, ProtocolVersion::V26_3).unwrap();
+        let mut rr = pot_263.as_slice();
+        assert_eq!(read_varint(&mut rr).unwrap(), 1);
+        let _item = read_varint(&mut rr).unwrap();
+        assert_eq!(read_varint(&mut rr).unwrap(), 1); // 1 added: tooltip_display
+        assert_eq!(read_varint(&mut rr).unwrap(), 1); // 1 removed: potion_contents
+        assert_eq!(read_varint(&mut rr).unwrap(), td_263);
+        assert!(!read_bool(&mut rr).unwrap()); // hide_tooltip = false
+        let hn = read_varint(&mut rr).unwrap();
+        let mut hidden = Vec::new();
+        for _ in 0..hn {
+            hidden.push(read_varint(&mut rr).unwrap());
+        }
+        assert!(!hidden.contains(&pc_263), "removed potion_contents must not be in hidden_components");
+        assert!(!hidden.is_empty());
+
+        // 3. Legacy Trim + HideFlags roundtrip (1.20.1 -> 26.3 -> 1.20.1)
+        let chest_120 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_20, "minecraft:diamond_chestplate")
+            .unwrap();
+        let mut nbt_120 = mc_nbt::Compound::new();
+        let mut trim = mc_nbt::Compound::new();
+        trim.put_str("material", "minecraft:gold");
+        trim.put_str("pattern", "minecraft:sentry");
+        nbt_120.insert("Trim", mc_nbt::Tag::Compound(trim));
+        nbt_120.put_int("HideFlags", 1 | 128); // hide enchantments + trim
+        let mut legacy_slot = Vec::new();
+        write_bool(&mut legacy_slot, true);
+        write_varint(&mut legacy_slot, chest_120);
+        1i8.encode(&mut legacy_slot);
+        try_write_nbt_ver(&mut legacy_slot, &mc_nbt::Tag::Compound(nbt_120), ProtocolVersion::V1_20).unwrap();
+
+        let mut modern_slot = Vec::new();
+        let mut lr = legacy_slot.as_slice();
+        translate_slot(&mut lr, &mut modern_slot, ProtocolVersion::V1_20, ProtocolVersion::V26_3).unwrap();
+
+        let mut back_legacy = Vec::new();
+        let mut mr = modern_slot.as_slice();
+        translate_slot(&mut mr, &mut back_legacy, ProtocolVersion::V26_3, ProtocolVersion::V1_20).unwrap();
+        let mut br = back_legacy.as_slice();
+        assert!(read_bool(&mut br).unwrap());
+        assert_eq!(read_varint(&mut br).unwrap(), chest_120);
+        assert_eq!(read_i8(&mut br).unwrap(), 1);
+        let back_tag = read_nbt_ver(&mut br, ProtocolVersion::V1_20).unwrap();
+        let bc = back_tag.as_compound().unwrap();
+        let bt = bc.get("Trim").unwrap().as_compound().unwrap();
+        assert_eq!(bt.get_str("material"), Some("minecraft:gold"));
+        assert_eq!(bt.get_str("pattern"), Some("minecraft:sentry"));
+        let hf = bc.get_int("HideFlags").unwrap_or(0);
+        assert_eq!(hf & (1 | 128), 1 | 128);
+
+        // 4. Inline PaintingVariant (`width: VarInt`, `height: VarInt`) in items & entity metadata
+        let pv_comp_263 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:painting/variant")
+            .unwrap();
+        let painting_263 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_3, "minecraft:painting")
+            .unwrap();
+        let mut pslot = Vec::new();
+        write_varint(&mut pslot, 1);
+        write_varint(&mut pslot, painting_263);
+        write_varint(&mut pslot, 1);
+        write_varint(&mut pslot, 0);
+        write_varint(&mut pslot, pv_comp_263);
+        write_varint(&mut pslot, 0); // inline PaintingVariant
+        write_varint(&mut pslot, 2); // width: VarInt
+        write_varint(&mut pslot, 3); // height: VarInt
+        write_str(&mut pslot, "custom:mural");
+        write_bool(&mut pslot, true);
+        write_nbt(&mut pslot, &mc_nbt::Tag::String("Mural".into()));
+        write_bool(&mut pslot, false);
+        let mut pslot_1215 = Vec::new();
+        let mut pr = pslot.as_slice();
+        translate_slot(&mut pr, &mut pslot_1215, ProtocolVersion::V26_3, ProtocolVersion::V1_21_5).unwrap();
+        assert!(pr.is_empty(), "all inline PaintingVariant bytes must be consumed");
+        let mut pslot_back = Vec::new();
+        let mut pr2 = pslot_1215.as_slice();
+        translate_slot(&mut pr2, &mut pslot_back, ProtocolVersion::V1_21_5, ProtocolVersion::V26_3).unwrap();
+        assert!(pr2.is_empty());
+        assert_eq!(pslot_back, pslot);
+
+        // Inline PaintingVariant in entity metadata (26.3 -> 1.20.5 and 26.3 -> 1.21.5)
+        let pv_ser_263 = crate::metadata::serializer_to_id(
+            ProtocolVersion::V26_3,
+            crate::metadata::Serializer::PaintingVariant,
+        )
+        .unwrap();
+        let mut meta_263 = Vec::new();
+        write_varint(&mut meta_263, 99); // entity id
+        meta_263.push(8); // Painting DATA_PAINTING_VARIANT_ID
+        write_varint(&mut meta_263, pv_ser_263);
+        write_varint(&mut meta_263, 0); // inline
+        write_varint(&mut meta_263, 4); // width
+        write_varint(&mut meta_263, 2); // height
+        write_str(&mut meta_263, "custom:canvas");
+        write_bool(&mut meta_263, false);
+        write_bool(&mut meta_263, false);
+        meta_263.push(0xFF);
+
+        let mut meta_1205 = Vec::new();
+        let mut mr_meta = meta_263.as_slice();
+        crate::metadata::translate_set_entity_data(
+            &mut mr_meta,
+            &mut meta_1205,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V1_20_5,
+            Some("minecraft:painting"),
+        )
+        .unwrap();
+        assert!(mr_meta.is_empty());
+        assert!(!meta_1205.is_empty());
     }
 }

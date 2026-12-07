@@ -4,7 +4,6 @@
 use beichen_replay::{ArenaSnapshot, BlockDelta, SECTION_VOXELS};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::atlas::{ATLAS_COLS, ATLAS_ROWS};
 use crate::palette;
 
 #[inline]
@@ -104,10 +103,12 @@ fn biome_tints(biome_id: u16) -> ([u8; 3], [u8; 3], [u8; 3]) {
     }
 }
 
-/// Packed vertex: 6 `f32` words = 24 bytes:
-/// `[x, y, z, u, v, rgba_packed_as_f32_bits]` (JS views the same buffer as
-/// Float32Array for pos/uv and Uint8Array for normalized RGBA!).
-pub const FLOATS_PER_VERTEX: usize = 6;
+/// Packed vertex: 7 `f32` words = 28 bytes:
+/// `[x, y, z, local_u, local_v, tile_id_f32, rgba_packed_as_f32_bits]`
+/// (`local_u`/`local_v` span `0..W` and `0..H` for greedy-merged quads; the
+/// WebGL 2 fragment shader tiles inside `tile_id` using `textureGrad` + `fract`
+/// for crisp mipmapped greedy quads with zero atlas bleed).
+pub const FLOATS_PER_VERTEX: usize = 7;
 
 pub struct SectionMesh {
     pub cx: i32,
@@ -190,6 +191,205 @@ impl WorldStore {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
+    }
+
+    #[inline]
+    pub fn biomes_empty(&self) -> bool {
+        self.biomes.is_empty()
+    }
+
+    #[inline]
+    pub fn loaded_chunk_count(&self) -> u32 {
+        self.biomes.len() as u32
+    }
+
+    /// Incrementally merge an 8×8-chunk region tile `.bcarena` into the active
+    /// `WorldStore` without discarding previously loaded tiles, then replay any
+    /// already-applied `deltas_prefix` inside the newly added chunks so streamed
+    /// tiles match the exact current scrub tick.
+    pub fn merge_arena_tile(
+        &mut self,
+        arena: &ArenaSnapshot,
+        dim: u8,
+        deltas_prefix: &[BlockDelta],
+    ) -> u32 {
+        let was_empty = self.sections.is_empty() && self.biomes.is_empty();
+        let was_uncut = self.cut_y > self.max_y;
+        if was_empty {
+            self.origin_x = arena.origin_x;
+            self.origin_z = arena.origin_z;
+            self.min_y = 320;
+            self.max_y = -64;
+        }
+        let mut newly_added: FxHashSet<(i32, i32)> = FxHashSet::default();
+        for ch in &arena.chunks {
+            if ch.dim != dim {
+                continue;
+            }
+            let ckey = (ch.cx, ch.cz);
+            if self.biomes.contains_key(&ckey) {
+                continue;
+            }
+            self.biomes.insert(ckey, ch.biomes_4x4);
+            newly_added.insert(ckey);
+            for sec in &ch.sections {
+                let sy = sec.sy as i32;
+                let voxels = Box::new(sec.to_voxels());
+                let key = (ch.cx, sy, ch.cz);
+                self.sections.insert(key, voxels);
+                self.dirty.insert(key);
+                self.min_y = self.min_y.min(sy * 16);
+                self.max_y = self.max_y.max(sy * 16 + 15);
+            }
+        }
+        if newly_added.is_empty() {
+            return 0;
+        }
+        if self.min_y > self.max_y {
+            self.min_y = 0;
+            self.max_y = 128;
+        }
+        if was_uncut || was_empty {
+            self.cut_y = self.max_y + 1;
+        }
+        // Dirty neighboring already-loaded chunks along newly added chunk seams
+        // so cross-tile face culling and ambient occlusion update cleanly.
+        for &(cx, cz) in &newly_added {
+            for (nx, nz) in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
+                if !newly_added.contains(&(nx, nz)) && self.biomes.contains_key(&(nx, nz)) {
+                    self.mark_chunk_dirty(nx, nz);
+                }
+            }
+        }
+        // Replay already-applied block deltas falling inside the newly loaded chunks.
+        for d in deltas_prefix {
+            if d.dim != dim {
+                continue;
+            }
+            if newly_added.contains(&(d.x >> 4, d.z >> 4)) {
+                self.set_block(d.x, d.y as i32, d.z, d.new_state);
+            }
+        }
+        newly_added.len() as u32
+    }
+
+    /// Evict chunks outside `max_dist` (Chebyshev) from `(center_cx, center_cz)`
+    /// to keep browser RAM bounded during long 2000×2000 UHC sessions.
+    pub fn evict_far_chunks(&mut self, center_cx: i32, center_cz: i32, max_dist: i32) -> u32 {
+        let max_d = max_dist.max(4);
+        let before = self.biomes.len();
+        self.biomes.retain(|&(cx, cz), _| {
+            (cx - center_cx).abs().max((cz - center_cz).abs()) <= max_d
+        });
+        let evicted = before.saturating_sub(self.biomes.len());
+        if evicted == 0 {
+            return 0;
+        }
+        self.sections.retain(|&(cx, _, cz), _| {
+            (cx - center_cx).abs().max((cz - center_cz).abs()) <= max_d
+        });
+        self.dirty.retain(|&(cx, _, cz)| {
+            (cx - center_cx).abs().max((cz - center_cz).abs()) <= max_d
+        });
+        evicted as u32
+    }
+
+    /// Mutate a block only if its `(cx, cz)` chunk is currently loaded in this store
+    /// (prevents allocating ghost air sections for tiles that haven't streamed in yet).
+    #[inline]
+    pub fn set_block_in_loaded_chunk(&mut self, wx: i32, wy: i32, wz: i32, state: u16) {
+        if !self.biomes.is_empty() && !self.biomes.contains_key(&(wx >> 4, wz >> 4)) {
+            return;
+        }
+        self.set_block(wx, wy, wz, state);
+    }
+
+    /// Build a lightweight distant heightmap LOD skirt (`[x, y, z, rgba_bits]`
+    /// matching `SOLID_VS`/`SOLID_FS`) covering all loaded chunks at 2×2 cells
+    /// per chunk (8×8 blocks/quad), inset by -0.35 Y so detailed chunk meshes
+    /// win depth testing cleanly while far terrain forms a seamless horizon.
+    pub fn build_lod_skirt(&self, is_nether: bool) -> (Vec<f32>, Vec<u32>) {
+        let n_chunks = self.biomes.len();
+        if n_chunks == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut verts = Vec::with_capacity(n_chunks * 4 * 4 * 4);
+        let mut idxs = Vec::with_capacity(n_chunks * 4 * 6);
+        let top_scan = if is_nether {
+            74.min(self.max_y).min(self.cut_y)
+        } else {
+            self.max_y.min(self.cut_y)
+        };
+        let bot_scan = self.min_y.max(if is_nether { 24 } else { -64 });
+
+        for (&(cx, cz), &biome_arr) in &self.biomes {
+            let base_wx = cx * 16;
+            let base_wz = cz * 16;
+            let rel_ox = (base_wx - self.origin_x) as f32;
+            let rel_oz = (base_wz - self.origin_z) as f32;
+
+            for sz in 0..2i32 {
+                for sx in 0..2i32 {
+                    let wx = base_wx + sx * 8 + 4;
+                    let wz = base_wz + sz * 8 + 4;
+                    let mut y = top_scan;
+                    if is_nether {
+                        while y > bot_scan {
+                            if self.get_block_raw(wx, y, wz) == 0 {
+                                break;
+                            }
+                            y -= 1;
+                        }
+                    }
+                    let mut hit_st = 0u16;
+                    let mut hit_y = bot_scan;
+                    while y >= bot_scan {
+                        let st = self.get_block_raw(wx, y, wz);
+                        if st != 0 {
+                            let d = desc_of(st);
+                            if d.class != CLASS_AIR {
+                                hit_st = st;
+                                hit_y = y;
+                                break;
+                            }
+                        }
+                        y -= 1;
+                    }
+                    if hit_st == 0 {
+                        continue;
+                    }
+                    let d = desc_of(hit_st);
+                    let biome_id = biome_arr[((sz * 2) * 4 + (sx * 2)) as usize];
+                    let (b_grass, b_fol, b_wat) = biome_tints(biome_id);
+                    let tint = if (d.flags & F_BIOME_GRASS) != 0 {
+                        b_grass
+                    } else if (d.flags & F_BIOME_FOLIAGE) != 0 {
+                        b_fol
+                    } else if (d.flags & F_BIOME_WATER) != 0 {
+                        b_wat
+                    } else {
+                        [d.r, d.g, d.b]
+                    };
+                    let rgb = tile_map_rgb(d.top, tint);
+                    // Subtle elevation tinting adds distant terrain depth without per-block normals.
+                    let elev_shade = (0.86 + ((hit_y - 48).clamp(-32, 64) as f32) * 0.0022).clamp(0.76, 1.04);
+                    let col = pack_rgba_shade(rgb, elev_shade, 255);
+
+                    let x0 = rel_ox + (sx * 8) as f32;
+                    let z0 = rel_oz + (sz * 8) as f32;
+                    let y0 = hit_y as f32 + 0.65;
+                    let base = (verts.len() / 4) as u32;
+                    verts.extend_from_slice(&[
+                        x0, y0, z0 + 8.0, col,
+                        x0 + 8.0, y0, z0 + 8.0, col,
+                        x0 + 8.0, y0, z0, col,
+                        x0, y0, z0, col,
+                    ]);
+                    idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+            }
+        }
+        (verts, idxs)
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -359,7 +559,9 @@ impl WorldStore {
 
                 let idx = (py * size + px) * 4;
                 if hit_st == 0 {
-                    out[idx..idx + 4].copy_from_slice(&[14, 17, 22, 255]);
+                    // Leave unloaded chunks transparent so the full Cubiomes biome map
+                    // shines through cleanly underneath streamed 3D terrain!
+                    out[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
                     prev_h[px] = hit_y;
                     continue;
                 }
@@ -538,11 +740,9 @@ impl WorldStore {
         let rel_oz = (base_wz - self.origin_z) as f32;
         let biome_arr = self.biomes.get(&(cx, cz)).copied().unwrap_or([0; 16]);
 
-        let tile_du = 1.0f32 / ATLAS_COLS as f32;
-        let tile_dv = 1.0f32 / ATLAS_ROWS as f32;
-        // Tiny sub-texel inset avoids neighbor-tile sampling without clipping border pixels
-        let eps_u = 0.00015f32;
-        let eps_v = 0.00030f32;
+        // 2D greedy-meshing masks for all 6 face directions × 16 slices × 16×16 cells.
+        // Cell == 0 means empty; non-zero packs (col_bits | tile | is_trans | fluid_top | present).
+        let mut greedy_masks = vec![0u64; 6 * 16 * 256];
 
         for ly in 0..16i32 {
             let wy = base_wy + ly;
@@ -581,7 +781,7 @@ impl WorldStore {
 
                     // Crossed billboards (tall grass, flowers, cobweb, fire, torches)
                     if (desc.flags & F_CROSS) != 0 {
-                        let (u0, v0, u1, v1) = tile_uv(desc.side, tile_du, tile_dv, eps_u, eps_v);
+                        let tile_f = desc.side as f32;
                         let is_fire_tile = desc.side == 48 || desc.side == 112;
                         let inset = if is_fire_tile { 0.06f32 } else { 0.15f32 };
                         let hi_x = 1.0 - inset;
@@ -589,6 +789,7 @@ impl WorldStore {
                         let shade = if (desc.flags & F_EMISSIVE) != 0 { 1.0 } else { 0.92 };
                         let col = pack_rgba_shade(base_rgb, shade, 255);
                         let (verts, idxs) = (&mut opaque_verts, &mut opaque_indices);
+                        let unit_uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
                         // Diagonal 1 (both sides)
                         push_quad(
                             verts,
@@ -599,7 +800,8 @@ impl WorldStore {
                                 [x0 + hi_x, y0 + hi_y, z0 + hi_x],
                                 [x0 + inset, y0 + hi_y, z0 + inset],
                             ],
-                            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                            unit_uv,
+                            tile_f,
                             [col; 4],
                             false,
                         );
@@ -612,7 +814,8 @@ impl WorldStore {
                                 [x0 + inset, y0 + hi_y, z0 + inset],
                                 [x0 + hi_x, y0 + hi_y, z0 + hi_x],
                             ],
-                            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                            unit_uv,
+                            tile_f,
                             [col; 4],
                             false,
                         );
@@ -626,7 +829,8 @@ impl WorldStore {
                                 [x0 + inset, y0 + hi_y, z0 + hi_x],
                                 [x0 + hi_x, y0 + hi_y, z0 + inset],
                             ],
-                            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                            unit_uv,
+                            tile_f,
                             [col; 4],
                             false,
                         );
@@ -639,7 +843,8 @@ impl WorldStore {
                                 [x0 + hi_x, y0 + hi_y, z0 + inset],
                                 [x0 + inset, y0 + hi_y, z0 + hi_x],
                             ],
-                            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                            unit_uv,
+                            tile_f,
                             [col; 4],
                             false,
                         );
@@ -648,6 +853,7 @@ impl WorldStore {
 
                     // Height shaping for fluids, slabs, thin snow/carpets/glow_lichen
                     let is_cutout_flat = desc.class == CLASS_CUTOUT && (desc.flags & F_THIN_LAYER) != 0;
+                    let mut fluid_top_low = false;
                     let y_top = if is_cutout_flat {
                         y0 + 0.03
                     } else if (desc.flags & F_THIN_LAYER) != 0 {
@@ -659,11 +865,13 @@ impl WorldStore {
                         if above != 0 && (desc_of(above).flags & F_FLUID) != 0 {
                             y0 + 1.0
                         } else {
+                            fluid_top_low = true;
                             y0 + 0.86
                         }
                     } else {
                         y0 + 1.0
                     };
+                    let is_full_height = (desc.flags & (F_HALF_SLAB | F_THIN_LAYER)) == 0 && !fluid_top_low;
 
                     let (verts, idxs) = if is_trans {
                         (&mut trans_verts, &mut trans_indices)
@@ -703,8 +911,6 @@ impl WorldStore {
                             if is_trans && nd.class == CLASS_OPAQUE && nb_full {
                                 continue;
                             }
-                            // Cutout leaves: cull interior faces only when surrounded? Keep visible for crispness,
-                            // except cull back-to-back glass/water above.
                         }
 
                         // Select face tile & tint (grass_block side is pre-colored so don't double-tint side/bottom!)
@@ -728,11 +934,79 @@ impl WorldStore {
                             ),
                         };
 
-                        let (u0, v0, u1, v1) = tile_uv(tile, tile_du, tile_dv, eps_u, eps_v);
-                        let (pos, uvs, ao_levels) = match fi {
-                            // +Y (vanilla random 90-deg UV rotation on natural terrain breaks up block gridlines!)
+                        let ao_levels = match fi {
+                            0 => [
+                                self.ao(wx, wy + 1, wz, (-1, 0, 0), (0, 0, 1), (-1, 0, 1)),
+                                self.ao(wx, wy + 1, wz, (1, 0, 0), (0, 0, 1), (1, 0, 1)),
+                                self.ao(wx, wy + 1, wz, (1, 0, 0), (0, 0, -1), (1, 0, -1)),
+                                self.ao(wx, wy + 1, wz, (-1, 0, 0), (0, 0, -1), (-1, 0, -1)),
+                            ],
+                            1 => [3, 3, 3, 3],
+                            2 => [
+                                self.ao(wx + 1, wy, wz, (0, -1, 0), (0, 0, 1), (0, -1, 1)),
+                                self.ao(wx + 1, wy, wz, (0, -1, 0), (0, 0, -1), (0, -1, -1)),
+                                self.ao(wx + 1, wy, wz, (0, 1, 0), (0, 0, -1), (0, 1, -1)),
+                                self.ao(wx + 1, wy, wz, (0, 1, 0), (0, 0, 1), (0, 1, 1)),
+                            ],
+                            3 => [
+                                self.ao(wx - 1, wy, wz, (0, -1, 0), (0, 0, -1), (0, -1, -1)),
+                                self.ao(wx - 1, wy, wz, (0, -1, 0), (0, 0, 1), (0, -1, 1)),
+                                self.ao(wx - 1, wy, wz, (0, 1, 0), (0, 0, 1), (0, 1, 1)),
+                                self.ao(wx - 1, wy, wz, (0, 1, 0), (0, 0, -1), (0, 1, -1)),
+                            ],
+                            4 => [
+                                self.ao(wx, wy, wz + 1, (-1, 0, 0), (0, -1, 0), (-1, -1, 0)),
+                                self.ao(wx, wy, wz + 1, (1, 0, 0), (0, -1, 0), (1, -1, 0)),
+                                self.ao(wx, wy, wz + 1, (1, 0, 0), (0, 1, 0), (1, 1, 0)),
+                                self.ao(wx, wy, wz + 1, (-1, 0, 0), (0, 1, 0), (-1, 1, 0)),
+                            ],
+                            _ => [
+                                self.ao(wx, wy, wz - 1, (1, 0, 0), (0, -1, 0), (1, -1, 0)),
+                                self.ao(wx, wy, wz - 1, (-1, 0, 0), (0, -1, 0), (-1, -1, 0)),
+                                self.ao(wx, wy, wz - 1, (-1, 0, 0), (0, 1, 0), (-1, 1, 0)),
+                                self.ao(wx, wy, wz - 1, (1, 0, 0), (0, 1, 0), (1, 1, 0)),
+                            ],
+                        };
+
+                        const AO_CURVE: [f32; 4] = [0.54, 0.72, 0.86, 1.00];
+                        let cols = [0, 1, 2, 3].map(|i| {
+                            let s = if emissive {
+                                1.0
+                            } else {
+                                dir_shade * AO_CURVE[ao_levels[i] as usize]
+                            };
+                            pack_rgba_shade(face_rgb, s, alpha)
+                        });
+
+                        let uniform_ao = ao_levels[0] == ao_levels[1]
+                            && ao_levels[1] == ao_levels[2]
+                            && ao_levels[2] == ao_levels[3];
+                        let is_hollow_cage = tile == 118 || tile == 119 || tile == 120;
+                        let can_greedy = uniform_ao
+                            && !is_hollow_cage
+                            && (is_full_height || (fi == 0 && fluid_top_low));
+
+                        if can_greedy {
+                            let (slice_d, u, v) = match fi {
+                                0 | 1 => (ly as usize, lx as usize, lz as usize),
+                                2 | 3 => (lx as usize, lz as usize, ly as usize),
+                                _ => (lz as usize, lx as usize, ly as usize),
+                            };
+                            let cell = pack_greedy_cell(
+                                tile,
+                                cols[0].to_bits(),
+                                is_trans,
+                                fi == 0 && fluid_top_low,
+                            );
+                            greedy_masks[(fi * 16 + slice_d) * 256 + v * 16 + u] = cell;
+                            continue;
+                        }
+
+                        // Non-uniform AO or special block geometry -> exact 1×1 quad
+                        let tile_f = tile as f32;
+                        let (pos, uvs) = match fi {
                             0 => {
-                                let base_uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+                                let base_uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
                                 let rot = if matches!(
                                     tile,
                                     0 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 23 | 24 | 42 | 43 | 45 | 50
@@ -746,12 +1020,6 @@ impl WorldStore {
                                 } else {
                                     0
                                 };
-                                let rot_uvs = [
-                                    base_uvs[rot],
-                                    base_uvs[(rot + 1) & 3],
-                                    base_uvs[(rot + 2) & 3],
-                                    base_uvs[(rot + 3) & 3],
-                                ];
                                 (
                                     [
                                         [x0, y_top, z0 + 1.0],
@@ -759,16 +1027,14 @@ impl WorldStore {
                                         [x0 + 1.0, y_top, z0],
                                         [x0, y_top, z0],
                                     ],
-                                    rot_uvs,
                                     [
-                                        self.ao(wx, wy + 1, wz, (-1, 0, 0), (0, 0, 1), (-1, 0, 1)),
-                                        self.ao(wx, wy + 1, wz, (1, 0, 0), (0, 0, 1), (1, 0, 1)),
-                                        self.ao(wx, wy + 1, wz, (1, 0, 0), (0, 0, -1), (1, 0, -1)),
-                                        self.ao(wx, wy + 1, wz, (-1, 0, 0), (0, 0, -1), (-1, 0, -1)),
+                                        base_uvs[rot],
+                                        base_uvs[(rot + 1) & 3],
+                                        base_uvs[(rot + 2) & 3],
+                                        base_uvs[(rot + 3) & 3],
                                     ],
                                 )
                             }
-                            // -Y
                             1 => (
                                 [
                                     [x0, y0, z0],
@@ -776,10 +1042,8 @@ impl WorldStore {
                                     [x0 + 1.0, y0, z0 + 1.0],
                                     [x0, y0, z0 + 1.0],
                                 ],
-                                [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
-                                [3, 3, 3, 3],
+                                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                             ),
-                            // +X
                             2 => (
                                 [
                                     [x0 + 1.0, y0, z0 + 1.0],
@@ -787,15 +1051,8 @@ impl WorldStore {
                                     [x0 + 1.0, y_top, z0],
                                     [x0 + 1.0, y_top, z0 + 1.0],
                                 ],
-                                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-                                [
-                                    self.ao(wx + 1, wy, wz, (0, -1, 0), (0, 0, 1), (0, -1, 1)),
-                                    self.ao(wx + 1, wy, wz, (0, -1, 0), (0, 0, -1), (0, -1, -1)),
-                                    self.ao(wx + 1, wy, wz, (0, 1, 0), (0, 0, -1), (0, 1, -1)),
-                                    self.ao(wx + 1, wy, wz, (0, 1, 0), (0, 0, 1), (0, 1, 1)),
-                                ],
+                                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
                             ),
-                            // -X
                             3 => (
                                 [
                                     [x0, y0, z0],
@@ -803,15 +1060,8 @@ impl WorldStore {
                                     [x0, y_top, z0 + 1.0],
                                     [x0, y_top, z0],
                                 ],
-                                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-                                [
-                                    self.ao(wx - 1, wy, wz, (0, -1, 0), (0, 0, -1), (0, -1, -1)),
-                                    self.ao(wx - 1, wy, wz, (0, -1, 0), (0, 0, 1), (0, -1, 1)),
-                                    self.ao(wx - 1, wy, wz, (0, 1, 0), (0, 0, 1), (0, 1, 1)),
-                                    self.ao(wx - 1, wy, wz, (0, 1, 0), (0, 0, -1), (0, 1, -1)),
-                                ],
+                                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
                             ),
-                            // +Z
                             4 => (
                                 [
                                     [x0, y0, z0 + 1.0],
@@ -819,15 +1069,8 @@ impl WorldStore {
                                     [x0 + 1.0, y_top, z0 + 1.0],
                                     [x0, y_top, z0 + 1.0],
                                 ],
-                                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-                                [
-                                    self.ao(wx, wy, wz + 1, (-1, 0, 0), (0, -1, 0), (-1, -1, 0)),
-                                    self.ao(wx, wy, wz + 1, (1, 0, 0), (0, -1, 0), (1, -1, 0)),
-                                    self.ao(wx, wy, wz + 1, (1, 0, 0), (0, 1, 0), (1, 1, 0)),
-                                    self.ao(wx, wy, wz + 1, (-1, 0, 0), (0, 1, 0), (-1, 1, 0)),
-                                ],
+                                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
                             ),
-                            // -Z
                             _ => (
                                 [
                                     [x0 + 1.0, y0, z0],
@@ -835,31 +1078,16 @@ impl WorldStore {
                                     [x0, y_top, z0],
                                     [x0 + 1.0, y_top, z0],
                                 ],
-                                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-                                [
-                                    self.ao(wx, wy, wz - 1, (1, 0, 0), (0, -1, 0), (1, -1, 0)),
-                                    self.ao(wx, wy, wz - 1, (-1, 0, 0), (0, -1, 0), (-1, -1, 0)),
-                                    self.ao(wx, wy, wz - 1, (-1, 0, 0), (0, 1, 0), (-1, 1, 0)),
-                                    self.ao(wx, wy, wz - 1, (1, 0, 0), (0, 1, 0), (1, 1, 0)),
-                                ],
+                                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
                             ),
                         };
 
-                        const AO_CURVE: [f32; 4] = [0.54, 0.72, 0.86, 1.00];
-                        let cols = [0, 1, 2, 3].map(|i| {
-                            let s = if emissive {
-                                1.0
-                            } else {
-                                dir_shade * AO_CURVE[ao_levels[i] as usize]
-                            };
-                            pack_rgba_shade(face_rgb, s, alpha)
-                        });
                         let flip = (ao_levels[0] + ao_levels[2]) < (ao_levels[1] + ao_levels[3]);
-                        push_quad(verts, idxs, pos, uvs, cols, flip);
+                        push_quad(verts, idxs, pos, uvs, tile_f, cols, flip);
 
                         // Hollow cutout cages (spawner / trial_spawner): also emit a slightly inset
                         // inward-facing quad so the opposite interior cage bars show through the gaps.
-                        if tile == 118 || tile == 119 || tile == 120 {
+                        if is_hollow_cage {
                             let in_shift = 0.004f32;
                             let in_pos = [
                                 [pos[0][0] - dx as f32 * in_shift, pos[0][1] - dy as f32 * in_shift, pos[0][2] - dz as f32 * in_shift],
@@ -869,8 +1097,149 @@ impl WorldStore {
                             ];
                             let in_uvs = [uvs[0], uvs[3], uvs[2], uvs[1]];
                             let in_col = pack_rgba_shade(face_rgb, dir_shade * 0.72, alpha);
-                            push_quad(verts, idxs, in_pos, in_uvs, [in_col; 4], false);
+                            push_quad(verts, idxs, in_pos, in_uvs, tile_f, [in_col; 4], false);
                         }
+                    }
+                }
+            }
+        }
+
+        // Pass B: 2D greedy rectangle expansion over all 6 face directions × 16 slices.
+        for fi in 0..6usize {
+            for d in 0..16usize {
+                let slice_off = (fi * 16 + d) * 256;
+                for v in 0..16usize {
+                    let mut u = 0usize;
+                    while u < 16 {
+                        let cell = greedy_masks[slice_off + v * 16 + u];
+                        if cell == 0 {
+                            u += 1;
+                            continue;
+                        }
+                        // Expand width along u
+                        let mut w = 1usize;
+                        while u + w < 16 && greedy_masks[slice_off + v * 16 + u + w] == cell {
+                            w += 1;
+                        }
+                        // Expand height along v
+                        let mut h = 1usize;
+                        'expand_h: while v + h < 16 {
+                            let row = slice_off + (v + h) * 16;
+                            for du in 0..w {
+                                if greedy_masks[row + u + du] != cell {
+                                    break 'expand_h;
+                                }
+                            }
+                            h += 1;
+                        }
+                        // Clear consumed rectangle
+                        for dv in 0..h {
+                            let row = slice_off + (v + dv) * 16;
+                            for du in 0..w {
+                                greedy_masks[row + u + du] = 0;
+                            }
+                        }
+
+                        let (tile, col_bits, is_trans, fluid_top_low) = unpack_greedy_cell(cell);
+                        let col = f32::from_bits(col_bits);
+                        let tile_f = tile as f32;
+                        let wf = w as f32;
+                        let hf = h as f32;
+                        let (verts, idxs) = if is_trans {
+                            (&mut trans_verts, &mut trans_indices)
+                        } else {
+                            (&mut opaque_verts, &mut opaque_indices)
+                        };
+
+                        let (pos, uvs) = match fi {
+                            0 => {
+                                let x0 = rel_ox + u as f32;
+                                let z0 = rel_oz + v as f32;
+                                let yt = (base_wy + d as i32) as f32
+                                    + if fluid_top_low { 0.86 } else { 1.0 };
+                                (
+                                    [
+                                        [x0, yt, z0 + hf],
+                                        [x0 + wf, yt, z0 + hf],
+                                        [x0 + wf, yt, z0],
+                                        [x0, yt, z0],
+                                    ],
+                                    [[0.0, hf], [wf, hf], [wf, 0.0], [0.0, 0.0]],
+                                )
+                            }
+                            1 => {
+                                let x0 = rel_ox + u as f32;
+                                let z0 = rel_oz + v as f32;
+                                let y0 = (base_wy + d as i32) as f32;
+                                (
+                                    [
+                                        [x0, y0, z0],
+                                        [x0 + wf, y0, z0],
+                                        [x0 + wf, y0, z0 + hf],
+                                        [x0, y0, z0 + hf],
+                                    ],
+                                    [[0.0, 0.0], [wf, 0.0], [wf, hf], [0.0, hf]],
+                                )
+                            }
+                            2 => {
+                                let x1 = rel_ox + d as f32 + 1.0;
+                                let z0 = rel_oz + u as f32;
+                                let y0 = (base_wy + v as i32) as f32;
+                                (
+                                    [
+                                        [x1, y0, z0 + wf],
+                                        [x1, y0, z0],
+                                        [x1, y0 + hf, z0],
+                                        [x1, y0 + hf, z0 + wf],
+                                    ],
+                                    [[0.0, hf], [wf, hf], [wf, 0.0], [0.0, 0.0]],
+                                )
+                            }
+                            3 => {
+                                let x0 = rel_ox + d as f32;
+                                let z0 = rel_oz + u as f32;
+                                let y0 = (base_wy + v as i32) as f32;
+                                (
+                                    [
+                                        [x0, y0, z0],
+                                        [x0, y0, z0 + wf],
+                                        [x0, y0 + hf, z0 + wf],
+                                        [x0, y0 + hf, z0],
+                                    ],
+                                    [[0.0, hf], [wf, hf], [wf, 0.0], [0.0, 0.0]],
+                                )
+                            }
+                            4 => {
+                                let x0 = rel_ox + u as f32;
+                                let y0 = (base_wy + v as i32) as f32;
+                                let z1 = rel_oz + d as f32 + 1.0;
+                                (
+                                    [
+                                        [x0, y0, z1],
+                                        [x0 + wf, y0, z1],
+                                        [x0 + wf, y0 + hf, z1],
+                                        [x0, y0 + hf, z1],
+                                    ],
+                                    [[0.0, hf], [wf, hf], [wf, 0.0], [0.0, 0.0]],
+                                )
+                            }
+                            _ => {
+                                let x0 = rel_ox + u as f32;
+                                let y0 = (base_wy + v as i32) as f32;
+                                let z0 = rel_oz + d as f32;
+                                (
+                                    [
+                                        [x0 + wf, y0, z0],
+                                        [x0, y0, z0],
+                                        [x0, y0 + hf, z0],
+                                        [x0 + wf, y0 + hf, z0],
+                                    ],
+                                    [[0.0, hf], [wf, hf], [wf, 0.0], [0.0, 0.0]],
+                                )
+                            }
+                        };
+                        push_quad(verts, idxs, pos, uvs, tile_f, [col; 4], false);
+                        u += w;
                     }
                 }
             }
@@ -919,14 +1288,21 @@ impl WorldStore {
 }
 
 #[inline]
-fn tile_uv(tile: u8, du: f32, dv: f32, eps_u: f32, eps_v: f32) -> (f32, f32, f32, f32) {
-    let col = (tile as usize) % ATLAS_COLS;
-    let row = (tile as usize) / ATLAS_COLS;
-    let u0 = col as f32 * du + eps_u;
-    let v0 = row as f32 * dv + eps_v;
-    let u1 = (col + 1) as f32 * du - eps_u;
-    let v1 = (row + 1) as f32 * dv - eps_v;
-    (u0, v0, u1, v1)
+fn pack_greedy_cell(tile: u8, col_bits: u32, is_trans: bool, fluid_top_low: bool) -> u64 {
+    (col_bits as u64)
+        | ((tile as u64) << 32)
+        | ((is_trans as u64) << 40)
+        | ((fluid_top_low as u64) << 41)
+        | (1u64 << 63)
+}
+
+#[inline]
+fn unpack_greedy_cell(cell: u64) -> (u8, u32, bool, bool) {
+    let col_bits = cell as u32;
+    let tile = ((cell >> 32) & 0xFF) as u8;
+    let is_trans = ((cell >> 40) & 1) != 0;
+    let fluid_top_low = ((cell >> 41) & 1) != 0;
+    (tile, col_bits, is_trans, fluid_top_low)
 }
 
 #[inline]
@@ -944,6 +1320,7 @@ fn push_quad(
     idxs: &mut Vec<u32>,
     pos: [[f32; 3]; 4],
     uvs: [[f32; 2]; 4],
+    tile_f: f32,
     cols: [f32; 4],
     flip: bool,
 ) {
@@ -954,6 +1331,7 @@ fn push_quad(
         verts.push(pos[i][2]);
         verts.push(uvs[i][0]);
         verts.push(uvs[i][1]);
+        verts.push(tile_f);
         verts.push(cols[i]);
     }
     if flip {

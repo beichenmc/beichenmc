@@ -131,6 +131,9 @@ pub struct Level {
     /// computed at). Entries expire after 20 ticks so a mob crowd reuses one
     /// POI scan per section.
     pub home_pois: std::collections::HashMap<(i32, i32, i32), (Vec<BlockPos>, u64)>,
+    /// Paper `chunks.entity-per-chunk-save-limit` map (`short entity id -> cap`,
+    /// `< 0` = unlimited). Populated from the level's knobs at boot.
+    pub entity_save_limits: std::collections::BTreeMap<String, i32>,
 }
 
 /// `ServerLevel`: once `emptyTime` reaches this, the level's entity
@@ -243,6 +246,7 @@ impl Level {
             empty_time: 0,
             raids: None,
             home_pois: std::collections::HashMap::new(),
+            entity_save_limits: std::collections::BTreeMap::new(),
         }
     }
 
@@ -288,6 +292,7 @@ impl Level {
             empty_time: 0,
             raids: None,
             home_pois: std::collections::HashMap::new(),
+            entity_save_limits: std::collections::BTreeMap::new(),
         }
     }
 

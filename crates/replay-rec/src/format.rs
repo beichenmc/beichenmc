@@ -13,8 +13,32 @@ use thiserror::Error;
 
 pub const BCARENA_MAGIC: [u8; 4] = *b"BCAR";
 pub const BCREPLAY_MAGIC: [u8; 4] = *b"BCRP";
-pub const FORMAT_VERSION: u16 = 5;
+pub const FORMAT_VERSION: u16 = 7;
 pub const SECTION_VOXELS: usize = 16 * 16 * 16;
+
+/// Power-of-two bits-per-voxel used by v7+ bit-packed [`ArenaSection`] palette
+/// indices (`0`, `1`, `2`, `4`, `8`, or `16`). Every non-zero width divides 8
+/// (or is 16), so packed byte length is exact: `(SECTION_VOXELS * bits) / 8`.
+#[inline]
+pub const fn arena_bits_per_entry(pal_len: usize) -> u8 {
+    match pal_len {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=16 => 4,
+        17..=256 => 8,
+        _ => 16,
+    }
+}
+/// Survival inventory slot count recorded in v6 replays:
+/// `0..9` = hotbar, `9..36` = main inventory, `36..40` = armor `[helmet, chest, legs, boots]`, `40` = offhand.
+pub const INV_SLOTS: usize = 41;
+
+/// Bit flags carried by each [`ItemMetaEntry`].
+pub mod item_meta_flags {
+    /// Item renders with an enchantment glint shimmer.
+    pub const GLINT: u8 = 1 << 0;
+}
 
 /// Compact dimension identifiers carried by v5 multi-dimension UHC replays.
 pub mod dimension {
@@ -364,15 +388,43 @@ impl ArenaSnapshot {
                 for &st in &sec.palette {
                     w.u16(st);
                 }
-                if sec.palette.len() <= 1 {
-                    // uniform section: 0 index bytes
-                } else if sec.palette.len() <= 256 {
-                    for &idx in &sec.indices {
-                        w.u8(idx as u8);
+                match arena_bits_per_entry(sec.palette.len()) {
+                    0 => {
+                        // uniform section: 0 index bytes
                     }
-                } else {
-                    for &idx in &sec.indices {
-                        w.u16(idx);
+                    1 => {
+                        for chunk in sec.indices.chunks_exact(8) {
+                            let mut byte = 0u8;
+                            for (bit, &idx) in chunk.iter().enumerate() {
+                                byte |= ((idx as u8) & 1) << bit;
+                            }
+                            w.u8(byte);
+                        }
+                    }
+                    2 => {
+                        for chunk in sec.indices.chunks_exact(4) {
+                            let byte = ((chunk[0] as u8) & 3)
+                                | (((chunk[1] as u8) & 3) << 2)
+                                | (((chunk[2] as u8) & 3) << 4)
+                                | (((chunk[3] as u8) & 3) << 6);
+                            w.u8(byte);
+                        }
+                    }
+                    4 => {
+                        for pair in sec.indices.chunks_exact(2) {
+                            let byte = ((pair[0] as u8) & 0x0F) | (((pair[1] as u8) & 0x0F) << 4);
+                            w.u8(byte);
+                        }
+                    }
+                    8 => {
+                        for &idx in &sec.indices {
+                            w.u8(idx as u8);
+                        }
+                    }
+                    _ => {
+                        for &idx in &sec.indices {
+                            w.u16(idx);
+                        }
                     }
                 }
             }
@@ -418,6 +470,51 @@ impl ArenaSnapshot {
                 }
                 let indices = if pal_len <= 1 {
                     Vec::new()
+                } else if ver >= 7 {
+                    match arena_bits_per_entry(pal_len) {
+                        0 => Vec::new(),
+                        1 => {
+                            let slice = r.slice(SECTION_VOXELS / 8)?;
+                            let mut v = Vec::with_capacity(SECTION_VOXELS);
+                            for &byte in slice {
+                                for bit in 0..8 {
+                                    v.push(((byte >> bit) & 1) as u16);
+                                }
+                            }
+                            v
+                        }
+                        2 => {
+                            let slice = r.slice(SECTION_VOXELS / 4)?;
+                            let mut v = Vec::with_capacity(SECTION_VOXELS);
+                            for &byte in slice {
+                                v.push((byte & 3) as u16);
+                                v.push(((byte >> 2) & 3) as u16);
+                                v.push(((byte >> 4) & 3) as u16);
+                                v.push(((byte >> 6) & 3) as u16);
+                            }
+                            v
+                        }
+                        4 => {
+                            let slice = r.slice(SECTION_VOXELS / 2)?;
+                            let mut v = Vec::with_capacity(SECTION_VOXELS);
+                            for &byte in slice {
+                                v.push((byte & 0x0F) as u16);
+                                v.push(((byte >> 4) & 0x0F) as u16);
+                            }
+                            v
+                        }
+                        8 => {
+                            let slice = r.slice(SECTION_VOXELS)?;
+                            slice.iter().map(|&b| b as u16).collect()
+                        }
+                        _ => {
+                            let mut v = Vec::with_capacity(SECTION_VOXELS);
+                            for _ in 0..SECTION_VOXELS {
+                                v.push(r.u16()?);
+                            }
+                            v
+                        }
+                    }
                 } else if pal_len <= 256 {
                     let slice = r.slice(SECTION_VOXELS)?;
                     slice.iter().map(|&b| b as u16).collect()
@@ -495,6 +592,9 @@ pub struct ReplayHeader {
     pub half_size: u16,
     pub arena_sha256: [u8; 32],
     pub roster: Vec<RosterEntry>,
+    /// Raw worldgen seeds for `[Overworld, Nether, End]` persisted in v7+
+    /// (`[0, 0, 0]` when unavailable or decoded from v1..=v6).
+    pub seeds: [i64; 3],
 }
 
 /// One bidirectional block mutation recorded directly from `World::set_block`
@@ -605,6 +705,75 @@ pub enum ReplayEvent {
     },
 }
 
+/// One compact inventory slot snapshot (v6+).
+/// `item_id == 0` represents an empty slot (`count == 0`, `meta_id == 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ItemSlot {
+    /// `mc-data` numeric `Item(u16)` ID (`0` = empty).
+    pub item_id: u16,
+    /// Stack count (`0..=64`).
+    pub count: u8,
+    /// 1-based index into `ReplayFile::item_meta` (`0` = plain unenchanted item).
+    pub meta_id: u16,
+}
+
+impl ItemSlot {
+    pub const EMPTY: Self = Self {
+        item_id: 0,
+        count: 0,
+        meta_id: 0,
+    };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.item_id == 0 || self.count == 0
+    }
+}
+
+/// Deduplicated non-plain item metadata stored once per unique signature in v6+.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ItemMetaEntry {
+    /// Optional custom item display name (e.g. `"Golden Head"`, `"Hyper Apple"`).
+    pub custom_name: String,
+    /// Compact enchantments / potion summary (e.g. `"Sharpness III, Unbreaking II"`).
+    pub detail: String,
+    /// Bit flags ([`item_meta_flags`]).
+    pub flags: u8,
+}
+
+/// Bidirectional inventory slot mutation (v6+) enabling O(1) forward AND reverse
+/// timeline scrubbing across all 41 survival slots per player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvDelta {
+    pub tick: u32,
+    pub player_slot: u16,
+    /// `0..=8` hotbar, `9..=35` main inventory, `36..=39` armor `[H, C, L, B]`, `40` offhand.
+    pub inv_slot: u8,
+    pub old_item: ItemSlot,
+    pub new_item: ItemSlot,
+}
+
+/// Per-player compact HUD state tracked via bidirectional [`HudDelta`]s in v6+.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HudState {
+    /// Selected hotbar index (`0..=8`).
+    pub selected_hotbar: u8,
+    /// Hunger / food level (`0..=20`).
+    pub food: u8,
+    /// Experience level (`0..=65535`).
+    pub xp_level: u16,
+}
+
+/// Bidirectional HUD state change (v6+) emitted only when hotbar selection,
+/// food level, or XP level actually changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudDelta {
+    pub tick: u32,
+    pub player_slot: u16,
+    pub old: HudState,
+    pub new: HudState,
+}
+
 /// Complete match/run replay file (`.bcreplay`). May embed the [`ArenaSnapshot`]
 /// directly for self-contained local playback, or leave `embedded_arena: None`
 /// and reference a deduplicated `.bcarena` blob via `header.arena_sha256`.
@@ -619,6 +788,12 @@ pub struct ReplayFile {
     pub markers: Vec<ReplayMarker>,
     pub meta_json: String,
     pub embedded_arena: Option<ArenaSnapshot>,
+    /// Deduplicated item metadata table referenced 1-based by `ItemSlot::meta_id` (v6+).
+    pub item_meta: Vec<ItemMetaEntry>,
+    /// Bidirectional per-player 41-slot inventory deltas (v6+).
+    pub inv_deltas: Vec<InvDelta>,
+    /// Bidirectional per-player hotbar-slot / hunger / XP deltas (v6+).
+    pub hud_deltas: Vec<HudDelta>,
 }
 
 impl ReplayFile {
@@ -942,6 +1117,48 @@ impl ReplayFile {
                 w.bytes(&raw);
             }
             None => w.u8(0),
+        }
+
+        // v6: Deduplicated item metadata table
+        w.u32(self.item_meta.len() as u32);
+        for meta in &self.item_meta {
+            w.str(&meta.custom_name);
+            w.str(&meta.detail);
+            w.u8(meta.flags);
+        }
+
+        // v6: Bidirectional 41-slot inventory deltas
+        w.u32(self.inv_deltas.len() as u32);
+        prev_tick = 0;
+        for d in &self.inv_deltas {
+            let dt = d.tick.saturating_sub(prev_tick);
+            prev_tick = d.tick;
+            w.varu32(dt);
+            w.varu32(d.player_slot as u32);
+            w.u8(d.inv_slot);
+            write_item_slot(&mut w, d.old_item);
+            write_item_slot(&mut w, d.new_item);
+        }
+
+        // v6: Bidirectional per-player HUD deltas (selected hotbar, food, xp_level)
+        w.u32(self.hud_deltas.len() as u32);
+        prev_tick = 0;
+        for h in &self.hud_deltas {
+            let dt = h.tick.saturating_sub(prev_tick);
+            prev_tick = h.tick;
+            w.varu32(dt);
+            w.varu32(h.player_slot as u32);
+            w.u8(h.old.selected_hotbar);
+            w.u8(h.old.food);
+            w.varu32(h.old.xp_level as u32);
+            w.u8(h.new.selected_hotbar);
+            w.u8(h.new.food);
+            w.varu32(h.new.xp_level as u32);
+        }
+
+        // v7: Worldgen seeds [Overworld, Nether, End]
+        for &seed in &self.header.seeds {
+            w.i64(seed);
         }
 
         w.into_inner()
@@ -1280,6 +1497,73 @@ impl ReplayFile {
             None
         };
 
+        let (item_meta, inv_deltas, hud_deltas) = if ver >= 6 {
+            let meta_count = (r.u32()? as usize).min(65_535);
+            let mut out_meta = Vec::with_capacity(meta_count);
+            for _ in 0..meta_count {
+                let custom_name = r.str()?;
+                let detail = r.str()?;
+                let flags = r.u8()?;
+                out_meta.push(ItemMetaEntry {
+                    custom_name,
+                    detail,
+                    flags,
+                });
+            }
+
+            let inv_len = r.u32()? as usize;
+            let mut out_inv = Vec::with_capacity(inv_len.min(524_288));
+            tick = 0;
+            for _ in 0..inv_len {
+                tick = tick.saturating_add(r.varu32()?);
+                let player_slot = r.varu32()? as u16;
+                let inv_slot = r.u8()?;
+                let old_item = read_item_slot(&mut r)?;
+                let new_item = read_item_slot(&mut r)?;
+                out_inv.push(InvDelta {
+                    tick,
+                    player_slot,
+                    inv_slot,
+                    old_item,
+                    new_item,
+                });
+            }
+
+            let hud_len = r.u32()? as usize;
+            let mut out_hud = Vec::with_capacity(hud_len.min(262_144));
+            tick = 0;
+            for _ in 0..hud_len {
+                tick = tick.saturating_add(r.varu32()?);
+                let player_slot = r.varu32()? as u16;
+                let old = HudState {
+                    selected_hotbar: r.u8()?,
+                    food: r.u8()?,
+                    xp_level: r.varu32()? as u16,
+                };
+                let new = HudState {
+                    selected_hotbar: r.u8()?,
+                    food: r.u8()?,
+                    xp_level: r.varu32()? as u16,
+                };
+                out_hud.push(HudDelta {
+                    tick,
+                    player_slot,
+                    old,
+                    new,
+                });
+            }
+            (out_meta, out_inv, out_hud)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        // v7: Worldgen seeds [Overworld, Nether, End]
+        let seeds = if ver >= 7 {
+            [r.i64()?, r.i64()?, r.i64()?]
+        } else {
+            [0i64; 3]
+        };
+
         Ok(Self {
             header: ReplayHeader {
                 mc_data_version,
@@ -1292,6 +1576,7 @@ impl ReplayFile {
                 half_size,
                 arena_sha256,
                 roster,
+                seeds,
             },
             deltas,
             poses,
@@ -1301,6 +1586,9 @@ impl ReplayFile {
             markers,
             meta_json,
             embedded_arena,
+            item_meta,
+            inv_deltas,
+            hud_deltas,
         })
     }
 
@@ -1317,14 +1605,38 @@ impl ReplayFile {
     }
 }
 
+fn write_item_slot(w: &mut Writer, slot: ItemSlot) {
+    if slot.is_empty() {
+        w.varu32(0);
+    } else {
+        w.varu32(slot.item_id as u32);
+        w.u8(slot.count);
+        w.varu32(slot.meta_id as u32);
+    }
+}
+
+fn read_item_slot(r: &mut Reader<'_>) -> Result<ItemSlot, ReplayError> {
+    let item_id = r.varu32()? as u16;
+    if item_id == 0 {
+        return Ok(ItemSlot::EMPTY);
+    }
+    let count = r.u8()?;
+    let meta_id = r.varu32()? as u16;
+    Ok(ItemSlot {
+        item_id,
+        count,
+        meta_id,
+    })
+}
+
 fn gzip_compress(raw: &[u8]) -> Result<Vec<u8>, ReplayError> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::fast());
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::new(6));
     enc.write_all(raw)?;
     Ok(enc.finish()?)
 }
 
-/// Hard upper bound on decompressed `.bcreplay` payload bytes (64 MiB) to prevent gzip OOM bombs.
-const MAX_REPLAY_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard upper bound on decompressed `.bcreplay` / `.bcarena` payload bytes (128 MiB) to prevent gzip OOM bombs.
+const MAX_REPLAY_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 
 fn gzip_decompress(bytes: &[u8]) -> Result<Vec<u8>, ReplayError> {
     let mut dec = GzDecoder::new(bytes).take(MAX_REPLAY_DECOMPRESSED_BYTES + 1);
@@ -1374,6 +1686,9 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
@@ -1448,6 +1763,9 @@ impl<'a> Reader<'a> {
     }
     fn u64(&mut self) -> Result<u64, ReplayError> {
         Ok(u64::from_le_bytes(self.fixed::<8>()?))
+    }
+    fn i64(&mut self) -> Result<i64, ReplayError> {
+        Ok(i64::from_le_bytes(self.fixed::<8>()?))
     }
     fn f32(&mut self) -> Result<f32, ReplayError> {
         Ok(f32::from_le_bytes(self.fixed::<4>()?))

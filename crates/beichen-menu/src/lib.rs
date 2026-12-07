@@ -206,6 +206,9 @@ pub fn repair_cost(stack: &ItemStack) -> i32 {
 /// `enchantable` component value (patch or item default). The component is `Enchantable(i32)`
 /// not a bare `Int`: reading it as one made every patched item unenchantable.
 pub fn enchantable(stack: &ItemStack) -> Option<i32> {
+    if stack.patch.removed().contains(&comp::ENCHANTABLE) {
+        return None;
+    }
     match patched_id(stack, comp::ENCHANTABLE) {
         Some(DataComponent::Enchantable(v)) => Some(*v),
         None => defaults::enchantable(stack.item),
@@ -217,6 +220,9 @@ pub fn enchantable(stack: &ItemStack) -> Option<i32> {
 /// present and the `enchantments` map empty.
 pub fn is_enchantable(stack: &ItemStack) -> bool {
     if enchantable(stack).is_none() {
+        return false;
+    }
+    if stack.patch.removed().contains(&comp::ENCHANTMENTS) {
         return false;
     }
     match patched_id(stack, comp::ENCHANTMENTS) {

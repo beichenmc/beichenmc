@@ -157,6 +157,9 @@ pub struct Config {
     pub telemetry: TelemetryServerConfig,
     /// `[replay]` — native 3D replay recording & optional remote upload settings.
     pub replay: ReplayServerConfig,
+    /// `[update_check]` — non-blocking version check for BeichenMC and loaded WASM plugins.
+    #[serde(default)]
+    pub update_check: UpdateCheckConfig,
     /// Top-level keys this build does not read: the tables of plugin sections
     /// that moved into their guest's directory (`[vanish]`, `[chat]`) and any
     /// unknown key. Captured so [`Config::unknown_key_warnings`] can name each
@@ -214,7 +217,29 @@ impl Default for Config {
             anticheat: AnticheatServerConfig::default(),
             telemetry: TelemetryServerConfig::default(),
             replay: ReplayServerConfig::default(),
+            update_check: UpdateCheckConfig::default(),
             unknown_keys: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[update_check]` section of `server.toml`.
+/// Checks a single public JSON manifest on boot and periodically on a background
+/// thread; logs available updates to console and notifies OP players on join.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UpdateCheckConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub interval_secs: u64,
+}
+
+impl Default for UpdateCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            url: "https://beichen.uhce.top/versions.json".into(),
+            interval_secs: 21_600,
         }
     }
 }

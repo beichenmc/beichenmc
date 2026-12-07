@@ -266,10 +266,13 @@ pub struct RuntimeServices {
     pub game: GameSlot,
     pub listen_mask: EventMask,
     pub plugin_commands: Vec<String>,
+    /// Bukkit/Paper `commands.yml` aliases: lowercase alias name → target templates.
+    pub command_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub plugin_guis: GuiState,
     pub plugin_prewarm: Option<std::thread::JoinHandle<()>>,
     pub schematic_baker: SchematicBaker,
     pub db: DbSlot,
+    pub updates: crate::update_check::UpdateState,
 }
 
 /// Concrete server state aggregating all five disjoint domains.

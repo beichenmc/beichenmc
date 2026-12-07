@@ -2762,6 +2762,11 @@ impl FakeClient {
         self.barrier(srv);
     }
 
+    /// Returns true if a non-inventory container screen (`OpenScreen`) is currently open.
+    pub fn has_open_menu(&self) -> bool {
+        self.open_id != 0
+    }
+
     /// PICKUP inside the open menu (`clickRaw` on `open_id` slots — anvil
     /// inputs are menu slots 0/1, the result is slot 2).
     pub fn click_open(&mut self, srv: &mut TestServer, slot: i16) {

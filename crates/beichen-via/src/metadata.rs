@@ -871,7 +871,15 @@ fn translate_serializer_value(
         | Serializer::Direction
         | Serializer::OptionalUnsignedInt
         | Serializer::Pose
-        | Serializer::CatVariant
+        | Serializer::SnifferState
+        | Serializer::ArmadilloState
+        | Serializer::CopperGolemState
+        | Serializer::WeatheringCopperGolemState
+        | Serializer::HumanoidArm
+        | Serializer::DyeColor => {
+            write_varint(out, read_varint(r)?);
+        }
+        Serializer::CatVariant
         | Serializer::CatSoundVariant
         | Serializer::CowVariant
         | Serializer::CowSoundVariant
@@ -881,14 +889,24 @@ fn translate_serializer_value(
         | Serializer::PigSoundVariant
         | Serializer::ChickenVariant
         | Serializer::ChickenSoundVariant
-        | Serializer::ZombieNautilusVariant
-        | Serializer::SnifferState
-        | Serializer::ArmadilloState
-        | Serializer::CopperGolemState
-        | Serializer::WeatheringCopperGolemState
-        | Serializer::HumanoidArm
-        | Serializer::DyeColor => {
-            write_varint(out, read_varint(r)?);
+        | Serializer::ZombieNautilusVariant => {
+            let id = read_varint(r)?;
+            let reg_name = match ser {
+                Serializer::CatVariant => "minecraft:cat_variant",
+                Serializer::CatSoundVariant => "minecraft:cat_sound_variant",
+                Serializer::CowVariant => "minecraft:cow_variant",
+                Serializer::CowSoundVariant => "minecraft:cow_sound_variant",
+                Serializer::WolfSoundVariant => "minecraft:wolf_sound_variant",
+                Serializer::FrogVariant => "minecraft:frog_variant",
+                Serializer::PigVariant => "minecraft:pig_variant",
+                Serializer::PigSoundVariant => "minecraft:pig_sound_variant",
+                Serializer::ChickenVariant => "minecraft:chicken_variant",
+                Serializer::ChickenSoundVariant => "minecraft:chicken_sound_variant",
+                Serializer::ZombieNautilusVariant => "minecraft:zombie_nautilus_variant",
+                _ => unreachable!(),
+            };
+            let mapped = cfg.map_or(id, |c| c.map_dynamic(reg_name, id));
+            write_varint(out, mapped);
         }
         Serializer::WolfVariant => {
             let src_holder = src <= ProtocolVersion::V1_21_4;
@@ -904,21 +922,25 @@ fn translate_serializer_value(
                     write_varint(out, if dst_holder { 1 } else { 0 });
                 } else if h < 0 {
                     return Err(DecodeError::InvalidLength { len: h, max: i32::MAX });
-                } else if dst_holder {
-                    write_varint(out, h);
                 } else {
-                    write_varint(out, h - 1);
+                    let mapped = cfg.map_or(h - 1, |c| c.map_dynamic("minecraft:wolf_variant", h - 1));
+                    if dst_holder {
+                        write_varint(out, mapped.saturating_add(1).max(1));
+                    } else {
+                        write_varint(out, mapped);
+                    }
                 }
             } else {
                 let id = read_varint(r)?;
+                let mapped = cfg.map_or(id, |c| c.map_dynamic("minecraft:wolf_variant", id));
                 if dst_holder {
-                    let wire = id
+                    let wire = mapped
                         .checked_add(1)
                         .filter(|&v| v > 0)
-                        .ok_or(DecodeError::InvalidLength { len: id, max: i32::MAX - 1 })?;
+                        .ok_or(DecodeError::InvalidLength { len: mapped, max: i32::MAX - 1 })?;
                     write_varint(out, wire);
                 } else {
-                    write_varint(out, id);
+                    write_varint(out, mapped);
                 }
             }
         }
@@ -990,7 +1012,8 @@ fn translate_serializer_value(
             } else if src_holder && !dst_holder {
                 let h = read_varint(r)?;
                 if h == 0 {
-                    let _ = read_bytes(r, 8)?;
+                    let _width = read_varint(r)?;
+                    let _height = read_varint(r)?;
                     let _ = read_str(r)?;
                     if src >= ProtocolVersion::V1_21_2 {
                         let mut sink = Vec::new();
@@ -1003,10 +1026,16 @@ fn translate_serializer_value(
                 }
             } else {
                 let h = read_varint(r)?;
-                write_varint(out, h);
+                let mapped_h = if h > 0 {
+                    cfg.map_or(h, |c| c.map_dynamic("minecraft:painting_variant", h - 1) + 1)
+                } else {
+                    0
+                };
+                write_varint(out, mapped_h);
                 if h == 0 {
-                    copy_bytes(r, out, 8)?;
-                    copy_str(r, out)?;
+                    write_varint(out, read_varint(r)?); // width
+                    write_varint(out, read_varint(r)?); // height
+                    copy_str(r, out)?; // asset_id
                     let mut title_buf = Vec::new();
                     let mut author_buf = Vec::new();
                     if src >= ProtocolVersion::V1_21_2 {
@@ -1049,6 +1078,8 @@ fn is_living_entity(et_short: &str) -> bool {
             | "ender_pearl"
             | "eye_of_ender"
             | "potion"
+            | "splash_potion"
+            | "lingering_potion"
             | "experience_bottle"
             | "fireball"
             | "small_fireball"
@@ -1056,6 +1087,8 @@ fn is_living_entity(et_short: &str) -> bool {
             | "wither_skull"
             | "shulker_bullet"
             | "llama_spit"
+            | "wind_charge"
+            | "breeze_wind_charge"
             | "firework_rocket"
             | "tnt"
             | "falling_block"
@@ -1063,17 +1096,41 @@ fn is_living_entity(et_short: &str) -> bool {
             | "glow_item_frame"
             | "painting"
             | "leash_knot"
+            | "cushion"
             | "end_crystal"
             | "evoker_fangs"
             | "fishing_bobber"
             | "lightning_bolt"
             | "marker"
             | "interaction"
+            | "ominous_item_spawner"
             | "block_display"
             | "item_display"
             | "text_display"
             | "boat"
             | "chest_boat"
+            | "oak_boat"
+            | "spruce_boat"
+            | "birch_boat"
+            | "jungle_boat"
+            | "acacia_boat"
+            | "cherry_boat"
+            | "dark_oak_boat"
+            | "pale_oak_boat"
+            | "mangrove_boat"
+            | "poplar_boat"
+            | "bamboo_raft"
+            | "oak_chest_boat"
+            | "spruce_chest_boat"
+            | "birch_chest_boat"
+            | "jungle_chest_boat"
+            | "acacia_chest_boat"
+            | "cherry_chest_boat"
+            | "dark_oak_chest_boat"
+            | "pale_oak_chest_boat"
+            | "mangrove_chest_boat"
+            | "poplar_chest_boat"
+            | "bamboo_chest_raft"
             | "minecart"
             | "chest_minecart"
             | "command_block_minecart"

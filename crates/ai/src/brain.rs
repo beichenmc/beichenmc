@@ -557,6 +557,11 @@ pub trait Sensor: Send + Sync {
         20
     }
 
+    /// Lowercase Paper `tick-rates.sensor.<mob>.<sensor>` key, if configurable.
+    fn paper_sensor_name(&self) -> Option<&'static str> {
+        None
+    }
+
     fn tick(
         &mut self,
         brain: &mut Brain,
@@ -567,7 +572,14 @@ pub trait Sensor: Send + Sync {
     ) {
         *time_to_tick -= 1;
         if *time_to_tick <= 0 {
-            *time_to_tick = self.scan_rate();
+            let rate = self
+                .paper_sensor_name()
+                .and_then(|name| {
+                    let mob_type = mc_data::entity::EntityType(mob.type_id).name();
+                    world.paper_sensor_rate(mob_type, name)
+                })
+                .unwrap_or_else(|| self.scan_rate());
+            *time_to_tick = rate.max(1);
             self.do_tick(brain, mob, world, rng);
         }
     }

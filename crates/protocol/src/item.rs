@@ -323,10 +323,18 @@ impl DataComponentPatch {
         self.put(id, value);
     }
     /// Mark a component removed by registry id (`mc_data::components::*`). Same effect as
-    /// [`remove_named`](Self::remove_named) for that component.
+    /// [`remove_named`](Self::remove_named) for that component: records a `!component` removal
+    /// marker in [`removed`](Self::removed). Use [`clear`](Self::clear) instead to drop a patch
+    /// override and revert to the item's prototype default.
     pub fn remove(&mut self, id: i32) {
         self.drop_opaque_id(id);
         self.take(id);
+    }
+    /// Drop any patch override (added, removed, or opaque) for `id`, reverting to the item's
+    /// prototype default without recording a `!component` removal marker.
+    pub fn clear(&mut self, id: i32) {
+        self.drop_opaque_id(id);
+        self.forget(id);
     }
     /// Insert or replace an added component by name.
     pub fn set_named(&mut self, name: &str, value: DataComponent) -> bool {
@@ -345,7 +353,8 @@ impl DataComponentPatch {
             None => self.added_mut().push((id, value)),
         }
     }
-    /// Mark a named component removed.
+    /// Mark a named component removed (`!component`). Use [`clear_named`](Self::clear_named) to
+    /// drop a patch override and revert to the item's prototype default.
     pub fn remove_named(&mut self, name: &str) -> bool {
         let Some(id) = component_id(name) else {
             return false;
@@ -353,6 +362,27 @@ impl DataComponentPatch {
         self.drop_opaque_named(name);
         self.take(id);
         true
+    }
+    /// Drop any patch override (added, removed, or opaque) for a named component, reverting to the
+    /// item's prototype default. Returns `false` if `name` is unknown.
+    pub fn clear_named(&mut self, name: &str) -> bool {
+        let Some(id) = component_id(name) else {
+            return false;
+        };
+        self.drop_opaque_named(name);
+        self.forget(id);
+        true
+    }
+    /// The override drop behind [`clear`](Self::clear) and [`clear_named`](Self::clear_named), after opaque cleanup.
+    fn forget(&mut self, id: i32) {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        inner.added.retain(|(i, _)| *i != id);
+        inner.removed.retain(|i| *i != id);
+        if inner.added.is_empty() && inner.removed.is_empty() && inner.opaque.is_empty() {
+            self.inner = None;
+        }
     }
     /// The removal behind [`remove`](Self::remove) and [`remove_named`](Self::remove_named), after opaque cleanup.
     fn take(&mut self, id: i32) {
@@ -5350,10 +5380,38 @@ mod component_const_tests {
         assert!(p.get_named("not_a_component").is_none());
         assert!(!p.set_named("not_a_component", DataComponent::Int(1)));
         assert!(!p.remove_named("not_a_component"));
+        assert!(!p.clear_named("not_a_component"));
         assert!(p.is_empty());
         p.set(comp::DAMAGE, DataComponent::Int(1));
         assert!(p.get_named("not_a_component").is_none());
         assert_eq!(p.get_named("minecraft:damage"), Some(&DataComponent::Int(1)));
+    }
+
+    /// `clear(id)` / `clear_named(name)` drops added, removed, and opaque entries without adding a
+    /// removal tombstone, reverting the component to the item's prototype default.
+    #[test]
+    fn clear_drops_override_without_recording_removal() {
+        for (name, id) in [
+            ("damage", comp::DAMAGE),
+            ("repair_cost", comp::REPAIR_COST),
+            ("unbreakable", comp::UNBREAKABLE),
+            ("enchantments", comp::ENCHANTMENTS),
+        ] {
+            for start in [DataComponentPatch::default(), sample()] {
+                let mut by_name = start.clone();
+                let mut by_id = start.clone();
+                assert!(by_name.clear_named(name));
+                by_id.clear(id);
+                assert_eq!(by_name, by_id, "{name}");
+                assert!(by_id.get(id).is_none(), "{name} cleared from added");
+                assert!(!by_id.removed().contains(&id), "{name} not added to removed");
+            }
+        }
+        let mut p = DataComponentPatch::default();
+        p.set(comp::ENCHANTMENTS, DataComponent::Enchantments(vec![(33, 1)]));
+        p.clear(comp::ENCHANTMENTS);
+        assert!(p.is_empty(), "clearing the sole entry leaves an empty patch");
+        assert!(p.removed().is_empty());
     }
 
     #[test]

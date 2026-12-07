@@ -16,7 +16,7 @@ use crate::{
     clear_cmds, clone_cmds, compute_cmds, data_cmds, datapack_cmds, dialog_cmds, enchant_cmds,
     entity_cmds, entity_motion_cmds, experience_cmds, fetchprofile_cmds, fillbiome_cmds,
     functions, help_cmd, item_cmds, lang_msg, locate_cmds, loot_cmds, message_cmds, misc_cmds,
-    particle_cmds, place_cmds, player_cmds, posteffect_cmds, pregen_cmds, profiler_cmds,
+    particle_cmds, place_cmds, player_cmds, plugin_cmds, posteffect_cmds, pregen_cmds, profiler_cmds,
     raid_cmds, random_cmds, recipe_cmds, scoreboard_cmds, seed_cmds, selectors, sound_cmds,
     spawn_cmds, spread_cmds, stopwatch_cmds, tag_cmds, team_cmds, tellraw_cmds, tick_cmds,
     title_cmds, transfer_cmds, waypoint_cmds, world_cmds, worldborder_cmds,
@@ -660,6 +660,8 @@ impl Dispatcher {
         profiler_cmds::register(self);
         // `/anticheat` — native anticheat status/log/mode control (`crate::anticheat_bridge`).
         anticheat_cmds::register(self);
+        // `/plugin` — runtime WASM plugin list/load/reload/unload control.
+        plugin_cmds::register(self);
     }
 }
 

@@ -64,8 +64,8 @@ pub(crate) use teleport::{
 // Flat re-exports of every registrar module so `beichen_server::command::*`
 // stays 100% source-compatible with the pre-extraction layout.
 pub use registrars::admin::{
-    access_cmds, admin_cmds, anticheat_cmds, help_cmd, profiler_cmds, response, suggest, tick_cmds,
-    viewer_hide,
+    access_cmds, admin_cmds, anticheat_cmds, help_cmd, plugin_cmds, profiler_cmds, response,
+    suggest, tick_cmds, viewer_hide,
 };
 pub use registrars::datapack::{datapack_cmds, enchantment_packs, functions, random_cmds};
 pub use registrars::entity::{

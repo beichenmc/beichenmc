@@ -24,6 +24,8 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:udp@0.1.0` | `crates/plugin-host/wit-udp/` | `[egress] allow-udp-bind = [...]` | Bounded off-tick UDP datagram sockets (refused by default). |
 | `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
 | `beichenmc:tick-batch@0.1.0` | `crates/plugin-host/wit-tick-batch/` | none | Optional batched per-tick player/world snapshot callback to collapse high-frequency per-player crossings into one WASM call per tick. |
+| `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
+| `beichenmc:item-meta@0.1.0` | `crates/plugin-host/wit-item-meta/` | none | Optional host import for reading item-stack display metadata (`item-meta.get-item-name`) without loading `mc-data` in guest WASM. |
 
 ## Type Conventions
 
@@ -530,6 +532,20 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | `world-nbt.ack-block-changes(player: string, sequence: s32)` | Send a block-change sequence acknowledgment to `player`. |
 | `world-nbt.set-movement-bypass(player: string, bypass: bool)` | Temporarily enable or disable server movement validation for `player`. |
 
+#### `beichenmc:block-physics@0.1.0`
+
+| Export | Description |
+|---|---|
+| `block-physics.on-block-piston(%world: string, piston: block-pos, direction: u8, extending: bool, moved-from: list<block-pos>, moved-to: list<block-pos>, destroyed: list<block-pos>) -> bool` | Synchronous piston extend/retract veto hook. Return `true` to cancel the piston move. |
+| `block-physics.on-block-from-to(%world: string, from-pos: block-pos, to-pos: block-pos, fluid: string) -> bool` | Synchronous fluid flow (`minecraft:water`, `minecraft:lava`) veto hook. Return `true` to cancel the flow. |
+| `block-physics.on-block-spread(%world: string, source: block-pos, target: block-pos, block: string) -> bool` | Synchronous fire spread / burnout / lava ignition veto hook. Return `true` to cancel the spread. |
+
+#### `beichenmc:item-meta@0.1.0`
+
+| Function | Description |
+|---|---|
+| `item-meta.get-item-name(stack: list<u8>) -> option<string>` | Read the `custom_name` JSON text component of a protocol-encoded `item-stack`, or `none` if unset. |
+
 ## WIT type index
 
 Every record, enum, variant, flags, resource, and type alias across `beichenmc:plugin@0.14.0` and the optional extension packages. Event payload records (`<case>-event`) are documented in the [Events](#events) table below. `crates/plugin-host/tests/wit_surface.rs` verifies this index stays in exact sync with the `.wit` definitions.
@@ -668,6 +684,7 @@ Every record, enum, variant, flags, resource, and type alias across `beichenmc:p
 | `udp` | `datagram` | record | `peer`, `data` |
 | `world-nbt` | `block-pos` | record | `x`, `y`, `z` |
 | `world-nbt` | `entity-nbt-info` | record | `uuid`, `kind`, `x`, `y`, `z`, `nbt` |
+| `block-physics` | `block-pos` | record | `x`, `y`, `z` |
 
 ## Events
 

@@ -1027,8 +1027,14 @@ fn layer5_play_s2c_and_c2s_packet_translations_all_15_versions() {
     56i8.encode(&mut ae); // head_yaw
     write_varint(&mut ae, 0); // data
     let ap_out = s763.translate_clientbound(Phase::Play, ae_263, &ae).unwrap();
-    assert_eq!(ap_out.len(), 1);
+    assert_eq!(ap_out.len(), 2, "AddEntity(player) with non-zero head_yaw emits AddPlayer + RotateHead for 1.20.1");
     assert_eq!(ap_out[0].0, maps.play_s2c(ProtocolVersion::V1_20, PlayClientbound::AddPlayer).unwrap());
+    assert_eq!(ap_out[1].0, maps.play_s2c(ProtocolVersion::V1_20, PlayClientbound::RotateHead).unwrap());
+    {
+        let mut rh_r = ap_out[1].1.as_slice();
+        assert_eq!(read_varint(&mut rh_r).unwrap(), 55);
+        assert_eq!(read_i8(&mut rh_r).unwrap(), 56);
+    }
     let mut up = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V1_20);
     let ae_back = up.translate_clientbound(Phase::Play, ap_out[0].0, &ap_out[0].1).unwrap();
     assert_eq!(ae_back[0].0, ae_263);

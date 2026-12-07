@@ -1232,6 +1232,26 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     }
 
+    // `LivingEntity.aiStep`'s `isImmobile()` (`isDeadOrDying()`): a dying mob
+    // keeps ticking its death animation and passive `travel` (gravity /
+    // knockback), but zeroes AI steering and skips `burnUndead` + `serverAiStep`
+    // so it can never swing, shoot, or steer during its 20-tick death animation.
+    let dying = server
+        .entity_of(eid)
+        .is_some_and(|e| matches!(&e.data, EntData::Mob(m) if m.living.is_dead_or_dying()));
+    if dying {
+        if let Some(e) = server.entity_of_mut(eid)
+            && let EntData::Mob(mob) = &mut e.data
+        {
+            mob.ai.state.zza = 0.0;
+            mob.ai.state.xxa = 0.0;
+            mob.ai.state.jumping = false;
+            mob.ai.state.target = None;
+        }
+        refresh_fluid_state(server, eid);
+        return;
+    }
+
     // `Mob.aiStep`'s `burnUndead` (`Mob`) precedes the
     // goal tick; a mob that dies to fire later in the tick is removed by
     // `tickDeath`, so only the removal check is needed here.
@@ -1346,6 +1366,8 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
         let gamerules = &core.gamerules;
         let config = &core.config;
         let tick_count = &core.tick_count;
+        let level_knobs = beichen_state::level::knobs_of_level(&core.level_knobs, &core.knobs, level_id);
+        let server_lagging = core.stats.tps < 19.0;
         let Level {
             world,
             entities,
@@ -1482,6 +1504,8 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
             display_offers,
             dimension: &*dimension,
             raining: rain,
+            knobs: level_knobs,
+            server_lagging,
         };
 
         // `Mob.serverAiStep` (`Mob`).
@@ -1817,6 +1841,8 @@ pub(crate) fn selector_step(server: &mut beichen_state::ServerState, eid: i32, p
         let gamerules = &core.gamerules;
         let config = &core.config;
         let tick_count = &core.tick_count;
+        let level_knobs = beichen_state::level::knobs_of_level(&core.level_knobs, &core.knobs, level_id);
+        let server_lagging = core.stats.tps < 19.0;
         let Level {
             world,
             entities,
@@ -1936,6 +1962,8 @@ pub(crate) fn selector_step(server: &mut beichen_state::ServerState, eid: i32, p
             display_offers,
             dimension: &*dimension,
             raining: rain,
+            knobs: level_knobs,
+            server_lagging,
         };
         // Only the selectors whose own cadence fired run a full tick.
         {

@@ -181,13 +181,57 @@ impl Level {
         }) {
             return false;
         }
-        let mut tags: Vec<Compound> = self.persistence.raw.remove(&pos).unwrap_or_default();
-        let live = self
-            .entities
-            .iter()
-            .filter(|e| !e.removed && chunk_of(e.feet_pos()) == pos && is_root(&self.entities, e));
-        for e in live {
-            tags.push(entity_tree_to_nbt(e, &|id| self.entities.get(id)));
+        let mut raw_tags: Vec<Compound> = self.persistence.raw.remove(&pos).unwrap_or_default();
+        let has_limits = self.entity_save_limits.values().any(|&v| v >= 0);
+        let mut type_counts: std::collections::HashMap<&str, usize> =
+            if has_limits { std::collections::HashMap::new() } else { std::collections::HashMap::new() };
+        let mut tags: Vec<Compound> = Vec::with_capacity(raw_tags.len());
+        if has_limits {
+            let mut raw_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for tag in raw_tags.drain(..) {
+                let short = tag
+                    .get_str("id")
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string());
+                if let Some(ref key) = short {
+                    if let Some(&cap) = self.entity_save_limits.get(key) {
+                        if cap >= 0 {
+                            let c = raw_counts.entry(key.clone()).or_insert(0);
+                            if *c >= cap as usize {
+                                continue;
+                            }
+                            *c += 1;
+                        }
+                    }
+                }
+                tags.push(tag);
+            }
+            let live = self
+                .entities
+                .iter()
+                .filter(|e| !e.removed && chunk_of(e.feet_pos()) == pos && is_root(&self.entities, e));
+            for e in live {
+                let short = e.kind.type_name().strip_prefix("minecraft:").unwrap_or(e.kind.type_name());
+                if let Some(&cap) = self.entity_save_limits.get(short) {
+                    if cap >= 0 {
+                        let already = raw_counts.get(short).copied().unwrap_or(0);
+                        let c = type_counts.entry(short).or_insert(already);
+                        if *c >= cap as usize {
+                            continue;
+                        }
+                        *c += 1;
+                    }
+                }
+                tags.push(entity_tree_to_nbt(e, &|id| self.entities.get(id)));
+            }
+        } else {
+            tags = raw_tags;
+            let live = self
+                .entities
+                .iter()
+                .filter(|e| !e.removed && chunk_of(e.feet_pos()) == pos && is_root(&self.entities, e));
+            for e in live {
+                tags.push(entity_tree_to_nbt(e, &|id| self.entities.get(id)));
+            }
         }
         // The live list is collected BEFORE the load status is consulted, and
         // an empty list returns true here. Only a chunk with

@@ -20,7 +20,7 @@
 #   PGO_PROFDATA       : Reuse an existing merged .profdata file instead of retraining
 #   BUILD_PREGEN       : 1 to also build `beichen-pregen-<tier>` (default: 0)
 #   PROFILE            : Cargo profile (default: dist)
-#   FEATURES           : Cargo features for beichen-server (default: wasm-plugins,tls,mimalloc)
+#   FEATURES           : Cargo features for beichen-server (default: wasm-plugins,tls,mimalloc,signal-profiler,vanilla-aot)
 #   NO_DEFAULT_FEATURES: 1 to pass --no-default-features (default: 1, runtime-only .cwasm without Cranelift)
 #   JOBS               : Cargo -j parallelism (default: 10)
 #   AARCH64_TARGET_CPU : Target CPU for aarch64 tier (default: neoverse-n1)
@@ -47,7 +47,7 @@ PGO="${PGO:-1}"
 PGO_PROFDATA="${PGO_PROFDATA:-}"
 BUILD_PREGEN="${BUILD_PREGEN:-0}"
 PROFILE="${PROFILE:-dist}"
-FEATURES="${FEATURES:-wasm-plugins,tls,mimalloc}"
+FEATURES="${FEATURES:-wasm-plugins,tls,mimalloc,signal-profiler,vanilla-aot}"
 NO_DEFAULT_FEATURES="${NO_DEFAULT_FEATURES:-1}"
 JOBS="${JOBS:-10}"
 

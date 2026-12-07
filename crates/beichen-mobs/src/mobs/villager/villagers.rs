@@ -786,7 +786,12 @@ fn acquire_potential_job_site(server: &mut beichen_state::ServerState, eid: i32)
         return;
     }
     // `nextScheduledStart = timestamp + 20 + random.nextInt(20)`.
-    let interval = server.core().knobs.beichen.villagers.job_site_scan_interval_ticks;
+    let paper_acquire = server
+        .level_knobs(level)
+        .paper_world
+        .tick_rates
+        .behavior_rate("villager", "acquirepoi");
+    let interval = paper_acquire.unwrap_or(server.core().knobs.beichen.villagers.job_site_scan_interval_ticks);
     let jitter = server.core().knobs.beichen.villagers.job_site_scan_jitter_ticks;
     let delay = if jitter == 0 {
         0
@@ -1953,8 +1958,15 @@ fn acquire_home(
     if snap.home.is_some() || game_time < snap.next_home_scan {
         return;
     }
-    // `AcquirePoi` reschedules `20 + r(20)` game ticks apart.
-    let next = game_time + 20 + i64::from(server.game_rng().next_int(20));
+    // `AcquirePoi` reschedules `20 + r(20)` game ticks apart (overridable by
+    // Paper `tick-rates.sensor.villager.nearestbedsensor` or `behavior.villager.acquirepoi`).
+    let base_interval = {
+        let tr = &server.level_knobs(level).paper_world.tick_rates;
+        tr.sensor_rate("villager", "nearestbedsensor")
+            .or_else(|| tr.behavior_rate("villager", "acquirepoi"))
+            .unwrap_or(20)
+    };
+    let next = game_time + i64::from(base_interval) + i64::from(server.game_rng().next_int(20));
     with_villager_mut(server, eid, |v| *v.next_home_scan = next);
     let center = BlockPos::new(
         snap.center.x.floor() as i32,
@@ -2068,6 +2080,19 @@ fn validate_pois(
     level: beichen_state::level::LevelId,
     snap: &BrainSnapshot,
 ) {
+    if let Some(rate) = server
+        .level_knobs(level)
+        .paper_world
+        .tick_rates
+        .behavior_rate("villager", "validatenearbypoi")
+    {
+        if rate > 1 {
+            let gt = server.level(level).world_ticks.game_time();
+            if (gt + i64::from(eid)).rem_euclid(i64::from(rate)) != 0 {
+                return;
+            }
+        }
+    }
     if let Some((x, y, z)) = snap.home {
         let pos = BlockPos::new(x, y, z);
         // `pos.closerToCenterThan(body.position(), 16.0)` (`ValidateNearbyPoi`): the memory is checked only while the

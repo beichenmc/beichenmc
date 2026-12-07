@@ -163,7 +163,9 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-arena"))
         .chain(wit_files("wit-team-nametag"))
         .chain(wit_files("wit-udp"))
-        .chain(wit_files("wit-world-nbt"));
+        .chain(wit_files("wit-world-nbt"))
+        .chain(wit_files("wit-block-physics"))
+        .chain(wit_files("wit-item-meta"));
     let mut wit = Wit {
         ifaces: BTreeMap::new(),
         events: Vec::new(),
@@ -430,5 +432,21 @@ fn tick_batch_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-tick-batch")),
         "7546feb8192c95fba19748538c54b8321b8f519080643e8f4a1857ae647bd3ed"
+    );
+}
+
+#[test]
+fn block_physics_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-block-physics")),
+        "ee0c7bdfd180236cf15476afa87e4500562ec8d4dfff688ab82f3d47f158c01a"
+    );
+}
+
+#[test]
+fn item_meta_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-item-meta")),
+        "6f9d895e29445f32cb34c34eb0c970453f7ce0df8da225c8fc234d5f53920e67"
     );
 }

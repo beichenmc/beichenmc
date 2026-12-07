@@ -60,6 +60,9 @@ pub struct NearestAttackableTargetGoal {
     stare_pending: Option<EntityRef>,
     /// `EndermanLookForPlayerGoal.aggroTime` (`Enderman`): ticks until the pending player becomes the target.
     stare_aggro_time: i32,
+    /// Purpur `mobs.zombie.aggressive-towards-villager-when-lagging`: when set,
+    /// this goal skips acquisition while the server is lagging.
+    skip_when_zombie_villager_lagging: bool,
 }
 
 impl NearestAttackableTargetGoal {
@@ -87,7 +90,14 @@ impl NearestAttackableTargetGoal {
             stare_or_angry: false,
             stare_pending: None,
             stare_aggro_time: 0,
+            skip_when_zombie_villager_lagging: false,
         }
+    }
+
+    /// Gate this target goal on `MobWorld::zombie_aggressive_towards_villager`.
+    pub fn with_zombie_villager_lag_gate(mut self) -> Self {
+        self.skip_when_zombie_villager_lagging = true;
+        self
     }
 
     /// `NeutralMob.isAngryAt` as the selector (`Wolf`, `Bee`): the candidate
@@ -186,6 +196,11 @@ impl Goal for NearestAttackableTargetGoal {
     /// `NearestAttackableTargetGoal.canUse` — `NearestAttackableTargetGoal`. `EndermanLookForPlayerGoal`
     /// overrides canUse (`Enderman`), so its search draws no `nextInt(randomInterval)`.
     fn can_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
+        if self.skip_when_zombie_villager_lagging
+            && !ctx.world.zombie_aggressive_towards_villager()
+        {
+            return false;
+        }
         if !self.stare_or_angry && self.random_interval > 0 && ctx.random.next_int(self.random_interval) != 0 {
             return false;
         }

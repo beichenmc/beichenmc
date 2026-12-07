@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::chunks::{
     translate_block_entity_data, translate_block_event, translate_block_update,
-    translate_chunks_biomes, translate_level_chunk_with_light, translate_level_event,
+    translate_chunks_biomes, translate_level_chunk_with_light, translate_level_event_packets,
     translate_light_update, translate_section_blocks_update,
 };
 use crate::commands::translate_commands;
@@ -19,9 +19,10 @@ use crate::generated::{
     RegistryKind,
 };
 use crate::items::{
-    translate_hashed_slot, translate_hashed_to_slot, translate_item_template_or_slot,
-    translate_merchant_offers, translate_recipe_display, translate_slot, translate_slot_display,
-    translate_slot_to_hashed, translate_slot_with_cfg, translate_untrusted_slot, SlotForm,
+    translate_hashed_slot, translate_hashed_to_slot, translate_item_template_or_slot_with_cfg,
+    translate_merchant_offers_with_cfg, translate_recipe_display_with_cfg, translate_slot,
+    translate_slot_display_with_cfg, translate_slot_to_hashed, translate_slot_with_cfg,
+    translate_untrusted_slot, SlotForm,
 };
 use crate::mappings::{Direction, Phase, ViaMappings};
 use crate::metadata::translate_set_entity_data_with_cfg;
@@ -78,6 +79,13 @@ pub struct PlayState {
     pub player_pos: (f64, f64, f64, f32, f32),
     /// Monotonic `globalIndex` counter when upgrading `1.21.4 -> 1.21.5+` `PlayerChat`.
     pub chat_global_index: i32,
+    /// Active non-inventory container opened by the backend: `(container_id, menu_name)` in
+    /// backend's `minecraft:menu` namespace (e.g. `"minecraft:brewing_stand"`). Used to clamp
+    /// `ContainerSetData` properties for older clients whose menu has fewer `DataSlot`s.
+    pub open_container: Option<(i32, String)>,
+    /// Whether a legacy (`<=1.20.4`) negative `jump_boost` amplifier is currently emulated via a
+    /// `jump_strength` attribute modifier on `>=1.20.5` clients.
+    pub neg_jump_boost_active: bool,
 }
 
 impl PlayState {
@@ -89,10 +97,25 @@ impl PlayState {
         self.pending_teleports.clear();
         self.player_pos = (0.0, 64.0, 0.0, 0.0, 0.0);
         self.chat_global_index = 0;
+        self.open_container = None;
+        self.neg_jump_boost_active = false;
     }
 
     pub fn sections(&self) -> usize {
         if self.current_sections == 0 { 24 } else { self.current_sections }
+    }
+}
+
+/// Maximum number of `ContainerData` slots a client at `dst` allocates for `menu_name`,
+/// for menus whose data-slot count grew across protocol versions.
+fn container_data_slot_cap(menu_name: &str, dst: ProtocolVersion) -> Option<i16> {
+    let bare = menu_name.strip_prefix("minecraft:").unwrap_or(menu_name);
+    match bare {
+        // 26.3 added `totalBrewTime` (2) and `totalFuel` (3); 1.20.1..=26.2 only have `brewTime` (0) and `fuel` (1).
+        "brewing_stand" if dst < ProtocolVersion::V26_3 => Some(2),
+        // 1.21.2 added `hasRecipeError` (0); 1.20.1..=1.21.1 have no data slots on `SmithingMenu`.
+        "smithing" if dst < ProtocolVersion::V1_21_2 => Some(0),
+        _ => None,
     }
 }
 
@@ -290,6 +313,12 @@ pub fn translate_play_clientbound(
             let mut r = body;
             let eid = read_varint(&mut r)?;
             let hand = read_varint(&mut r)?;
+            let anim = if !r.is_empty() { read_varint(&mut r)? } else { 1 };
+            let _dur = if !r.is_empty() { read_varint(&mut r)? } else { 6 };
+            // `SWING_ANIMATION_NONE` (0) plays no swing on <=26.2 clients.
+            if anim == 0 {
+                return Ok(Vec::new());
+            }
             let Some(anim_id) = maps.play_s2c(dst, PlayClientbound::Animate) else {
                 return Ok(Vec::new());
             };
@@ -465,6 +494,7 @@ pub fn translate_play_clientbound(
         }
         // HorseScreenOpen (<=1.21.10) <-> MountScreenOpen (>=1.21.11) — handle container_id u8 vs VarInt!
         PlayClientbound::HorseScreenOpen if dst >= ProtocolVersion::V1_21_11 => {
+            play.open_container = None;
             if let Some(id) = maps.play_s2c(dst, PlayClientbound::MountScreenOpen) {
                 let mut r = body;
                 let mut out = Vec::with_capacity(body.len() + 4);
@@ -476,6 +506,7 @@ pub fn translate_play_clientbound(
             return Ok(Vec::new());
         }
         PlayClientbound::MountScreenOpen if dst < ProtocolVersion::V1_21_11 => {
+            play.open_container = None;
             if let Some(id) = maps.play_s2c(dst, PlayClientbound::HorseScreenOpen) {
                 let mut r = body;
                 let mut out = Vec::with_capacity(body.len() + 4);
@@ -504,6 +535,8 @@ pub fn translate_play_clientbound(
             play.entity_types.clear();
             play.entity_types.insert(player_eid, "minecraft:player".to_owned());
             play.pending_teleports.clear();
+            play.open_container = None;
+            play.neg_jump_boost_active = false;
 
             // Decode source Login across 763 / 764..=765 / 766..=767 / 768..=775 / 776..=777
             let hardcore = read_bool(&mut r)?;
@@ -673,6 +706,8 @@ pub fn translate_play_clientbound(
             play.entity_types
                 .insert(play.player_entity_id, "minecraft:player".to_owned());
             play.pending_teleports.clear();
+            play.open_container = None;
+            play.neg_jump_boost_active = false;
             let (spawn, data_to_keep) = if src == ProtocolVersion::V1_20 {
                 let dim_type_name = read_str(&mut r)?;
                 let dim_name = read_str(&mut r)?;
@@ -795,8 +830,20 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::LevelEvent => {
-            translate_level_event(&mut r, &mut out, src, dst)?;
-            Ok(vec![(dst_id, out)])
+            let bodies = translate_level_event_packets(&mut r, src, dst, Some(cfg))?;
+            Ok(bodies.into_iter().map(|b| (dst_id, b)).collect())
+        }
+
+        PlayClientbound::GameEvent => {
+            if src == dst || body.is_empty() {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let event = body[0];
+            // Event 13 (`LEVEL_CHUNKS_LOAD_START`) was added in 1.20.3 (765).
+            if event == 13 && dst <= ProtocolVersion::V1_20_2 {
+                return Ok(Vec::new());
+            }
+            Ok(vec![(dst_id, body.to_vec())])
         }
 
         PlayClientbound::AddEntity => {
@@ -831,7 +878,7 @@ pub fn translate_play_clientbound(
                 play.entity_types.insert(eid, et_name.to_owned());
             }
 
-            // 1.20.2+ AddEntity(player) -> 1.20.1 AddPlayer!
+            // 1.20.2+ AddEntity(player) -> 1.20.1 AddPlayer (+ RotateHead so players don't spawn facing south)
             if dst == ProtocolVersion::V1_20
                 && et_name == "minecraft:player"
                 && let Some(ap_id) = maps.play_s2c(dst, PlayClientbound::AddPlayer)
@@ -843,7 +890,16 @@ pub fn translate_play_clientbound(
                 z.encode(&mut out);
                 yaw.encode(&mut out);
                 pitch.encode(&mut out);
-                return Ok(vec![(ap_id, out)]);
+                let mut pkts = vec![(ap_id, out)];
+                if head_yaw != 0
+                    && let Some(rh_id) = maps.play_s2c(dst, PlayClientbound::RotateHead)
+                {
+                    let mut rh = Vec::with_capacity(6);
+                    write_varint(&mut rh, eid);
+                    head_yaw.encode(&mut rh);
+                    pkts.push((rh_id, rh));
+                }
+                return Ok(pkts);
             }
 
             // 1.21.5+ AddEntity(experience_orb) -> <=1.21.4 AddExperienceOrb!
@@ -1158,6 +1214,10 @@ pub fn translate_play_clientbound(
                 for (uopt, mid, amt, op) in mods {
                     if dst <= ProtocolVersion::V1_20_5 {
                         let u = uopt
+                            .or_else(|| {
+                                mid.strip_prefix("beichen:mod_")
+                                    .and_then(|hex| Uuid::parse_str(hex).ok())
+                            })
                             .unwrap_or_else(|| Uuid::new_v3(&Uuid::NAMESPACE_OID, mid.as_bytes()));
                         u.encode(&mut out);
                     } else {
@@ -1822,25 +1882,33 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::ContainerSetData => {
-            if (src >= ProtocolVersion::V1_21_2) == (dst >= ProtocolVersion::V1_21_2) {
-                return Ok(vec![(dst_id, body.to_vec())]);
-            }
             let cid = read_container_id_u8(&mut r, src)?;
+            let property = read_i16(&mut r)?;
+            let value = read_i16(&mut r)?;
+            if let Some((open_cid, menu_name)) = play.open_container.as_ref()
+                && *open_cid == cid
+                && let Some(max_slots) = container_data_slot_cap(menu_name, dst)
+                && (property < 0 || property >= max_slots)
+            {
+                return Ok(Vec::new());
+            }
             write_container_id_u8(&mut out, dst, cid);
-            out.extend_from_slice(r); // property: i16, value: i16
+            property.encode(&mut out);
+            value.encode(&mut out);
             Ok(vec![(dst_id, out)])
         }
 
         PlayClientbound::ContainerClose => {
-            if (src >= ProtocolVersion::V1_21_2) == (dst >= ProtocolVersion::V1_21_2) {
-                return Ok(vec![(dst_id, body.to_vec())]);
-            }
             let cid = read_container_id_u8(&mut r, src)?;
+            if play.open_container.as_ref().is_some_and(|(open_cid, _)| *open_cid == cid) {
+                play.open_container = None;
+            }
             write_container_id_u8(&mut out, dst, cid);
             Ok(vec![(dst_id, out)])
         }
 
-        PlayClientbound::HorseScreenOpen => {
+        PlayClientbound::HorseScreenOpen | PlayClientbound::MountScreenOpen => {
+            play.open_container = None;
             if (src >= ProtocolVersion::V1_21_2) == (dst >= ProtocolVersion::V1_21_2) {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
@@ -1926,12 +1994,12 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::MerchantOffers => {
-            translate_merchant_offers(&mut r, &mut out, src, dst)?;
+            translate_merchant_offers_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
             Ok(vec![(dst_id, out)])
         }
 
         PlayClientbound::UpdateAdvancements => {
-            translate_update_advancements(&mut r, &mut out, src, dst)?;
+            translate_update_advancements(&mut r, &mut out, src, dst, Some(cfg))?;
             Ok(vec![(dst_id, out)])
         }
 
@@ -1940,7 +2008,7 @@ pub fn translate_play_clientbound(
             write_varint(&mut out, n as i32);
             for _ in 0..n {
                 write_varint(&mut out, read_varint(&mut r)?); // recipe_id
-                translate_recipe_display(&mut r, &mut out, src, dst)?;
+                translate_recipe_display_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
                 write_varint(&mut out, read_varint(&mut r)?); // group_id (optvarint)
                 write_varint(&mut out, read_varint(&mut r)?); // category
                 let has_ing = read_bool(&mut r)?;
@@ -2004,7 +2072,7 @@ pub fn translate_play_clientbound(
             write_varint(&mut out, n_sc as i32);
             for _ in 0..n_sc {
                 translate_id_set(&mut r, &mut out, src, dst, Some(RegistryKind::Item))?;
-                translate_slot_display(&mut r, &mut out, src, dst)?;
+                translate_slot_display_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
             }
             Ok(vec![(dst_id, out)])
         }
@@ -2019,13 +2087,16 @@ pub fn translate_play_clientbound(
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             write_varint(&mut out, read_varint(&mut r)?);
-            translate_recipe_display(&mut r, &mut out, src, dst)?;
+            translate_recipe_display_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
             Ok(vec![(dst_id, out)])
         }
 
         PlayClientbound::OpenScreen => {
-            write_varint(&mut out, read_varint(&mut r)?); // container_id
+            let cid = read_varint(&mut r)?;
+            write_varint(&mut out, cid); // container_id
             let menu = read_varint(&mut r)?;
+            let menu_name = maps.registry_name(RegistryKind::Menu, src, menu).unwrap_or("");
+            play.open_container = Some((cid, menu_name.to_owned()));
             let mapped = maps.map_registry(RegistryKind::Menu, src, dst, menu).unwrap_or(0);
             write_varint(&mut out, mapped);
             crate::text::copy_text_nbt(&mut r, &mut out, src, dst)?;
@@ -2035,14 +2106,15 @@ pub fn translate_play_clientbound(
         PlayClientbound::UpdateMobEffect => {
             let eid = read_varint(&mut r)?;
             let eff = read_varint(&mut r)?;
+            let src_eff_name = maps.registry_name(RegistryKind::MobEffect, src, eff).unwrap_or("");
             let Some(mapped) = maps.map_registry(RegistryKind::MobEffect, src, dst, eff) else {
                 return Ok(Vec::new());
             };
             let src_old = src <= ProtocolVersion::V1_20_3;
             let dst_old = dst <= ProtocolVersion::V1_20_3;
-            write_varint(&mut out, eid);
-            write_varint(&mut out, mapped);
             if src_old == dst_old {
+                write_varint(&mut out, eid);
+                write_varint(&mut out, mapped);
                 if !src_old {
                     out.extend_from_slice(r);
                 } else {
@@ -2055,36 +2127,66 @@ pub fn translate_play_clientbound(
                         copy_nbt_ver(&mut r, &mut out, src, dst)?;
                     }
                 }
+                return Ok(vec![(dst_id, out)]);
             } else if src_old {
-                let amp = read_i8(&mut r)? as i32;
+                let amp_i8 = read_i8(&mut r)?;
                 let dur = read_varint(&mut r)?;
                 let flags = read_u8(&mut r)?;
                 if read_bool(&mut r)? {
                     let _ = read_nbt_ver(&mut r, src)?;
                 }
-                write_varint(&mut out, amp);
+                // Emulate legacy (<=1.20.4) negative jump_boost via `jump_strength` attribute modifier
+                // on >=1.20.5 clients so amp -128..-1 reduces/blocks jumping instead of launching high.
+                if src_eff_name == "minecraft:jump_boost"
+                    && amp_i8 < 0
+                    && eid == play.player_entity_id
+                    && let Some(pkt) = build_neg_jump_boost_attr_pkt(maps, dst, eid, Some(amp_i8))
+                {
+                    play.neg_jump_boost_active = true;
+                    return Ok(vec![pkt]);
+                }
+                write_varint(&mut out, eid);
+                write_varint(&mut out, mapped);
+                write_varint(&mut out, (amp_i8 as u8) as i32);
                 write_varint(&mut out, dur);
                 flags.encode(&mut out);
+                return Ok(vec![(dst_id, out)]);
             } else {
                 let amp = read_varint(&mut r)?;
                 let dur = read_varint(&mut r)?;
                 let flags = read_u8(&mut r)?;
-                (amp.clamp(i8::MIN as i32, i8::MAX as i32) as i8).encode(&mut out);
+                write_varint(&mut out, eid);
+                write_varint(&mut out, mapped);
+                (amp.clamp(0, 255) as u8 as i8).encode(&mut out);
                 write_varint(&mut out, dur);
                 flags.encode(&mut out);
                 write_bool(&mut out, false); // no factor_data
+                return Ok(vec![(dst_id, out)]);
             }
-            Ok(vec![(dst_id, out)])
         }
 
         PlayClientbound::RemoveMobEffect => {
-            write_varint(&mut out, read_varint(&mut r)?);
+            let eid = read_varint(&mut r)?;
             let eff = read_varint(&mut r)?;
+            let src_eff_name = maps.registry_name(RegistryKind::MobEffect, src, eff).unwrap_or("");
             let Some(mapped) = maps.map_registry(RegistryKind::MobEffect, src, dst, eff) else {
                 return Ok(Vec::new());
             };
+            write_varint(&mut out, eid);
             write_varint(&mut out, mapped);
-            Ok(vec![(dst_id, out)])
+            let mut pkts = vec![(dst_id, out)];
+            if src <= ProtocolVersion::V1_20_3
+                && dst >= ProtocolVersion::V1_20_5
+                && src_eff_name == "minecraft:jump_boost"
+                && eid == play.player_entity_id
+                && play.neg_jump_boost_active
+            {
+                play.neg_jump_boost_active = false;
+                if let Some(pkt) = build_neg_jump_boost_attr_pkt(maps, dst, eid, None) {
+                    pkts.push(pkt);
+                }
+            }
+            Ok(pkts)
         }
 
         PlayClientbound::DamageEvent => {
@@ -2149,10 +2251,14 @@ pub fn translate_play_clientbound(
                     let mut dn = Vec::new();
                     crate::text::copy_opt_text_nbt(&mut r, &mut dn, src, dst)?;
                     let mapped_ty = if src >= ProtocolVersion::V1_20_5 && dst >= ProtocolVersion::V1_20_5 {
-                        maps.map_registry(RegistryKind::MapDecorationType, src, dst, ty)
+                        // Fall back unknown newer map decorations (e.g. 26.3 explorer icons) to `target_x` (ID 4).
+                        Some(
+                            maps.map_registry(RegistryKind::MapDecorationType, src, dst, ty)
+                                .unwrap_or(4),
+                        )
                     } else if dst <= ProtocolVersion::V1_20_3 {
-                        // 1.20.1..=1.20.4 icons 0..=33 match 1.20.5+ IDs 0..=33
-                        Some(if (0..=33).contains(&ty) { ty } else { 0 })
+                        // 1.20.1..=1.20.4 icons 0..=33 match 1.20.5+ IDs 0..=33; newer icons fall back to `target_x` (4).
+                        Some(if (0..=33).contains(&ty) { ty } else { 4 })
                     } else {
                         Some(ty.max(0))
                     };
@@ -2731,7 +2837,13 @@ pub fn translate_play_serverbound(
             {
                 *last &= 0x01;
             }
-            Ok(vec![(dst_id, b)])
+            let mut pkts = vec![(dst_id, b)];
+            if src < ProtocolVersion::V1_21_2 && dst >= ProtocolVersion::V1_21_2
+                && let Some(cte_id) = maps.play_c2s(dst, PlayServerbound::ClientTickEnd)
+            {
+                pkts.push((cte_id, Vec::new()));
+            }
+            Ok(pkts)
         }
 
         PlayServerbound::MovePlayerPosRot => {
@@ -2751,7 +2863,13 @@ pub fn translate_play_serverbound(
             {
                 *last &= 0x01;
             }
-            Ok(vec![(dst_id, b)])
+            let mut pkts = vec![(dst_id, b)];
+            if src < ProtocolVersion::V1_21_2 && dst >= ProtocolVersion::V1_21_2
+                && let Some(cte_id) = maps.play_c2s(dst, PlayServerbound::ClientTickEnd)
+            {
+                pkts.push((cte_id, Vec::new()));
+            }
+            Ok(pkts)
         }
 
         PlayServerbound::MovePlayerRot => {
@@ -2766,7 +2884,13 @@ pub fn translate_play_serverbound(
             {
                 *last &= 0x01;
             }
-            Ok(vec![(dst_id, b)])
+            let mut pkts = vec![(dst_id, b)];
+            if src < ProtocolVersion::V1_21_2 && dst >= ProtocolVersion::V1_21_2
+                && let Some(cte_id) = maps.play_c2s(dst, PlayServerbound::ClientTickEnd)
+            {
+                pkts.push((cte_id, Vec::new()));
+            }
+            Ok(pkts)
         }
 
         PlayServerbound::MovePlayerStatusOnly => {
@@ -2776,7 +2900,13 @@ pub fn translate_play_serverbound(
             {
                 *last &= 0x01;
             }
-            Ok(vec![(dst_id, b)])
+            let mut pkts = vec![(dst_id, b)];
+            if src < ProtocolVersion::V1_21_2 && dst >= ProtocolVersion::V1_21_2
+                && let Some(cte_id) = maps.play_c2s(dst, PlayServerbound::ClientTickEnd)
+            {
+                pkts.push((cte_id, Vec::new()));
+            }
+            Ok(pkts)
         }
 
         PlayServerbound::MoveVehicle => {
@@ -2876,10 +3006,13 @@ pub fn translate_play_serverbound(
         }
 
         PlayServerbound::ContainerClose => {
+            let cid = read_container_id_u8(&mut r, src)?;
+            if play.open_container.as_ref().is_some_and(|(open_cid, _)| *open_cid == cid) {
+                play.open_container = None;
+            }
             if (src >= ProtocolVersion::V1_21_2) == (dst >= ProtocolVersion::V1_21_2) {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
-            let cid = read_container_id_u8(&mut r, src)?;
             write_container_id_u8(&mut out, dst, cid);
             Ok(vec![(dst_id, out)])
         }
@@ -3472,6 +3605,7 @@ fn translate_update_advancements(
     out: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     write_bool(out, read_bool(r)?); // reset
     let n_added = read_count(r, 4096)?;
@@ -3495,7 +3629,7 @@ fn translate_update_advancements(
         if has_display {
             crate::text::copy_text_nbt(r, &mut disp_buf, src, dst)?; // title
             crate::text::copy_text_nbt(r, &mut disp_buf, src, dst)?; // description
-            translate_item_template_or_slot(r, &mut disp_buf, src, dst, sf, df)?; // icon
+            translate_item_template_or_slot_with_cfg(r, &mut disp_buf, src, dst, sf, df, cfg)?; // icon
             write_varint(&mut disp_buf, read_varint(r)?); // frame_type
             let flags = read_i32(r)?;
             flags.encode(&mut disp_buf);
@@ -3579,4 +3713,46 @@ fn translate_update_advancements(
         write_bool(out, show);
     }
     Ok(())
+}
+
+/// Build an `UpdateAttributes` packet adjusting `jump_strength` to emulate legacy (`<=1.20.4`)
+/// negative `jump_boost` amplifiers (`-128..=-1`) on `>=1.20.5` clients, or restoring the base
+/// `0.42` jump strength with no modifiers when `amp_i8` is `None`.
+fn build_neg_jump_boost_attr_pkt(
+    maps: &ViaMappings,
+    dst: ProtocolVersion,
+    eid: i32,
+    amp_i8: Option<i8>,
+) -> Option<(i32, Vec<u8>)> {
+    let pkt_id = maps.play_s2c(dst, PlayClientbound::UpdateAttributes)?;
+    let attr_id = maps
+        .registry_id_by_name(RegistryKind::Attribute, dst, "minecraft:jump_strength")
+        .or_else(|| {
+            maps.registry_id_by_name(RegistryKind::Attribute, dst, "minecraft:generic.jump_strength")
+        })?;
+    let mut out = Vec::with_capacity(64);
+    write_varint(&mut out, eid);
+    write_varint(&mut out, 1); // 1 attribute
+    write_varint(&mut out, attr_id);
+    0.42f64.encode(&mut out); // vanilla default player jump_strength
+    match amp_i8 {
+        Some(amp) => {
+            // In <=1.20.4, jump_boost adds `0.1 * (amp + 1)` to base jump velocity `0.42`.
+            // Emulate via `ADD_MULTIPLIED_TOTAL` (op = 2) clamped to `[-1.0, 0.0]`.
+            let mult = (((amp as f64) + 1.0) * 0.1 / 0.42).clamp(-1.0, 0.0);
+            write_varint(&mut out, 1); // 1 modifier
+            let mod_id = "beichen:legacy_neg_jump_boost";
+            if dst <= ProtocolVersion::V1_20_5 {
+                Uuid::new_v3(&Uuid::NAMESPACE_OID, mod_id.as_bytes()).encode(&mut out);
+            } else {
+                write_str(&mut out, mod_id);
+            }
+            mult.encode(&mut out);
+            2i8.encode(&mut out); // ADD_MULTIPLIED_TOTAL
+        }
+        None => {
+            write_varint(&mut out, 0); // clear modifiers
+        }
+    }
+    Some((pkt_id, out))
 }

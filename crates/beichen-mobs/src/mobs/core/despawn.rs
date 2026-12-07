@@ -141,12 +141,23 @@ pub fn is_persistent(e: &NonPlayerEntity, mob: &MobData) -> bool {
 /// where 26.2 reset it on every tick. `Raider.canJoinRaid` reads that counter
 /// (`Raid.MAX_NO_ACTION_TIME`, `Raid`), so a raider parked far from
 /// every player now ages out of a raid exactly like vanilla's.
-/// Pure `MobCategory.getDespawnDistance` on `MobData` (no `&Server`).
-pub(crate) fn despawn_distance_of_mob(mob: &MobData) -> f64 {
-    mc_data::entity::EntityType::from_name(mob.type_name())
-        .and_then(|t| mc_worldgen::mob_spawns::MobCategory::from_name(t.record().category))
-        .map(|c| c.despawn_distance() as f64)
-        .unwrap_or(128.0)
+/// Pure `MobCategory` soft/hard despawn distances with Paper `despawn-ranges`
+/// overrides applied (`None` = vanilla default).
+pub(crate) fn despawn_distances_of_mob(
+    mob: &MobData,
+    ranges: &beichen_paper::DespawnRanges,
+) -> (f64, f64) {
+    let cat = mc_data::entity::EntityType::from_name(mob.type_name())
+        .and_then(|t| mc_worldgen::mob_spawns::MobCategory::from_name(t.record().category));
+    let vanilla_soft = beichen_player::entity::store::NO_DESPAWN_DISTANCE;
+    let vanilla_hard = cat.map(|c| c.despawn_distance() as f64).unwrap_or(128.0);
+    match cat {
+        Some(c) => (
+            ranges.soft_distance(c.name(), vanilla_soft),
+            ranges.hard_distance(c.name(), vanilla_hard),
+        ),
+        None => (vanilla_soft, vanilla_hard),
+    }
 }
 
 /// Pure narrow `Mob.checkDespawn` (no `&mut Server`): updates `no_action_time`,
@@ -158,12 +169,14 @@ pub fn evaluate_despawn(
     nearest: Option<f64>,
     effects: &mut beichen_state::domains::EffectQueue,
 ) -> bool {
-    let (persist, remove_far, no_action, peaceful_purge, despawn_dist) = {
+    let (persist, remove_far, no_action, peaceful_purge, soft_dist, hard_dist) = {
         let EntData::Mob(mob) = &e.data else { return false };
         let peaceful_purge = sim.difficulty_damage() == damage::Difficulty::Peaceful
             && !mc_data::entity::EntityType::from_name(mob.type_name())
                 .map(|t| t.record().allowed_in_peaceful)
                 .unwrap_or(true);
+        let (soft_dist, hard_dist) =
+            despawn_distances_of_mob(mob, &sim.knobs.paper_world.despawn_ranges);
         (
             is_persistent(e, mob),
             mob.remove_when_far_away(
@@ -173,7 +186,8 @@ pub fn evaluate_despawn(
             ),
             mob.no_action_time,
             peaceful_purge,
-            despawn_distance_of_mob(mob),
+            soft_dist,
+            hard_dist,
         )
     };
     if peaceful_purge {
@@ -182,9 +196,8 @@ pub fn evaluate_despawn(
         return true;
     }
     let Some(d2) = nearest else { return false };
-    let despawn_sqr = despawn_dist * despawn_dist;
-    let no_despawn_sqr =
-        beichen_player::entity::store::NO_DESPAWN_DISTANCE * beichen_player::entity::store::NO_DESPAWN_DISTANCE;
+    let despawn_sqr = hard_dist * hard_dist;
+    let no_despawn_sqr = soft_dist * soft_dist;
     if !persist && d2 > despawn_sqr && remove_far {
         e.removed = true;
         effects.push_removal(level, e.eid, beichen_player::entity::store::RemovalCause::Despawn);

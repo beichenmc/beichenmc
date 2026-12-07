@@ -171,7 +171,7 @@ fn sign_book(server: &mut beichen_state::ServerState, player_id: i32, flat: usiz
         count: slot.count,
         patch: slot.patch.clone(),
     };
-    written.patch.remove(mc_data::components::WRITABLE_BOOK_CONTENT);
+    written.patch.clear(mc_data::components::WRITABLE_BOOK_CONTENT);
     let clean_title = filter_book_text(clamp_chars(title, MAX_BOOK_TITLE_CHARS), false);
     let content = WrittenBookContent {
         title: pass_through_string(&clean_title),

@@ -287,18 +287,32 @@ pub fn spawn_knobs(server: &beichen_state::ServerState, level: LevelId) -> Spawn
     let k = &server.core().knobs;
     let lk = server.level_knobs(level);
     let l = &k.bukkit.spawn_limits;
+    let pl = &lk.paper_world.spawn_limits;
+    let pick_limit = |paper: i32, bukkit: i32| if paper >= 0 { paper } else { bukkit };
     let mut spawn_limits = [0i32; MOB_CATEGORY_COUNT];
-    spawn_limits[MobCategory::Monster.index()] = l.monsters;
-    spawn_limits[MobCategory::Creature.index()] = l.animals;
-    spawn_limits[MobCategory::WaterCreature.index()] = l.water_animals;
-    spawn_limits[MobCategory::WaterAmbient.index()] = l.water_ambient;
-    spawn_limits[MobCategory::UndergroundWaterCreature.index()] = l.water_underground_creature;
-    spawn_limits[MobCategory::Axolotls.index()] = l.axolotls;
-    spawn_limits[MobCategory::Ambient.index()] = l.ambient;
+    spawn_limits[MobCategory::Monster.index()] = pick_limit(pl.monster, l.monsters);
+    spawn_limits[MobCategory::Creature.index()] = pick_limit(pl.creature, l.animals);
+    spawn_limits[MobCategory::WaterCreature.index()] = pick_limit(pl.water_creature, l.water_animals);
+    spawn_limits[MobCategory::WaterAmbient.index()] = pick_limit(pl.water_ambient, l.water_ambient);
+    spawn_limits[MobCategory::UndergroundWaterCreature.index()] =
+        pick_limit(pl.underground_water_creature, l.water_underground_creature);
+    spawn_limits[MobCategory::Axolotls.index()] = pick_limit(pl.axolotls, l.axolotls);
+    spawn_limits[MobCategory::Ambient.index()] = pick_limit(pl.ambient, l.ambient);
     spawn_limits[MobCategory::Misc.index()] = -1;
+
+    let bt = &k.bukkit.ticks_per;
+    let pt = &lk.paper_world.ticks_per_spawn;
+    let pick_ticks = |paper: i32, bukkit: i32| (if paper >= 0 { paper } else { bukkit }) as i64;
     let mut ticks_per = [1i64; MOB_CATEGORY_COUNT];
-    ticks_per[MobCategory::Monster.index()] = k.bukkit.ticks_per.monster_spawns as i64;
-    ticks_per[MobCategory::Creature.index()] = k.bukkit.ticks_per.animal_spawns as i64;
+    ticks_per[MobCategory::Monster.index()] = pick_ticks(pt.monster, bt.monster_spawns);
+    ticks_per[MobCategory::Creature.index()] = pick_ticks(pt.creature, bt.animal_spawns);
+    ticks_per[MobCategory::WaterCreature.index()] = pick_ticks(pt.water_creature, bt.water_spawns);
+    ticks_per[MobCategory::WaterAmbient.index()] =
+        pick_ticks(pt.water_ambient, bt.water_ambient_spawns);
+    ticks_per[MobCategory::UndergroundWaterCreature.index()] =
+        pick_ticks(pt.underground_water_creature, bt.water_underground_creature_spawns);
+    ticks_per[MobCategory::Axolotls.index()] = pick_ticks(pt.axolotls, bt.axolotl_spawns);
+    ticks_per[MobCategory::Ambient.index()] = pick_ticks(pt.ambient, bt.ambient_spawns);
     SpawnKnobs {
         spawn_limits,
         ticks_per,
@@ -1163,9 +1177,11 @@ pub fn natural_spawn_tick(server: &mut beichen_state::ServerState) {
             let mut phantoms = std::mem::take(&mut server.worlds_mut().phantom_spawner);
             phantoms.tick(server, id, spawn_enemies);
             server.worlds_mut().phantom_spawner = phantoms;
-            let mut patrol = std::mem::take(&mut server.worlds_mut().patrol_spawner);
-            patrol.tick(server, id, spawn_enemies);
-            server.worlds_mut().patrol_spawner = patrol;
+            if !server.level_knobs(id).paper_world.disable_pillager_patrols {
+                let mut patrol = std::mem::take(&mut server.worlds_mut().patrol_spawner);
+                patrol.tick(server, id, spawn_enemies);
+                server.worlds_mut().patrol_spawner = patrol;
+            }
             random = server.level(id).world_ticks.random;
             // `CatSpawner` (`CatSpawner`) and `VillageSiege` (`VillageSiege`) follow the walks in the
             // overworld's custom-spawner list (`MinecraftServer`). The nether and the end get an empty list
@@ -2007,6 +2023,7 @@ trait SpawnHost {
     fn host_weather_thunder(&self) -> bool;
     fn host_peaceful(&self) -> bool;
     fn host_overworld_clock(&self) -> i64;
+    fn host_despawn_ranges(&self, id: LevelId) -> beichen_paper::DespawnRanges;
 }
 
 impl SpawnHost for beichen_state::ServerState {
@@ -2034,6 +2051,10 @@ impl SpawnHost for beichen_state::ServerState {
     fn host_overworld_clock(&self) -> i64 {
         self.overworld().world.level_dat.time_of_day
     }
+    #[inline]
+    fn host_despawn_ranges(&self, id: LevelId) -> beichen_paper::DespawnRanges {
+        self.level_knobs(id).paper_world.despawn_ranges
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2044,6 +2065,7 @@ struct SpawnEnv<'a> {
     weather_thunder: bool,
     peaceful: bool,
     overworld_clock: i64,
+    despawn_ranges: beichen_paper::DespawnRanges,
 }
 
 impl<'a> SpawnEnv<'a> {
@@ -2055,6 +2077,7 @@ impl<'a> SpawnEnv<'a> {
             weather_thunder: server.core().weather_thunder,
             peaceful: server.core().config.difficulty_id() == 0,
             overworld_clock: server.overworld().world.level_dat.time_of_day,
+            despawn_ranges: server.level_knobs(level_id).paper_world.despawn_ranges,
         }
     }
 }
@@ -2083,6 +2106,10 @@ impl SpawnHost for SpawnEnv<'_> {
     #[inline]
     fn host_overworld_clock(&self) -> i64 {
         self.overworld_clock
+    }
+    #[inline]
+    fn host_despawn_ranges(&self, _id: LevelId) -> beichen_paper::DespawnRanges {
+        self.despawn_ranges
     }
 }
 
@@ -2841,7 +2868,9 @@ fn is_valid_spawn_position_for_type_stage<H: SpawnHost + ?Sized>(
         return Err(0);
     }
     if !rec.can_spawn_far_from_player {
-        let d = category.despawn_distance() as f64;
+        let d = server
+            .host_despawn_ranges(level_id)
+            .hard_distance(category.name(), category.despawn_distance() as f64);
         if nearest_player_distance_sqr > d * d {
             return Err(1);
         }
@@ -2978,7 +3007,9 @@ fn is_valid_position_for_mob(
         return false;
     };
     let category = category_of_type(type_id).unwrap_or(MobCategory::Misc);
-    let d = category.despawn_distance() as f64;
+    let d = server
+        .host_despawn_ranges(level_id)
+        .hard_distance(category.name(), category.despawn_distance() as f64);
     let remove_when_far = match &e.data {
         beichen_player::entity::store::EntData::Mob(mob) => {
             mob.remove_when_far_away(e.tick_count(), nearest_player_distance_sqr, e.custom_name.is_some())

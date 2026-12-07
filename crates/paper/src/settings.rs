@@ -74,6 +74,10 @@ pub enum LeafType {
     String,
     List,
     Map,
+    /// Paper `"default"` or an integer (e.g. `despawn-ranges.*.{soft,hard}`).
+    IntOrDefault,
+    /// Paper `"default"`, `true`/`false`, or `"true"`/`"false"` (TriState).
+    BoolOrDefault,
 }
 
 impl LeafType {
@@ -86,6 +90,8 @@ impl LeafType {
             Self::String => "string",
             Self::List => "list",
             Self::Map => "map",
+            Self::IntOrDefault => "int or \"default\"",
+            Self::BoolOrDefault => "bool or \"default\"",
         }
     }
 
@@ -316,6 +322,45 @@ pub static WIRED: &[Wired] = &[
         LeafType::Float,
         |k| float(k.spigot.movement_speed),
         |k, v| set_f64(v, &mut k.spigot.movement_speed, "spigot.movement_speed"),
+    ),
+    w(
+        "spigot",
+        &["settings", "save-user-cache-on-stop-only"],
+        LeafType::Bool,
+        |k| boolean(k.spigot.save_user_cache_on_stop_only),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.spigot.save_user_cache_on_stop_only,
+                "spigot.save_user_cache_on_stop_only",
+            )
+        },
+    ),
+    w(
+        "spigot",
+        &["commands", "enable-spam-exclusions"],
+        LeafType::Bool,
+        |k| boolean(k.spigot.enable_spam_exclusions),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.spigot.enable_spam_exclusions,
+                "spigot.commands.enable_spam_exclusions",
+            )
+        },
+    ),
+    w(
+        "spigot",
+        &["commands", "spam-exclusions"],
+        LeafType::List,
+        |k| string_list(&k.spigot.spam_exclusions),
+        |k, v| {
+            set_string_list(
+                v,
+                &mut k.spigot.spam_exclusions,
+                "spigot.commands.spam_exclusions",
+            )
+        },
     ),
     // --- spigot.entity-activation-range ------------------------------------
     ear!(
@@ -897,6 +942,19 @@ pub static WIRED: &[Wired] = &[
     ),
     w(
         "bukkit",
+        &["chunk-gc", "period-in-ticks"],
+        LeafType::Int,
+        |k| int(k.bukkit.chunk_gc_period_in_ticks as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.chunk_gc_period_in_ticks,
+                "bukkit.chunk_gc.period_in_ticks",
+            )
+        },
+    ),
+    w(
+        "bukkit",
         &["ticks-per", "animal-spawns"],
         LeafType::Int,
         |k| int(k.bukkit.ticks_per.animal_spawns as i64),
@@ -918,6 +976,71 @@ pub static WIRED: &[Wired] = &[
                 v,
                 &mut k.bukkit.ticks_per.monster_spawns,
                 "bukkit.ticks_per.monster_spawns",
+            )
+        },
+    ),
+    w(
+        "bukkit",
+        &["ticks-per", "water-spawns"],
+        LeafType::Int,
+        |k| int(k.bukkit.ticks_per.water_spawns as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.ticks_per.water_spawns,
+                "bukkit.ticks_per.water_spawns",
+            )
+        },
+    ),
+    w(
+        "bukkit",
+        &["ticks-per", "water-ambient-spawns"],
+        LeafType::Int,
+        |k| int(k.bukkit.ticks_per.water_ambient_spawns as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.ticks_per.water_ambient_spawns,
+                "bukkit.ticks_per.water_ambient_spawns",
+            )
+        },
+    ),
+    w(
+        "bukkit",
+        &["ticks-per", "water-underground-creature-spawns"],
+        LeafType::Int,
+        |k| int(k.bukkit.ticks_per.water_underground_creature_spawns as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.ticks_per.water_underground_creature_spawns,
+                "bukkit.ticks_per.water_underground_creature_spawns",
+            )
+        },
+    ),
+    w(
+        "bukkit",
+        &["ticks-per", "axolotl-spawns"],
+        LeafType::Int,
+        |k| int(k.bukkit.ticks_per.axolotl_spawns as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.ticks_per.axolotl_spawns,
+                "bukkit.ticks_per.axolotl_spawns",
+            )
+        },
+    ),
+    w(
+        "bukkit",
+        &["ticks-per", "ambient-spawns"],
+        LeafType::Int,
+        |k| int(k.bukkit.ticks_per.ambient_spawns as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.bukkit.ticks_per.ambient_spawns,
+                "bukkit.ticks_per.ambient_spawns",
             )
         },
     ),
@@ -1077,6 +1200,163 @@ pub static WIRED: &[Wired] = &[
             )
         },
     ),
+    // --- paper-world.entities.spawning.despawn-ranges ----------------------
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "ambient", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.ambient.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.ambient.soft, "despawn-ranges.ambient.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "ambient", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.ambient.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.ambient.hard, "despawn-ranges.ambient.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "axolotls", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.axolotls.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.axolotls.soft, "despawn-ranges.axolotls.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "axolotls", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.axolotls.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.axolotls.hard, "despawn-ranges.axolotls.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "creature", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.creature.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.creature.soft, "despawn-ranges.creature.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "creature", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.creature.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.creature.hard, "despawn-ranges.creature.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "misc", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.misc.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.misc.soft, "despawn-ranges.misc.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "misc", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.misc.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.misc.hard, "despawn-ranges.misc.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "monster", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.monster.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.monster.soft, "despawn-ranges.monster.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "monster", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.monster.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.monster.hard, "despawn-ranges.monster.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "underground_water_creature", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.underground_water_creature.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.underground_water_creature.soft, "despawn-ranges.underground_water_creature.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "underground_water_creature", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.underground_water_creature.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.underground_water_creature.hard, "despawn-ranges.underground_water_creature.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "water_ambient", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.water_ambient.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.water_ambient.soft, "despawn-ranges.water_ambient.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "water_ambient", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.water_ambient.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.water_ambient.hard, "despawn-ranges.water_ambient.hard")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "water_creature", "soft"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.water_creature.soft),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.water_creature.soft, "despawn-ranges.water_creature.soft")),
+    w("paper-world", &["entities", "spawning", "despawn-ranges", "water_creature", "hard"], LeafType::IntOrDefault,
+      |k| opt_i32_or_default(k.paper_world.despawn_ranges.water_creature.hard),
+      |k, v| set_opt_i32_or_default(v, &mut k.paper_world.despawn_ranges.water_creature.hard, "despawn-ranges.water_creature.hard")),
+    // --- paper-world.entities.spawning.spawn-limits ------------------------
+    w("paper-world", &["entities", "spawning", "spawn-limits", "ambient"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.ambient as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.ambient, "paper_world.spawn_limits.ambient")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "axolotls"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.axolotls as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.axolotls, "paper_world.spawn_limits.axolotls")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "creature"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.creature, "paper_world.spawn_limits.creature")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "monster"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.monster as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.monster, "paper_world.spawn_limits.monster")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "underground_water_creature"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.underground_water_creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.underground_water_creature, "paper_world.spawn_limits.underground_water_creature")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "water_ambient"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.water_ambient as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.water_ambient, "paper_world.spawn_limits.water_ambient")),
+    w("paper-world", &["entities", "spawning", "spawn-limits", "water_creature"], LeafType::Int,
+      |k| int(k.paper_world.spawn_limits.water_creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.spawn_limits.water_creature, "paper_world.spawn_limits.water_creature")),
+    // --- paper-world.entities.spawning.ticks-per-spawn ---------------------
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "ambient"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.ambient as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.ambient, "paper_world.ticks_per_spawn.ambient")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "axolotls"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.axolotls as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.axolotls, "paper_world.ticks_per_spawn.axolotls")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "creature"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.creature, "paper_world.ticks_per_spawn.creature")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "monster"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.monster as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.monster, "paper_world.ticks_per_spawn.monster")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "underground_water_creature"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.underground_water_creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.underground_water_creature, "paper_world.ticks_per_spawn.underground_water_creature")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "water_ambient"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.water_ambient as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.water_ambient, "paper_world.ticks_per_spawn.water_ambient")),
+    w("paper-world", &["entities", "spawning", "ticks-per-spawn", "water_creature"], LeafType::Int,
+      |k| int(k.paper_world.ticks_per_spawn.water_creature as i64),
+      |k, v| set_i32(v, &mut k.paper_world.ticks_per_spawn.water_creature, "paper_world.ticks_per_spawn.water_creature")),
+    // --- paper-world behavior / armor-stands / collisions / treasure / chunks / tick-rates / misc
+    w("paper-world", &["entities", "behavior", "pillager-patrols", "disable"], LeafType::Bool,
+      |k| boolean(k.paper_world.disable_pillager_patrols),
+      |k, v| set_bool(v, &mut k.paper_world.disable_pillager_patrols, "paper_world.disable_pillager_patrols")),
+    w("paper-world", &["entities", "behavior", "zombies-target-turtle-eggs"], LeafType::Bool,
+      |k| boolean(k.paper_world.zombies_target_turtle_eggs),
+      |k, v| set_bool(v, &mut k.paper_world.zombies_target_turtle_eggs, "paper_world.zombies_target_turtle_eggs")),
+    w("paper-world", &["entities", "armor-stands", "tick"], LeafType::Bool,
+      |k| boolean(k.paper_world.armor_stands_tick),
+      |k, v| set_bool(v, &mut k.paper_world.armor_stands_tick, "paper_world.armor_stands_tick")),
+    w("paper-world", &["entities", "armor-stands", "do-collision-entity-lookups"], LeafType::Bool,
+      |k| boolean(k.paper_world.armor_stands_do_collision_entity_lookups),
+      |k, v| set_bool(v, &mut k.paper_world.armor_stands_do_collision_entity_lookups, "paper_world.armor_stands_do_collision_entity_lookups")),
+    w("paper-world", &["collisions", "max-entity-collisions"], LeafType::Int,
+      |k| int(k.paper_world.max_entity_collisions as i64),
+      |k, v| set_i32(v, &mut k.paper_world.max_entity_collisions, "paper_world.max_entity_collisions")),
+    w("paper-world", &["collisions", "allow-player-cramming-damage"], LeafType::Bool,
+      |k| boolean(k.paper_world.allow_player_cramming_damage),
+      |k, v| set_bool(v, &mut k.paper_world.allow_player_cramming_damage, "paper_world.allow_player_cramming_damage")),
+    w("paper-world", &["collisions", "fix-climbing-bypassing-cramming-rule"], LeafType::Bool,
+      |k| boolean(k.paper_world.fix_climbing_bypassing_cramming_rule),
+      |k, v| set_bool(v, &mut k.paper_world.fix_climbing_bypassing_cramming_rule, "paper_world.fix_climbing_bypassing_cramming_rule")),
+    w("paper-world", &["environment", "treasure-maps", "find-already-discovered", "loot-tables"], LeafType::BoolOrDefault,
+      |k| opt_bool_or_default(k.paper_world.treasure_maps_find_already_discovered_loot_tables),
+      |k, v| set_opt_bool_or_default(v, &mut k.paper_world.treasure_maps_find_already_discovered_loot_tables, "paper_world.treasure_maps.find_already_discovered.loot_tables")),
+    w("paper-world", &["environment", "treasure-maps", "find-already-discovered", "villager-trade"], LeafType::Bool,
+      |k| boolean(k.paper_world.treasure_maps_find_already_discovered_villager_trade),
+      |k, v| set_bool(v, &mut k.paper_world.treasure_maps_find_already_discovered_villager_trade, "paper_world.treasure_maps.find_already_discovered.villager_trade")),
+    w("paper-world", &["chunks", "max-auto-save-chunks-per-tick"], LeafType::Int,
+      |k| int(k.paper_world.max_auto_save_chunks_per_tick as i64),
+      |k, v| set_i32(v, &mut k.paper_world.max_auto_save_chunks_per_tick, "paper_world.chunks.max_auto_save_chunks_per_tick")),
+    w("paper-world", &["chunks", "prevent-moving-into-unloaded-chunks"], LeafType::Bool,
+      |k| boolean(k.paper_world.prevent_moving_into_unloaded_chunks),
+      |k, v| set_bool(v, &mut k.paper_world.prevent_moving_into_unloaded_chunks, "paper_world.chunks.prevent_moving_into_unloaded_chunks")),
+    w("paper-world", &["chunks", "entity-per-chunk-save-limit"], LeafType::Map,
+      |k| i32_map(&k.paper_world.entity_per_chunk_save_limit),
+      |k, v| set_i32_map(v, &mut k.paper_world.entity_per_chunk_save_limit, "paper_world.chunks.entity_per_chunk_save_limit")),
+    w("paper-world", &["tick-rates", "grass-spread"], LeafType::Int,
+      |k| int(k.paper_world.tick_rates.grass_spread as i64),
+      |k, v| set_i32(v, &mut k.paper_world.tick_rates.grass_spread, "paper_world.tick_rates.grass_spread")),
+    w("paper-world", &["tick-rates", "dry-farmland"], LeafType::Int,
+      |k| int(k.paper_world.tick_rates.dry_farmland as i64),
+      |k, v| set_i32(v, &mut k.paper_world.tick_rates.dry_farmland, "paper_world.tick_rates.dry_farmland")),
+    w("paper-world", &["tick-rates", "wet-farmland"], LeafType::Int,
+      |k| int(k.paper_world.tick_rates.wet_farmland as i64),
+      |k, v| set_i32(v, &mut k.paper_world.tick_rates.wet_farmland, "paper_world.tick_rates.wet_farmland")),
+    w("paper-world", &["tick-rates", "mob-spawner"], LeafType::Int,
+      |k| int(k.paper_world.tick_rates.mob_spawner as i64),
+      |k, v| set_i32(v, &mut k.paper_world.tick_rates.mob_spawner, "paper_world.tick_rates.mob_spawner")),
+    w("paper-world", &["tick-rates", "container-update"], LeafType::Int,
+      |k| int(k.paper_world.tick_rates.container_update as i64),
+      |k, v| set_i32(v, &mut k.paper_world.tick_rates.container_update, "paper_world.tick_rates.container_update")),
+    w("paper-world", &["tick-rates", "behavior"], LeafType::Map,
+      |k| nested_i32_map(&k.paper_world.tick_rates.behavior),
+      |k, v| set_nested_i32_map(v, &mut k.paper_world.tick_rates.behavior, "paper_world.tick_rates.behavior")),
+    w("paper-world", &["tick-rates", "sensor"], LeafType::Map,
+      |k| nested_i32_map(&k.paper_world.tick_rates.sensor),
+      |k, v| set_nested_i32_map(v, &mut k.paper_world.tick_rates.sensor, "paper_world.tick_rates.sensor")),
+    w("paper-world", &["misc", "disable-end-credits"], LeafType::Bool,
+      |k| boolean(k.paper_world.disable_end_credits),
+      |k, v| set_bool(v, &mut k.paper_world.disable_end_credits, "paper_world.misc.disable_end_credits")),
+    w("paper-world", &["misc", "update-pathfinding-on-block-update"], LeafType::Bool,
+      |k| boolean(k.paper_world.update_pathfinding_on_block_update),
+      |k, v| set_bool(v, &mut k.paper_world.update_pathfinding_on_block_update, "paper_world.misc.update_pathfinding_on_block_update")),
     // --- paper-global ------------------------------------------------------
     w(
         "paper-global",
@@ -1107,6 +1387,45 @@ pub static WIRED: &[Wired] = &[
             )
         },
     ),
+    w(
+        "paper-global",
+        &["chunk-loading-basic", "player-max-chunk-load-rate"],
+        LeafType::Float,
+        |k| float(k.paper_global.player_max_chunk_load_rate),
+        |k, v| {
+            set_f64(
+                v,
+                &mut k.paper_global.player_max_chunk_load_rate,
+                "paper_global.chunk_loading_basic.player_max_chunk_load_rate",
+            )
+        },
+    ),
+    w(
+        "paper-global",
+        &["chunk-loading-basic", "player-max-chunk-send-rate"],
+        LeafType::Float,
+        |k| float(k.paper_global.player_max_chunk_send_rate),
+        |k, v| {
+            set_f64(
+                v,
+                &mut k.paper_global.player_max_chunk_send_rate,
+                "paper_global.chunk_loading_basic.player_max_chunk_send_rate",
+            )
+        },
+    ),
+    w(
+        "paper-global",
+        &["misc", "region-file-cache-size"],
+        LeafType::Int,
+        |k| int(k.paper_global.region_file_cache_size as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.paper_global.region_file_cache_size,
+                "paper_global.misc.region_file_cache_size",
+            )
+        },
+    ),
     // --- purpur ------------------------------------------------------------
     w(
         "purpur",
@@ -1121,6 +1440,19 @@ pub static WIRED: &[Wired] = &[
         LeafType::Bool,
         |k| boolean(k.purpur.limit_armor),
         |k, v| set_bool(v, &mut k.purpur.limit_armor, "purpur.limit_armor"),
+    ),
+    w(
+        "purpur",
+        &["settings", "enchantment", "clamp-levels"],
+        LeafType::Bool,
+        |k| boolean(k.purpur.enchantment_clamp_levels),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.purpur.enchantment_clamp_levels,
+                "purpur.enchantment.clamp_levels",
+            )
+        },
     ),
     // `purpur/world-settings/default/mobs` is one `map` leaf (its keys are
     // entity names); `squid` is a sub-map, so the wired key is
@@ -1141,6 +1473,82 @@ pub static WIRED: &[Wired] = &[
                 v,
                 &mut k.purpur.squid_immune_to_ear,
                 "purpur.squid_immune_to_ear",
+            )
+        },
+    ),
+    w(
+        "purpur",
+        &[
+            "world-settings",
+            "default",
+            "mobs",
+            "dolphin",
+            "disable-treasure-searching",
+        ],
+        LeafType::Bool,
+        |k| boolean(k.purpur.dolphin_disable_treasure_searching),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.purpur.dolphin_disable_treasure_searching,
+                "purpur.mobs.dolphin.disable_treasure_searching",
+            )
+        },
+    ),
+    w(
+        "purpur",
+        &[
+            "world-settings",
+            "default",
+            "mobs",
+            "zombie",
+            "aggressive-towards-villager-when-lagging",
+        ],
+        LeafType::Bool,
+        |k| boolean(k.purpur.zombie_aggressive_towards_villager_when_lagging),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.purpur.zombie_aggressive_towards_villager_when_lagging,
+                "purpur.mobs.zombie.aggressive_towards_villager_when_lagging",
+            )
+        },
+    ),
+    w(
+        "purpur",
+        &[
+            "world-settings",
+            "default",
+            "mobs",
+            "zombified_piglin",
+            "count-as-player-kill-when-angry",
+        ],
+        LeafType::Bool,
+        |k| boolean(k.purpur.zombified_piglin_count_as_player_kill_when_angry),
+        |k, v| {
+            set_bool(
+                v,
+                &mut k.purpur.zombified_piglin_count_as_player_kill_when_angry,
+                "purpur.mobs.zombified_piglin.count_as_player_kill_when_angry",
+            )
+        },
+    ),
+    w(
+        "purpur",
+        &[
+            "world-settings",
+            "default",
+            "gameplay-mechanics",
+            "player",
+            "burp-delay",
+        ],
+        LeafType::Int,
+        |k| int(k.purpur.player_burp_delay as i64),
+        |k, v| {
+            set_i32(
+                v,
+                &mut k.purpur.player_burp_delay,
+                "purpur.player.burp_delay",
             )
         },
     ),
@@ -1560,6 +1968,122 @@ fn set_bool(v: &Value, dst: &mut bool, knob: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn opt_i32_or_default(v: Option<i32>) -> Value {
+    match v {
+        Some(n) => int(n as i64),
+        None => string("default"),
+    }
+}
+
+fn set_opt_i32_or_default(v: &Value, dst: &mut Option<i32>, knob: &str) -> Result<(), String> {
+    if let Some(s) = v.as_str() {
+        if s.eq_ignore_ascii_case("default") {
+            *dst = None;
+            return Ok(());
+        }
+        return Err(format!("knob {knob} expected an integer or \"default\", found {s:?}"));
+    }
+    let n = as_i64(v, knob)?;
+    let n = i32::try_from(n).map_err(|_| format!("knob {knob} is out of i32 range: {n}"))?;
+    *dst = Some(n);
+    Ok(())
+}
+
+fn opt_bool_or_default(v: Option<bool>) -> Value {
+    match v {
+        Some(b) => boolean(b),
+        None => string("default"),
+    }
+}
+
+fn set_opt_bool_or_default(v: &Value, dst: &mut Option<bool>, knob: &str) -> Result<(), String> {
+    if let Some(b) = v.as_bool() {
+        *dst = Some(b);
+        return Ok(());
+    }
+    if let Some(s) = v.as_str() {
+        if s.eq_ignore_ascii_case("default") {
+            *dst = None;
+            return Ok(());
+        }
+        if s.eq_ignore_ascii_case("true") {
+            *dst = Some(true);
+            return Ok(());
+        }
+        if s.eq_ignore_ascii_case("false") {
+            *dst = Some(false);
+            return Ok(());
+        }
+    }
+    Err(format!("knob {knob} expected a bool or \"default\", found {v:?}"))
+}
+
+fn string_list(items: &[String]) -> Value {
+    Value::Sequence(items.iter().map(|s| string(s.clone())).collect())
+}
+
+fn set_string_list(v: &Value, dst: &mut Vec<String>, knob: &str) -> Result<(), String> {
+    let seq = v
+        .as_sequence()
+        .ok_or_else(|| format!("knob {knob} expected a list, found {v:?}"))?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        out.push(as_string(item).map_err(|e| format!("knob {knob}: {e}"))?);
+    }
+    *dst = out;
+    Ok(())
+}
+
+fn i32_map(map: &BTreeMap<String, i32>) -> Value {
+    let mut m = Mapping::new();
+    for (k, v) in map {
+        m.insert(Value::String(k.clone()), int(*v as i64));
+    }
+    Value::Mapping(m)
+}
+
+fn set_i32_map(v: &Value, dst: &mut BTreeMap<String, i32>, knob: &str) -> Result<(), String> {
+    let m = v
+        .as_mapping()
+        .ok_or_else(|| format!("knob {knob} expected a map, found {v:?}"))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in m {
+        let key = key_text(k);
+        let n = as_i64(val, knob)?;
+        let n = i32::try_from(n).map_err(|_| format!("knob {knob}.{key} is out of i32 range: {n}"))?;
+        out.insert(key, n);
+    }
+    *dst = out;
+    Ok(())
+}
+
+fn nested_i32_map(map: &BTreeMap<String, BTreeMap<String, i32>>) -> Value {
+    let mut outer = Mapping::new();
+    for (k, inner_map) in map {
+        outer.insert(Value::String(k.clone()), i32_map(inner_map));
+    }
+    Value::Mapping(outer)
+}
+
+fn set_nested_i32_map(
+    v: &Value,
+    dst: &mut BTreeMap<String, BTreeMap<String, i32>>,
+    knob: &str,
+) -> Result<(), String> {
+    let m = v
+        .as_mapping()
+        .ok_or_else(|| format!("knob {knob} expected a map, found {v:?}"))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in m {
+        let key = key_text(k);
+        let mut inner = BTreeMap::new();
+        set_i32_map(val, &mut inner, &format!("{knob}.{key}"))?;
+        out.insert(key, inner);
+    }
+    *dst = out;
+    Ok(())
+}
+
 /// A dotted path as it appears in a warning or error: `section/a/b`.
 fn dotted(section: &str, path: &[&str]) -> String {
     let mut s = String::from(section);
@@ -1864,6 +2388,11 @@ fn validate_knobs(knobs: &mut Knobs, label: &str, warnings: &mut Vec<String>) {
     for (key, value, default) in [
         ("ticks-per.animal-spawns", &mut knobs.bukkit.ticks_per.animal_spawns, 400),
         ("ticks-per.monster-spawns", &mut knobs.bukkit.ticks_per.monster_spawns, 1),
+        ("ticks-per.water-spawns", &mut knobs.bukkit.ticks_per.water_spawns, 1),
+        ("ticks-per.water-ambient-spawns", &mut knobs.bukkit.ticks_per.water_ambient_spawns, 1),
+        ("ticks-per.water-underground-creature-spawns", &mut knobs.bukkit.ticks_per.water_underground_creature_spawns, 1),
+        ("ticks-per.axolotl-spawns", &mut knobs.bukkit.ticks_per.axolotl_spawns, 1),
+        ("ticks-per.ambient-spawns", &mut knobs.bukkit.ticks_per.ambient_spawns, 1),
     ] {
         if *value < 0 {
             warnings.push(format!(
@@ -2201,7 +2730,10 @@ fn apply_section(
             .iter()
             .find(|w| w.path.0 == section && w.path.1 == segs.as_slice());
         if let Some(w) = wired {
-            let expected = wired_schema_kind(w).unwrap_or(w.kind);
+            let expected = match w.kind {
+                LeafType::IntOrDefault | LeafType::BoolOrDefault => w.kind,
+                _ => wired_schema_kind(w).unwrap_or(w.kind),
+            };
             check_kind(&value, expected, &dotted(section, &segs), label)?;
             (w.set)(knobs, &value).map_err(|e| format!("{label}: {e}"))?;
             set_path(sec_map, &segs, value);
@@ -2304,7 +2836,7 @@ fn is_leaf_mapping(section: &str, prefix: &[String], m: &Mapping) -> bool {
         // Nothing to descend into; the leaf is the mapping itself.
         return true;
     }
-    if wired_below(section, prefix) {
+    if strictly_wired_below(section, prefix) {
         return false;
     }
     if schema_leaf(section, prefix).is_some() {
@@ -2318,6 +2850,19 @@ fn is_leaf_mapping(section: &str, prefix: &[String], m: &Mapping) -> bool {
             _ => return false,
         };
         s.contains(':') || s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok()
+    })
+}
+
+/// Whether a wired leaf lives strictly below `prefix` (not at `prefix` itself).
+fn strictly_wired_below(section: &str, prefix: &[String]) -> bool {
+    WIRED.iter().any(|w| {
+        w.path.0 == section
+            && w.path.1.len() > prefix.len()
+            && prefix
+                .iter()
+                .map(String::as_str)
+                .zip(w.path.1.iter().copied())
+                .all(|(a, b)| a == b)
     })
 }
 
@@ -2344,6 +2889,18 @@ fn check_kind(value: &Value, kind: LeafType, path: &str, label: &str) -> Result<
         LeafType::String => value.as_str().is_some(),
         LeafType::List => value.as_sequence().is_some(),
         LeafType::Map => value.as_mapping().is_some(),
+        LeafType::IntOrDefault => {
+            value.as_i64().is_some()
+                || value.as_str().is_some_and(|s| s.eq_ignore_ascii_case("default"))
+        }
+        LeafType::BoolOrDefault => {
+            value.is_bool()
+                || value.as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("default")
+                        || s.eq_ignore_ascii_case("true")
+                        || s.eq_ignore_ascii_case("false")
+                })
+        }
     };
     if ok {
         return Ok(());
@@ -2407,11 +2964,19 @@ fn emit_map(
         let known = SECTIONS.contains(&section) || section == "beichen";
         let unwired =
             mark && !muted && known && child.len() >= 2 && !wired_below(section, &child[1..]);
+        let wired_map_here = known
+            && child.len() >= 2
+            && WIRED.iter().any(|w| {
+                w.kind == LeafType::Map
+                    && w.path.0 == section
+                    && w.path.1.len() == child.len() - 1
+                    && w.path.1.iter().copied().eq(child[1..].iter().map(String::as_str))
+            });
         // A mapping whose subtree holds no knob gets the mark on its own
-        // line and mutes every leaf below; otherwise children mark
-        // themselves.
+        // line and mutes every leaf below; a wired `Map` leaf also mutes
+        // its data children so none of them get marked `# not wired`.
         let mute_children = match v {
-            Value::Mapping(mm) => !mm.is_empty() && unwired,
+            Value::Mapping(mm) => !mm.is_empty() && (unwired || wired_map_here),
             _ => muted || unwired,
         };
         let comment = if unwired { " # not wired" } else { "" };

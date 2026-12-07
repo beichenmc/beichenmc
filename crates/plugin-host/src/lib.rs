@@ -713,8 +713,30 @@ pub mod tick_batch {
     });
 }
 
+/// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
+/// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
+/// `on-block-spread`). Zero overhead and zero ABI breakage for legacy guests.
+pub mod block_physics {
+    wasmtime::component::bindgen!({
+        world: "block-physics-extension",
+        path: "wit-block-physics",
+        additional_derives: [PartialEq],
+    });
+}
+
+/// Optional host import (`beichenmc:item-meta@0.1.0`) for reading item-stack
+/// display metadata on the native host without loading `mc-data` inside guest WASM.
+pub mod item_meta {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-item-meta",
+        imports: { default: trappable },
+    });
+}
+
 use arena::beichenmc::arena::arena as arena_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
+use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
@@ -749,11 +771,40 @@ pub use wit::types::{GuiItem, PlayerInfo, PlayerSnapshot, Priority};
 pub use events::{Handler, is_cancelled, kind_of, merge_mutable, priority_rank, sort_handlers};
 use events::incoming_channel_valid;
 pub use stats::PluginStats;
+pub use block_physics::exports::beichenmc::block_physics::block_physics::BlockPos as BlockPhysicsPos;
 pub use tick_batch::exports::beichenmc::tick_batch::tick_batch::{
     MoveBatchItem, MoveBatchVerdict, Vec3 as TickBatchVec3,
 };
 
 const TICK_BATCH_EXPORT_IFACE: &str = "beichenmc:tick-batch/tick-batch@0.1.0";
+const BLOCK_PHYSICS_EXPORT_IFACE: &str = "beichenmc:block-physics/block-physics@0.1.0";
+
+/// Probe an already-instantiated plugin component for the optional
+/// `beichenmc:block-physics/block-physics@0.1.0` export. Returns `None`
+/// silently for unmodified guests that do not export the interface.
+fn probe_block_physics_extension<T>(
+    mut store: impl wasmtime::AsContextMut<Data = T>,
+    instance: &wasmtime::component::Instance,
+    plugin: &str,
+) -> Option<block_physics::BlockPhysicsExtension> {
+    let has_export = instance
+        .get_export_index(&mut store, None, BLOCK_PHYSICS_EXPORT_IFACE)
+        .is_some();
+    if !has_export {
+        return None;
+    }
+    match block_physics::BlockPhysicsExtension::new(&mut store, instance) {
+        Ok(ext) => Some(ext),
+        Err(err) => {
+            tracing::warn!(
+                plugin = %plugin,
+                iface = BLOCK_PHYSICS_EXPORT_IFACE,
+                "plugin exports optional block-physics interface with incompatible signature ({err:#}); ignoring"
+            );
+            None
+        }
+    }
+}
 
 /// Probe an already-instantiated plugin component for the optional
 /// `beichenmc:tick-batch/tick-batch@0.1.0` export. Returns `None` silently for
@@ -828,6 +879,7 @@ pub trait PluginCtx:
     + 'static
     + GuiInstanceLookup
     + arena_wit::Host
+    + item_meta_wit::Host
     + team_nametag_wit::Host
     + udp_wit::Host
     + world_nbt_wit::Host
@@ -860,6 +912,7 @@ impl<T> PluginCtx for T where
         + 'static
         + GuiInstanceLookup
         + arena_wit::Host
+        + item_meta_wit::Host
         + team_nametag_wit::Host
         + udp_wit::Host
         + world_nbt_wit::Host
@@ -1259,6 +1312,8 @@ struct LoadedPlugin<C: 'static> {
     bindings: bindings::Plugin,
     /// Optional `beichenmc:tick-batch@0.1.0` guest export (`None` for legacy guests).
     tick_batch: Option<tick_batch::Extension>,
+    /// Optional `beichenmc:block-physics@0.1.0` guest export (`None` for legacy guests).
+    block_physics: Option<block_physics::BlockPhysicsExtension>,
     name: String,
     file: PathBuf,
     enabled: bool,
@@ -1278,7 +1333,9 @@ pub struct PluginHost<C: 'static> {
     linker: Linker<StoreData<C>>,
     limits: Limits,
     factory: Box<dyn FnMut(&str) -> C + Send>,
-    plugins: Vec<LoadedPlugin<C>>,
+    /// Loaded plugin slots (`None` = unloaded tombstone, reused on next load so
+    /// handler/scheduler `plugin_idx` values never shift).
+    plugins: Vec<Option<LoadedPlugin<C>>>,
     /// Sorted by `(priority, plugin load order, registration order)`.
     handlers: Vec<Handler>,
     /// Enabled, unmuted handlers grouped by `(kind_index, band_index)` in dispatch order.
@@ -1356,6 +1413,7 @@ impl<C: PluginCtx> PluginHost<C> {
         gui_context_wit::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
         // Server-facing interfaces: registered against the context.
         arena_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        item_meta_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -1587,6 +1645,21 @@ impl<C: PluginCtx> PluginHost<C> {
         self.load_file_with_limits(file, limits, |_| {})
     }
 
+    /// Pre-validate fuel compatibility and deserialize/compile the component for
+    /// `file` before mutating any live plugin state.
+    fn prevalidate_file(&mut self, file: &Path, name: &str, limits: &Limits) -> wasmtime::Result<Component> {
+        // A fuel bound needs a metered engine: the instrumentation is
+        // compiled at engine level, so it cannot be granted per plugin later.
+        // Fail closed rather than run the plugin with no CPU bound.
+        if limits.fuel_per_call.is_some() && self.limits.fuel_per_call.is_none() {
+            return Err(wasmtime::Error::msg(format!(
+                "{name}: manifest sets fuel_per_call but this host was built without fuel metering"
+            )));
+        }
+        self.component_for(file, name)
+            .map_err(|e| wasmtime::Error::msg(format!("{name}: not a valid component ({e:#})")))
+    }
+
     /// Load one plugin component from `file` with per-plugin limits (from
     /// the manifest `[limits]` table). The plugin name is the file stem.
     /// Runs instantiation + `on-enable` under `load_budget`; on any error
@@ -1606,16 +1679,121 @@ impl<C: PluginCtx> PluginHost<C> {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "plugin".into());
-        // A fuel bound needs a metered engine: the instrumentation is
-        // compiled at engine level, so it cannot be granted per plugin later.
-        // Fail closed rather than run the plugin with no CPU bound.
-        if limits.fuel_per_call.is_some() && self.limits.fuel_per_call.is_none() {
+        if self.slot_of(&name).is_some() {
             return Err(wasmtime::Error::msg(format!(
-                "{name}: manifest sets fuel_per_call but this host was built without fuel metering"
+                "{name}: plugin is already loaded (use reload)"
             )));
         }
-        let component = self.component_for(file, &name)
-            .map_err(|e| wasmtime::Error::msg(format!("{name}: not a valid component ({e:#})")))?;
+        let component = self.prevalidate_file(file, &name, &limits)?;
+        let slot_idx = self
+            .plugins
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.plugins.len());
+        self.load_component_into_slot(slot_idx, file, name, component, limits, prepare)
+    }
+
+    /// Hot-reload an already-loaded plugin `name` from `file`.
+    ///
+    /// Pre-validates `file` (SHA-256 manifest + Wasmtime deserialization + fuel
+    /// compatibility) **before** disabling or dropping the running instance, so a
+    /// bad artifact leaves the live plugin untouched.
+    pub fn reload_file_with_limits(
+        &mut self,
+        name: &str,
+        file: impl AsRef<Path>,
+        limits: Limits,
+        before_disable: impl FnOnce(&mut C),
+        on_cleanup: impl FnOnce(&mut C),
+        prepare: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
+        let file = file.as_ref();
+        let Some(slot_idx) = self.slot_of(name) else {
+            return Err(wasmtime::Error::msg(format!("{name}: plugin is not loaded")));
+        };
+        let canonical_name = self.plugins[slot_idx]
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        // Pre-validate before tearing down the live instance.
+        let component = self.prevalidate_file(file, &canonical_name, &limits)?;
+        // Cleanly disable and drop the old Store (releases linear memory + UDP sockets).
+        self.unload_slot(slot_idx, before_disable, on_cleanup);
+        self.load_component_into_slot(slot_idx, file, canonical_name, component, limits, prepare)
+    }
+
+    /// Unload a loaded plugin by `name`, invoking `on-disable`, dropping its
+    /// Wasmtime `Store` (freeing linear memory), and purging all registered
+    /// handlers, channels, mutes, and scheduled tasks.
+    pub fn unload_with(
+        &mut self,
+        name: &str,
+        before_disable: impl FnOnce(&mut C),
+        on_cleanup: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
+        let Some(slot_idx) = self.slot_of(name) else {
+            return Err(wasmtime::Error::msg(format!("{name}: plugin is not loaded")));
+        };
+        self.unload_slot(slot_idx, before_disable, on_cleanup);
+        Ok(())
+    }
+
+    /// Unload a loaded plugin by `name` with no extra host callbacks.
+    pub fn unload(&mut self, name: &str) -> wasmtime::Result<()> {
+        self.unload_with(name, |_| {}, |_| {})
+    }
+
+    /// Whether a plugin matching `name` (case-insensitive) is currently loaded.
+    pub fn is_loaded(&self, name: &str) -> bool {
+        self.slot_of(name).is_some()
+    }
+
+    /// Canonical loaded plugin name matching `name` (case-insensitive), if loaded.
+    pub fn canonical_name(&self, name: &str) -> Option<String> {
+        let idx = self.slot_of(name)?;
+        self.plugins[idx].as_ref().map(|p| p.name.clone())
+    }
+
+    fn slot_of(&self, name: &str) -> Option<usize> {
+        self.plugins
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|p| p.name.eq_ignore_ascii_case(name)))
+    }
+
+    fn unload_slot(
+        &mut self,
+        slot_idx: usize,
+        before_disable: impl FnOnce(&mut C),
+        on_cleanup: impl FnOnce(&mut C),
+    ) {
+        if let Some(mut p) = self.plugins[slot_idx].take() {
+            let name = p.name.clone();
+            if p.enabled {
+                before_disable(&mut p.store.data_mut().ctx);
+                Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
+                let res = p.bindings.call_on_disable(&mut p.store);
+                p.store.data_mut().drain_stdio();
+                if let Err(e) = res {
+                    tracing::warn!(plugin = %name, "wasm plugin on-disable trapped during unload: {e:#}");
+                }
+            }
+            on_cleanup(&mut p.store.data_mut().ctx);
+            drop(p);
+            tracing::info!(plugin = %name, "wasm plugin unloaded");
+        }
+        self.rollback_registrations(slot_idx);
+        self.refresh_handlers();
+    }
+
+    fn load_component_into_slot(
+        &mut self,
+        plugin_idx: usize,
+        file: &Path,
+        name: String,
+        component: Component,
+        limits: Limits,
+        prepare: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
         // Publish this component's compiled image so the sampling profiler
         // can attribute a sampled JIT PC to *this* plugin (the perf map is
         // engine-global and names functions, not plugins). Linux-only in the
@@ -1672,7 +1850,6 @@ impl<C: PluginCtx> PluginHost<C> {
             .build();
 
         let ctx = (self.factory)(&name);
-        let plugin_idx = self.plugins.len();
         let data = StoreData {
             ctx,
             plugin: name.clone(),
@@ -1781,6 +1958,7 @@ impl<C: PluginCtx> PluginHost<C> {
             }
         };
         let tick_batch = probe_tick_batch_extension(&mut store, &instance, &name);
+        let block_physics = probe_block_physics_extension(&mut store, &instance, &name);
         store.data_mut().drain_stdio();
 
         // `on-enable` is the handler-registration window. Re-arm the load
@@ -1815,20 +1993,27 @@ impl<C: PluginCtx> PluginHost<C> {
             plugin = %name,
             file = %file.display(),
             tick_batch = tick_batch.is_some(),
+            block_physics = block_physics.is_some(),
             "wasm plugin loaded"
         );
-        self.plugins.push(LoadedPlugin {
+        let loaded = LoadedPlugin {
             store,
             bindings,
             tick_batch,
+            block_physics,
             name,
             file: file.to_path_buf(),
             enabled: true,
             calls: 0,
             traps: 0,
             limits,
-        });
-        // After the push: the new plugin's own handlers must count.
+        };
+        if plugin_idx < self.plugins.len() {
+            self.plugins[plugin_idx] = Some(loaded);
+        } else {
+            self.plugins.push(Some(loaded));
+        }
+        // After installing into the slot: the new plugin's own handlers must count.
         self.refresh_handlers();
         Ok(())
     }
@@ -1858,7 +2043,7 @@ impl<C: PluginCtx> PluginHost<C> {
         let mut counts = [[0usize; 3]; events::NUM_KINDS];
 
         for h in &self.handlers {
-            if !self.plugins.get(h.plugin).is_some_and(|p| p.enabled) {
+            if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
                 continue;
             }
             if has_muted && self.muted.contains(&(h.plugin, h.kind)) {
@@ -1900,7 +2085,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 let dummy = self.handlers[0];
                 self.active_handlers.resize(offset, dummy);
                 for &h in &self.handlers {
-                    if !self.plugins.get(h.plugin).is_some_and(|p| p.enabled) {
+                    if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
                         continue;
                     }
                     if has_muted && self.muted.contains(&(h.plugin, h.kind)) {
@@ -2032,7 +2217,7 @@ impl<C: PluginCtx> PluginHost<C> {
         }
         for hi in range {
             let h = self.active_handlers[hi];
-            if !self.plugins[h.plugin].enabled {
+            if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
                 continue;
             }
             if !plugin_takes_channel(&self.registry, h.plugin, event) {
@@ -2041,7 +2226,9 @@ impl<C: PluginCtx> PluginHost<C> {
             if h.ignore_cancelled && is_cancelled(event) {
                 continue;
             }
-            let p = &mut self.plugins[h.plugin];
+            let Some(p) = self.plugins[h.plugin].as_mut() else {
+                continue;
+            };
             let instance = owner.filter(|owner| owner.plugin.as_ref() == p.name.as_str()).map(|owner| owner.instance);
             // An applied event is the owner's authoritative free-grid snapshot;
             // a foreign guest must not receive it (even as an empty grid).
@@ -2120,14 +2307,14 @@ impl<C: PluginCtx> PluginHost<C> {
     pub fn supports_tick_batch(&self, plugin_idx: usize) -> bool {
         self.plugins
             .get(plugin_idx)
+            .and_then(Option::as_ref)
             .is_some_and(|p| p.enabled && p.tick_batch.is_some())
     }
 
-    /// Number of loaded plugins (valid indices for [`Self::supports_tick_batch`]
-    /// and [`Self::dispatch_tick_batch_to`]).
+    /// Number of currently loaded plugins (excluding unloaded tombstone slots).
     #[inline]
     pub fn plugin_count(&self) -> usize {
-        self.plugins.len()
+        self.plugins.iter().filter(|p| p.is_some()).count()
     }
 
     /// Whether at least one enabled plugin exports `on-tick-batch`.
@@ -2135,6 +2322,7 @@ impl<C: PluginCtx> PluginHost<C> {
     pub fn any_supports_tick_batch(&self) -> bool {
         self.plugins
             .iter()
+            .flatten()
             .any(|p| p.enabled && p.tick_batch.is_some())
     }
 
@@ -2146,7 +2334,7 @@ impl<C: PluginCtx> PluginHost<C> {
         for band in &self.kind_bands[ki] {
             for hi in band.clone() {
                 let h = self.active_handlers[hi];
-                if let Some(p) = self.plugins.get(h.plugin)
+                if let Some(p) = self.plugins.get(h.plugin).and_then(Option::as_ref)
                     && p.enabled
                     && p.tick_batch.is_none()
                 {
@@ -2172,7 +2360,7 @@ impl<C: PluginCtx> PluginHost<C> {
         if moves.is_empty() && tick_ends.is_empty() {
             return Vec::new();
         }
-        let Some(p) = self.plugins.get_mut(plugin_idx) else {
+        let Some(p) = self.plugins.get_mut(plugin_idx).and_then(Option::as_mut) else {
             return Vec::new();
         };
         if !p.enabled || p.tick_batch.is_none() {
@@ -2239,6 +2427,162 @@ impl<C: PluginCtx> PluginHost<C> {
         merge_tick_batch_verdicts(moves.len(), combined)
     }
 
+    /// True when at least one enabled plugin exports `beichenmc:block-physics@0.1.0`.
+    pub fn any_supports_block_physics(&self) -> bool {
+        self.plugins
+            .iter()
+            .flatten()
+            .any(|p| p.enabled && p.block_physics.is_some())
+    }
+
+    /// Dispatch a piston push/retract check to every enabled plugin exporting
+    /// `beichenmc:block-physics@0.1.0`. Returns `true` if any plugin cancels it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_block_piston(
+        &mut self,
+        world: &str,
+        piston: BlockPhysicsPos,
+        direction: u8,
+        extending: bool,
+        moved_from: &[BlockPhysicsPos],
+        moved_to: &[BlockPhysicsPos],
+        destroyed: &[BlockPhysicsPos],
+    ) -> bool {
+        let mut cancelled = false;
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
+                continue;
+            };
+            if !p.enabled || p.block_physics.is_none() {
+                continue;
+            }
+            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
+            let res = p
+                .block_physics
+                .as_ref()
+                .expect("checked is_some above")
+                .beichenmc_block_physics_block_physics()
+                .call_on_block_piston(
+                    &mut p.store,
+                    world,
+                    piston,
+                    direction,
+                    extending,
+                    moved_from,
+                    moved_to,
+                    destroyed,
+                );
+            match res {
+                Ok(vetoed) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "block-physics:piston".into(), &mut p.store);
+                    }
+                    p.store.data_mut().drain_stdio();
+                    if vetoed {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let why = format!("on-block-piston trapped: {e:#}");
+                    self.disable(i, why);
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Dispatch a fluid-flow check (`water` / `lava`) to every enabled plugin
+    /// exporting `beichenmc:block-physics@0.1.0`. Returns `true` if any plugin cancels it.
+    pub fn dispatch_block_from_to(
+        &mut self,
+        world: &str,
+        from: BlockPhysicsPos,
+        to: BlockPhysicsPos,
+        fluid: &str,
+    ) -> bool {
+        let mut cancelled = false;
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
+                continue;
+            };
+            if !p.enabled || p.block_physics.is_none() {
+                continue;
+            }
+            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
+            let res = p
+                .block_physics
+                .as_ref()
+                .expect("checked is_some above")
+                .beichenmc_block_physics_block_physics()
+                .call_on_block_from_to(&mut p.store, world, from, to, fluid);
+            match res {
+                Ok(vetoed) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "block-physics:from-to".into(), &mut p.store);
+                    }
+                    p.store.data_mut().drain_stdio();
+                    if vetoed {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let why = format!("on-block-from-to trapped: {e:#}");
+                    self.disable(i, why);
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Dispatch a fire-spread / burnout / lava-ignition check to every enabled plugin
+    /// exporting `beichenmc:block-physics@0.1.0`. Returns `true` if any plugin cancels it.
+    pub fn dispatch_block_spread(
+        &mut self,
+        world: &str,
+        source: BlockPhysicsPos,
+        target: BlockPhysicsPos,
+        block: &str,
+    ) -> bool {
+        let mut cancelled = false;
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
+                continue;
+            };
+            if !p.enabled || p.block_physics.is_none() {
+                continue;
+            }
+            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
+            let res = p
+                .block_physics
+                .as_ref()
+                .expect("checked is_some above")
+                .beichenmc_block_physics_block_physics()
+                .call_on_block_spread(&mut p.store, world, source, target, block);
+            match res {
+                Ok(vetoed) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "block-physics:spread".into(), &mut p.store);
+                    }
+                    p.store.data_mut().drain_stdio();
+                    if vetoed {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let why = format!("on-block-spread trapped: {e:#}");
+                    self.disable(i, why);
+                }
+            }
+        }
+        cancelled
+    }
+
     /// Offer `label` to one plugin's `on-command` (the bridge calls the
     /// plugin whose manifest declares the command root first). Returns
     /// `true` when the plugin claimed the command; a trap disables the
@@ -2250,13 +2594,15 @@ impl<C: PluginCtx> PluginHost<C> {
         label: &str,
         args: &[String],
     ) -> bool {
-        let Some(i) = self.plugins.iter().position(|p| p.name == plugin) else {
+        let Some(i) = self.slot_of(plugin) else {
             return false;
         };
-        if !self.plugins[i].enabled {
+        let Some(p) = self.plugins[i].as_mut() else {
+            return false;
+        };
+        if !p.enabled {
             return false;
         }
-        let p = &mut self.plugins[i];
         Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
         let res = p
             .bindings
@@ -2289,13 +2635,15 @@ impl<C: PluginCtx> PluginHost<C> {
         label: &str,
         args: &[String],
     ) -> Vec<String> {
-        let Some(i) = self.plugins.iter().position(|p| p.name == plugin) else {
+        let Some(i) = self.slot_of(plugin) else {
             return Vec::new();
         };
-        if !self.plugins[i].enabled {
+        let Some(p) = self.plugins[i].as_mut() else {
+            return Vec::new();
+        };
+        if !p.enabled {
             return Vec::new();
         }
-        let p = &mut self.plugins[i];
         Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
         let res = p
             .bindings
@@ -2353,7 +2701,7 @@ impl<C: PluginCtx> PluginHost<C> {
         for (plugin, id) in due {
             // Defensive: a task tagged with an out-of-range plugin index
             // (a failed load whose rollback was bypassed) is skipped —
-            let Some(p) = self.plugins.get_mut(plugin) else {
+            let Some(p) = self.plugins.get_mut(plugin).and_then(Option::as_mut) else {
                 continue;
             };
             if !p.enabled {
@@ -2388,10 +2736,12 @@ impl<C: PluginCtx> PluginHost<C> {
     /// e.g. at server shutdown. Trapping plugins are disabled here too.
     pub fn shutdown(&mut self) {
         for i in 0..self.plugins.len() {
-            if !self.plugins[i].enabled {
+            let Some(p) = self.plugins[i].as_mut() else {
+                continue;
+            };
+            if !p.enabled {
                 continue;
             }
-            let p = &mut self.plugins[i];
             Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
             let res = p.bindings.call_on_disable(&mut p.store);
             p.store.data_mut().drain_stdio();
@@ -2405,7 +2755,9 @@ impl<C: PluginCtx> PluginHost<C> {
     /// Disable a plugin after a trap; it is skipped by all future
     /// dispatches. The store is kept so the plugin can still be listed.
     fn disable(&mut self, index: usize, why: String) {
-        let p = &mut self.plugins[index];
+        let Some(p) = self.plugins[index].as_mut() else {
+            return;
+        };
         p.enabled = false;
         p.traps += 1;
         let plugin = p.name.clone();
@@ -2427,6 +2779,7 @@ impl<C: PluginCtx> PluginHost<C> {
     pub fn plugins(&self) -> Vec<PluginInfo> {
         self.plugins
             .iter()
+            .flatten()
             .map(|p| PluginInfo {
                 name: p.name.clone(),
                 file: p.file.clone(),
@@ -2438,7 +2791,7 @@ impl<C: PluginCtx> PluginHost<C> {
     }
     /// Whether `name` is loaded and still enabled.
     pub fn is_enabled(&self, name: &str) -> bool {
-        self.plugins.iter().any(|p| p.name == name && p.enabled)
+        self.plugins.iter().flatten().any(|p| p.name == name && p.enabled)
     }
 
     /// Guest names a trap disabled since the previous call. The server drains
@@ -2488,7 +2841,7 @@ impl<C: PluginCtx> PluginHost<C> {
     /// Any plugin still enabled — dispatch and snapshot refreshes are
     /// no-ops when none survive (skips per-tick allocation).
     pub fn any_enabled(&self) -> bool {
-        self.plugins.iter().any(|p| p.enabled)
+        self.plugins.iter().flatten().any(|p| p.enabled)
     }
 
 
@@ -2496,20 +2849,20 @@ impl<C: PluginCtx> PluginHost<C> {
     /// bridge uses this to install/clear its per-call server pointer on
     /// each [`PluginCtx`] before/after a synchronous guest call.
     pub fn for_each_ctx(&mut self, mut f: impl FnMut(&mut C)) {
-        for p in self.plugins.iter_mut() {
+        for p in self.plugins.iter_mut().flatten() {
             f(&mut p.store.data_mut().ctx);
         }
     }
 
-    /// Drop every handler, task and id counter a failed load left behind
-    /// for `plugin_idx`. A plugin whose `on-enable` traps is never pushed
-    /// to `plugins`, so its index is reused by the next load: without the
-    /// rollback the leftovers either fire under the next plugin's id or
-    /// index out of bounds on the tick thread.
+    /// Drop every handler, task, mute, and id counter a failed load or unload
+    /// left behind for `plugin_idx`. A slot whose `on-enable` traps or that is
+    /// unloaded can be reused by a subsequent load: without the rollback the
+    /// leftovers either fire under the next plugin's id or index out of bounds.
     fn rollback_registrations(&self, plugin_idx: usize) {
         {
             let mut reg = self.registry.lock();
             reg.handlers.retain(|h| h.plugin != plugin_idx);
+            reg.muted.retain(|(p, _)| *p != plugin_idx);
             reg.forget_channels(plugin_idx);
             reg.next_id.remove(&plugin_idx);
             reg.in_enable = false;

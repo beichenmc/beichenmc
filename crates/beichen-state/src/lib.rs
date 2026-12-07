@@ -45,6 +45,7 @@ pub mod tick_phase;
 pub mod tick_stats;
 pub mod tickrate;
 pub mod tier2;
+pub mod update_check;
 pub mod usercache;
 pub mod waypoints;
 pub mod world_names;
@@ -54,7 +55,7 @@ pub use domains::{
     DbSlot, EffectBatch, EffectQueue, PlayerSet, RuntimeServices, ServerCore, ServerState,
     StateSlot, WorldSet, register_host_ops_caster,
 };
-pub use hooks::{GameHooks, GameSlot, HostOps, NoopHooks, PluginProfileStats};
+pub use hooks::{GameHooks, GameSlot, HostOps, NoopHooks, PluginAdminOp, PluginProfileStats};
 pub use level::{CrossLevelOp, CrossLevelRider, Level, LevelId};
 pub use player_view::{PlayerView, TickContext};
 pub use tier2::{ScratchGuard, Tier2Pool, WorkerScratch, WorkerScratchPool};

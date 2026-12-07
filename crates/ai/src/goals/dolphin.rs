@@ -659,7 +659,9 @@ impl Goal for DolphinSwimToTreasureGoal {
 
     /// `canUse` (`Dolphin`).
     fn can_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
-        ctx.mob.dolphin_got_fish && ctx.mob.air_supply >= 100
+        !ctx.world.dolphin_disable_treasure_searching()
+            && ctx.mob.dolphin_got_fish
+            && ctx.mob.air_supply >= 100
     }
 
     /// `canContinueToUse` (`Dolphin`).

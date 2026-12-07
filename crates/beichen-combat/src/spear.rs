@@ -103,17 +103,27 @@ impl SpearAttacker {
 /// `stack.has(DataComponents.PIERCING_WEAPON)` for one stack — the attack
 /// packet's gate (`ServerGamePacketListenerImpl`).
 pub fn is_piercing_weapon(stack: &mc_protocol::item::ItemStack) -> bool {
+    if stack.patch.get(mc_data::components::PIERCING_WEAPON).is_some() {
+        return true;
+    }
+    if stack.patch.removed().contains(&mc_data::components::PIERCING_WEAPON) {
+        return false;
+    }
     let defaults = beichen_menu::defaults::for_item(stack.item);
     defaults.patch.get("minecraft:piercing_weapon").is_some()
-        || stack.patch.get(mc_data::components::PIERCING_WEAPON).is_some()
 }
 
 /// `stack.has(DataComponents.KINETIC_WEAPON)` — the held-charge gate
 /// (`Item`).
 pub fn is_kinetic_weapon(stack: &mc_protocol::item::ItemStack) -> bool {
+    if stack.patch.get(mc_data::components::KINETIC_WEAPON).is_some() {
+        return true;
+    }
+    if stack.patch.removed().contains(&mc_data::components::KINETIC_WEAPON) {
+        return false;
+    }
     let defaults = beichen_menu::defaults::for_item(stack.item);
     defaults.patch.get("minecraft:kinetic_weapon").is_some()
-        || stack.patch.get(mc_data::components::KINETIC_WEAPON).is_some()
 }
 
 /// `ItemStack.getAttackAnimation()` (`ItemStack`) for one stack:

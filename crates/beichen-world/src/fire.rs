@@ -595,12 +595,12 @@ pub fn tick_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockSta
     // Burnout of the six neighbours (FireBlock), in vanilla's order.
     let increased = increased_burnout_at(server, pos);
     let chances = burnout_chances(increased);
-    check_burn_out(server, step(pos, 5), chances[0], age); // east
-    check_burn_out(server, step(pos, 4), chances[1], age); // west
-    check_burn_out(server, step(pos, 0), chances[2], age); // below
-    check_burn_out(server, step(pos, 1), chances[3], age); // above
-    check_burn_out(server, step(pos, 2), chances[4], age); // north
-    check_burn_out(server, step(pos, 3), chances[5], age); // south
+    check_burn_out(server, pos, step(pos, 5), chances[0], age); // east
+    check_burn_out(server, pos, step(pos, 4), chances[1], age); // west
+    check_burn_out(server, pos, step(pos, 0), chances[2], age); // below
+    check_burn_out(server, pos, step(pos, 1), chances[3], age); // above
+    check_burn_out(server, pos, step(pos, 2), chances[4], age); // north
+    check_burn_out(server, pos, step(pos, 3), chances[5], age); // south
 
     // Ignition volume (FireBlock): dx, dz in -1..=1, dy in -1..=4 (origin skipped), rate 100 (+100 per
     // level above y+1), odds `(ignite + 40 + difficulty*7) / (age+30)`, halved where burnout is increased. The
@@ -638,7 +638,9 @@ pub fn tick_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockSta
                     let bump = rng.next_int_bound(5) / 4;
                     server.world_ticks_mut().random = rng;
                     let spread_age = (age + bump).min(15);
-                    server.set_block(tp, state_with_age(server, tp, spread_age), flags::UPDATE_ALL);
+                    if server.block_spread_allowed(pos, tp, "minecraft:fire") {
+                        server.set_block(tp, state_with_age(server, tp, spread_age), flags::UPDATE_ALL);
+                    }
                 }
             }
         }
@@ -702,13 +704,16 @@ pub fn burnout_chances(increased: bool) -> [i32; 6] {
 /// `FireBlock.checkBurnOut` (`FireBlock`): `nextInt(chance) < burnOdds` → the neighbour ignites in place
 /// (a young fire, outside the rain) or is removed. A TNT block is primed after either (`TntBlock.prime`,
 /// `FireBlock`).
-fn check_burn_out(server: &mut impl LevelAccess, pos: BlockPos, chance: i32, age: i32) {
+fn check_burn_out(server: &mut impl LevelAccess, source: BlockPos, pos: BlockPos, chance: i32, age: i32) {
     let old = server.get_block(pos);
     let odds = burn_odds(old);
     let mut rng = server.world_ticks().random;
     let roll = rng.next_int_bound(chance);
     server.world_ticks_mut().random = rng;
     if roll >= odds {
+        return;
+    }
+    if !server.block_spread_allowed(source, pos, "minecraft:fire") {
         return;
     }
     // `random.nextInt(age + 10) < 5 && !level.isRainingAt(pos)`: the draw is always taken, the rain check only reads.

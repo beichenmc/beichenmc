@@ -2050,3 +2050,123 @@ fn tick_batch_empty_host_is_noop_and_bounds_safe() {
     assert!(host.dispatch_tick_batch(&moves, &tick_ends).is_empty());
     assert!(host.dispatch_tick_batch_to(0, &moves, &tick_ends).is_empty());
 }
+
+// ---------- runtime hot-load, hot-reload, and unload ----------
+
+#[test]
+fn hot_unload_and_slot_reuse_purges_handlers_and_keeps_siblings() {
+    use beichen_plugin_host::EventKind;
+    let (mut host, state) = host_with(FakeState::default());
+    host.load_file(plugin_wasm("handlers")).unwrap();
+    host.load_file(plugin_wasm("mutator")).unwrap();
+    assert_eq!(host.plugin_count(), 2);
+    assert!(host.is_loaded("handlers"));
+    assert!(host.is_loaded("mutator"));
+
+    // Duplicate load of an already-loaded plugin is rejected.
+    let dup = host.load_file(plugin_wasm("handlers"));
+    assert!(dup.is_err(), "duplicate load must fail");
+    assert_eq!(host.plugin_count(), 2);
+
+    let v_before = host.listen_version();
+    let mut disable_called = false;
+    let mut cleanup_called = false;
+    host.unload_with(
+        "handlers",
+        |_| disable_called = true,
+        |_| cleanup_called = true,
+    )
+    .unwrap();
+    assert!(disable_called, "before_disable must run on enabled plugin unload");
+    assert!(cleanup_called, "on_cleanup must run on unload");
+    assert_eq!(host.plugin_count(), 1);
+    assert!(!host.is_loaded("handlers"));
+    assert!(host.is_loaded("mutator"));
+    assert_ne!(host.listen_version(), v_before, "listen_version must advance on handler purge");
+
+    // `handlers`'s AsyncChat LOW cancel must no longer fire after unload.
+    state.lock().logs.clear();
+    let out = host.dispatch(chat("hen", "after-unload"), |_| {});
+    assert!(!beichen_plugin_host::is_cancelled(&out), "unloaded handlers plugin must not cancel chat");
+    assert!(
+        !log_messages(&state).iter().any(|(_, m)| m == "LOW-RAN"),
+        "unloaded handlers plugin must not run"
+    );
+
+    // Re-loading `handlers` reuses the freed tombstone slot and restores its handlers.
+    host.load_file(plugin_wasm("handlers")).unwrap();
+    assert_eq!(host.plugin_count(), 2);
+    assert!(host.has_enabled_handler(EventKind::AsyncChat));
+    state.lock().logs.clear();
+    let out = host.dispatch(chat("hen", "reloaded"), |_| {});
+    assert!(beichen_plugin_host::is_cancelled(&out));
+    assert!(log_messages(&state).iter().any(|(_, m)| m == "LOW-RAN"));
+}
+
+#[test]
+fn hot_reload_prevalidates_before_unloading_live_instance() {
+    let (mut host, state) = host_with(FakeState::default());
+    host.load_file(plugin_wasm("handlers")).unwrap();
+    assert_eq!(host.plugin_count(), 1);
+
+    // Point reload at corrupt bytes: pre-validation must fail BEFORE calling
+    // on-disable or dropping the live instance.
+    let bad_dir = cache_test_dir("reload-bad");
+    let bad_file = bad_dir.join("handlers.wasm");
+    std::fs::write(&bad_file, b"not valid wasm bytes").unwrap();
+    let mut disable_called = false;
+    let mut cleanup_called = false;
+    let err = host.reload_file_with_limits(
+        "handlers",
+        &bad_file,
+        Limits::default(),
+        |_| disable_called = true,
+        |_| cleanup_called = true,
+        |_| {},
+    );
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    assert!(err.is_err(), "corrupt reload must fail");
+    assert!(!disable_called, "pre-validation failure must not disable live plugin");
+    assert!(!cleanup_called, "pre-validation failure must not clean up live plugin");
+    assert!(host.is_loaded("handlers"), "live plugin must remain loaded after bad reload");
+
+    // Live plugin still handles events normally.
+    state.lock().logs.clear();
+    let out = host.dispatch(chat("hen", "still-alive"), |_| {});
+    assert!(beichen_plugin_host::is_cancelled(&out));
+
+    // Valid reload replaces the plugin cleanly.
+    let mut disable_ran = false;
+    let mut cleanup_ran = false;
+    let mut prepare_ran = false;
+    host.reload_file_with_limits(
+        "handlers",
+        plugin_wasm("handlers"),
+        Limits::default(),
+        |_| disable_ran = true,
+        |_| cleanup_ran = true,
+        |_| prepare_ran = true,
+    )
+    .unwrap();
+    assert!(disable_ran && cleanup_ran && prepare_ran);
+    assert!(host.is_loaded("handlers"));
+    assert_eq!(host.plugin_count(), 1);
+
+    state.lock().logs.clear();
+    let out = host.dispatch(chat("hen", "after-reload"), |_| {});
+    assert!(beichen_plugin_host::is_cancelled(&out));
+
+    // Reloading into a guest whose `on-enable` traps tears down the old instance
+    // and leaves the slot unloaded (not half-initialized).
+    let trap_err = host.reload_file_with_limits(
+        "handlers",
+        plugin_wasm("trapenable"),
+        Limits::default(),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    assert!(trap_err.is_err(), "trapping on-enable must fail reload");
+    assert!(!host.is_loaded("handlers"), "failed on-enable must leave slot unloaded");
+    assert_eq!(host.plugin_count(), 0);
+}

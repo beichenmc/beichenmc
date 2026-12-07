@@ -10,25 +10,32 @@
 //!   discrete combat/border events, and PvE milestone markers, then hands
 //!   ownership to a background thread on round/run end via O(1) move.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::format::{
-    ArenaSnapshot, BlockDelta, MobSample, PoseSample, ProjectileSample, ReplayEvent, ReplayFile,
-    ReplayHeader, ReplayMarker, RosterEntry, dimension,
+    ArenaSnapshot, BlockDelta, HudDelta, HudState, INV_SLOTS, InvDelta, ItemMetaEntry, ItemSlot,
+    MobSample, PoseSample, ProjectileSample, ReplayEvent, ReplayFile, ReplayHeader, ReplayMarker,
+    RosterEntry, dimension, item_meta_flags,
 };
 
-/// Hard cap on recorded block deltas per round/run (~10 MB RAM worst-case).
-pub const MAX_DELTAS: usize = 524_288;
-/// Hard cap on recorded pose samples per round/run (supports 60–90 min 50p UHC).
+/// Hard cap on recorded block deltas per round/run (supports tick-0 pre-match diffs + 2h 50p UHC).
+pub const MAX_DELTAS: usize = 1_048_576;
+/// Hard cap on recorded pose samples per round/run (supports 2h 50p UHC).
 pub const MAX_POSES: usize = 4_194_304;
-/// Hard cap on discrete combat/swing/border events per round/run.
-pub const MAX_EVENTS: usize = 262_144;
+/// Hard cap on discrete combat/swing/border events per round/run (supports 2h 50p UHC).
+pub const MAX_EVENTS: usize = 1_048_576;
 /// Hard cap on 20 Hz transient projectile samples per round/run.
 pub const MAX_PROJECTILES: usize = 524_288;
-/// Hard cap on 10 Hz / 5 Hz living mob samples per run.
-pub const MAX_MOBS: usize = 524_288;
+/// Hard cap on 10 Hz / 5 Hz living mob samples per run (supports 2h 50p UHC).
+pub const MAX_MOBS: usize = 2_097_152;
 /// Hard cap on named timeline markers per run.
 pub const MAX_MARKERS: usize = 4_096;
+/// Hard cap on deduplicated item-metadata signatures per replay (v6+).
+pub const MAX_ITEM_META: usize = 4_096;
+/// Hard cap on bidirectional inventory slot deltas per replay (v6+, supports 2h 50p UHC).
+pub const MAX_INV_DELTAS: usize = 1_048_576;
+/// Hard cap on bidirectional HUD state deltas per replay (v6+, supports 2h 50p UHC).
+pub const MAX_HUD_DELTAS: usize = 1_048_576;
 
 /// Inclusive world-space box for scoped block-delta recording.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +83,10 @@ struct SlotDeltaState {
     offset_x: i32,
     offset_z: i32,
     current_tick: u32,
+    /// Optional chunk allowlist (`(cx, cz)` in world chunk coordinates). When
+    /// `Some`, only mutations inside already-captured chunks are recorded so
+    /// uncaptured chunks in live-world UHC matches never consume delta budget.
+    allowed_chunks: Option<FxHashSet<(i32, i32)>>,
     deltas: Vec<BlockDelta>,
     overflowed: bool,
 }
@@ -84,6 +95,9 @@ struct SlotDeltaState {
 #[derive(Default)]
 pub struct BlockDeltaSink {
     slots: Vec<SlotDeltaState>,
+    /// Nesting depth of suppressed mutation scopes (e.g. cosmetic random-tick
+    /// plant/soil growth). While `> 0`, [`Self::record`] is a fast no-op.
+    suppress_depth: u32,
 }
 
 impl BlockDeltaSink {
@@ -110,6 +124,39 @@ impl BlockDeltaSink {
         offset_x: i32,
         offset_z: i32,
     ) {
+        self.begin_slot_inner(id, dim, region, offset_x, offset_z, None);
+    }
+
+    /// Start recording block changes for a live-world slot that only accepts
+    /// deltas inside explicitly captured chunks registered via [`Self::allow_chunk`]
+    /// / [`Self::allow_chunks`].
+    pub fn begin_live_slot_with_dim(
+        &mut self,
+        id: u64,
+        dim: u8,
+        region: ReplayRegion,
+        offset_x: i32,
+        offset_z: i32,
+    ) {
+        self.begin_slot_inner(
+            id,
+            dim,
+            region,
+            offset_x,
+            offset_z,
+            Some(FxHashSet::default()),
+        );
+    }
+
+    fn begin_slot_inner(
+        &mut self,
+        id: u64,
+        dim: u8,
+        region: ReplayRegion,
+        offset_x: i32,
+        offset_z: i32,
+        allowed_chunks: Option<FxHashSet<(i32, i32)>>,
+    ) {
         let dim = dimension::clamp(dim);
         if let Some(existing) = self.slots.iter_mut().find(|s| s.id == id) {
             existing.dim = dim;
@@ -117,6 +164,7 @@ impl BlockDeltaSink {
             existing.offset_x = offset_x;
             existing.offset_z = offset_z;
             existing.current_tick = 0;
+            existing.allowed_chunks = allowed_chunks;
             existing.deltas.clear();
             existing.overflowed = false;
             return;
@@ -128,9 +176,50 @@ impl BlockDeltaSink {
             offset_x,
             offset_z,
             current_tick: 0,
+            allowed_chunks,
             deltas: Vec::with_capacity(4_096),
             overflowed: false,
         });
+    }
+
+    /// Allow deltas in chunk `(cx, cz)` for a live-world slot `id`.
+    #[inline]
+    pub fn allow_chunk(&mut self, id: u64, cx: i32, cz: i32) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.id == id)
+            && let Some(ref mut allowed) = s.allowed_chunks
+        {
+            allowed.insert((cx, cz));
+        }
+    }
+
+    /// Allow deltas in a batch of `(cx, cz)` chunks for a live-world slot `id`.
+    pub fn allow_chunks(&mut self, id: u64, chunks: &[(i32, i32)]) {
+        if chunks.is_empty() {
+            return;
+        }
+        if let Some(s) = self.slots.iter_mut().find(|s| s.id == id)
+            && let Some(ref mut allowed) = s.allowed_chunks
+        {
+            allowed.extend(chunks.iter().copied());
+        }
+    }
+
+    /// Temporarily suppress recording (e.g. during cosmetic random-tick growth).
+    /// Must be paired with [`Self::pop_suppress`].
+    #[inline]
+    pub fn push_suppress(&mut self) {
+        self.suppress_depth = self.suppress_depth.saturating_add(1);
+    }
+
+    /// End a suppression scope started with [`Self::push_suppress`].
+    #[inline]
+    pub fn pop_suppress(&mut self) {
+        self.suppress_depth = self.suppress_depth.saturating_sub(1);
+    }
+
+    #[inline]
+    pub fn is_suppressed(&self) -> bool {
+        self.suppress_depth > 0
     }
 
     /// Update the relative tick for `id`.
@@ -172,22 +261,36 @@ impl BlockDeltaSink {
 
     #[inline]
     pub fn wants(&self, x: i32, y: i32, z: i32) -> bool {
-        if self.slots.is_empty() {
+        if self.slots.is_empty() || self.suppress_depth > 0 {
             return false;
         }
-        self.slots.iter().any(|s| s.region.contains(x, y, z))
+        let cx = x >> 4;
+        let cz = z >> 4;
+        self.slots.iter().any(|s| {
+            s.region.contains(x, y, z)
+                && s.allowed_chunks
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&(cx, cz)))
+        })
     }
 
     /// Record one real block change (`old_state != new_state`) into any active
-    /// slot whose region contains `(x, y, z)`.
+    /// slot whose region (and optional captured-chunk allowlist) contains `(x, y, z)`.
     #[inline]
     pub fn record(&mut self, x: i32, y: i32, z: i32, old_state: u16, new_state: u16) {
-        if old_state == new_state || self.slots.is_empty() {
+        if old_state == new_state || self.slots.is_empty() || self.suppress_depth > 0 {
             return;
         }
+        let cx = x >> 4;
+        let cz = z >> 4;
         let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         for s in &mut self.slots {
             if !s.region.contains(x, y, z) {
+                continue;
+            }
+            if let Some(ref allowed) = s.allowed_chunks
+                && !allowed.contains(&(cx, cz))
+            {
                 continue;
             }
             if s.deltas.len() >= MAX_DELTAS {
@@ -249,6 +352,16 @@ pub struct MatchRecorder {
     markers: Vec<ReplayMarker>,
     meta_json: String,
     last_border: [Option<(f32, f32, f32)>; 3],
+    // v6: per-player 41-slot inventory & HUD delta tracking
+    item_meta: Vec<ItemMetaEntry>,
+    item_meta_index: FxHashMap<ItemMetaEntry, u16>,
+    inv_deltas: Vec<InvDelta>,
+    hud_deltas: Vec<HudDelta>,
+    last_inv_state_id: FxHashMap<u16, i32>,
+    last_inv: FxHashMap<u16, [ItemSlot; INV_SLOTS]>,
+    last_hud: FxHashMap<u16, HudState>,
+    // v7: worldgen seeds [Overworld, Nether, End]
+    seeds: [i64; 3],
 }
 
 impl MatchRecorder {
@@ -282,6 +395,14 @@ impl MatchRecorder {
             markers: Vec::new(),
             meta_json: String::new(),
             last_border: [None; 3],
+            item_meta: Vec::new(),
+            item_meta_index: FxHashMap::default(),
+            inv_deltas: Vec::with_capacity(4_096),
+            hud_deltas: Vec::with_capacity(2_048),
+            last_inv_state_id: FxHashMap::default(),
+            last_inv: FxHashMap::default(),
+            last_hud: FxHashMap::default(),
+            seeds: [0i64; 3],
         }
     }
 
@@ -320,6 +441,14 @@ impl MatchRecorder {
             markers: Vec::with_capacity(64),
             meta_json,
             last_border: [None; 3],
+            item_meta: Vec::new(),
+            item_meta_index: FxHashMap::default(),
+            inv_deltas: Vec::with_capacity(4_096),
+            hud_deltas: Vec::with_capacity(2_048),
+            last_inv_state_id: FxHashMap::default(),
+            last_inv: FxHashMap::default(),
+            last_hud: FxHashMap::default(),
+            seeds: [0i64; 3],
         }
     }
 
@@ -341,6 +470,96 @@ impl MatchRecorder {
 
     pub fn marker_count(&self) -> usize {
         self.markers.len()
+    }
+
+    pub fn inv_delta_count(&self) -> usize {
+        self.inv_deltas.len()
+    }
+
+    pub fn hud_delta_count(&self) -> usize {
+        self.hud_deltas.len()
+    }
+
+    /// Intern a non-plain item's metadata (custom name, enchants/potion detail, glint)
+    /// into the per-replay deduplicated table, returning its 1-based `meta_id`.
+    /// Returns `0` when all fields are empty/default or the cap is reached.
+    pub fn intern_item_meta(&mut self, custom_name: &str, detail: &str, glint: bool) -> u16 {
+        let flags = if glint { item_meta_flags::GLINT } else { 0 };
+        if custom_name.is_empty() && detail.is_empty() && flags == 0 {
+            return 0;
+        }
+        let key = ItemMetaEntry {
+            custom_name: custom_name.to_owned(),
+            detail: detail.to_owned(),
+            flags,
+        };
+        if let Some(&id) = self.item_meta_index.get(&key) {
+            return id;
+        }
+        if self.item_meta.len() >= MAX_ITEM_META {
+            return 0;
+        }
+        let id = (self.item_meta.len() + 1) as u16;
+        self.item_meta.push(key.clone());
+        self.item_meta_index.insert(key, id);
+        id
+    }
+
+    /// Fast O(1) check whether a player's `Inventory::state_id` changed since their
+    /// last recorded inventory snapshot (or they haven't been snapshotted yet).
+    #[inline]
+    pub fn inventory_needs_sample(&self, player_slot: u16, state_id: i32) -> bool {
+        self.last_inv_state_id.get(&player_slot) != Some(&state_id)
+    }
+
+    /// Diff a player's 41 survival slots against their shadow copy and emit
+    /// bidirectional [`InvDelta`]s only for slots that actually changed.
+    pub fn record_inventory_snapshot(
+        &mut self,
+        tick: u32,
+        player_slot: u16,
+        state_id: i32,
+        current: [ItemSlot; INV_SLOTS],
+    ) {
+        self.last_inv_state_id.insert(player_slot, state_id);
+        let prev = self
+            .last_inv
+            .entry(player_slot)
+            .or_insert([ItemSlot::EMPTY; INV_SLOTS]);
+        for (i, &new_item) in current.iter().enumerate() {
+            let old_item = prev[i];
+            if old_item != new_item {
+                prev[i] = new_item;
+                if self.inv_deltas.len() < MAX_INV_DELTAS {
+                    self.inv_deltas.push(InvDelta {
+                        tick,
+                        player_slot,
+                        inv_slot: i as u8,
+                        old_item,
+                        new_item,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Record a player's HUD state (`selected_hotbar`, `food`, `xp_level`) only
+    /// when it differs from their last recorded [`HudState`].
+    pub fn sample_hud(&mut self, tick: u32, player_slot: u16, new: HudState) {
+        let prev = self.last_hud.get(&player_slot).copied();
+        if prev == Some(new) {
+            return;
+        }
+        let old = prev.unwrap_or_default();
+        self.last_hud.insert(player_slot, new);
+        if self.hud_deltas.len() < MAX_HUD_DELTAS {
+            self.hud_deltas.push(HudDelta {
+                tick,
+                player_slot,
+                old,
+                new,
+            });
+        }
     }
 
     #[inline]
@@ -476,6 +695,7 @@ impl MatchRecorder {
                 half_size: self.region.half_size(),
                 arena_sha256: self.arena_sha256,
                 roster: self.roster,
+                seeds: self.seeds,
             },
             deltas,
             poses: self.poses,
@@ -489,8 +709,70 @@ impl MatchRecorder {
             } else {
                 None
             },
+            item_meta: self.item_meta,
+            inv_deltas: self.inv_deltas,
+            hud_deltas: self.hud_deltas,
         }
     }
+
+    /// Record raw worldgen seeds for `[Overworld, Nether, End]` in the v7 header.
+    pub fn set_seeds(&mut self, seeds: [i64; 3]) {
+        self.seeds = seeds;
+    }
+
+    /// Set the raw worldgen seed for a single replay dimension (`0..=2`).
+    pub fn set_seed(&mut self, dim: u8, seed: i64) {
+        let idx = dimension::clamp(dim) as usize;
+        self.seeds[idx] = seed;
+    }
+}
+
+/// Coalesce same-tick mutations at identical `(dim, x, y, z)` coordinates:
+/// - `A -> B` followed by `B -> C` within the same tick collapses to `A -> C`.
+/// - Transient `A -> B -> A` roundtrips within the same tick are dropped.
+/// - Raw `A -> A` no-ops are dropped.
+///
+/// Exact tick boundaries and chronological order across different ticks are
+/// preserved so forward AND reverse `seek_tick` scrubbing remain bit-exact.
+pub fn coalesce_block_deltas(deltas: Vec<BlockDelta>) -> Vec<BlockDelta> {
+    if deltas.is_empty() {
+        return deltas;
+    }
+    let mut out = Vec::with_capacity(deltas.len());
+    let mut tick_buf: Vec<BlockDelta> = Vec::with_capacity(64);
+    let mut tick_idx: FxHashMap<(u8, i32, i16, i32), usize> = FxHashMap::default();
+    let mut cur_tick = deltas[0].tick;
+
+    let flush = |buf: &mut Vec<BlockDelta>,
+                 map: &mut FxHashMap<(u8, i32, i16, i32), usize>,
+                 out: &mut Vec<BlockDelta>| {
+        for d in buf.drain(..) {
+            if d.old_state != d.new_state {
+                out.push(d);
+            }
+        }
+        map.clear();
+    };
+
+    for d in deltas {
+        if d.old_state == d.new_state {
+            continue;
+        }
+        if d.tick != cur_tick {
+            flush(&mut tick_buf, &mut tick_idx, &mut out);
+            cur_tick = d.tick;
+        }
+        let key = (d.dim, d.x, d.y, d.z);
+        if let Some(&idx) = tick_idx.get(&key) {
+            tick_buf[idx].new_state = d.new_state;
+        } else {
+            let idx = tick_buf.len();
+            tick_buf.push(d);
+            tick_idx.insert(key, idx);
+        }
+    }
+    flush(&mut tick_buf, &mut tick_idx, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -810,5 +1092,203 @@ mod tests {
         assert_eq!(d2.len(), 1);
         assert_eq!((d2[0].x, d2[0].y, d2[0].z, d2[0].tick), (5, 70, 7, 9));
         assert!(!sink.active());
+    }
+
+    #[test]
+    fn live_slot_ignores_uncaptured_chunks_and_suppressed_scopes() {
+        let mut sink = BlockDeltaSink::default();
+        let region = ReplayRegion {
+            min_x: -2000,
+            max_x: 2000,
+            min_y: -64,
+            max_y: 319,
+            min_z: -2000,
+            max_z: 2000,
+        };
+        sink.begin_live_slot_with_dim(1, dimension::OVERWORLD, region, 0, 0);
+        sink.set_slot_tick(1, 10);
+
+        // Uncaptured chunk (0, 0) must not be wanted or recorded.
+        assert!(!sink.wants(5, 64, 5));
+        sink.record(5, 64, 5, 1, 0);
+        assert_eq!(sink.len(), 0);
+
+        // Once chunk (0, 0) and (-1, -1) are captured/allowed, deltas inside them record.
+        sink.allow_chunks(1, &[(0, 0), (-1, -1)]);
+        assert!(sink.wants(5, 64, 5));
+        assert!(sink.wants(-1, 64, -1));
+        assert!(!sink.wants(16, 64, 0)); // chunk (1, 0) still uncaptured
+
+        sink.record(5, 64, 5, 1, 0);
+        sink.record(-1, 64, -1, 2, 3);
+        sink.record(16, 64, 0, 1, 0); // ignored (uncaptured chunk)
+
+        // Nested suppression skips cosmetic growth mutations without affecting outer recording.
+        sink.push_suppress();
+        assert!(!sink.wants(5, 64, 5));
+        sink.record(5, 64, 5, 0, 9);
+        sink.push_suppress();
+        sink.record(5, 64, 5, 0, 10);
+        sink.pop_suppress();
+        assert!(sink.is_suppressed());
+        sink.record(5, 64, 5, 0, 11);
+        sink.pop_suppress();
+        assert!(!sink.is_suppressed());
+
+        sink.record(6, 64, 5, 4, 5);
+
+        let deltas = sink.finish_slot(1);
+        assert_eq!(deltas.len(), 3);
+        assert_eq!((deltas[0].x, deltas[0].z, deltas[0].old_state, deltas[0].new_state), (5, 5, 1, 0));
+        assert_eq!((deltas[1].x, deltas[1].z, deltas[1].old_state, deltas[1].new_state), (-1, -1, 2, 3));
+        assert_eq!((deltas[2].x, deltas[2].z, deltas[2].old_state, deltas[2].new_state), (6, 5, 4, 5));
+    }
+
+    #[test]
+    fn replay_v6_inventory_and_hud_deltas_roundtrip_gzip() {
+        let arena = sample_arena();
+        let region = ReplayRegion {
+            min_x: -16,
+            max_x: 15,
+            min_y: 0,
+            max_y: 127,
+            min_z: -16,
+            max_z: 15,
+        };
+        let mut rec = MatchRecorder::new(
+            100,
+            4700,
+            "v6-test".to_string(),
+            "uhc".to_string(),
+            1_700_000_000_000,
+            region,
+            arena,
+        );
+        let s0 = rec.intern_player([1u8; 16], "Steve", 0xef4444);
+        assert!(rec.inventory_needs_sample(s0, 1));
+
+        let m_sword = rec.intern_item_meta("Excalibur", "Sharpness III, Fire Aspect I", true);
+        assert_eq!(m_sword, 1);
+        // Deduplication: identical signature returns the exact same meta_id.
+        assert_eq!(
+            rec.intern_item_meta("Excalibur", "Sharpness III, Fire Aspect I", true),
+            1
+        );
+        let m_head = rec.intern_item_meta("Golden Head", "", true);
+        assert_eq!(m_head, 2);
+
+        let mut inv1 = [ItemSlot::EMPTY; INV_SLOTS];
+        inv1[0] = ItemSlot { item_id: 750, count: 1, meta_id: m_sword };
+        inv1[1] = ItemSlot { item_id: 802, count: 6, meta_id: 0 };
+        inv1[2] = ItemSlot { item_id: 803, count: 2, meta_id: m_head };
+        inv1[36] = ItemSlot { item_id: 770, count: 1, meta_id: 0 };
+        inv1[40] = ItemSlot { item_id: 999, count: 1, meta_id: 0 };
+        rec.record_inventory_snapshot(0, s0, 1, inv1);
+        assert!(!rec.inventory_needs_sample(s0, 1));
+        assert_eq!(rec.inv_delta_count(), 5);
+
+        // Eat 1 golden apple at tick 40 and switch hotbar + eat food.
+        let mut inv2 = inv1;
+        inv2[1].count = 5;
+        rec.record_inventory_snapshot(40, s0, 2, inv2);
+        assert_eq!(rec.inv_delta_count(), 6);
+
+        rec.sample_hud(0, s0, HudState { selected_hotbar: 0, food: 20, xp_level: 0 });
+        rec.sample_hud(10, s0, HudState { selected_hotbar: 0, food: 20, xp_level: 0 }); // unchanged -> skipped
+        rec.sample_hud(40, s0, HudState { selected_hotbar: 1, food: 18, xp_level: 3 });
+        assert_eq!(rec.hud_delta_count(), 2);
+
+        let rep = rec.finalize(Vec::new(), 200, true);
+        let gz = rep.encode_gzip().expect("encode v6");
+        let dec = ReplayFile::decode_gzip(&gz).expect("decode v6");
+
+        assert_eq!(dec.item_meta.len(), 2);
+        assert_eq!(dec.item_meta[0].custom_name, "Excalibur");
+        assert_eq!(dec.item_meta[0].detail, "Sharpness III, Fire Aspect I");
+        assert_eq!(dec.item_meta[0].flags, item_meta_flags::GLINT);
+        assert_eq!(dec.item_meta[1].custom_name, "Golden Head");
+
+        assert_eq!(dec.inv_deltas.len(), 6);
+        assert_eq!(dec.inv_deltas[5].tick, 40);
+        assert_eq!(dec.inv_deltas[5].inv_slot, 1);
+        assert_eq!(dec.inv_deltas[5].old_item.count, 6);
+        assert_eq!(dec.inv_deltas[5].new_item.count, 5);
+
+        assert_eq!(dec.hud_deltas.len(), 2);
+        assert_eq!(dec.hud_deltas[1].tick, 40);
+        assert_eq!(dec.hud_deltas[1].old, HudState { selected_hotbar: 0, food: 20, xp_level: 0 });
+        assert_eq!(dec.hud_deltas[1].new, HudState { selected_hotbar: 1, food: 18, xp_level: 3 });
+    }
+
+    #[test]
+    fn coalesce_block_deltas_merges_same_tick_and_drops_noops() {
+        let raw = vec![
+            // Tick 5: A(1) -> B(2) -> C(3) collapses to A(1) -> C(3)
+            BlockDelta { tick: 5, dim: 0, x: 10, y: 64, z: -2, old_state: 1, new_state: 2 },
+            BlockDelta { tick: 5, dim: 0, x: 10, y: 64, z: -2, old_state: 2, new_state: 3 },
+            // Tick 5: transient A(7) -> B(8) -> A(7) drops completely
+            BlockDelta { tick: 5, dim: 0, x: 11, y: 64, z: -2, old_state: 7, new_state: 8 },
+            BlockDelta { tick: 5, dim: 0, x: 11, y: 64, z: -2, old_state: 8, new_state: 7 },
+            // Tick 5: different dim at same xyz must NOT merge
+            BlockDelta { tick: 5, dim: 1, x: 10, y: 64, z: -2, old_state: 87, new_state: 0 },
+            // Tick 6: separate tick at same xyz must NOT merge with tick 5
+            BlockDelta { tick: 6, dim: 0, x: 10, y: 64, z: -2, old_state: 3, new_state: 0 },
+        ];
+        let out = coalesce_block_deltas(raw);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].tick, out[0].dim, out[0].old_state, out[0].new_state), (5, 0, 1, 3));
+        assert_eq!((out[1].tick, out[1].dim, out[1].old_state, out[1].new_state), (5, 1, 87, 0));
+        assert_eq!((out[2].tick, out[2].dim, out[2].old_state, out[2].new_state), (6, 0, 3, 0));
+    }
+
+    #[test]
+    fn arena_v7_bitpacking_all_widths_and_replay_seeds_roundtrip() {
+        // Build sections exercising 0, 1, 2, 4, 8, and 16-bit packed widths.
+        let make_sec = |sy: i8, pal_count: usize| -> ArenaSection {
+            let mut vox = [0u16; SECTION_VOXELS];
+            for (i, slot) in vox.iter_mut().enumerate() {
+                *slot = ((i % pal_count) + 1) as u16;
+            }
+            ArenaSection::from_voxels(sy, &vox).expect("non-empty section")
+        };
+        let secs = vec![
+            make_sec(0, 1),   // 0 bits (uniform)
+            make_sec(1, 2),   // 1 bit  (512 B)
+            make_sec(2, 4),   // 2 bits (1024 B)
+            make_sec(3, 12),  // 4 bits (2048 B)
+            make_sec(4, 30),  // 8 bits (4096 B)
+            make_sec(5, 300), // 16 bits (8192 B)
+        ];
+        let arena = ArenaSnapshot {
+            mc_data_version: 4700,
+            origin_x: 0,
+            origin_z: 0,
+            min_cx: 0,
+            max_cx: 0,
+            min_cz: 0,
+            max_cz: 0,
+            chunks: vec![ArenaChunk {
+                dim: dimension::OVERWORLD,
+                cx: 0,
+                cz: 0,
+                biomes_4x4: [1; 16],
+                sections: secs,
+            }],
+        };
+        let raw = arena.encode_raw();
+        // Verify bit-packing shrank 1/2/4-bit sections vs legacy 1-byte/voxel (which was 4*4096 = 16384 B for secs 1..4)
+        // Expected index bytes: 0 + 512 + 1024 + 2048 + 4096 + 8192 = 15872 B
+        assert!(raw.len() < 17_000, "v7 bit-packed raw arena was {} bytes", raw.len());
+        let dec_arena = ArenaSnapshot::decode_raw(&raw).expect("decode v7 arena");
+        assert_eq!(arena, dec_arena);
+
+        let region = ReplayRegion { min_x: -16, max_x: 15, min_y: 0, max_y: 127, min_z: -16, max_z: 15 };
+        let mut rec = MatchRecorder::new(0, 4700, "v7-seeds".into(), "uhc".into(), 123, region, arena);
+        rec.set_seeds([1234567890123456789, -987654321098765432, 42]);
+        let rep = rec.finalize(Vec::new(), 100, true);
+        let gz = rep.encode_gzip().expect("encode v7 replay");
+        let dec = ReplayFile::decode_gzip(&gz).expect("decode v7 replay");
+        assert_eq!(dec.header.seeds, [1234567890123456789, -987654321098765432, 42]);
+        assert_eq!(dec.embedded_arena, rep.embedded_arena);
     }
 }

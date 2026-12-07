@@ -345,3 +345,73 @@ fn lava_plays_one_burn_sound_per_landed_hit_not_one_per_tick() {
         burns.len()
     );
 }
+
+/// Regression: falling into lava and swimming/jumping upward must not have
+/// `lavaHurt` / `on_fire` velocity syncs slam the client back down with stale
+/// pre-entry fall velocity (`-0.96`) or phantom free-fall gravity.
+#[test]
+fn lava_hurt_does_not_slam_swimming_or_climbing_player_downward() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, "LvSwim");
+    srv.tp("LvSwim", 0.5, 205.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    // 4-block-deep lava pool (y=200..=203) with solid bedrock floor at y=199.
+    srv.cmd("fill -2 199 -2 2 199 2 minecraft:stone");
+    srv.cmd("fill -2 200 -2 2 203 2 minecraft:lava");
+    srv.cmd("gamemode survival LvSwim");
+    srv.cmd("effect give LvSwim minecraft:regeneration 30 4 true");
+
+    // Simulate entering lava with a steep fall velocity (like falling 13 blocks).
+    srv.tp("LvSwim", 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    srv.player_mut("LvSwim").delta.y = -0.9657;
+    c.clear_journal();
+
+    // Swim steadily upward in lava while taking multiple lava damage ticks.
+    let eid = srv.eid("LvSwim");
+    let mut y = 201.0;
+    for _ in 0..25 {
+        y += 0.035;
+        c.move_to(&mut srv, 0.5, y, 0.5, false);
+    }
+
+    let lava_motions: Vec<f64> = c
+        .all::<wp::SetEntityMotion>()
+        .into_iter()
+        .filter(|m| m.id == eid)
+        .map(|m| m.movement.y)
+        .collect();
+    assert!(
+        !lava_motions.is_empty(),
+        "expected lava damage to emit velocity sync packets"
+    );
+    for &vy in &lava_motions {
+        assert!(
+            vy >= -0.05,
+            "lava damage velocity sync must not slam swimming player down with stale fall velocity; got {lava_motions:?}"
+        );
+    }
+
+    // Now jump upward out of the top of the lava pool into air while on fire.
+    c.clear_journal();
+    let mut jump_y = 203.9;
+    let jump_steps = [0.30, 0.22, 0.14, 0.06];
+    for step in jump_steps {
+        jump_y += step;
+        c.move_to(&mut srv, 0.5, jump_y, 0.5, false);
+    }
+    let exit_motions: Vec<f64> = c
+        .all::<wp::SetEntityMotion>()
+        .into_iter()
+        .filter(|m| m.id == eid)
+        .map(|m| m.movement.y)
+        .collect();
+    for &vy in &exit_motions {
+        assert!(
+            vy >= -0.08,
+            "fire/lava tick while jumping out of lava must not slam player with phantom free-fall; got {exit_motions:?}"
+        );
+    }
+}

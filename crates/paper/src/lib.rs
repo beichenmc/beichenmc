@@ -10,8 +10,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod commands_yml;
 pub mod settings;
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
 pub use settings::{
@@ -103,7 +105,7 @@ impl Knobs {
 // ---------------------------------------------------------------------------
 
 /// Spigot world knobs (`org.spigotmc.SpigotWorldConfig`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Spigot {
     /// Vanilla: `0.0` = do not apply the Spigot inflate override; vanilla
     /// `ItemEntity.mergeWithNeighbours` uses `inflate(0.5, 0.0, 0.5)`
@@ -161,6 +163,21 @@ pub struct Spigot {
     /// uses `1024.0`). Paper default: `1024.0`.
     /// YAML: spigot/settings/attribute/movementSpeed/max
     pub movement_speed: f64,
+    /// Spigot `settings.save-user-cache-on-stop-only` (default `false`).
+    /// When `true`, `usercache.json` is flushed only on server shutdown rather
+    /// than after every profile update.
+    /// YAML: spigot/settings/save-user-cache-on-stop-only
+    pub save_user_cache_on_stop_only: bool,
+    /// Spigot `commands.enable-spam-exclusions` (default `false`).
+    /// When `true`, commands whose prefix matches `spam_exclusions` bypass
+    /// the per-connection command rate-spam counter.
+    /// YAML: spigot/commands/enable-spam-exclusions
+    pub enable_spam_exclusions: bool,
+    /// Spigot `commands.spam-exclusions` (default `["/skill"]`).
+    /// Command prefixes exempt from command spam throttling when
+    /// `enable_spam_exclusions` is `true`.
+    /// YAML: spigot/commands/spam-exclusions
+    pub spam_exclusions: Vec<String>,
 }
 
 impl Spigot {
@@ -179,6 +196,9 @@ impl Spigot {
             max_absorption: 2048.0,
             attack_damage: 2048.0,
             movement_speed: 1024.0,
+            save_user_cache_on_stop_only: false,
+            enable_spam_exclusions: false,
+            spam_exclusions: vec!["/skill".to_string()],
         }
     }
 
@@ -197,6 +217,9 @@ impl Spigot {
             max_absorption: 2048.0,
             attack_damage: 2048.0,
             movement_speed: 1024.0,
+            save_user_cache_on_stop_only: false,
+            enable_spam_exclusions: false,
+            spam_exclusions: vec!["/skill".to_string()],
         }
     }
 }
@@ -459,6 +482,9 @@ pub struct Bukkit {
     pub allow_end: bool,
     /// YAML: bukkit/spawn-limits/<category>
     pub spawn_limits: SpawnLimits,
+    /// Bukkit `chunk-gc.period-in-ticks` (default `600`; `<= 0` disables GC).
+    /// YAML: bukkit/chunk-gc/period-in-ticks
+    pub chunk_gc_period_in_ticks: i32,
     /// YAML: bukkit/ticks-per/<category>-spawns
     pub ticks_per: TicksPer,
 }
@@ -468,6 +494,7 @@ impl Bukkit {
         Self {
             allow_end: true,
             spawn_limits: SpawnLimits::vanilla(),
+            chunk_gc_period_in_ticks: 600,
             ticks_per: TicksPer::vanilla(),
         }
     }
@@ -527,6 +554,21 @@ pub struct TicksPer {
     /// Vanilla / Paper default: `1` (`bukkit.yml:36`).
     /// YAML: bukkit/ticks-per/monster-spawns
     pub monster_spawns: i32,
+    /// Vanilla / Paper default: `1`.
+    /// YAML: bukkit/ticks-per/water-spawns
+    pub water_spawns: i32,
+    /// Vanilla / Paper default: `1`.
+    /// YAML: bukkit/ticks-per/water-ambient-spawns
+    pub water_ambient_spawns: i32,
+    /// Vanilla / Paper default: `1`.
+    /// YAML: bukkit/ticks-per/water-underground-creature-spawns
+    pub water_underground_creature_spawns: i32,
+    /// Vanilla / Paper default: `1`.
+    /// YAML: bukkit/ticks-per/axolotl-spawns
+    pub axolotl_spawns: i32,
+    /// Vanilla / Paper default: `1`.
+    /// YAML: bukkit/ticks-per/ambient-spawns
+    pub ambient_spawns: i32,
 }
 
 impl TicksPer {
@@ -534,6 +576,11 @@ impl TicksPer {
         Self {
             animal_spawns: 400,
             monster_spawns: 1,
+            water_spawns: 1,
+            water_ambient_spawns: 1,
+            water_underground_creature_spawns: 1,
+            axolotl_spawns: 1,
+            ambient_spawns: 1,
         }
     }
 }
@@ -629,13 +676,230 @@ impl Difficulty {
 // Paper world / global
 // ---------------------------------------------------------------------------
 
-/// Paper world knobs (`io.papermc.paper.configuration.WorldConfiguration`).
+/// Soft/hard despawn range override for one `MobCategory`
+/// (`paper-world/entities/spawning/despawn-ranges/<category>`).
+/// `None` means `"default"` (use vanilla distance).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DespawnRange {
+    pub soft: Option<i32>,
+    pub hard: Option<i32>,
+}
+
+/// Paper per-category despawn range overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DespawnRanges {
+    pub ambient: DespawnRange,
+    pub axolotls: DespawnRange,
+    pub creature: DespawnRange,
+    pub misc: DespawnRange,
+    pub monster: DespawnRange,
+    pub underground_water_creature: DespawnRange,
+    pub water_ambient: DespawnRange,
+    pub water_creature: DespawnRange,
+}
+
+impl DespawnRanges {
+    /// Look up the soft/hard override pair by vanilla `MobCategory` name.
+    pub fn for_category(&self, name: &str) -> DespawnRange {
+        match name {
+            "ambient" => self.ambient,
+            "axolotls" => self.axolotls,
+            "creature" => self.creature,
+            "misc" => self.misc,
+            "monster" => self.monster,
+            "underground_water_creature" => self.underground_water_creature,
+            "water_ambient" => self.water_ambient,
+            "water_creature" => self.water_creature,
+            _ => DespawnRange::default(),
+        }
+    }
+
+    /// Resolve effective soft despawn distance (blocks), falling back to `vanilla_default` (32).
+    pub fn soft_distance(&self, category_name: &str, vanilla_default: f64) -> f64 {
+        self.for_category(category_name)
+            .soft
+            .map(|v| v.max(0) as f64)
+            .unwrap_or(vanilla_default)
+    }
+
+    /// Resolve effective hard despawn distance (blocks), falling back to `vanilla_default` (128/64).
+    pub fn hard_distance(&self, category_name: &str, vanilla_default: f64) -> f64 {
+        self.for_category(category_name)
+            .hard
+            .map(|v| v.max(0) as f64)
+            .unwrap_or(vanilla_default)
+    }
+}
+
+/// Paper per-world `entities.spawning.spawn-limits` overrides (`-1` = inherit `bukkit.spawn-limits`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaperSpawnLimits {
+    pub ambient: i32,
+    pub axolotls: i32,
+    pub creature: i32,
+    pub monster: i32,
+    pub underground_water_creature: i32,
+    pub water_ambient: i32,
+    pub water_creature: i32,
+}
+
+impl PaperSpawnLimits {
+    fn inherit() -> Self {
+        Self {
+            ambient: -1,
+            axolotls: -1,
+            creature: -1,
+            monster: -1,
+            underground_water_creature: -1,
+            water_ambient: -1,
+            water_creature: -1,
+        }
+    }
+}
+
+/// Paper per-world `entities.spawning.ticks-per-spawn` overrides (`-1` = inherit `bukkit.ticks-per`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaperTicksPerSpawn {
+    pub ambient: i32,
+    pub axolotls: i32,
+    pub creature: i32,
+    pub monster: i32,
+    pub underground_water_creature: i32,
+    pub water_ambient: i32,
+    pub water_creature: i32,
+}
+
+impl PaperTicksPerSpawn {
+    fn inherit() -> Self {
+        Self {
+            ambient: -1,
+            axolotls: -1,
+            creature: -1,
+            monster: -1,
+            underground_water_creature: -1,
+            water_ambient: -1,
+            water_creature: -1,
+        }
+    }
+}
+
+/// Paper `tick-rates` throttles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaperTickRates {
+    /// YAML: paper-world/tick-rates/grass-spread
+    pub grass_spread: i32,
+    /// YAML: paper-world/tick-rates/dry-farmland
+    pub dry_farmland: i32,
+    /// YAML: paper-world/tick-rates/wet-farmland
+    pub wet_farmland: i32,
+    /// YAML: paper-world/tick-rates/mob-spawner
+    pub mob_spawner: i32,
+    /// YAML: paper-world/tick-rates/container-update
+    pub container_update: i32,
+    /// YAML: paper-world/tick-rates/behavior
+    pub behavior: BTreeMap<String, BTreeMap<String, i32>>,
+    /// YAML: paper-world/tick-rates/sensor
+    pub sensor: BTreeMap<String, BTreeMap<String, i32>>,
+}
+
+impl PaperTickRates {
+    fn default_rates() -> Self {
+        let mut behavior = BTreeMap::new();
+        let mut v_beh = BTreeMap::new();
+        v_beh.insert("validatenearbypoi".to_string(), -1);
+        behavior.insert("villager".to_string(), v_beh);
+
+        let mut sensor = BTreeMap::new();
+        let mut v_sen = BTreeMap::new();
+        v_sen.insert("secondarypoisensor".to_string(), 40);
+        sensor.insert("villager".to_string(), v_sen);
+
+        Self {
+            grass_spread: 1,
+            dry_farmland: 1,
+            wet_farmland: 1,
+            mob_spawner: 1,
+            container_update: 1,
+            behavior,
+            sensor,
+        }
+    }
+
+    /// Look up a configured behavior rate (`mob` + `behavior_name`, lowercase).
+    /// Returns `Some(ticks)` when explicitly configured to `>= 1`.
+    pub fn behavior_rate(&self, mob: &str, name: &str) -> Option<i32> {
+        self.behavior
+            .get(mob)
+            .and_then(|m| m.get(name))
+            .copied()
+            .filter(|&v| v > 0)
+    }
+
+    /// Look up a configured sensor rate (`mob` + `sensor_name`, lowercase).
+    /// Returns `Some(ticks)` when explicitly configured to `>= 1`.
+    pub fn sensor_rate(&self, mob: &str, name: &str) -> Option<i32> {
+        self.sensor
+            .get(mob)
+            .and_then(|m| m.get(name))
+            .copied()
+            .filter(|&v| v > 0)
+    }
+}
+
+fn default_entity_per_chunk_save_limit() -> BTreeMap<String, i32> {
+    let mut m = BTreeMap::new();
+    for k in [
+        "arrow",
+        "ender_pearl",
+        "experience_orb",
+        "fireball",
+        "small_fireball",
+        "snowball",
+    ] {
+        m.insert(k.to_string(), -1);
+    }
+    m
+}
+
+/// Paper world knobs (`io.papermc.paper.configuration.WorldConfiguration`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaperWorld {
     /// Vanilla-equivalent: `false` (global caps only). Paper default: `true`
     /// (`WorldConfiguration`).
     /// YAML: paper-world/entities/spawning/per-player-mob-spawns
     pub per_player_mob_spawns: bool,
+    /// YAML: paper-world/entities/spawning/despawn-ranges
+    pub despawn_ranges: DespawnRanges,
+    /// YAML: paper-world/entities/spawning/spawn-limits
+    pub spawn_limits: PaperSpawnLimits,
+    /// YAML: paper-world/entities/spawning/ticks-per-spawn
+    pub ticks_per_spawn: PaperTicksPerSpawn,
+    /// YAML: paper-world/entities/behavior/pillager-patrols/disable
+    pub disable_pillager_patrols: bool,
+    /// YAML: paper-world/entities/behavior/zombies-target-turtle-eggs
+    pub zombies_target_turtle_eggs: bool,
+    /// YAML: paper-world/entities/armor-stands/tick
+    pub armor_stands_tick: bool,
+    /// YAML: paper-world/entities/armor-stands/do-collision-entity-lookups
+    pub armor_stands_do_collision_entity_lookups: bool,
+    /// YAML: paper-world/collisions/max-entity-collisions
+    pub max_entity_collisions: i32,
+    /// YAML: paper-world/collisions/allow-player-cramming-damage
+    pub allow_player_cramming_damage: bool,
+    /// YAML: paper-world/collisions/fix-climbing-bypassing-cramming-rule
+    pub fix_climbing_bypassing_cramming_rule: bool,
+    /// YAML: paper-world/environment/treasure-maps/find-already-discovered/loot-tables
+    pub treasure_maps_find_already_discovered_loot_tables: Option<bool>,
+    /// YAML: paper-world/environment/treasure-maps/find-already-discovered/villager-trade
+    pub treasure_maps_find_already_discovered_villager_trade: bool,
+    /// YAML: paper-world/chunks/max-auto-save-chunks-per-tick
+    pub max_auto_save_chunks_per_tick: i32,
+    /// YAML: paper-world/chunks/prevent-moving-into-unloaded-chunks
+    pub prevent_moving_into_unloaded_chunks: bool,
+    /// YAML: paper-world/chunks/entity-per-chunk-save-limit
+    pub entity_per_chunk_save_limit: BTreeMap<String, i32>,
+    /// YAML: paper-world/tick-rates/*
+    pub tick_rates: PaperTickRates,
     /// Vanilla / Paper default: `16` (`WorldConfiguration`).
     /// YAML: paper-world/environment/portal-create-radius
     pub portal_create_radius: i32,
@@ -653,6 +917,12 @@ pub struct PaperWorld {
     /// `Projectile.shootFromRotation` adds the shooter's known movement).
     /// YAML: paper-world/misc/disable-relative-projectile-velocity
     pub disable_relative_projectile_velocity: bool,
+    /// Paper `misc.disable-end-credits` (default `false`).
+    /// YAML: paper-world/misc/disable-end-credits
+    pub disable_end_credits: bool,
+    /// Paper `misc.update-pathfinding-on-block-update` (default `true`).
+    /// YAML: paper-world/misc/update-pathfinding-on-block-update
+    pub update_pathfinding_on_block_update: bool,
     /// Paper `entities.spawning.max-arrow-despawn-invulnerability`
     /// (`WorldConfiguration`, default `200`; `-1` = disabled).
     /// While an arrow is in flight, `AbstractArrow.tick` calls
@@ -671,10 +941,28 @@ impl PaperWorld {
     fn vanilla() -> Self {
         Self {
             per_player_mob_spawns: false,
+            despawn_ranges: DespawnRanges::default(),
+            spawn_limits: PaperSpawnLimits::inherit(),
+            ticks_per_spawn: PaperTicksPerSpawn::inherit(),
+            disable_pillager_patrols: false,
+            zombies_target_turtle_eggs: true,
+            armor_stands_tick: true,
+            armor_stands_do_collision_entity_lookups: true,
+            max_entity_collisions: -1,
+            allow_player_cramming_damage: true,
+            fix_climbing_bypassing_cramming_rule: false,
+            treasure_maps_find_already_discovered_loot_tables: None,
+            treasure_maps_find_already_discovered_villager_trade: false,
+            max_auto_save_chunks_per_tick: 24,
+            prevent_moving_into_unloaded_chunks: false,
+            entity_per_chunk_save_limit: default_entity_per_chunk_save_limit(),
+            tick_rates: PaperTickRates::default_rates(),
             portal_create_radius: 16,
             portal_search_radius: 128,
             shield_blocking_delay: 5,
             disable_relative_projectile_velocity: false,
+            disable_end_credits: false,
+            update_pathfinding_on_block_update: true,
             max_arrow_despawn_invulnerability: -1,
             optimize_explosions: false,
         }
@@ -683,10 +971,28 @@ impl PaperWorld {
     fn paper() -> Self {
         Self {
             per_player_mob_spawns: true,
+            despawn_ranges: DespawnRanges::default(),
+            spawn_limits: PaperSpawnLimits::inherit(),
+            ticks_per_spawn: PaperTicksPerSpawn::inherit(),
+            disable_pillager_patrols: false,
+            zombies_target_turtle_eggs: true,
+            armor_stands_tick: true,
+            armor_stands_do_collision_entity_lookups: true,
+            max_entity_collisions: 8,
+            allow_player_cramming_damage: false,
+            fix_climbing_bypassing_cramming_rule: false,
+            treasure_maps_find_already_discovered_loot_tables: None,
+            treasure_maps_find_already_discovered_villager_trade: false,
+            max_auto_save_chunks_per_tick: 24,
+            prevent_moving_into_unloaded_chunks: false,
+            entity_per_chunk_save_limit: default_entity_per_chunk_save_limit(),
+            tick_rates: PaperTickRates::default_rates(),
             portal_create_radius: 16,
             portal_search_radius: 128,
             shield_blocking_delay: 5,
             disable_relative_projectile_velocity: false,
+            disable_end_credits: false,
+            update_pathfinding_on_block_update: true,
             max_arrow_despawn_invulnerability: 200,
             optimize_explosions: false,
         }
@@ -694,7 +1000,7 @@ impl PaperWorld {
 }
 
 /// Paper global knobs (`io.papermc.paper.configuration.GlobalConfiguration`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaperGlobal {
     /// Paper `unsupported-settings.update-equipment-on-player-actions`
     /// (`GlobalConfiguration`, default `true`): re-run
@@ -708,6 +1014,15 @@ pub struct PaperGlobal {
     /// (`Block` #0 `isDestroyable`).
     /// YAML: paper-global/unsupported-settings/allow-permanent-block-break-exploits
     pub allow_permanent_block_break_exploits: bool,
+    /// Paper `chunk-loading-basic.player-max-chunk-load-rate` (chunks/sec; `<= 0` = unlimited).
+    /// YAML: paper-global/chunk-loading-basic/player-max-chunk-load-rate
+    pub player_max_chunk_load_rate: f64,
+    /// Paper `chunk-loading-basic.player-max-chunk-send-rate` (chunks/sec; `<= 0` = unlimited).
+    /// YAML: paper-global/chunk-loading-basic/player-max-chunk-send-rate
+    pub player_max_chunk_send_rate: f64,
+    /// Paper `misc.region-file-cache-size` (default `256`).
+    /// YAML: paper-global/misc/region-file-cache-size
+    pub region_file_cache_size: i32,
 }
 
 impl PaperGlobal {
@@ -715,6 +1030,9 @@ impl PaperGlobal {
         Self {
             update_equipment_on_player_actions: false,
             allow_permanent_block_break_exploits: false,
+            player_max_chunk_load_rate: -1.0,
+            player_max_chunk_send_rate: -1.0,
+            region_file_cache_size: 256,
         }
     }
 
@@ -722,6 +1040,9 @@ impl PaperGlobal {
         Self {
             update_equipment_on_player_actions: true,
             allow_permanent_block_break_exploits: false,
+            player_max_chunk_load_rate: 100.0,
+            player_max_chunk_send_rate: 75.0,
+            region_file_cache_size: 256,
         }
     }
 }
@@ -741,6 +1062,10 @@ pub struct Purpur {
     /// (`PurpurConfig`).
     /// YAML: purpur/settings/limit-armor
     pub limit_armor: bool,
+    /// Purpur `settings.enchantment.clamp-levels` (default `true`).
+    /// When `false`, enchantment commands / anvils do not clamp levels to the vanilla max.
+    /// YAML: purpur/settings/enchantment/clamp-levels
+    pub enchantment_clamp_levels: bool,
     /// Purpur `mobs.squid.immune-to-EAR` (`PurpurWorldConfig` at
     /// the 26.2 build-2618 commit `5a85de0e`: `squidImmuneToEAR =
     /// getBoolean("mobs.squid.immune-to-EAR", squidImmuneToEAR)`):
@@ -749,6 +1074,18 @@ pub struct Purpur {
     /// `true`.
     /// YAML: purpur/world-settings/default/mobs/squid/immune-to-EAR
     pub squid_immune_to_ear: bool,
+    /// Purpur `mobs.dolphin.disable-treasure-searching` (default `false`).
+    /// YAML: purpur/world-settings/default/mobs/dolphin/disable-treasure-searching
+    pub dolphin_disable_treasure_searching: bool,
+    /// Purpur `mobs.zombie.aggressive-towards-villager-when-lagging` (default `true`).
+    /// YAML: purpur/world-settings/default/mobs/zombie/aggressive-towards-villager-when-lagging
+    pub zombie_aggressive_towards_villager_when_lagging: bool,
+    /// Purpur `mobs.zombified_piglin.count-as-player-kill-when-angry` (default `false`).
+    /// YAML: purpur/world-settings/default/mobs/zombified_piglin/count-as-player-kill-when-angry
+    pub zombified_piglin_count_as_player_kill_when_angry: bool,
+    /// Purpur `gameplay-mechanics.player.burp-delay` (default `0` ticks).
+    /// YAML: purpur/world-settings/default/gameplay-mechanics/player/burp-delay
+    pub player_burp_delay: i32,
     /// Purpur `gameplay-mechanics.item.ender-pearl.cooldown`
     /// (`PurpurWorldConfig` at `5a85de0e`): the item cooldown in
     /// ticks armed after a pearl throw (`EnderpearlItem`: 
@@ -770,7 +1107,12 @@ impl Purpur {
         Self {
             clamp_attributes: false,
             limit_armor: false,
+            enchantment_clamp_levels: true,
             squid_immune_to_ear: true,
+            dolphin_disable_treasure_searching: false,
+            zombie_aggressive_towards_villager_when_lagging: true,
+            zombified_piglin_count_as_player_kill_when_angry: false,
+            player_burp_delay: 0,
             // Vanilla has no pearl cooldown (`EnderpearlItem.use` arms none);
             // `0` is the vanilla-equivalent value.
             ender_pearl_cooldown: 0,
@@ -782,7 +1124,12 @@ impl Purpur {
         Self {
             clamp_attributes: true,
             limit_armor: true,
+            enchantment_clamp_levels: true,
             squid_immune_to_ear: true,
+            dolphin_disable_treasure_searching: false,
+            zombie_aggressive_towards_villager_when_lagging: true,
+            zombified_piglin_count_as_player_kill_when_angry: false,
+            player_burp_delay: 0,
             ender_pearl_cooldown: 20,
             ender_pearl_creative_cooldown: 20,
         }

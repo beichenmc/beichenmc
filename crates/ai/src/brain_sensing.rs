@@ -37,6 +37,10 @@ fn set_id_list(brain: &mut Brain, ty: MemoryModuleType, list: &[EntityRef]) {
 pub struct NearestLivingEntitySensor;
 
 impl Sensor for NearestLivingEntitySensor {
+    fn paper_sensor_name(&self) -> Option<&'static str> {
+        Some("nearestlivingentitysensor")
+    }
+
     fn do_tick(&mut self, brain: &mut Brain, mob: &PathMob, world: &dyn MobWorld, _rng: &mut dyn RandomSource) {
         let r = mob.follow_range;
         let list = in_range_sorted(world, mob, r, r, r);
@@ -128,6 +132,10 @@ impl Sensor for WardenEntitySensor {
 pub struct PlayerSensor;
 
 impl Sensor for PlayerSensor {
+    fn paper_sensor_name(&self) -> Option<&'static str> {
+        Some("playersensor")
+    }
+
     fn do_tick(&mut self, brain: &mut Brain, mob: &PathMob, world: &dyn MobWorld, _rng: &mut dyn RandomSource) {
         let r = mob.follow_range;
         let players: Vec<EntityRef> = in_range_sorted(world, mob, r, r, r)
@@ -656,6 +664,10 @@ impl Sensor for VillagerHostilesSensor {
 pub struct VillagerBabiesSensor;
 
 impl Sensor for VillagerBabiesSensor {
+    fn paper_sensor_name(&self) -> Option<&'static str> {
+        Some("villagerbabiessensor")
+    }
+
     fn do_tick(&mut self, brain: &mut Brain, _mob: &PathMob, world: &dyn MobWorld, _rng: &mut dyn RandomSource) {
         let babies: Vec<i32> = match brain.get(MemoryModuleType::NearestVisibleLivingEntities) {
             Some(MemoryValue::NearestVisible(list)) => list
