@@ -1,8 +1,8 @@
 # beichenmc — architecture contract
 
-A unified Rust implementation of the Minecraft dedicated server and public edge proxy stack (**43 workspace crates** under `crates/` excluding `crates/plugin-fixtures`, plus `xtask` and the standalone 19-target `fuzz/` workspace):
+A unified Rust implementation of the Minecraft dedicated server and public edge proxy stack (**46 workspace crates** under `crates/` excluding `crates/plugin-fixtures`, plus `xtask` and the standalone 19-target `fuzz/` workspace):
 
-- **Backend server (`beichenmc`):** **Minecraft Java 26.3, protocol 777** (`online_mode = false` backend behind modern forwarding).
+- **Dedicated server (`beichenmc`):** **Minecraft Java 26.3, protocol 777** — supports both standalone `online-mode=true` (Mojang `hasJoined` auth + RSA-1024 + AES-128/CFB8 encryption) and proxy-fronted `online-mode=false` Velocity modern forwarding.
 - **Edge proxy (`beichenmc-proxy` & standalone `beichen-geyser`):** Bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** cross-play (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet via `str0m`), Mojang online-mode auth & AES/CFB8 encryption, Velocity-compatible modern forwarding, Auth/Limbo (`beichen-auth`), Moderation (`beichen-bans`), and Edge Anti-Bot.
 - **AOT plugin precompiler (`beichen-plugin-compile`):** Offline `.wasm` → `.cwasm` compilation with SHA-256 `manifest.txt` verification for Cranelift-free production servers.
 
@@ -22,7 +22,7 @@ See [`docs/EULA_COMPLIANCE.md`](docs/EULA_COMPLIANCE.md) for the full compliance
 
 ## Crates (`crates/*`, package names in parentheses)
 
-The repository houses **44 crates** under `crates/` (**43 workspace crates** excluding `crates/plugin-fixtures`, plus `xtask`).
+The repository houses **47 crates** under `crates/` (**46 workspace crates** excluding `crates/plugin-fixtures`, plus `xtask`).
 
 ### Shared protocol, server & plugin crates
 
@@ -35,7 +35,8 @@ The repository houses **44 crates** under `crates/` (**43 workspace crates** exc
 | `world` (`mc-world`) | Chunk model (sections, paletted containers, heightmaps, light), Anvil region I/O, chunk-packet serialization with per-chunk encoded-packet cache |
 | `random` (`mc-random`) | Vanilla RNG ports: `LegacyRandomSource` (48-bit LCG), `SingleThreadedRandomSource`, `Xoroshiro128PlusPlus`/`XoroshiroRandomSource`, `RandomSupport`, `PositionalRandomFactory`, `WorldgenRandom`; plus `GameRng` — the seeded gameplay stream (not a vanilla port) every non-port-exact random draw comes from. The server resolves one base seed (`Config.rng_seed`, entropy when unset) and derives every stream from it (per-level `random`s, mob AI, loot, damage, and plugin RNG draws) |
 | `worldgen` (`mc-worldgen`) | Worldgen core: `synth/*` noise (`ImprovedNoise`/`PerlinNoise`/`NormalNoise`/`SimplexNoise`/`PerlinSimplexNoise`/`BlendedNoise`), `DensityFunctions` + `NoiseRouter` compiled to a flat `Vec<Node>` evaluator, `RandomState` wiring, `Mth` subset. Data-driven: loaded at runtime into `OnceLock<WorldgenAssets>` from `./vanilla-data/worldgen` via `mc_data::resolve_asset_path` (`worldgen-vanilla-aot` is opt-in via `--features vanilla-aot`, off by default) |
-| `beichen-net` | Sockets + `server.toml`: tokio accept loop, per-connection state machine (handshake→status/login→configuration→play), Velocity forwarding, RCON, `NetEvent`/`NetShared` bridge to the tick thread, `Config`/`OpsFile` |
+| `beichen-online-auth` | Shared Minecraft online-mode cryptography & session verification: RSA-1024 keypair, AES-128/CFB8 stream cipher, two's-complement SHA-1 server hash, bounded Mojang `hasJoined` client |
+| `beichen-net` | Sockets + `server.toml`/`server.properties`: tokio accept loop, per-connection state machine (handshake→status/login→configuration→play), standalone Mojang `online-mode=true` & AES-128/CFB8 wire encryption, pre-play throttling & caps, Velocity forwarding, RCON, `NetEvent`/`NetShared` bridge to the tick thread, `Config`/`OpsFile` |
 | `beichen-world` | The loaded overworld + world simulation: `World` (chunk map, level.dat, light glue), region-keyed Anvil I/O workers, scheduled/random ticks, fluids, fire, per-block behavior, border model, gamerules. Sim code is generic over `LevelAccess` — never depends on the server crate |
 | `beichen-menu` | `AbstractContainerMenu` port: menu/slot model, click engine, recipes, enchant/anvil/smithing logic, the 46-slot `Inventory` backing container 0 |
 | `beichen-player` | `Player` (`ServerPlayer` subset: position, gamemode, inventory field, outbound `ConnHandle` helpers, move validation, chunk streaming) + non-player `EntityStore`/`EntityTracker` |
@@ -113,7 +114,7 @@ The repository houses **44 crates** under `crates/` (**43 workspace crates** exc
 
 See [`SECURITY.md`](SECURITY.md) for the full security policy and [`fuzz/README.md`](fuzz/README.md) for the fuzzing harness:
 
-- **Trust boundary:** `beichenmc` is strictly a backend (`online_mode = false`) bound to loopback or an isolated private network; `beichenmc-proxy` terminates public Java/Bedrock connections, Mojang auth, AES/CFB8 encryption, Bedrock ES384 JWT validation, RakNet/WebRTC edge bounds, Auth/Limbo, Moderation, and Edge Anti-Bot.
+- **Trust boundary:** `beichenmc` supports both **standalone `online-mode=true`** public hosting (Mojang `hasJoined` auth, RSA-1024, AES-128/CFB8 encryption, per-IP login cooldown, pre-play socket caps, and bounded off-tick-thread RSA/HTTP concurrency) and **proxy-fronted `online-mode=false`** deployments behind `beichenmc-proxy` or Velocity modern forwarding (bound to loopback/private network with `trusted_proxies`). Combining `online-mode=true` with proxy forwarding fails closed at startup. `beichenmc-proxy` adds multi-version Java 1.20–26.3 translation, Bedrock ES384 JWT + RakNet/WebRTC edge bounds, Auth/Limbo, Moderation, and Edge Anti-Bot.
 - **Plugin hardening:** `.cwasm` artifacts are opened via single-handle `O_NOFOLLOW` regular-file verification against SHA-256 `manifest.txt` digests, Cranelift compilation enforces a strict `target_cpu` allowlist, and outbound plugin HTTP enforces SSRF/private-CIDR blocking by default.
 - **19-target `fuzz/` suite:** Standalone nightly `cargo-fuzz` workspace covering **9 server targets** (`frame_decode`, `pre_play_decode`, `velocity_forwarding`, `rcon_frame`, `play_serverbound`, `item_component`, `snbt_parse`, `nbt_network`, `zip_bundle`) and **10 proxy targets** (`haproxy_header`, `java_frame_preplay`, `via_clientbound`, `via_serverbound`, `via_chunks_items_meta`, `auth_parsers`, `geyser_raknet`, `geyser_nethernet`, `geyser_bedrock_batch`, `geyser_bedrock_packets`).
 

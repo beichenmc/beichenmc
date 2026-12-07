@@ -35,6 +35,31 @@ pub struct Config {
     /// counts as its IPv4). Behind a Velocity proxy every player shares the
     /// proxy's address, so keep this above `max-players`. 0 disables the cap.
     pub max_connections_per_ip: usize,
+    /// Most unauthenticated pre-play sockets (Handshake, Status, Login before
+    /// `LoginAcknowledged`) held open at once. 0 disables the cap.
+    pub max_pre_play_connections: usize,
+    /// Most unauthenticated pre-play sockets from a single non-loopback IP
+    /// when running standalone (`forwarding = "none"`). 0 disables the cap.
+    pub max_pre_play_per_ip: usize,
+    /// Minimum milliseconds between login attempts from the same non-loopback
+    /// IP when running standalone (matches Paper/Bukkit `connection-throttle`).
+    /// Status pings are never throttled; 0 disables.
+    pub connection_throttle_ms: u64,
+    /// Maximum concurrent RSA-1024 PKCS#1 v1.5 decryptions during online-mode
+    /// login (offloaded to the blocking pool).
+    pub max_concurrent_rsa: usize,
+    /// Maximum concurrent Mojang `hasJoined` HTTPS verification calls.
+    pub max_concurrent_auth: usize,
+    /// Optional override for the Mojang `hasJoined` endpoint (defaults to
+    /// `https://sessionserver.mojang.com/session/minecraft/hasJoined`).
+    pub session_server_url: Option<String>,
+    /// Vanilla `online-mode` (`server.properties`): authenticate players against
+    /// Mojang and encrypt connections with AES-128/CFB8. Cannot be combined with
+    /// Velocity proxy forwarding.
+    pub online_mode: bool,
+    /// Vanilla `prevent-proxy-connections` (`server.properties`): include the
+    /// client IP address in Mojang `hasJoined` verification requests.
+    pub prevent_proxy_connections: bool,
     /// Server view distance in chunks (`view-distance`).
     pub view_distance: i32,
     /// `simulation-distance`.
@@ -179,6 +204,14 @@ impl Default for Config {
             max_players: 20,
             max_connections: 2048,
             max_connections_per_ip: 256,
+            max_pre_play_connections: 128,
+            max_pre_play_per_ip: 16,
+            connection_throttle_ms: 4_000,
+            max_concurrent_rsa: 16,
+            max_concurrent_auth: 32,
+            session_server_url: None,
+            online_mode: false,
+            prevent_proxy_connections: false,
             view_distance: 7,
             simulation_distance: 3,
             compression_threshold: 256,
@@ -544,13 +577,22 @@ impl Config {
                 tracing::warn!("profile seed for server.properties: {e}; using defaults");
                 Default::default()
             });
-            write_default_properties(&props_path, &cfg, &seed)
+            let mut init_cfg = cfg.clone();
+            if matches!(init_cfg.forwarding, Forwarding::None) {
+                // Standalone first boot matches vanilla/Paper/Purpur: Mojang
+                // authentication on and listening on all interfaces (`server-ip=`),
+                // unless the profile seed overrides either key.
+                init_cfg.online_mode = true;
+                init_cfg.bind = String::new();
+            }
+            write_default_properties(&props_path, &init_cfg, &seed)
                 .map_err(|e| anyhow::anyhow!("writing {}: {e}", props_path.display()))?;
         }
         for (key, value) in read_properties(&props_path).map_err(anyhow::Error::msg)? {
             cfg.apply_server_property(&key, &value)
                 .map_err(|e| anyhow::anyhow!("{}: {key}: {e}", props_path.display()))?;
         }
+        cfg.validate()?;
         cfg.favicon = load_server_icon(&dir.join("server-icon.png"));
         // `DedicatedServerProperties` warns about the resource-pack keys once, at load.
         for w in cfg.resource_pack_warnings() {
@@ -601,6 +643,8 @@ impl Config {
                 };
             }
             "server-port" => self.port = int(value)?,
+            "online-mode" => self.online_mode = boolean(value),
+            "prevent-proxy-connections" => self.prevent_proxy_connections = boolean(value),
             "motd" => self.motd = value.into(),
             "max-players" => self.max_players = int(value)?,
             "view-distance" => self.view_distance = int(value)?,
@@ -661,6 +705,8 @@ impl Config {
         Some(match key {
             "server-ip" => self.bind.clone(),
             "server-port" => self.port.to_string(),
+            "online-mode" => self.online_mode.to_string(),
+            "prevent-proxy-connections" => self.prevent_proxy_connections.to_string(),
             "motd" => self.motd.clone(),
             "max-players" => self.max_players.to_string(),
             "view-distance" => self.view_distance.to_string(),
@@ -790,17 +836,37 @@ impl Config {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
     }
 
-    /// The boot warning for an exposed server. This server never authenticates
-    /// players (`Login` sends `online_mode: false`), so a non-loopback bind with
-    /// no proxy forwarding lets any client join under any name. `None` when the
-    /// bind is loopback or forwarding is configured.
+    /// Fail-closed validation of security-sensitive config combinations.
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if self.online_mode && !matches!(self.forwarding, Forwarding::None) {
+            anyhow::bail!(
+                "invalid authentication config: `online-mode=true` in server.properties cannot \
+                 be combined with proxy `forwarding` in server.toml. Set `online-mode=false` in \
+                 server.properties when running behind BeichenProxy/Velocity, or set \
+                 `forwarding = \"none\"` in server.toml for standalone online-mode."
+            );
+        }
+        if let Some(url) = self.session_server_url.as_deref()
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            anyhow::bail!(
+                "invalid session_server_url {url:?}: must start with https:// or http://"
+            );
+        }
+        Ok(())
+    }
+
+    /// The boot warning for an exposed unauthenticated server. A non-loopback
+    /// bind with `online-mode=false` and no proxy forwarding lets any client
+    /// join under any name. `None` when `online-mode=true`, the bind is
+    /// loopback, or proxy forwarding is configured.
     pub fn exposure_warning(&self) -> Option<String> {
         let loopback = self.is_loopback_bind();
-        (matches!(self.forwarding, Forwarding::None) && !loopback).then(|| {
+        (!self.online_mode && matches!(self.forwarding, Forwarding::None) && !loopback).then(|| {
             format!(
-                "server-ip is {} and no proxy forwarding is configured: players are not \
-                 authenticated, so any client can join under any name. Bind 127.0.0.1 or \
-                 configure Velocity forwarding.",
+                "server-ip is {} with online-mode=false and no proxy forwarding: players are not \
+                 authenticated, so any client can join under any name. Set online-mode=true in \
+                 server.properties, bind 127.0.0.1, or configure Velocity forwarding.",
                 self.bind
             )
         })
@@ -899,6 +965,8 @@ pub const MOVED_SECTIONS: &[(&str, &str)] = &[
 pub const MOVED_KEYS: &[(&str, &str)] = &[
     ("bind", "server-ip"),
     ("port", "server-port"),
+    ("online_mode", "online-mode"),
+    ("prevent_proxy_connections", "prevent-proxy-connections"),
     ("motd", "motd"),
     ("max_players", "max-players"),
     ("view_distance", "view-distance"),
@@ -1828,5 +1896,118 @@ level = 2
         assert_eq!(cfg.difficulty_id(), 0);
         cfg.hardcore = true;
         assert_eq!(cfg.difficulty_id(), 3, "hardcore forces Hard (3)");
+    }
+
+    #[test]
+    fn fresh_standalone_load_generates_online_mode_true_and_public_bind() {
+        let dir = temp_dir("fresh-standalone");
+        let cfg = Config::load(&dir.join("server.toml")).expect("fresh standalone load");
+        assert!(cfg.online_mode, "fresh standalone server defaults to online-mode=true");
+        assert_eq!(cfg.bind, "0.0.0.0", "empty server-ip resolves to 0.0.0.0");
+        assert!(
+            cfg.exposure_warning().is_none(),
+            "online-mode=true on public bind must not emit unauthenticated exposure warning"
+        );
+        let pairs = parse_properties(&std::fs::read_to_string(dir.join("server.properties")).unwrap());
+        let get = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("online-mode"), Some("true"));
+        assert_eq!(get("prevent-proxy-connections"), Some("false"));
+        assert_eq!(get("server-ip"), Some(""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_velocity_load_generates_online_mode_false_and_loopback_bind() {
+        let dir = temp_dir("fresh-velocity");
+        let secret = dir.join("forwarding.secret");
+        std::fs::write(&secret, b"0123456789abcdef-secret").unwrap();
+        std::fs::write(
+            dir.join("server.toml"),
+            format!(
+                "forwarding = {{ velocity_secret_file = {:?} }}\n",
+                secret.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("server.toml")).expect("fresh velocity load");
+        assert!(!cfg.online_mode, "Velocity backend defaults to online-mode=false");
+        assert_eq!(cfg.bind, "127.0.0.1", "Velocity backend defaults to loopback bind");
+        let pairs = parse_properties(&std::fs::read_to_string(dir.join("server.properties")).unwrap());
+        let get = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("online-mode"), Some("false"));
+        assert_eq!(get("server-ip"), Some("127.0.0.1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_mode_combined_with_velocity_forwarding_fails_closed() {
+        let dir = temp_dir("online-plus-velocity");
+        let secret = dir.join("forwarding.secret");
+        std::fs::write(&secret, b"0123456789abcdef-secret").unwrap();
+        std::fs::write(
+            dir.join("server.toml"),
+            format!(
+                "forwarding = {{ velocity_secret_file = {:?} }}\n",
+                secret.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.properties"),
+            "server-ip=127.0.0.1\nonline-mode=true\n",
+        )
+        .unwrap();
+        let err = Config::load(&dir.join("server.toml")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("online-mode=true"), "{msg}");
+        assert!(msg.contains("forwarding"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_mode_in_server_toml_fails_with_moved_key_error() {
+        let dir = temp_dir("online-in-toml");
+        std::fs::write(
+            dir.join("server.toml"),
+            "online_mode = true\nprevent_proxy_connections = true\n",
+        )
+        .unwrap();
+        let err = Config::load(&dir.join("server.toml")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("online_mode -> online-mode"), "{msg}");
+        assert!(
+            msg.contains("prevent_proxy_connections -> prevent-proxy-connections"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exposure_warning_silent_when_online_mode_enabled() {
+        let mut cfg = Config::default();
+        cfg.bind = "0.0.0.0".into();
+        cfg.online_mode = false;
+        assert!(cfg.exposure_warning().is_some());
+        cfg.online_mode = true;
+        assert!(
+            cfg.exposure_warning().is_none(),
+            "online-mode=true authenticates clients on public bind"
+        );
+    }
+
+    #[test]
+    fn server_properties_reads_online_mode_and_prevent_proxy_connections() {
+        let dir = temp_dir("props-online-flags");
+        std::fs::write(
+            dir.join("server.properties"),
+            "server-ip=0.0.0.0\nonline-mode=true\nprevent-proxy-connections=true\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("server.toml")).unwrap();
+        assert!(cfg.online_mode);
+        assert!(cfg.prevent_proxy_connections);
+        assert_eq!(cfg.bind, "0.0.0.0");
+        assert!(cfg.exposure_warning().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,7 @@
 
 pub mod access;
 pub mod config;
+mod online;
 pub mod rcon;
 pub mod tcp_info;
 pub mod velocity;
@@ -282,6 +283,11 @@ pub enum NetEvent {
 pub enum OutMsg {
     /// A complete framed packet (length prefix included).
     Frame(Bytes),
+    /// Enable AES-128/CFB8 stream encryption on the outbound socket starting
+    /// with the very next message (key = IV = 16-byte shared secret). Queued
+    /// immediately after `KeyResponse` is verified, preserving exact wire order
+    /// behind the plaintext `login::Hello` frame.
+    EnableEncryption([u8; 16]),
     /// Send a disconnect packet with this packet id for the current state,
     /// then close.
     Disconnect { packet_id: i32, reason: Text },
@@ -1278,9 +1284,19 @@ pub fn send_frame(conn: &ConnHandle, frame: &Bytes) {
 
 /// Start the TCP accept loop on the configured bind address.
 pub async fn listen(cfg: Arc<Config>, shared: Arc<NetShared>) -> anyhow::Result<()> {
+    cfg.validate()?;
     let addr = cfg.bind_addr()?;
     let listener = TcpListener::bind(addr).await?;
     serve(listener, cfg, shared).await
+}
+
+/// Per-connection edge runtime handles passed from [`serve`] into connection
+/// tasks (default = none for unit tests that drive [`run_connection`] directly).
+#[derive(Default)]
+struct EdgeState {
+    online: Option<Arc<online::OnlineAuthRuntime>>,
+    throttle: Option<Arc<online::ConnectionThrottle>>,
+    pre_play: Option<online::PrePlaySlot>,
 }
 
 /// Accept loop on an already-bound listener — same code path as [`listen`]
@@ -1292,9 +1308,30 @@ pub async fn serve(
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
 ) -> anyhow::Result<()> {
+    cfg.validate()?;
+    let online = if cfg.online_mode {
+        let rt = online::OnlineAuthRuntime::init(&cfg).await?;
+        tracing::info!(
+            "online-mode=true: RSA-1024 keypair ready (Mojang authentication + AES-128/CFB8 encryption)"
+        );
+        Some(rt)
+    } else if matches!(cfg.forwarding, Forwarding::Velocity { .. }) {
+        tracing::info!("auth mode: Velocity modern forwarding (online-mode=false)");
+        None
+    } else {
+        tracing::info!("auth mode: offline-mode (online-mode=false, forwarding=none)");
+        None
+    };
+
     tracing::info!("listening on {}", listener.local_addr()?);
     shared.mark_listener_up();
     let slots = ConnSlots::new(cfg.max_connections, cfg.max_connections_per_ip);
+    let pre_play_slots = online::PrePlaySlots::new(
+        cfg.max_pre_play_connections,
+        cfg.max_pre_play_per_ip,
+    );
+    let throttle = online::ConnectionThrottle::new(cfg.connection_throttle_ms);
+    let is_proxied = !matches!(cfg.forwarding, Forwarding::None);
     loop {
         tokio::select! {
             _ = shared.cancel.cancelled() => {
@@ -1311,19 +1348,32 @@ pub async fn serve(
                             drop(socket);
                             continue;
                         }
+                        let exempt_per_ip = is_proxied || addr.ip().to_canonical().is_loopback();
+                        let Some(pre_play_slot) = pre_play_slots.admit(addr.ip(), exempt_per_ip) else {
+                            tracing::warn!("refusing {addr}: pre-play connection cap reached");
+                            drop(socket);
+                            continue;
+                        };
                         let Some(slot) = slots.admit(addr.ip()) else {
                             tracing::warn!("refusing {addr}: connection cap reached");
+                            drop(pre_play_slot);
+                            drop(socket);
                             continue;
                         };
                         let _ = socket.set_nodelay(true);
                         let id = shared.alloc_id();
                         let cfg = cfg.clone();
                         let shared = shared.clone();
+                        let edge = EdgeState {
+                            online: online.clone(),
+                            throttle: Some(throttle.clone()),
+                            pre_play: Some(pre_play_slot),
+                        };
                         tokio::spawn(async move {
                             let _slot = slot;
                             // The connection runs in its own task: a panic in it becomes a
                             // `JoinError` here, so the cleanup below still runs.
-                            let outcome = match tokio::spawn(run_connection(socket, addr, id, cfg, shared.clone())).await {
+                            let outcome = match tokio::spawn(run_connection_with_edge(socket, addr, id, cfg, shared.clone(), edge)).await {
                                 Ok(outcome) => outcome,
                                 Err(e) => Err(anyhow::anyhow!("connection task failed: {e}")),
                             };
@@ -1412,25 +1462,31 @@ pub fn valid_player_name(name: &str) -> bool {
 /// Java `UUID.nameUUIDFromBytes("OfflinePlayer:"+name)` — MD5, version 3,
 /// IETF variant (`UUIDUtil.createOfflineProfile`).
 pub fn offline_uuid(name: &str) -> Uuid {
-    use md5::Digest;
-    let digest = md5::Md5::digest(format!("OfflinePlayer:{name}").as_bytes());
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..]);
-    b[6] = (b[6] & 0x0f) | 0x30; // version 3
-    b[8] = (b[8] & 0x3f) | 0x80; // IETF variant
-    Uuid::from_bytes(b)
+    beichen_online_auth::offline_uuid(name)
 }
 
 // ---------------------------------------------------------------------------
 // Connection driver
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 async fn run_connection(
     socket: TcpStream,
     addr: SocketAddr,
     id: ConnId,
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
+) -> anyhow::Result<()> {
+    run_connection_with_edge(socket, addr, id, cfg, shared, EdgeState::default()).await
+}
+
+async fn run_connection_with_edge(
+    socket: TcpStream,
+    addr: SocketAddr,
+    id: ConnId,
+    cfg: Arc<Config>,
+    shared: Arc<NetShared>,
+    edge: EdgeState,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
     let handle = Arc::new(ConnHandle {
@@ -1439,7 +1495,7 @@ async fn run_connection(
         addr,
         compression: AtomicI32::new(-1),
         closed: AtomicBool::new(false),
-            terminal: AtomicBool::new(false),
+        terminal: AtomicBool::new(false),
         recv_play: AtomicU64::new(0),
         uuid: Mutex::new(None),
         name: Mutex::new(None),
@@ -1451,7 +1507,7 @@ async fn run_connection(
     let (rd, wr) = socket.into_split();
     let mut writer = tokio::spawn(writer_task(wr, rx, handle.clone()));
     let r = tokio::select! {
-        r = reader_task(rd, id, addr, cfg, shared, handle.clone()) => r,
+        r = reader_task_with_edge(rd, id, addr, cfg, shared, handle.clone(), edge) => r,
         // `ServerCommonPacketListenerImpl.disconnect` sends the terminal
         // packet and then closes the connection
         // (`ServerCommonPacketListenerImpl`). Once the writer
@@ -1585,6 +1641,11 @@ async fn write_vectored_with_no_progress<W: AsyncWrite + Unpin>(
 /// progress for [`WRITE_TIMEOUT`] is abandoned and the stream closes without
 /// appending another frame, because a partial frame cannot be followed by a
 /// decodable Disconnect.
+/// Cap for retaining the reusable per-connection encryption buffer after a
+/// transient chunk burst so idle encrypted connections do not pin large buffers.
+const MAX_RETAINED_ENC_BUF: usize = 512 * 1024;
+const SHRUNK_ENC_BUF: usize = 64 * 1024;
+
 async fn writer_task<W>(
     mut wr: W,
     mut rx: mpsc::UnboundedReceiver<OutMsg>,
@@ -1596,18 +1657,23 @@ async fn writer_task<W>(
     // Coalescing scratch: only touched when a burst is waiting, so a connection that never has two messages
     // queued at once never allocates it.
     let mut burst: Vec<Bytes> = Vec::new();
+    // Optional AES-128/CFB8 encryptor + reusable per-connection ciphertext scratch
+    // (never allocated when `online-mode=false`; never mutates shared broadcast `Bytes`).
+    let mut enc: Option<beichen_online_auth::Aes128Cfb8Enc> = None;
+    let mut enc_buf: Vec<u8> = Vec::new();
     loop {
         let msg = match rx.recv().await {
             Some(msg) => msg,
             None => break,
         };
-        let mut terminal_msg = None;
+        let mut control_msg = None;
         match msg {
             OutMsg::Frame(frame) => {
                 // Take whatever is already queued behind this frame (a chunk burst, the tick's batch plus the
-                // big frames sent right after it) so it goes out in one vectored write instead of one
-                // `write` syscall per message. Channel order is the wire order; a terminal message ends
-                // the drain and is handled after the frames before it, exactly as before.
+                // big frames sent right after it) so it goes out in one write instead of one
+                // syscall per message. Channel order is the wire order; any non-frame message
+                // (`EnableEncryption`, `Disconnect`, `Close`) ends the drain and is handled
+                // after the frames before it, preserving exact plaintext->ciphertext boundaries.
                 let mut next = None;
                 let mut queued_bytes = frame.len();
                 match rx.try_recv() {
@@ -1623,7 +1689,7 @@ async fn writer_task<W>(
                                     burst.push(more);
                                 }
                                 Ok(other) => {
-                                    terminal_msg = Some(other);
+                                    control_msg = Some(other);
                                     break;
                                 }
                                 Err(_) => break,
@@ -1631,7 +1697,7 @@ async fn writer_task<W>(
                         }
                     }
                     Ok(other) => {
-                        terminal_msg = Some(other);
+                        control_msg = Some(other);
                         next = Some(frame);
                     }
                     Err(_) => next = Some(frame),
@@ -1641,9 +1707,34 @@ async fn writer_task<W>(
                     burst.clear();
                     break;
                 }
-                let complete = match &next {
-                    Some(frame) => write_with_no_progress(&mut wr, frame).await.is_ok(),
-                    None => write_vectored_with_no_progress(&mut wr, &burst).await.is_ok(),
+                let complete = if let Some(cipher) = enc.as_mut() {
+                    // Encrypt directly into reusable `enc_buf` (zero mutation of shared `Bytes`,
+                    // single coalesced write syscall for bursts).
+                    enc_buf.resize(queued_bytes, 0);
+                    match &next {
+                        Some(frame) => {
+                            beichen_online_auth::encrypt_cfb8_b2b(cipher, frame, &mut enc_buf);
+                        }
+                        None => {
+                            let mut off = 0;
+                            for f in &burst {
+                                let end = off + f.len();
+                                beichen_online_auth::encrypt_cfb8_b2b(cipher, f, &mut enc_buf[off..end]);
+                                off = end;
+                            }
+                        }
+                    }
+                    let ok = write_with_no_progress(&mut wr, &enc_buf).await.is_ok();
+                    if enc_buf.capacity() > MAX_RETAINED_ENC_BUF {
+                        enc_buf.clear();
+                        enc_buf.shrink_to(SHRUNK_ENC_BUF);
+                    }
+                    ok
+                } else {
+                    match &next {
+                        Some(frame) => write_with_no_progress(&mut wr, frame).await.is_ok(),
+                        None => write_vectored_with_no_progress(&mut wr, &burst).await.is_ok(),
+                    }
                 };
                 gate.queued.fetch_sub(queued_bytes, Ordering::Relaxed);
                 burst.clear();
@@ -1655,19 +1746,25 @@ async fn writer_task<W>(
                 if gate.kill.is_cancelled() && !handle.terminal.load(Ordering::Relaxed) {
                     break;
                 }
-                // A terminal message keeps its channel order behind every
-                // frame queued before it (for example Login before a
-                // join-time guest kick), exactly like vanilla's write queue.
+                // A control/terminal message keeps its channel order behind every
+                // frame queued before it (for example `login::Hello` before
+                // `EnableEncryption`, or `Login` before a join-time guest kick).
             }
-            other => terminal_msg = Some(other),
+            other => control_msg = Some(other),
         }
-        match terminal_msg {
+        match control_msg {
             None => {}
+            Some(OutMsg::EnableEncryption(secret)) => {
+                enc = Some(beichen_online_auth::new_encryptor(&secret));
+            }
             Some(OutMsg::Disconnect { packet_id, reason }) => {
                 let mut body = Vec::new();
                 reason.encode(&mut body);
                 let mut out = Vec::new();
                 codec::encode_frame(packet_id, &body, handle.threshold(), &mut out);
+                if let Some(cipher) = enc.as_mut() {
+                    beichen_online_auth::encrypt_cfb8(cipher, &mut out);
+                }
                 let _ = write_with_no_progress(&mut wr, &out).await;
                 break;
             }
@@ -1680,6 +1777,7 @@ async fn writer_task<W>(
 }
 
 /// Reader + connection state machine.
+#[cfg(test)]
 async fn reader_task(
     rd: tokio::net::tcp::OwnedReadHalf,
     id: ConnId,
@@ -1687,6 +1785,18 @@ async fn reader_task(
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
     handle: Arc<ConnHandle>,
+) -> anyhow::Result<()> {
+    reader_task_with_edge(rd, id, addr, cfg, shared, handle, EdgeState::default()).await
+}
+
+async fn reader_task_with_edge(
+    rd: tokio::net::tcp::OwnedReadHalf,
+    id: ConnId,
+    addr: SocketAddr,
+    cfg: Arc<Config>,
+    shared: Arc<NetShared>,
+    handle: Arc<ConnHandle>,
+    edge: EdgeState,
 ) -> anyhow::Result<()> {
     let mut io = Io::new(rd, handle.clone()).with_read_timeout(shared.read_timeout());
     io.decoder.set_max_frame_length(MAX_PRE_PLAY_FRAME_LENGTH);
@@ -1704,6 +1814,18 @@ async fn reader_task(
         handshake::Intention::INTENT_TRANSFER => anyhow::bail!("transfers not supported"),
         handshake::Intention::INTENT_LOGIN => {}
         other => anyhow::bail!("unknown intent {other}"),
+    }
+
+    // Per-IP login cooldown (`connection_throttle_ms`): applies only to standalone
+    // non-loopback login attempts (never status pings, loopback, or proxy traffic).
+    let exempt_throttle = !matches!(cfg.forwarding, Forwarding::None)
+        || addr.ip().to_canonical().is_loopback();
+    if !exempt_throttle
+        && let Some(throttle) = edge.throttle.as_ref()
+        && !throttle.admit(addr.ip(), std::time::Instant::now())
+    {
+        io.disconnect_login("Connection throttled! Please wait before reconnecting.");
+        anyhow::bail!("login throttled for {}", addr.ip());
     }
 
     // `ServerHandshakePacketListenerImpl.beginLogin`
@@ -1733,7 +1855,21 @@ async fn reader_task(
     io.decoder.reset_max_frame_length();
     let session_id = shared.session_id();
     let access = shared.access();
-    let profile = run_login(&mut io, id, addr, &cfg, &handle, session_id, &access, &shared).await?;
+    let profile = run_login_with_online(
+        &mut io,
+        id,
+        addr,
+        &cfg,
+        &handle,
+        session_id,
+        &access,
+        &shared,
+        edge.online.as_deref(),
+    )
+    .await?;
+    // Login is authenticated and acknowledged — release the unauthenticated
+    // pre-play slot before entering configuration and play.
+    drop(edge.pre_play);
     if let Some(h) = shared.handle(id) {
         *h.name.lock() = Some(profile.name.clone());
         *h.uuid.lock() = Some(profile.uuid);
@@ -1756,6 +1892,7 @@ struct Io {
     decoder: FrameDecoder,
     buf: BytesMut,
     pending: VecDeque<BytesMut>,
+    decryptor: Option<beichen_online_auth::Aes128Cfb8Dec>,
     last_read_progress: tokio::time::Instant,
     /// Socket silence that ends the connection (vanilla's 30 s unless the server overrode it).
     read_timeout: Duration,
@@ -1769,9 +1906,27 @@ impl Io {
             decoder: FrameDecoder::new(),
             buf: BytesMut::with_capacity(8192),
             pending: VecDeque::new(),
+            decryptor: None,
             last_read_progress: tokio::time::Instant::now(),
             read_timeout: PRE_PLAY_READ_TIMEOUT,
         }
+    }
+
+    /// Enable AES-128/CFB8 encryption in both directions starting immediately
+    /// after `KeyResponse`: decrypts any already-buffered pipelined bytes in
+    /// `self.buf` and queues `OutMsg::EnableEncryption` on the writer channel
+    /// before any subsequent outbound frame.
+    fn enable_encryption(&mut self, secret: &[u8; 16]) {
+        debug_assert!(
+            self.pending.is_empty(),
+            "enable_encryption called with unread decoded frames"
+        );
+        let mut dec = beichen_online_auth::new_decryptor(secret);
+        if !self.buf.is_empty() {
+            beichen_online_auth::decrypt_cfb8(&mut dec, &mut self.buf);
+        }
+        self.decryptor = Some(dec);
+        self.handle.queue_msg(OutMsg::EnableEncryption(*secret));
     }
 
     /// This connection's read deadline; [`NetShared::read_timeout`] carries the server's.
@@ -1804,6 +1959,7 @@ impl Io {
     async fn read_buf_progress(&mut self) -> anyhow::Result<usize> {
         let remaining = self.read_timeout
             .saturating_sub(self.last_read_progress.elapsed());
+        let before = self.buf.len();
         match tokio::time::timeout(remaining, self.rd.read_buf(&mut self.buf)).await {
             Err(_) => {
                 // Netty's `ReadTimeoutHandler` expiry closes the channel without a packet (`Connection`).
@@ -1812,6 +1968,9 @@ impl Io {
             Ok(Ok(0)) => anyhow::bail!("connection closed"),
             Ok(Ok(read)) => {
                 if read > 0 {
+                    if let Some(dec) = self.decryptor.as_mut() {
+                        beichen_online_auth::decrypt_cfb8(dec, &mut self.buf[before..before + read]);
+                    }
                     self.last_read_progress = tokio::time::Instant::now();
                 }
                 Ok(read)
@@ -1831,11 +1990,15 @@ impl Io {
             self.pending.push_back(f);
             return Ok(());
         }
+        let before = self.buf.len();
         match tokio::time::timeout(timeout, self.rd.read_buf(&mut self.buf)).await {
             Err(_) => return Ok(()), // idle tick
             Ok(Ok(0)) => anyhow::bail!("connection closed"),
             Ok(Ok(read)) => {
                 if read > 0 {
+                    if let Some(dec) = self.decryptor.as_mut() {
+                        beichen_online_auth::decrypt_cfb8(dec, &mut self.buf[before..before + read]);
+                    }
                     self.last_read_progress = tokio::time::Instant::now();
                 }
             }
@@ -2034,6 +2197,7 @@ async fn run_status(io: &mut Io, cfg: &Config, shared: &NetShared) -> anyhow::Re
 // LOGIN
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 async fn run_login(
     io: &mut Io,
     conn: ConnId,
@@ -2043,6 +2207,20 @@ async fn run_login(
     session_id: Uuid,
     access: &access::AccessControl,
     shared: &NetShared,
+) -> anyhow::Result<Profile> {
+    run_login_with_online(io, conn, addr, cfg, handle, session_id, access, shared, None).await
+}
+
+async fn run_login_with_online(
+    io: &mut Io,
+    conn: ConnId,
+    addr: SocketAddr,
+    cfg: &Config,
+    handle: &ConnHandle,
+    session_id: Uuid,
+    access: &access::AccessControl,
+    shared: &NetShared,
+    online: Option<&online::OnlineAuthRuntime>,
 ) -> anyhow::Result<Profile> {
     let login_deadline = std::time::Instant::now() + LOGIN_TIMEOUT;
     let f = next_login_frame(io, login_deadline).await?;
@@ -2056,15 +2234,123 @@ async fn run_login(
         anyhow::bail!("invalid name {:?}", hello.name);
     }
 
-    // Velocity modern forwarding: request proxy-provided identity.
-    // (deploy/proxy/README.md §5; request BEFORE login_finished.)
     let mut profile = Profile {
         uuid: offline_uuid(&hello.name),
         name: hello.name.clone(),
         properties: Vec::new(),
         address: addr,
     };
-    if let Forwarding::Velocity { secret, trusted_proxies, .. } = &cfg.forwarding {
+
+    if cfg.online_mode {
+        // Defense in depth: `Config::validate` already rejects this at startup.
+        if !matches!(cfg.forwarding, Forwarding::None) {
+            io.disconnect_login("Server authentication misconfiguration");
+            anyhow::bail!("online-mode cannot be combined with proxy forwarding");
+        }
+        let auth = online.ok_or_else(|| {
+            io.disconnect_login("Server authentication unavailable");
+            anyhow::anyhow!("online-mode enabled without OnlineAuthRuntime")
+        })?;
+
+        let mut verify_token = [0u8; 4];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut verify_token);
+        io.send(
+            login::Hello::ID,
+            &login::Hello {
+                server_id: String::new(),
+                public_key: auth.keypair.public_key_der().to_vec(),
+                challenge: verify_token.to_vec(),
+                should_authenticate: true,
+            },
+        );
+
+        let f = next_login_frame(io, login_deadline).await?;
+        let key_id = io.frame_id(&f)?;
+        let key_resp = match login::ServerboundLogin::decode(key_id, io.body(&f))? {
+            login::ServerboundLogin::Key(k) => k,
+            other => {
+                io.disconnect_login_json(
+                    serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
+                        .to_string(),
+                );
+                anyhow::bail!("expected key response during online-mode login, got {other:?}");
+            }
+        };
+
+        let (shared_secret, dec_token) = match auth
+            .decrypt_key_response(
+                key_resp.keybytes,
+                key_resp.encrypted_challenge,
+                login_deadline.into(),
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                io.disconnect_login_json(
+                    serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
+                        .to_string(),
+                );
+                anyhow::bail!("online-mode key exchange failed for {:?} (conn {conn}): {reason}", hello.name);
+            }
+        };
+        if !beichen_online_auth::constant_time_eq(&dec_token, &verify_token) {
+            io.disconnect_login_json(
+                serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
+                    .to_string(),
+            );
+            anyhow::bail!("online-mode verify token mismatch for {:?} (conn {conn})", hello.name);
+        }
+
+        // The client activates AES-128/CFB8 immediately after sending KeyResponse,
+        // so both directions switch BEFORE `hasJoined` so any subsequent
+        // LoginDisconnect / LoginCompression / LoginFinished is encrypted cleanly.
+        io.enable_encryption(&shared_secret);
+
+        let ip_owned = cfg
+            .prevent_proxy_connections
+            .then(|| addr.ip().to_canonical().to_string());
+        match auth
+            .verify_session(
+                &hello.name,
+                &shared_secret,
+                ip_owned.as_deref(),
+                login_deadline.into(),
+            )
+            .await
+        {
+            Ok(verified) => {
+                tracing::info!(
+                    "online-mode: verified {:?} (uuid {}, {} properties, addr {})",
+                    verified.name,
+                    verified.uuid,
+                    verified.properties.len(),
+                    addr
+                );
+                profile.uuid = verified.uuid;
+                profile.name = verified.name;
+                profile.properties = verified.properties;
+            }
+            Err(beichen_online_auth::HasJoinedError::Unverified) => {
+                io.disconnect_login_json(
+                    serde_json::json!({ "translate": "multiplayer.disconnect.unverified_username" })
+                        .to_string(),
+                );
+                anyhow::bail!("Mojang hasJoined rejected {:?} (conn {conn})", hello.name);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "online-mode: Mojang session verification error for {:?} (conn {conn}): {err}",
+                    hello.name
+                );
+                io.disconnect_login_json(
+                    serde_json::json!({ "translate": "multiplayer.disconnect.authservers_down" })
+                        .to_string(),
+                );
+                anyhow::bail!("Mojang session verification failed for {:?} (conn {conn}): {err}", hello.name);
+            }
+        }
+    } else if let Forwarding::Velocity { secret, trusted_proxies, .. } = &cfg.forwarding {
         // A forwarded identity from an unlisted source is refused before the query.
         if !velocity::source_allowed(trusted_proxies.as_deref(), addr.ip()) {
             io.disconnect_login("Unable to verify player details");
@@ -4396,7 +4682,7 @@ mod connection_limit_tests {
                         }
                     }
                 }
-                OutMsg::Close => {}
+                OutMsg::EnableEncryption(_) | OutMsg::Close => {}
             }
         }
         (disconnect, resource_pack_push)
@@ -4431,6 +4717,7 @@ mod connection_limit_tests {
                 OutMsg::Disconnect { .. } => {
                     panic!("configuration disconnected while awaiting packet {wanted}")
                 }
+                OutMsg::EnableEncryption(_) => {}
                 OutMsg::Close => panic!("configuration closed while awaiting packet {wanted}"),
             }
         }
@@ -4709,6 +4996,7 @@ mod connection_limit_tests {
         loop {
             match out.try_recv() {
                 Ok(OutMsg::Frame(frame)) => frames.push(frame),
+                Ok(OutMsg::EnableEncryption(_)) => {}
                 Ok(OutMsg::Close) => return frames,
                 Ok(OutMsg::Disconnect { .. }) => panic!("unexpected disconnect packet before Close"),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => panic!("terminal Close was not queued"),
@@ -4999,6 +5287,578 @@ mod connection_limit_tests {
         .await
         .expect("oversized handshake prefix must fail immediately without waiting for body");
         assert!(res.is_err(), "frame above MAX_PRE_PLAY_FRAME_LENGTH must be refused");
+    }
+}
+
+#[cfg(test)]
+mod online_mode_tests {
+    use super::*;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct EncryptedTestClient {
+        stream: TcpStream,
+        decoder: FrameDecoder,
+        buf: BytesMut,
+        cipher: Option<beichen_online_auth::StreamCipher>,
+        threshold: Option<usize>,
+    }
+
+    impl EncryptedTestClient {
+        fn new(stream: TcpStream) -> Self {
+            Self {
+                stream,
+                decoder: FrameDecoder::new(),
+                buf: BytesMut::with_capacity(4096),
+                cipher: None,
+                threshold: None,
+            }
+        }
+
+        fn encode_packet(&self, id: i32, packet: &impl Encode) -> Vec<u8> {
+            let mut body = Vec::new();
+            packet.encode(&mut body);
+            let mut out = Vec::new();
+            codec::encode_frame(id, &body, self.threshold, &mut out);
+            out
+        }
+
+        async fn send_packet(&mut self, id: i32, packet: &impl Encode) {
+            let mut wire = self.encode_packet(id, packet);
+            if let Some(c) = self.cipher.as_mut() {
+                c.encrypt(&mut wire);
+            }
+            self.stream.write_all(&wire).await.unwrap();
+        }
+
+        fn enable_encryption(&mut self, secret: &[u8; 16]) {
+            let mut cipher = beichen_online_auth::StreamCipher::new(secret);
+            if !self.buf.is_empty() {
+                cipher.decrypt(&mut self.buf);
+            }
+            self.cipher = Some(cipher);
+        }
+
+        fn set_compression(&mut self, threshold: Option<usize>) {
+            self.threshold = threshold;
+            if let Some(t) = threshold {
+                self.decoder.set_threshold(t);
+            }
+        }
+
+        async fn next_packet(&mut self) -> (i32, BytesMut) {
+            loop {
+                if let Some(mut f) = self.decoder.decode_one(&mut self.buf).unwrap() {
+                    let mut r = &f[..];
+                    let id = VarInt::decode(&mut r).unwrap().0;
+                    let consumed = f.len() - r.len();
+                    let body = f.split_off(consumed);
+                    return (id, body);
+                }
+                let before = self.buf.len();
+                let n = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.stream.read_buf(&mut self.buf),
+                )
+                .await
+                .expect("timed out waiting for packet")
+                .expect("socket read failed");
+                assert_ne!(n, 0, "unexpected EOF while reading packet");
+                if let Some(c) = self.cipher.as_mut() {
+                    c.decrypt(&mut self.buf[before..before + n]);
+                }
+            }
+        }
+    }
+
+    async fn spawn_mock_mojang(response: String) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            req
+        });
+        (format!("http://{addr}/hasJoined"), task)
+    }
+
+    fn mojang_ok_response(uuid: Uuid, name: &str) -> String {
+        let body = serde_json::json!({
+            "id": uuid.simple().to_string(),
+            "name": name,
+            "properties": [{
+                "name": "textures",
+                "value": "dGVzdC10ZXh0dXJl",
+                "signature": "dGVzdC1zaWduYXR1cmU="
+            }]
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    async fn start_online_server(
+        session_url: String,
+        prevent_proxy: bool,
+        compression: i32,
+        access: Option<Arc<access::AccessControl>>,
+    ) -> (SocketAddr, Arc<NetShared>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = Config::default();
+        cfg.online_mode = true;
+        cfg.prevent_proxy_connections = prevent_proxy;
+        cfg.compression_threshold = compression;
+        cfg.session_server_url = Some(session_url);
+        let (tx, _rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(tx);
+        if let Some(acc) = access {
+            shared.set_access(acc);
+        }
+        let mut up = shared.listener_up();
+        let task = tokio::spawn(serve(listener, Arc::new(cfg), shared.clone()));
+        if !*up.borrow_and_update() {
+            up.changed().await.unwrap();
+        }
+        (addr, shared, task)
+    }
+
+    #[tokio::test]
+    async fn online_mode_full_rsa_aes_cfb8_and_mock_mojang_end_to_end() {
+        let mojang_uuid = Uuid::new_v4();
+        let (session_url, http_task) =
+            spawn_mock_mojang(mojang_ok_response(mojang_uuid, "StandAloneHero")).await;
+        let (addr, shared, server_task) =
+            start_online_server(session_url, true, 256, None).await;
+
+        let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
+        client
+            .send_packet(
+                handshake::Intention::ID,
+                &handshake::Intention {
+                    protocol_version: mc_data::PROTOCOL_VERSION,
+                    host_name: "play.example.com".into(),
+                    port: 25565,
+                    intention: handshake::Intention::INTENT_LOGIN,
+                },
+            )
+            .await;
+        client
+            .send_packet(
+                login::HelloRequest::ID,
+                &login::HelloRequest {
+                    name: "StandAloneHero".into(),
+                    profile_id: Uuid::nil(),
+                },
+            )
+            .await;
+
+        // 1. Expect plaintext login::Hello (EncryptionRequest)
+        let (id, body) = client.next_packet().await;
+        assert_eq!(id, login::Hello::ID);
+        let hello = login::Hello::decode(&mut &body[..]).unwrap();
+        assert_eq!(hello.server_id, "");
+        assert!(hello.should_authenticate);
+        assert_eq!(hello.challenge.len(), 4);
+
+        // 2. Encrypt 16-byte shared secret and challenge with server's RSA-1024 key
+        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
+        let shared_secret = [0x5Au8; 16];
+        let expected_hash =
+            beichen_online_auth::minecraft_server_hash("", &shared_secret, &hello.public_key);
+        let mut rng = rsa::rand_core::OsRng;
+        let keybytes = pub_key
+            .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
+            .unwrap();
+        let encrypted_challenge = pub_key
+            .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
+            .unwrap();
+
+        client
+            .send_packet(
+                login::KeyResponse::ID,
+                &login::KeyResponse {
+                    keybytes,
+                    encrypted_challenge,
+                },
+            )
+            .await;
+        client.enable_encryption(&shared_secret);
+
+        // 3. Receive encrypted LoginCompression + encrypted LoginFinished
+        let (id, body) = client.next_packet().await;
+        assert_eq!(id, login::LoginCompression::ID);
+        let comp = login::LoginCompression::decode(&mut &body[..]).unwrap();
+        assert_eq!(comp.compression_threshold, 256);
+        client.set_compression(Some(256));
+
+        let (id, body) = client.next_packet().await;
+        assert_eq!(id, login::LoginFinished::ID);
+        let finished = login::LoginFinished::decode(&mut &body[..]).unwrap();
+        assert_eq!(finished.profile.uuid, mojang_uuid);
+        assert_eq!(finished.profile.name, "StandAloneHero");
+        assert_eq!(finished.profile.properties.len(), 1);
+        assert_eq!(finished.profile.properties[0].name, "textures");
+        assert_eq!(finished.profile.properties[0].value, "dGVzdC10ZXh0dXJl");
+        assert_eq!(
+            finished.profile.properties[0].signature.as_deref(),
+            Some("dGVzdC1zaWduYXR1cmU=")
+        );
+
+        // 4. Verify mock Mojang received exact username, serverId, and ip=127.0.0.1
+        let http_req = http_task.await.unwrap();
+        assert!(http_req.contains("username=StandAloneHero"), "{http_req}");
+        assert!(http_req.contains(&format!("serverId={expected_hash}")), "{http_req}");
+        assert!(http_req.contains("ip=127.0.0.1"), "{http_req}");
+
+        // 5. Complete LoginAcknowledged over the encrypted stream and verify
+        //    configuration packets arrive decrypted cleanly.
+        client
+            .send_packet(login::LoginAcknowledged::ID, &login::LoginAcknowledged)
+            .await;
+        let (id1, _) = client.next_packet().await;
+        let (id2, _) = client.next_packet().await;
+        let (id3, _) = client.next_packet().await;
+        assert_eq!(
+            [id1, id2, id3],
+            [
+                cfgpkt::CustomPayloadC2S::ID,
+                cfgpkt::UpdateEnabledFeatures::ID,
+                cfgpkt::SelectKnownPacks::ID,
+            ]
+        );
+
+        // 6. Queue a shared broadcast burst + encrypted Disconnect and verify
+        //    shared `Bytes` is NEVER mutated while the client decrypts every packet.
+        let handle = shared.conns.lock().values().next().unwrap().clone();
+        let original_payload = vec![0x42u8; 400];
+        let shared_frame = frame_one(cfgpkt::ClientboundKeepAlive::ID, &original_payload, Some(256));
+        let snapshot = shared_frame.to_vec();
+        handle.queue_frame(&shared_frame);
+        handle.queue_frame(&shared_frame);
+        handle.queue_disconnect(cfgpkt::Disconnect::ID, Text::literal("Encrypted goodbye"));
+
+        for _ in 0..2 {
+            let (pid, pbody) = client.next_packet().await;
+            assert_eq!(pid, cfgpkt::ClientboundKeepAlive::ID);
+            assert_eq!(pbody.as_ref(), &original_payload[..]);
+        }
+        assert_eq!(
+            shared_frame.as_ref(),
+            &snapshot[..],
+            "writer encryption must never mutate shared broadcast Bytes"
+        );
+        let (did, dbody) = client.next_packet().await;
+        assert_eq!(did, cfgpkt::Disconnect::ID);
+        let disc = cfgpkt::Disconnect::decode(&mut &dbody[..]).unwrap();
+        assert_eq!(disc.reason, Text::literal("Encrypted goodbye"));
+
+        shared.cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn online_mode_pipelined_bytes_after_key_response_decrypt_cleanly() {
+        let mojang_uuid = Uuid::new_v4();
+        let (session_url, http_task) =
+            spawn_mock_mojang(mojang_ok_response(mojang_uuid, "PipelinedUser")).await;
+        // Disable compression so LoginAcknowledged frame layout is known before LoginFinished.
+        let (addr, shared, server_task) =
+            start_online_server(session_url, false, -1, None).await;
+
+        let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
+        client
+            .send_packet(
+                handshake::Intention::ID,
+                &handshake::Intention {
+                    protocol_version: mc_data::PROTOCOL_VERSION,
+                    host_name: "localhost".into(),
+                    port: 25565,
+                    intention: handshake::Intention::INTENT_LOGIN,
+                },
+            )
+            .await;
+        client
+            .send_packet(
+                login::HelloRequest::ID,
+                &login::HelloRequest {
+                    name: "PipelinedUser".into(),
+                    profile_id: Uuid::nil(),
+                },
+            )
+            .await;
+
+        let (id, body) = client.next_packet().await;
+        assert_eq!(id, login::Hello::ID);
+        let hello = login::Hello::decode(&mut &body[..]).unwrap();
+        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
+        let shared_secret = [0x99u8; 16];
+        let mut rng = rsa::rand_core::OsRng;
+        let key_frame = client.encode_packet(
+            login::KeyResponse::ID,
+            &login::KeyResponse {
+                keybytes: pub_key
+                    .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
+                    .unwrap(),
+                encrypted_challenge: pub_key
+                    .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
+                    .unwrap(),
+            },
+        );
+        // Pipeline encrypted LoginAcknowledged in the exact same TCP write right after plaintext KeyResponse!
+        client.enable_encryption(&shared_secret);
+        let mut ack_frame = client.encode_packet(login::LoginAcknowledged::ID, &login::LoginAcknowledged);
+        client.cipher.as_mut().unwrap().encrypt(&mut ack_frame);
+        let mut combined = key_frame;
+        combined.extend_from_slice(&ack_frame);
+        client.stream.write_all(&combined).await.unwrap();
+
+        let (id, body) = client.next_packet().await;
+        assert_eq!(id, login::LoginFinished::ID);
+        let finished = login::LoginFinished::decode(&mut &body[..]).unwrap();
+        assert_eq!(finished.profile.uuid, mojang_uuid);
+
+        // Because the pipelined encrypted LoginAcknowledged was decrypted from `Io::buf`,
+        // the server immediately advances to configuration without needing another send!
+        let (cfg_id, _) = client.next_packet().await;
+        assert_eq!(cfg_id, cfgpkt::CustomPayloadC2S::ID);
+
+        let _ = http_task.await;
+        shared.cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn online_mode_bad_verify_token_and_malformed_ciphertext_disconnect_cleanly() {
+        for case in ["wrong_token", "bad_ciphertext", "wrong_secret_len"] {
+            let (addr, shared, server_task) =
+                start_online_server("http://127.0.0.1:1/unused".into(), false, 256, None).await;
+            let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
+            client
+                .send_packet(
+                    handshake::Intention::ID,
+                    &handshake::Intention {
+                        protocol_version: mc_data::PROTOCOL_VERSION,
+                        host_name: "localhost".into(),
+                        port: 25565,
+                        intention: handshake::Intention::INTENT_LOGIN,
+                    },
+                )
+                .await;
+            client
+                .send_packet(
+                    login::HelloRequest::ID,
+                    &login::HelloRequest {
+                        name: "BadCrypto".into(),
+                        profile_id: Uuid::nil(),
+                    },
+                )
+                .await;
+
+            let (id, body) = client.next_packet().await;
+            assert_eq!(id, login::Hello::ID);
+            let hello = login::Hello::decode(&mut &body[..]).unwrap();
+            let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
+            let mut rng = rsa::rand_core::OsRng;
+
+            let key_resp = match case {
+                "wrong_token" => login::KeyResponse {
+                    keybytes: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x11u8; 16])
+                        .unwrap(),
+                    encrypted_challenge: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x00, 0x00, 0x00, 0x00])
+                        .unwrap(),
+                },
+                "wrong_secret_len" => login::KeyResponse {
+                    keybytes: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x11u8; 8])
+                        .unwrap(),
+                    encrypted_challenge: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
+                        .unwrap(),
+                },
+                _ => login::KeyResponse {
+                    keybytes: vec![0xFFu8; 128],
+                    encrypted_challenge: vec![0xEEu8; 128],
+                },
+            };
+            client.send_packet(login::KeyResponse::ID, &key_resp).await;
+
+            // Encryption was NOT enabled because verification failed, so LoginDisconnect is plaintext.
+            let (did, dbody) = client.next_packet().await;
+            assert_eq!(did, login::LoginDisconnect::ID, "case {case}");
+            let disc = login::LoginDisconnect::decode(&mut &dbody[..]).unwrap();
+            assert!(
+                disc.reason_json
+                    .contains("multiplayer.disconnect.invalid_public_key_signature"),
+                "case {case}: {}",
+                disc.reason_json
+            );
+            shared.cancel.cancel();
+            let _ = server_task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn online_mode_mojang_204_and_503_send_encrypted_vanilla_disconnect() {
+        for (http_resp, expected_key) in [
+            (
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                "multiplayer.disconnect.unverified_username",
+            ),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "multiplayer.disconnect.authservers_down",
+            ),
+        ] {
+            let (session_url, http_task) = spawn_mock_mojang(http_resp.to_string()).await;
+            let (addr, shared, server_task) =
+                start_online_server(session_url, false, 256, None).await;
+
+            let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
+            client
+                .send_packet(
+                    handshake::Intention::ID,
+                    &handshake::Intention {
+                        protocol_version: mc_data::PROTOCOL_VERSION,
+                        host_name: "localhost".into(),
+                        port: 25565,
+                        intention: handshake::Intention::INTENT_LOGIN,
+                    },
+                )
+                .await;
+            client
+                .send_packet(
+                    login::HelloRequest::ID,
+                    &login::HelloRequest {
+                        name: "Unverified".into(),
+                        profile_id: Uuid::nil(),
+                    },
+                )
+                .await;
+
+            let (id, body) = client.next_packet().await;
+            assert_eq!(id, login::Hello::ID);
+            let hello = login::Hello::decode(&mut &body[..]).unwrap();
+            let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
+            let shared_secret = [0x33u8; 16];
+            let mut rng = rsa::rand_core::OsRng;
+            client
+                .send_packet(
+                    login::KeyResponse::ID,
+                    &login::KeyResponse {
+                        keybytes: pub_key
+                            .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
+                            .unwrap(),
+                        encrypted_challenge: pub_key
+                            .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
+                            .unwrap(),
+                    },
+                )
+                .await;
+            // Client enables encryption right after KeyResponse; the server's
+            // LoginDisconnect MUST arrive encrypted!
+            client.enable_encryption(&shared_secret);
+
+            let (did, dbody) = client.next_packet().await;
+            assert_eq!(did, login::LoginDisconnect::ID);
+            let disc = login::LoginDisconnect::decode(&mut &dbody[..]).unwrap();
+            assert!(
+                disc.reason_json.contains(expected_key),
+                "expected {expected_key} in {}",
+                disc.reason_json
+            );
+            let _ = http_task.await;
+            shared.cancel.cancel();
+            let _ = server_task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn online_mode_banned_mojang_uuid_is_rejected_after_verification() {
+        let mojang_uuid = Uuid::new_v4();
+        let (session_url, http_task) =
+            spawn_mock_mojang(mojang_ok_response(mojang_uuid, "BannedHero")).await;
+        let access = Arc::new(access::AccessControl::in_memory());
+        access.ban_player(&mojang_uuid.to_string(), "BannedHero", "Server", "Griefing");
+
+        let (addr, shared, server_task) =
+            start_online_server(session_url, false, 256, Some(access)).await;
+        let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
+        client
+            .send_packet(
+                handshake::Intention::ID,
+                &handshake::Intention {
+                    protocol_version: mc_data::PROTOCOL_VERSION,
+                    host_name: "localhost".into(),
+                    port: 25565,
+                    intention: handshake::Intention::INTENT_LOGIN,
+                },
+            )
+            .await;
+        client
+            .send_packet(
+                login::HelloRequest::ID,
+                &login::HelloRequest {
+                    name: "BannedHero".into(),
+                    profile_id: Uuid::nil(),
+                },
+            )
+            .await;
+
+        let (_, body) = client.next_packet().await;
+        let hello = login::Hello::decode(&mut &body[..]).unwrap();
+        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
+        let shared_secret = [0x77u8; 16];
+        let mut rng = rsa::rand_core::OsRng;
+        client
+            .send_packet(
+                login::KeyResponse::ID,
+                &login::KeyResponse {
+                    keybytes: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
+                        .unwrap(),
+                    encrypted_challenge: pub_key
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
+                        .unwrap(),
+                },
+            )
+            .await;
+        client.enable_encryption(&shared_secret);
+
+        let (did, dbody) = client.next_packet().await;
+        assert_eq!(did, login::LoginDisconnect::ID);
+        let disc = login::LoginDisconnect::decode(&mut &dbody[..]).unwrap();
+        assert!(disc.reason_json.contains("Griefing"), "{}", disc.reason_json);
+
+        let _ = http_task.await;
+        shared.cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_online_mode_combined_with_velocity_forwarding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.online_mode = true;
+        cfg.forwarding = Forwarding::Velocity {
+            secret: b"0123456789abcdef-secret".to_vec(),
+            secret_file: "unused".into(),
+            trusted_proxies: None,
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(tx);
+        let err = serve(listener, Arc::new(cfg), shared).await.unwrap_err();
+        assert!(format!("{err:#}").contains("online-mode=true"));
     }
 }
 

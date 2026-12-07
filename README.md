@@ -1,20 +1,16 @@
 # beichenmc
 
-A unified, high-performance Rust Minecraft stack built and released from a single monorepo (**43 workspace crates** under `crates/` + `xtask`):
+A unified, high-performance Rust Minecraft stack built and released from a single monorepo (**46 workspace crates** under `crates/` + `xtask`):
 
-- **`beichenmc`** — **Minecraft: Java Edition 26.3 (protocol 777)** dedicated backend server with a sandboxed **WebAssembly (`wasm32-wasip2`)** plugin ecosystem, runtime-loaded SIMD world generation (with opt-in AOT), Stage 3 parallel entity ticking, native anticheat, and built-in tick profiling.
+- **`beichenmc`** — **Minecraft: Java Edition 26.3 (protocol 777)** dedicated server with built-in Mojang `online-mode=true` authentication & AES-128/CFB8 encryption (runs standalone just like Paper/Purpur, or as a Velocity modern-forwarding backend), a sandboxed **WebAssembly (`wasm32-wasip2`)** plugin ecosystem, runtime-loaded SIMD world generation (with opt-in AOT), Stage 3 parallel entity ticking, native anticheat, and built-in tick profiling.
 - **`beichenmc-proxy`** *(plus standalone **`beichen-geyser`**)* — native Rust public edge proxy with bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** cross-play (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet via `str0m`), Velocity-compatible `velocity.toml` + modern forwarding, integrated Auth/Limbo (`beichen-auth`), unified Punishments (`beichen-bans`), and Edge Anti-Bot.
 - **`beichen-plugin-compile`** — offline AOT `.wasm` → `.cwasm` precompiler with SHA-256 `manifest.txt` verification and `target_cpu` allowlist enforcement.
 
-> [!CAUTION]
-> **Security & Network Architecture — Backend Server Only (`online_mode = false`)**
+> [!NOTE]
+> **Deployment Modes — Standalone `online-mode=true` or Proxy-Fronted**
 >
-> **`beichenmc` is a backend server with no built-in Mojang session authentication or wire encryption (`online_mode = false`).**
-> **Do NOT expose backend port `25565` directly to the public internet.**
->
-> Always bind `beichenmc` to `127.0.0.1` (default) or a private network and run it behind a proxy with **modern forwarding** enabled:
-> - **`beichenmc-proxy`** *(included in this repository, recommended)* — native Rust edge proxy providing Mojang online-mode authentication & AES/CFB8 encryption, **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** support (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet, zero Java Geyser/Floodgate), Velocity-compatible `velocity.toml` + modern forwarding, Auth/Limbo (`beichen-auth`), Punishments (`beichen-bans`), and Edge Anti-Bot.
-> - **Velocity** — standard modern forwarding (`forwarding = { velocity_secret_file = "forwarding.secret", trusted_proxies = ["127.0.0.1"] }`).
+> - **Standalone Server (`online-mode=true`, default on first boot):** `beichenmc` ships built-in Mojang `hasJoined` session verification, RSA-1024 key exchange, AES-128/CFB8 wire encryption, signed Mojang skin textures, `prevent-proxy-connections`, per-IP login throttling, pre-play connection caps, and bounded off-tick-thread RSA/HTTPS concurrency. Drop the binary in an empty folder to host a public Java 26.3 server directly, just like standalone Paper or Purpur.
+> - **Proxy-Fronted (`online-mode=false` + modern forwarding):** Pair `beichenmc` (bound to `127.0.0.1` or a private network with `online-mode=false`) with **`beichenmc-proxy`** *(included in this repository, recommended)* or **Velocity** when you want **Java Edition 1.20–26.3** (`beichen-via`), **Bedrock Edition** (`beichen-geyser`), multi-server networks, Auth/Limbo, or Edge Anti-Bot. Combining `online-mode=true` with proxy `forwarding` fails closed at startup; never expose an unauthenticated `online-mode=false` server with `forwarding = "none"` to the public internet.
 >
 > See [`deploy/proxy/README.md`](deploy/proxy/README.md) for proxy setup templates and [`SECURITY.md`](SECURITY.md) for the security model and vulnerability disclosure policy.
 
@@ -71,16 +67,16 @@ chmod 600 forwarding.secret
 
 ### Minimal 2-file server configuration
 
-Most backend deployments only touch two files (and `server.toml` is completely optional):
+Most deployments only touch two files (and `server.toml` is completely optional):
 
-1. **`server.properties`** *(auto-created on first boot)* — standard vanilla keys: `server-ip` (keep `127.0.0.1`), `server-port`, `motd`, `max-players`, `view-distance`, `simulation-distance`, `difficulty`, `gamemode`, `level-name`, `level-seed`, `white-list`, `enable-rcon`.
-2. **`server.toml`** *(optional — copy [`server.example.toml`](server.example.toml))* — BeichenMC-only settings: proxy modern forwarding (`forwarding = { velocity_secret_file = "forwarding.secret", trusted_proxies = ["127.0.0.1"] }`), startup `profile` (`survival` for Purpur defaults or `vanilla` for Vanilla defaults), `plugins_dir`, `[db.<name>]`, and `[region_jobs]`.
+1. **`server.properties`** *(auto-created on first boot)* — standard vanilla keys: `server-ip` (empty = `0.0.0.0` for standalone `online-mode=true`, or `127.0.0.1` behind a proxy), `server-port`, `online-mode` (`true` by default on fresh standalone boots; set `false` when behind a proxy), `prevent-proxy-connections`, `motd`, `max-players`, `view-distance`, `simulation-distance`, `difficulty`, `gamemode`, `level-name`, `level-seed`, `white-list`, `enable-rcon`.
+2. **`server.toml`** *(optional — copy [`server.example.toml`](server.example.toml))* — BeichenMC-only settings: proxy modern forwarding (`forwarding = { velocity_secret_file = "forwarding.secret", trusted_proxies = ["127.0.0.1"] }`), startup `profile` (`survival` for Purpur defaults or `vanilla` for Vanilla defaults), pre-play edge limits (`connection_throttle_ms`, `max_pre_play_connections`), `plugins_dir`, `[db.<name>]`, and `[region_jobs]`.
 
 Paper/Spigot/Purpur/BeichenMC gameplay knobs live in **`beichenmc.yml`** (auto-generated on first boot; see [Configuration files](#configuration-files) below).
 
 ## Layout
 
-The unified monorepo contains **43 workspace crates** under `crates/` (44 directories total including excluded `crates/plugin-fixtures`), plus `xtask` and the standalone 19-target `fuzz/` workspace.
+The unified monorepo contains **46 workspace crates** under `crates/` (47 directories total including excluded `crates/plugin-fixtures`), plus `xtask` and the standalone 19-target `fuzz/` workspace.
 
 | Path | What |
 |---|---|
@@ -92,7 +88,8 @@ The unified monorepo contains **43 workspace crates** under `crates/` (44 direct
 | `crates/physics` (`mc-physics`) | Collision, ray clipping, per-entity kinematics, fluid queries |
 | `crates/rules` (`mc-rules`) | Attributes, data-driven enchantments, damage/attack pipeline, effects, food, consumables, projectiles, explosions, fall damage |
 | `crates/loot` (`mc-loot`) | Data-driven vanilla block/entity/chest loot tables |
-| `crates/beichen-net` | Sockets + `server.toml` / `server.properties`: tokio accept loop, per-connection state machine, Velocity modern forwarding, RCON |
+| `crates/beichen-online-auth` | Shared online-mode cryptography & Mojang session verification: RSA-1024 keypair, AES-128/CFB8 stream cipher, two's-complement SHA-1 server hash, bounded `hasJoined` client |
+| `crates/beichen-net` | Sockets + `server.toml` / `server.properties`: tokio accept loop, per-connection state machine, standalone Mojang `online-mode=true` & AES-128/CFB8 wire encryption, login throttling & pre-play caps, Velocity modern forwarding, RCON |
 | `crates/beichen-world` | Loaded worlds + world sim (`World`, scheduled/random ticks, fluids, fire, block behavior, border, gamerules) generic over `LevelAccess` |
 | `crates/beichen-menu` | Container menus, click engine, recipes, enchanting, `Inventory` |
 | `crates/beichen-player` | `Player` state + non-player `EntityStore`/`EntityTracker` |
@@ -161,7 +158,7 @@ Each setting has one authoritative file. Placing a key in the wrong file aborts 
 
 | File | Holds | First boot | Subsequent boots |
 |---|---|---|---|
-| `server.properties` | Vanilla keys (`server-ip`, `server-port`, `motd`, `max-players`, `view-distance`, `difficulty`, `level-seed`, `allow-nether`, `spawn-protection`, `white-list`, `enable-rcon`, …). | auto-generated from defaults + profile seed | source of truth; `/whitelist` writes back to it |
+| `server.properties` | Vanilla keys (`server-ip`, `server-port`, `online-mode`, `prevent-proxy-connections`, `motd`, `max-players`, `view-distance`, `difficulty`, `level-seed`, `allow-nether`, `spawn-protection`, `white-list`, `enable-rcon`, …). | auto-generated from defaults + profile seed (`online-mode=true` standalone, `false` behind Velocity) | source of truth; `/whitelist` writes back to it |
 | `server.toml` *(optional)* | BeichenMC-only settings: `forwarding`, `profile`, `profiles_dir`, `plugins_dir`, `[rcon] bind`, `[db.<name>]`, `[region_jobs]`. | optional (defaults used if absent) | read at every boot if present |
 | `beichenmc.yml` | Gameplay knobs: `base`, `paper-world`, `paper-global`, `spigot`, `bukkit`, `purpur`, `beichen`, and `worlds:` per-world overrides. | auto-generated from profile seed | source of truth; profile `.yml` seed ignored |
 | `profiles/<name>.toml` *(optional)* | Custom feature toggles and `[world]` source/dimensions/datapacks (built-in embedded defaults exist for `vanilla`, `vanilla-generate`, and `survival`). | optional | read at every boot when present |

@@ -2,7 +2,7 @@
 
 This policy covers the unified **BeichenMC** stack built and released from `github.com/beichenmc/beichenmc`:
 
-- **`beichenmc`** — Minecraft: Java Edition 26.3 (protocol 777) dedicated backend server (`crates/server`)
+- **`beichenmc`** — Minecraft: Java Edition 26.3 (protocol 777) dedicated server (`crates/server`), supporting both standalone `online-mode=true` public hosting and proxy-fronted modern-forwarding backend deployments
 - **`beichenmc-proxy`** (and standalone **`beichen-geyser`**) — public edge proxy supporting Java Edition 1.20–26.3 (`beichen-via`), Bedrock Edition (`beichen-geyser`), Auth/Limbo (`beichen-auth`), Moderation (`beichen-bans`), and Edge Anti-Bot (`crates/beichen-proxy`)
 - **`beichen-plugin-compile`** — offline AOT `.wasm` → `.cwasm` precompiler for WebAssembly plugins (`crates/plugin-compile`)
 
@@ -33,10 +33,14 @@ We aim to acknowledge reports within 72 hours, triage severity promptly, and coo
 
 BeichenMC separates untrusted public edge termination from game-world simulation across explicit trust boundaries:
 
-### 1. Backend Server (`beichenmc`) vs. Edge Proxy (`beichenmc-proxy`)
+### 1. Standalone Online-Mode (`beichenmc`) vs. Companion Edge Proxy (`beichenmc-proxy`)
 
-- **`beichenmc` is a backend server only (`online_mode = false`).** It intentionally does **not** implement Mojang session authentication or Minecraft wire encryption. **Never expose `beichenmc` port `25565` directly to the public internet.** Always bind `beichenmc` to loopback (`127.0.0.1`, the default) or a private isolated network and front it with `beichenmc-proxy` or Velocity using **modern forwarding** (`forwarding = { velocity_secret_file = "forwarding.secret", trusted_proxies = ["127.0.0.1"] }`).
-- **`beichenmc-proxy` terminates all untrusted edge connections** and enforces:
+- **Standalone `beichenmc` (`online-mode=true`, default on fresh boots):** Implements full Mojang online-mode authentication and wire encryption (`crates/beichen-online-auth` + `crates/beichen-net`) so Java Edition 26.3 servers can face the public internet directly:
+  - **RSA-1024 & AES-128/CFB8 Wire Encryption:** Generates a fresh RSA-1024 keypair per server startup, verifies the 4-byte CSPRNG challenge in constant time with uniform disconnect responses (preventing padding-oracle distinctions), enables AES-128/CFB8 stream encryption on both halves immediately after `KeyResponse`, and encrypts outbound writes in per-connection Tokio writer tasks without mutating shared broadcast buffers or touching the tick thread.
+  - **Mojang `hasJoined` Verification:** Verifies sessions against `sessionserver.mojang.com` over TLS (`rustls`), enforces a 64 KiB response ceiling and 16-property protocol cap, forwards client IPs when `prevent-proxy-connections=true`, and applies bans/whitelists/ops strictly against the verified Mojang UUID.
+  - **Public-Edge DoS Controls:** Offloads RSA-1024 decryption to the blocking thread pool behind a concurrency semaphore (`max_concurrent_rsa`), bounds concurrent `hasJoined` HTTP calls (`max_concurrent_auth`), enforces pre-play socket caps (`max_pre_play_connections`, `max_pre_play_per_ip`) released once login completes, enforces per-IP login cooldowns (`connection_throttle_ms`, exempting status pings, loopback, and trusted proxies), and keeps strict wall-clock Handshake/Status/Login timeouts plus 64 KiB unauthenticated frame caps.
+  - **Fail-Closed Auth Guardrails:** Startup rejects combining `online-mode=true` with Velocity `forwarding` and rejects placing `online_mode` / `prevent_proxy_connections` in `server.toml` instead of `server.properties`. Never expose `online-mode=false` with `forwarding = "none"` on a public interface.
+- **Proxy-Fronted (`beichenmc-proxy` + `beichenmc` backend with `online-mode=false`):** When running multi-version Java (1.20–26.3), Bedrock, multi-server networks, or high-volume DDoS absorption, bind `beichenmc` to loopback (`127.0.0.1`) or an isolated private network with `online-mode=false` and `forwarding = { velocity_secret_file = "forwarding.secret", trusted_proxies = ["127.0.0.1"] }`. **`beichenmc-proxy`** terminates all untrusted edge connections and enforces:
   - **Mojang Online-Mode & Wire Encryption:** Verifies Mojang session authentication and terminates RSA + AES-128-CFB8 stream encryption for Java Edition clients.
   - **Forwarding & Reverse-Proxy Controls:** Signs backend handoffs using Velocity Modern Forwarding (`velocity:player_info` v1–v4 HMAC-SHA256) and validates HAProxy PROXY Protocol v1/v2 headers against a fail-closed trusted-proxy CIDR allowlist.
   - **Bedrock Edition Edge (`beichen-geyser`):** Enforces cryptographic **ES384 (P-384) Xbox Live JWT certificate-chain** and `clientData` signature verification anchored to Mojang's official Bedrock root public key (rejecting unanchored chains and `alg: none` tokens), derives Floodgate-compatible XUIDs, and enforces strict length, fragmentation, reassembly, and decompression bounds across **RakNet v11** and **pure-Rust WebRTC/NetherNet (`str0m`)**.
@@ -61,8 +65,9 @@ See [`fuzz/README.md`](fuzz/README.md) for reproduction commands and corpus deta
 
 ## Operator Hardening Checklist
 
-- Bind `beichenmc` to `127.0.0.1` (or a private non-routable VLAN) and restrict `forwarding.trusted_proxies` to your proxy's exact IP(s).
+- **Standalone public servers:** Keep `online-mode=true` in `server.properties` (never combine `online-mode=false` with `forwarding = "none"` on a public interface), keep `connection_throttle_ms > 0` and `max_pre_play_connections` enabled, and consider tightening `max_connections_per_ip` (e.g., `8`–`16`) for direct internet exposure.
+- **Proxy-fronted backends:** Set `online-mode=false` in `server.properties`, bind `beichenmc` to `127.0.0.1` (or a private non-routable VLAN), and restrict `forwarding.trusted_proxies` to your proxy's exact IP(s).
 - Generate a unique high-entropy `forwarding.secret` (`>= 32` random characters, permissions `0600`) and never commit secrets or database credentials.
 - Validate proxy configurations before deployment using `beichenmc-proxy --config <path> --check-config` (which enforces fail-closed checks on forwarding secrets and HAProxy allowlists).
 - Keep Source RCON disabled unless needed, and bind it strictly to `127.0.0.1`.
-- Treat any report of exposed backend sockets (`online_mode = false` without proxy isolation) as an operator misconfiguration rather than a `beichenmc` vulnerability.
+- Treat any report of exposed unauthenticated sockets (`online-mode=false` with `forwarding = "none"` on a non-loopback bind) as an operator misconfiguration rather than a `beichenmc` vulnerability.

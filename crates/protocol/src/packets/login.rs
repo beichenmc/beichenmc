@@ -323,3 +323,22 @@ impl Encode for HelloRequest {
         self.profile_id.encode(out);
     }
 }
+
+impl Decode<'_> for Hello {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        const MAX_KEY_BYTES: usize = 1024;
+        Ok(Hello {
+            server_id: read_utf8(r, 20)?,
+            public_key: read_byte_array(r, MAX_KEY_BYTES)?.to_vec(),
+            challenge: read_byte_array(r, MAX_KEY_BYTES)?.to_vec(),
+            should_authenticate: bool::decode(r)?,
+        })
+    }
+}
+
+impl Encode for KeyResponse {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_byte_array(out, &self.keybytes);
+        write_byte_array(out, &self.encrypted_challenge);
+    }
+}

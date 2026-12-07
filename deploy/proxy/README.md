@@ -57,7 +57,10 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
    chmod 600 /srv/beichen/forwarding.secret
    ```
    Copy the exact secret string inside `forwarding.secret` (no trailing newline)
-   into every MC 26.3 BeichenMC backend's forwarding configuration.
+   into every MC 26.3 BeichenMC backend's forwarding configuration, and set
+   `online-mode=false` + `server-ip=127.0.0.1` in each backend's `server.properties`
+   (standalone `beichenmc` defaults to `online-mode=true` on first boot and rejects
+   combining `online-mode=true` with Velocity forwarding).
 2. **Edit `/srv/beichen/proxy.toml`:**
    - Replace every `__SET_ON_DEPLOY__` placeholder (DB credentials, optional Redis
      URL, optional `geyser.forwarding-secret` if connecting Bedrock directly to a

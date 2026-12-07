@@ -462,6 +462,7 @@ fn render_properties(
         "#Minecraft server properties\n\
          server-ip=127.0.0.1\n\
          server-port={}\n\
+         online-mode=false\n\
          motd=beichen t{} {profile}\n\
          gamemode=survival\n\
          difficulty={}\n\

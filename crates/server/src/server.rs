@@ -2612,9 +2612,8 @@ impl Server {
                 portal_cooldown: 0,
                 sea_level: self.level(player.level).spec.sea_level,
             },
-            // Behind the Velocity proxy the backend never authenticates players
-            // (`usesAuthentication()` is false; `PlayerList`).
-            online_mode: false,
+            // Reflect the resolved authentication mode (`usesAuthentication()`).
+            online_mode: self.0.core.config.online_mode,
             enforces_secure_chat: false,
         });
 

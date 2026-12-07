@@ -40,5 +40,11 @@ fuzz_target!(|data: &[u8]| {
             let _ = login::ServerboundLogin::decode(id.0, r);
             let _ = configuration::ServerboundConfiguration::decode(id.0, r);
         }
+
+        // Mode 3: direct online-mode encryption handshake packets (Hello & KeyResponse).
+        let mut kr = data;
+        let _ = login::KeyResponse::decode(&mut kr);
+        let mut hr = data;
+        let _ = login::Hello::decode(&mut hr);
     });
 });
