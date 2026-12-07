@@ -1,10 +1,58 @@
-# beichenmc
+<p align="center">
+  <a href="https://beichen.uhce.top">
+    <img src="docs/assets/hero-banner.png" alt="BeichenMC (北辰) — Pure Rust Minecraft 26.3 Server Engine, Multi-Version Proxy & WebAssembly Plugin Runtime" width="100%">
+  </a>
+</p>
 
-A unified, high-performance Rust Minecraft stack built and released from a single monorepo (**46 workspace crates** under `crates/` + `xtask`):
+<p align="center">
+  <a href="https://github.com/beichenmc/beichenmc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/beichenmc/beichenmc/ci.yml?branch=main&style=flat-square&label=CI&color=22c55e" alt="CI"></a>
+  <a href="https://github.com/beichenmc/beichenmc/releases/latest"><img src="https://img.shields.io/github/v/release/beichenmc/beichenmc?style=flat-square&label=Release&color=e11d3f" alt="Latest Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-e11d3f?style=flat-square" alt="MIT License"></a>
+  <a href="https://beichen.uhce.top"><img src="https://img.shields.io/badge/Minecraft-26.3%20%7C%20Java%201.20–26.3%20%2B%20Bedrock-18181b?style=flat-square" alt="Minecraft 26.3 + Java 1.20-26.3 + Bedrock"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.98%2B-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.98+"></a>
+  <a href="https://github.com/beichenmc"><img src="https://img.shields.io/badge/WASM%20Plugins-27%20MIT%20Repos-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="27 MIT WASM Plugins"></a>
+</p>
+
+<p align="center">
+  <a href="https://beichen.uhce.top"><strong>Website</strong></a> ·
+  <a href="https://github.com/beichenmc/beichenmc/releases/latest"><strong>Releases</strong></a> ·
+  <a href="docs/perf/v0.2.0-benchmarks.md"><strong>Benchmarks</strong></a> ·
+  <a href="ARCHITECTURE.md"><strong>Architecture</strong></a> ·
+  <a href="docs/plugin-api.md"><strong>Plugin API</strong></a> ·
+  <a href="SECURITY.md"><strong>Security</strong></a> ·
+  <a href="https://github.com/beichenmc"><strong>27 MIT Plugins</strong></a>
+</p>
+
+---
+
+**BeichenMC (北辰)** is a unified, high-performance Rust Minecraft stack built and released from a single monorepo (**46 workspace crates** under `crates/` + `xtask`):
 
 - **`beichenmc`** — **Minecraft: Java Edition 26.3 (protocol 777)** dedicated server with built-in Mojang `online-mode=true` authentication & AES-128/CFB8 encryption (runs standalone just like Paper/Purpur, or as a Velocity modern-forwarding backend), a sandboxed **WebAssembly (`wasm32-wasip2`)** plugin ecosystem, runtime-loaded SIMD world generation (with opt-in AOT), Stage 3 parallel entity ticking, native anticheat, and built-in tick profiling.
 - **`beichenmc-proxy`** *(plus standalone **`beichen-geyser`**)* — native Rust public edge proxy with bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** cross-play (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet via `str0m`), Velocity-compatible `velocity.toml` + modern forwarding, integrated Auth/Limbo (`beichen-auth`), unified Punishments (`beichen-bans`), and Edge Anti-Bot.
 - **`beichen-plugin-compile`** — offline AOT `.wasm` → `.cwasm` precompiler with SHA-256 `manifest.txt` verification and `target_cpu` allowlist enforcement.
+
+```mermaid
+flowchart LR
+    J["Java 1.20–26.3 Clients"] --> P["beichenmc-proxy\n(beichen-via · auth · bans · anti-bot)"]
+    B["Bedrock Clients\n(RakNet + WebRTC)"] --> G["beichen-geyser"] --> P
+    J26["Java 26.3 Direct\n(online-mode=true)"] --> S["beichenmc Server\n(MC 26.3 · Parallel Tick · SIMD Worldgen)"]
+    P -->|"Modern Forwarding"| S
+    S <-->|"WIT 0.14.0 + Extensions"| W["Sandboxed WASM Plugins\n(Wasmtime · .wasm / .cwasm)"]
+    VD["./vanilla-data/\n(User-Extracted EULA Tables)"] -.-> S
+    VD -.-> P
+```
+
+## Benchmarks at a Glance
+
+Reproducible interleaved ABBA benchmarks vs. tuned Purpur `26.3-2655` (Aikar G1GC, AMD Ryzen 9 5900XT, 8 pinned vCPUs — full methodology & raw traces in [`docs/perf/v0.2.0-benchmarks.md`](docs/perf/v0.2.0-benchmarks.md)):
+
+| Scenario | Purpur 26.3 | BeichenMC | Delta |
+|---|---:|---:|---:|
+| **`idle`** (warm boot / MSPT) | 37.55 s / 0.28 ms | **0.45 s / 0.10 ms** | **83× faster boot**, **153 MiB** RSS |
+| **`walk50`** (50 bots) | 5.55 ms mean / 80.2% CPU | **3.63 ms mean / 21.9% CPU** | **1.53× MSPT**, **3.66× lower CPU** |
+| **`pvp30`** (30 bots melee) | 6.92 ms mean / 52.2% CPU | **2.71 ms mean / 17.1% CPU** | **2.55× MSPT**, **3.05× lower CPU** |
+| **`night50`** (50 bots, 20k chunks, ~8k mobs) | 190.28 ms (5.26 TPS) / 4,910 MiB | **53.95 ms (18.55 TPS) / 2,712 MiB** | **3.53× MSPT**, **−45% RSS** |
+| **WASM `on-tick-batch`** (80 bots) | 182,307 crossings / 299.5 ms | **1,201 crossings / 27.65 ms** | **151.8× fewer crossings**, **10.8× less CPU** |
 
 > [!NOTE]
 > **Deployment Modes — Standalone `online-mode=true` or Proxy-Fronted**
@@ -78,6 +126,9 @@ Paper/Spigot/Purpur/BeichenMC gameplay knobs live in **`beichenmc.yml`** (auto-g
 
 The unified monorepo contains **46 workspace crates** under `crates/` (47 directories total including excluded `crates/plugin-fixtures`), plus `xtask` and the standalone 19-target `fuzz/` workspace.
 
+<details>
+<summary><strong>Expand full workspace &amp; directory breakdown (46 crates + fuzz + tools)</strong></summary>
+
 | Path | What |
 |---|---|
 | `crates/nbt` (`mc-nbt`) | Binary NBT, modified UTF-8, SNBT, JSON→NBT |
@@ -102,6 +153,8 @@ The unified monorepo contains **46 workspace crates** under `crates/` (47 direct
 | `crates/beichen-auth` | 3-in-1 FastLogin + LimboAuth/VeloAuth + AuthMe authentication engine, multi-hash verifier, RFC 6238 TOTP 2FA, and `--migrate-auth` |
 | `crates/beichen-bans` | Unified moderation engine with native AdvancedBan & optional LibertyBans schema compatibility, CIDR IP-range bans, `WarnActions`, and multi-proxy Redis sync |
 | `crates/beichen-telemetry` | Linux kernel `TCP_INFO` connection telemetry, HDR latency histograms, noisy-neighbor diagnostics, and Prometheus exporter |
+| `crates/sim` (`beichen-sim`) | Deterministic multi-bot world and plugin-combination simulator |
+| `crates/tile-gen` (`beichen-tile-gen`) | Native seed-on-demand 8×8-chunk `.bcarena` terrain tile generator for 3D replays |
 | `crates/testkit` (`beichen-testkit`) | In-process `Server` + protocol-777 fake client with manual tick driver (`cargo test -p beichen-testkit`) |
 | `xtask` | Workspace helper tasks (`cargo xtask precheck`, `check-eula`, `serve`, `suite`) |
 | `fuzz/` | Standalone **19-target** ASan `libFuzzer` edge fuzzing workspace (**9 server** + **10 proxy** targets); see [`fuzz/README.md`](fuzz/README.md) |
@@ -113,6 +166,8 @@ The unified monorepo contains **46 workspace crates** under `crates/` (47 direct
 | `tools/via-gen` | Local EULA-gated mapping generator (`gen_mappings.py`) that builds gitignored `./vanilla-data/via/mappings.bin.zlib` for `beichen-via` Java 1.20–26.2 translation from user-supplied server reports |
 | `docs/` | Public documentation: [`EULA_COMPLIANCE.md`](docs/EULA_COMPLIANCE.md), [`plugin-api.md`](docs/plugin-api.md), and [`perf/v0.2.0-benchmarks.md`](docs/perf/v0.2.0-benchmarks.md) |
 | `SECURITY.md` | Security policy, trust boundaries, `.cwasm` / SSRF hardening, 19-target fuzz suite, and private disclosure via GitHub Security Advisories |
+
+</details>
 
 ## Operations & Gameplay Knobs
 
