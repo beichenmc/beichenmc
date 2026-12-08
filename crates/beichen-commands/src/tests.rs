@@ -496,15 +496,16 @@ fn vec3_relative_and_local_forms() {
 fn gamemode_suggestion_completes_c() {
     let d = fresh();
     let (nodes, _root) = d.wire_nodes(4, None);
-    // The `gamemode` argument node must be parser id 42.
+    let gm_id = mc_data::registry::protocol_id("minecraft:command_argument_type", "minecraft:gamemode")
+        .expect("minecraft:gamemode argument id");
     let gm = nodes.iter().find(|n| {
         matches!(&n.stub,
             mc_protocol::packets::play_clientbound_ui::CommandNodeStub::Argument { name, properties, .. }
             if name == "gamemode" && matches!(properties,
-                mc_protocol::packets::play_clientbound_ui::CommandArgument::Raw { id: 42, .. }
+                mc_protocol::packets::play_clientbound_ui::CommandArgument::Raw { id, .. } if *id == gm_id
         ))
     });
-    assert!(gm.is_some(), "gamemode argument must be parser id 42");
+    assert!(gm.is_some(), "gamemode argument must be parser id {gm_id}");
 }
 
 /// The `gamemode` target argument is a players-only

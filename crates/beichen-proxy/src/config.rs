@@ -225,6 +225,9 @@ pub struct AdvancedConfig {
     pub log_player_connections: bool,
     pub accepts_transfers: bool,
     pub enable_reuse_port: bool,
+    /// Optional Linux `SO_BUSY_POLL` spin budget in microseconds on proxy sockets
+    /// (`0` = disabled, default). Only useful on bare-metal low-latency PvP nodes.
+    pub linux_busy_poll_us: u32,
     pub command_rate_limit: u32,
     pub tab_complete_rate_limit: u32,
     /// Native FreedomChat + SignedVelocity mode: strips client/server chat signatures and
@@ -252,6 +255,7 @@ impl Default for AdvancedConfig {
             log_player_connections: true,
             accepts_transfers: false,
             enable_reuse_port: false,
+            linux_busy_poll_us: 0,
             command_rate_limit: 50,
             tab_complete_rate_limit: 10,
             strip_chat_signing: false,

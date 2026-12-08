@@ -204,7 +204,7 @@ fn frosted_ice_has_no_pick_block_item() {
     srv.cmd("setblock 2 201 0 minecraft:frosted_ice");
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
     let before = srv.count_item(N, "frosted_ice");
-    beichen_server::gameplay::inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 0));
+    beichen_server::gameplay::inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 0), false);
     srv.tick_n(2);
     assert_eq!(srv.count_item(N, "frosted_ice"), before, "pick-block yields nothing");
 }

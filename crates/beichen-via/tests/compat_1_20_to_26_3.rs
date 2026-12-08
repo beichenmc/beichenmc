@@ -53,7 +53,7 @@ fn layer1_mappings_all_15_versions_225_pairs_and_wasm_init_from_bytes() {
     let raw_bytes = std::fs::read(&path).expect("read resolved via/mappings.bin.zlib");
     ViaMappings::init_from_bytes(&raw_bytes).expect("init_from_bytes must succeed");
     let maps = require_via_mappings!();
-    assert_eq!(ProtocolVersion::ALL.len(), 15);
+    assert_eq!(ProtocolVersion::ALL.len(), 16);
 
     // Feature flags across every single version boundary
     for &v in &ProtocolVersion::ALL {
@@ -880,7 +880,9 @@ fn layer5_login_and_configuration_virtual_763_and_legacy_764_765() {
         let mut s = ViaSession::new(ver, ProtocolVersion::V26_3);
         let res = s.translate_clientbound(Phase::Login, fin_263, &f263).unwrap();
         assert_eq!(res.len(), 1);
-        let expected_extra = if ver >= ProtocolVersion::V26_2 {
+        let expected_extra = if ver >= ProtocolVersion::V26_4 {
+            17
+        } else if ver >= ProtocolVersion::V26_2 {
             16
         } else if matches!(ver, ProtocolVersion::V1_20_5 | ProtocolVersion::V1_21) {
             1
@@ -1109,7 +1111,7 @@ fn layer5_play_s2c_and_c2s_packet_translations_all_15_versions() {
         let mut s = ViaSession::new(ver, ProtocolVersion::V26_3);
         let out = s.translate_clientbound(Phase::Play, exp_263, &exp)
             .unwrap_or_else(|e| panic!("Explode 26.3 -> {ver} failed: {e}"));
-        assert_eq!(out.len(), 1);
+        assert_eq!(out.len(), if ver >= ProtocolVersion::V26_4 { 2 } else { 1 });
         let mut u = ViaSession::new(ProtocolVersion::V26_3, ver);
         let back = u.translate_clientbound(Phase::Play, out[0].0, &out[0].1)
             .unwrap_or_else(|e| panic!("Explode {ver} -> 26.3 failed: {e}"));
@@ -1509,4 +1511,331 @@ fn layer5_chat_scoreboard_playerinfo_respawn_cooldown_serverdata_all_15_versions
             assert_eq!(back.len(), 1, "{label} {ver} -> 26.3");
         }
     }
+}
+
+/// Wire-level regression suite for Java 1.21.6 (protocol 771) joining & playing on native
+/// 26.2 (776) and 26.3 (777) servers — covering every 1.21.6..1.21.11 protocol delta.
+#[test]
+fn layer7_java_1_21_6_join_and_play_from_26_2_and_26_3() {
+    let maps = require_via_mappings!();
+
+    for backend in [ProtocolVersion::V26_2, ProtocolVersion::V26_3] {
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21_6, backend);
+
+        // 1. Login: LoginFinished strips 26.2+ session_id
+        let lf_src = maps.login_s2c(backend, LoginClientbound::LoginFinished).unwrap();
+        let mut lf_body = Vec::new();
+        Uuid::from_u128(0x11223344).encode(&mut lf_body);
+        write_str(&mut lf_body, "ArenaPlayer");
+        write_varint(&mut lf_body, 0);
+        Uuid::from_u128(0x55667788).encode(&mut lf_body); // session_id
+        let lf_out = sess.translate_clientbound(Phase::Login, lf_src, &lf_body).unwrap();
+        assert_eq!(lf_out.len(), 1);
+        assert_eq!(lf_out[0].1.len(), lf_body.len() - 16);
+
+        // 2. Configuration: SelectKnownPacks + CodeOfConduct auto-ack
+        let skp_s2c = maps.config_s2c(backend, ConfigClientbound::SelectKnownPacks).unwrap();
+        let mut skp_body = Vec::new();
+        write_varint(&mut skp_body, 1);
+        write_str(&mut skp_body, "minecraft");
+        write_str(&mut skp_body, "core");
+        write_str(&mut skp_body, backend.pack_version());
+        let skp_out = sess.translate_clientbound(Phase::Configuration, skp_s2c, &skp_body).unwrap();
+        assert_eq!(skp_out.len(), 1);
+        let mut r = skp_out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_str(&mut r).unwrap(), "minecraft");
+        assert_eq!(read_str(&mut r).unwrap(), "core");
+        assert_eq!(read_str(&mut r).unwrap(), "1.21.6");
+
+        let coc_s2c = maps.config_s2c(backend, ConfigClientbound::CodeOfConduct).unwrap();
+        let mut coc_body = Vec::new();
+        write_str(&mut coc_body, "Play fair");
+        let coc_out = sess.translate_clientbound(Phase::Configuration, coc_s2c, &coc_body).unwrap();
+        assert!(coc_out.is_empty(), "CodeOfConduct must be dropped for 1.21.6");
+        let pending = sess.drain_pending_backend_config_packets();
+        assert_eq!(pending.len(), 1, "AcceptCodeOfConduct must be auto-queued");
+
+        // 3. Configuration: RegistryData
+        // 3a. Custom worldgen/biome with 1.21.11+ hex-string colors -> TAG_Int in 1.21.6
+        let rd_src = maps.config_s2c(backend, ConfigClientbound::RegistryData).unwrap();
+        let mut biome_eff = Compound::new();
+        biome_eff.put_str("water_color", "#3f76e4");
+        biome_eff.put_str("grass_color", "#91bd59");
+        biome_eff.put_str("foliage_color", "#77ab2f");
+        biome_eff.put_str("dry_foliage_color", "#7b5334");
+        let mut biome_attrs = Compound::new();
+        biome_attrs.put_str("minecraft:visual/fog_color", "#c0d8ff");
+        biome_attrs.put_str("minecraft:visual/sky_color", "#78a7ff");
+        biome_attrs.put_str("minecraft:visual/water_fog_color", "#050533");
+        let mut biome_nbt = Compound::new();
+        biome_nbt.put_byte("has_precipitation", 1);
+        biome_nbt.put_float("temperature", 0.8);
+        biome_nbt.put_float("downfall", 0.4);
+        biome_nbt.insert("effects", Tag::Compound(biome_eff));
+        biome_nbt.insert("attributes", Tag::Compound(biome_attrs));
+
+        let mut rd_biome = Vec::new();
+        write_str(&mut rd_biome, "minecraft:worldgen/biome");
+        write_varint(&mut rd_biome, 1);
+        write_str(&mut rd_biome, "arena:custom_plains");
+        write_bool(&mut rd_biome, true);
+        write_nbt(&mut rd_biome, &Tag::Compound(biome_nbt));
+        let rd_biome_out = sess.translate_clientbound(Phase::Configuration, rd_src, &rd_biome).unwrap();
+        assert_eq!(rd_biome_out.len(), 1);
+        let mut r = rd_biome_out[0].1.as_slice();
+        assert_eq!(read_str(&mut r).unwrap(), "minecraft:worldgen/biome");
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_str(&mut r).unwrap(), "arena:custom_plains");
+        assert!(read_bool(&mut r).unwrap());
+        let Tag::Compound(out_biome) = read_nbt(&mut r).unwrap() else {
+            panic!("expected compound");
+        };
+        assert!(!out_biome.contains_key("attributes"));
+        let Tag::Compound(out_eff) = out_biome.get("effects").unwrap() else {
+            panic!("expected effects compound");
+        };
+        assert_eq!(out_eff.get_int("water_color"), Some(0x3f76e4));
+        assert_eq!(out_eff.get_int("grass_color"), Some(0x91bd59));
+        assert_eq!(out_eff.get_int("foliage_color"), Some(0x77ab2f));
+        assert_eq!(out_eff.get_int("dry_foliage_color"), Some(0x7b5334));
+        assert_eq!(out_eff.get_int("fog_color"), Some(0xc0d8ff));
+        assert_eq!(out_eff.get_int("sky_color"), Some(0x78a7ff));
+        assert_eq!(out_eff.get_int("water_fog_color"), Some(0x050533));
+
+        // 3b. 1.21.11+ registries (`timeline`, `zombie_nautilus_variant`) dropped for 1.21.6
+        for dropped_reg in ["minecraft:timeline", "minecraft:zombie_nautilus_variant"] {
+            let mut body = Vec::new();
+            write_str(&mut body, dropped_reg);
+            write_varint(&mut body, 0);
+            let out = sess.translate_clientbound(Phase::Configuration, rd_src, &body).unwrap();
+            assert!(out.is_empty(), "{dropped_reg} must be dropped for 1.21.6");
+        }
+
+        // 3c. ServerLinks & ShowDialog with 1.21.9+ `{"type":"object", ...}` text component
+        let mut obj_text = Compound::new();
+        obj_text.put_str("type", "object");
+        obj_text.put_str("object", "atlas");
+        obj_text.put_str("sprite", "minecraft:items/diamond_sword");
+        obj_text.put_str("fallback", "Arena Link");
+
+        let sl_cfg = maps.config_s2c(backend, ConfigClientbound::ServerLinks).unwrap();
+        let mut sl_body = Vec::new();
+        write_varint(&mut sl_body, 1);
+        write_bool(&mut sl_body, false); // custom label
+        write_nbt(&mut sl_body, &Tag::Compound(obj_text.clone()));
+        write_str(&mut sl_body, "https://example.invalid");
+        let sl_out = sess.translate_clientbound(Phase::Configuration, sl_cfg, &sl_body).unwrap();
+        assert_eq!(sl_out.len(), 1);
+        let mut r = sl_out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert!(!read_bool(&mut r).unwrap());
+        let Tag::Compound(label_c) = read_nbt(&mut r).unwrap() else {
+            panic!("expected compound label");
+        };
+        assert!(!label_c.contains_key("type"), "1.21.6 rejects type=object");
+        assert!(!label_c.contains_key("object"));
+        assert_eq!(label_c.get_str("text"), Some("Arena Link"));
+        assert_eq!(read_str(&mut r).unwrap(), "https://example.invalid");
+
+        let sd_cfg = maps.config_s2c(backend, ConfigClientbound::ShowDialog).unwrap();
+        let mut dlg = Compound::new();
+        dlg.put_str("type", "minecraft:notice");
+        dlg.insert("title", Tag::Compound(obj_text.clone()));
+        let mut sd_body = Vec::new();
+        write_nbt(&mut sd_body, &Tag::Compound(dlg));
+        let sd_out = sess.translate_clientbound(Phase::Configuration, sd_cfg, &sd_body).unwrap();
+        assert_eq!(sd_out.len(), 1);
+        let mut r = sd_out[0].1.as_slice();
+        let Tag::Compound(out_dlg) = read_nbt(&mut r).unwrap() else {
+            panic!("expected dialog compound");
+        };
+        let Tag::Compound(out_title) = out_dlg.get("title").unwrap() else {
+            panic!("expected title compound");
+        };
+        assert!(!out_title.contains_key("type"));
+        assert_eq!(out_title.get_str("text"), Some("Arena Link"));
+
+        // 4. Play: SystemChat with `{"type": "object", ...}` -> `"type"` stripped!
+        let chat_src = maps.play_s2c(backend, PlayClientbound::SystemChat).unwrap();
+        let mut chat_body = Vec::new();
+        write_nbt(&mut chat_body, &Tag::Compound(obj_text.clone()));
+        write_bool(&mut chat_body, false);
+        let chat_out = sess.translate_clientbound(Phase::Play, chat_src, &chat_body).unwrap();
+        assert_eq!(chat_out.len(), 1);
+        let mut r = chat_out[0].1.as_slice();
+        let Tag::Compound(chat_c) = read_nbt(&mut r).unwrap() else {
+            panic!("expected chat compound");
+        };
+        assert!(!chat_c.contains_key("type"), "SystemChat must strip type=object for 1.21.6");
+        assert_eq!(chat_c.get_str("text"), Some("Arena Link"));
+        assert!(!read_bool(&mut r).unwrap());
+        assert!(r.is_empty());
+
+        // 5. Play: SetDefaultSpawnPosition (GlobalPos + yaw + pitch -> BlockPos + angle)
+        let dsp_src = maps.play_s2c(backend, PlayClientbound::SetDefaultSpawnPosition).unwrap();
+        let mut dsp_body = Vec::new();
+        write_str(&mut dsp_body, "minecraft:overworld");
+        0x0011223344556677i64.encode(&mut dsp_body);
+        90.0f32.encode(&mut dsp_body);
+        15.0f32.encode(&mut dsp_body);
+        let dsp_out = sess.translate_clientbound(Phase::Play, dsp_src, &dsp_body).unwrap();
+        assert_eq!(dsp_out.len(), 1);
+        let mut r = dsp_out[0].1.as_slice();
+        assert_eq!(read_i64(&mut r).unwrap(), 0x0011223344556677);
+        assert_eq!(read_f32(&mut r).unwrap(), 90.0);
+        assert!(r.is_empty());
+
+        // 6. Play: AddEntity (player + mannequin) with LpVec3 -> vec3i16 + SetEntityData
+        let add_src = maps.play_s2c(backend, PlayClientbound::AddEntity).unwrap();
+        let man_et = maps
+            .registry_id_by_name(RegistryKind::EntityType, backend, "minecraft:mannequin")
+            .unwrap();
+        let mut add_body = Vec::new();
+        write_varint(&mut add_body, 500);
+        Uuid::from_u128(0xABCD).encode(&mut add_body);
+        write_varint(&mut add_body, man_et);
+        1.0f64.encode(&mut add_body);
+        64.0f64.encode(&mut add_body);
+        2.0f64.encode(&mut add_body);
+        write_lp_vec3(&mut add_body, [0.25, 0.5, -0.25]);
+        10i8.encode(&mut add_body);
+        20i8.encode(&mut add_body);
+        30i8.encode(&mut add_body);
+        write_varint(&mut add_body, 0);
+        let add_out = sess.translate_clientbound(Phase::Play, add_src, &add_body).unwrap();
+        assert_eq!(add_out.len(), 1);
+        let mut r = add_out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 500);
+        let _ = read_uuid(&mut r).unwrap();
+        let _mapped_et = read_varint(&mut r).unwrap();
+        let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+        assert_eq!(read_i8(&mut r).unwrap(), 10);
+        assert_eq!(read_i8(&mut r).unwrap(), 20);
+        assert_eq!(read_i8(&mut r).unwrap(), 30);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        let vel = read_vec3i16_velocity(&mut r).unwrap();
+        assert!((vel[1] - 0.5).abs() < 0.01);
+        assert!(r.is_empty());
+
+        // Mannequin metadata index 15 (HumanoidArm) + 16 (Byte) + 17 (ResolvableProfile) must all be dropped for 1.21.6
+        let sed_src = maps.play_s2c(backend, PlayClientbound::SetEntityData).unwrap();
+        let mut sed_body = Vec::new();
+        write_varint(&mut sed_body, 500);
+        sed_body.push(15);
+        write_varint(&mut sed_body, 42); // HumanoidArm
+        write_varint(&mut sed_body, 1);
+        sed_body.push(16);
+        write_varint(&mut sed_body, 0); // Byte
+        0x7fi8.encode(&mut sed_body);
+        sed_body.push(0xFF);
+        let sed_out = sess.translate_clientbound(Phase::Play, sed_src, &sed_body).unwrap();
+        assert_eq!(sed_out.len(), 1);
+        let mut r = sed_out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 500);
+        assert_eq!(read_u8(&mut r).unwrap(), 0xFF, "mannequin >=15 metadata must be dropped");
+        assert!(r.is_empty());
+
+        // 7. Play: Items — consumable SPEAR (11) clamped to 0 for 1.21.6, entity_data TypedEntityData injects `"id"`
+        let slot_src = maps.play_s2c(backend, PlayClientbound::SetCursorItem).unwrap();
+        let cons_cid = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, backend, "minecraft:consumable")
+            .unwrap();
+        let ed_cid = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, backend, "minecraft:entity_data")
+            .unwrap();
+        let pig_et = maps
+            .registry_id_by_name(RegistryKind::EntityType, backend, "minecraft:pig")
+            .unwrap();
+
+        let mut item_body = Vec::new();
+        write_varint(&mut item_body, 1); // count
+        write_varint(&mut item_body, 1); // stone
+        write_varint(&mut item_body, 2); // 2 added components
+        write_varint(&mut item_body, 0); // 0 removed
+        // consumable with anim=11 (SPEAR, added in 1.21.11)
+        write_varint(&mut item_body, cons_cid);
+        1.6f32.encode(&mut item_body);
+        write_varint(&mut item_body, 11); // SPEAR
+        write_varint(&mut item_body, 1); // sound holder
+        write_bool(&mut item_body, true);
+        write_varint(&mut item_body, 0); // 0 consume effects
+        // entity_data (1.21.9+ TypedEntityData: VarInt pig + NBT {CustomName:"P"})
+        write_varint(&mut item_body, ed_cid);
+        write_varint(&mut item_body, pig_et);
+        let mut ed_nbt = Compound::new();
+        ed_nbt.put_byte("NoAI", 1);
+        write_nbt(&mut item_body, &Tag::Compound(ed_nbt));
+
+        let item_out = sess.translate_clientbound(Phase::Play, slot_src, &item_body).unwrap();
+        assert_eq!(item_out.len(), 1);
+        let mut r = item_out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1); // count
+        let _ = read_varint(&mut r).unwrap(); // item_id
+        assert_eq!(read_varint(&mut r).unwrap(), 2); // 2 added
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // 0 removed
+        let dst_cons_cid = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_6, "minecraft:consumable")
+            .unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), dst_cons_cid);
+        assert_eq!(read_f32(&mut r).unwrap(), 1.6);
+        assert_eq!(read_varint(&mut r).unwrap(), 0, "SPEAR animation (11) must clamp to 0 for 1.21.6");
+        let _ = read_varint(&mut r).unwrap(); // sound holder
+        assert!(read_bool(&mut r).unwrap());
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        let dst_ed_cid = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_6, "minecraft:entity_data")
+            .unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), dst_ed_cid);
+        let Tag::Compound(out_ed) = read_nbt(&mut r).unwrap() else {
+            panic!("expected entity_data compound");
+        };
+        assert_eq!(out_ed.get_str("id"), Some("minecraft:pig"));
+        assert_eq!(out_ed.get_byte("NoAI"), Some(1));
+        assert!(r.is_empty());
+    }
+
+    // 8. 26.3 direct-palette (16-bit) chunk section repacks to 15-bit direct palette for 1.21.6
+    let mut chunk_sess = ViaSession::new(ProtocolVersion::V1_21_6, ProtocolVersion::V26_3);
+    chunk_sess.play.current_sections = 1;
+    let chunk_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelChunkWithLight).unwrap();
+    let mut chunk_263 = Vec::new();
+    0i32.encode(&mut chunk_263); // x
+    0i32.encode(&mut chunk_263); // z
+    write_varint(&mut chunk_263, 0); // 0 heightmaps
+    let mut sec = Vec::new();
+    4096i16.encode(&mut sec); // non_empty_block_count
+    0i16.encode(&mut sec); // fluid_count (26.1+)
+    sec.push(16); // direct 16-bit block palette in 26.3 (4 entries/long => 1024 longs)
+    // Pack state 1 (stone) in every slot (16-bit lanes: 0x0001_0001_0001_0001)
+    let word_16: u64 = 1u64 | (1u64 << 16) | (1u64 << 32) | (1u64 << 48);
+    for _ in 0..1024 {
+        (word_16 as i64).encode(&mut sec);
+    }
+    sec.push(0); // single-valued biome
+    write_varint(&mut sec, 0);
+    write_byte_array(&mut chunk_263, &sec);
+    write_varint(&mut chunk_263, 0); // 0 block entities
+    for _ in 0..4 {
+        write_byte_array(&mut chunk_263, &[]);
+    }
+    write_varint(&mut chunk_263, 0);
+    write_varint(&mut chunk_263, 0);
+
+    let chunk_out = chunk_sess
+        .translate_clientbound(Phase::Play, chunk_id, &chunk_263)
+        .unwrap();
+    assert_eq!(chunk_out.len(), 1);
+    let mut r = chunk_out[0].1.as_slice();
+    let _ = (read_i32(&mut r).unwrap(), read_i32(&mut r).unwrap());
+    assert_eq!(read_varint(&mut r).unwrap(), 0); // 0 heightmaps
+    let out_sec = read_byte_array(&mut r).unwrap();
+    let mut sr = out_sec;
+    assert_eq!(read_i16(&mut sr).unwrap(), 4096);
+    assert_eq!(read_u8(&mut sr).unwrap(), 15, "26.3 16-bit direct palette must repack to 15-bit for 1.21.6");
+    let first_word = read_i64(&mut sr).unwrap() as u64;
+    let stone_771 = maps.map_block_state(ProtocolVersion::V26_3, ProtocolVersion::V1_21_6, 1) as u64;
+    let expected_word_15 =
+        stone_771 | (stone_771 << 15) | (stone_771 << 30) | (stone_771 << 45);
+    assert_eq!(first_word, expected_word_15);
 }

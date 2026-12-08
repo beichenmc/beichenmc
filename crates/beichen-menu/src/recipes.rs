@@ -2772,7 +2772,7 @@ mod corpus_guard_tests {
         if primary.is_dir() {
             primary
         } else {
-            root.join(".vanilla-cache/26.3/generated/data/minecraft/recipe")
+            root.join(".vanilla-cache").join(mc_data::GAME_VERSION).join("generated/data/minecraft/recipe")
         }
     }
 

@@ -11,6 +11,7 @@
 //! and item stacks host-side.
 
 pub mod arena;
+pub mod bedrock;
 pub mod bundle;
 pub mod commands;
 pub mod clock;

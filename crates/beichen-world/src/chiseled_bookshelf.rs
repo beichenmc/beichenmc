@@ -194,6 +194,7 @@ impl World {
     }
 
     pub fn chiseled_bookshelf_mut(&mut self, pos: BlockPos) -> Option<&mut ChiseledBookShelf> {
+        self.wake_hoppers_near(pos);
         self.chiseled_bookshelves.iter_mut().find(|(p, _)| *p == pos).map(|(_, s)| s)
     }
 

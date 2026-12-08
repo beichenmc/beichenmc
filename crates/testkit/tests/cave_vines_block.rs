@@ -312,7 +312,7 @@ fn pick_block_gives_glow_berries() {
 
     let eid = srv.eid(N);
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
-    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 204, 0));
+    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 204, 0), false);
     assert!(
         srv.find_slot(N, "glow_berries").is_some(),
         "getCloneItemStack picks glow berries"

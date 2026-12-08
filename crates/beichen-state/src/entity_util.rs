@@ -78,10 +78,10 @@ pub fn entity_aabb_of(kind: EntityKind, pos: Vec3) -> Aabb {
     )
 }
 
-/// `FluidState.is(FluidTags.WATER)` fluid-type predicate (`mc-data` ids 1/2).
+/// `FluidState.is(FluidTags.WATER)` fluid-type predicate (`mc-data` id 1 in 26.4).
 #[inline]
 pub fn is_water_fluid(fluid_type: u16) -> bool {
-    matches!(fluid_type, 1 | 2)
+    fluid_type == 1
 }
 
 /// `FluidState.is(FluidTags.WATER)` for a block state (flowing, source, or waterlogged).

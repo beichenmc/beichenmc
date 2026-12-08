@@ -112,7 +112,7 @@ fn type_default(type_name: &str, index: u8) -> Option<Option<EntityDataValue>> {
         // `initializeZombieVillagerData(this.random)` (`ZombieVillager`):
         // a fresh zombie villager's initial value is random, so vanilla almost
         // always sends it.
-        ("minecraft:zombie_villager", 20) => Some(None),
+        ("minecraft:zombie_villager", 21) => Some(None),
         // `ThrowableItemProjectile.defineSynchedData` registers
         // `new ItemStack(this.getDefaultItem())` (`ThrowableItemProjectile`);
         // each concrete projectile names its item.
@@ -412,13 +412,14 @@ fn class_default(class: &str, index: u8) -> Option<EntityDataValue> {
         ("net.minecraft.world.entity.monster.spider.Spider", 16) => Some(EntityDataValue::Byte(0)),
         // net.minecraft.world.entity.monster.warden.Warden
         ("net.minecraft.world.entity.monster.warden.Warden", 16) => Some(EntityDataValue::Int(0)),
-        // net.minecraft.world.entity.monster.zombie.Zombie
+        // Zombie (26.4 adds DATA_FROSTBITE_CONVERSION_ID at 19)
         ("net.minecraft.world.entity.monster.zombie.Zombie", 16) => Some(EntityDataValue::Boolean(false)),
         ("net.minecraft.world.entity.monster.zombie.Zombie", 17) => Some(EntityDataValue::Int(0)),
         ("net.minecraft.world.entity.monster.zombie.Zombie", 18) => Some(EntityDataValue::Boolean(false)),
-        // net.minecraft.world.entity.monster.zombie.ZombieVillager
-        ("net.minecraft.world.entity.monster.zombie.ZombieVillager", 19) => Some(EntityDataValue::Boolean(false)),
-        ("net.minecraft.world.entity.monster.zombie.ZombieVillager", 21) => Some(EntityDataValue::Boolean(false)),
+        ("net.minecraft.world.entity.monster.zombie.Zombie", 19) => Some(EntityDataValue::Boolean(false)),
+        // ZombieVillager (26.4 shifted +1 to 20..=22)
+        ("net.minecraft.world.entity.monster.zombie.ZombieVillager", 20) => Some(EntityDataValue::Boolean(false)),
+        ("net.minecraft.world.entity.monster.zombie.ZombieVillager", 22) => Some(EntityDataValue::Boolean(false)),
         // net.minecraft.world.entity.npc.villager.AbstractVillager
         ("net.minecraft.world.entity.npc.villager.AbstractVillager", 18) => Some(EntityDataValue::Int(0)),
         // net.minecraft.world.entity.npc.villager.Villager

@@ -2284,6 +2284,7 @@ impl wit::player::Host for ServerCtx {
             &mc_protocol::packets::play_clientbound_ui::Transfer {
                 host,
                 port: port as i32,
+                properties: Vec::new(),
             },
         );
         Ok(())

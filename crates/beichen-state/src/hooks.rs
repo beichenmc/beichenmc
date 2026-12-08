@@ -338,7 +338,11 @@ pub trait HostOps {
     fn swap_game_slot(&mut self, slot: GameSlot) -> GameSlot;
     fn take_plugin_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>>;
     fn set_plugin_commands(&mut self, cmds: Vec<String>);
+    fn add_plugin_command(&mut self, cmd: String) {
+        let _ = cmd;
+    }
     fn set_listen_mask(&mut self, mask: EventMask);
+    fn set_native_listen_mask(&mut self, _mask: EventMask) {}
     fn set_game_hooks(&mut self, game: Box<dyn GameHooks>);
 
     // ---- Default-derived domain helpers (zero Server boilerplate) ----
@@ -639,6 +643,9 @@ pub trait HostOps {
     ) -> Option<LevelId>;
     fn remove_level(&mut self, id: LevelId) -> bool;
     fn cross_level_flush(&mut self);
+    fn ensure_chunk_loaded(&mut self, _level: LevelId, _pos: ChunkPos) -> bool {
+        false
+    }
     fn queue_block_update(&mut self, level: LevelId, pos: BlockPos);
     fn update_neighbours_on_block_set(&mut self, level: LevelId, pos: BlockPos, old: BlockState);
     fn ack_block_changes_up_to(&mut self, eid: i32, sequence: i32);
@@ -1040,6 +1047,19 @@ impl EventMask {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+    /// Bitwise union of two event masks.
+    #[inline]
+    pub const fn union(self, other: EventMask) -> EventMask {
+        EventMask(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOr for EventMask {
+    type Output = EventMask;
+    #[inline]
+    fn bitor(self, rhs: EventMask) -> EventMask {
+        self.union(rhs)
     }
 }
 

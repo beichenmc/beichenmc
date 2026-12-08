@@ -1705,12 +1705,12 @@ pub fn is_pathfindable(state: BlockState, ty: PathComputationType) -> bool {
 
 #[inline]
 pub fn is_water_fluid(fluid_type: u16) -> bool {
-    matches!(fluid_type, 1 | 2)
+    fluid_type == 1
 }
 
 #[inline]
 pub fn is_lava_fluid(fluid_type: u16) -> bool {
-    matches!(fluid_type, 3 | 4)
+    fluid_type == 2
 }
 
 /// Collision shape max Y (local to the block), 0 if empty.

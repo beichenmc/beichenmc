@@ -90,22 +90,55 @@ struct Loaded {
     items: Vec<ItemStack>,
 }
 
+/// Zero-allocation slot iterator for [`face_slots`].
+enum FaceSlots {
+    Fixed(std::slice::Iter<'static, usize>),
+    Range(std::ops::Range<usize>),
+}
+
+impl Iterator for FaceSlots {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            FaceSlots::Fixed(it) => it.next().copied(),
+            FaceSlots::Range(r) => r.next(),
+        }
+    }
+}
+
 /// The face slots of a worldly container (`getSlotsForFace`), or all slots for a plain one.
-fn face_slots(kind: Kind, size: usize, face: u8) -> Vec<usize> {
+#[inline]
+fn face_slots(kind: Kind, size: usize, face: u8) -> FaceSlots {
     match kind {
-        Kind::Furnace => match face {
-            dir::UP => vec![0],
-            dir::DOWN => vec![2, 1],
-            _ => vec![1],
-        },
-        Kind::Brewing => match face {
-            dir::UP => vec![3],
-            dir::DOWN => vec![0, 1, 2, 3],
-            _ => vec![0, 1, 2, 4],
-        },
-        Kind::Plain | Kind::Shulker | Kind::Crafter(_) | Kind::Jukebox | Kind::Bookshelf => (0..size).collect(),
-        Kind::ComposterIn => if face == dir::UP { vec![0] } else { Vec::new() },
-        Kind::ComposterOut => if face == dir::DOWN { vec![0] } else { Vec::new() },
+        Kind::Furnace => FaceSlots::Fixed(match face {
+            dir::UP => [0usize].iter(),
+            dir::DOWN => [2usize, 1].iter(),
+            _ => [1usize].iter(),
+        }),
+        Kind::Brewing => FaceSlots::Fixed(match face {
+            dir::UP => [3usize].iter(),
+            dir::DOWN => [0usize, 1, 2, 3].iter(),
+            _ => [0usize, 1, 2, 4].iter(),
+        }),
+        Kind::Plain | Kind::Shulker | Kind::Crafter(_) | Kind::Jukebox | Kind::Bookshelf => {
+            FaceSlots::Range(0..size)
+        }
+        Kind::ComposterIn => {
+            if face == dir::UP {
+                FaceSlots::Fixed([0usize].iter())
+            } else {
+                FaceSlots::Range(0..0)
+            }
+        }
+        Kind::ComposterOut => {
+            if face == dir::DOWN {
+                FaceSlots::Fixed([0usize].iter())
+            } else {
+                FaceSlots::Range(0..0)
+            }
+        }
     }
 }
 
@@ -268,16 +301,15 @@ fn container_at(server: &mut beichen_state::ServerState, level: LevelId, pos: Bl
         return Some(Loaded { place: Place::Block(pos), kind, items });
     }
     // `getEntityContainer`: a chest or hopper minecart whose box overlaps the cell.
+    let entities = &server.level(level).entities;
+    if entities.container_cart_eids().is_empty() {
+        return None;
+    }
     let cell = Aabb::new(pos.x as f64, pos.y as f64, pos.z as f64, pos.x as f64 + 1.0, pos.y as f64 + 1.0, pos.z as f64 + 1.0);
-    let cart_eid = server.level(level).entities.iter().find_map(|e| match &e.data {
-        beichen_player::entity::store::EntData::Minecart(cart)
-            if !e.removed
-                && matches!(cart.kind, beichen_player::entity::vehicle::MinecartKind::Chest | beichen_player::entity::vehicle::MinecartKind::Hopper)
-                && crate::piston_entities::store_box(e).intersects(&cell) =>
-        {
-            Some(e.eid)
-        }
-        _ => None,
+    let cart_eid = entities.container_cart_eids().iter().copied().find(|&eid| {
+        entities.get(eid).is_some_and(|e| {
+            !e.removed && crate::piston_entities::store_box(e).intersects(&cell)
+        })
     })?;
     // `MH-103`: unpack any pending loot table BEFORE reading/inserting into the cart's
     // inventory so later unpacking never overwrites hopper-inserted items.
@@ -471,7 +503,6 @@ pub fn insert_stack_into_container(
 /// `HopperBlockEntity.isFullContainer` (`:…`): every face slot holds a full stack.
 fn is_full(loaded: &Loaded, face: u8) -> bool {
     face_slots(loaded.kind, loaded.items.len(), face)
-        .into_iter()
         .all(|s| loaded.items[s].count >= slot_max_stack_size(loaded.kind, &loaded.items[s]))
 }
 
@@ -480,7 +511,7 @@ fn is_full(loaded: &Loaded, face: u8) -> bool {
 fn put_one(loaded: &mut Loaded, one: &ItemStack, face: Option<u8>) -> bool {
     let slots = match face {
         Some(f) => face_slots(loaded.kind, loaded.items.len(), f),
-        None => (0..loaded.items.len()).collect(),
+        None => FaceSlots::Range(0..loaded.items.len()),
     };
     let max = slot_max_stack_size(loaded.kind, one);
     for slot in slots {
@@ -526,11 +557,12 @@ fn eject(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos,
         if hopper[src].count <= 0 {
             hopper[src] = empty_stack();
         }
+        let target_was_sleeping = server.level(level).world.hopper_sleeping.contains(&target);
         store(server, level, &loaded);
         // `tryMoveInItem`: a hopper that was empty and receives from another
         // hopper starts a `8 - skipTickCount` cooldown.
         if was_empty && server.level(level).world.block_state(target).block().name() == "minecraft:hopper" {
-            receive_cooldown(server, level, target, from_ticked);
+            receive_cooldown(server, level, target, from_ticked, target_was_sleeping);
         }
         return true;
     }
@@ -541,12 +573,35 @@ fn eject(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos,
 /// hopper's cooldown is `8 - skipTickCount`, where the skip is 1 when it already ticked at
 /// or after the source hopper in the same tick (`tickedGameTime`). A custom
 /// cooldown (> 8) is left alone (`isOnCustomCooldown`).
-fn receive_cooldown(server: &mut beichen_state::ServerState, level: LevelId, target: BlockPos, from_ticked: i64) {
+fn receive_cooldown(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    target: BlockPos,
+    from_ticked: i64,
+    was_sleeping: bool,
+) {
+    server.level_mut(level).world.hopper_sleeping.remove(&target);
+    let target_ticked = server
+        .level(level)
+        .world
+        .hopper_ticked_time
+        .get(&target)
+        .copied()
+        .unwrap_or_else(|| {
+            server
+                .level(level)
+                .world
+                .block_entity(target)
+                .and_then(|be| be.get_long(TICKED_GAME_TIME))
+                .unwrap_or(0)
+        });
     let Some(mut be) = server.level(level).world.block_entity(target).cloned() else { return };
     if be.get_int("TransferCooldown").unwrap_or(-1) > TRANSFER_COOLDOWN {
         return;
     }
-    let skip = if be.get_long(TICKED_GAME_TIME).unwrap_or(0) >= from_ticked { 1 } else { 0 };
+    // A sleeping target was skipped earlier in this tick; waking it with skip=1
+    // yields cooldown 7 at end-of-tick, matching vanilla's tick-order invariant.
+    let skip = if was_sleeping || target_ticked >= from_ticked { 1 } else { 0 };
     be.insert("TransferCooldown", Tag::Int(TRANSFER_COOLDOWN - skip));
     server.level_mut(level).world.set_block_entity(target, be);
     beichen_world::behavior::block_entity_changed(&mut server.level_ctx(level), target);
@@ -623,14 +678,22 @@ fn suck_items_in_area(
     area: Aabb,
     hopper: &mut [ItemStack],
 ) -> bool {
-    let candidates: Vec<i32> = server
-        .level(level)
-        .entities
-        .iter()
-        .filter(|e| !e.removed && matches!(e.data, beichen_player::entity::store::EntData::Item { .. }))
-        .filter(|e| crate::piston_entities::store_box(e).intersects(&area))
-        .map(|e| e.eid)
-        .collect();
+    let entities = &server.level(level).entities;
+    if entities.item_eids().is_empty() {
+        return false;
+    }
+    let mut candidates: Vec<i32> = Vec::new();
+    for &eid in entities.item_eids() {
+        if let Some(e) = entities.get(eid)
+            && !e.removed
+            && crate::piston_entities::store_box(e).intersects(&area)
+        {
+            candidates.push(eid);
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
     for eid in candidates {
         let Some(stack) = server.level(level).entities.get(eid).and_then(|e| match &e.data {
             beichen_player::entity::store::EntData::Item { stack, .. } => Some(stack.clone()),
@@ -772,6 +835,7 @@ pub fn entity_inside(server: &mut beichen_state::ServerState, level: LevelId, po
     let mut be = be;
     be.insert("TransferCooldown", Tag::Int(TRANSFER_COOLDOWN));
     be.insert("Items", Tag::List(items_to_be(&items)));
+    server.level_mut(level).world.hopper_sleeping.remove(&pos);
     server.level_mut(level).world.set_block_entity(pos, be);
     beichen_world::behavior::block_entity_changed(&mut server.level_ctx(level), pos);
 }
@@ -782,20 +846,30 @@ fn tick_hopper(server: &mut beichen_state::ServerState, level: LevelId, pos: Blo
     if state.block().name() != "minecraft:hopper" {
         return;
     }
-    let be = server.level(level).world.block_entity(pos).cloned().unwrap_or_default();
-    // `pushItemsTick` (`HopperBlockEntity`): the cooldown decrements every tick
-    // and `tickedGameTime` is refreshed before the transfer attempt, so a hopper that
-    // receives from a hopper ticked earlier in this tick gets the one-tick skip.
     let game_time = server.level(level).world_ticks.game_time();
-    let mut cooldown = be.get_int("TransferCooldown").unwrap_or(0) - 1;
-    let mut items = items_from_be(&be, HOPPER_SIZE);
-    let before = items.clone();
+    server.level_mut(level).world.hopper_ticked_time.insert(pos, game_time);
+    let old_cooldown = server
+        .level(level)
+        .world
+        .block_entity(pos)
+        .and_then(|be| be.get_int("TransferCooldown"))
+        .unwrap_or(0);
+    let mut cooldown = (old_cooldown - 1).max(0);
+    let mut changed = false;
+    let mut items_modified = false;
+    let mut updated_items: Option<Vec<ItemStack>> = None;
+
     if cooldown <= 0 {
         cooldown = 0;
         // `tryMoveItems`: only while enabled (`HopperBlock.ENABLED`, set from the redstone signal).
         if prop(state, "enabled") != Some("false") {
+            let mut items = server
+                .level(level)
+                .world
+                .block_entity(pos)
+                .map_or_else(|| vec![empty_stack(); HOPPER_SIZE], |be| items_from_be(be, HOPPER_SIZE));
+            let before = items.clone();
             let facing = prop(state, "facing").and_then(dir::from_name).unwrap_or(dir::DOWN);
-            let mut changed = false;
             if items.iter().any(|s| !s.is_empty()) {
                 changed = eject(server, level, pos, facing, &mut items, game_time);
             }
@@ -806,17 +880,84 @@ fn tick_hopper(server: &mut beichen_state::ServerState, level: LevelId, pos: Blo
             if changed {
                 cooldown = TRANSFER_COOLDOWN;
             }
+            if items != before {
+                items_modified = true;
+                updated_items = Some(items);
+            }
         }
     }
-    let mut be = be;
-    be.insert(TICKED_GAME_TIME, Tag::Long(game_time));
-    be.insert("TransferCooldown", Tag::Int(cooldown));
-    if items != before {
-        be.insert("Items", Tag::List(items_to_be(&items)));
+
+    if items_modified || cooldown != old_cooldown {
+        let mut be = server.level(level).world.block_entity(pos).cloned().unwrap_or_default();
+        be.insert("TransferCooldown", Tag::Int(cooldown));
+        if let Some(items) = updated_items {
+            be.insert("Items", Tag::List(items_to_be(&items)));
+        }
         server.level_mut(level).world.set_block_entity(pos, be);
-        beichen_world::behavior::block_entity_changed(&mut server.level_ctx(level), pos);
-    } else {
-        server.level_mut(level).world.set_block_entity(pos, be);
+        if items_modified {
+            beichen_world::behavior::block_entity_changed(&mut server.level_ctx(level), pos);
+        }
+    }
+
+    // Put completely idle hoppers (cooldown 0, no transfer) to sleep until an adjacent
+    // block/BE/container write or a nearby item/container-minecart wakes them.
+    if !changed && cooldown == 0 {
+        server.level_mut(level).world.hopper_sleeping.insert(pos);
+    }
+}
+
+/// Wake any sleeping hoppers whose pickup box or adjacent container cell could
+/// overlap a live ground item or container minecart.
+fn wake_hoppers_for_entities(server: &mut beichen_state::ServerState, level: LevelId) {
+    if server.level(level).world.hopper_sleeping.is_empty() {
+        return;
+    }
+    let has_items = !server.level(level).entities.item_eids().is_empty();
+    let has_carts = !server.level(level).entities.container_cart_eids().is_empty();
+    if !has_items && !has_carts {
+        return;
+    }
+    let mut wake_cells: Vec<BlockPos> = Vec::new();
+    {
+        let lvl = server.level(level);
+        for &eid in lvl.entities.item_eids() {
+            if let Some(e) = lvl.entities.get(eid)
+                && !e.removed
+            {
+                let bx = e.pos.x.floor() as i32;
+                let by = e.pos.y.floor() as i32;
+                let bz = e.pos.z.floor() as i32;
+                // `suck_box` spans [y + 11/16, y + 2] on the hopper's (x, z) column
+                // plus tiny item half-width (0.125) that can straddle adjacent x/z.
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        for dy in -2..=0 {
+                            wake_cells.push(BlockPos::new(bx + dx, by + dy, bz + dz));
+                        }
+                    }
+                }
+            }
+        }
+        for &eid in lvl.entities.container_cart_eids() {
+            if let Some(e) = lvl.entities.get(eid)
+                && !e.removed
+            {
+                let bx = e.pos.x.floor() as i32;
+                let by = e.pos.y.floor() as i32;
+                let bz = e.pos.z.floor() as i32;
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        for dy in -2..=1 {
+                            wake_cells.push(BlockPos::new(bx + dx, by + dy, bz + dz));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sleeping = &mut server.level_mut(level).world.hopper_sleeping;
+    for pos in wake_cells {
+        sleeping.remove(&pos);
     }
 }
 
@@ -828,17 +969,23 @@ pub fn tick(server: &mut beichen_state::ServerState) {
         if !server.worlds().levels[i].entities_tick() || server.worlds().levels[i].world.hoppers.is_empty() {
             continue;
         }
-        let hoppers: Vec<BlockPos> = server
-            .level(id)
-            .world
-            .hoppers
-            .iter()
-            .copied()
-            .filter(|p| {
-                server.level(id).world.should_tick_block_entity_at(*p)
-                    && server.level(id).world.block_state(*p).block().name() == "minecraft:hopper"
-            })
-            .collect();
+        wake_hoppers_for_entities(server, id);
+        let hoppers: Vec<BlockPos> = {
+            let world = &server.level(id).world;
+            if world.hopper_sleeping.len() == world.hoppers.len() {
+                continue;
+            }
+            world
+                .hoppers
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !world.hopper_sleeping.contains(p)
+                        && world.should_tick_block_entity_at(*p)
+                        && world.block_state(*p).block().name() == "minecraft:hopper"
+                })
+                .collect()
+        };
         for pos in hoppers {
             tick_hopper(server, id, pos);
         }

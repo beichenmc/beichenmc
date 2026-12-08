@@ -1,18 +1,18 @@
 # Deploying BeichenProxy (`beichenmc-proxy`)
 
 This directory contains production configuration templates for deploying
-**`beichenmc-proxy`** in front of **Minecraft 26.3 (protocol 777)**
+**`beichenmc-proxy`** in front of **Minecraft 26.4 (protocol 778)**
 [BeichenMC](https://github.com/beichenmc/beichenmc) (or Paper/Purpur) backends
-with native **Java Edition 1.20–26.3** translation (`beichen-via`) and native
+with native **Java Edition 1.20–26.4** translation (`beichen-via`) and native
 **Bedrock Edition** cross-play (`beichen-geyser`) — **zero JVM, zero Velocity
 JARs, zero ViaVersion JARs, and zero Geyser/Floodgate JARs required**.
 
 ```mermaid
 flowchart LR
-  J["Java Clients<br/>1.20–26.3 (763–777)"] -->|"TCP :25577"| P["beichenmc-proxy (Rust)<br/>beichen-via + Auth/Limbo<br/>Bans + AntiBot + PlHide"]
+  J["Java Clients<br/>1.20–26.4 (763–778)"] -->|"TCP :25577"| P["beichenmc-proxy (Rust)<br/>beichen-via + Auth/Limbo<br/>Bans + AntiBot + PlHide"]
   B["Bedrock Clients<br/>RakNet v11 / WebRTC NetherNet"] -->|"UDP/TCP :19132"| G["beichen-geyser (embedded)<br/>ES384 JWT + Floodgate XUID<br/>Live World/Item/Entity Bridge"]
   G --> P
-  P -->|"Velocity Modern HMAC-SHA256<br/>MC 26.3 (proto 777)"| S["BeichenMC Backend<br/>127.0.0.1:25600 / :25610"]
+  P -->|"Velocity Modern HMAC-SHA256<br/>MC 26.4 (proto 778)"| S["BeichenMC Backend<br/>127.0.0.1:25600 / :25610"]
   P -->|"Prometheus /metrics"| M["127.0.0.1:9102"]
 ```
 
@@ -35,7 +35,7 @@ cargo build --profile dist -p beichen-proxy --bin beichenmc-proxy
 ```
 
 Before starting the proxy for the first time, extract the required Minecraft
-26.3 runtime tables into `./vanilla-data/` (requires **Java 25** and acceptance
+26.4 runtime tables into `./vanilla-data/` (requires **Java 25** and acceptance
 of the [Minecraft EULA](https://aka.ms/MinecraftEULA)):
 
 ```bash
@@ -57,7 +57,7 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
    chmod 600 /srv/beichen/forwarding.secret
    ```
    Copy the exact secret string inside `forwarding.secret` (no trailing newline)
-   into every MC 26.3 BeichenMC backend's forwarding configuration, and set
+   into every MC 26.4 BeichenMC backend's forwarding configuration, and set
    `online-mode=false` + `server-ip=127.0.0.1` in each backend's `server.properties`
    (standalone `beichenmc` defaults to `online-mode=true` on first boot and rejects
    combining `online-mode=true` with Velocity forwarding).
@@ -65,9 +65,9 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
    - Replace every `__SET_ON_DEPLOY__` placeholder (DB credentials, optional Redis
      URL, optional `geyser.forwarding-secret` if connecting Bedrock directly to a
      backend).
-   - Point `[servers]` at your MC 26.3 (protocol 777) backends.
-   - Keep `[via]` at `min-protocol = 763` (`1.20`) through `max-protocol = 777`
-     (`26.3`), `default-backend-protocol = 777`. Native 26.3 clients use the
+   - Point `[servers]` at your MC 26.4 (protocol 778) backends.
+   - Keep `[via]` at `min-protocol = 763` (`1.20`) through `max-protocol = 778`
+     (`26.4`), `default-backend-protocol = 778`. Native 26.4 clients use the
      zero-copy passthrough path automatically.
    - **Enable Bedrock (`[geyser]`):**
      - Set `enabled = true`, `bind = "0.0.0.0:19132"`, `transport = "both"` (runs
@@ -82,7 +82,7 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
        (`00000000-0000-0000-0009-<xuid>`) with prefix `B_`.
      - Leave `java-backend = ""` to bridge Bedrock players through the proxy's
        own Java listener (giving them routing, `[bans]`, `[limbo]`, etc.), or
-       point `java-backend` directly at a MC 26.3 backend with
+       point `java-backend` directly at a MC 26.4 backend with
        `forwarding-mode = "modern"` and `forwarding-secret` set.
    - If running behind HAProxy, set `advanced.haproxy-protocol = true` **and**
      populate `advanced.haproxy-trusted-proxies` (fail-closed CIDR allowlist).
@@ -92,9 +92,9 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
    ./target/dist/beichenmc-proxy --config /srv/beichen/proxy.toml --check-config
    ```
 4. **Firewall rules:**
-   - **Publicly exposed:** `25577/tcp` (Java 1.20–26.3), plus `19132/udp` and
+   - **Publicly exposed:** `25577/tcp` (Java 1.20–26.4), plus `19132/udp` and
      `19132/tcp` when `[geyser]` is enabled (`transport = "both"`).
-   - **Private / loopback only:** every backend MC 26.3 port (`25600`, `25610`,
+   - **Private / loopback only:** every backend MC 26.4 port (`25600`, `25610`,
      …), Prometheus `[telemetry] metrics-bind` (`127.0.0.1:9102`), MySQL/MariaDB,
      and Redis.
 5. **Run & operate:**
@@ -112,10 +112,10 @@ See [`docs/EULA_COMPLIANCE.md`](../../docs/EULA_COMPLIANCE.md) for details.
 
 ---
 
-## 3. Velocity Modern Forwarding Specification (MC 26.3 / Protocol 777 Backends)
+## 3. Velocity Modern Forwarding Specification (MC 26.4 / Protocol 778 Backends)
 
 When `player-info-forwarding-mode = "modern"`, `beichenmc-proxy` authenticates
-the player at the edge and connects to the MC 26.3 (protocol 777) backend in
+the player at the edge and connects to the MC 26.4 (protocol 778) backend in
 offline mode, delivering verified player identity (UUID, client IP, and signed
 skin `textures` properties) over a single Login-phase plugin message.
 
@@ -124,7 +124,7 @@ skin `textures` properties) over a single Login-phase plugin message.
 1. Client → `beichenmc-proxy`: Handshake + Login Start (proxy performs Mojang
    online-mode auth, `[auth]` hybrid/offline flow, or `beichen-geyser` ES384
    Xbox Live JWT verification).
-2. `beichenmc-proxy` → MC 26.3 backend: Handshake (protocol 777) + Login Start.
+2. `beichenmc-proxy` → MC 26.4 backend: Handshake (protocol 778) + Login Start.
 3. Backend → `beichenmc-proxy`: **`Login Plugin Request`** (`CustomQuery`),
    channel **`velocity:player_info`**, payload = empty (`0` bytes, implying
    version `1`) or `1` byte requesting forwarding version `1`–`4` (recommended:
@@ -163,7 +163,7 @@ All integers are VarInts, strings are VarInt-length-prefixed UTF-8, UUIDs are
 
 ### 3.4 Backend Security Checklist
 
-- Set `online-mode = false` on the MC 26.3 backend and enable Velocity modern
+- Set `online-mode = false` on the MC 26.4 backend and enable Velocity modern
   forwarding with the exact same `forwarding.secret`.
 - **Firewall the backend port** so only the proxy host (or loopback) can reach
   it.

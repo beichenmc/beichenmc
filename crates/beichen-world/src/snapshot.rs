@@ -1395,6 +1395,7 @@ pub(crate) fn restore_region_snapshot_to_world(
         report.block_entities_restored += dst_bes.len() as u32;
 
         let mut restored_sections_here = 0u32;
+        let is_halo = world.is_halo(dst_cp);
         if let Some(lc) = world.chunks.get_mut(&dst_cp) {
             for (live_s, snap_s) in lc.chunk.sections.iter_mut().zip(cs.sections.iter()) {
                 let same = match (live_s.as_ref(), snap_s.as_ref()) {
@@ -1407,6 +1408,7 @@ pub(crate) fn restore_region_snapshot_to_world(
                     restored_sections_here += 1;
                 }
             }
+            lc.chunk.sync_random_tick_mask();
             lc.chunk.heightmaps = cs.heightmaps.clone();
             lc.chunk.light = cs.light.clone();
             lc.chunk.sky_sources = cs.sky_sources.clone();
@@ -1419,9 +1421,11 @@ pub(crate) fn restore_region_snapshot_to_world(
             lc.chunk.invalidate_cache();
             lc.unviewed_ticks = 0;
             lc.status = ChunkStatus::Full;
+            lc.in_halo = is_halo;
         } else {
             let mut chunk = Chunk::new(dst_cp, snap.range);
             chunk.sections = cs.sections.clone();
+            chunk.sync_random_tick_mask();
             restored_sections_here = cs.sections.iter().filter(|s| s.is_some()).count() as u32;
             chunk.heightmaps = cs.heightmaps.clone();
             chunk.light = cs.light.clone();
@@ -1436,6 +1440,7 @@ pub(crate) fn restore_region_snapshot_to_world(
                     chunk,
                     unviewed_ticks: 0,
                     status: ChunkStatus::Full,
+                    in_halo: is_halo,
                 },
             );
         }
@@ -1471,6 +1476,7 @@ pub(crate) fn restore_region_snapshot_to_world(
                         lc.chunk.invalidate_cache();
                         lc.unviewed_ticks = 0;
                         lc.status = ChunkStatus::Full;
+                        lc.in_halo = false;
                     }
                     report.changed_chunks.push(cp);
                 }
@@ -1478,6 +1484,7 @@ pub(crate) fn restore_region_snapshot_to_world(
         }
     }
 
+    world.hopper_sleeping.clear();
     report.elapsed_us = t0.elapsed().as_micros() as u64;
     Ok(report)
 }
@@ -1592,6 +1599,7 @@ mod tests {
                         chunk: c,
                         unviewed_ticks: 0,
                         status: ChunkStatus::Full,
+                        in_halo: false,
                     },
                 );
             }

@@ -145,6 +145,6 @@ fn pick_block_gives_a_cake() {
     let eid = srv.eid(N);
 
     // `CandleCakeBlock.getCloneItemStack` (`CandleCakeBlock`).
-    inventory::handle_pick_item_block(&mut srv.server, eid, CELL);
+    inventory::handle_pick_item_block(&mut srv.server, eid, CELL, false);
     assert!(srv.find_slot(N, "cake").is_some(), "pick block gives a cake");
 }

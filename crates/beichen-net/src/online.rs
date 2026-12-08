@@ -1,8 +1,7 @@
 //! Standalone online-mode runtime & public-edge connection protection:
-//! - [`OnlineAuthRuntime`]: server-wide RSA-1024 keypair, pooled Mojang HTTPS
-//!   client, and bounded concurrency semaphores for RSA decryption and
-//!   `hasJoined` verification (all off the tick thread and off Tokio async
-//!   worker threads for CPU-bound RSA).
+//! - [`OnlineAuthRuntime`]: pooled Mojang HTTPS client and bounded concurrency
+//!   semaphore for `hasJoined` verification (26.4 uses per-connection ephemeral
+//!   X25519 + HKDF-SHA256 key exchange via [`beichen_online_auth::SessionKeys264`]).
 //! - [`ConnectionThrottle`]: bounded-memory per-IP login cooldown matching
 //!   Bukkit/Paper `connection-throttle`.
 //! - [`PrePlaySlots`]: RAII cap on simultaneous unauthenticated sockets in
@@ -14,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beichen_online_auth::{
-    DEFAULT_MOJANG_SESSION_URL, HasJoinedError, HttpClient, ServerKeypair, VerifiedMojangProfile,
-    build_http_client, minecraft_server_hash, verify_has_joined,
+    DEFAULT_MOJANG_SESSION_URL, HasJoinedError, HttpClient, VerifiedMojangProfile,
+    build_http_client, verify_has_joined,
 };
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -26,95 +25,36 @@ use crate::config::Config;
 /// Maximum entries kept in [`ConnectionThrottle`]; bounds RAM under IP-flooding.
 const MAX_THROTTLE_ENTRIES: usize = 16_384;
 
-/// Maximum RSA ciphertext length accepted before acquiring an RSA decrypt permit.
-/// Standard RSA-1024 PKCS#1 v1.5 ciphertext is 128 bytes.
-const MAX_RSA_CIPHERTEXT_BYTES: usize = 256;
-
 /// Shared online-mode authentication runtime created once per listener when
 /// `online-mode=true`.
 pub(crate) struct OnlineAuthRuntime {
-    pub keypair: ServerKeypair,
     http: HttpClient,
-    rsa_sem: Arc<Semaphore>,
     auth_sem: Arc<Semaphore>,
     session_url: String,
 }
 
 impl OnlineAuthRuntime {
-    /// Generate the server's RSA-1024 keypair off the async worker thread and
-    /// construct the shared pooled HTTPS client.
+    /// Construct the shared pooled HTTPS client for Mojang `hasJoined` verification.
     pub(crate) async fn init(cfg: &Config) -> anyhow::Result<Arc<Self>> {
-        let keypair = tokio::task::spawn_blocking(ServerKeypair::generate)
-            .await
-            .map_err(|e| anyhow::anyhow!("RSA keypair generation task failed: {e}"))??;
         let http = build_http_client()?;
         let session_url = cfg
             .session_server_url
             .clone()
             .unwrap_or_else(|| DEFAULT_MOJANG_SESSION_URL.to_string());
-        let rsa_permits = cfg.max_concurrent_rsa.max(1);
         let auth_permits = cfg.max_concurrent_auth.max(1);
         Ok(Arc::new(Self {
-            keypair,
             http,
-            rsa_sem: Arc::new(Semaphore::new(rsa_permits)),
             auth_sem: Arc::new(Semaphore::new(auth_permits)),
             session_url,
         }))
     }
 
-    /// Decrypt the client's RSA-encrypted shared secret and verify token on the
-    /// blocking thread pool, bounded by [`Self::rsa_sem`] and `deadline`.
-    ///
-    /// Returns a uniform opaque error for every malformed ciphertext or length
-    /// mismatch so callers never leak PKCS#1 v1.5 padding distinctions.
-    pub(crate) async fn decrypt_key_response(
-        &self,
-        keybytes: Vec<u8>,
-        encrypted_challenge: Vec<u8>,
-        deadline: tokio::time::Instant,
-    ) -> Result<([u8; 16], Vec<u8>), &'static str> {
-        if keybytes.is_empty()
-            || keybytes.len() > MAX_RSA_CIPHERTEXT_BYTES
-            || encrypted_challenge.is_empty()
-            || encrypted_challenge.len() > MAX_RSA_CIPHERTEXT_BYTES
-        {
-            return Err("invalid ciphertext length");
-        }
-        let _permit = tokio::time::timeout_at(deadline, self.rsa_sem.clone().acquire_owned())
-            .await
-            .map_err(|_| "rsa decrypt timed out")?
-            .map_err(|_| "rsa semaphore closed")?;
-
-        let keypair = self.keypair.clone();
-        let decrypted = tokio::time::timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || -> Result<([u8; 16], Vec<u8>), &'static str> {
-                let secret = keypair
-                    .decrypt_pkcs1v15(&keybytes)
-                    .map_err(|_| "rsa decrypt failed")?;
-                let token = keypair
-                    .decrypt_pkcs1v15(&encrypted_challenge)
-                    .map_err(|_| "rsa decrypt failed")?;
-                let secret_arr: [u8; 16] = secret
-                    .try_into()
-                    .map_err(|_| "invalid shared secret length")?;
-                Ok((secret_arr, token))
-            }),
-        )
-        .await
-        .map_err(|_| "rsa decrypt timed out")?
-        .map_err(|_| "rsa decrypt task failed")??;
-
-        Ok(decrypted)
-    }
-
-    /// Verify a player's session against Mojang's `hasJoined` endpoint, bounded
-    /// by [`Self::auth_sem`] and `deadline`.
+    /// Verify a player's 26.4 Base32-hex auth digest against Mojang's `hasJoined`
+    /// endpoint, bounded by [`Self::auth_sem`] and `deadline`.
     pub(crate) async fn verify_session(
         &self,
         username: &str,
-        shared_secret: &[u8; 16],
+        server_hash: &str,
         client_ip: Option<&str>,
         deadline: tokio::time::Instant,
     ) -> Result<VerifiedMojangProfile, HasJoinedError> {
@@ -123,10 +63,9 @@ impl OnlineAuthRuntime {
             .map_err(|_| HasJoinedError::AuthServersDown("auth queue timed out".into()))?
             .map_err(|_| HasJoinedError::AuthServersDown("auth semaphore closed".into()))?;
 
-        let server_hash = minecraft_server_hash("", shared_secret, self.keypair.public_key_der());
         match tokio::time::timeout_at(
             deadline,
-            verify_has_joined(&self.http, &self.session_url, username, &server_hash, client_ip),
+            verify_has_joined(&self.http, &self.session_url, username, server_hash, client_ip),
         )
         .await
         {

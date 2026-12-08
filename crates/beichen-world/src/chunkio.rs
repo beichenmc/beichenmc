@@ -43,6 +43,17 @@ pub enum IoReq {
         threshold: Option<usize>,
         section_encoder: Option<Arc<mc_world::packet::SectionWireEncoder>>,
     },
+    /// Frame a chunk's packet snapshot directly into Bedrock Version 9
+    /// `PKT_LEVEL_CHUNK` (`0x3A`) body bytes off the tick thread. Pure CPU —
+    /// zero work unless requested for a Bedrock viewer.
+    FrameBedrock {
+        pos: ChunkPos,
+        generation: u64,
+        dimension: i32,
+        snapshot: Box<PacketSnapshot>,
+        mapper: Arc<dyn mc_world::BedrockWorldMapper>,
+        obfuscator: Option<Arc<mc_world::SectionBlockObfuscator>>,
+    },
     /// Load one chunk's stored entities (`EntityStorage.loadEntities`): the
     /// region read *and* the NBT decode run here, so the tick thread only
     /// instantiates the decoded compounds.
@@ -71,6 +82,13 @@ pub enum IoResp {
         pos: ChunkPos,
         generation: u64,
         threshold: Option<usize>,
+        framed: bytes::Bytes,
+    },
+    /// Finished Bedrock `PKT_LEVEL_CHUNK` (`0x3A`) body bytes (`generation` =
+    /// the chunk's cache generation at snapshot time).
+    FramedBedrock {
+        pos: ChunkPos,
+        generation: u64,
         framed: bytes::Bytes,
     },
     /// Decoded entity payload (`None` = no stored entry — `ChunkEntities`
@@ -347,6 +365,29 @@ impl ChunkIo {
         }
     }
 
+    /// Queue an off-thread Bedrock Version 9 `PKT_LEVEL_CHUNK` (`0x3A`) encode of
+    /// a chunk's packet snapshot.
+    pub fn frame_bedrock(
+        &self,
+        pos: ChunkPos,
+        generation: u64,
+        dimension: i32,
+        snapshot: Box<PacketSnapshot>,
+        mapper: Arc<dyn mc_world::BedrockWorldMapper>,
+        obfuscator: Option<Arc<mc_world::SectionBlockObfuscator>>,
+    ) {
+        if let Some(tx) = self.dispatch(pos) {
+            let _ = tx.send(IoReq::FrameBedrock {
+                pos,
+                generation,
+                dimension,
+                snapshot,
+                mapper,
+                obfuscator,
+            });
+        }
+    }
+
     /// Queue an entity-chunk load (`EntityStorage.loadEntities`).
     pub fn load_entities(&self, pos: ChunkPos) {
         if let Some(tx) = self.dispatch(pos) {
@@ -488,11 +529,14 @@ fn worker(
         reads.clear();
         while let Ok(req) = rx.try_recv() {
             match req {
-                IoReq::Load(_) | IoReq::LoadEntities(_) | IoReq::Frame { .. } => reads.push(req),
+                IoReq::Load(_)
+                | IoReq::LoadEntities(_)
+                | IoReq::Frame { .. }
+                | IoReq::FrameBedrock { .. } => reads.push(req),
                 other => writes.push_back(other),
             }
         }
-        reads.sort_by_key(|req| !matches!(req, IoReq::Frame { .. }));
+        reads.sort_by_key(|req| !matches!(req, IoReq::Frame { .. } | IoReq::FrameBedrock { .. }));
         for req in reads.drain(..) {
             serve_read(req, &mut writes, &mut files, &mut efiles, &mut scratch, range, &resp);
         }
@@ -504,7 +548,10 @@ fn worker(
             }
             None => match rx.recv() {
                 Ok(req) => match req {
-                    IoReq::Load(_) | IoReq::LoadEntities(_) | IoReq::Frame { .. } => {
+                    IoReq::Load(_)
+                    | IoReq::LoadEntities(_)
+                    | IoReq::Frame { .. }
+                    | IoReq::FrameBedrock { .. } => {
                         serve_read(req, &mut writes, &mut files, &mut efiles, &mut scratch, range, &resp);
                     }
                     other => writes.push_back(other),
@@ -577,6 +624,16 @@ fn serve_read(
             );
             let _ = resp.send(IoResp::Framed { pos, generation, threshold, framed });
         }
+        IoReq::FrameBedrock { pos, generation, dimension, snapshot, mapper, obfuscator } => {
+            let framed = mc_world::frame_bedrock_chunk_packet(
+                pos,
+                dimension,
+                snapshot.parts(),
+                mapper.as_ref(),
+                obfuscator.as_deref(),
+            );
+            let _ = resp.send(IoResp::FramedBedrock { pos, generation, framed });
+        }
         _ => unreachable!("only reads reach serve_read"),
     }
 }
@@ -642,7 +699,10 @@ fn exec_write(
         }
         IoReq::Fence(fence) => fence.arrive(),
         IoReq::Stop => return true,
-        IoReq::Load(_) | IoReq::LoadEntities(_) | IoReq::Frame { .. } => {
+        IoReq::Load(_)
+        | IoReq::LoadEntities(_)
+        | IoReq::Frame { .. }
+        | IoReq::FrameBedrock { .. } => {
             unreachable!("reads never enter the write backlog")
         }
     }

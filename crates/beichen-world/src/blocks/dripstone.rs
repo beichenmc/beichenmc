@@ -184,9 +184,11 @@ pub fn get_fluid_above_stalactite(server: &impl LevelAccess, pos: BlockPos, stat
     if !phys.has_fluid {
         return None;
     }
-    // `getFluidAboveStalactite` (`PointedDripstoneBlock`): `level.getFluidState(abovePos).getType()`;
-    // `canFillCauldron` accepts only `Fluids.LAVA` / `Fluids.WATER` — the SOURCE singletons, so a
-    // flowing column (`FLOWING_WATER` / `FLOWING_LAVA`) returns before `maybeTransferFluid` transfers anything.
+    // `getFluidAboveStalactite`: accepts only source fluid states (`phys.fluid_source == true`);
+    // flowing columns return before `maybeTransferFluid`.
+    if !phys.fluid_source {
+        return None;
+    }
     let kind = crate::fluid::FluidKind(phys.fluid_type);
     let is_water = kind == crate::fluid::FluidKind::WATER;
     if !is_water && kind != crate::fluid::FluidKind::LAVA {
@@ -562,7 +564,7 @@ fn can_grow(server: &impl LevelAccess, pos: BlockPos, state: BlockState) -> bool
     }
     let two_above = at(server, BlockPos::new(pos.x, pos.y + 2, pos.z));
     let phys = two_above.physics();
-    phys.fluid_source && matches!(phys.fluid_type, 1 | 2)
+    phys.fluid_source && phys.fluid_type == crate::fluid::FluidKind::WATER.id()
 }
 
 /// `SpeleothemBlock.getMaxGrowthLength` (`SpeleothemBlock`)

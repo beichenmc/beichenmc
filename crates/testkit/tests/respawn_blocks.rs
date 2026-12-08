@@ -93,6 +93,7 @@ fn capture_output(
         recv_play: AtomicU64::new(0),
         uuid: Mutex::new(Some(srv.player(NAME).identity.uuid)),
         name: Mutex::new(Some(NAME.into())),
+        protocol: original.protocol.clone(),
     });
     srv.player_mut(NAME).conn = intercepted.clone();
     action(srv, client);

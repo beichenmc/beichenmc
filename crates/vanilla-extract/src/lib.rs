@@ -9,8 +9,11 @@
 //! cargo run -p beichen-vanilla-extract -- check-eula
 //! ```
 
+pub mod bedrock;
 pub mod eula_audit;
 mod zip_reader;
+
+pub use bedrock::{BedrockExtractOptions, BedrockMappingsArchive, extract_bedrock_to_runtime_dir};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -25,11 +28,11 @@ use sha2::Sha256;
 
 pub type Res<T> = Result<T, String>;
 
-const DEFAULT_VERSION: &str = "26.3";
+const DEFAULT_VERSION: &str = "26.4";
 const MOJANG_EULA_URL: &str = "https://aka.ms/MinecraftEULA";
 const STAMP_FILE: &str = ".vanilla-assets-stamp.json";
 
-const EMBEDDED_VERSION_26_3: &str = include_str!("../../../versions/26.3.toml");
+const EMBEDDED_VERSION_DEFAULT: &str = include_str!("../../../versions/26.4.toml");
 const EMBEDDED_EXTRACTOR_JAVA: &str = include_str!("../../../tools/extractor/Extractor.java");
 const EMBEDDED_BOOTSTRAP_JAVA: &str = include_str!("../../../tools/extractor/VanillaBootstrap.java");
 const EMBEDDED_TOOL_DUMP_JAVA: &str = include_str!("../../../tools/extractor/RequiresCorrectToolDump.java");
@@ -129,6 +132,7 @@ pub fn usage() -> i32 {
          \n\
          USAGE:\n\
          \tcargo run -p beichen-vanilla-extract -- extract --accept-eula [OPTIONS]\n\
+         \tcargo run -p beichen-vanilla-extract -- extract-bedrock --accept-eula [OPTIONS]\n\
          \tcargo run -p beichen-vanilla-extract -- check-eula\n\
          \tcargo run -p beichen-vanilla-extract -- status [--out <dir>]\n\
          \n\
@@ -150,6 +154,7 @@ pub fn run_cli(args: &[String]) -> Res<i32> {
     let repo = optional_repo_root();
     match args.first().map(String::as_str) {
         Some("extract") => cmd_extract(repo.as_deref(), &args[1..]),
+        Some("extract-bedrock") => bedrock::cmd_extract_bedrock(repo.as_deref(), &args[1..]),
         Some("check-eula") => {
             let root = repo.ok_or("check-eula must be run inside a BeichenMC git checkout")?;
             eula_audit::check_eula(&root)
@@ -157,7 +162,7 @@ pub fn run_cli(args: &[String]) -> Res<i32> {
         Some("status") => cmd_status(repo.as_deref(), &args[1..]),
         Some("-h" | "--help" | "help") | None => Ok(usage()),
         Some(flag) if flag.starts_with("--") => cmd_extract(repo.as_deref(), args),
-        Some(other) => Err(format!("unknown subcommand '{other}' (expected extract, check-eula, or status)")),
+        Some(other) => Err(format!("unknown subcommand '{other}' (expected extract, extract-bedrock, check-eula, or status)")),
     }
 }
 
@@ -336,8 +341,8 @@ fn load_version_pin(repo_root: Option<&Path>, version_id: &str) -> Res<VersionPi
         }
     }
     if version_id == DEFAULT_VERSION {
-        let pin: VersionPin = toml::from_str(EMBEDDED_VERSION_26_3)
-            .map_err(|e| format!("parsing embedded versions/26.3.toml: {e}"))?;
+        let pin: VersionPin = toml::from_str(EMBEDDED_VERSION_DEFAULT)
+            .map_err(|e| format!("parsing embedded versions/{DEFAULT_VERSION}.toml: {e}"))?;
         return Ok(pin);
     }
     Err(format!("missing version pin versions/{version_id}.toml"))
@@ -386,7 +391,7 @@ fn cmd_extract(repo_root: Option<&Path>, args: &[String]) -> Res<i32> {
                 i += 1;
                 opts.version = args
                     .get(i)
-                    .ok_or("--version requires a release id (e.g. 26.3)")?
+                    .ok_or("--version requires a release id (e.g. 26.4)")?
                     .clone();
             }
             "--jar" => {
@@ -644,7 +649,7 @@ fn check_via_mappings_hint(out_dir: &Path) {
     if !via_dst.is_file() {
         println!(
             "Note: optional multi-version Java 1.20–26.2 proxy tables (`{}`) are not generated.\n\
-             Native MC 26.3 passthrough + Bedrock run without them; to generate 1.20–26.2 tables locally\n\
+             Native MC 26.4 passthrough + Bedrock run without them; to generate 1.20–26.3 tables locally\n\
              under the Minecraft EULA, run:\n\
              \tpython3 tools/via-gen/gen_mappings.py --accept-eula --out {}",
             via_dst.display(),

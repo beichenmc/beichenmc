@@ -109,7 +109,7 @@ fn pot_fill_unpot_pick_and_break_per_vanilla() {
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
     // `pickItem` selects a matching stack already in the inventory into the hand
     // (`inventory.rs` `pick_item_stack`), it does not duplicate it.
-    inventory::handle_pick_item_block(&mut srv.server, eid, POT);
+    inventory::handle_pick_item_block(&mut srv.server, eid, POT, false);
     c.sync(&mut srv, 2);
     let held = srv
         .server
@@ -132,7 +132,7 @@ fn pot_fill_unpot_pick_and_break_per_vanilla() {
     srv.server.overworld_mut().world.set_block(POT, named("minecraft:flower_pot"));
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
     let pots_held = srv.count_item(N, "flower_pot");
-    inventory::handle_pick_item_block(&mut srv.server, eid, POT);
+    inventory::handle_pick_item_block(&mut srv.server, eid, POT, false);
     c.sync(&mut srv, 2);
     assert!(srv.count_item(N, "flower_pot") > pots_held, "pick block on an empty pot gives the pot");
 }

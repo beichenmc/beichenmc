@@ -233,11 +233,11 @@ fn store_custom_data(mut stack: ItemStack, merged: mc_nbt::Compound) -> ItemStac
 /// `ToggleTooltips`: each component's tooltip line is hidden (`false`) or shown (`true`) in the
 /// `TooltipDisplay` (`withHidden`).
 fn toggle_tooltips(mut stack: ItemStack, toggles: &[(String, bool)]) -> ItemStack {
-    let (hide_tooltip, mut hidden) = match stack.patch.get(mc_data::components::TOOLTIP_DISPLAY) {
-        Some(DataComponent::TooltipDisplay { hide_tooltip, hidden_components }) => {
-            (*hide_tooltip, hidden_components.clone())
+    let (split_lines, hide_tooltip, mut hidden) = match stack.patch.get(mc_data::components::TOOLTIP_DISPLAY) {
+        Some(DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components }) => {
+            (*split_lines, *hide_tooltip, hidden_components.clone())
         }
-        _ => (false, Vec::new()),
+        _ => (true, false, Vec::new()),
     };
     for (name, shown) in toggles {
         let Some(id) = component_id(name) else {
@@ -252,7 +252,7 @@ fn toggle_tooltips(mut stack: ItemStack, toggles: &[(String, bool)]) -> ItemStac
     set_component(
         &mut stack,
         "tooltip_display",
-        DataComponent::TooltipDisplay { hide_tooltip, hidden_components: hidden },
+        DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components: hidden },
     );
     stack
 }

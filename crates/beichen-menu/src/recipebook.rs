@@ -1009,8 +1009,8 @@ mod tests {
                 assert_eq!(*duration, 200);
                 assert!((*experience - 0.7).abs() < 1e-6);
                 assert!(matches!(**fuel, up::SlotDisplay::AnyFuel));
-                // `minecraft:furnace` is protocol id 407 in 26.3 (`registries.json`).
-                assert!(matches!(**crafting_station, up::SlotDisplay::Item(407)), "furnace icon");
+                let furnace_id = mc_data::item::Item::from_name("minecraft:furnace").unwrap().0 as i32;
+                assert!(matches!(**crafting_station, up::SlotDisplay::Item(id) if id == furnace_id), "furnace icon");
             }
             other => panic!("smelting display is a furnace, got {other:?}"),
         }

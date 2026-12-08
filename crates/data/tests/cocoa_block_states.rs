@@ -24,11 +24,11 @@ fn vanilla_cocoa() -> VanillaCocoa {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let path = [
         root.join(".vanilla/generated/reports/blocks.json"),
-        root.join(".vanilla-cache/26.3/generated/reports/blocks.json"),
+        root.join(format!(".vanilla-cache/{}/generated/reports/blocks.json", mc_data::GAME_VERSION)),
     ]
     .into_iter()
     .find(|p| p.is_file())
-    .expect("vanilla 26.3 blocks report missing (run `cargo run -p beichen-vanilla-extract -- extract --accept-eula`)");
+    .expect("vanilla blocks report missing (run `cargo run -p beichen-vanilla-extract -- extract --accept-eula`)");
     let text = std::fs::read_to_string(&path).expect("read blocks.json");
     let report: Value = serde_json::from_str(&text).expect("blocks.json parses");
     let cocoa = &report["minecraft:cocoa"];

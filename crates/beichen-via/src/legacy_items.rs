@@ -761,6 +761,9 @@ fn read_one_component_into_nbt(
             *hide_flags |= 32;
         }
         "tooltip_display" => {
+            if src >= ProtocolVersion::V26_4 {
+                let _split_lines = read_bool(cur)?;
+            }
             let hide = read_bool(cur)?;
             let n = read_count(cur, 512)?;
             for _ in 0..n {
@@ -1463,6 +1466,9 @@ fn write_legacy_nbt_as_component_patch(
                 push_comp("minecraft:hide_tooltip", Vec::new());
             } else {
                 let mut buf = Vec::new();
+                if dst >= ProtocolVersion::V26_4 {
+                    write_bool(&mut buf, true); // split_lines
+                }
                 write_bool(&mut buf, true);
                 write_varint(&mut buf, 0);
                 push_comp("minecraft:tooltip_display", buf);
@@ -1515,7 +1521,10 @@ fn write_legacy_nbt_as_component_patch(
                 add_hidden("minecraft:trim");
             }
             if !hidden.is_empty() {
-                let mut buf = Vec::with_capacity(1 + hidden.len() * 2);
+                let mut buf = Vec::with_capacity(2 + hidden.len() * 2);
+                if dst >= ProtocolVersion::V26_4 {
+                    write_bool(&mut buf, true); // split_lines
+                }
                 write_bool(&mut buf, false);
                 write_varint(&mut buf, hidden.len() as i32);
                 for dcid in hidden {

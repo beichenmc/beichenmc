@@ -1482,7 +1482,7 @@ mod tests {
     #[test]
     fn archetype_registry_parses() {
         let all = archetypes();
-        assert_eq!(all.len(), 12, "12 generated archetype entries");
+        assert_eq!(all.len(), 13, "13 generated archetype entries in 26.4");
         let hot = all.iter().find(|a| a.name == "minecraft:hot").expect("hot");
         let cd = hot.contact_damage.as_ref().expect("hot contact damage");
         assert_eq!(cd.damage_type, "minecraft:sulfur_cube_hot");

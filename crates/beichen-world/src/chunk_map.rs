@@ -659,6 +659,7 @@ mod tests {
                         chunk,
                         unviewed_ticks: 0,
                         status: ChunkStatus::Full,
+                        in_halo: false,
                     },
                 );
             }

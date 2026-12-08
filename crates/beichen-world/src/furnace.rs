@@ -424,6 +424,7 @@ impl World {
     }
 
     pub fn furnace_mut(&mut self, pos: BlockPos) -> Option<&mut Furnace> {
+        self.wake_hoppers_near(pos);
         self.furnaces.iter_mut().find(|(p, _)| *p == pos).map(|(_, f)| f)
     }
 

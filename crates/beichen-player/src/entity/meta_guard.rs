@@ -741,7 +741,7 @@ fn every_emitted_slot_has_a_vanilla_default() {
         let type_name = entity.kind.type_name();
         for item in entity.full_meta() {
             if super::meta_defaults::default_value(type_name, item.index).is_none()
-                && !(type_name == "minecraft:zombie_villager" && item.index == 20)
+                && !(type_name == "minecraft:zombie_villager" && item.index == 21)
             {
                 failures.push(format!("  {label} [{type_name}]: index {}", item.index));
             }

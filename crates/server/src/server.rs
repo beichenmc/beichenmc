@@ -624,6 +624,8 @@ impl Server {
                 metrics_http,
                 game: GameSlot::new(Some(Box::new(NoopHooks))),
                 listen_mask: crate::gameplay::EventMask::EMPTY,
+                base_listen_mask: crate::gameplay::EventMask::EMPTY,
+                native_listen_mask: crate::gameplay::EventMask::EMPTY,
                 plugin_commands: Vec::new(),
                 command_aliases: std::collections::BTreeMap::new(),
                 plugin_guis: Default::default(),
@@ -693,12 +695,9 @@ impl Server {
     /// for events with a listener.
     /// Install a [`GameHooks`] implementation directly (e.g. `PluginGame`, `NoopHooks`).
     pub fn set_game_hooks(&mut self, g: Box<dyn GameHooks>) {
-        self.0.services.listen_mask = g.listens();
-        self.0.players.portal_trusted.clear();
-        let capture = self.listens(crate::gameplay::EventKind::EntityRemove);
-        for level in &mut self.0.worlds.levels {
-            level.entities.capture_removals(capture);
-        }
+        let mask = g.listens();
+        self.0.services.base_listen_mask = mask;
+        self.apply_listen_mask();
         self.0.services.game.set(g);
     }
 
@@ -706,15 +705,32 @@ impl Server {
         self.set_game_hooks(Box::new(crate::gameplay::LegacyGameModeAdapter(g)));
     }
 
-    /// Publish the listen mask a guest window computed (`plugins::Plugins`). A kind newly listened to seeds its per-tick
-    /// diff baseline from the state at that moment, so a change made before the first tick that listens is reported and
-    /// no stale baseline is diffed. `game_hook_tick` drops the baselines while nothing listens.
+    /// Publish the listen mask a guest window computed (`plugins::Plugins`).
+    /// Combines cleanly with [`Self::set_native_listen_mask`] so dynamic WASM
+    /// listener updates never clear active native addon hooks (and vice versa).
     pub fn set_listen_mask(&mut self, mask: crate::gameplay::EventMask) {
+        self.0.services.base_listen_mask = mask;
+        self.apply_listen_mask();
+    }
+
+    /// Publish the listen mask computed by loaded native addons.
+    /// Combined via bitwise union with `base_listen_mask`.
+    pub fn set_native_listen_mask(&mut self, mask: crate::gameplay::EventMask) {
+        self.0.services.native_listen_mask = mask;
+        self.apply_listen_mask();
+    }
+
+    fn apply_listen_mask(&mut self) {
         use crate::gameplay::EventKind as K;
         let was = self.0.services.listen_mask;
+        let mask = self.0.services.base_listen_mask | self.0.services.native_listen_mask;
         self.0.services.listen_mask = mask;
         if was != mask {
             self.0.players.portal_trusted.clear();
+        }
+        let capture = mask.has(K::EntityRemove);
+        for level in &mut self.0.worlds.levels {
+            level.entities.capture_removals(capture);
         }
         if mask.has(K::InventoryChanged) && !was.has(K::InventoryChanged) {
             self.0.players.inventory_baseline =
@@ -1559,8 +1575,48 @@ impl Server {
                     self.queue_spawn_area();
                     self.0.services.pending_spawns.push((conn, reply));
                 }
-                NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels } => {
+                NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: _ } => {
                     self.join_player(conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels);
+                }
+                NetEvent::BedrockAuthInput { conn, input } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_auth_input(self, eid, input);
+                    }
+                }
+                NetEvent::BedrockItemStackRequest { conn, requests } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_item_stack_request(self, eid, requests);
+                    }
+                }
+                NetEvent::BedrockModalFormResponse { conn, form_id, response_json } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_modal_form_response(self, eid, form_id, response_json);
+                    }
+                }
+                NetEvent::BedrockChunkRadius { conn, radius } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_chunk_radius(self, eid, radius);
+                    }
+                }
+                NetEvent::BedrockSubChunkRequest { conn, dimension, base_pos, offsets } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_subchunk_request(self, eid, dimension, base_pos, offsets);
+                    }
+                }
+                NetEvent::BedrockHotbarDrop { conn, event } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_hotbar_drop(self, eid, event);
+                    }
+                }
+                NetEvent::BedrockSignUpdate { conn, event } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_sign_update(self, eid, event);
+                    }
+                }
+                NetEvent::BedrockLeaveVehicle { conn } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_leave_vehicle(self, eid);
+                    }
                 }
             }
         }
@@ -2177,6 +2233,11 @@ impl Server {
     /// `run_command` for a line a player typed in chat or on a sign: the reply as the player receives it, one
     /// system message per line (a syntax error is two of them, `command::player_lines`).
     pub fn run_command_for_player(&mut self, player: i32, source_name: &str, line: &str, op_level: u8) -> Vec<mc_protocol::text::Text> {
+        let trimmed = line.trim().trim_start_matches('/');
+        if trimmed.eq_ignore_ascii_case("offhand") {
+            crate::bedrock_play::handle_offhand_command(self, player);
+            return Vec::new();
+        }
         self.dispatch_line(Some(player), source_name, line, op_level, false).lines
     }
 
@@ -2355,6 +2416,7 @@ impl Server {
             view: TrackingView { center: player_chunk(pos), view_distance: vd },
             chunk_sender: {
                 let mut cs = beichen_player::chunk_stream::ChunkSender::default();
+                cs.set_level(level_id.0);
                 cs.max_send_rate_per_sec = self.0.core.knobs.paper_global.player_max_chunk_send_rate;
                 cs.max_load_rate_per_sec = self.0.core.knobs.paper_global.player_max_chunk_load_rate;
                 cs
@@ -2466,7 +2528,7 @@ impl Server {
             // `Player.enchantmentSeed` — drawn above from the player's own
             // `Entity.random` stream (`Player`).
             enchantment_seed,
-            effects: std::collections::BTreeMap::new(),
+            effects: mc_rules::effects::EffectMap::new(),
             raid_omen_position: None,
             attributes: mc_rules::attributes::AttributeMap::player(),
             food_data: mc_rules::food::FoodData::default(),
@@ -2618,10 +2680,8 @@ impl Server {
             common: wp::CommonPlayerSpawnInfo {
                 dimension_type: self.level(player.level).dimension_type,
                 dimension: self.level(player.level).dimension.clone(),
-                seed: self.client_seed_hash(),
                 game_type: wp::GameType(player.gamemode),
                 previous_game_type: player.previous_gamemode.map(wp::GameType),
-                is_debug: false,
                 is_flat: player.level == crate::level::LevelId::OVERWORLD
                     && self.0.core.config.is_flat_world(),
                 // The join also carries `Player.lastDeathLocation`
@@ -3253,6 +3313,11 @@ impl Server {
         if !self.0.players.players.contains_key(&eid) {
             return;
         }
+        #[cfg(feature = "wasm-plugins")]
+        if let Some(uuid) = self.0.players.players.get(&eid).map(|p| p.identity.uuid) {
+            beichen_plugin_bridge::bedrock_forms::clear_player_forms(uuid);
+        }
+        let _ = beichen_net::bedrock::take_virtual_gui_blocks(eid);
         crate::anticheat_bridge::on_player_quit(self, eid);
         // `ServerGamePacketListenerImpl.removePlayerFromWorld` → `Player.disconnect`
         // → `stopSleepInBed(true, false)` (`ServerPlayer`), before the save.
@@ -3453,6 +3518,7 @@ impl Server {
                 .record_tick_phases(&telem_phases, tick_t0.elapsed().as_nanos() as u64);
         }
         self.0.services.tier2.maybe_shrink_scratch(self.0.core.tick_count);
+        self.0.services.tier2.park_until_next_tick();
         crate::profile::finish_tick(self);
     }
 
@@ -3941,12 +4007,18 @@ impl Server {
         }
         if rc.promoted {
             for p in self.0.players.players.values_mut() {
-                // Vanilla only marks pending on tracking-view *enter*
-                // (`ChunkMap.applyChunkTrackingView`, ChunkMap).
-                // Re-pending a chunk already in `seen` would flip
-                // `isChunkTracked` false and unpair entities until the next
-                // send. Skip chunks the client already has.
-                if p.level == level_id
+                // Skip players already queued to move out of this dimension this tick,
+                // or whose chunk sender is bound to another level.
+                let leaving_level = self.0.effects.cross_level.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
+                            if *eid == p.eid && *to != level_id
+                    )
+                });
+                if !leaving_level
+                    && p.level == level_id
+                    && p.chunk_sender.level_id() == level_id.0
                     && p.view.contains(pos.x, pos.z)
                     && !p.chunk_sender.seen.contains(&pos)
                 {
@@ -5080,89 +5152,101 @@ impl Server {
         // that branch does. A chunk crossing below requests only the chunks it enters.
         let spectators_load = crate::level::spectators_load_chunks(&self.0.core.gamerules, &self.0.core.knobs);
         let loads = beichen_player::chunk_stream::view_loads_chunks(p.gamemode, spectators_load);
-        if loads && !p.view_loads {
-            let level = p.level;
-            let mut whole = Vec::new();
-            p.view.for_each(|c| whole.push(c));
-            for pos in whole {
-                let world = &mut self.0.worlds.levels[level.0 as usize].world;
-                world.request_load(pos);
-                if world.is_ticking(pos) {
-                    p.chunk_sender.mark_pending(pos);
-                }
-            }
-        }
-        p.view_loads = loads;
-        // Chunk crossing: `ServerPlayer.checkMovement` → update center +
-        // tracking view diff.
-        let cp = p.chunk_pos();
-        if cp != p.view.center {
-            let old = p.view;
-            p.view.center = cp;
-            let new_view = p.view;
-            let conn2 = p.conn.clone();
-            conn2.send(wp::SetChunkCacheCenter::ID, &wp::SetChunkCacheCenter { x: cp.x, z: cp.z });
-            let mut enters = Vec::new();
-            let mut leaves = Vec::new();
-            TrackingView::difference(Some(old), new_view, |c| enters.push(c), |c| leaves.push(c));
-            // Nearest-first requests, as at join: the IO workers serve a
-            // region's queue FIFO, so entering chunks load (and promote)
-            // roughly distance-ordered, matching vanilla's
-            // `ChunkTaskPriorityQueue` spread (ChunkMap).
-            enters.sort_by_key(|pos| {
-                let dx = (pos.x - cp.x) as i64;
-                let dz = (pos.z - cp.z) as i64;
-                dx * dx + dz * dz
-            });
-            let p_level = p.level;
-            let throttle_loads = p.chunk_sender.max_load_rate_per_sec > 0.0;
-            for pos in &enters {
-                let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
-                if loads {
-                    if throttle_loads {
-                        p.chunk_sender.pending_loads.push_back(*pos);
-                    } else {
-                        world.request_load(*pos);
-                    }
-                }
-                // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
-                // loading is marked by `handle_ready_chunk`.
-                if world.is_ticking(*pos) {
-                    p.chunk_sender.mark_pending(*pos);
-                }
-            }
-            // `dropChunk` sends `ForgetLevelChunk` only for a living player (PlayerChunkSender).
-            let alive = !p.dead && p.health > 0.0;
-            for pos in &leaves {
-                p.chunk_sender.drop_chunk(&conn2, *pos, alive);
-            }
-            self.0.players.tracker.mark_dirty(id);
-            self.0.players.tracker.mark_viewer_dirty(id);
-        }
-        // Drain any rate-limited chunk-load requests (`player-max-chunk-load-rate`).
-        if loads && !p.chunk_sender.pending_loads.is_empty() {
-            let p_level = p.level;
-            let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
-            if p.chunk_sender.max_load_rate_per_sec > 0.0 {
-                let per_tick = p.chunk_sender.max_load_rate_per_sec / 20.0;
-                p.chunk_sender.load_quota = (p.chunk_sender.load_quota + per_tick).min(per_tick.max(1.0));
-                let mut budget = p.chunk_sender.load_quota.floor() as usize;
-                while budget > 0 {
-                    let Some(pos) = p.chunk_sender.pending_loads.pop_front() else { break };
-                    if !p.view.contains(pos.x, pos.z) {
-                        continue;
-                    }
+        // If a cross-level teleport is already queued for this player this tick,
+        // skip outgoing-dimension chunk streaming so no old-dimension chunks are
+        // dispatched right ahead of `CrossLevelFlush`'s `Respawn`.
+        let pending_cross_level = self.0.effects.cross_level.iter().any(|op| {
+            matches!(
+                op,
+                crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
+                    if *eid == id && *to != p.level
+            )
+        });
+        if !pending_cross_level {
+            if loads && !p.view_loads {
+                let level = p.level;
+                let mut whole = Vec::new();
+                p.view.for_each(|c| whole.push(c));
+                for pos in whole {
+                    let world = &mut self.0.worlds.levels[level.0 as usize].world;
                     world.request_load(pos);
                     if world.is_ticking(pos) {
                         p.chunk_sender.mark_pending(pos);
                     }
-                    p.chunk_sender.load_quota -= 1.0;
-                    budget -= 1;
                 }
-            } else {
-                while let Some(pos) = p.chunk_sender.pending_loads.pop_front() {
-                    if p.view.contains(pos.x, pos.z) {
+            }
+            p.view_loads = loads;
+            // Chunk crossing: `ServerPlayer.checkMovement` → update center +
+            // tracking view diff.
+            let cp = p.chunk_pos();
+            if cp != p.view.center {
+                let old = p.view;
+                p.view.center = cp;
+                let new_view = p.view;
+                let conn2 = p.conn.clone();
+                conn2.send(wp::SetChunkCacheCenter::ID, &wp::SetChunkCacheCenter { x: cp.x, z: cp.z });
+                let mut enters = Vec::new();
+                let mut leaves = Vec::new();
+                TrackingView::difference(Some(old), new_view, |c| enters.push(c), |c| leaves.push(c));
+                // Nearest-first requests, as at join: the IO workers serve a
+                // region's queue FIFO, so entering chunks load (and promote)
+                // roughly distance-ordered, matching vanilla's
+                // `ChunkTaskPriorityQueue` spread (ChunkMap).
+                enters.sort_by_key(|pos| {
+                    let dx = (pos.x - cp.x) as i64;
+                    let dz = (pos.z - cp.z) as i64;
+                    dx * dx + dz * dz
+                });
+                let p_level = p.level;
+                let throttle_loads = p.chunk_sender.max_load_rate_per_sec > 0.0;
+                for pos in &enters {
+                    let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
+                    if loads {
+                        if throttle_loads {
+                            p.chunk_sender.pending_loads.push_back(*pos);
+                        } else {
+                            world.request_load(*pos);
+                        }
+                    }
+                    // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
+                    // loading is marked by `handle_ready_chunk`.
+                    if world.is_ticking(*pos) {
+                        p.chunk_sender.mark_pending(*pos);
+                    }
+                }
+                // `dropChunk` sends `ForgetLevelChunk` only for a living player (PlayerChunkSender).
+                let alive = !p.dead && p.health > 0.0;
+                for pos in &leaves {
+                    p.chunk_sender.drop_chunk(&conn2, *pos, alive);
+                }
+                self.0.players.tracker.mark_dirty(id);
+                self.0.players.tracker.mark_viewer_dirty(id);
+            }
+            // Drain any rate-limited chunk-load requests (`player-max-chunk-load-rate`).
+            if loads && !p.chunk_sender.pending_loads.is_empty() {
+                let p_level = p.level;
+                let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
+                if p.chunk_sender.max_load_rate_per_sec > 0.0 {
+                    let per_tick = p.chunk_sender.max_load_rate_per_sec / 20.0;
+                    p.chunk_sender.load_quota = (p.chunk_sender.load_quota + per_tick).min(per_tick.max(1.0));
+                    let mut budget = p.chunk_sender.load_quota.floor() as usize;
+                    while budget > 0 {
+                        let Some(pos) = p.chunk_sender.pending_loads.pop_front() else { break };
+                        if !p.view.contains(pos.x, pos.z) {
+                            continue;
+                        }
                         world.request_load(pos);
+                        if world.is_ticking(pos) {
+                            p.chunk_sender.mark_pending(pos);
+                        }
+                        p.chunk_sender.load_quota -= 1.0;
+                        budget -= 1;
+                    }
+                } else {
+                    while let Some(pos) = p.chunk_sender.pending_loads.pop_front() {
+                        if p.view.contains(pos.x, pos.z) {
+                            world.request_load(pos);
+                        }
                     }
                 }
             }
@@ -5186,14 +5270,27 @@ impl Server {
         // vanilla batch IS the nearest-first prefix) and skips a
         // not-sendable one like vanilla's stale `pendingChunks` entries
         // (`getChunkToSend` null, ChunkMap).
-        let chunks_sent = sender.send_next_chunks_framed(p_pos, &p_conn, &mut |pos| {
-            use beichen_player::chunk_stream::Probe;
-            match world.framed_probe(pos, threshold) {
-                beichen_world::state::FrameProbe::Ready(b) => Probe::Send(b),
-                beichen_world::state::FrameProbe::InFlight => Probe::Wait,
-                beichen_world::state::FrameProbe::Unsendable => Probe::Gone,
-            }
-        });
+        let chunks_sent = if pending_cross_level {
+            0
+        } else if p_conn.is_bedrock() {
+            crate::bedrock_play::stream_bedrock_chunks(
+                sender,
+                world,
+                p_pos,
+                p.pos.y as i32,
+                crate::bedrock_play::bedrock_dimension_id(p_level),
+                &p_conn,
+            )
+        } else {
+            sender.send_next_chunks_framed_for_level(p_level.0, p_pos, &p_conn, &mut |pos| {
+                use beichen_player::chunk_stream::Probe;
+                match world.framed_probe(pos, threshold) {
+                    beichen_world::state::FrameProbe::Ready(b) => Probe::Send(b),
+                    beichen_world::state::FrameProbe::InFlight => Probe::Wait,
+                    beichen_world::state::FrameProbe::Unsendable => Probe::Gone,
+                }
+            })
+        };
 
         // Per-player synced metadata diff (pose/flags/health changes) —
         // bodies built while `p` is mut-borrowed, fanned out after.
@@ -5610,10 +5707,8 @@ impl Server {
     fn entity_sync_send_changes_parallel(
         &mut self,
         threshold: Option<usize>,
-        pool: &rayon::ThreadPool,
+        pool: &beichen_world::fork_join::ForkJoinPool,
     ) {
-        use rayon::prelude::*;
-
         struct SyncEntityOut {
             eid: i32,
             frames: Vec<Bytes>,
@@ -5639,184 +5734,228 @@ impl Server {
         }
 
         let scratch_pool = self.0.services.tier2.scratch_arc();
-        let results: Vec<SyncEntityOut> = {
+        let worker_sinks: Vec<std::sync::Mutex<Vec<SyncEntityOut>>> = (0..pool.num_threads())
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        {
             let tracker = &mut self.0.players.tracker.tracked;
             let players = &self.0.players.players;
             let levels = &self.0.worlds.levels;
             let meta_map = &drained_meta;
+            let mut tracked_refs: Vec<&mut crate::entity::TrackedEntity> =
+                tracker.values_mut().collect();
 
-            pool.install(|| {
-                tracker
-                    .par_iter_mut()
-                    .map_init(
-                        || scratch_pool.checkout(),
-                        |scratch, (&eid, tr)| {
-                            let lvl = tr.level;
-                            let (
-                                is_player,
-                                sync_velocity,
-                                pos,
-                                y_rot,
-                                x_rot,
-                                y_head,
-                                on_ground,
-                                delta,
-                                dirty_meta,
-                                is_passenger,
-                                attr_dirty,
-                            ) = if let Some(p) = players.get(&eid) {
-                                let sync_velocity = p.velocity_sync;
-                                let due = tr.update_due()
-                                    || tr.needs_sync
-                                    || tr.stepped.is_some()
-                                    || tr.sync_position
-                                    || sync_velocity;
-                                if !due {
-                                    tr.tick_count += 1;
-                                    return None;
-                                }
-                                (
-                                    true,
-                                    sync_velocity,
-                                    p.pos,
-                                    p.y_rot,
-                                    p.x_rot,
-                                    p.y_rot,
-                                    p.on_ground,
-                                    p.delta,
-                                    None,
-                                    p.vehicle.is_some(),
-                                    false,
-                                )
-                            } else {
-                                let Some(e) = levels[lvl.0 as usize].entities.get(eid) else {
-                                    let due = tr.update_due()
-                                        || tr.needs_sync
-                                        || tr.stepped.is_some()
-                                        || tr.sync_position;
-                                    if !due {
-                                        tr.tick_count += 1;
-                                    }
-                                    return None;
-                                };
-                                let has_meta = !meta_map.is_empty() && meta_map.contains_key(&eid);
-                                let sync_velocity =
-                                    matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked);
-                                let due = tr.update_due()
-                                    || tr.needs_sync
-                                    || tr.stepped.is_some()
-                                    || tr.sync_position
-                                    || sync_velocity;
-                                if !due && !has_meta {
-                                    tr.tick_count += 1;
-                                    return None;
-                                }
-                                debug_assert_eq!(
-                                    mc_data::registry::protocol_id(
-                                        "minecraft:entity_type",
-                                        e.kind.type_name()
-                                    ),
-                                    Some(tr.entity_type),
-                                    "entity type changed without retrack_type",
-                                );
-                                let y_head =
-                                    if matches!(e.data, EntData::Mob(_)) { e.y_rot } else { 0.0 };
-                                let power = e.hurting_projectile_power();
-                                let fly = matches!(&e.data, EntData::Mob(m) if m.living.fall_flying);
-                                let attr = matches!(
-                                    &e.data,
-                                    EntData::Mob(m) if m.living.attributes.has_pending_sync()
-                                );
-                                let meta = if has_meta { meta_map.get(&eid).cloned() } else { None };
-                                tr.acceleration_power = power;
-                                tr.fall_flying = fly;
-                                (
-                                    false,
-                                    sync_velocity,
-                                    e.feet_pos(),
-                                    e.y_rot,
-                                    e.x_rot,
-                                    y_head,
-                                    e.on_ground,
-                                    e.vel,
-                                    meta,
-                                    e.vehicle.is_some(),
-                                    attr,
-                                )
-                            };
-
-                            let mut frames: Vec<Bytes> = Vec::new();
-                            let mut emit = |viewers: &FxHashSet<i32>, id: i32, body: Bytes| {
-                                if viewers.is_empty() {
-                                    return;
-                                }
-                                frames.push(scratch.encode_frame_bytes(id, &body, threshold));
-                            };
-                            tr.sync_velocity = sync_velocity;
-                            send_changes(
-                                tr,
-                                pos,
-                                y_rot,
-                                x_rot,
-                                y_head,
-                                on_ground,
-                                delta,
-                                None,
-                                dirty_meta,
-                                is_passenger,
-                                &mut emit,
-                            );
-                            if frames.is_empty() && !sync_velocity && !attr_dirty {
-                                return None;
-                            }
-                            Some(SyncEntityOut {
-                                eid,
-                                frames,
-                                sync_velocity: sync_velocity.then_some((lvl, is_player, delta)),
-                                attr_dirty,
-                            })
-                        },
-                    )
-                    .flatten()
-                    .collect()
-            })
-        };
-
-        let mut mob_attr_dirty = std::mem::take(&mut self.0.players.entity_sync.attr_dirty_scratch);
-        mob_attr_dirty.clear();
-        for out in results {
-            if !out.frames.is_empty()
-                && let Some(tr) = self.0.players.tracker.tracked.get(&out.eid)
-            {
-                for frame in &out.frames {
-                    for &cid in &tr.seen_by {
-                        if let Some(o) = self.0.players.players.get(&cid) {
-                            o.conn.send_frame(frame);
+            struct WorkerSyncState<'a> {
+                wid: usize,
+                scratch: beichen_state::tier2::ScratchGuard,
+                local: Vec<SyncEntityOut>,
+                sinks: &'a [std::sync::Mutex<Vec<SyncEntityOut>>],
+            }
+            impl Drop for WorkerSyncState<'_> {
+                fn drop(&mut self) {
+                    if !self.local.is_empty() {
+                        let mut slot = self.sinks[self.wid]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.is_empty() {
+                            *slot = std::mem::take(&mut self.local);
+                        } else {
+                            slot.append(&mut self.local);
                         }
                     }
                 }
             }
-            if let Some((lvl, is_player, delta)) = out.sync_velocity {
-                if is_player {
-                    if let Some(p) = self.0.players.players.get_mut(&out.eid) {
-                        p.velocity_sync = false;
-                        let mut body = Vec::with_capacity(16);
-                        wp::SetEntityMotion { id: out.eid, movement: delta }.encode(&mut body);
-                        p.conn.send_frame(&crate::net::frame_one(
-                            wp::SetEntityMotion::ID,
-                            &body,
-                            threshold,
-                        ));
+
+            pool.for_each_chunk_mut_with_init(
+                &mut tracked_refs,
+                64,
+                |wid| WorkerSyncState {
+                    wid,
+                    scratch: scratch_pool.checkout(),
+                    local: Vec::new(),
+                    sinks: &worker_sinks,
+                },
+                |state, _ci, chunk| {
+                    let scratch = &mut state.scratch;
+                    for tr in chunk.iter_mut() {
+                        let tr: &mut crate::entity::TrackedEntity = *tr;
+                        let eid = tr.eid;
+                        let lvl = tr.level;
+                        let (
+                            is_player,
+                            sync_velocity,
+                            pos,
+                            y_rot,
+                            x_rot,
+                            y_head,
+                            on_ground,
+                            delta,
+                            dirty_meta,
+                            is_passenger,
+                            attr_dirty,
+                        ) = if tr.is_player {
+                            let Some(p) = players.get(&eid) else {
+                                let due = tr.update_due()
+                                    || tr.needs_sync
+                                    || tr.stepped.is_some()
+                                    || tr.sync_position;
+                                if !due {
+                                    tr.tick_count += 1;
+                                }
+                                continue;
+                            };
+                            let sync_velocity = p.velocity_sync;
+                            let due = tr.update_due()
+                                || tr.needs_sync
+                                || tr.stepped.is_some()
+                                || tr.sync_position
+                                || sync_velocity;
+                            if !due {
+                                tr.tick_count += 1;
+                                continue;
+                            }
+                            (
+                                true,
+                                sync_velocity,
+                                p.pos,
+                                p.y_rot,
+                                p.x_rot,
+                                p.y_rot,
+                                p.on_ground,
+                                p.delta,
+                                None,
+                                p.vehicle.is_some(),
+                                false,
+                            )
+                        } else {
+                            let Some(e) = levels[lvl.0 as usize].entities.get(eid) else {
+                                let due = tr.update_due()
+                                    || tr.needs_sync
+                                    || tr.stepped.is_some()
+                                    || tr.sync_position;
+                                if !due {
+                                    tr.tick_count += 1;
+                                }
+                                continue;
+                            };
+                            let has_meta = !meta_map.is_empty() && meta_map.contains_key(&eid);
+                            let sync_velocity =
+                                matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked);
+                            let due = tr.update_due()
+                                || tr.needs_sync
+                                || tr.stepped.is_some()
+                                || tr.sync_position
+                                || sync_velocity;
+                            if !due && !has_meta {
+                                tr.tick_count += 1;
+                                continue;
+                            }
+                            debug_assert_eq!(
+                                mc_data::registry::protocol_id(
+                                    "minecraft:entity_type",
+                                    e.kind.type_name()
+                                ),
+                                Some(tr.entity_type),
+                                "entity type changed without retrack_type",
+                            );
+                            let y_head =
+                                if matches!(e.data, EntData::Mob(_)) { e.y_rot } else { 0.0 };
+                            let power = e.hurting_projectile_power();
+                            let fly = matches!(&e.data, EntData::Mob(m) if m.living.fall_flying);
+                            let attr = matches!(
+                                &e.data,
+                                EntData::Mob(m) if m.living.attributes.has_pending_sync()
+                            );
+                            let meta = if has_meta { meta_map.get(&eid).cloned() } else { None };
+                            tr.acceleration_power = power;
+                            tr.fall_flying = fly;
+                            (
+                                false,
+                                sync_velocity,
+                                e.feet_pos(),
+                                e.y_rot,
+                                e.x_rot,
+                                y_head,
+                                e.on_ground,
+                                e.vel,
+                                meta,
+                                e.vehicle.is_some(),
+                                attr,
+                            )
+                        };
+
+                        let mut frames: Vec<Bytes> = Vec::new();
+                        let mut emit = |viewers: &FxHashSet<i32>, id: i32, body: Bytes| {
+                            if viewers.is_empty() {
+                                return;
+                            }
+                            frames.push(scratch.encode_frame_bytes(id, &body, threshold));
+                        };
+                        tr.sync_velocity = sync_velocity;
+                        send_changes(
+                            tr,
+                            pos,
+                            y_rot,
+                            x_rot,
+                            y_head,
+                            on_ground,
+                            delta,
+                            None,
+                            dirty_meta,
+                            is_passenger,
+                            &mut emit,
+                        );
+                        if frames.is_empty() && !sync_velocity && !attr_dirty {
+                            continue;
+                        }
+                        state.local.push(SyncEntityOut {
+                            eid,
+                            frames,
+                            sync_velocity: sync_velocity.then_some((lvl, is_player, delta)),
+                            attr_dirty,
+                        });
                     }
-                    crate::anticheat_bridge::on_player_velocity(self, out.eid, delta);
-                } else if let Some(EntData::Mob(m)) =
-                    self.0.worlds.levels[lvl.0 as usize].entities.get_mut(out.eid).map(|e| &mut e.data)
+                },
+            );
+        }
+
+        let mut mob_attr_dirty = std::mem::take(&mut self.0.players.entity_sync.attr_dirty_scratch);
+        mob_attr_dirty.clear();
+        for sink in worker_sinks {
+            for out in sink.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                if !out.frames.is_empty()
+                    && let Some(tr) = self.0.players.tracker.tracked.get(&out.eid)
                 {
-                    m.ai.state.hurt_marked = false;
+                    for frame in &out.frames {
+                        for &cid in &tr.seen_by {
+                            if let Some(o) = self.0.players.players.get(&cid) {
+                                o.conn.send_frame(frame);
+                            }
+                        }
+                    }
                 }
-            }
-            if out.attr_dirty {
-                mob_attr_dirty.push(out.eid);
+                if let Some((lvl, is_player, delta)) = out.sync_velocity {
+                    if is_player {
+                        if let Some(p) = self.0.players.players.get_mut(&out.eid) {
+                            p.velocity_sync = false;
+                            let mut body = Vec::with_capacity(16);
+                            wp::SetEntityMotion { id: out.eid, movement: delta }.encode(&mut body);
+                            p.conn.send_frame(&crate::net::frame_one(
+                                wp::SetEntityMotion::ID,
+                                &body,
+                                threshold,
+                            ));
+                        }
+                        crate::anticheat_bridge::on_player_velocity(self, out.eid, delta);
+                    } else if let Some(EntData::Mob(m)) =
+                        self.0.worlds.levels[lvl.0 as usize].entities.get_mut(out.eid).map(|e| &mut e.data)
+                    {
+                        m.ai.state.hurt_marked = false;
+                    }
+                }
+                if out.attr_dirty {
+                    mob_attr_dirty.push(out.eid);
+                }
             }
         }
         for &eid in &mob_attr_dirty {
@@ -5940,12 +6079,15 @@ impl Server {
     /// first, then applied in player order, so the packets match the per-pair
     /// loop they replace.
     pub(crate) fn reeval_entity_viewers(&mut self, eid: i32, threshold: Option<usize>) {
-        let (level, range) = self
+        let (is_player, level, range) = self
             .players.tracker
             .tracked
             .get(&eid)
-            .map_or((beichen_world::LevelId::OVERWORLD, 160.0), |t| (t.level, t.effective_range()));
-        let e = Self::snap_entity(&self.0.players.players, &self.0.worlds.levels, eid, level, range);
+            .map_or_else(
+                || (self.0.players.players.contains_key(&eid), beichen_world::LevelId::OVERWORLD, 160.0),
+                |t| (t.is_player, t.level, t.effective_range()),
+            );
+        let e = Self::snap_entity(&self.0.players.players, &self.0.worlds.levels, eid, is_player, level, range);
         if !e.present {
             return;
         }
@@ -5968,12 +6110,15 @@ impl Server {
 
     /// Spatial-grid version of [`Self::reeval_entity_viewers`] using the player grid built once per tick.
     fn reeval_entity_viewers_indexed(&mut self, eid: i32, threshold: Option<usize>) {
-        let (level, range) = self
+        let (is_player, level, range) = self
             .players.tracker
             .tracked
             .get(&eid)
-            .map_or((beichen_world::LevelId::OVERWORLD, 160.0), |t| (t.level, t.effective_range()));
-        let e = Self::snap_entity(&self.0.players.players, &self.0.worlds.levels, eid, level, range);
+            .map_or_else(
+                || (self.0.players.players.contains_key(&eid), beichen_world::LevelId::OVERWORLD, 160.0),
+                |t| (t.is_player, t.level, t.effective_range()),
+            );
+        let e = Self::snap_entity(&self.0.players.players, &self.0.worlds.levels, eid, is_player, level, range);
         if !e.present {
             return;
         }
@@ -6052,7 +6197,14 @@ impl Server {
             if tr.seen_by.len() != expected {
                 sync.reconcile_entity_seen(eid, &tr.seen_by);
             }
-            let snap = Self::snap_entity(&self.0.players.players, &self.0.worlds.levels, eid, tr.level, tr.effective_range());
+            let snap = Self::snap_entity(
+                &self.0.players.players,
+                &self.0.worlds.levels,
+                eid,
+                tr.is_player,
+                tr.level,
+                tr.effective_range(),
+            );
             let idx = tracker.snaps.len() as u32;
             sync.eid_to_snap.insert(eid, idx);
             if has_dirty && dirty.contains(&eid) {
@@ -6083,19 +6235,32 @@ impl Server {
         players: &FxHashMap<i32, Player>,
         levels: &[crate::level::Level],
         eid: i32,
+        is_player: bool,
         level: beichen_world::LevelId,
         range: f64,
     ) -> EntitySnap {
-        if let Some(p) = players.get(&eid) {
+        if is_player {
+            if let Some(p) = players.get(&eid) {
+                return EntitySnap {
+                    eid,
+                    present: true,
+                    pos: p.pos,
+                    chunk: p.chunk_pos(),
+                    level: p.level,
+                    range,
+                    spectator: p.gamemode == crate::player::GAMEMODE_SPECTATOR,
+                    camera_self: p.camera.is_none(),
+                };
+            }
             return EntitySnap {
                 eid,
-                present: true,
-                pos: p.pos,
-                chunk: p.chunk_pos(),
-                level: p.level,
+                present: false,
+                camera_self: true,
+                pos: Vec3::default(),
+                chunk: ChunkPos::default(),
+                level,
                 range,
-                spectator: p.gamemode == crate::player::GAMEMODE_SPECTATOR,
-                camera_self: p.camera.is_none(),
+                spectator: false,
             };
         }
         match levels[level.0 as usize].entities.get(eid) {
@@ -6814,10 +6979,23 @@ impl Server {
         }
         let threshold = (self.0.core.config.compression_threshold >= 0)
             .then_some(self.0.core.config.compression_threshold as usize);
+        let expected_range = self.level(level).world.range;
+        let expected_sections = expected_range.section_count();
         for &cp in chunks {
             let mut has_viewer = false;
             for p in self.0.players.players.values() {
-                if p.level == level && p.view.contains(cp.x, cp.z) {
+                let leaving = self.0.effects.cross_level.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
+                            if *eid == p.eid && *to != level
+                    )
+                });
+                if !leaving
+                    && p.level == level
+                    && p.chunk_sender.level_id() == level.0
+                    && p.view.contains(cp.x, cp.z)
+                {
                     has_viewer = true;
                     break;
                 }
@@ -6830,12 +7008,26 @@ impl Server {
                 .world
                 .chunks
                 .get_mut(&cp)
+                .filter(|lc| {
+                    lc.chunk.range == expected_range && lc.chunk.sections.len() == expected_sections
+                })
                 .map(|lc| lc.chunk.framed_packet(threshold))
             else {
                 continue;
             };
             for p in self.0.players.players.values() {
-                if p.level == level && p.view.contains(cp.x, cp.z) {
+                let leaving = self.0.effects.cross_level.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
+                            if *eid == p.eid && *to != level
+                    )
+                });
+                if !leaving
+                    && p.level == level
+                    && p.chunk_sender.level_id() == level.0
+                    && p.view.contains(cp.x, cp.z)
+                {
                     p.conn.send_frame(&frame);
                 }
             }

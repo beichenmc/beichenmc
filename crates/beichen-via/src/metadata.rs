@@ -355,7 +355,7 @@ fn serializer_table(ver: ProtocolVersion) -> &'static [Serializer] {
         ProtocolVersion::V1_21_9 => SER_773,
         ProtocolVersion::V1_21_11 => SER_774,
         ProtocolVersion::V26_1 | ProtocolVersion::V26_2 => SER_775_776,
-        ProtocolVersion::V26_3 => SER_777,
+        ProtocolVersion::V26_3 | ProtocolVersion::V26_4 => SER_777,
     }
 }
 
@@ -520,12 +520,31 @@ pub fn translate_set_entity_data_with_cfg(
         {
             // `Tadpole.AGE_LOCKED` (Boolean) added in 26.1 at index 17.
             drop_entry = true;
-        } else if et_short == "zombie_villager"
-            && src >= ProtocolVersion::V26_1
-            && dst < ProtocolVersion::V26_1
-            && index == 21
+        } else if et_short == "zombie_villager" {
+            // 26.4 added Zombie DATA_FROSTBITE_CONVERSION_ID at slot 19, shifting ZombieVillager 19..=21 -> 20..=22.
+            // 26.1 added ZombieVillager DATA_VILLAGER_DATA_FINALIZED at slot 21 (22 in 26.4).
+            let mut norm_263 = index;
+            if src >= ProtocolVersion::V26_4 {
+                if index == 19 {
+                    drop_entry = true;
+                } else if index >= 20 {
+                    norm_263 = index - 1;
+                }
+            }
+            if !drop_entry {
+                if dst < ProtocolVersion::V26_1 && norm_263 == 21 {
+                    drop_entry = true;
+                } else if dst >= ProtocolVersion::V26_4 && norm_263 >= 19 {
+                    dst_index = norm_263 + 1;
+                } else {
+                    dst_index = norm_263;
+                }
+            }
+        } else if matches!(et_short, "zombie" | "husk" | "drowned" | "frostbite")
+            && src >= ProtocolVersion::V26_4
+            && dst < ProtocolVersion::V26_4
+            && index == 19
         {
-            // `ZombieVillager.DATA_VILLAGER_DATA_FINALIZED` (Boolean) added in 26.1 at index 21.
             drop_entry = true;
         }
 
@@ -548,7 +567,7 @@ pub fn translate_set_entity_data_with_cfg(
         // mannequin, nautilus, zombie_nautilus, camel_husk, parched, cushion, sulfur_cube),
         // drop subclass-specific metadata so the fallback entity never throws ClassCastException.
         if entity_absent_in_dst && index >= 8 {
-            if et_short == "cushion" || index >= 16 {
+            if et_short == "cushion" || (et_short == "mannequin" && index >= 15) || index >= 16 {
                 drop_entry = true;
             }
         }

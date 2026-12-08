@@ -602,8 +602,18 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
     let mut generated_total = 0usize;
     let mut finalize_s = 0f64;
 
-    // Pre-compute each cell's distinct fresh chunks so cell `i + 1` can be queued onto
-    // the generator pool immediately while cell `i` runs `relight` + parallel encode + save.
+    // Pre-compute each cell's distinct fresh chunks, their `±2` terrain (`Carvers`) support
+    // sets, and their `±1` decoration centres partitioned into the 16 non-conflicting
+    // `PhaseOrdered` waves (`DECO_PHASE_MODULUS = 4`).
+    //
+    // Why stage-wave instead of `request_pregen`:
+    //   1. `PregenDispatch`'s `PREGEN_GUARD_CHUNKS = 9` caps active workers at 6–9 inside a
+    //      `13×27` or `27×27` cell, starving threads 7..16.
+    //   2. Launching mixed-phase chunks lets `PhaseOrdered` recursion collide across workers
+    //      inside `wait_decoration()`.
+    // Running `Carvers` across all workers in strided order, then `deco_phase = 0..16` waves
+    // (each wave's centres are strictly > `DECO_CONFLICT_RADIUS` apart), then parallel chunk
+    // conversion saturates 16+ threads while keeping `.mca` bytes 100% bit-identical.
     let mut seen_req: FxHashSet<ChunkPos> = FxHashSet::default();
     let cell_fresh: Vec<Vec<ChunkPos>> = cells
         .iter()
@@ -614,11 +624,62 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
                 .collect()
         })
         .collect();
-    if let Some(first_fresh) = cell_fresh.first() {
-        for p in first_fresh {
-            pool.request_pregen(*p);
-        }
-    }
+
+    const NUM_DECO_PHASES: usize =
+        (mc_worldgen::chunkgen::DECO_PHASE_MODULUS * mc_worldgen::chunkgen::DECO_PHASE_MODULUS) as usize;
+    let mut seen_carvers: FxHashSet<ChunkPos> = FxHashSet::default();
+    let mut seen_deco: FxHashSet<ChunkPos> = FxHashSet::default();
+    let cell_carvers: Vec<Vec<ChunkPos>> = cell_fresh
+        .iter()
+        .map(|fresh| {
+            let mut list: Vec<ChunkPos> = Vec::new();
+            for p in fresh {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        let q = ChunkPos::new(p.x + dx, p.z + dz);
+                        if seen_carvers.insert(q) {
+                            list.push(q);
+                        }
+                    }
+                }
+            }
+            // Stride by mod-4 phase so concurrent workers land on disjoint structure/biome neighbourhoods.
+            list.sort_unstable_by_key(|p| {
+                (mc_worldgen::chunkgen::deco_phase(*p), p.z, p.x)
+            });
+            list
+        })
+        .collect();
+    let cell_deco_waves: Vec<[Vec<ChunkPos>; NUM_DECO_PHASES]> = cell_fresh
+        .iter()
+        .map(|fresh| {
+            let mut waves: [Vec<ChunkPos>; NUM_DECO_PHASES] = std::array::from_fn(|_| Vec::new());
+            for p in fresh {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let c = ChunkPos::new(p.x + dx, p.z + dz);
+                        if seen_deco.insert(c) {
+                            waves[mc_worldgen::chunkgen::deco_phase(c) as usize].push(c);
+                        }
+                    }
+                }
+            }
+            // Within each phase, order stride-8 parity buckets first so concurrent 5×5 footprints are disjoint.
+            for wave in &mut waves {
+                wave.sort_unstable_by_key(|c| {
+                    let px = c.x.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
+                    let pz = c.z.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
+                    ((px << 1) | pz, c.z, c.x)
+                });
+            }
+            waves
+        })
+        .collect();
+
+    // Kick off cell 0's parallel terrain (`Carvers`) wave immediately.
+    let mut next_carvers_latch = cell_carvers
+        .first()
+        .map(|list| pool.dispatch_carvers(list));
 
     for (ci, cell) in cells.iter().enumerate() {
         let fresh = &cell_fresh[ci];
@@ -626,6 +687,20 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
             requested.insert(*p);
         }
         let t_gen = Instant::now();
+        // 1. Wait for this cell's parallel `Carvers` wave (already started ahead of relight/save).
+        if let Some(latch) = next_carvers_latch.take() {
+            latch.wait();
+        }
+        // 2. Run this cell's 16 non-conflicting `PhaseOrdered` decoration waves in ascending phase order.
+        for wave in &cell_deco_waves[ci] {
+            if !wave.is_empty() {
+                pool.dispatch_decorate(wave).wait();
+            }
+        }
+        // 3. Deliver every chunk in `fresh` in parallel (terrain + 3×3 decoration are already done).
+        for p in fresh {
+            pool.request(*p);
+        }
         let mut remaining = fresh.len();
         let mut delivered_here = 0usize;
         let mut changed: Option<Rect> = None;
@@ -671,16 +746,14 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
         generated_total += delivered_here;
 
         // Every request for `cell` has answered. Evict proto data outside remaining
-        // cells' reach, then immediately overlap the next cell's generation with
+        // cells' reach, then immediately overlap the next cell's parallel terrain wave with
         // this cell's relight + save!
         if let Some(bounds) = remaining_bounds.pop() {
             let keep = bounds.grow(PHASE_ORDERED_CACHE_MARGIN);
             pool.cache.evict_outside(|pos| keep.contains(pos));
         }
-        if let Some(next_fresh) = cell_fresh.get(ci + 1) {
-            for p in next_fresh {
-                pool.request_pregen(*p);
-            }
+        if let Some(next_carvers) = cell_carvers.get(ci + 1) {
+            next_carvers_latch = Some(pool.dispatch_carvers(next_carvers));
         }
 
         // Light the fresh coverage plus its neighbours before persisting it.

@@ -1046,13 +1046,13 @@ impl<'a> Decode<'a> for PlayerAbilities {
 /// `from3DDataValue`.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerAction {
-    /// `Action` ordinal (`ServerboundPlayerActionPacket`):
+    /// `Action` ordinal (26.4):
     /// 0 START_DESTROY_BLOCK, 1 CHANGE_DESTROY_DIRECTION, 2 ABORT_DESTROY_BLOCK,
     /// 3 STOP_DESTROY_BLOCK, 4 DROP_ALL_ITEMS, 5 DROP_ITEM,
-    /// 6 RELEASE_USE_ITEM, 7 SWAP_ITEM_WITH_OFFHAND, 8 STAB.
+    /// 6 RELEASE_USE_ITEM, 7 CANCEL_USE_ITEM, 8 SWAP_ITEM_WITH_OFFHAND, 9 STAB.
     ///
-    /// 26.3 inserted `CHANGE_DESTROY_DIRECTION` at 1, so every action from
-    /// ABORT onwards is the 26.2 ordinal + 1.
+    /// 26.4 inserted `CANCEL_USE_ITEM` at ordinal 7, shifting `SWAP_ITEM_WITH_OFFHAND`
+    /// and `STAB` by +1.
     pub action: i32,
     pub pos: BlockPos,
     /// `Direction.get3DDataValue()`: 0 down, 1 up, 2 north, 3 south, 4 west,
@@ -1066,7 +1066,7 @@ impl PlayerAction {
 impl<'a> Decode<'a> for PlayerAction {
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
         Ok(PlayerAction {
-            action: read_enum(r, "PlayerAction.Action", 9, EnumOutOfBounds::Throw)?,
+            action: read_enum(r, "PlayerAction.Action", 10, EnumOutOfBounds::Throw)?,
             pos: BlockPos::decode(r)?,
             // `Direction.from3DDataValue` uses abs(id % 6)
             // (`Direction`); the wire byte is unsigned.

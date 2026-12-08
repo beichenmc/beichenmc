@@ -403,8 +403,7 @@ fn dist_sqr(a: Vec3, b: Vec3) -> f64 {
 }
 
 /// Whether a `minecraft:fluid` protocol id is water
-/// (`minecraft:water` = 2, `minecraft:flowing_water` = 1;
-/// lava = 4/flowing = 3, empty = 0).
+/// (26.4: `minecraft:empty` = 0, `minecraft:water` = 1, `minecraft:lava` = 2).
 fn is_water_fluid(fluid_type: u16) -> bool {
-    fluid_type == 1 || fluid_type == 2
+    fluid_type == 1
 }

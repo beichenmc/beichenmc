@@ -190,7 +190,7 @@ async fn build_status_json(
     {
         client_protocol
     } else if !multi_ver {
-        ProtocolVersion::V26_3.protocol()
+        ProtocolVersion::V26_4.protocol()
     } else {
         max_p
     };
@@ -209,7 +209,7 @@ async fn build_status_json(
 
     let mut resp = serde_json::json!({
         "version": {
-            "name": if multi_ver { "BeichenMC 1.20-26.3" } else { "BeichenMC 26.3" },
+            "name": if multi_ver { "BeichenMC 1.20-26.4" } else { "BeichenMC 26.4" },
             "protocol": advertised_protocol,
         },
         "players": {

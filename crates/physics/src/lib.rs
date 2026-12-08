@@ -199,13 +199,12 @@ impl Face {
     }
 }
 
-/// Same fluid family (`WaterFluid.isSame` / lava equivalent): source and
-/// flowing variants of one fluid count as the same for `hasSameAbove`.
-/// `minecraft:fluid` protocol ids: 1 = flowing water, 2 = water,
-/// 3 = flowing lava, 4 = lava.
+/// Same fluid family (`WaterFluid.isSame` / lava equivalent).
+/// 26.4 `minecraft:fluid` protocol ids: 0 = empty, 1 = water, 2 = lava
+/// (`flowing_water` / `flowing_lava` were removed in 26.4).
 #[inline]
 pub fn same_fluid_family(a: u16, b: u16) -> bool {
-    matches!((a, b), (1 | 2, 1 | 2) | (3 | 4, 3 | 4))
+    a != 0 && a == b
 }
 
 /// Minimal [`BlockGetter`] over a closure — handy for tests and callers that

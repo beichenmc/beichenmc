@@ -173,18 +173,19 @@ impl<'a> BiomeManager<'a> {
 /// (https://guava.dev/releases/33.4.6-jre/api/docs/com/google/common/hash/HashCode.html).
 pub fn obfuscate_seed(seed: i64) -> i64 {
     // `BiomeManager` keeps `biomeZoomSeed` from its constructor (`BiomeManager`). The port
-    // reads it per lookup, so this memo stands in for that field: the hash is pure in `seed`, and the
-    // spawn path looks up the biome of every candidate (`NaturalSpawner`), thousands of times a tick.
-    // Un-memoized, the SHA-256 alone cost tens of seconds of a debug-build tick.
-    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<i64, i64>>> = std::sync::Mutex::new(None);
-    let mut memo = MEMO.lock().expect("obfuscate_seed memo");
-    let map = memo.get_or_insert_with(std::collections::HashMap::new);
-    if let Some(&z) = map.get(&seed) {
-        return z;
+    // reads it per lookup, so this thread-local memo stands in for that field with zero
+    // cross-thread lock contention across 16+ worldgen workers and parallel spawning threads.
+    thread_local! {
+        static LAST_SEED: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some((cached_seed, z)) = LAST_SEED.with(|c| c.get()) {
+        if cached_seed == seed {
+            return z;
+        }
     }
     let hash = Sha256::digest(seed.to_le_bytes());
     let z = i64::from_le_bytes(hash[0..8].try_into().unwrap());
-    map.insert(seed, z);
+    LAST_SEED.with(|c| c.set(Some((seed, z))));
     z
 }
 

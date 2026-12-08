@@ -779,6 +779,7 @@ fn open_simple_workstation(
     let id = server.players().players.get(&player_id).map(|p| p.container_counter % 100 + 1).unwrap_or(1);
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", menu_name).unwrap_or(0);
     let menu = build(pos, id);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -826,6 +827,7 @@ pub fn open_barrel_menu(server: &mut beichen_state::ServerState, player_id: i32,
     let mut menu = beichen_menu::menus::chest_menu(pos, None, cid, 3, contents);
     menu.id = cid;
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
     p.container_counter = cid;
     {
@@ -972,6 +974,7 @@ pub fn open_shulker_menu(server: &mut beichen_state::ServerState, player_id: i32
     let mut menu = beichen_menu::menus::shulker_menu(pos, cid, contents);
     menu.id = cid;
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
     p.container_counter = cid;
     {
@@ -1186,6 +1189,7 @@ pub fn open_ender_chest_menu(server: &mut beichen_state::ServerState, player_id:
     let mut menu = beichen_menu::menus::ender_chest_menu(pos, cid, contents);
     menu.id = cid;
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
     p.container_counter = cid;
     {
@@ -1427,6 +1431,7 @@ fn open_item_block_menu(
         menu.bind_block_entities(&server.level(lid).world);
         menu
     };
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
     p.container_counter = cid;
     {

@@ -11,12 +11,10 @@
 //!
 //! `Player` keeps its own state fields; only mobs use this.
 
-use std::collections::BTreeMap;
-
 use mc_protocol::item::{DataComponentPatch, ItemStack, MerchantOffers};
 use mc_protocol::metadata::{EntityDataItem, EntityDataValue, ParticleData, ParticleOptions};
 use mc_rules::attributes::{self as attr, AttributeMap};
-use mc_rules::effects::MobEffectInstance;
+use mc_rules::effects::{EffectMap, MobEffectInstance};
 use uuid::Uuid;
 
 use crate::entity::gossip::{GossipContainer, GossipType};
@@ -102,7 +100,7 @@ pub struct LivingState {
     /// `attributes` — `AttributeMap` with the type's `createAttributes`.
     pub attributes: AttributeMap,
     /// `activeEffects` — registry id → instance (`LivingEntity`).
-    pub effects: BTreeMap<u16, MobEffectInstance>,
+    pub effects: EffectMap,
     /// The effect metadata last queued for this mob (particle colours, ambience, invisible and glowing bits).
     /// `None` = nothing sent yet, which compares equal to the empty state. Shadow for `push_effect_meta`.
     pub effect_meta_shadow: Option<(Vec<i32>, bool, bool, bool)>,
@@ -3414,7 +3412,7 @@ impl MobData {
                 health,
                 absorption: 0.0,
                 attributes: attrs,
-                effects: BTreeMap::new(),
+                effects: EffectMap::new(),
                 effect_meta_shadow: None,
                 equipment: std::array::from_fn(|_| empty_stack()),
                 swing_state: Default::default(),
@@ -3680,24 +3678,23 @@ impl MobData {
         let is_baby = self.age < 0;
         let age_locked = self.age_locked;
         match self.variant {
-            // Zombie (26.3; Zombie ids 16-18 after Mob's 15; the
-            // drowned-conversion flag is `DATA_DROWNED_CONVERSION_ID`).
+            // 26.4 Zombie ids 16-19: DATA_BABY_ID (16), DATA_SPECIAL_TYPE_ID (17),
+            // DATA_DROWNED_CONVERSION_ID (18), DATA_FROSTBITE_CONVERSION_ID (19).
             MobVariant::Zombie { baby, conversion, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(conversion >= 0)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
             }
-            // Husk/Drowned share Zombie's synched data unchanged
-            // (Zombie); the drowned-conversion flag starts false
-            // (Husk converts but `Drowned.convertsInWater()` is false).
+            // Husk/Drowned share Zombie's synched data (16-19).
             MobVariant::Husk { baby } | MobVariant::Drowned { baby } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
             }
-            // ZombieVillager — Zombie's 16-18 then
-            // DATA_CONVERTING_ID (19), DATA_VILLAGER_DATA (20) and
-            // DATA_VILLAGER_DATA_FINALIZED (21).
+            // 26.4 ZombieVillager: Zombie's 16-19 then DATA_CONVERTING_ID (20),
+            // DATA_VILLAGER_DATA (21) and DATA_VILLAGER_DATA_FINALIZED (22).
             MobVariant::ZombieVillager {
                 baby,
                 conversion_time,
@@ -3710,27 +3707,27 @@ impl MobData {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
                 out.push(EntityDataItem::new(
-                    19,
+                    20,
                     EntityDataValue::Boolean(conversion_time != -1),
                 ));
                 out.push(EntityDataItem::new(
-                    20,
+                    21,
                     EntityDataValue::VillagerData {
                         villager_type: villager_type_id(kind),
                         profession: villager_profession_id(profession),
                         level,
                     },
                 ));
-                out.push(EntityDataItem::new(21, EntityDataValue::Boolean(finalized)));
+                out.push(EntityDataItem::new(22, EntityDataValue::Boolean(finalized)));
             }
-            // ZombifiedPiglin — anger lives in plain fields, so
-            // its synched data is just Zombie's 16-18 and it never converts
-            // (`convertsInWater()` is false).
+            // ZombifiedPiglin shares Zombie's 16-19.
             MobVariant::ZombifiedPiglin { baby, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
             }
             // Skeleton — DATA_STRAY_CONVERSION_ID (16). `ConversionTracker.setConverting`
             // keeps it equal to `converting` (`ConversionTracker`).

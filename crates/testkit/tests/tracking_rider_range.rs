@@ -29,6 +29,13 @@ fn ridden_horse_is_tracked_at_the_rider_range() {
     srv.ensure_chunks(BlockPos::new(100, 201, 0), 2);
     rider.sync(&mut srv, 4);
     obs.sync(&mut srv, 4);
+    let obs_eid = srv.eid(OBS);
+    obs.until_server(&mut srv, "observer tracks origin chunk", 400, move |s| {
+        s.players
+            .players
+            .get(&obs_eid)
+            .is_some_and(|p| p.is_chunk_tracked(mc_data::math::ChunkPos::new(0, 0)))
+    });
 
     let horse = srv.summon_eid("minecraft:horse", 0.5, 201.0, 0.5, "");
     obs.sync(&mut srv, 4);

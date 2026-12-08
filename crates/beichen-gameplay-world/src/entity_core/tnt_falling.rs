@@ -800,14 +800,14 @@ pub fn explode_at_owned_fx(
                 center,
                 radius,
                 block_count: blocks.len() as i32,
-                knockback: kb,
-                particle: ParticleOptions::named(packet_particle, ParticleData::None),
-                sound: SoundEvent::named(fx.sound),
+                particle: Some(ParticleOptions::named(packet_particle, ParticleData::None)),
+                sound: Some(SoundEvent::named(fx.sound)),
                 block_particles: explosion_block_particles(fx.block_particles),
-                // `ServerLevel.explode`'s `playSound` arg.
-                play_sound: true,
             },
         );
+        if let Some(impulse) = kb {
+            p.conn.send(wp::AddEntityMotion::ID, &wp::AddEntityMotion { id: p.eid, impulse });
+        }
     }
     // `MH-053` / `MH-037`: notify anticheat of additive explosion knockback.
     for (pid, kb) in per_player_kb {

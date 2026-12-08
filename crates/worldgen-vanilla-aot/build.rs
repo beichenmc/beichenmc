@@ -294,6 +294,18 @@ impl<'a> Compiler<'a> {
                     cell_size_y: v["cell_size_y"].as_i64().unwrap() as i32,
                 })
             }
+            "upscale" => {
+                let input = self.compile_value(&v["input"]);
+                let cx = v["x"]["cell_size"].as_i64().unwrap() as i32;
+                let cy = v["y"]["cell_size"].as_i64().unwrap() as i32;
+                let cz = v["z"]["cell_size"].as_i64().unwrap() as i32;
+                assert_eq!(cx, cz, "asymmetric upscale x/z cell_size unsupported in AOT");
+                self.push(Node::Interpolated {
+                    input,
+                    cell_size_xz: cx,
+                    cell_size_y: cy,
+                })
+            }
             "cache" => { let input = self.compile_value(&v["input"]); self.push(Node::Cache(input)) }
             "blend_alpha" => self.push(Node::BlendAlpha),
             "blend_offset" => self.push(Node::BlendOffset),

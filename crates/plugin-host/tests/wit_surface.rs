@@ -450,3 +450,31 @@ fn item_meta_0_1_0_is_frozen_independently() {
         "6f9d895e29445f32cb34c34eb0c970453f7ce0df8da225c8fc234d5f53920e67"
     );
 }
+
+#[test]
+fn bedrock_0_1_0_exposes_expected_additive_surface() {
+    let wit_text = fs::read_to_string(
+        repo()
+            .join("crates")
+            .join("plugin-host")
+            .join("wit-bedrock")
+            .join("bedrock.wit"),
+    )
+    .expect("read wit-bedrock/bedrock.wit");
+    for expected in [
+        "package beichenmc:bedrock@0.1.0;",
+        "enum bedrock-device-os",
+        "enum bedrock-input-mode",
+        "record bedrock-player-info",
+        "is-bedrock: func(player: player-id) -> bool;",
+        "device-os: func(player: player-id) -> option<bedrock-device-os>;",
+        "input-mode: func(player: player-id) -> option<bedrock-input-mode>;",
+        "xuid: func(player: player-id) -> option<string>;",
+        "get-player-info: func(player: player-id) -> option<bedrock-player-info>;",
+    ] {
+        assert!(
+            wit_text.contains(expected),
+            "wit-bedrock/bedrock.wit missing expected declaration: {expected}"
+        );
+    }
+}

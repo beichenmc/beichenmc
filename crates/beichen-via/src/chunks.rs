@@ -231,13 +231,16 @@ fn translate_chunk_sections(
         if dst_has_fluid {
             fluid_count.encode(out);
         }
-        // Block states PalettedContainer (4096 entries, indirect max_bits = 8, direct = 15)
+        // Block states PalettedContainer (4096 entries, indirect max_bits = 8, direct = 15 in <=26.2 / 16 in 26.3)
+        let src_block_direct = if src >= ProtocolVersion::V26_3 { 16 } else { 15 };
+        let dst_block_direct = if dst >= ProtocolVersion::V26_3 { 16 } else { 15 };
         translate_paletted_container(
             &mut r,
             out,
             4096,
             8,
-            15,
+            src_block_direct,
+            dst_block_direct,
             src_has_len,
             dst_has_len,
             |id| maps.map_block_state(src, dst, id),
@@ -248,6 +251,7 @@ fn translate_chunk_sections(
             out,
             64,
             3,
+            6,
             6,
             src_has_len,
             dst_has_len,
@@ -294,7 +298,8 @@ fn translate_paletted_container<F: Fn(i32) -> i32>(
     out: &mut Vec<u8>,
     entries: usize,
     max_indirect_bits: u8,
-    direct_bits: u8,
+    src_direct_bits: u8,
+    dst_direct_bits: u8,
     src_has_len: bool,
     dst_has_len: bool,
     remap: F,
@@ -323,9 +328,9 @@ fn translate_paletted_container<F: Fn(i32) -> i32>(
 
     let per_long = paletted_entries_per_long(bpe)?;
     let expected_longs = entries.div_ceil(per_long);
-    out.push(bpe);
 
     if bpe <= max_indirect_bits {
+        out.push(bpe);
         // Indirect palette: remap palette entries, copy packed u64 array verbatim!
         let pal_len = read_count(r, 65536)?;
         write_varint(out, pal_len as i32);
@@ -347,46 +352,92 @@ fn translate_paletted_container<F: Fn(i32) -> i32>(
         copy_bytes(r, out, byte_len)?;
     } else {
         // Direct palette (global IDs packed directly into u64 words): unpack, remap, repack!
-        let eff_bits = bpe.max(direct_bits);
-        let per_long = paletted_entries_per_long(eff_bits)?;
-        let mask: u64 = 1u64
-            .checked_shl(eff_bits as u32)
+        let src_bits = bpe.max(src_direct_bits);
+        let dst_bits = if src_direct_bits != dst_direct_bits {
+            dst_direct_bits
+        } else {
+            src_bits
+        };
+        out.push(dst_bits);
+        let src_per_long = paletted_entries_per_long(src_bits)?;
+        let dst_per_long = paletted_entries_per_long(dst_bits)?;
+        let src_mask: u64 = 1u64
+            .checked_shl(src_bits as u32)
             .and_then(|v| v.checked_sub(1))
             .ok_or_else(|| {
                 DecodeError::Other(format!(
-                    "beichen-via: invalid direct bits_per_entry {eff_bits}"
+                    "beichen-via: invalid direct bits_per_entry {src_bits}"
                 ))
             })?;
-        let longs_len = if src_has_len {
+        let dst_mask: u64 = 1u64
+            .checked_shl(dst_bits as u32)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| {
+                DecodeError::Other(format!(
+                    "beichen-via: invalid direct bits_per_entry {dst_bits}"
+                ))
+            })?;
+        let src_longs_len = if src_has_len {
             read_count(r, 65536)?
         } else {
-            entries.div_ceil(per_long)
+            entries.div_ceil(src_per_long)
         };
-        let byte_len = longs_len
+        let byte_len = src_longs_len
             .checked_mul(8)
-            .ok_or(DecodeError::InvalidLength { len: longs_len as i32, max: 65536 })?;
+            .ok_or(DecodeError::InvalidLength { len: src_longs_len as i32, max: 65536 })?;
         if byte_len > r.len() {
             return Err(DecodeError::UnexpectedEof {
                 needed: byte_len,
                 remaining: r.len(),
             });
         }
-        if dst_has_len {
-            write_varint(out, longs_len as i32);
-        }
-        let mut remaining = entries;
-        for _ in 0..longs_len {
-            let mut word = read_i64(r)? as u64;
-            let mut new_word = 0u64;
-            let count_in_word = remaining.min(per_long);
-            for slot in 0..count_in_word {
-                let id = (word & mask) as i32;
-                word >>= eff_bits;
-                let mapped = (remap(id) as u64) & mask;
-                new_word |= mapped << (slot * eff_bits as usize);
+        if src_bits == dst_bits {
+            if dst_has_len {
+                write_varint(out, src_longs_len as i32);
             }
-            remaining = remaining.saturating_sub(count_in_word);
-            (new_word as i64).encode(out);
+            let mut remaining = entries;
+            for _ in 0..src_longs_len {
+                let mut word = read_i64(r)? as u64;
+                let mut new_word = 0u64;
+                let count_in_word = remaining.min(src_per_long);
+                for slot in 0..count_in_word {
+                    let id = (word & src_mask) as i32;
+                    word >>= src_bits;
+                    let mapped = (remap(id) as u64) & dst_mask;
+                    new_word |= mapped << (slot * dst_bits as usize);
+                }
+                remaining = remaining.saturating_sub(count_in_word);
+                (new_word as i64).encode(out);
+            }
+        } else {
+            // Repack across different direct bit widths (e.g. 26.3 16-bit <-> <=26.2 15-bit)
+            let dst_longs_len = entries.div_ceil(dst_per_long);
+            if dst_has_len {
+                write_varint(out, dst_longs_len as i32);
+            }
+            let mut dst_word = 0u64;
+            let mut dst_slot = 0usize;
+            let mut remaining = entries;
+            for _ in 0..src_longs_len {
+                let mut word = read_i64(r)? as u64;
+                let count_in_word = remaining.min(src_per_long);
+                for _ in 0..count_in_word {
+                    let id = (word & src_mask) as i32;
+                    word >>= src_bits;
+                    let mapped = (remap(id) as u64) & dst_mask;
+                    dst_word |= mapped << (dst_slot * dst_bits as usize);
+                    dst_slot += 1;
+                    if dst_slot == dst_per_long {
+                        (dst_word as i64).encode(out);
+                        dst_word = 0;
+                        dst_slot = 0;
+                    }
+                }
+                remaining = remaining.saturating_sub(count_in_word);
+            }
+            if dst_slot > 0 {
+                (dst_word as i64).encode(out);
+            }
         }
     }
     Ok(())
@@ -415,6 +466,7 @@ pub fn translate_chunks_biomes(
                 &mut buf,
                 64,
                 3,
+                6,
                 6,
                 src_has_len,
                 dst_has_len,

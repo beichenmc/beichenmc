@@ -342,7 +342,7 @@ pub fn post_travel(server: &mut beichen_state::ServerState, eid: i32) {
             let p = world
                 .block_state(BlockPos::new(block_pos.x, block_pos.y + 1, block_pos.z))
                 .physics();
-            matches!(p.fluid_type, 3 | 4)
+            p.fluid_type == beichen_world::fluid::FluidKind::LAVA.id()
         };
         if let Some(e) = server.entity_of_mut(eid) {
             if above && !above_is_lava {

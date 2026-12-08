@@ -59,9 +59,11 @@ fn construction_and_nbt_decode_reconstruct_counts_before_mutation() {
     assert!(section.is_randomly_ticking());
     let mut chunk = Chunk::new(ChunkPos::new(-1, 2), HeightRange::OVERWORLD);
     let index = chunk.section_index(0).unwrap();
-    chunk.sections[index] = Some(std::sync::Arc::new(section));
+    chunk.set_section(index, Some(std::sync::Arc::new(section)));
+    assert_eq!(chunk.random_tick_section_mask, 1u32 << index);
     let tag = chunk_to_nbt(&chunk);
     let mut decoded = chunk_from_nbt(&tag, chunk.range).unwrap().unwrap();
+    assert_eq!(decoded.random_tick_section_mask, 1u32 << index);
     assert_eq!(counts(decoded.sections[index].as_ref().unwrap()), want);
     for x in 0..names.len() {
         decoded.set_block(BlockPos::new(-16 + x as i32, 0, 32), BlockState::AIR);
@@ -69,4 +71,5 @@ fn construction_and_nbt_decode_reconstruct_counts_before_mutation() {
     let section = decoded.sections[index].as_ref().unwrap();
     assert_eq!(counts(section), [0; 4]);
     assert!(!section.is_randomly_ticking());
+    assert_eq!(decoded.random_tick_section_mask, 0);
 }

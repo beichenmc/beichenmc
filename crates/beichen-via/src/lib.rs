@@ -22,8 +22,8 @@ pub mod wire;
 
 pub use commands::rewrite_commands_tree;
 pub use config_phase::{
-    build_all_vanilla_registries, build_legacy_registry_codec_nbt, build_limbo_config_state,
-    translate_update_tags, ConfigState,
+    build_all_vanilla_registries, build_config_state_between, build_legacy_registry_codec_nbt,
+    build_limbo_config_state, translate_update_tags, ConfigState,
 };
 pub use generated::{
     ConfigClientbound, ConfigServerbound, LoginClientbound, LoginServerbound, PlayClientbound,
@@ -168,9 +168,9 @@ mod tests {
 
     #[test]
     fn mappings_load_and_cover_all_15_versions() {
-        assert_eq!(ProtocolVersion::ALL.len(), 15);
+        assert_eq!(ProtocolVersion::ALL.len(), 16);
         assert_eq!(ProtocolVersion::ALL[0], ProtocolVersion::V1_20);
-        assert_eq!(*ProtocolVersion::ALL.last().unwrap(), ProtocolVersion::V26_3);
+        assert_eq!(*ProtocolVersion::ALL.last().unwrap(), ProtocolVersion::V26_4);
         let maps = require_via_mappings!();
         for &v in &ProtocolVersion::ALL {
             assert!(
@@ -2393,5 +2393,106 @@ mod security_tests {
         .unwrap();
         assert!(mr_meta.is_empty());
         assert!(!meta_1205.is_empty());
+    }
+
+    #[test]
+    fn v26_4_bidirectional_translations() {
+        use uuid::Uuid;
+        let maps = require_via_mappings!();
+
+        // 1. LoginFinished options byte (26.3 <-> 26.4)
+        let mut up = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V26_3);
+        let id_fin_263 = maps.login_s2c(ProtocolVersion::V26_3, LoginClientbound::LoginFinished).unwrap();
+        let mut fin263 = Vec::new();
+        Uuid::nil().encode(&mut fin263);
+        write_str(&mut fin263, "DeepFreeze");
+        write_varint(&mut fin263, 0);
+        Uuid::new_v4().encode(&mut fin263);
+        let fin264 = up.translate_clientbound(Phase::Login, id_fin_263, &fin263).unwrap();
+        assert_eq!(fin264.len(), 1);
+        assert_eq!(fin264[0].1.len(), fin263.len() + 1);
+        assert_eq!(*fin264[0].1.last().unwrap(), 0);
+
+        let mut dn = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
+        let id_fin_264 = maps.login_s2c(ProtocolVersion::V26_4, LoginClientbound::LoginFinished).unwrap();
+        let back = dn.translate_clientbound(Phase::Login, id_fin_264, &fin264[0].1).unwrap();
+        assert_eq!(back[0].1, fin263);
+
+        // 2. PlayerAction: 26.4 SWAP (8) <-> 26.3 SWAP (7); 26.4 CANCEL_USE (7) -> 26.3 RELEASE (6)
+        let id_pa_264 = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::PlayerAction).unwrap();
+        for (in_act, want_263) in [(7, 6), (8, 7), (9, 8)] {
+            let mut pa = Vec::new();
+            write_varint(&mut pa, in_act);
+            0i64.encode(&mut pa);
+            0u8.encode(&mut pa);
+            write_varint(&mut pa, 1);
+            let res = up.translate_serverbound(Phase::Play, id_pa_264, &pa).unwrap();
+            let mut r = res[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), want_263);
+        }
+
+        // 3. EntityPositionSync: 26.3 -> 26.4 inserts y_head_rot == y_rot; 26.4 -> 26.3 strips it
+        let id_eps_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::EntityPositionSync).unwrap();
+        let id_eps_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::EntityPositionSync).unwrap();
+        let mut eps263 = Vec::new();
+        write_varint(&mut eps263, 42);
+        write_varint(&mut eps263, 0); // Linear
+        1.0f64.encode(&mut eps263);
+        64.0f64.encode(&mut eps263);
+        (-2.0f64).encode(&mut eps263);
+        90.0f32.encode(&mut eps263); // yaw
+        15.0f32.encode(&mut eps263); // pitch
+        write_bool(&mut eps263, true);
+        let eps264 = up.translate_clientbound(Phase::Play, id_eps_263, &eps263).unwrap();
+        assert_eq!(eps264[0].0, id_eps_264);
+        assert_eq!(eps264[0].1.len(), eps263.len() + 4);
+        let eps_back = dn.translate_clientbound(Phase::Play, id_eps_264, &eps264[0].1).unwrap();
+        assert_eq!(eps_back[0].1, eps263);
+
+        // 4. Explode: 26.3 with knockback -> 26.4 Explode + AddEntityMotion
+        up.play.player_entity_id = 77;
+        let id_exp_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::Explode).unwrap();
+        let id_aem_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::AddEntityMotion).unwrap();
+        let mut exp263 = Vec::new();
+        0.0f64.encode(&mut exp263);
+        64.0f64.encode(&mut exp263);
+        0.0f64.encode(&mut exp263);
+        4.0f32.encode(&mut exp263);
+        10i32.encode(&mut exp263);
+        write_bool(&mut exp263, true); // knockback present
+        0.5f64.encode(&mut exp263);
+        0.25f64.encode(&mut exp263);
+        (-0.5f64).encode(&mut exp263);
+        let p_id = maps.registry_id_by_name(RegistryKind::ParticleType, ProtocolVersion::V26_3, "minecraft:explosion").unwrap();
+        write_varint(&mut exp263, p_id);
+        write_varint(&mut exp263, 1); // sound holder ref id 0 + 1
+        write_varint(&mut exp263, 0); // block_particles
+        write_bool(&mut exp263, true); // play_sound
+        let exp264 = up.translate_clientbound(Phase::Play, id_exp_263, &exp263).unwrap();
+        assert_eq!(exp264.len(), 2, "26.3 Explode with KB must emit Explode + AddEntityMotion");
+        assert_eq!(exp264[1].0, id_aem_264);
+
+        // 5. Commands 26.3 -> 26.4 -> 26.3 round-trip (string singletons + suggestion VarInt)
+        let id_cmd_263 = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::Commands).unwrap();
+        let id_cmd_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::Commands).unwrap();
+        let brig_str = maps.registry_id_by_name(RegistryKind::CommandArgumentType, ProtocolVersion::V26_3, "brigadier:string").unwrap();
+        let mut cmd263 = Vec::new();
+        write_varint(&mut cmd263, 2);
+        // node 0: root with child 1
+        cmd263.push(0x00);
+        write_varint(&mut cmd263, 1);
+        write_varint(&mut cmd263, 1);
+        // node 1: arg "msg" greedy string + ask_server
+        cmd263.push(0x02 | 0x04 | 0x10);
+        write_varint(&mut cmd263, 0);
+        write_str(&mut cmd263, "msg");
+        write_varint(&mut cmd263, brig_str);
+        write_varint(&mut cmd263, 2); // GREEDY_PHRASE
+        write_str(&mut cmd263, "minecraft:ask_server");
+        write_varint(&mut cmd263, 0); // root_index
+        let cmd264 = up.translate_clientbound(Phase::Play, id_cmd_263, &cmd263).unwrap();
+        assert_eq!(cmd264[0].0, id_cmd_264);
+        let cmd_back = dn.translate_clientbound(Phase::Play, id_cmd_264, &cmd264[0].1).unwrap();
+        assert_eq!(cmd_back[0].1, cmd263);
     }
 }

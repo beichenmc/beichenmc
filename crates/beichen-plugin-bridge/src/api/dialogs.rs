@@ -232,8 +232,21 @@ fn dialog_of(d: &wit::dialogs::Dialog) -> Option<Dialog> {
 }
 
 impl<'a> Api<'a> {
-    /// `ServerPlayer.openDialog` — the inline `ShowDialog` packet.
+    /// `ServerPlayer.openDialog` — inline `ShowDialog` for Java, or native
+    /// `ModalFormRequest` JSON for Bedrock players.
     pub fn show_dialog(&mut self, uuid: uuid::Uuid, dialog: &Dialog) {
+        if let Some(eid) = self.eid(uuid)
+            && let Some(p) = self.server.players().players.get(&eid)
+            && p.conn.is_bedrock()
+        {
+            let spec = crate::bedrock_forms::dialog_to_bedrock_form(dialog);
+            let form_id = crate::bedrock_forms::register_pending_form(uuid, spec.pending);
+            p.conn.send_bedrock(beichen_net::BedrockOutboundEvent::ModalFormRequest {
+                form_id,
+                form_json: spec.form_json,
+            });
+            return;
+        }
         let mc_nbt::Tag::Compound(c) = dialog.to_tag() else {
             return;
         };
@@ -244,8 +257,16 @@ impl<'a> Api<'a> {
         );
     }
 
-    /// `ClientboundClearDialogPacket`.
+    /// `ClientboundClearDialogPacket` (or `CloseForms` for Bedrock players).
     pub fn clear_dialog(&mut self, uuid: uuid::Uuid) {
+        if let Some(eid) = self.eid(uuid)
+            && let Some(p) = self.server.players().players.get(&eid)
+            && p.conn.is_bedrock()
+        {
+            crate::bedrock_forms::clear_player_forms(uuid);
+            p.conn.send_bedrock(beichen_net::BedrockOutboundEvent::CloseForms);
+            return;
+        }
         self.send_to(
             uuid,
             mc_protocol::packets::play_clientbound_ui::ClearDialog::ID,

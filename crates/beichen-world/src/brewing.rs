@@ -323,6 +323,7 @@ impl World {
     }
 
     pub fn brewing_stand_mut(&mut self, pos: BlockPos) -> Option<&mut BrewingStand> {
+        self.wake_hoppers_near(pos);
         self.brewing_stands
             .iter_mut()
             .find(|(p, _)| *p == pos)

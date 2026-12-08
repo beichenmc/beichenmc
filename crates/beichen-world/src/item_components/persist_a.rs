@@ -47,9 +47,9 @@ pub(super) fn to_nbt(name: &str, comp: &DataComponent) -> Option<Tag> {
         ("rarity", DataComponent::Rarity(id)) => Tag::String(RARITY_NAMES.get(usize::try_from(*id).ok()?)?.to_string()),
         // `CustomModelData.CODEC` (`DataComponents`).
         ("custom_model_data", DataComponent::CustomModelData(data)) => Tag::Compound(custom_model_data_to_nbt(data)),
-        // `TooltipDisplay.CODEC` (`DataComponents`).
-        ("tooltip_display", DataComponent::TooltipDisplay { hide_tooltip, hidden_components }) => {
-            Tag::Compound(tooltip_display_to_nbt(*hide_tooltip, hidden_components))
+        // `TooltipDisplay.CODEC` (26.4: adds `split_lines`, default `true`).
+        ("tooltip_display", DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components }) => {
+            Tag::Compound(tooltip_display_to_nbt(*split_lines, *hide_tooltip, hidden_components))
         }
         // `DyedItemColor.CODEC` = `RGB_COLOR_CODEC`, which encodes as a bare int (`DataComponents`).
         ("dyed_color", DataComponent::DyedColor(rgb)) => Tag::Int(*rgb),
@@ -170,10 +170,14 @@ pub(super) fn from_nbt(name: &str, tag: &Tag) -> Option<DataComponent> {
         "custom_model_data" => DataComponent::CustomModelData(custom_model_data_from_nbt(tag.as_compound()?)?),
         "tooltip_display" => {
             let c = tag.as_compound()?;
+            let split_lines = match c.get("split_lines") {
+                Some(t) => bool_of(t)?,
+                None => true,
+            };
             let hide_tooltip = bool_field(c, "hide_tooltip")?;
             let hidden_components =
                 list_of(c.get("hidden_components"), |t| component_id(&full_name(t.as_str()?)))?;
-            DataComponent::TooltipDisplay { hide_tooltip, hidden_components }
+            DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components }
         }
         "dyed_color" => DataComponent::DyedColor(rgb_from_nbt(tag)?),
         "dye" => DataComponent::Dye(dye_id(tag.as_str()?)?),
@@ -408,10 +412,13 @@ fn custom_model_data_from_nbt(c: &Compound) -> Option<CustomModelData> {
     })
 }
 
-/// `TooltipDisplay.CODEC` (`TooltipDisplay`): `hide_tooltip` (default
-/// false) and `hidden_components` (component names, default empty).
-fn tooltip_display_to_nbt(hide_tooltip: bool, hidden: &[i32]) -> Compound {
+/// `TooltipDisplay.CODEC` (26.4): `split_lines` (default true), `hide_tooltip`
+/// (default false) and `hidden_components` (component names, default empty).
+fn tooltip_display_to_nbt(split_lines: bool, hide_tooltip: bool, hidden: &[i32]) -> Compound {
     let mut c = Compound::new();
+    if !split_lines {
+        c.insert("split_lines", Tag::Byte(0));
+    }
     if hide_tooltip {
         c.insert("hide_tooltip", Tag::Byte(1));
     }

@@ -1213,13 +1213,242 @@ pub fn absorption_on_effect_started(current: f32, amplifier: i32) -> f32 {
     current.max(4.0 * (amplifier + 1) as f32)
 }
 
+/// Compact, zero-allocation-when-empty ordered map of active mob effects
+/// (`u16 -> MobEffectInstance`), preserving ascending `u16` iteration order.
+///
+/// Bit `id` (`0..63`) tracks presence of vanilla effect IDs in one CPU cycle;
+/// bit `63` marks whether any entry with `id >= 63` is present.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffectMap {
+    mask: u64,
+    entries: Vec<(u16, MobEffectInstance)>,
+}
+
+impl EffectMap {
+    const OVERFLOW_BIT: u64 = 1u64 << 63;
+
+    #[inline(always)]
+    const fn bit_for(id: u16) -> u64 {
+        if id < 63 {
+            1u64 << id
+        } else {
+            Self::OVERFLOW_BIT
+        }
+    }
+
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            mask: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.mask == 0
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.mask = 0;
+        self.entries.clear();
+    }
+
+    #[inline(always)]
+    pub fn contains_key(&self, id: &u16) -> bool {
+        let id = *id;
+        let bit = Self::bit_for(id);
+        if (self.mask & bit) == 0 {
+            return false;
+        }
+        if id < 63 {
+            true
+        } else {
+            self.entries.binary_search_by_key(&id, |&(k, _)| k).is_ok()
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, id: &u16) -> Option<&MobEffectInstance> {
+        let id = *id;
+        if (self.mask & Self::bit_for(id)) == 0 {
+            return None;
+        }
+        for &(k, ref v) in &self.entries {
+            if k == id {
+                return Some(v);
+            }
+            if k > id {
+                break;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: &u16) -> Option<&mut MobEffectInstance> {
+        let id = *id;
+        if (self.mask & Self::bit_for(id)) == 0 {
+            return None;
+        }
+        for &mut (k, ref mut v) in &mut self.entries {
+            if k == id {
+                return Some(v);
+            }
+            if k > id {
+                break;
+            }
+        }
+        None
+    }
+
+    pub fn insert(&mut self, id: u16, value: MobEffectInstance) -> Option<MobEffectInstance> {
+        self.mask |= Self::bit_for(id);
+        match self.entries.binary_search_by_key(&id, |&(k, _)| k) {
+            Ok(pos) => Some(std::mem::replace(&mut self.entries[pos].1, value)),
+            Err(pos) => {
+                self.entries.insert(pos, (id, value));
+                None
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: &u16) -> Option<MobEffectInstance> {
+        let id = *id;
+        let bit = Self::bit_for(id);
+        if (self.mask & bit) == 0 {
+            return None;
+        }
+        let pos = self.entries.binary_search_by_key(&id, |&(k, _)| k).ok()?;
+        let (_, removed) = self.entries.remove(pos);
+        if id < 63 {
+            self.mask &= !bit;
+        } else if !self.entries.iter().any(|&(k, _)| k >= 63) {
+            self.mask &= !Self::OVERFLOW_BIT;
+        }
+        Some(removed)
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&u16, &mut MobEffectInstance) -> bool) {
+        if self.mask == 0 {
+            return;
+        }
+        let mut new_mask = 0u64;
+        self.entries.retain_mut(|(k, v)| {
+            if f(k, v) {
+                new_mask |= Self::bit_for(*k);
+                true
+            } else {
+                false
+            }
+        });
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &u16> + ExactSizeIterator {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &MobEffectInstance> + ExactSizeIterator {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn values_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = &mut MobEffectInstance> + ExactSizeIterator {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&u16, &MobEffectInstance)> + ExactSizeIterator {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    pub fn iter_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = (&u16, &mut MobEffectInstance)> + ExactSizeIterator {
+        self.entries.iter_mut().map(|(k, v)| (&*k, v))
+    }
+}
+
+impl IntoIterator for EffectMap {
+    type Item = (u16, MobEffectInstance);
+    type IntoIter = std::vec::IntoIter<(u16, MobEffectInstance)>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a EffectMap {
+    type Item = (&'a u16, &'a MobEffectInstance);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (u16, MobEffectInstance)>,
+        fn(&'a (u16, MobEffectInstance)) -> (&'a u16, &'a MobEffectInstance),
+    >;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        fn split(pair: &(u16, MobEffectInstance)) -> (&u16, &MobEffectInstance) {
+            (&pair.0, &pair.1)
+        }
+        self.entries.iter().map(split as fn(&'a (u16, MobEffectInstance)) -> (&'a u16, &'a MobEffectInstance))
+    }
+}
+
+impl<'a> IntoIterator for &'a mut EffectMap {
+    type Item = (&'a u16, &'a mut MobEffectInstance);
+    type IntoIter = std::iter::Map<
+        std::slice::IterMut<'a, (u16, MobEffectInstance)>,
+        fn(&'a mut (u16, MobEffectInstance)) -> (&'a u16, &'a mut MobEffectInstance),
+    >;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        fn split_mut(pair: &mut (u16, MobEffectInstance)) -> (&u16, &mut MobEffectInstance) {
+            (&pair.0, &mut pair.1)
+        }
+        self.entries.iter_mut().map(split_mut as fn(&'a mut (u16, MobEffectInstance)) -> (&'a u16, &'a mut MobEffectInstance))
+    }
+}
+
+impl std::ops::Index<&u16> for EffectMap {
+    type Output = MobEffectInstance;
+
+    #[inline]
+    fn index(&self, key: &u16) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl FromIterator<(u16, MobEffectInstance)> for EffectMap {
+    fn from_iter<T: IntoIterator<Item = (u16, MobEffectInstance)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
 /// `LivingEntity.addEffect` merge decision (`LivingEntity`):
 /// insert or update `instance` inside `map`.
 ///
 /// Returns `true` if the effective (visible) instance changed → the caller
 /// must resync (packets + attribute modifiers).
 pub fn add_effect(
-    map: &mut std::collections::BTreeMap<u16, MobEffectInstance>,
+    map: &mut EffectMap,
     new_effect: MobEffectInstance,
     can_be_affected: bool,
 ) -> bool {
@@ -1796,5 +2025,56 @@ mod tests {
         assert_eq!(color_optional([&shown]), Some((0xFF00_0000u32 | (speed.color & 0xFF_FFFF)) as i32));
         assert_eq!(color_optional([&shown, &hidden]), color_optional([&shown]));
         assert_eq!(color_optional([&hidden]), None);
+    }
+
+    #[test]
+    fn effect_map_maintains_sorted_order_mask_and_overflow_ids() {
+        let mut map = EffectMap::new();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(!map.contains_key(&0));
+        assert!(map.get(&100).is_none());
+
+        // Insert out-of-order, including id >= 63 (overflow sentinel bit 63).
+        let e18 = inst("minecraft:poison", 40, 0);
+        let e0 = inst("minecraft:speed", 100, 1);
+        let e99 = MobEffectInstance { effect: 99, ..inst("minecraft:glowing", 60, 0) };
+        let e63 = MobEffectInstance { effect: 63, ..inst("minecraft:invisibility", 80, 0) };
+        assert!(map.insert(18, e18).is_none());
+        assert!(map.insert(99, e99).is_none());
+        assert!(map.insert(0, e0).is_none());
+        assert!(map.insert(63, e63).is_none());
+
+        // Ascending key order matching BTreeMap.
+        let keys: Vec<u16> = map.keys().copied().collect();
+        assert_eq!(keys, vec![0, 18, 63, 99]);
+        assert!(map.contains_key(&0));
+        assert!(map.contains_key(&18));
+        assert!(map.contains_key(&63));
+        assert!(map.contains_key(&99));
+        assert!(!map.contains_key(&1));
+        assert!(!map.contains_key(&64));
+
+        // Update existing key preserves order and returns previous.
+        let prev = map.insert(18, inst("minecraft:poison", 200, 2)).unwrap();
+        assert_eq!(prev.duration, 40);
+        assert_eq!(map.get(&18).unwrap().duration, 200);
+        assert_eq!(map.len(), 4);
+
+        // Remove one overflow key while another remains: overflow lookup still works.
+        assert!(map.remove(&63).is_some());
+        assert!(!map.contains_key(&63));
+        assert!(map.contains_key(&99));
+
+        // Retain clears non-matching entries and updates bitmask cleanly.
+        map.retain(|&id, _| id == 18);
+        assert_eq!(map.len(), 1);
+        assert!(!map.contains_key(&0));
+        assert!(map.contains_key(&18));
+        assert!(!map.contains_key(&99));
+
+        map.clear();
+        assert!(map.is_empty());
+        assert!(!map.contains_key(&18));
     }
 }

@@ -33,16 +33,14 @@ use mc_protocol::item::ItemStack;
 use mc_rules::damage;
 use mc_rules::effects::{self, EffectTickCtx, TickAction, TickOutcome};
 use parking_lot::Mutex;
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use beichen_combat::health;
 use beichen_gameplay_world::entity_core::{
     BASE_TICKS_REQUIRED_TO_FREEZE, above_bubble_column_y, entity_can_freeze,
     entity_sound_source_of, freezing_step, inside_bubble_column_y, item_no_physics_push_with,
-    mob_fire_immune, orb_follow_eye_height,
+    orb_follow_eye_height,
 };
-use beichen_gameplay_world::fluid_push::mob_pushed_by_fluid;
 use beichen_player::Player;
 use beichen_player::entity::living::{
     MobData, MobVariant, SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND,
@@ -61,7 +59,7 @@ use beichen_world::state::{CachedWorld4x4, World};
 
 use crate::host::MobOps as _;
 use crate::mobs::core::ai_actions::{
-    LOOT_PICKERS, apply_ai_actions, resolve_entity_ref, village_view_for_golem,
+    apply_ai_actions, resolve_entity_ref, village_view_for_golem,
 };
 use crate::mobs::core::base::{
     MobEffectStep, attach_effect_attributes, detach_effect_attributes, detach_effect_attributes_at,
@@ -73,7 +71,7 @@ use crate::mobs::core::despawn::{despawn_distances_of_mob, is_persistent};
 use crate::mobs::core::ear::ear_check_if_active;
 use crate::mobs::core::query_index::MobQueryIndex;
 use crate::mobs::core::summon::door_walker_view;
-use crate::mobs::core::sunburn::{BURN_IN_DAYLIGHT, monsters_burn};
+use crate::mobs::core::sunburn::monsters_burn;
 use crate::mobs::core::tick::{DEATH_DURATION, post_travel, pre_tick};
 use crate::mobs::core::travel::travel;
 use crate::mobs::core::world_view::{
@@ -1226,6 +1224,50 @@ fn entity_aabb_of(kind: EntityKind, pos: Vec3) -> Aabb {
     )
 }
 
+const ETF_FIRE_IMMUNE: u8 = 1 << 0;
+const ETF_CAN_FREEZE: u8 = 1 << 1;
+const ETF_ALLOWED_IN_PEACEFUL: u8 = 1 << 2;
+const ETF_INVERTED_HEAL_HARM: u8 = 1 << 3;
+
+/// Per-protocol-id static entity flags derived once from `vanilla-data`,
+/// replacing repeated `type_name()` -> `EntityType::from_name` / `tags::contains`
+/// string hash lookups on every mob tick.
+static ENTITY_TYPE_FLAGS: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+    mc_data::registry::registry_table("minecraft:entity_type")
+        .into_iter()
+        .flat_map(|reg| reg.entries_by_id.iter().enumerate())
+        .map(|(pid, name)| {
+            let mut flags = 0u8;
+            if let Some(t) = mc_data::entity::EntityType::from_name(name) {
+                let rec = t.record();
+                if rec.fire_immune {
+                    flags |= ETF_FIRE_IMMUNE;
+                }
+                if rec.allowed_in_peaceful {
+                    flags |= ETF_ALLOWED_IN_PEACEFUL;
+                }
+                if effects::is_inverted_heal_and_harm(t) {
+                    flags |= ETF_INVERTED_HEAL_HARM;
+                }
+            } else {
+                flags |= ETF_ALLOWED_IN_PEACEFUL;
+            }
+            if !mc_data::tags::contains("minecraft:entity_type", "freeze_immune_entity_types", pid as u16) {
+                flags |= ETF_CAN_FREEZE;
+            }
+            flags
+        })
+        .collect()
+});
+
+#[inline(always)]
+fn entity_type_flags(type_id: u16) -> u8 {
+    ENTITY_TYPE_FLAGS
+        .get(type_id as usize)
+        .copied()
+        .unwrap_or(ETF_ALLOWED_IN_PEACEFUL | ETF_CAN_FREEZE)
+}
+
 #[inline]
 fn entity_fire_immune_local(e: &NonPlayerEntity) -> bool {
     match &e.data {
@@ -1233,9 +1275,75 @@ fn entity_fire_immune_local(e: &NonPlayerEntity) -> bool {
         EntData::Item { stack, .. } => {
             !health::mk_simple_source("minecraft:in_fire").item_can_be_hurt_by(stack.item)
         }
-        EntData::Mob(mob) => mob_fire_immune(mob.type_name()),
+        EntData::Mob(mob) => (entity_type_flags(mob.type_id()) & ETF_FIRE_IMMUNE) != 0,
         _ => false,
     }
+}
+
+#[inline(always)]
+fn entity_can_freeze_fast(e: &NonPlayerEntity) -> bool {
+    match e.kind {
+        EntityKind::Mob(type_id) => (entity_type_flags(type_id) & ETF_CAN_FREEZE) != 0,
+        other => entity_can_freeze(other.type_name()),
+    }
+}
+
+#[inline(always)]
+fn mob_pushed_by_fluid_variant(variant: &MobVariant) -> bool {
+    !matches!(
+        variant,
+        MobVariant::Squid { .. }
+            | MobVariant::GlowSquid { .. }
+            | MobVariant::Dolphin { .. }
+            | MobVariant::Cod { .. }
+            | MobVariant::Salmon { .. }
+            | MobVariant::TropicalFish { .. }
+            | MobVariant::Pufferfish { .. }
+            | MobVariant::Tadpole { .. }
+            | MobVariant::Guardian { .. }
+            | MobVariant::ElderGuardian { .. }
+            | MobVariant::Turtle { .. }
+            | MobVariant::Frog { .. }
+            | MobVariant::Axolotl { .. }
+            | MobVariant::Nautilus { .. }
+            | MobVariant::ZombieNautilus { .. }
+    )
+}
+
+#[inline(always)]
+fn is_loot_picker_variant(variant: &MobVariant) -> bool {
+    matches!(
+        variant,
+        MobVariant::Piglin { .. }
+            | MobVariant::PiglinBrute { .. }
+            | MobVariant::SulfurCube { .. }
+            | MobVariant::Villager { .. }
+            | MobVariant::Dolphin { .. }
+            | MobVariant::Fox { .. }
+            | MobVariant::Zombie { .. }
+            | MobVariant::Husk { .. }
+            | MobVariant::Drowned { .. }
+            | MobVariant::ZombieVillager { .. }
+            | MobVariant::ZombifiedPiglin { .. }
+            | MobVariant::Skeleton
+            | MobVariant::Stray
+            | MobVariant::Bogged { .. }
+            | MobVariant::WitherSkeleton
+    )
+}
+
+#[inline(always)]
+fn burns_in_daylight_variant(variant: &MobVariant) -> bool {
+    matches!(
+        variant,
+        MobVariant::Zombie { .. }
+            | MobVariant::ZombieVillager { .. }
+            | MobVariant::Drowned { .. }
+            | MobVariant::Skeleton
+            | MobVariant::Stray
+            | MobVariant::Bogged { .. }
+            | MobVariant::WitherSkeleton
+    )
 }
 
 #[inline]
@@ -1257,47 +1365,47 @@ fn mob_has_enchanted_equipment(mob: &MobData) -> bool {
     false
 }
 
-#[inline]
-fn is_custom_travel_type(ty: &str) -> bool {
+#[inline(always)]
+fn is_custom_travel_variant(variant: &MobVariant) -> bool {
     matches!(
-        ty,
-        "minecraft:slime"
-            | "minecraft:magma_cube"
-            | "minecraft:sulfur_cube"
-            | "minecraft:phantom"
-            | "minecraft:ghast"
-            | "minecraft:happy_ghast"
-            | "minecraft:vex"
-            | "minecraft:shulker"
-            | "minecraft:squid"
-            | "minecraft:glow_squid"
-            | "minecraft:guardian"
-            | "minecraft:elder_guardian"
-            | "minecraft:wither"
+        variant,
+        MobVariant::Slime { .. }
+            | MobVariant::MagmaCube { .. }
+            | MobVariant::SulfurCube { .. }
+            | MobVariant::Phantom { .. }
+            | MobVariant::Ghast { .. }
+            | MobVariant::HappyGhast { .. }
+            | MobVariant::Vex { .. }
+            | MobVariant::Shulker { .. }
+            | MobVariant::Squid { .. }
+            | MobVariant::GlowSquid { .. }
+            | MobVariant::Guardian { .. }
+            | MobVariant::ElderGuardian { .. }
+            | MobVariant::Wither { .. }
     )
 }
 
-#[inline]
-fn needs_server_post_travel(ty: &str) -> bool {
+#[inline(always)]
+fn needs_server_post_travel_variant(variant: &MobVariant) -> bool {
     matches!(
-        ty,
-        "minecraft:slime"
-            | "minecraft:magma_cube"
-            | "minecraft:sulfur_cube"
-            | "minecraft:enderman"
-            | "minecraft:strider"
-            | "minecraft:squid"
-            | "minecraft:glow_squid"
-            | "minecraft:pufferfish"
-            | "minecraft:fox"
-            | "minecraft:vex"
-            | "minecraft:elder_guardian"
-            | "minecraft:shulker"
-            | "minecraft:snow_golem"
-            | "minecraft:villager"
-            | "minecraft:warden"
-            | "minecraft:zombie_villager"
-            | "minecraft:wandering_trader"
+        variant,
+        MobVariant::Slime { .. }
+            | MobVariant::MagmaCube { .. }
+            | MobVariant::SulfurCube { .. }
+            | MobVariant::Enderman { .. }
+            | MobVariant::Strider { .. }
+            | MobVariant::Squid { .. }
+            | MobVariant::GlowSquid { .. }
+            | MobVariant::Pufferfish { .. }
+            | MobVariant::Fox { .. }
+            | MobVariant::Vex { .. }
+            | MobVariant::ElderGuardian { .. }
+            | MobVariant::Shulker { .. }
+            | MobVariant::SnowGolem { .. }
+            | MobVariant::Villager { .. }
+            | MobVariant::Warden { .. }
+            | MobVariant::ZombieVillager { .. }
+            | MobVariant::WanderingTrader { .. }
     )
 }
 
@@ -1306,48 +1414,45 @@ fn needs_server_post_travel(ty: &str) -> bool {
 #[inline]
 fn needs_stage0_pre_tick(e: &NonPlayerEntity, mob: &MobData, universal_anger: bool) -> bool {
     let _ = e;
-    match mob.type_name() {
-        "minecraft:creeper" => matches!(
-            mob.variant,
-            MobVariant::Creeper { swell, fuse, ignited, .. } if swell != 0 || fuse != 0 || ignited
-        ),
-        "minecraft:wolf"
-        | "minecraft:zombified_piglin"
-        | "minecraft:enderman"
-        | "minecraft:iron_golem"
-        | "minecraft:polar_bear" => {
+    match mob.variant {
+        MobVariant::Creeper { swell, fuse, ignited, .. } => swell != 0 || fuse != 0 || ignited,
+        MobVariant::Wolf { .. }
+        | MobVariant::ZombifiedPiglin { .. }
+        | MobVariant::Enderman { .. }
+        | MobVariant::IronGolem { .. }
+        | MobVariant::PolarBear { .. } => {
             universal_anger || neutral::persistent_target(mob).is_some()
         }
-        "minecraft:pufferfish"
-        | "minecraft:endermite"
-        | "minecraft:vex"
-        | "minecraft:witch"
-        | "minecraft:blaze"
-        | "minecraft:strider"
-        | "minecraft:guardian"
-        | "minecraft:elder_guardian"
-        | "minecraft:sulfur_cube"
-        | "minecraft:nautilus"
-        | "minecraft:zombie_nautilus"
-        | "minecraft:dolphin"
-        | "minecraft:camel"
-        | "minecraft:camel_husk"
-        | "minecraft:wither"
-        | "minecraft:panda"
-        | "minecraft:ravager"
-        | "minecraft:warden"
-        | "minecraft:breeze"
-        | "minecraft:bee"
-        | "minecraft:allay"
-        | "minecraft:goat"
-        | "minecraft:frog"
-        | "minecraft:axolotl"
-        | "minecraft:armadillo"
-        | "minecraft:sniffer"
-        | "minecraft:tadpole"
-        | "minecraft:creaking"
-        | "minecraft:copper_golem"
-        | "minecraft:happy_ghast" => true,
+        MobVariant::Pufferfish { .. }
+        | MobVariant::Endermite { .. }
+        | MobVariant::Vex { .. }
+        | MobVariant::Witch { .. }
+        | MobVariant::Blaze { .. }
+        | MobVariant::Strider { .. }
+        | MobVariant::Guardian { .. }
+        | MobVariant::ElderGuardian { .. }
+        | MobVariant::SulfurCube { .. }
+        | MobVariant::Nautilus { .. }
+        | MobVariant::ZombieNautilus { .. }
+        | MobVariant::Dolphin { .. }
+        | MobVariant::Camel { .. }
+        | MobVariant::CamelHusk { .. }
+        | MobVariant::Wither { .. }
+        | MobVariant::Panda { .. }
+        | MobVariant::Ravager { .. }
+        | MobVariant::Warden { .. }
+        | MobVariant::Breeze { .. }
+        | MobVariant::Bee { .. }
+        | MobVariant::Allay { .. }
+        | MobVariant::Goat { .. }
+        | MobVariant::Frog { .. }
+        | MobVariant::Axolotl { .. }
+        | MobVariant::Armadillo { .. }
+        | MobVariant::Sniffer { .. }
+        | MobVariant::Tadpole { .. }
+        | MobVariant::Creaking { .. }
+        | MobVariant::CopperGolem { .. }
+        | MobVariant::HappyGhast { .. } => true,
         _ => false,
     }
 }
@@ -1371,18 +1476,17 @@ fn is_serial_residual_mob(
     {
         return true;
     }
-    let ty = mob.type_name();
     // Parrots draw from `level.world_ticks.random` in `parrot_ai_step_preamble`.
-    if ty == "minecraft:parrot" {
-        return true;
-    }
     // Skeleton horses with an active trap check player proximity & summon lightning.
-    if matches!(mob.variant, MobVariant::SkeletonHorse { trap: true, .. }) {
+    if matches!(
+        mob.variant,
+        MobVariant::Parrot { .. } | MobVariant::SkeletonHorse { trap: true, .. }
+    ) {
         return true;
     }
     // Loot pickers with an actual item entity in their cell range run `mob_pickup_pass`.
-    if snapshots.mob_griefing && LOOT_PICKERS.contains(&ty) {
-        let can_pick = if ty == "minecraft:sulfur_cube" {
+    if snapshots.mob_griefing && is_loot_picker_variant(&mob.variant) {
+        let can_pick = if matches!(mob.variant, MobVariant::SulfurCube { .. }) {
             !crate::mobs::sulfur_cube::has_body_item(mob)
         } else {
             mob.can_pick_up_loot
@@ -1762,20 +1866,25 @@ pub fn tick_level_entities_parallel(
             server_lagging: core.stats.tps < 19.0,
         };
 
-        pool.install(|| {
-            slices
-                .par_iter_mut()
-                .zip(outputs[..num_batches].par_iter_mut())
-                .for_each(|((base_slot, slice), out)| {
-                    let mut ws = shared.scratch_pool.checkout();
-                    let cached = CachedWorld4x4::new(shared.world);
-                    for (local_i, e) in slice.iter_mut().enumerate() {
-                        let slot = *base_slot + local_i;
-                        process_entity_parallel(slot, e, &cached, &shared, &mut ws, out);
-                    }
-                    out.record_hwm();
-                });
-        });
+        let mut jobs: Vec<(usize, &mut [NonPlayerEntity], &mut BatchOutput)> = slices
+            .into_iter()
+            .zip(outputs[..num_batches].iter_mut())
+            .map(|((base_slot, slice), out)| (base_slot, slice, out))
+            .collect();
+        pool.for_each_chunk_mut_with_init(
+            &mut jobs,
+            1,
+            |_wid| shared.scratch_pool.checkout(),
+            |ws, _ci, slot| {
+                let (base_slot, slice, out) = &mut slot[0];
+                let cached = CachedWorld4x4::new(shared.world);
+                for (local_i, e) in slice.iter_mut().enumerate() {
+                    let slot_idx = *base_slot + local_i;
+                    process_entity_parallel(slot_idx, e, &cached, &shared, ws, out);
+                }
+                out.record_hwm();
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1896,6 +2005,7 @@ fn process_entity_parallel(
 
     // Active passenger chains always stay in serial residual (multi-entity coupling).
     if e.vehicle.is_some() || !e.passengers.is_empty() {
+        std::hint::cold_path();
         out.serial_residual.push((slot, e.eid));
         out.stats.serial_residual += 1;
         return;
@@ -1908,6 +2018,7 @@ fn process_entity_parallel(
                 return;
             }
             if is_serial_residual_mob(e, mob, shared.snapshots, shared.item_grid) {
+                std::hint::cold_path();
                 out.serial_residual.push((slot, e.eid));
                 out.stats.serial_residual += 1;
                 return;
@@ -2011,7 +2122,7 @@ fn tick_mob_parallel(
             mob.ai.goals.set_flag(mc_ai::Flag::Move, true);
             mob.ai.goals.set_flag(mc_ai::Flag::Jump, true);
             mob.ai.goals.set_flag(mc_ai::Flag::Look, true);
-            if mob.type_name() == "minecraft:ravager" {
+            if matches!(mob.variant, MobVariant::Ravager { .. }) {
                 mob.ai.goals.set_flag(mc_ai::Flag::Target, true);
             }
         }
@@ -2041,7 +2152,7 @@ fn tick_mob_parallel(
     // 6a. `fluid_push::apply_mob`
     {
         let (dims, pushed) = match &e.data {
-            EntData::Mob(m) => (m.dims(), mob_pushed_by_fluid(m.type_name())),
+            EntData::Mob(m) => (m.dims(), mob_pushed_by_fluid_variant(&m.variant)),
             _ => return,
         };
         let (w, h) = dims;
@@ -2362,12 +2473,14 @@ fn finish_or_defer_travel(
     out: &mut BatchOutput,
 ) {
     let eid = e.eid;
-    let (ty, my_box) = match &e.data {
+    let (custom_travel, needs_post_or_water, my_box) = match &e.data {
         EntData::Mob(mob) => {
             let (w, h) = mob.dims();
             let feet = e.feet_pos();
             (
-                mob.type_name(),
+                !no_ai && is_custom_travel_variant(&mob.variant),
+                needs_server_post_travel_variant(&mob.variant)
+                    || is_water_sensitive_variant(&mob.variant),
                 Aabb::new(
                     feet.x - w as f64 / 2.0,
                     feet.y,
@@ -2386,12 +2499,11 @@ fn finish_or_defer_travel(
         && shared
             .query
             .has_overlapping_push_candidate(eid, my_box, shared.mob_snapshot, shared.players);
-    let custom_travel = !no_ai && is_custom_travel_type(ty);
 
     if action_len == 0 && !needs_push && !custom_travel && !has_spear_charge && !is_vindicator {
         if !no_ai {
             travel_and_post_parallel(slot, e, cached, shared.snapshots, out);
-        } else if needs_server_post_travel(ty) || is_water_sensitive_type(ty) {
+        } else if needs_post_or_water {
             out.effects
                 .push_post_hook(PostEntityHook::MobPostTravel { eid });
         }
@@ -2413,14 +2525,14 @@ fn finish_or_defer_travel(
     }
 }
 
-#[inline]
-fn is_water_sensitive_type(ty: &str) -> bool {
+#[inline(always)]
+fn is_water_sensitive_variant(variant: &MobVariant) -> bool {
     matches!(
-        ty,
-        "minecraft:enderman"
-            | "minecraft:blaze"
-            | "minecraft:strider"
-            | "minecraft:snow_golem"
+        variant,
+        MobVariant::Enderman { .. }
+            | MobVariant::Blaze { .. }
+            | MobVariant::Strider { .. }
+            | MobVariant::SnowGolem { .. }
     )
 }
 
@@ -2440,9 +2552,7 @@ fn evaluate_despawn_parallel(
         };
         let is_wither = matches!(mob.variant, MobVariant::Wither { .. });
         let peaceful_purge = snap.difficulty_damage == damage::Difficulty::Peaceful
-            && !mc_data::entity::EntityType::from_name(mob.type_name())
-                .map(|t| t.record().allowed_in_peaceful)
-                .unwrap_or(true);
+            && (entity_type_flags(mob.type_id()) & ETF_ALLOWED_IN_PEACEFUL) == 0;
         let (_w, h) = mob.dims();
         let feet_y = e.pos.y - h as f64 / 2.0;
         let nearest = player_grid.nearest_dist_sqr(e.pos.x, feet_y, e.pos.z);
@@ -2535,7 +2645,7 @@ fn tick_mob_inactive_parallel(
         };
         mob.no_action_time += 1;
         let ageable = mob.is_ageable();
-        let villager = mob.type_name() == "minecraft:villager";
+        let villager = matches!(mob.variant, MobVariant::Villager { .. });
         let no_ai = mob.no_ai;
         // `AgeableMob.inactiveTick`
         let mut became_adult = false;
@@ -3210,7 +3320,9 @@ fn entity_base_tick_parallel(
                         });
                     }
                     "minecraft:pitcher_crop" => {
-                        if kind.type_name() == "minecraft:ravager" && snap.mob_griefing {
+                        if matches!(&e.data, EntData::Mob(m) if matches!(m.variant, MobVariant::Ravager { .. }))
+                            && snap.mob_griefing
+                        {
                             effects.push_block_destroy(level_id, bp, true, Some(eid));
                         }
                     }
@@ -3266,7 +3378,7 @@ fn entity_base_tick_parallel(
                 effects.push_block_destroy(level_id, *bp, false, None);
             }
         }
-        let can_freeze = entity_can_freeze(kind.type_name());
+        let can_freeze = entity_can_freeze_fast(e);
         e.is_in_powder_snow = true;
         if can_freeze {
             e.ticks_frozen = (e.ticks_frozen + 1).min(BASE_TICKS_REQUIRED_TO_FREEZE);
@@ -3276,8 +3388,11 @@ fn entity_base_tick_parallel(
 
     // Sweet berry bush effect
     if let Some(state0) = first_berry {
-        let ty = kind.type_name();
-        if is_living && !matches!(ty, "minecraft:fox" | "minecraft:bee") {
+        let immune_berry = matches!(
+            &e.data,
+            EntData::Mob(m) if matches!(m.variant, MobVariant::Fox { .. } | MobVariant::Bee { .. })
+        );
+        if is_living && !immune_berry {
             if let Some(mult) = mc_physics::stuck_modifiers(state0, false, true) {
                 e.fall_distance = 0.0;
                 e.stuck_speed_multiplier = mult;
@@ -3313,7 +3428,7 @@ fn entity_base_tick_parallel(
     if has_wither_rose
         && snap.difficulty_damage != damage::Difficulty::Peaceful
         && is_living
-        && kind.type_name() != "minecraft:wither"
+        && !matches!(&e.data, EntData::Mob(m) if matches!(m.variant, MobVariant::Wither { .. }))
     {
         if let Some(eff) = mc_rules::effects::MobEffect::from_name("minecraft:wither") {
             effects.push_status_effect(
@@ -3414,9 +3529,10 @@ fn entity_base_tick_parallel(
         }
     }
 
-    // Living freezing tick
-    if is_living {
-        let can_freeze = entity_can_freeze(kind.type_name());
+    // Living freezing tick (skip registry/tag check completely when ticks_frozen == 0 && !in_powder_snow,
+    // where `freezing_step` is unconditionally `(0, false)`).
+    if is_living && (e.is_in_powder_snow || e.ticks_frozen > 0) {
+        let can_freeze = entity_can_freeze_fast(e);
         let (ticks, hurt) = freezing_step(e.ticks_frozen, e.is_in_powder_snow, can_freeze, e.tick_count());
         let changed = e.ticks_frozen != ticks;
         e.ticks_frozen = ticks;
@@ -3539,9 +3655,7 @@ fn tick_mob_effects_parallel(
         if mob.living.effects.is_empty() {
             return None;
         }
-        let inverted = mc_data::entity::EntityType::from_name(mob.type_name())
-            .map(effects::is_inverted_heal_and_harm)
-            .unwrap_or(false);
+        let inverted = (entity_type_flags(mob.type_id()) & ETF_INVERTED_HEAL_HARM) != 0;
         let ids: Vec<u16> = mob.living.effects.keys().copied().collect();
         (ids, inverted)
     };
@@ -3824,7 +3938,7 @@ fn sun_burn_parallel(
     }
     let h = match &e.data {
         EntData::Mob(mob) => {
-            if !BURN_IN_DAYLIGHT.contains(&mob.type_name())
+            if !burns_in_daylight_variant(&mob.variant)
                 || mob.living.dead
                 || mob.living.health <= 0.0
             {
@@ -4297,69 +4411,68 @@ fn run_mob_ai_step_parallel(
     std::mem::swap(state, &mut mob.ai.state);
     e.no_gravity = no_gravity_now;
 
-    let ty = mob.type_name();
-    match ty {
-        "minecraft:zombified_piglin" => zombie::custom_server_ai_step(
+    let is_vindicator = matches!(mob.variant, MobVariant::Vindicator { .. });
+    match mob.variant {
+        MobVariant::ZombifiedPiglin { .. } => zombie::custom_server_ai_step(
             mob,
             &mut ws.tmp_actions,
             snap.game_time,
             &mut ai_rng,
         ),
-        "minecraft:cow"
-        | "minecraft:mooshroom"
-        | "minecraft:pig"
-        | "minecraft:sheep"
-        | "minecraft:chicken"
-        | "minecraft:rabbit" => farm::custom_server_ai_step(
+        MobVariant::Cow { .. }
+        | MobVariant::Mooshroom { .. }
+        | MobVariant::Pig { .. }
+        | MobVariant::Sheep { .. }
+        | MobVariant::Chicken { .. }
+        | MobVariant::Rabbit { .. } => farm::custom_server_ai_step(
             mob,
             &mut ws.tmp_actions,
             snap.game_time,
             &mut ai_rng,
             difficulty_effective,
         ),
-        "minecraft:wolf"
-        | "minecraft:cat"
-        | "minecraft:ocelot"
-        | "minecraft:fox"
-        | "minecraft:parrot" => pets::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng),
-        "minecraft:bat"
-        | "minecraft:axolotl"
-        | "minecraft:armadillo"
-        | "minecraft:turtle"
-        | "minecraft:polar_bear"
-        | "minecraft:panda" => misc::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng),
-        "minecraft:squid"
-        | "minecraft:glow_squid"
-        | "minecraft:dolphin"
-        | "minecraft:cod"
-        | "minecraft:salmon"
-        | "minecraft:tropical_fish"
-        | "minecraft:pufferfish" => {
+        MobVariant::Wolf { .. }
+        | MobVariant::Cat { .. }
+        | MobVariant::Ocelot { .. }
+        | MobVariant::Fox { .. }
+        | MobVariant::Parrot { .. } => pets::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng),
+        MobVariant::Bat { .. }
+        | MobVariant::Axolotl { .. }
+        | MobVariant::Armadillo { .. }
+        | MobVariant::Turtle { .. }
+        | MobVariant::PolarBear { .. }
+        | MobVariant::Panda { .. } => misc::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng),
+        MobVariant::Squid { .. }
+        | MobVariant::GlowSquid { .. }
+        | MobVariant::Dolphin { .. }
+        | MobVariant::Cod { .. }
+        | MobVariant::Salmon { .. }
+        | MobVariant::TropicalFish { .. }
+        | MobVariant::Pufferfish { .. } => {
             water::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng)
         }
-        "minecraft:blaze" => nether::custom_server_ai_step(mob, &mut e.vel, &mut ai_rng),
-        "minecraft:piglin" | "minecraft:piglin_brute" => piglin::custom_server_ai_step(
+        MobVariant::Blaze { .. } => nether::custom_server_ai_step(mob, &mut e.vel, &mut ai_rng),
+        MobVariant::Piglin { .. } | MobVariant::PiglinBrute { .. } => piglin::custom_server_ai_step(
             mob,
             &mut ws.tmp_actions,
             snap.piglins_zombify,
             snap.game_time,
             &mut ai_rng,
         ),
-        "minecraft:hoglin" | "minecraft:zoglin" => hoglin::custom_server_ai_step(
+        MobVariant::Hoglin { .. } | MobVariant::Zoglin { .. } => hoglin::custom_server_ai_step(
             mob,
             &mut ws.tmp_actions,
             snap.piglins_zombify,
             snap.game_time,
             &mut ai_rng,
         ),
-        "minecraft:evoker" | "minecraft:illusioner" => illager::custom_server_ai_step(mob),
-        "minecraft:iron_golem" => golem::custom_server_ai_step(mob),
-        "minecraft:sulfur_cube" => sulfur_cube::custom_server_ai_step(mob),
+        MobVariant::Evoker { .. } | MobVariant::Illusioner { .. } => illager::custom_server_ai_step(mob),
+        MobVariant::IronGolem { .. } => golem::custom_server_ai_step(mob),
+        MobVariant::SulfurCube { .. } => sulfur_cube::custom_server_ai_step(mob),
         _ => {}
     }
 
     let has_spear = mob.ai.state.is_using_item;
-    let is_vindicator = ty == "minecraft:vindicator";
     let action_start = out.actions.len() as u32;
     let action_len = ws.tmp_actions.len() as u32;
     if action_len > 0 {
@@ -4580,7 +4693,12 @@ fn travel_and_post_parallel(
             {
                 p += 0.1 * (inst.amplifier as f32 + 1.0);
             }
-            let cube_kind = cubemob::CubeKind::of(mob.type_name());
+            let cube_kind = match mob.variant {
+                MobVariant::Slime { .. } => Some(cubemob::CubeKind::Slime),
+                MobVariant::MagmaCube { .. } => Some(cubemob::CubeKind::MagmaCube),
+                MobVariant::SulfurCube { .. } => Some(cubemob::CubeKind::SulfurCube),
+                _ => None,
+            };
             let cube_size = mob.ai.state.slime_size;
             if let Some(kind) = cube_kind {
                 p += kind.jump_power_bonus(cube_size);
@@ -4636,7 +4754,7 @@ fn travel_and_post_parallel(
     } else {
         1.0
     };
-    let lava_standable = matches!(&e.data, EntData::Mob(m) if m.type_name() == "minecraft:strider");
+    let lava_standable = matches!(&e.data, EntData::Mob(m) if matches!(m.variant, MobVariant::Strider { .. }));
     let fluid_travel = in_water || (in_lava && !lava_standable);
     let water_travel = fluid_travel && in_water;
     let lava_travel = fluid_travel && !in_water;
@@ -4875,32 +4993,29 @@ fn travel_and_post_parallel(
     let emit_effect_pos = mc_physics::fluid::on_pos(emit_feet, 0.2);
     let emit_effect = cached.block_state(emit_effect_pos);
     let (emit_sounds, emit_flapping) = match &e.data {
-        EntData::Mob(m) => {
-            let ty = m.type_name();
-            (
-                !matches!(
-                    ty,
-                    "minecraft:squid"
-                        | "minecraft:glow_squid"
-                        | "minecraft:bat"
-                        | "minecraft:breeze"
-                        | "minecraft:endermite"
-                        | "minecraft:silverfish"
-                        | "minecraft:guardian"
-                        | "minecraft:elder_guardian"
+        EntData::Mob(m) => (
+            !matches!(
+                m.variant,
+                MobVariant::Squid { .. }
+                    | MobVariant::GlowSquid { .. }
+                    | MobVariant::Bat { .. }
+                    | MobVariant::Breeze { .. }
+                    | MobVariant::Endermite { .. }
+                    | MobVariant::Silverfish
+                    | MobVariant::Guardian { .. }
+                    | MobVariant::ElderGuardian { .. }
+            ),
+            !r.on_ground
+                && matches!(
+                    m.variant,
+                    MobVariant::Bat { .. }
+                        | MobVariant::Allay { .. }
+                        | MobVariant::Bee { .. }
+                        | MobVariant::Parrot { .. }
+                        | MobVariant::Phantom { .. }
+                        | MobVariant::Vex { .. }
                 ),
-                !r.on_ground
-                    && matches!(
-                        ty,
-                        "minecraft:bat"
-                            | "minecraft:allay"
-                            | "minecraft:bee"
-                            | "minecraft:parrot"
-                            | "minecraft:phantom"
-                            | "minecraft:vex"
-                    ),
-            )
-        }
+        ),
         _ => (false, false),
     };
 
@@ -4971,8 +5086,7 @@ fn travel_and_post_parallel(
     let new_pos = e.pos;
     let is_in_powder_snow = e.is_in_powder_snow;
     if let EntData::Mob(mob) = &mut e.data {
-        let ty = mob.type_name();
-        if is_water_sensitive_type(ty) {
+        if is_water_sensitive_variant(&mob.variant) {
             let (w, h) = mob.dims();
             let f = Vec3::new(new_pos.x, new_pos.y - h as f64 / 2.0, new_pos.z);
             let wet = sample_mob_fluids(cached, f, w).0
@@ -4986,20 +5100,15 @@ fn travel_and_post_parallel(
                     .push_damage(level_id, eid, "minecraft:drown", None, 1.0, None);
             }
         }
-        match ty {
-            "minecraft:spider" | "minecraft:cave_spider" => {
+        match &mut mob.variant {
+            MobVariant::Spider { climbing: c } | MobVariant::CaveSpider { climbing: c } => {
                 let climbing = mob.horizontal_collision;
-                match &mut mob.variant {
-                    MobVariant::Spider { climbing: c } | MobVariant::CaveSpider { climbing: c } => {
-                        if *c != climbing {
-                            *c = climbing;
-                            spider_meta_climbing = Some(climbing);
-                        }
-                    }
-                    _ => {}
+                if *c != climbing {
+                    *c = climbing;
+                    spider_meta_climbing = Some(climbing);
                 }
             }
-            "minecraft:skeleton" => {
+            MobVariant::Skeleton => {
                 if is_in_powder_snow || mob.converting {
                     need_server_post = true;
                 } else {
@@ -5008,7 +5117,7 @@ fn travel_and_post_parallel(
                     mob.conversion_time = -1;
                 }
             }
-            "minecraft:zombie" | "minecraft:husk" => {
+            MobVariant::Zombie { .. } | MobVariant::Husk { .. } => {
                 let (w, h) = mob.dims();
                 let f = Vec3::new(new_pos.x, new_pos.y - h as f64 / 2.0, new_pos.z);
                 let eye = Vec3::new(f.x, f.y + mob.eye_height() as f64, f.z);
@@ -5037,7 +5146,7 @@ fn travel_and_post_parallel(
                     }
                 }
             }
-            _ if needs_server_post_travel(ty) => {
+            v if needs_server_post_travel_variant(v) => {
                 need_server_post = true;
             }
             _ => {}
@@ -5765,9 +5874,7 @@ fn resume_deferred_entity(
                     if rem.is_empty() {
                         None
                     } else {
-                        let inv = mc_data::entity::EntityType::from_name(mob.type_name())
-                            .map(effects::is_inverted_heal_and_harm)
-                            .unwrap_or(false);
+                        let inv = (entity_type_flags(mob.type_id()) & ETF_INVERTED_HEAL_HARM) != 0;
                         Some((rem, inv))
                     }
                 }

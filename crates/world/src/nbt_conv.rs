@@ -419,7 +419,7 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
                 );
             }
             if let Some(i) = content_idx {
-                chunk.sections[i] = Some(std::sync::Arc::new(Section::new(states, biomes)));
+                chunk.set_section(i, Some(std::sync::Arc::new(Section::new(states, biomes))));
             }
         }
     }
@@ -1687,7 +1687,7 @@ fn stream_section_element(
         );
     }
     if let Some(i) = content_idx {
-        chunk.sections[i] = Some(std::sync::Arc::new(Section::new(states, biomes)));
+        chunk.set_section(i, Some(std::sync::Arc::new(Section::new(states, biomes))));
     }
     Ok(())
 }

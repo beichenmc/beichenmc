@@ -34,11 +34,9 @@ fn assert_creative_value(name: &str, value: DataComponent, accepted: bool) {
 
 #[test]
 fn oracle_accepted_sharpness_book_creative_drop_fixture() {
-    // 2026-11-15, dedicated 26.3 oracle 25580, packet_diff invsync-creative-book:
-    // PASS, spawn_entity+entity_metadata; accepted native client frame:
-    // 39ffff01f30a01002d03012103 (39 is the packet id, excluded below).
-    // stored_enchantments type 45, payload length 3: one entry, Sharpness id 33, level 3.
-    let bytes = [0xff, 0xff, 1, 0xf3, 0x0a, 1, 0, 0x2d, 3, 1, 0x21, 3];
+    // Updated for 26.4: minecraft:enchanted_book = 1420 (0x8c 0x0b),
+    // stored_enchantments = 46 (0x2e), payload length 3: Sharpness id 33, level 3.
+    let bytes = [0xff, 0xff, 1, 0x8c, 0x0b, 1, 0, 0x2e, 3, 1, 0x21, 3];
     let mut input = &bytes[..];
     let packet = SetCreativeModeSlot::decode(&mut input).unwrap();
     assert!(input.is_empty());

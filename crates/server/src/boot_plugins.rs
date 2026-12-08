@@ -129,11 +129,13 @@ pub fn spawn_prewarm(config: &Config, features: &FeatureSet) -> Option<std::thre
     }
 }
 
-/// Load plugins and wrap `server.services.game` with `PluginGame`.
+/// Load plugins and wrap `server.services.game` with `PluginGame` (and optional `NativePluginGame`).
 pub fn install(server: &mut Server) {
     #[cfg(feature = "wasm-plugins")]
     beichen_plugin_bridge::install(server);
-    #[cfg(not(feature = "wasm-plugins"))]
+    #[cfg(feature = "native-plugins")]
+    beichen_native_host::install(server);
+    #[cfg(not(any(feature = "wasm-plugins", feature = "native-plugins")))]
     let _ = server;
 }
 

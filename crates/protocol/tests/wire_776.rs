@@ -90,7 +90,7 @@ fn login_play_carries_online_mode_false() {
     // The capture's id byte is the 26.2 one; the constant is 26.3's.
     let mut r = &frame[..];
     assert_eq!(VarInt::decode(&mut r).expect("packet id").0, 49, "fixture id");
-    assert_eq!(Login::ID, 50, "26.3 shifted play login from 49 to 50");
+    assert_eq!(Login::ID, 51, "26.4 shifted play login to 51");
 
     // Rebuild the captured login under the 26.3 layout: the capture says
     // playerId 23, maxPlayers 100, onlineMode false, enforcesSecureChat false,
@@ -112,10 +112,8 @@ fn login_play_carries_online_mode_false() {
         common: CommonPlayerSpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".parse().unwrap(),
-            seed: 0,
             game_type: GameType(0),
             previous_game_type: None,
-            is_debug: false,
             is_flat: false,
             last_death_location: None,
             portal_cooldown: 0,
@@ -143,14 +141,17 @@ fn login_play_carries_online_mode_false() {
 fn login_finished_carries_the_server_session_id() {
     let frame = bytes(LOGIN_FINISHED);
     // `login_finished` shares its id across versions (login/clientbound 2).
-    let body = payload_with_captured_id(&frame, 2);
+    // 26.4 appends the 1-byte `options` bitmask (e.g. `0x00` = no options).
+    let mut body = payload_with_captured_id(&frame, 2).to_vec();
+    body.push(0x00);
     assert_eq!(LoginFinished::ID, 2);
-    let finished = decode_all(body, |r| LoginFinished::decode(r));
+    let finished = decode_all(&body, |r| LoginFinished::decode(r));
     assert_eq!(finished.profile.name, "CapBot");
     assert_eq!(
         finished.session_id,
         Uuid::parse_str("c03d3581-06a6-4a01-b34c-aacf35124099").expect("uuid")
     );
+    assert_eq!(finished.options, 0x00);
     assert_eq!(encoded(&finished), body);
 }
 
@@ -159,9 +160,9 @@ fn update_attributes_round_trips_every_capture() {
     let captured = lines(UPDATE_ATTRIBUTES);
     assert_eq!(captured.len(), 8);
     for frame in captured {
-        // captured id 131 (26.2); 26.3 adds three play packets, so 134.
+        // captured id 131 (26.2); 26.3 shifted to 134, 26.4 adds `add_entity_motion` -> 135.
         let body = payload_with_captured_id(&frame, 131);
-        assert_eq!(UpdateAttributes::ID, 134, "26.3 shifted update_attributes from 131 to 134");
+        assert_eq!(UpdateAttributes::ID, 135, "26.4 shifted update_attributes to 135");
         let packet = decode_all(body, |r| UpdateAttributes::decode(r));
         assert_eq!(encoded(&packet), body);
     }
@@ -183,7 +184,7 @@ fn set_player_team_methods_round_trip_and_reset_is_no_colour() {
     let mut packets = Vec::new();
     for frame in &captured {
         let body = payload_with_captured_id(frame, 109);
-        assert_eq!(SetPlayerTeam::ID, 111, "26.3 shifted set_player_team from 109 to 111");
+        assert_eq!(SetPlayerTeam::ID, 112, "26.4 shifted set_player_team to 112");
         let packet = decode_all(body, |r| SetPlayerTeam::decode(r));
         assert_eq!(encoded(&packet), body);
         packets.push(packet);
@@ -216,7 +217,7 @@ fn set_player_team_methods_round_trip_and_reset_is_no_colour() {
 fn container_set_slot_lore_stack_is_diamond_sword_964() {
     let frame = bytes(CONTAINER_SET_SLOT);
     let body = payload_with_captured_id(&frame, 20);
-    assert_eq!(ContainerSetSlot::ID, 20, "container_set_slot keeps id 20");
+    assert_eq!(ContainerSetSlot::ID, 21, "26.4 shifted container_set_slot from 20 to 21");
     let packet = decode_all(body, |r| ContainerSetSlot::decode(r));
     assert_eq!((packet.container_id, packet.state_id, packet.slot), (0, 2, 36));
     let Slot(Some(stack)) = &packet.stack else { panic!("stack empty") };

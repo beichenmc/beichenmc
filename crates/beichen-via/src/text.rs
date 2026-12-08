@@ -207,13 +207,17 @@ fn rewrite_tag_versioned(tag: &mut Tag, src: ProtocolVersion, dst: ProtocolVersi
 
             // 1.21.9+ `object` text components (`atlas`/`sprite` & `player` head) do not exist in <=1.21.8.
             if dst < ProtocolVersion::V1_21_9
-                && (c.contains_key("object")
+                && (c.get_str("type") == Some("object")
+                    || c.contains_key("object")
                     || c.contains_key("sprite")
                     || c.contains_key("atlas")
                     || (c.contains_key("player")
                         && !c.contains_key("text")
                         && !c.contains_key("translate")))
             {
+                if c.get_str("type") == Some("object") {
+                    c.remove("type");
+                }
                 c.remove("object");
                 c.remove("atlas");
                 c.remove("sprite");
@@ -342,6 +346,7 @@ fn sanitize_show_item_fields(item: &mut Compound, src: ProtocolVersion, dst: Pro
         let crosses_component_era = dst < ProtocolVersion::V1_20_5
             || (src >= ProtocolVersion::V1_21_5 && dst < ProtocolVersion::V1_21_5)
             || (src >= ProtocolVersion::V1_21_9 && dst < ProtocolVersion::V1_21_9)
+            || (src >= ProtocolVersion::V1_21_11 && dst < ProtocolVersion::V1_21_11)
             || (src >= ProtocolVersion::V26_1 && dst < ProtocolVersion::V26_1)
             || (src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3);
         if crosses_component_era {

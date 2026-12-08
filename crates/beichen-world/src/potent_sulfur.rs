@@ -272,7 +272,7 @@ pub fn valid_block_state(server: &mut impl crate::access::ShapeContext, state: B
 /// (`PotentSulfurBlock`).
 fn is_water_source_cell(state: BlockState) -> bool {
     let phys = state.physics();
-    phys.fluid_source && matches!(phys.fluid_type, 1 | 2)
+    phys.fluid_source && phys.fluid_type == crate::fluid::FluidKind::WATER.id()
 }
 
 /// `PotentSulfurBlock.isSourceIfFluid` (`PotentSulfurBlock`):

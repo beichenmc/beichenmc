@@ -1,4 +1,4 @@
-//! Synched-entity-data accessor and serializer wire IDs (Minecraft 26.3, protocol 777).
+//! Synched-entity-data accessor and serializer wire IDs (Minecraft 26.4, protocol 778).
 #![allow(non_snake_case, missing_docs)]
 
 #[allow(non_snake_case)]
@@ -333,6 +333,9 @@ pub const DATA_VARIANT_ID: u8 = 18;
 pub const DATA_TONGUE_TARGET_ID: u8 = 19;
 }
 #[allow(non_snake_case)]
+pub mod Frostbite {
+}
+#[allow(non_snake_case)]
 pub mod Ghast {
 pub const DATA_IS_CHARGING: u8 = 16;
 }
@@ -376,6 +379,9 @@ pub const DATA_ID_TYPE_VARIANT: u8 = 19;
 }
 #[allow(non_snake_case)]
 pub mod Husk {
+}
+#[allow(non_snake_case)]
+pub mod IceBall {
 }
 #[allow(non_snake_case)]
 pub mod Illusioner {
@@ -576,6 +582,9 @@ pub mod Raider {
 pub const IS_CELEBRATING: u8 = 16;
 }
 #[allow(non_snake_case)]
+pub mod RangedZombie {
+}
+#[allow(non_snake_case)]
 pub mod Ravager {
 }
 #[allow(non_snake_case)]
@@ -669,6 +678,9 @@ pub const DATA_LINE_WIDTH_ID: u8 = 24;
 pub const DATA_BACKGROUND_COLOR_ID: u8 = 25;
 pub const DATA_TEXT_OPACITY_ID: u8 = 26;
 pub const DATA_STYLE_FLAGS_ID: u8 = 27;
+}
+#[allow(non_snake_case)]
+pub mod ThrowableBallProjectile {
 }
 #[allow(non_snake_case)]
 pub mod ThrowableItemProjectile {
@@ -775,6 +787,7 @@ pub mod Zombie {
 pub const DATA_BABY_ID: u8 = 16;
 pub const DATA_SPECIAL_TYPE_ID: u8 = 17;
 pub const DATA_DROWNED_CONVERSION_ID: u8 = 18;
+pub const DATA_FROSTBITE_CONVERSION_ID: u8 = 19;
 }
 #[allow(non_snake_case)]
 pub mod ZombieHorse {
@@ -785,9 +798,9 @@ pub const DATA_VARIANT_ID: u8 = 21;
 }
 #[allow(non_snake_case)]
 pub mod ZombieVillager {
-pub const DATA_CONVERTING_ID: u8 = 19;
-pub const DATA_VILLAGER_DATA: u8 = 20;
-pub const DATA_VILLAGER_DATA_FINALIZED: u8 = 21;
+pub const DATA_CONVERTING_ID: u8 = 20;
+pub const DATA_VILLAGER_DATA: u8 = 21;
+pub const DATA_VILLAGER_DATA_FINALIZED: u8 = 22;
 }
 #[allow(non_snake_case)]
 pub mod ZombifiedPiglin {

@@ -352,6 +352,7 @@ pub fn open_trade_menu(server: &mut beichen_state::ServerState, player_id: i32, 
         Some(_) => mc_protocol::text::Text::translatable("entity.minecraft.villager"),
         None => mc_protocol::text::Text::literal("Villager"),
     };
+    beichen_gameplay_world::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {

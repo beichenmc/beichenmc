@@ -67,7 +67,7 @@ fn generated(dir: &str) -> PathBuf {
     if primary.exists() {
         primary
     } else {
-        root.join(".vanilla-cache/26.3/generated/data/minecraft").join(dir)
+        root.join(format!(".vanilla-cache/{}/generated/data/minecraft", mc_data::GAME_VERSION)).join(dir)
     }
 }
 

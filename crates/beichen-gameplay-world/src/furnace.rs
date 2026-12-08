@@ -290,6 +290,7 @@ pub fn open_furnace_menu(server: &mut beichen_state::ServerState, player_id: i32
     let mut menu = beichen_menu::menus::furnace_menu(pos, kind, id);
     fill_menu(&mut menu, &server.level(lid).world, pos);
     menu.bind_block_entities(&server.level(lid).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {

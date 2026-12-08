@@ -95,7 +95,7 @@ pub fn placement_state<A: crate::access::ShapeContext>(
             let me = block.default_state();
             let cell = crate::blocks::at(access, pos);
             let phys = cell.physics();
-            if phys.fluid_source && matches!(phys.fluid_type, 1 | 2) {
+            if phys.fluid_source && phys.fluid_type == crate::fluid::FluidKind::WATER.id() {
                 crate::blocks::set(me, "waterlogged", "true")
             } else {
                 me

@@ -555,11 +555,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = [
             root.join(".vanilla/generated/data/minecraft/recipe/brewing"),
-            root.join(".vanilla-cache/26.3/generated/data/minecraft/recipe/brewing"),
+            root.join(".vanilla-cache").join(mc_data::GAME_VERSION).join("generated/data/minecraft/recipe/brewing"),
         ]
         .into_iter()
         .find(|p| p.is_dir())
-        .expect("vanilla 26.3 brewing corpus missing (run `cargo run -p beichen-vanilla-extract -- extract --accept-eula`)");
+        .expect("vanilla brewing corpus missing (run `cargo run -p beichen-vanilla-extract -- extract --accept-eula`)");
         let pb = PotionBrewing::bootstrap();
         let mut corpus: Vec<BrewingRecipe> = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read brewing corpus dir") {

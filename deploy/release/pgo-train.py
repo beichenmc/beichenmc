@@ -15,6 +15,8 @@ distinct from measurement seed 332303982), exercising BOTH:
 Clean `/stop` flushes LLVM `.profraw` files to `--prof-dir`.
 """
 import argparse
+import hashlib
+import math
 import os
 import re
 import shutil
@@ -23,8 +25,273 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 from pathlib import Path
+
+
+# Minecraft 26.4 protocol constants (verified against crates/data/src/{lib,packets}.rs).
+MC_PROTOCOL_VERSION = 778
+# Login
+S2C_LOGIN_DISCONNECT = 0
+S2C_LOGIN_FINISHED = 2
+S2C_LOGIN_COMPRESSION = 3
+C2S_LOGIN_HELLO = 0
+C2S_LOGIN_ACK = 3
+# Configuration
+S2C_CFG_FINISH = 3
+S2C_CFG_KEEP_ALIVE = 4
+S2C_CFG_SELECT_KNOWN_PACKS = 15
+C2S_CFG_CLIENT_INFO = 0
+C2S_CFG_FINISH = 3
+C2S_CFG_KEEP_ALIVE = 4
+C2S_CFG_SELECT_KNOWN_PACKS = 7
+# Play
+S2C_PLAY_CHUNK_BATCH_FINISHED = 12
+S2C_PLAY_DISCONNECT = 33
+S2C_PLAY_GAME_EVENT = 40
+S2C_PLAY_KEEP_ALIVE = 46
+S2C_PLAY_PLAYER_POSITION = 74
+C2S_PLAY_ACCEPT_TELEPORT = 0
+C2S_PLAY_CHUNK_BATCH_RECEIVED = 11
+C2S_PLAY_CLIENT_TICK_END = 13
+C2S_PLAY_KEEP_ALIVE = 28
+C2S_PLAY_MOVE_POS_ROT = 31
+C2S_PLAY_PLAYER_LOADED = 44
+
+
+def _enc_varint(val: int) -> bytes:
+    val &= 0xFFFFFFFF
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _dec_varint(buf: bytes, off: int = 0):
+    res = 0
+    shift = 0
+    while True:
+        b = buf[off]
+        off += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            if res & 0x80000000:
+                res -= 0x100000000
+            return res, off
+        shift += 7
+        if shift >= 35:
+            raise ValueError("VarInt too long")
+
+
+def _enc_str(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return _enc_varint(len(raw)) + raw
+
+
+def _offline_uuid(name: str) -> bytes:
+    raw = bytearray(hashlib.md5(f"OfflinePlayer:{name}".encode("utf-8")).digest())
+    raw[6] = (raw[6] & 0x0F) | 0x30
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return bytes(raw)
+
+
+class LoopbackPlayBot:
+    """Minimal pure-Python Java 26.4 TCP client for PGO training of beichen-net,
+    zlib packet framing, chunk batch streaming, entity sync, and movement ticks."""
+
+    def __init__(self, host: str, port: int, name: str, idx: int):
+        self.host = host
+        self.port = port
+        self.name = name
+        self.idx = idx
+        self.threshold = -1
+        self.joined = False
+        self.rx_packets = 0
+        self.rx_bytes = 0
+        self.tx_moves = 0
+        self.err = None
+
+    def _recv_exact(self, sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_varint_sock(self, sock: socket.socket) -> int:
+        res = 0
+        shift = 0
+        while True:
+            b = self._recv_exact(sock, 1)[0]
+            res |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return res
+            shift += 7
+            if shift >= 35:
+                raise ValueError("VarInt too long")
+
+    def _send_packet(self, sock: socket.socket, pkt_id: int, payload: bytes = b"") -> None:
+        raw = _enc_varint(pkt_id) + payload
+        if self.threshold >= 0:
+            if len(raw) >= self.threshold:
+                comp = zlib.compress(raw, level=1)
+                frame = _enc_varint(len(raw)) + comp
+            else:
+                frame = b"\x00" + raw
+        else:
+            frame = raw
+        sock.sendall(_enc_varint(len(frame)) + frame)
+
+    def _recv_packet(self, sock: socket.socket, poll_timeout: float = None):
+        if poll_timeout is not None:
+            sock.settimeout(poll_timeout)
+        first = self._recv_exact(sock, 1)[0]
+        if poll_timeout is not None:
+            sock.settimeout(5.0)
+        res = first & 0x7F
+        shift = 7
+        b = first
+        while b & 0x80:
+            if shift >= 35:
+                raise ValueError("VarInt too long")
+            b = self._recv_exact(sock, 1)[0]
+            res |= (b & 0x7F) << shift
+            shift += 7
+        frame_len = res
+        frame = self._recv_exact(sock, frame_len)
+        self.rx_bytes += frame_len
+        if self.threshold >= 0:
+            uncomp_len, off = _dec_varint(frame, 0)
+            body = frame[off:] if uncomp_len == 0 else zlib.decompress(frame[off:])
+        else:
+            body = frame
+        pkt_id, off = _dec_varint(body, 0)
+        self.rx_packets += 1
+        return pkt_id, body[off:]
+
+    def run(self, stop_evt: threading.Event) -> None:
+        sock = None
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=10.0)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(5.0)
+
+            # 1. Handshake (Intention = 2 Login) + Login Hello
+            hs = (
+                _enc_varint(MC_PROTOCOL_VERSION)
+                + _enc_str(self.host)
+                + struct.pack(">H", self.port)
+                + _enc_varint(2)
+            )
+            self._send_packet(sock, 0, hs)
+            self._send_packet(sock, C2S_LOGIN_HELLO, _enc_str(self.name) + _offline_uuid(self.name))
+
+            # 2. Login loop (26.4 defers compression activation until LoginFinished/LoginAck)
+            pending_threshold = -1
+            while not stop_evt.is_set():
+                pid, data = self._recv_packet(sock)
+                if pid == S2C_LOGIN_COMPRESSION:
+                    pending_threshold, _ = _dec_varint(data, 0)
+                elif pid == S2C_LOGIN_FINISHED:
+                    self._send_packet(sock, C2S_LOGIN_ACK)
+                    if pending_threshold >= 0 and data and (data[-1] & 2):
+                        self.threshold = pending_threshold
+                    break
+                elif pid == S2C_LOGIN_DISCONNECT:
+                    self.err = "login_disconnect"
+                    return
+
+            # 3. Configuration phase
+            client_info = (
+                _enc_str("en_us")
+                + struct.pack(">b", 6)        # view_distance = 6
+                + _enc_varint(0)              # chat_visibility = FULL
+                + struct.pack(">BB", 1, 0x7F) # chat_colors=true, skin parts
+                + _enc_varint(1)              # main_hand = RIGHT
+                + struct.pack(">BB", 0, 1)    # text_filtering=false, allows_listing=true
+                + _enc_varint(0)              # particle_status = ALL
+            )
+            self._send_packet(sock, C2S_CFG_CLIENT_INFO, client_info)
+
+            while not stop_evt.is_set():
+                pid, data = self._recv_packet(sock)
+                if pid == S2C_CFG_SELECT_KNOWN_PACKS:
+                    self._send_packet(sock, C2S_CFG_SELECT_KNOWN_PACKS, data)
+                elif pid == S2C_CFG_KEEP_ALIVE:
+                    self._send_packet(sock, C2S_CFG_KEEP_ALIVE, data)
+                elif pid == S2C_CFG_FINISH:
+                    self._send_packet(sock, C2S_CFG_FINISH)
+                    break
+
+            # 4. Play phase: drain incoming chunks/entity updates & walk in a small circle
+            self.joined = True
+            pos = None
+            loaded_sent = False
+            next_move = time.monotonic() + 0.25
+            tick_i = 0
+
+            while not stop_evt.is_set():
+                try:
+                    pid, data = self._recv_packet(sock, poll_timeout=0.05)
+                    if pid == S2C_PLAY_KEEP_ALIVE:
+                        self._send_packet(sock, C2S_PLAY_KEEP_ALIVE, data)
+                    elif pid == S2C_PLAY_CHUNK_BATCH_FINISHED:
+                        self._send_packet(sock, C2S_PLAY_CHUNK_BATCH_RECEIVED, struct.pack(">f", 25.0))
+                    elif pid == S2C_PLAY_PLAYER_POSITION:
+                        tp_id, off = _dec_varint(data, 0)
+                        x, y, z, y_rot, x_rot = 0.0, 64.0, 0.0, 0.0, 0.0
+                        if len(data) >= off + 56:
+                            x, y, z, _dx, _dy, _dz, y_rot, x_rot = struct.unpack_from(">ddddddff", data, off)
+                            pos = (x, y, z)
+                        elif len(data) >= off + 24:
+                            x, y, z = struct.unpack_from(">ddd", data, off)
+                            pos = (x, y, z)
+                        ack = _enc_varint(tp_id) + struct.pack(">dddff", x, y, z, y_rot, x_rot)
+                        self._send_packet(sock, C2S_PLAY_ACCEPT_TELEPORT, ack)
+                    elif pid == S2C_PLAY_GAME_EVENT:
+                        if data and data[0] == 13 and not loaded_sent:
+                            self._send_packet(sock, C2S_PLAY_PLAYER_LOADED)
+                            loaded_sent = True
+                    elif pid == S2C_PLAY_DISCONNECT:
+                        break
+                except socket.timeout:
+                    pass
+
+                now = time.monotonic()
+                if pos is not None and now >= next_move:
+                    if not loaded_sent:
+                        self._send_packet(sock, C2S_PLAY_PLAYER_LOADED)
+                        loaded_sent = True
+                    next_move = now + 0.05
+                    tick_i += 1
+                    angle = (tick_i * 0.15) + (self.idx * 1.57)
+                    # Gentle 0.15-block circle around spawn to trigger movement + entity-sync packets
+                    mx = pos[0] + math.cos(angle) * 0.15
+                    my = pos[1]
+                    mz = pos[2] + math.sin(angle) * 0.15
+                    yaw = (angle * 57.29578) % 360.0
+                    move_payload = struct.pack(">dddffB", mx, my, mz, yaw, 0.0, 1)
+                    self._send_packet(sock, C2S_PLAY_MOVE_POS_ROT, move_payload)
+                    self._send_packet(sock, C2S_PLAY_CLIENT_TICK_END)
+                    self.tx_moves += 1
+        except Exception as e:
+            if not stop_evt.is_set():
+                self.err = str(e)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 def pick_free_port() -> int:
@@ -87,7 +354,9 @@ def wait_for_rcon(port: int, password: str, proc: subprocess.Popen, log_path: Pa
             tail = log_path.read_text(errors="replace")[-1500:] if log_path.exists() else ""
             raise RuntimeError(f"beichenmc exited prematurely (rc={proc.returncode}):\n{tail}")
         try:
-            return RconClient("127.0.0.1", port, password, timeout=5.0)
+            client = RconClient("127.0.0.1", port, password, timeout=5.0)
+            client.sock.settimeout(30.0)
+            return client
         except Exception as e:
             last_err = e
             time.sleep(0.25)
@@ -148,6 +417,7 @@ def main() -> int:
     ap.add_argument("--nether-radius", type=int, default=192, help="Nether pregen radius in blocks")
     ap.add_argument("--end-radius", type=int, default=192, help="End pregen radius in blocks")
     ap.add_argument("--tick-seconds", type=float, default=10.0, help="Live tick workload duration in seconds")
+    ap.add_argument("--clients", type=int, default=4, help="Loopback Java 26.4 bot clients during live tick phase (0 to disable)")
     ap.add_argument("--keep-workdir", action="store_true", help="Keep temporary server directory")
     args = ap.parse_args()
 
@@ -221,7 +491,9 @@ bind = "127.0.0.1"
                 run_pregen(rcon, "minecraft:the_end", args.end_radius)
 
             # Phase 2: Live tick-loop workload (entities, AI, physics, lighting, commands, saves)
-            print(f"[pgo-train] starting live tick workload ({args.tick_seconds:.1f}s)...", flush=True)
+            # + loopback Java 26.4 bot clients exercising beichen-net, zlib framing, chunk streaming,
+            # entity sync, and player movement ticks.
+            print(f"[pgo-train] starting live tick workload ({args.tick_seconds:.1f}s, clients={args.clients})...", flush=True)
             setup_cmds = [
                 "forceload add -64 -64 64 64",
                 "time set day",
@@ -241,6 +513,16 @@ bind = "127.0.0.1"
                 except Exception as e:
                     print(f"[pgo-train] note: cmd '{c}' -> {e}", flush=True)
 
+            bot_stop = threading.Event()
+            bots = []
+            bot_threads = []
+            for i in range(max(0, args.clients)):
+                bot = LoopbackPlayBot("127.0.0.1", game_port, f"PgoBot{i}", i)
+                bots.append(bot)
+                t = threading.Thread(target=bot.run, args=(bot_stop,), daemon=True)
+                t.start()
+                bot_threads.append(t)
+
             t_end = time.monotonic() + args.tick_seconds
             step = 0
             while time.monotonic() < t_end:
@@ -253,6 +535,22 @@ bind = "127.0.0.1"
                         rcon.cmd("time add 200")
                 except Exception:
                     pass
+
+            bot_stop.set()
+            for t in bot_threads:
+                t.join(timeout=3.0)
+            if bots:
+                joined = sum(1 for b in bots if b.joined)
+                rx_pkts = sum(b.rx_packets for b in bots)
+                rx_kib = sum(b.rx_bytes for b in bots) / 1024.0
+                tx_moves = sum(b.tx_moves for b in bots)
+                errs = [b.err for b in bots if b.err]
+                print(
+                    f"[pgo-train] loopback clients: {joined}/{len(bots)} joined play, "
+                    f"rx={rx_pkts} packets ({rx_kib:.1f} KiB), tx={tx_moves} move ticks"
+                    + (f", notes={errs[:2]}" if errs else ""),
+                    flush=True,
+                )
 
             try:
                 rcon.cmd("save-all")

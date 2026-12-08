@@ -151,8 +151,20 @@ impl HostOps for Server {
     }
 
     #[inline]
+    fn add_plugin_command(&mut self, cmd: String) {
+        if !self.0.services.plugin_commands.iter().any(|c| c.eq_ignore_ascii_case(&cmd)) {
+            self.0.services.plugin_commands.push(cmd);
+        }
+    }
+
+    #[inline]
     fn set_listen_mask(&mut self, mask: EventMask) {
         Server::set_listen_mask(self, mask);
+    }
+
+    #[inline]
+    fn set_native_listen_mask(&mut self, mask: EventMask) {
+        Server::set_native_listen_mask(self, mask);
     }
 
     #[inline]
@@ -630,6 +642,13 @@ impl HostOps for Server {
         Server::cross_level_flush(self);
     }
 
+    fn ensure_chunk_loaded(&mut self, level: LevelId, pos: ChunkPos) -> bool {
+        if self.level(level).world.chunks.contains_key(&pos) {
+            return true;
+        }
+        crate::world::initial_spawn::load_chunk_for_command(self, level, pos).is_ok()
+    }
+
     fn queue_block_update(&mut self, level: LevelId, pos: BlockPos) {
         Server::queue_block_update(self, level, pos);
     }
@@ -915,12 +934,22 @@ fn convert_arg(arg: &PluginManifestArg) -> TypedArg {
     }
 }
 
+fn effective_command_player(ctx: &crate::command::CommandCtx<'_>) -> Option<i32> {
+    ctx.parsed
+        .exec
+        .as_ref()
+        .and_then(|e| e.entity)
+        .filter(|eid| ctx.server.players().players.contains_key(eid))
+        .or(ctx.player)
+}
+
 fn register_typed_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8, tree: &[TypedArg]) {
     let root = cmds.literal(name);
     cmds.mark_executable(root);
     let bare = name.to_string();
     cmds.on(root, op, move |ctx| {
-        let (handled, out) = ctx.server.game_command(ctx.player, &bare, &[]);
+        let sender = effective_command_player(ctx);
+        let (handled, out) = ctx.server.game_command(sender, &bare, &[]);
         if !handled {
             return Err(crate::command::UNKNOWN_COMMAND.to_string());
         }
@@ -949,7 +978,8 @@ fn register_typed_chain(cmds: &mut Dispatcher, root: usize, name: &str, op: u8, 
             let label = name.to_string();
             cmds.on(node, op, move |ctx| {
                 let args: Vec<String> = ctx.parsed.args.clone();
-                let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+                let sender = effective_command_player(ctx);
+                let (handled, out) = ctx.server.game_command(sender, &label, &args);
                 if !handled {
                     return Err(crate::command::UNKNOWN_COMMAND.to_string());
                 }
@@ -974,7 +1004,8 @@ fn register_merged_plugin_command(
     if !cmds.has_handler(root) {
         let bare = name.to_string();
         cmds.on(root, op, move |ctx| {
-            let (handled, out) = ctx.server.game_command(ctx.player, &bare, &[]);
+            let sender = effective_command_player(ctx);
+            let (handled, out) = ctx.server.game_command(sender, &bare, &[]);
             if !handled {
                 return Err(crate::command::UNKNOWN_COMMAND.to_string());
             }
@@ -995,7 +1026,8 @@ fn register_merged_plugin_command(
             cmds.on(node, op, move |ctx| {
                 let mut args = vec![word_bare.clone()];
                 args.extend(ctx.parsed.args.iter().cloned());
-                let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+                let sender = effective_command_player(ctx);
+                let (handled, out) = ctx.server.game_command(sender, &label, &args);
                 if !handled {
                     return Err(crate::command::UNKNOWN_COMMAND.to_string());
                 }
@@ -1023,7 +1055,8 @@ fn register_merged_plugin_command(
                 if let Some(tail) = ctx.parsed.args.first() {
                     args.extend(tail.split_whitespace().map(|t| t.to_string()));
                 }
-                let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+                let sender = effective_command_player(ctx);
+                let (handled, out) = ctx.server.game_command(sender, &label, &args);
                 if !handled {
                     return Err(crate::command::UNKNOWN_COMMAND.to_string());
                 }
@@ -1051,7 +1084,8 @@ fn register_merged_plugin_command(
             .first()
             .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
             .unwrap_or_default();
-        let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+        let sender = effective_command_player(ctx);
+        let (handled, out) = ctx.server.game_command(sender, &label, &args);
         if !handled {
             return Err(crate::command::UNKNOWN_COMMAND.to_string());
         }
@@ -1074,7 +1108,8 @@ fn register_sub_tree(cmds: &mut Dispatcher, root: usize, name: &str, op: u8, sub
                     .iter()
                     .flat_map(|a| a.split_whitespace().map(str::to_string)),
             );
-            let (handled, out) = ctx.server.game_command(ctx.player, &name, &args);
+            let sender = effective_command_player(ctx);
+            let (handled, out) = ctx.server.game_command(sender, &name, &args);
             if !handled {
                 return Err(crate::command::UNKNOWN_COMMAND.to_string());
             }
@@ -1123,7 +1158,8 @@ fn register_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8) {
     cmds.mark_executable(args);
     let bare = name.to_string();
     cmds.on(root, op, move |ctx| {
-        let (handled, out) = ctx.server.game_command(ctx.player, &bare, &[]);
+        let sender = effective_command_player(ctx);
+        let (handled, out) = ctx.server.game_command(sender, &bare, &[]);
         if !handled {
             return Err(crate::command::UNKNOWN_COMMAND.to_string());
         }
@@ -1140,7 +1176,8 @@ fn register_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8) {
             .first()
             .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
             .unwrap_or_default();
-        let (handled, out) = ctx.server.game_command(ctx.player, &label, &args);
+        let sender = effective_command_player(ctx);
+        let (handled, out) = ctx.server.game_command(sender, &label, &args);
         if !handled {
             return Err(crate::command::UNKNOWN_COMMAND.to_string());
         }

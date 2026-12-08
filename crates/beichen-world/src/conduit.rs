@@ -40,7 +40,7 @@ const VALID_BLOCKS: [&str; 4] = [
 /// a water block or a waterlogged block.
 pub fn is_water_at(state: BlockState) -> bool {
     let p = state.physics();
-    p.waterlogged || matches!(p.fluid_type, 1 | 2)
+    p.waterlogged || p.fluid_type == crate::fluid::FluidKind::WATER.id()
 }
 
 /// `ConduitBlockEntity.updateShape`: the number of valid frame

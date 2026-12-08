@@ -19,7 +19,7 @@ use mc_protocol::metadata::{EntityDataItem, EntityDataValue};
 use mc_protocol::packets::play_clientbound_world as wp;
 use mc_protocol::text::Text;
 
-pub use chunk_stream::{ChunkSender, TrackingView};
+pub use chunk_stream::{BedrockChunkSender, BedrockPublisherUpdate, ChunkSender, TrackingView};
 pub use conn::{ConnExt, KeepAliveState};
 use beichen_net::{ConnHandle, Profile};
 
@@ -582,7 +582,7 @@ pub struct Player {
     pub enchantment_seed: i32,
     /// Active mob effects — `LivingEntity.activeEffects` keyed by synced
     /// `mob_effect` id (`LivingEntity`).
-    pub effects: std::collections::BTreeMap<u16, mc_rules::effects::MobEffectInstance>,
+    pub effects: mc_rules::effects::EffectMap,
     /// `ServerPlayer.raidOmenPosition` (`ServerPlayer`, set by
     /// `BadOmenMobEffect` and consumed by `RaidOmenMobEffect`). Transient —
     /// vanilla keeps it on the `ServerPlayer` only.

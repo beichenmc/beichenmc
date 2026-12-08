@@ -848,6 +848,11 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
     //   (vanilla `PlayerList.respawn` (`PlayerList`) passes `keepAllPlayerData ? 1 : 0`,
     //    `keepAllPlayerData` = `keepInventory || !conquerEnd` — we use
     //    `keep_inventory` for the same effect).
+    // Clear the chunk sender and bind it to `target_level` BEFORE sending `Respawn`
+    // so no stale pre-respawn chunk from another dimension can be streamed after it.
+    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+        p.chunk_sender.clear_for_dimension_change(target_level.0);
+    }
     {
         let p = server.players().players.get(&eid).unwrap();
         let conn = p.conn.clone();
@@ -855,12 +860,8 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
             common: wp::CommonPlayerSpawnInfo {
                 dimension_type: server.level(target_level).dimension_type,
                 dimension: server.level(target_level).dimension.clone(),
-                // server-global: `level.dat.seed_hash` is the server seed —
-                // only the overworld level.dat carries it.
-                seed: server.client_seed_hash(),
                 game_type: wp::GameType(gamemode),
                 previous_game_type: p.previous_gamemode.map(wp::GameType),
-                is_debug: false,
                 is_flat: target_level == beichen_state::level::LevelId::OVERWORLD
                     && server.core().config.is_flat_world(),
                 // `ClientboundRespawnPacket`'s `CommonPlayerSpawnInfo` carries

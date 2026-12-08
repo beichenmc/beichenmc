@@ -162,11 +162,13 @@ pub fn translate_login_clientbound(
             let dst_strict = matches!(client_ver, ProtocolVersion::V1_20_5 | ProtocolVersion::V1_21);
             let src_has_sid = backend_ver >= ProtocolVersion::V26_2;
             let dst_has_sid = client_ver >= ProtocolVersion::V26_2;
-            if src_strict == dst_strict && src_has_sid == dst_has_sid {
+            let src_has_opts = backend_ver >= ProtocolVersion::V26_4;
+            let dst_has_opts = client_ver >= ProtocolVersion::V26_4;
+            if src_strict == dst_strict && src_has_sid == dst_has_sid && src_has_opts == dst_has_opts {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let mut r = body;
-            let mut out = Vec::with_capacity(body.len() + 16);
+            let mut out = Vec::with_capacity(body.len() + 17);
             // GameProfile: UUID + username + properties
             let uuid = read_uuid(&mut r)?;
             uuid.encode(&mut out);
@@ -187,14 +189,24 @@ pub fn translate_login_clientbound(
             } else {
                 false
             };
-            if src_has_sid && r.len() >= 16 {
-                let _sid = read_uuid(&mut r)?;
-            }
+            let sid = if src_has_sid && r.len() >= 16 {
+                Some(read_uuid(&mut r)?)
+            } else {
+                None
+            };
+            let opts = if src_has_opts && !r.is_empty() {
+                read_u8(&mut r)?
+            } else {
+                0
+            };
             if dst_strict {
                 write_bool(&mut out, strict);
             }
             if dst_has_sid {
-                Uuid::new_v4().encode(&mut out);
+                sid.unwrap_or_else(Uuid::new_v4).encode(&mut out);
+            }
+            if dst_has_opts {
+                out.push(opts);
             }
             Ok(vec![(dst_id, out)])
         }
@@ -396,7 +408,12 @@ pub fn translate_play_clientbound(
                 } else {
                     (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?)
                 };
-                (x, y, z, read_f32(&mut r)?, read_f32(&mut r)?, read_bool(&mut r)?)
+                let yaw = read_f32(&mut r)?;
+                let pitch = read_f32(&mut r)?;
+                if src >= ProtocolVersion::V26_4 {
+                    let _head_yaw = read_f32(&mut r)?;
+                }
+                (x, y, z, yaw, pitch, read_bool(&mut r)?)
             } else {
                 let x = read_f64(&mut r)?;
                 let y = read_f64(&mut r)?;
@@ -404,7 +421,12 @@ pub fn translate_play_clientbound(
                 let _dx = read_f64(&mut r)?;
                 let _dy = read_f64(&mut r)?;
                 let _dz = read_f64(&mut r)?;
-                (x, y, z, read_f32(&mut r)?, read_f32(&mut r)?, read_bool(&mut r)?)
+                let yaw = read_f32(&mut r)?;
+                let pitch = read_f32(&mut r)?;
+                if src >= ProtocolVersion::V26_4 {
+                    let _head_yaw = read_f32(&mut r)?;
+                }
+                (x, y, z, yaw, pitch, read_bool(&mut r)?)
             };
             let mut out = Vec::with_capacity(32);
             write_varint(&mut out, eid);
@@ -974,7 +996,9 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::MoveEntityPos => {
-            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3) {
+            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3)
+                && (src >= ProtocolVersion::V26_4) == (dst >= ProtocolVersion::V26_4)
+            {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
@@ -985,7 +1009,9 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::MoveEntityPosRot => {
-            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3) {
+            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3)
+                && (src >= ProtocolVersion::V26_4) == (dst >= ProtocolVersion::V26_4)
+            {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
@@ -1049,11 +1075,13 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::EntityPositionSync => {
-            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3) {
+            if (src >= ProtocolVersion::V26_3) == (dst >= ProtocolVersion::V26_3)
+                && (src >= ProtocolVersion::V26_4) == (dst >= ProtocolVersion::V26_4)
+            {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
-            let (x, y, z, dx, dy, dz, yaw, pitch, on_ground) = if src >= ProtocolVersion::V26_3 {
+            let (x, y, z, dx, dy, dz, yaw, pitch, head_yaw, on_ground) = if src >= ProtocolVersion::V26_3 {
                 let kind = read_varint(&mut r)?;
                 let (x, y, z) = if kind == 1 {
                     let n = read_count(&mut r, 4096)?;
@@ -1068,8 +1096,13 @@ pub fn translate_play_clientbound(
                 };
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
+                let head_yaw = if src >= ProtocolVersion::V26_4 {
+                    read_f32(&mut r)?
+                } else {
+                    yaw
+                };
                 let og = read_bool(&mut r)?;
-                (x, y, z, 0.0, 0.0, 0.0, yaw, pitch, og)
+                (x, y, z, 0.0, 0.0, 0.0, yaw, pitch, head_yaw, og)
             } else {
                 let x = read_f64(&mut r)?;
                 let y = read_f64(&mut r)?;
@@ -1080,7 +1113,7 @@ pub fn translate_play_clientbound(
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
                 let og = read_bool(&mut r)?;
-                (x, y, z, dx, dy, dz, yaw, pitch, og)
+                (x, y, z, dx, dy, dz, yaw, pitch, yaw, og)
             };
             write_varint(&mut out, eid);
             if dst >= ProtocolVersion::V26_3 {
@@ -1090,6 +1123,9 @@ pub fn translate_play_clientbound(
                 z.encode(&mut out);
                 yaw.encode(&mut out);
                 pitch.encode(&mut out);
+                if dst >= ProtocolVersion::V26_4 {
+                    head_yaw.encode(&mut out);
+                }
                 write_bool(&mut out, on_ground);
             } else {
                 x.encode(&mut out);
@@ -1471,26 +1507,40 @@ pub fn translate_play_clientbound(
                     radius = read_f32(&mut r)?;
                     block_count = read_i32(&mut r)?;
                 }
-                if read_bool(&mut r)? {
+                if src < ProtocolVersion::V26_4 && read_bool(&mut r)? {
                     kb = Some((read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?));
                 }
-                translate_particle(&mut r, &mut small_part_out, src, dst)?;
-                large_part_out = small_part_out.clone();
-                if dst == ProtocolVersion::V1_20_3 {
-                    let raw_s = read_varint(&mut r)?;
-                    if raw_s == 0 {
-                        copy_str(&mut r, &mut sound_out)?;
-                        let hr = read_bool(&mut r)?;
-                        write_bool(&mut sound_out, hr);
-                        if hr {
-                            copy_bytes(&mut r, &mut sound_out, 4)?;
+                let has_part = if src >= ProtocolVersion::V26_4 {
+                    read_bool(&mut r)?
+                } else {
+                    true
+                };
+                if has_part {
+                    translate_particle(&mut r, &mut small_part_out, src, dst)?;
+                    large_part_out = small_part_out.clone();
+                }
+                let has_sound = if src >= ProtocolVersion::V26_4 {
+                    read_bool(&mut r)?
+                } else {
+                    true
+                };
+                if has_sound {
+                    if dst == ProtocolVersion::V1_20_3 {
+                        let raw_s = read_varint(&mut r)?;
+                        if raw_s == 0 {
+                            copy_str(&mut r, &mut sound_out)?;
+                            let hr = read_bool(&mut r)?;
+                            write_bool(&mut sound_out, hr);
+                            if hr {
+                                copy_bytes(&mut r, &mut sound_out, 4)?;
+                            }
+                        } else {
+                            write_str(&mut sound_out, "minecraft:entity.generic.explode");
+                            write_bool(&mut sound_out, false);
                         }
                     } else {
-                        write_str(&mut sound_out, "minecraft:entity.generic.explode");
-                        write_bool(&mut sound_out, false);
+                        translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
                     }
-                } else {
-                    translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
                 }
                 if src >= ProtocolVersion::V1_21_9 {
                     let n = read_count(&mut r, 1024)?;
@@ -1501,20 +1551,24 @@ pub fn translate_play_clientbound(
                         write_varint(&mut bp_out, read_varint(&mut r)?);
                     }
                 }
-                if src >= ProtocolVersion::V26_3 {
+                if src >= ProtocolVersion::V26_4 {
+                    play_sound = has_sound;
+                } else if src >= ProtocolVersion::V26_3 {
                     play_sound = read_bool(&mut r)?;
                 }
             }
 
-            // Default explosion particle / sound when upgrading from 1.20.1..=1.20.2
-            if small_part_out.is_empty() && dst >= ProtocolVersion::V1_20_3 {
+            // Default explosion particle / sound when upgrading from 1.20.1..=1.20.2 or 26.4 optional None -> <=26.3
+            let had_part = !small_part_out.is_empty();
+            let had_sound = !sound_out.is_empty();
+            if small_part_out.is_empty() && dst >= ProtocolVersion::V1_20_3 && dst < ProtocolVersion::V26_4 {
                 let pid = maps
                     .registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:explosion")
                     .unwrap_or(0);
                 write_varint(&mut small_part_out, pid);
                 large_part_out = small_part_out.clone();
             }
-            if sound_out.is_empty() && dst >= ProtocolVersion::V1_20_3 {
+            if sound_out.is_empty() && dst >= ProtocolVersion::V1_20_3 && dst < ProtocolVersion::V26_4 {
                 if dst == ProtocolVersion::V1_20_3 {
                     write_str(&mut sound_out, "minecraft:entity.generic.explode");
                     write_bool(&mut sound_out, false);
@@ -1551,21 +1605,68 @@ pub fn translate_play_clientbound(
                     radius.encode(&mut out);
                     block_count.encode(&mut out);
                 }
-                write_bool(&mut out, kb.is_some());
-                if let Some((kx, ky, kz)) = kb {
-                    kx.encode(&mut out);
-                    ky.encode(&mut out);
-                    kz.encode(&mut out);
+                if dst < ProtocolVersion::V26_4 {
+                    write_bool(&mut out, kb.is_some());
+                    if let Some((kx, ky, kz)) = kb {
+                        kx.encode(&mut out);
+                        ky.encode(&mut out);
+                        kz.encode(&mut out);
+                    }
+                    out.extend_from_slice(&small_part_out);
+                    out.extend_from_slice(&sound_out);
+                } else {
+                    if had_part {
+                        write_bool(&mut out, true);
+                        out.extend_from_slice(&small_part_out);
+                    } else {
+                        write_bool(&mut out, false);
+                    }
+                    if play_sound && had_sound {
+                        write_bool(&mut out, true);
+                        out.extend_from_slice(&sound_out);
+                    } else {
+                        write_bool(&mut out, false);
+                    }
                 }
-                out.extend_from_slice(&small_part_out);
-                out.extend_from_slice(&sound_out);
                 if dst >= ProtocolVersion::V1_21_9 {
                     write_varint(&mut out, bp_count);
                     out.extend_from_slice(&bp_out);
                 }
-                if dst >= ProtocolVersion::V26_3 {
+                if dst >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_4 {
                     write_bool(&mut out, play_sound);
                 }
+            }
+            let mut pkts = vec![(dst_id, out)];
+            // On <=26.3 -> 26.4, forward explosion player knockback via AddEntityMotion!
+            if dst >= ProtocolVersion::V26_4
+                && let Some((kx, ky, kz)) = kb
+                && let Some(aem_id) = maps.play_s2c(dst, PlayClientbound::AddEntityMotion)
+            {
+                let mut m_out = Vec::with_capacity(16);
+                write_varint(&mut m_out, play.player_entity_id);
+                write_lp_vec3(&mut m_out, [kx, ky, kz]);
+                pkts.push((aem_id, m_out));
+            }
+            Ok(pkts)
+        }
+
+        PlayClientbound::Transfer => {
+            let src_264 = src >= ProtocolVersion::V26_4;
+            let dst_264 = dst >= ProtocolVersion::V26_4;
+            if src_264 == dst_264 {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            copy_str(&mut r, &mut out)?;
+            write_varint(&mut out, read_varint(&mut r)?);
+            if src_264 {
+                let n = read_count(&mut r, 1024)?;
+                for _ in 0..n {
+                    let _ = read_str(&mut r)?;
+                    let _ = read_str(&mut r)?;
+                }
+            }
+            if dst_264 {
+                write_varint(&mut out, 0);
             }
             Ok(vec![(dst_id, out)])
         }
@@ -2589,6 +2690,32 @@ pub fn translate_play_clientbound(
             Ok(vec![(dst_id, out)])
         }
 
+        PlayClientbound::ServerLinks => {
+            if !crate::text::needs_text_rewrite(src, dst) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            crate::config_phase::translate_server_links(&mut r, &mut out, src, dst)?;
+            Ok(vec![(dst_id, out)])
+        }
+
+        PlayClientbound::ShowDialog => {
+            let h = read_varint(&mut r)?;
+            if h == 0 {
+                write_varint(&mut out, 0);
+                if crate::text::needs_text_rewrite(src, dst) {
+                    let mut tag = read_nbt(&mut r)?;
+                    crate::config_phase::sanitize_dialog_nbt(&mut tag, src, dst, 0);
+                    try_write_nbt(&mut out, &tag)?;
+                } else {
+                    copy_nbt(&mut r, &mut out)?;
+                }
+            } else {
+                let mapped = cfg.map_dynamic("minecraft:dialog", h - 1);
+                write_varint(&mut out, mapped.saturating_add(1).max(1));
+            }
+            Ok(vec![(dst_id, out)])
+        }
+
         PlayClientbound::ResourcePackPush => {
             if !crate::text::needs_text_rewrite(src, dst) {
                 return Ok(vec![(dst_id, body.to_vec())]);
@@ -3071,29 +3198,59 @@ pub fn translate_play_serverbound(
         }
 
         PlayServerbound::PlayerAction => {
-            let src_263 = src >= ProtocolVersion::V26_3;
-            let dst_263 = dst >= ProtocolVersion::V26_3;
-            if src_263 == dst_263 {
+            let src_tier = if src >= ProtocolVersion::V26_4 {
+                2u8
+            } else if src >= ProtocolVersion::V26_3 {
+                1u8
+            } else {
+                0u8
+            };
+            let dst_tier = if dst >= ProtocolVersion::V26_4 {
+                2u8
+            } else if dst >= ProtocolVersion::V26_3 {
+                1u8
+            } else {
+                0u8
+            };
+            if src_tier == dst_tier {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let act = read_varint(&mut r)?;
-            let mapped = if src_263 {
-                // 26.3 -> <=26.2: drop 1 (CHANGE_DESTROY_DIRECTION), shift 2..=8 -> 1..=7
-                match act {
-                    0 => 0,
-                    1 => return Ok(Vec::new()),
-                    n if n >= 2 => n - 1,
-                    other => other,
-                }
-            } else {
-                // <=26.2 -> 26.3: shift 1..=7 -> 2..=8
-                match act {
+            // Normalize to 26.3 ordinals (0..=8), then encode to dst_tier:
+            //   <=26.2: 0=START, 1=ABORT, 2=STOP, 3=DROP_ALL, 4=DROP, 5=RELEASE, 6=SWAP, 7=STAB
+            //   26.3:   0=START, 1=CHANGE_DIR, 2=ABORT, 3=STOP, 4=DROP_ALL, 5=DROP, 6=RELEASE, 7=SWAP, 8=STAB
+            //   26.4:   0=START, 1=CHANGE_DIR, 2=ABORT, 3=STOP, 4=DROP_ALL, 5=DROP, 6=RELEASE, 7=CANCEL_USE, 8=SWAP, 9=STAB
+            let norm_263 = match src_tier {
+                0 => match act {
                     0 => 0,
                     n if n >= 1 => n
                         .checked_add(1)
                         .ok_or(DecodeError::InvalidLength { len: n, max: i32::MAX - 1 })?,
                     other => other,
-                }
+                },
+                1 => act,
+                _ => match act {
+                    0..=6 => act,
+                    7 => 6, // CANCEL_USE_ITEM -> RELEASE_USE_ITEM on <=26.3
+                    n if n >= 8 => n - 1,
+                    other => other,
+                },
+            };
+            let mapped = match dst_tier {
+                0 => match norm_263 {
+                    0 => 0,
+                    1 => return Ok(Vec::new()), // drop CHANGE_DESTROY_DIRECTION
+                    n if n >= 2 => n - 1,
+                    other => other,
+                },
+                1 => norm_263,
+                _ => match norm_263 {
+                    0..=6 => norm_263,
+                    n if n >= 7 => n
+                        .checked_add(1)
+                        .ok_or(DecodeError::InvalidLength { len: n, max: i32::MAX - 1 })?,
+                    other => other,
+                },
             };
             write_varint(&mut out, mapped);
             out.extend_from_slice(r);
@@ -3269,7 +3426,11 @@ fn read_common_spawn_info(
 
     let dim_name = read_str(r)?;
     play.current_dimension = dim_name.clone();
-    let hashed_seed = read_i64(r)?;
+    let hashed_seed = if src < ProtocolVersion::V26_4 {
+        read_i64(r)?
+    } else {
+        0
+    };
 
     let (gamemode, prev_gamemode): (i32, Option<i32>) = if src >= ProtocolVersion::V26_3 {
         let g = read_varint(r)?;
@@ -3292,7 +3453,11 @@ fn read_common_spawn_info(
         (g, pg)
     };
 
-    let is_debug = read_bool(r)?;
+    let is_debug = if src < ProtocolVersion::V26_4 {
+        read_bool(r)?
+    } else {
+        false
+    };
     let is_flat = read_bool(r)?;
     let death = if read_bool(r)? {
         Some((read_str(r)?, read_i64(r)?))
@@ -3331,7 +3496,9 @@ fn write_common_spawn_info(
         write_varint(out, info.dim_type_id);
     }
     write_str(out, &info.dim_name);
-    info.hashed_seed.encode(out);
+    if dst < ProtocolVersion::V26_4 {
+        info.hashed_seed.encode(out);
+    }
     if dst >= ProtocolVersion::V26_3 {
         write_varint(out, info.gamemode);
         let wire_pg = match info.prev_gamemode {
@@ -3345,7 +3512,9 @@ fn write_common_spawn_info(
         (info.gamemode as u8).encode(out);
         info.prev_gamemode.map_or(-1i8, |v| v as i8).encode(out);
     }
-    write_bool(out, info.is_debug);
+    if dst < ProtocolVersion::V26_4 {
+        write_bool(out, info.is_debug);
+    }
     write_bool(out, info.is_flat);
     write_bool(out, info.death.is_some());
     if let Some((ref ddim, dpos)) = info.death {
@@ -3423,7 +3592,13 @@ fn translate_opt_number_format(
         0 => {} // Blank
         1 => {
             // Styled: NBT compound
-            copy_nbt(r, out)?;
+            if crate::text::needs_text_rewrite(src, dst) {
+                let mut tag = read_nbt(r)?;
+                crate::text::translate_text_tag(&mut tag, src, dst);
+                try_write_nbt(out, &tag)?;
+            } else {
+                copy_nbt(r, out)?;
+            }
         }
         2 => {
             // Fixed: Text component
@@ -3448,6 +3623,9 @@ fn read_move_delta(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<(i16, i16,
             let za = read_i16(r)?;
             Ok((xa, ya, za, on_ground))
         } else {
+            if ver >= ProtocolVersion::V26_4 {
+                let _start_immediately = read_bool(r)?;
+            }
             if step_count > 1024 || (step_count as usize) > r.len() / 7 {
                 return Err(DecodeError::InvalidLength { len: step_count, max: 1024 });
             }

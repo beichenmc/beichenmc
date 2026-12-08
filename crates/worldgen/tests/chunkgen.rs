@@ -815,7 +815,7 @@ fn footprints_overlap_exactly_within_four_chunks() {
     let _held = lock_footprint(&held);
     for d in 1..=8 {
         for centre in [ChunkPos::new(d, 0), ChunkPos::new(0, -d), ChunkPos::new(d, d), ChunkPos::new(-d, d)] {
-            let blocked = cache.footprint(centre).iter().any(|e| e.footprint.try_lock().is_none());
+            let blocked = cache.footprint(centre).iter().any(|e| e.footprint.try_write().is_none());
             assert_eq!(blocked, d <= 4, "footprint of {centre:?} against the held footprint of (0, 0)");
         }
     }

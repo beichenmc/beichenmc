@@ -28,6 +28,7 @@ pub mod inventory;
 pub use inventory::Inventory;
 pub mod lectern;
 pub mod beacon;
+pub mod bedrock_stack;
 pub mod brewing;
 pub mod enchant;
 pub mod hashops;
@@ -58,7 +59,7 @@ pub fn prewarm() {
     let _ = &*brewing::VANILLA;
 }
 
-pub(crate) fn read_menu_asset(file: &str) -> Result<String, mc_data::DataError> {
+pub fn read_menu_asset(file: &str) -> Result<String, mc_data::DataError> {
     let path = mc_data::resolve_asset_path(
         &format!("menu/{file}"),
         Some(&format!("crates/beichen-menu/assets/{file}")),

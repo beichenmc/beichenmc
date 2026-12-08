@@ -12,6 +12,7 @@
 //! public `Server` API. Bots (`tools/bots/suite.sh`) + the vanilla oracle
 //! remain the parity gate; see `ARCHITECTURE.md` §Testing.
 
+mod bedrock_client;
 mod client;
 mod harness;
 
@@ -61,6 +62,11 @@ pub fn coord(value: f64) -> String {
     }
 }
 
+pub use bedrock_client::{
+    BedrockBridge, BedrockEncryptionState, FakeBedrockClient, DEFAULT_BEDROCK_PROTOCOL,
+    PKT_ITEM_STACK_REQUEST, PKT_ITEM_STACK_RESPONSE, PKT_MODAL_FORM_REQUEST,
+    PKT_MODAL_FORM_RESPONSE,
+};
 pub use client::{EntityState, FakeClient, Wire};
 pub use harness::{
     plugin_wasm_dir, repo_profiles_dir, stage_empty_world, stage_world_copy, TempWorld,

@@ -166,6 +166,9 @@ pub(crate) struct ClientLink {
     /// Behind a lock so `quit` can close the writer task while the link is shared.
     send_tx: std::sync::Mutex<tokio::sync::mpsc::UnboundedSender<Bytes>>,
     threshold: Arc<AtomicI32>,
+    /// 26.4 deferred compression threshold from `setup_compression`: activated on
+    /// inbound frames after `login_finished` and on outbound frames after `login_acknowledged`.
+    pending_threshold: Arc<AtomicI32>,
     /// Frames already taken from `inbox`, in arrival order. The flag marks a KeepAlive that
     /// was answered (the pump journals it without answering a second time).
     deferred: std::sync::Mutex<std::collections::VecDeque<(Bytes, bool)>>,
@@ -395,7 +398,7 @@ fn apply_vec_delta(pos: &mut Vec3, delta: &wp::VecDelta) {
     };
     match delta {
         wp::VecDelta::Linear { xa, ya, za } => apply(pos, *xa, *ya, *za),
-        wp::VecDelta::Stepped(steps) => {
+        wp::VecDelta::Stepped { steps, .. } => {
             for s in steps {
                 apply(pos, s.xa, s.ya, s.za);
             }
@@ -608,11 +611,12 @@ impl FakeClient {
         });
 
         let threshold = Arc::new(AtomicI32::new(-1));
+        let pending_threshold = Arc::new(AtomicI32::new(-1));
         let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded::<Bytes>();
         let wire_in = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         {
-            let threshold = threshold.clone();
+            let pending_threshold = pending_threshold.clone();
             let wire = wire_in.clone();
             let eof_flag = eof.clone();
             rt.spawn(async move {
@@ -648,12 +652,17 @@ impl FakeClient {
                         let mut r = &f[..];
                         let id = VarInt::decode(&mut r).map(|v| v.0).unwrap_or(-1);
                         if phase == Phase::Login {
-                            if id == login::LoginCompression::ID {
+                            if id == login::SetupCompression::ID {
                                 if let Ok(VarInt(t)) = VarInt::decode(&mut r) {
-                                    dec.set_threshold(t.max(0) as usize);
-                                    threshold.store(t, Ordering::Relaxed);
+                                    // 26.4: compression is deferred until after `login_finished`
+                                    // (inbound) and `login_acknowledged` (outbound).
+                                    pending_threshold.store(t, Ordering::Relaxed);
                                 }
                             } else if id == login::LoginFinished::ID {
+                                let t = pending_threshold.load(Ordering::Relaxed);
+                                if t >= 0 {
+                                    dec.set_threshold(t as usize);
+                                }
                                 phase = Phase::Config;
                             }
                         } else if phase == Phase::Config && id == cfg::FinishConfiguration::ID {
@@ -671,6 +680,7 @@ impl FakeClient {
             inbox: inbox_rx,
             send_tx: std::sync::Mutex::new(send_tx),
             threshold,
+            pending_threshold,
             deferred: std::sync::Mutex::new(std::collections::VecDeque::new()),
             play: std::sync::atomic::AtomicBool::new(false),
             local,
@@ -1019,6 +1029,12 @@ impl FakeClient {
 
     /// Change the protocol phase; the shared link learns whether KeepAlive ids mean play.
     fn set_phase(&mut self, phase: Phase) {
+        if matches!(phase, Phase::Config) {
+            let t = self.link.pending_threshold.load(Ordering::Relaxed);
+            if t >= 0 {
+                self.link.threshold.store(t, Ordering::Relaxed);
+            }
+        }
         self.link.play.store(matches!(phase, Phase::Play), Ordering::Relaxed);
         self.phase = phase;
     }
@@ -2250,7 +2266,8 @@ impl FakeClient {
     pub fn swap_offhand(&mut self, srv: &mut TestServer) {
         self.send(
             sb::PlayerAction::ID,
-            &sb::PlayerAction { action: 7, pos: BlockPos::new(0, 0, 0), direction: 0, sequence: 0 },
+            // 26.4 inserted CANCEL_USE_ITEM at 7, shifting SWAP_ITEM_WITH_OFFHAND to 8.
+            &sb::PlayerAction { action: 8, pos: BlockPos::new(0, 0, 0), direction: 0, sequence: 0 },
         );
         self.sync(srv, 1);
     }

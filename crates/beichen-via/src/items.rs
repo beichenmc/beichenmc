@@ -731,6 +731,9 @@ fn translate_component_patch_inner(
                 maps.registry_id_by_name(RegistryKind::DataComponentType, dst, "minecraft:tooltip_display")
             {
                 let mut buf = Vec::new();
+                if dst >= ProtocolVersion::V26_4 {
+                    write_bool(&mut buf, true); // split_lines
+                }
                 write_bool(&mut buf, true);
                 write_varint(&mut buf, 0);
                 out_added.push((td_id, buf));
@@ -896,7 +899,10 @@ fn translate_component_patch_inner(
                 hidden.push(dcid);
             }
         }
-        let mut buf = Vec::with_capacity(1 + hidden.len() * 2);
+        let mut buf = Vec::with_capacity(2 + hidden.len() * 2);
+        if dst >= ProtocolVersion::V26_4 {
+            write_bool(&mut buf, true); // split_lines
+        }
         write_bool(&mut buf, false);
         write_varint(&mut buf, hidden.len() as i32);
         for dcid in hidden {
@@ -1037,32 +1043,18 @@ fn translate_single_component(
             copy_nbt(r, w)?;
         }
         "entity_data" => {
-            if src >= ProtocolVersion::V1_21_9 {
-                let eid = read_varint(r)?;
-                if dst >= ProtocolVersion::V1_21_9 {
-                    let mapped = maps
-                        .map_registry(RegistryKind::EntityType, src, dst, eid)
-                        .unwrap_or(0);
-                    write_varint(w, mapped);
-                }
-            } else if dst >= ProtocolVersion::V1_21_9 {
-                write_varint(w, 0);
-            }
-            copy_nbt(r, w)?;
+            translate_typed_entity_data(r, w, src, dst, RegistryKind::EntityType, "minecraft:pig", maps)?;
         }
         "block_entity_data" => {
-            if src >= ProtocolVersion::V1_21_9 {
-                let beid = read_varint(r)?;
-                if dst >= ProtocolVersion::V1_21_9 {
-                    let mapped = maps
-                        .map_registry(RegistryKind::BlockEntityType, src, dst, beid)
-                        .unwrap_or(0);
-                    write_varint(w, mapped);
-                }
-            } else if dst >= ProtocolVersion::V1_21_9 {
-                write_varint(w, 0);
-            }
-            copy_nbt(r, w)?;
+            translate_typed_entity_data(
+                r,
+                w,
+                src,
+                dst,
+                RegistryKind::BlockEntityType,
+                "minecraft:chest",
+                maps,
+            )?;
         }
         "max_stack_size"
         | "max_damage"
@@ -1464,6 +1456,11 @@ fn translate_single_component(
             }
         }
         "tooltip_display" => {
+            let split_lines = if src >= ProtocolVersion::V26_4 {
+                read_bool(r)?
+            } else {
+                true
+            };
             let hide = read_bool(r)?;
             let n = read_count(r, 512)?;
             let mut hidden = Vec::with_capacity(bounded_cap(n, r.len(), 1));
@@ -1474,6 +1471,9 @@ fn translate_single_component(
                 }
             }
             if dst >= ProtocolVersion::V1_21_5 {
+                if dst >= ProtocolVersion::V26_4 {
+                    write_bool(w, split_lines);
+                }
                 write_bool(w, hide);
                 write_varint(w, hidden.len() as i32);
                 for h in hidden {
@@ -1533,7 +1533,14 @@ fn translate_single_component(
             }
             seconds.encode(w);
             let anim = read_varint(r)?;
-            write_varint(w, if dst <= ProtocolVersion::V1_21_4 && anim >= 10 { 0 } else { anim });
+            let mapped_anim = if (dst <= ProtocolVersion::V1_21_4 && anim >= 10)
+                || (dst < ProtocolVersion::V1_21_11 && anim >= 11)
+            {
+                0
+            } else {
+                anim
+            };
+            write_varint(w, mapped_anim);
             translate_sound_holder(r, w, src, dst)?;
             write_bool(w, read_bool(r)?);
             let n = read_count(r, 256)?;
@@ -2132,23 +2139,9 @@ fn translate_single_component(
         "bees" => {
             let n = read_count(r, 256)?;
             write_varint(w, n as i32);
-            let bee_dst_et = maps
-                .registry_id_by_name(RegistryKind::EntityType, dst, "minecraft:bee")
-                .unwrap_or(0);
             for _ in 0..n {
                 // 1.21.9+ switched BeeOccupant.entityData from CustomData (NBT) to TypedEntityData (EntityType + NBT).
-                if src >= ProtocolVersion::V1_21_9 {
-                    let et = read_varint(r)?;
-                    if dst >= ProtocolVersion::V1_21_9 {
-                        let mapped = maps
-                            .map_registry(RegistryKind::EntityType, src, dst, et)
-                            .unwrap_or(bee_dst_et);
-                        write_varint(w, mapped);
-                    }
-                } else if dst >= ProtocolVersion::V1_21_9 {
-                    write_varint(w, bee_dst_et);
-                }
-                copy_nbt(r, w)?;
+                translate_typed_entity_data(r, w, src, dst, RegistryKind::EntityType, "minecraft:bee", maps)?;
                 write_varint(w, read_varint(r)?);
                 write_varint(w, read_varint(r)?);
             }
@@ -2217,6 +2210,69 @@ fn translate_single_component(
         }
     }
     Ok(false)
+}
+
+fn translate_typed_entity_data(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    kind: RegistryKind,
+    fallback_name: &str,
+    maps: &ViaMappings,
+) -> WireResult<()> {
+    let src_typed = src >= ProtocolVersion::V1_21_9;
+    let dst_typed = dst >= ProtocolVersion::V1_21_9;
+    match (src_typed, dst_typed) {
+        (true, true) => {
+            let id = read_varint(r)?;
+            let fallback_id = maps.registry_id_by_name(kind, dst, fallback_name).unwrap_or(0);
+            let mapped = maps.map_registry(kind, src, dst, id).unwrap_or(fallback_id);
+            write_varint(w, mapped);
+            copy_nbt(r, w)
+        }
+        (false, false) => copy_nbt(r, w),
+        (true, false) => {
+            // 1.21.9+ TypedEntityData -> <=1.21.8 CustomData: inject `"id"` into NBT compound.
+            let id = read_varint(r)?;
+            let dst_name = maps
+                .map_registry(kind, src, dst, id)
+                .and_then(|did| maps.registry_name(kind, dst, did))
+                .unwrap_or(fallback_name);
+            let mut tag = read_nbt(r)?;
+            if let mc_nbt::Tag::Compound(ref mut c) = tag
+                && !c.contains_key("id")
+            {
+                c.put_str("id", dst_name);
+            }
+            try_write_nbt(w, &tag)
+        }
+        (false, true) => {
+            // <=1.21.8 CustomData -> 1.21.9+ TypedEntityData: extract `"id"` into VarInt prefix.
+            let mut tag = read_nbt(r)?;
+            let raw_id = if let mc_nbt::Tag::Compound(ref mut c) = tag {
+                c.remove("id").and_then(|t| t.as_str().map(str::to_owned))
+            } else {
+                None
+            };
+            let fallback_id = maps.registry_id_by_name(kind, dst, fallback_name).unwrap_or(0);
+            let dst_id = raw_id
+                .as_deref()
+                .and_then(|nm| {
+                    let full = if nm.contains(':') {
+                        std::borrow::Cow::Borrowed(nm)
+                    } else {
+                        std::borrow::Cow::Owned(format!("minecraft:{nm}"))
+                    };
+                    maps.registry_id_by_name(kind, src, &full)
+                        .and_then(|sid| maps.map_registry(kind, src, dst, sid))
+                        .or_else(|| maps.registry_id_by_name(kind, dst, &full))
+                })
+                .unwrap_or(fallback_id);
+            write_varint(w, dst_id);
+            try_write_nbt(w, &tag)
+        }
+    }
 }
 
 fn copy_resolvable_i32(r: &mut &[u8], w: &mut Vec<u8>) -> WireResult<()> {
@@ -2742,8 +2798,11 @@ pub fn translate_resolvable_profile(
                 write_varint(w, m);
             }
         } else {
-            write_bool(w, name.is_some());
-            if let Some(nm) = &name {
+            let safe_name = name
+                .as_deref()
+                .filter(|nm| !nm.is_empty() && nm.chars().count() <= 16);
+            write_bool(w, safe_name.is_some());
+            if let Some(nm) = safe_name {
                 write_str(w, nm);
             }
             write_bool(w, uuid.is_some());

@@ -16,7 +16,7 @@ fn generated(dir: &str) -> PathBuf {
     if primary.exists() {
         primary
     } else {
-        root.join(".vanilla-cache/26.3/generated/data/minecraft").join(dir)
+        root.join(format!(".vanilla-cache/{}/generated/data/minecraft", mc_data::GAME_VERSION)).join(dir)
     }
 }
 
@@ -57,7 +57,7 @@ fn decode_all(dir: &str, want: usize, decode: impl Fn(&Value) -> Result<(), Stri
 
 #[test]
 fn every_26_3_loot_table_decodes() {
-    decode_all("loot_table", 1447, |v| {
+    decode_all("loot_table", 1473, |v| {
         mc_loot::parse_table(v).map(|_| ()).map_err(|e| format!("{e:?}"))
     });
 }
@@ -80,7 +80,7 @@ fn every_26_3_item_modifier_decodes() {
 
 #[test]
 fn every_26_3_trade_and_trade_set_decodes() {
-    decode_all("villager_trade", 391, |v| {
+    decode_all("villager_trade", 393, |v| {
         mc_loot::parse_trade_entry(v).map(|_| ()).map_err(|e| e)
     });
     decode_all("trade_set", 68, |v| {

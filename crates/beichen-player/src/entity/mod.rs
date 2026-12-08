@@ -292,7 +292,7 @@ pub fn try_encode_path(codec: &VecDeltaCodec, path: &wp::PositionPath) -> Option
                 out.push(wp::VecDeltaStep { ticks: s.tick_offset, xa, ya, za });
                 base = s.pos;
             }
-            Some(wp::VecDelta::Stepped(out))
+            Some(wp::VecDelta::Stepped { steps: out, start_immediately: false })
         }
     }
 }
@@ -353,6 +353,9 @@ pub struct TrackedEntity {
     /// read by `full_precision_encoding_required` for item entities.
     pub horizontal_collision: bool,
     pub vertical_collision: bool,
+    /// `instanceof Player` — avoids per-entity `players.get(&eid)` hash probes
+    /// in `snapshot_tracked` and `tick_entity_sync_parallel` for 8,000+ mobs.
+    pub is_player: bool,
     /// `instanceof ItemEntity` (ServerEntity).
     pub is_item: bool,
     /// `instanceof AbstractArrow` (ServerEntity): `Arrow`, `SpectralArrow`,
@@ -410,6 +413,7 @@ impl TrackedEntity {
             requires_precise_position: false,
             horizontal_collision: false,
             vertical_collision: false,
+            is_player: entity_type_name == "minecraft:player",
             is_item: entity_type_name == "minecraft:item",
             is_arrow: matches!(entity_type_name, "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"),
             stepped: None,
@@ -858,7 +862,7 @@ fn encoding_precision_loss(d: f64) -> f64 {
 fn delta_has_axis(delta: &wp::VecDelta, z: bool) -> bool {
     match delta {
         wp::VecDelta::Linear { xa, za, .. } => if z { *za != 0 } else { *xa != 0 },
-        wp::VecDelta::Stepped(steps) => steps.iter().any(|s| if z { s.za != 0 } else { s.xa != 0 }),
+        wp::VecDelta::Stepped { steps, .. } => steps.iter().any(|s| if z { s.za != 0 } else { s.xa != 0 }),
     }
 }
 
@@ -1002,6 +1006,7 @@ pub fn send_changes_dyn(
                     position: path,
                     y_rot,
                     x_rot,
+                    y_head_rot: y_rot,
                     on_ground,
                 }
                 .encode(&mut body);
@@ -1314,10 +1319,13 @@ mod move_packet_tests {
         let delta = try_encode_path(&codec, &path).expect("in range");
         assert_eq!(
             delta,
-            wp::VecDelta::Stepped(vec![
-                wp::VecDeltaStep { ticks: 2, xa: 2048, ya: 0, za: 0 },
-                wp::VecDeltaStep { ticks: 1, xa: 2048, ya: 0, za: 0 },
-            ]),
+            wp::VecDelta::Stepped {
+                steps: vec![
+                    wp::VecDeltaStep { ticks: 2, xa: 2048, ya: 0, za: 0 },
+                    wp::VecDeltaStep { ticks: 1, xa: 2048, ya: 0, za: 0 },
+                ],
+                start_immediately: false,
+            },
         );
     }
 

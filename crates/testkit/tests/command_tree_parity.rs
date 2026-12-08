@@ -31,7 +31,7 @@ fn report_path() -> std::path::PathBuf {
     if primary.is_file() {
         primary
     } else {
-        root.join(".vanilla-cache/26.3/generated/reports/commands.json")
+        root.join(format!(".vanilla-cache/{}/generated/reports/commands.json", mc_data::GAME_VERSION))
     }
 }
 
@@ -120,15 +120,20 @@ fn properties(arg: &up::CommandArgument) -> Option<Value> {
         A::Time { min } => {
             m.insert("min".into(), Value::from(*min));
         }
-        A::Raw { id: 44 | 45 | 46 | 47, bytes } => {
-            // `ResourceArgument.Info` / `ResourceKeyArgument.Info` / `ResourceOrTagArgument` / `ResourceOrTagKey`
-            // carry the registry key `Identifier` (VarInt length, UTF-8), which the report prints as `registry`.
-            let len = usize::from(bytes.first().copied().unwrap_or(0));
-            let key = String::from_utf8_lossy(&bytes[1..1 + len]).into_owned();
-            m.insert("registry".into(), Value::from(key));
+        A::Raw { id: 43 | 45 | 46, bytes } => {
+            // `minecraft:resource` (43), `minecraft:resource_or_tag` (45),
+            // `minecraft:resource_selector` (46) carry the registry key `Identifier`
+            // (VarInt length, UTF-8), which the report prints as `registry`.
+            if let Some(&len) = bytes.first() {
+                let len = usize::from(len);
+                if bytes.len() >= 1 + len {
+                    let key = String::from_utf8_lossy(&bytes[1..1 + len]).into_owned();
+                    m.insert("registry".into(), Value::from(key));
+                }
+            }
         }
-        // `ScoreHolderArgument` flags: bit 0 is `multiple` (`amount`).
-        A::Raw { id: 31, bytes } => {
+        // `minecraft:score_holder` (48 in 26.4) flags: bit 0 is `multiple` (`amount`).
+        A::Raw { id: 48, bytes } => {
             let multiple = bytes.first().is_some_and(|b| b & 1 != 0);
             m.insert("amount".into(), Value::from(if multiple { "multiple" } else { "single" }));
         }

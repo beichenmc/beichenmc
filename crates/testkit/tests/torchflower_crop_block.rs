@@ -113,6 +113,6 @@ fn growth_matures_into_the_torchflower_block_bonemeal_and_seed_pick() {
     c.sync(&mut srv, 2);
     let eid = srv.eid(N);
     srv.cmd(&format!("gamemode creative {N}"));
-    inventory::handle_pick_item_block(&mut srv.server, eid, pick);
+    inventory::handle_pick_item_block(&mut srv.server, eid, pick, false);
     assert!(srv.find_slot(N, "torchflower_seeds").is_some(), "pick block gives torchflower_seeds");
 }

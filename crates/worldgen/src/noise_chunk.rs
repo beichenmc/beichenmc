@@ -200,7 +200,7 @@ struct NoiseInterp {
     /// Chunk-local front of `prelim_cache`; hits here take no lock.
     prelim_local: FxHashMap<i64, i32>,
     /// The in-cell offsets of a cell's points in `select_cell_yz`'s order ([`cell_point_order`]).
-    cell_points: Vec<[i32; 3]>,
+    cell_points: std::borrow::Cow<'static, [[i32; 3]]>,
 }
 
 /// `NoiseChunk` (`NoiseChunk`).
@@ -679,43 +679,70 @@ fn cell_compute(
 }
 
 /// The in-cell offsets of a cell's points in `select_cell_yz`'s order: `y` descending, then `x`, then `z`.
-fn cell_point_order(width: i32, height: i32) -> Vec<[i32; 3]> {
-    let mut points = Vec::with_capacity((width * width * height) as usize);
-    for y in (0..height).rev() {
-        for x in 0..width {
-            for z in 0..width {
-                points.push([x, y, z]);
+/// Static zero-allocation tables for the standard 4×8 (Overworld/Nether) and 8×4 (End) cell shapes.
+fn cell_point_order(width: i32, height: i32) -> std::borrow::Cow<'static, [[i32; 3]]> {
+    fn build(width: i32, height: i32) -> Vec<[i32; 3]> {
+        let mut points = Vec::with_capacity((width * width * height) as usize);
+        for y in (0..height).rev() {
+            for x in 0..width {
+                for z in 0..width {
+                    points.push([x, y, z]);
+                }
             }
         }
+        points
     }
-    points
+    static POINTS_4X8: std::sync::LazyLock<Vec<[i32; 3]>> = std::sync::LazyLock::new(|| build(4, 8));
+    static POINTS_8X4: std::sync::LazyLock<Vec<[i32; 3]>> = std::sync::LazyLock::new(|| build(8, 4));
+    match (width, height) {
+        (4, 8) => std::borrow::Cow::Borrowed(POINTS_4X8.as_slice()),
+        (8, 4) => std::borrow::Cow::Borrowed(POINTS_8X4.as_slice()),
+        _ => std::borrow::Cow::Owned(build(width, height)),
+    }
 }
 
 /// Whether `select_cell_yz` may evaluate `idx` node-major over a whole cell ([`fill_cell_node`]). The subtree must be
-/// pure and elementwise: constants, the beardifier, arithmetic, unary, clamp and range-choice nodes, and interpolated
-/// layers read from the cell buffer. Caches, blends, noise leaves and everything else keep the point walk, whose
-/// per-point order their side effects depend on.
-fn cell_fillable(df: &DensityFunction, wraps: &[WrapKind], idx: u32) -> bool {
+/// pure and elementwise: constants, gradients, unblended blend markers, the beardifier, arithmetic, unary, clamp,
+/// round, lerp, range-choice, interval-select, identity cache wrappers, and interpolated layers read from the cell
+/// buffer. Stateful caches, active blenders, noise leaves and everything else keep the point walk.
+fn cell_fillable(df: &DensityFunction, wraps: &[WrapKind], idx: u32, has_blend: bool) -> bool {
     match wraps[idx as usize] {
         WrapKind::Interpolator(_) => return true,
         WrapKind::Identity => {}
         WrapKind::CacheOnce(_) | WrapKind::UniformY(_) => return false,
     }
     match df.node(idx) {
-        Node::Constant(_) | Node::Beardifier => true,
-        Node::Binary(_, a, b) => cell_fillable(df, wraps, *a) && cell_fillable(df, wraps, *b),
-        Node::BinaryConst(_, other, _, _) => cell_fillable(df, wraps, *other),
-        Node::Unary(_, a) => cell_fillable(df, wraps, *a),
-        Node::Clamp { input, .. } => cell_fillable(df, wraps, *input),
+        Node::Constant(_) | Node::Beardifier | Node::Gradient { .. } => true,
+        Node::BlendAlpha | Node::BlendOffset => !has_blend,
+        Node::BlendDensity(inner) => !has_blend && cell_fillable(df, wraps, *inner, has_blend),
+        Node::Cache(inner) => cell_fillable(df, wraps, *inner, has_blend),
+        Node::Binary(_, a, b) => {
+            cell_fillable(df, wraps, *a, has_blend) && cell_fillable(df, wraps, *b, has_blend)
+        }
+        Node::BinaryConst(_, other, _, _) => cell_fillable(df, wraps, *other, has_blend),
+        Node::Unary(_, a) => cell_fillable(df, wraps, *a, has_blend),
+        Node::Clamp { input, .. } => cell_fillable(df, wraps, *input, has_blend),
+        Node::Round { input, multiple, .. } => {
+            cell_fillable(df, wraps, *input, has_blend) && cell_fillable(df, wraps, *multiple, has_blend)
+        }
+        Node::Lerp { alpha, first, second } => {
+            cell_fillable(df, wraps, *alpha, has_blend)
+                && cell_fillable(df, wraps, *first, has_blend)
+                && cell_fillable(df, wraps, *second, has_blend)
+        }
         Node::RangeChoice {
             input,
             when_in_range,
             when_out_of_range,
             ..
         } => {
-            cell_fillable(df, wraps, *input)
-                && cell_fillable(df, wraps, *when_in_range)
-                && cell_fillable(df, wraps, *when_out_of_range)
+            cell_fillable(df, wraps, *input, has_blend)
+                && cell_fillable(df, wraps, *when_in_range, has_blend)
+                && cell_fillable(df, wraps, *when_out_of_range, has_blend)
+        }
+        Node::IntervalSelect { input, functions, .. } => {
+            cell_fillable(df, wraps, *input, has_blend)
+                && functions.iter().all(|&f| cell_fillable(df, wraps, f, has_blend))
         }
         _ => false,
     }
@@ -748,6 +775,136 @@ fn fill_cell_node(
     let (sx, sy, sz) = (parts.cell_start_block_x, parts.cell_start_block_y, parts.cell_start_block_z);
     match df.node(idx) {
         Node::Constant(v) => out.fill(*v),
+        Node::BlendAlpha => out.fill(1.0),
+        Node::BlendOffset => out.fill(0.0),
+        Node::BlendDensity(inner) | Node::Cache(inner) => {
+            fill_cell_node(parts, df, wraps, *inner, points, out);
+        }
+        Node::Gradient {
+            axis,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } => {
+            let (axis, tiling, from_c, to_c, from_v, to_v) = (
+                *axis,
+                *tiling,
+                *from_coordinate,
+                *to_coordinate,
+                *from_value,
+                *to_value,
+            );
+            let ww = (parts.cell_width * parts.cell_width) as usize;
+            let h = parts.cell_height as usize;
+            if matches!(axis, crate::density::Axis::Y) && out.len() == ww * h {
+                // `cell_point_order` groups each Y slice (`y = h-1..0`) into `w*w` contiguous elements.
+                for (slice_idx, slice) in out.chunks_exact_mut(ww).enumerate() {
+                    let by = sy + (h - 1 - slice_idx) as i32;
+                    let v = crate::density::gradient_at(
+                        axis,
+                        tiling,
+                        from_c,
+                        to_c,
+                        from_v,
+                        to_v,
+                        FunctionContext::new(sx, by, sz),
+                    );
+                    slice.fill(v);
+                }
+            } else {
+                for (o, p) in out.iter_mut().zip(points) {
+                    *o = crate::density::gradient_at(
+                        axis,
+                        tiling,
+                        from_c,
+                        to_c,
+                        from_v,
+                        to_v,
+                        FunctionContext::new(sx + p[0], sy + p[1], sz + p[2]),
+                    );
+                }
+            }
+        }
+        Node::Round { kind, input, multiple } => {
+            let (kind, input, multiple) = (*kind, *input, *multiple);
+            fill_cell_node(parts, df, wraps, input, points, out);
+            let mut mult = take_scratch(parts, out.len());
+            fill_cell_node(parts, df, wraps, multiple, points, &mut mult);
+            for (o, &m) in out.iter_mut().zip(&mult) {
+                if m != 0.0 {
+                    *o = kind.round_to_integer(*o / m) * m;
+                }
+            }
+            give_back(parts, mult);
+        }
+        Node::Lerp { alpha, first, second } => {
+            let (alpha, first, second) = (*alpha, *first, *second);
+            let mut a_buf = take_scratch(parts, out.len());
+            fill_cell_node(parts, df, wraps, alpha, points, &mut a_buf);
+            let mut all_zero = true;
+            let mut all_one = true;
+            for &a in &a_buf {
+                all_zero &= a == 0.0;
+                all_one &= a == 1.0;
+            }
+            if all_zero {
+                give_back(parts, a_buf);
+                fill_cell_node(parts, df, wraps, first, points, out);
+                return;
+            }
+            if all_one {
+                give_back(parts, a_buf);
+                fill_cell_node(parts, df, wraps, second, points, out);
+                return;
+            }
+            let mut b_buf = take_scratch(parts, out.len());
+            fill_cell_node(parts, df, wraps, first, points, out);
+            fill_cell_node(parts, df, wraps, second, points, &mut b_buf);
+            for ((o, &a), &s) in out.iter_mut().zip(&a_buf).zip(&b_buf) {
+                if a == 1.0 {
+                    *o = s;
+                } else if a != 0.0 {
+                    *o = mth::lerp_f32(a, *o, s);
+                }
+            }
+            give_back(parts, b_buf);
+            give_back(parts, a_buf);
+        }
+        Node::IntervalSelect { input, thresholds, functions } => {
+            let input = *input;
+            let mut sel_in = take_scratch(parts, out.len());
+            fill_cell_node(parts, df, wraps, input, points, &mut sel_in);
+            let pick = |v: f32| thresholds.iter().position(|t| v < *t).unwrap_or(thresholds.len());
+            let first_idx = pick(sel_in[0]);
+            if sel_in[1..].iter().all(|&v| pick(v) == first_idx) {
+                let target = functions[first_idx];
+                give_back(parts, sel_in);
+                fill_cell_node(parts, df, wraps, target, points, out);
+                return;
+            }
+            let mut branch_buf = take_scratch(parts, out.len());
+            let mut used = [false; 32];
+            if functions.len() <= used.len() {
+                for &v in &sel_in {
+                    used[pick(v)] = true;
+                }
+            }
+            for (bi, &func) in functions.iter().enumerate() {
+                if functions.len() <= used.len() && !used[bi] {
+                    continue;
+                }
+                fill_cell_node(parts, df, wraps, func, points, &mut branch_buf);
+                for ((o, &v), &bv) in out.iter_mut().zip(&sel_in).zip(&branch_buf) {
+                    if pick(v) == bi {
+                        *o = bv;
+                    }
+                }
+            }
+            give_back(parts, branch_buf);
+            give_back(parts, sel_in);
+        }
         Node::Beardifier => match df.beardifier() {
             None => out.fill(0.0),
             Some(b) => {
@@ -1264,13 +1421,24 @@ impl NoiseChunk {
                 .unwrap_or_else(|| panic!("settings without an aquifers function exclusion"))
                 .clone()
         });
+        let (blend, prelim_cache) = match blender.filter(|b| !b.is_empty()) {
+            Some(blender) => {
+                let output = blender.blend_offset_and_factor_volume(volume.min_x, volume.max_x, volume.min_z, volume.max_z);
+                (
+                    Some(Box::new(BlendState { blender, output })),
+                    std::sync::Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
+                )
+            }
+            None => (None, rs.prelim_cache.clone()),
+        };
+        let has_blend = blend.is_some();
         // The full-noise density (`NoiseChunk`) is `cacheAllInCell(finalDensity)`. The router's
         // `final_density` already contains the `minecraft:beardifier` term (see `RandomState::final_density`); the
         // chunk's `beardifier` source is set here (0 when absent). The wrap below becomes the `CacheAllInCell`.
         let final_df = rs.final_density().clone().with_beardifier(beardifier);
         let final_fn = fns.len();
         let final_w = wrap_df(&mut interp, final_df, final_fn);
-        let final_fillable = cell_fillable(&final_w.df, &final_w.wraps, final_w.root);
+        let final_fillable = cell_fillable(&final_w.df, &final_w.wraps, final_w.root, has_blend);
         let final_d = (final_fn, final_w.root);
         fns.push(final_w);
 
@@ -1283,17 +1451,6 @@ impl NoiseChunk {
             values: vec![0.0f32; len],
             fillable: final_fillable,
         });
-
-        let (blend, prelim_cache) = match blender.filter(|b| !b.is_empty()) {
-            Some(blender) => {
-                let output = blender.blend_offset_and_factor_volume(volume.min_x, volume.max_x, volume.min_z, volume.max_z);
-                (
-                    Some(Box::new(BlendState { blender, output })),
-                    std::sync::Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
-                )
-            }
-            None => (None, rs.prelim_cache.clone()),
-        };
         interp.blend = blend;
         #[cfg(feature = "vanilla-aot")]
         let aot_overworld = if interp.blend.is_none()
@@ -1815,7 +1972,10 @@ impl NoiseChunk {
             let mut values = std::mem::take(&mut self.interp.cell_caches[c].values);
             if fillable {
                 // Node-major over the cell: the same values as the point walk below (`cell_fillable`).
-                let points = std::mem::take(&mut self.interp.cell_points);
+                let points = std::mem::replace(
+                    &mut self.interp.cell_points,
+                    std::borrow::Cow::Borrowed(&[]),
+                );
                 let w_fn = &self.fns[fn_i];
                 fill_cell_node(&mut self.interp, &w_fn.df, &w_fn.wraps, inner, &points, &mut values);
                 if let Some(&[x, y, z]) = points.last() {

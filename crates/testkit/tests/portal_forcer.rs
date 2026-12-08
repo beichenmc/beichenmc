@@ -379,7 +379,8 @@ impl ColdPortal {
     /// Install the saved chunk by hand, as the async load would.
     fn install_saved_chunk(&mut self) {
         let saved = self.saved.clone();
-        let lc = beichen_world::state::LoadedChunk { chunk: saved.0, unviewed_ticks: saved.1, status: saved.2 };
+        let in_halo = self.srv.server.overworld().world.is_halo(self.cp);
+        let lc = beichen_world::state::LoadedChunk { chunk: saved.0, unviewed_ticks: saved.1, status: saved.2, in_halo };
         self.srv.server.overworld_mut().world.chunks.insert(self.cp, lc);
     }
 }

@@ -409,14 +409,14 @@ impl ViaMappings {
         }
     }
 
-    /// Construct a lightweight MC 26.3 (`protocol 777`) packet-ID table directly from
-    /// `mc_data::packets` constants so `beichenmc-proxy` runs native 26.3 passthrough,
+    /// Construct a lightweight native MC 26.4 (`protocol 778`) packet-ID table directly from
+    /// `mc_data::packets` constants so `beichenmc-proxy` runs native 26.4 passthrough,
     /// Bedrock (`beichen-geyser`), Auth, Bans, and PlHide without requiring `via/mappings.bin.zlib`.
     fn build_native_26_3_fallback() -> Self {
         use mc_data::packets::{configuration, login, play};
 
         let n_vers = ProtocolVersion::COUNT;
-        let v26 = ProtocolVersion::V26_3.idx();
+        let v26 = ProtocolVersion::V26_4.idx();
         let n_hops = n_vers - 1;
 
         fn build_table(
@@ -440,10 +440,11 @@ impl ViaMappings {
         }
 
         let login_s2c_entries: &[(u16, i32)] = &[
+            (LoginClientbound::ApplyOptions as u16, login::clientbound::APPLY_OPTIONS),
             (LoginClientbound::CookieRequest as u16, login::clientbound::COOKIE_REQUEST),
             (LoginClientbound::CustomQuery as u16, login::clientbound::CUSTOM_QUERY),
-            (LoginClientbound::Hello as u16, login::clientbound::HELLO),
-            (LoginClientbound::LoginCompression as u16, login::clientbound::LOGIN_COMPRESSION),
+            (LoginClientbound::Key as u16, login::clientbound::KEY),
+            (LoginClientbound::SetupCompression as u16, login::clientbound::SETUP_COMPRESSION),
             (LoginClientbound::LoginDisconnect as u16, login::clientbound::LOGIN_DISCONNECT),
             (LoginClientbound::LoginFinished as u16, login::clientbound::LOGIN_FINISHED),
         ];
@@ -453,10 +454,12 @@ impl ViaMappings {
             (LoginServerbound::Hello as u16, login::serverbound::HELLO),
             (LoginServerbound::Key as u16, login::serverbound::KEY),
             (LoginServerbound::LoginAcknowledged as u16, login::serverbound::LOGIN_ACKNOWLEDGED),
+            (LoginServerbound::OptionsApplied as u16, login::serverbound::OPTIONS_APPLIED),
         ];
         let cfg_s2c_entries: &[(u16, i32)] = &[
             (ConfigClientbound::ClearDialog as u16, configuration::clientbound::CLEAR_DIALOG),
             (ConfigClientbound::CodeOfConduct as u16, configuration::clientbound::CODE_OF_CONDUCT),
+            (ConfigClientbound::Commands as u16, configuration::clientbound::COMMANDS),
             (ConfigClientbound::CookieRequest as u16, configuration::clientbound::COOKIE_REQUEST),
             (ConfigClientbound::CustomPayload as u16, configuration::clientbound::CUSTOM_PAYLOAD),
             (ConfigClientbound::CustomReportDetails as u16, configuration::clientbound::CUSTOM_REPORT_DETAILS),
@@ -491,6 +494,7 @@ impl ViaMappings {
         ];
         let play_s2c_entries: &[(u16, i32)] = &[
             (PlayClientbound::AddEntity as u16, play::clientbound::ADD_ENTITY),
+            (PlayClientbound::AddEntityMotion as u16, play::clientbound::ADD_ENTITY_MOTION),
             (PlayClientbound::AddTransientBlock as u16, play::clientbound::ADD_TRANSIENT_BLOCK),
             (PlayClientbound::Animate as u16, play::clientbound::ANIMATE),
             (PlayClientbound::AwardStats as u16, play::clientbound::AWARD_STATS),
@@ -883,18 +887,18 @@ impl ViaMappings {
         {
             return (!s.is_empty()).then_some(s.as_str());
         }
-        let id_26_3 = if ver == ProtocolVersion::V26_3 {
+        let id_native = if ver == ProtocolVersion::V26_4 {
             Some(id)
         } else {
-            self.map_registry(kind, ver, ProtocolVersion::V26_3, id)
+            self.map_registry(kind, ver, ProtocolVersion::V26_4, id)
         }?;
         if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
-            if let Some(name) = mc_data::registry::entry_name(kind.name(), id_26_3) {
+            if let Some(name) = mc_data::registry::entry_name(kind.name(), id_native) {
                 return Some(name);
             }
         }
         if kind == RegistryKind::Menu {
-            return v26_3_menu_name(id_26_3);
+            return v26_3_menu_name(id_native);
         }
         None
     }
@@ -932,11 +936,11 @@ impl ViaMappings {
         if id_26_3.is_none() && kind == RegistryKind::Menu {
             id_26_3 = v26_3_menu_id_by_name(name);
         }
-        let id_26_3 = id_26_3?;
-        if ver == ProtocolVersion::V26_3 {
-            Some(id_26_3)
+        let id_native = id_26_3?;
+        if ver == ProtocolVersion::V26_4 {
+            Some(id_native)
         } else {
-            self.map_registry(kind, ProtocolVersion::V26_3, ver, id_26_3)
+            self.map_registry(kind, ProtocolVersion::V26_4, ver, id_native)
         }
     }
 
@@ -1089,35 +1093,35 @@ mod fallback_tests {
         let m = ViaMappings::build_native_26_3_fallback();
         assert!(!m.is_multi_version());
         assert_eq!(
-            m.login_c2s(ProtocolVersion::V26_3, LoginServerbound::Hello),
+            m.login_c2s(ProtocolVersion::V26_4, LoginServerbound::Hello),
             Some(mc_data::packets::login::serverbound::HELLO)
         );
         assert_eq!(
-            m.login_s2c(ProtocolVersion::V26_3, LoginClientbound::LoginFinished),
+            m.login_s2c(ProtocolVersion::V26_4, LoginClientbound::LoginFinished),
             Some(mc_data::packets::login::clientbound::LOGIN_FINISHED)
         );
         assert_eq!(
-            m.config_s2c(ProtocolVersion::V26_3, ConfigClientbound::FinishConfiguration),
+            m.config_s2c(ProtocolVersion::V26_4, ConfigClientbound::FinishConfiguration),
             Some(mc_data::packets::configuration::clientbound::FINISH_CONFIGURATION)
         );
         assert_eq!(
-            m.play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelChunkWithLight),
+            m.play_s2c(ProtocolVersion::V26_4, PlayClientbound::LevelChunkWithLight),
             Some(mc_data::packets::play::clientbound::LEVEL_CHUNK_WITH_LIGHT)
         );
         assert_eq!(
-            m.play_c2s(ProtocolVersion::V26_3, PlayServerbound::ChatCommand),
+            m.play_c2s(ProtocolVersion::V26_4, PlayServerbound::ChatCommand),
             Some(mc_data::packets::play::serverbound::CHAT_COMMAND)
         );
         assert_eq!(
             m.raw_to_canonical(
                 Phase::Play,
                 Direction::Clientbound,
-                ProtocolVersion::V26_3,
+                ProtocolVersion::V26_4,
                 mc_data::packets::play::clientbound::COMMANDS
             ),
             Some(PlayClientbound::Commands as u16)
         );
-        // Non-26.3 versions have no packet mappings in native-26.3 fallback mode.
+        // Non-native versions have no packet mappings in native fallback mode.
         assert_eq!(m.login_c2s(ProtocolVersion::V1_20, LoginServerbound::Hello), None);
     }
 }

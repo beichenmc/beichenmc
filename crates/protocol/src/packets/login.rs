@@ -34,38 +34,55 @@ impl Encode for LoginDisconnect {
     }
 }
 
-/// `ClientboundHelloPacket` — `utf8(20) serverId | byte[] publicKey |
-/// byte[] challenge | bool shouldAuthenticate`
-/// (ClientboundHelloPacket). Offline mode sends `""` server id and
-/// arbitrary key bytes; `should_authenticate` gates encryption.
+/// `ConnectionOptionsPacket` option flag bits (26.4).
+pub mod connection_options {
+    /// Enable stream encryption after client acknowledges.
+    pub const FLAG_ENCRYPTION: u8 = 1;
+    /// Enable zlib packet compression after client acknowledges.
+    pub const FLAG_COMPRESSION: u8 = 2;
+}
+
+/// `ClientboundKeyPacket` (26.4, replaces `ClientboundHelloPacket`):
+/// `i64 salt | utf8(20) serverId | byte[] serverKey (X.509 X25519) | bool shouldAuthenticate`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Hello {
+pub struct Key {
+    pub salt: i64,
     pub server_id: String,
-    pub public_key: Vec<u8>,
-    pub challenge: Vec<u8>,
+    pub server_key: Vec<u8>,
     pub should_authenticate: bool,
 }
 
-impl Hello {
-    pub const ID: PacketId = mc_data::packets::login::clientbound::HELLO;
+impl Key {
+    pub const ID: PacketId = mc_data::packets::login::clientbound::KEY;
 }
 
-impl Encode for Hello {
+impl Encode for Key {
     fn encode(&self, out: &mut Vec<u8>) {
+        self.salt.encode(out);
         write_utf8(out, &self.server_id, 20);
-        write_byte_array(out, &self.public_key);
-        write_byte_array(out, &self.challenge);
+        write_byte_array(out, &self.server_key);
         self.should_authenticate.encode(out);
     }
 }
 
-/// `ClientboundLoginFinishedPacket` (26.2): `GameProfile` (uuid + utf8(16) name +
-/// properties<=16) + `UUID sessionId` (`UUIDUtil.STREAM_CODEC`, msb then lsb).
-/// `ClientboundLoginFinishedPacket`; `ServerLoginPacketListenerImpl`.
+impl Decode<'_> for Key {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(Key {
+            salt: i64::decode(r)?,
+            server_id: read_utf8(r, 20)?,
+            server_key: read_byte_array(r, 512)?.to_vec(),
+            should_authenticate: bool::decode(r)?,
+        })
+    }
+}
+
+/// `ClientboundLoginFinishedPacket` (26.4): `GameProfile` + `UUID sessionId` +
+/// `u8 options` (`ConnectionOptionsPacket` bitfield: `FLAG_ENCRYPTION=1`, `FLAG_COMPRESSION=2`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoginFinished {
     pub profile: GameProfile,
     pub session_id: Uuid,
+    pub options: u8,
 }
 
 impl LoginFinished {
@@ -76,24 +93,51 @@ impl Encode for LoginFinished {
     fn encode(&self, out: &mut Vec<u8>) {
         self.profile.encode(out);
         self.session_id.encode(out);
+        self.options.encode(out);
     }
 }
 
-/// `ClientboundLoginCompressionPacket` — `VarInt compressionThreshold`
-/// (ClientboundLoginCompressionPacket). Sent before
-/// [`LoginFinished`]; sets `codec::FrameDecoder` threshold on both directions.
+/// `ClientboundSetupCompressionPacket` (26.4, replaces `ClientboundLoginCompressionPacket`):
+/// `VarInt compressionThreshold`. Configures threshold; compression takes effect only after
+/// `ApplyOptions`/`LoginFinished` with `FLAG_COMPRESSION` is acknowledged by the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LoginCompression {
+pub struct SetupCompression {
     pub compression_threshold: i32,
 }
 
-impl LoginCompression {
-    pub const ID: PacketId = mc_data::packets::login::clientbound::LOGIN_COMPRESSION;
+/// Backwards-compatible alias for [`SetupCompression`].
+pub type LoginCompression = SetupCompression;
+
+impl SetupCompression {
+    pub const ID: PacketId = mc_data::packets::login::clientbound::SETUP_COMPRESSION;
 }
 
-impl Encode for LoginCompression {
+impl Encode for SetupCompression {
     fn encode(&self, out: &mut Vec<u8>) {
         VarInt(self.compression_threshold).encode(out);
+    }
+}
+
+/// `ClientboundApplyOptionsPacket` (26.4) — `u8 options` (`ConnectionOptionsPacket` bitfield).
+/// Sent when connection options (encryption/compression) are applied mid-login before `LoginFinished`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyOptions {
+    pub options: u8,
+}
+
+impl ApplyOptions {
+    pub const ID: PacketId = mc_data::packets::login::clientbound::APPLY_OPTIONS;
+}
+
+impl Encode for ApplyOptions {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.options.encode(out);
+    }
+}
+
+impl Decode<'_> for ApplyOptions {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(ApplyOptions { options: u8::decode(r)? })
     }
 }
 
@@ -160,13 +204,11 @@ impl<'a> Decode<'a> for HelloRequest {
     }
 }
 
-/// `ServerboundKeyPacket` — `byte[] keybytes | byte[] encryptedChallenge`
-/// (ServerboundKeyPacket). Only used when the server sent
-/// [`Hello::should_authenticate`]; offline servers never see this.
+/// `ServerboundKeyPacket` (26.4) — `byte[] clientKey (X.509 X25519) | byte[] signature (HmacSHA256)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyResponse {
-    pub keybytes: Vec<u8>,
-    pub encrypted_challenge: Vec<u8>,
+    pub client_key: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 impl KeyResponse {
@@ -175,11 +217,17 @@ impl KeyResponse {
 
 impl<'a> Decode<'a> for KeyResponse {
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
-        const MAX_KEY_RESPONSE_BYTES: usize = 1024;
         Ok(KeyResponse {
-            keybytes: read_byte_array(r, MAX_KEY_RESPONSE_BYTES)?.to_vec(),
-            encrypted_challenge: read_byte_array(r, MAX_KEY_RESPONSE_BYTES)?.to_vec(),
+            client_key: read_byte_array(r, 512)?.to_vec(),
+            signature: read_byte_array(r, 512)?.to_vec(),
         })
+    }
+}
+
+impl Encode for KeyResponse {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_byte_array(out, &self.client_key);
+        write_byte_array(out, &self.signature);
     }
 }
 
@@ -258,6 +306,24 @@ impl<'a> Decode<'a> for CookieResponse {
     }
 }
 
+/// `ServerboundOptionsAppliedPacket` (26.4) — unit packet confirming mid-login `ApplyOptions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OptionsApplied;
+
+impl OptionsApplied {
+    pub const ID: PacketId = mc_data::packets::login::serverbound::OPTIONS_APPLIED;
+}
+
+impl<'a> Decode<'a> for OptionsApplied {
+    fn decode(_r: &mut &'a [u8]) -> Result<Self, DecodeError> {
+        Ok(OptionsApplied)
+    }
+}
+
+impl Encode for OptionsApplied {
+    fn encode(&self, _out: &mut Vec<u8>) {}
+}
+
 /// Serverbound login packets in `LoginProtocols` (serverbound side).
 #[derive(Debug)]
 pub enum ServerboundLogin {
@@ -266,6 +332,7 @@ pub enum ServerboundLogin {
     CustomQueryAnswer(CustomQueryAnswer),
     LoginAcknowledged(LoginAcknowledged),
     CookieResponse(CookieResponse),
+    OptionsApplied(OptionsApplied),
 }
 
 impl ServerboundLogin {
@@ -283,6 +350,9 @@ impl ServerboundLogin {
             }
             i if i == CookieResponse::ID => {
                 ServerboundLogin::CookieResponse(CookieResponse::decode(&mut r)?)
+            }
+            i if i == OptionsApplied::ID => {
+                ServerboundLogin::OptionsApplied(OptionsApplied::decode(&mut r)?)
             }
             // `IdDispatchCodec.decode` throws for an unregistered id
             // (`IdDispatchCodec`).
@@ -307,13 +377,17 @@ impl Decode<'_> for LoginDisconnect {
 
 impl Decode<'_> for LoginFinished {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
-        Ok(LoginFinished { profile: GameProfile::decode(r)?, session_id: Uuid::decode(r)? })
+        Ok(LoginFinished {
+            profile: GameProfile::decode(r)?,
+            session_id: Uuid::decode(r)?,
+            options: u8::decode(r)?,
+        })
     }
 }
 
-impl Decode<'_> for LoginCompression {
+impl Decode<'_> for SetupCompression {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
-        Ok(LoginCompression { compression_threshold: VarInt::decode(r)?.0 })
+        Ok(SetupCompression { compression_threshold: VarInt::decode(r)?.0 })
     }
 }
 
@@ -321,24 +395,5 @@ impl Encode for HelloRequest {
     fn encode(&self, out: &mut Vec<u8>) {
         write_utf8(out, &self.name, 16);
         self.profile_id.encode(out);
-    }
-}
-
-impl Decode<'_> for Hello {
-    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
-        const MAX_KEY_BYTES: usize = 1024;
-        Ok(Hello {
-            server_id: read_utf8(r, 20)?,
-            public_key: read_byte_array(r, MAX_KEY_BYTES)?.to_vec(),
-            challenge: read_byte_array(r, MAX_KEY_BYTES)?.to_vec(),
-            should_authenticate: bool::decode(r)?,
-        })
-    }
-}
-
-impl Encode for KeyResponse {
-    fn encode(&self, out: &mut Vec<u8>) {
-        write_byte_array(out, &self.keybytes);
-        write_byte_array(out, &self.encrypted_challenge);
     }
 }

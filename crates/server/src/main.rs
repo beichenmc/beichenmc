@@ -16,23 +16,54 @@ use beichen_server::server::Server;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Returns `true` when Linux's `/sys/kernel/mm/transparent_hugepage/defrag`
+/// policy will stall synchronously on `madvise(..., MADV_HUGEPAGE)` faults
+/// (`[always]` or `[madvise]`, the default on Ubuntu/Debian/WSL2). Under
+/// `defer` / `never`, THP reclamation happens asynchronously in `khugepaged`
+/// without stalling the 50 ms game tick thread.
+#[allow(dead_code)]
+fn thp_defrag_is_synchronous(sysfs_content: &str) -> bool {
+    sysfs_content
+        .split_whitespace()
+        .any(|tok| tok == "[always]" || tok == "[madvise]")
+}
+
 /// Tune mimalloc defaults before any worker thread spawns while preserving
 /// operator `MIMALLOC_*` environment overrides (`mi_option_set_default`).
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
 fn init_mimalloc_defaults() {
-    use libmimalloc_sys::{mi_option_large_os_pages, mi_option_set_default, mi_option_t};
-    // Exact `mi_option_e` ordinals from `libmimalloc-sys 0.1.49` (`mimalloc.h`):
-    // `extended.rs` exports `mi_option_large_os_pages` (= 6) and omits constants
-    // for these three stable/advanced options.
+    use libmimalloc_sys::{
+        _mi_option_last, mi_option_large_os_pages, mi_option_set_default, mi_option_t,
+    };
+    // Exact `mi_option_e` ordinals verified against `libmimalloc-sys 0.1.49`:
+    //   - v2 (`_mi_option_last == 38`): `mi_option_allow_thp == 37`
+    //   - v3 (`_mi_option_last == 47`, default in `mimalloc 0.1.52`): `mi_option_allow_thp == 43`
+    // Both v2 and v3 share identical ordinals 4, 5, 6, 15.
     const MI_OPTION_ARENA_EAGER_COMMIT: mi_option_t = 4;
     const MI_OPTION_PURGE_DECOMMITS: mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+    const MI_OPTION_ALLOW_THP: mi_option_t = if _mi_option_last == 47 { 43 } else { 37 };
+
+    // Disable mimalloc v3's `MADV_HUGEPAGE` hinting whenever host THP defrag
+    // is synchronous (`[madvise]` / `[always]`) so chunk/mob allocations cannot
+    // trigger multi-millisecond direct-compaction stalls on the tick thread.
+    // Operators with `defrag=defer` keep THP enabled automatically, and
+    // `MIMALLOC_ALLOW_THP=1` always overrides `mi_option_set_default`.
+    let disable_thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .map(|s| thp_defrag_is_synchronous(&s))
+        .unwrap_or(false);
+
     // SAFETY: called once at the start of `main()` before any worker threads spawn.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        // 2000 ms purge delay eliminates sub-second `madvise(MADV_DONTNEED)`
+        // TLB-shootdown churn during steady ticks while still releasing idle RSS.
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 2000);
         mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
         mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
         mi_option_set_default(mi_option_large_os_pages, 0);
+        if disable_thp {
+            mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
+        }
     }
 }
 
@@ -59,6 +90,7 @@ struct CliArgs {
     perf_map: bool,
     accept_eula: bool,
     extract_only: bool,
+    extract_bedrock_only: bool,
     data_dir: Option<PathBuf>,
     cfg_path: PathBuf,
 }
@@ -70,6 +102,7 @@ where
     let mut perf_map = env_perf_map;
     let mut accept_eula = env_accept_eula;
     let mut extract_only = false;
+    let mut extract_bedrock_only = false;
     let mut data_dir: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut cli_args = args.into_iter();
@@ -80,6 +113,8 @@ where
             accept_eula = true;
         } else if arg == "--extract" {
             extract_only = true;
+        } else if arg == "--extract-bedrock" {
+            extract_bedrock_only = true;
         } else if arg.eq_ignore_ascii_case("nogui")
             || arg.eq_ignore_ascii_case("--nogui")
             || arg.eq_ignore_ascii_case("-nogui")
@@ -106,12 +141,26 @@ where
         perf_map,
         accept_eula,
         extract_only,
+        extract_bedrock_only,
         data_dir,
         cfg_path,
     })
 }
 
 fn main() {
+    // Windows defaults the main thread to a 1 MiB stack, which `Server::new` can overflow in
+    // unoptimized dev builds; run boot on an 8 MiB stack matching the tick and Tokio threads.
+    let handle = std::thread::Builder::new()
+        .name("beichenmc-main".into())
+        .stack_size(mc_nbt::DECODE_THREAD_STACK)
+        .spawn(run_main)
+        .expect("spawn main boot thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn run_main() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     init_mimalloc_defaults();
     // Panics unwind to their recovery boundaries; anywhere else the hook aborts.
@@ -158,6 +207,7 @@ fn main() {
         perf_map,
         accept_eula,
         extract_only,
+        extract_bedrock_only,
         data_dir,
         cfg_path,
     } = cli;
@@ -177,7 +227,7 @@ fn main() {
         exit(1);
     }
 
-    if extract_only {
+    if extract_only || extract_bedrock_only {
         let out_dir = data_dir
             .or_else(|| {
                 std::env::var("BEICHEN_DATA_DIR")
@@ -187,14 +237,27 @@ fn main() {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| cfg_dir.join("vanilla-data"));
-        let opts = beichen_vanilla_extract::ExtractOptions {
-            out_dir,
-            accept_eula: true,
-            ..Default::default()
-        };
-        if let Err(err) = beichen_vanilla_extract::extract_to_runtime_dir(&opts) {
-            eprintln!("vanilla asset extraction failed: {err}");
-            exit(1);
+        if extract_only {
+            let opts = beichen_vanilla_extract::ExtractOptions {
+                out_dir: out_dir.clone(),
+                accept_eula: true,
+                ..Default::default()
+            };
+            if let Err(err) = beichen_vanilla_extract::extract_to_runtime_dir(&opts) {
+                eprintln!("vanilla asset extraction failed: {err}");
+                exit(1);
+            }
+        }
+        if extract_bedrock_only {
+            let opts = beichen_vanilla_extract::BedrockExtractOptions {
+                out_dir,
+                accept_eula: true,
+                ..Default::default()
+            };
+            if let Err(err) = beichen_vanilla_extract::extract_bedrock_to_runtime_dir(&opts) {
+                eprintln!("bedrock mapping extraction failed: {err}");
+                exit(1);
+            }
         }
         return;
     }
@@ -289,6 +352,20 @@ fn main() {
         exit(2);
     }
     let config = Arc::new(config);
+    if config.bedrock.enabled {
+        let bdir = data_dir
+            .clone()
+            .or_else(|| mc_data::resolve_data_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("vanilla-data"));
+        let mappings = beichen_bedrock::mapping::BedrockMappings::init_from_data_dir(&bdir);
+        tracing::info!(
+            protocol = mappings.bedrock_protocol,
+            version = %mappings.bedrock_version,
+            loaded_from_archive = mappings.loaded_from_archive,
+            items = mappings.item_registry.len(),
+            "Bedrock crossplay mappings initialized"
+        );
+    }
 
     // Tick-thread inbox: connection tasks produce `NetEvent`s here. The channel
     // itself stays unbounded so control events (Join/Quit/Command/…) can never be
@@ -392,6 +469,11 @@ fn main() {
             let rcfg = config.rcon.clone();
             let shared = shared.clone();
             tasks.spawn(async move { net::rcon::listen(rcfg, shared).await });
+        }
+        if config.bedrock.enabled {
+            let bcfg = config.clone();
+            let shared = shared.clone();
+            tasks.spawn(async move { net::bedrock_listener::listen_bedrock(bcfg, shared).await });
         }
         // Vanilla's boot-completion line, once the game listener has bound: every Minecraft egg
         // waits for `)! For help, type ` before it marks the container running (plan item 4).
@@ -571,5 +653,15 @@ mod eula_tests {
             parse(&["custom.toml", "--nogui"]).cfg_path,
             PathBuf::from("custom.toml")
         );
+    }
+
+    #[test]
+    fn thp_defrag_parser_flags_synchronous_policies_only() {
+        assert!(thp_defrag_is_synchronous("always defer defer+madvise [madvise] never\n"));
+        assert!(thp_defrag_is_synchronous("[always] defer defer+madvise madvise never\n"));
+        assert!(!thp_defrag_is_synchronous("always [defer] defer+madvise madvise never\n"));
+        assert!(!thp_defrag_is_synchronous("always defer [defer+madvise] madvise never\n"));
+        assert!(!thp_defrag_is_synchronous("always defer defer+madvise madvise [never]\n"));
+        assert!(!thp_defrag_is_synchronous(""));
     }
 }

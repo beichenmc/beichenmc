@@ -422,6 +422,7 @@ fn run_stop_hooks(server: &mut Server) {
 pub fn save_on_stop(server: &mut Server) {
     run_stop_hooks(server);
     server.set_listen_mask(crate::gameplay::EventMask::EMPTY);
+    server.set_native_listen_mask(crate::gameplay::EventMask::EMPTY);
     server.save_all_on_stop();
 }
 

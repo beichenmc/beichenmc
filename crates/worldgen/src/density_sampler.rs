@@ -3,7 +3,7 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::density::{Axis, DensityFunction, FunctionContext, Node, ShiftKind, Spline, SplineValue, TilingMode};
+use crate::density::{Axis, DensityFunction, FunctionContext, Node, TilingMode};
 
 type Position = (i32, i32, i32);
 type LerpMemo = (Position, [f32; 4]);
@@ -247,37 +247,10 @@ impl PointDensitySampler {
 }
 
 // Conservative point-sampler dependency analysis. In particular, interpolation
-// and height-search nodes keep their original evaluation path. A Y slice
-// removes dependence even when its input contains genuinely 3D noise.
+// O(1) lookup against the table precomputed once in `Compiler::finish`.
+#[inline]
 pub(crate) fn y_invariant(function: &DensityFunction, idx: u32) -> bool {
-    let child = |idx| y_invariant(function, idx);
-    match function.node(idx) {
-        Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
-        Node::Gradient { axis, .. } => !matches!(axis, Axis::Y),
-        Node::Slice { axis: Axis::Y, .. } => true,
-        Node::Slice { input, .. } | Node::Cache(input) | Node::Unary(_, input)
-        | Node::BinaryConst(_, input, _, _) | Node::Clamp { input, .. } => child(*input),
-        Node::Binary(_, a, b) | Node::Pow { base: a, exponent: b }
-        | Node::Round { input: a, multiple: b, .. } => child(*a) && child(*b),
-        Node::Lerp { alpha, first, second } => child(*alpha) && child(*first) && child(*second),
-        Node::Noise { y_scale, shift_x, shift_z, .. } => {
-            *y_scale == 0.0 && shift_x.is_none_or(child) && shift_z.is_none_or(child)
-        }
-        Node::Shift { kind, .. } => !matches!(kind, ShiftKind::Shift),
-        Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
-            child(*input) && child(*when_in_range) && child(*when_out_of_range)
-        }
-        Node::IntervalSelect { input, functions, .. } => child(*input) && functions.iter().all(|i| child(*i)),
-        Node::Spline(spline) => spline_y_invariant(function, spline),
-        _ => false,
-    }
-}
-
-fn spline_y_invariant(function: &DensityFunction, spline: &Spline) -> bool {
-    y_invariant(function, spline.coordinate) && spline.values.iter().all(|value| match value {
-        SplineValue::Constant(_) => true,
-        SplineValue::Multi(spline) => spline_y_invariant(function, spline),
-    })
+    function.is_y_invariant_node(idx)
 }
 
 

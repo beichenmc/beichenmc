@@ -3,13 +3,12 @@
 
 use mc_advancements::{Advancement, AdvancementTree, ADVANCEMENTS, VANILLA_TRIGGERS};
 
-/// `data/minecraft/advancement/**/*.json` file count in the 26.3 server jar
-/// (`.vanilla-26.3/generated/data/minecraft/advancement`, 26.2 had 1688).
-const VANILLA_FILES: usize = 1866;
-/// `recipes/**` files (all but the tab root), 26.2 had 1561.
-const VANILLA_RECIPES: usize = 1739;
+/// `data/minecraft/advancement/**/*.json` file count in 26.4 (26.3 had 1866).
+const VANILLA_FILES: usize = 1919;
+/// `recipes/**` files (all but the tab root), 26.3 had 1739.
+const VANILLA_RECIPES: usize = 1791;
 /// `data/minecraft/advancement/**` files that carry a `display` block (story/nether/end/adventure/husbandry).
-const VANILLA_DISPLAYED: usize = 126;
+const VANILLA_DISPLAYED: usize = 127;
 
 fn tree() -> &'static AdvancementTree {
     AdvancementTree::vanilla().expect("vanilla advancement data parses")
@@ -246,8 +245,8 @@ fn fully_obtainable_advancements() {
             blocked.push((n.id.clone(), missing));
         }
     }
-    // 26.3: 1866 files, 1 blocked by the port's own gap (`blocked` below).
-    assert_eq!(obtainable, 1865, "fully obtainable advancements");
+    // 26.4: 1919 files, 1 blocked by `minecraft:impossible` (`blocked` below).
+    assert_eq!(obtainable, 1918, "fully obtainable advancements");
     assert_eq!(blocked.len(), 1, "blocked advancements");
     assert_eq!(
         blocked,

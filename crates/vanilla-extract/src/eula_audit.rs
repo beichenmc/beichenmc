@@ -29,6 +29,7 @@ pub const FORBIDDEN_TRACKED_PREFIXES: &[&str] = &[
     "crates/beichen-menu/assets/",
     "crates/beichen-player/assets/",
     "crates/beichen-via/data/",
+    "crates/beichen-bedrock/data/",
     "vanilla-data/",
     ".vanilla/",
     ".vanilla-cache/",
@@ -81,6 +82,7 @@ const NO_BUILD_ASSET_BAKE_CRATES: &[&str] = &[
     "beichen-player",
     "replay-wasm",
     "beichen-via",
+    "beichen-bedrock",
 ];
 
 /// File extensions that must never be committed under `crates/` (Mojang structures,
@@ -674,7 +676,14 @@ pub fn check_tracked_path(p: &str) -> Option<&'static str> {
         return Some("minecraft-data patch diff embeds Mojang-derived tables and must not be tracked");
     }
     if lower.ends_with("/mappings.bin.zlib") || lower == "mappings.bin.zlib" {
-        return Some("Mojang-derived beichen-via mappings archive must be generated locally and never tracked");
+        return Some("Mojang-derived mappings archive must be generated locally and never tracked");
+    }
+    if lower.ends_with(".mcpack")
+        || lower.ends_with(".mcworld")
+        || file_name == "bedrock_server.exe"
+        || file_name == "bedrock_server"
+    {
+        return Some("Mojang Bedrock Dedicated Server binary or pack archive must not be tracked");
     }
     if lower.ends_with("vineflower.jar")
         || lower.starts_with(".vanilla")
@@ -795,6 +804,13 @@ mod tests {
         assert!(check_tracked_path("crates/beichen-player/assets/entity_metadata.json").is_some());
         assert!(check_tracked_path("crates/beichen-player/src/entity/fixtures/entity_metadata.json").is_some());
         assert!(check_tracked_path("crates/beichen-via/data/mappings.bin.zlib").is_some());
+        assert!(check_tracked_path("crates/beichen-bedrock/data/mappings.bin.zlib").is_some());
+        assert!(check_tracked_path("vanilla-data/bedrock/mappings.bin.zlib").is_some());
+        assert!(check_tracked_path("packs/vanilla.mcpack").is_some());
+        assert!(check_tracked_path("worlds/demo.mcworld").is_some());
+        assert!(check_tracked_path("bedrock_server.exe").is_some());
+        assert!(check_tracked_path("tools/bds/bedrock_server").is_some());
+        assert!(check_tracked_path("versions/bedrock/1.26.66.1.toml").is_none());
         assert!(check_tracked_path("mappings.bin.zlib").is_some());
         assert!(check_tracked_path("deploy/via/mappings.bin.zlib").is_some());
         assert!(check_tracked_path("crates/server/foo.jar").is_some());

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use mc_data::block::{Block, BlockState};
 use mc_data::math::{BlockPos, Vec3};
@@ -1613,7 +1613,7 @@ impl StructurePlaceSettings {
 /// `assets/structure/**.nbt` — the `RegistryDataLoader`/
 /// `RepositorySource` pack-over-vanilla precedence.
 pub struct StructureTemplateManager {
-    cache: Mutex<FxHashMap<String, Arc<StructureTemplate>>>,
+    cache: RwLock<FxHashMap<String, Arc<StructureTemplate>>>,
 }
 
 impl Default for StructureTemplateManager {
@@ -1625,7 +1625,7 @@ impl Default for StructureTemplateManager {
 impl StructureTemplateManager {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(FxHashMap::default()),
+            cache: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -1647,7 +1647,7 @@ impl StructureTemplateManager {
             cache.insert(id, Arc::new(template));
         }
         Ok(Self {
-            cache: Mutex::new(cache),
+            cache: RwLock::new(cache),
         })
     }
 
@@ -1661,7 +1661,7 @@ impl StructureTemplateManager {
     /// which the jar does not contain); a malformed embedded template is
     /// still an error.
     pub fn get_or_create(&self, id: &str) -> Result<Arc<StructureTemplate>, String> {
-        if let Some(t) = self.cache.lock().get(id) {
+        if let Some(t) = self.cache.read().get(id) {
             return Ok(t.clone());
         }
         let template = match StructureTemplate::load(id) {
@@ -1672,8 +1672,8 @@ impl StructureTemplateManager {
             Err(e) => return Err(e),
         };
         let template = Arc::new(template);
-        self.cache.lock().insert(id.to_string(), template.clone());
-        Ok(template)
+        let mut cache = self.cache.write();
+        Ok(cache.entry(id.to_string()).or_insert(template).clone())
     }
 
     /// `StructureTemplateManager.get(Identifier)` (`StructureTemplateManager`):
@@ -1681,8 +1681,8 @@ impl StructureTemplateManager {
     /// (`StructureTemplateManager`). The overlay's
     /// pack templates count as a source.
     pub fn get(&self, id: &str) -> Option<Arc<StructureTemplate>> {
-        if self.cache.lock().contains_key(id) {
-            return self.get_or_create(id).ok();
+        if let Some(t) = self.cache.read().get(id) {
+            return Some(t.clone());
         }
         crate::structure::assets::structure_nbt(id)?;
         self.get_or_create(id).ok()

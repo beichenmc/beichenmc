@@ -1340,12 +1340,6 @@ const PARROT_IMITATIONS: &[(&str, &str)] = &[
     ("minecraft:endermite", "minecraft:entity.parrot.imitate.endermite"),
     ("minecraft:evoker", "minecraft:entity.parrot.imitate.evoker"),
     ("minecraft:ghast", "minecraft:entity.parrot.imitate.ghast"),
-    // `map.put(EntityTypes.HAPPY_GHAST, SoundEvents.EMPTY)` (`Parrot`):
-    // EMPTY is the registered `intentionally_empty` event
-    // (`SoundEvents`), not a name spelled "empty" — the old value was
-    // not a registry entry, so it encoded as VarInt 0 (an inline-event
-    // marker) and the client threw on clientbound/minecraft:sound.
-    ("minecraft:happy_ghast", "minecraft:intentionally_empty"),
     ("minecraft:guardian", "minecraft:entity.parrot.imitate.guardian"),
     ("minecraft:hoglin", "minecraft:entity.parrot.imitate.hoglin"),
     ("minecraft:husk", "minecraft:entity.parrot.imitate.husk"),
@@ -1469,11 +1463,6 @@ pub fn imitate_nearby_mobs(server: &mut beichen_state::ServerState, eid: i32) ->
     let sound = imitated_sound(m.type_name());
     // `getPitch(random)` with the same `level.getRandom()` (`Parrot`), drawn before the sound plays.
     let pitch = imitated_pitch(&mut server.game_rng());
-    if sound == "minecraft:intentionally_empty" {
-        // `SoundEvents.EMPTY` (`Parrot`, `SoundEvents`) plays nothing, but vanilla still reports a
-        // successful imitation.
-        return true;
-    }
     // `Parrot.imitateNearbyMobs` (`Parrot`): the sound plays at the
     // PARROT with its own `getSoundSource()` (`Parrot` = NEUTRAL),
     // not the imitated mob's.
@@ -1513,17 +1502,17 @@ mod imitation_tests {
     /// `intentionally_empty` (`SoundEvents`) — deliberately silent, not unregistered.
     #[test]
     fn every_imitated_type_maps_to_a_real_sound() {
-        assert_eq!(PARROT_IMITATIONS.len(), 42, "the map has 42 entries in 26.2");
+        assert_eq!(PARROT_IMITATIONS.len(), 41, "the map has 41 entries in 26.4");
         for (mob, sound) in PARROT_IMITATIONS {
             assert!(
                 mc_data::registry::protocol_id("minecraft:sound_event", sound).is_some(),
                 "{mob} imitates {sound}, which is not a registered sound event"
             );
         }
-        // The two aliases: a cave spider and a spider both play the spider sound, and the happy
-        // ghast is silent rather than absent.
+        // A cave spider and a spider both play the spider sound; happy ghast is no longer in the
+        // map in 26.4 so it falls back to ambient.
         assert_eq!(imitated_sound("minecraft:cave_spider"), imitated_sound("minecraft:spider"));
-        assert_eq!(imitated_sound("minecraft:happy_ghast"), "minecraft:intentionally_empty");
+        assert_eq!(imitated_sound("minecraft:happy_ghast"), "minecraft:entity.parrot.ambient");
     }
 
     /// `getImitatedSound` falls back to the parrot's own ambient for a type outside the map

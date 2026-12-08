@@ -194,9 +194,11 @@ pub fn open_chest_vehicle_menu(server: &mut beichen_state::ServerState, player_i
     // `MenuProvider.getDisplayName` is `Entity.getDisplayName` (`Entity`): the custom name
     // or the entity type's name, for the hopper cart too.
     let title = custom_name.unwrap_or_else(|| Text::translatable(&type_key));
-    let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
-    p.container_counter = p.container_counter % 100 + 1;
-    let cid = p.container_counter;
+    let cid = {
+        let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
+        p.container_counter = p.container_counter % 100 + 1;
+        p.container_counter
+    };
     let menu_name = if is_hopper { "minecraft:hopper" } else { "minecraft:generic_9x3" };
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", menu_name).unwrap_or(2);
     let mut menu = if is_hopper {
@@ -205,6 +207,8 @@ pub fn open_chest_vehicle_menu(server: &mut beichen_state::ServerState, player_i
         beichen_menu::menus::entity_chest_menu(entity_id, cid, 3, items)
     };
     menu.id = cid;
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
+    let Some(p) = server.players_mut().players.get_mut(&player_id) else { return false };
     {
         use mc_protocol::packets::play_clientbound_world as wp;
         p.conn.send(
@@ -275,6 +279,7 @@ pub fn open_mount_inventory_menu(server: &mut beichen_state::ServerState, player
     };
     let mut menu = beichen_menu::menus::mount_inventory_menu(entity_id, mount_type, cid, storage, saddle, armor);
     menu.id = cid;
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, -1, "");
     {
         let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
         use mc_protocol::packets::play_clientbound_world as wp;

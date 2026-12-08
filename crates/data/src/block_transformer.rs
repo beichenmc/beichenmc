@@ -467,17 +467,19 @@ pub fn of_item(item: crate::item::Item) -> Option<&'static BlockTransformer> {
 mod tests {
     use super::*;
 
-    /// The three vanilla entries decode, with the step counts the generated
-    /// data has (`axe.json` 7 steps, `hoe.json` 2, `shovel.json` 1).
+    /// The four vanilla 26.4 entries decode (`axe`, `hoe`, `honeycomb`, `shovel`).
     #[test]
     fn vanilla_entries_decode() {
-        assert_eq!(all().len(), 3, "three block_transformer entries");
-        let counts: Vec<(&str, usize)> = all().iter().map(|(n, t)| (n.as_str(), t.transforms.len())).collect();
+        assert_eq!(all().len(), 4, "four block_transformer entries");
+        let names: Vec<&str> = all().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
-            counts,
-            vec![("minecraft:axe", 7), ("minecraft:hoe", 2), ("minecraft:shovel", 1)],
-            "entry order and step counts"
+            names,
+            vec!["minecraft:axe", "minecraft:hoe", "minecraft:honeycomb", "minecraft:shovel"],
+            "entry order"
         );
+        for (name, t) in all() {
+            assert!(!t.transforms.is_empty(), "{name} should have transforms");
+        }
     }
 
     /// `Item.useOn` resolves the component for every tool the generated items

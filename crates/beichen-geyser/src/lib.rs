@@ -3,13 +3,9 @@
 //! Runnable both embedded inside `beichenmc-proxy` (`[geyser]` config block) and as a
 //! standalone binary (`beichen-geyser --config geyser.toml`).
 
-pub mod auth;
+pub use beichen_bedrock::{auth, config, crypto, forms, mapping, nethernet, proto, raknet};
+
 pub mod chunk;
-pub mod config;
-pub mod mapping;
-pub mod nethernet;
-pub mod proto;
-pub mod raknet;
 pub mod session;
 pub mod translator;
 

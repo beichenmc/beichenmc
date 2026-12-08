@@ -67,7 +67,7 @@ fn transfer_cmd(ctx: &mut CommandCtx, port: i32, players: Option<String>) -> Res
     }
     for &eid in &targets {
         if let Some(p) = ctx.server.players().players.get(&eid) {
-            p.conn.send(Transfer::ID, &Transfer { host: host.clone(), port });
+            p.conn.send(Transfer::ID, &Transfer { host: host.clone(), port, properties: Vec::new() });
         }
     }
     let port = port.to_string();

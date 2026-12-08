@@ -1179,7 +1179,7 @@ pub struct NonPlayerEntity {
 #[inline]
 fn mob_shared_flags(
     on_fire: bool,
-    effects: &std::collections::BTreeMap<u16, mc_rules::effects::MobEffectInstance>,
+    effects: &mc_rules::effects::EffectMap,
 ) -> i8 {
     let mut flags = if on_fire { 1i8 } else { 0 };
     if !effects.is_empty() {
@@ -2113,6 +2113,12 @@ pub struct EntityStore {
     /// Lazily enabled by nearby-entity queries. Reuses the item grid's cell
     /// buckets, but includes EVERY entity (not only the AI snapshot's mobs).
     nearby: Option<NearbyEntities>,
+    /// Live eids of all `EntData::Item` entities in this store (maintained O(1)
+    /// on insert/remove so hopper ground-item suction never scans 8,000+ mobs).
+    item_eids: Vec<i32>,
+    /// Live eids of all Chest / Hopper minecarts in this store (maintained on
+    /// insert/remove so `hopper::container_at` never scans all entities).
+    container_cart_eids: Vec<i32>,
     /// Disabled for a listener-free server: no removal payloads or allocations.
     capture_removals: bool,
     removal_events: std::collections::VecDeque<(i32, RemovalCause)>,
@@ -2134,6 +2140,8 @@ impl Default for EntityStore {
             player_grid: PlayerGrid::default(),
             item_grid: ItemGrid::default(),
             nearby: None,
+            item_eids: Vec::new(),
+            container_cart_eids: Vec::new(),
             capture_removals: false,
             removal_events: std::collections::VecDeque::new(),
             removal_causes: FxHashMap::default(),
@@ -2579,8 +2587,21 @@ impl EntityStore {
         // between the tick's rebuild and a mob's loot pass must be reachable at
         // once. Rebuilding the grid only at the top of the tick made it
         // invisible until the next one.
-        if !e.removed && matches!(e.data, EntData::Item { .. }) {
-            self.item_grid.insert(e.pos.x, e.pos.z, e.eid);
+        if matches!(e.data, EntData::Item { .. }) {
+            self.item_eids.push(e.eid);
+            if !e.removed {
+                self.item_grid.insert(e.pos.x, e.pos.z, e.eid);
+            }
+        } else if matches!(
+            &e.data,
+            EntData::Minecart(c)
+                if matches!(
+                    c.kind,
+                    crate::entity::vehicle::MinecartKind::Chest
+                        | crate::entity::vehicle::MinecartKind::Hopper
+                )
+        ) {
+            self.container_cart_eids.push(e.eid);
         }
         if let Some(nearby) = &mut self.nearby {
             nearby.insert(&e);
@@ -2610,6 +2631,18 @@ impl EntityStore {
     #[inline]
     pub fn entries(&self) -> &[NonPlayerEntity] {
         &self.entries
+    }
+
+    /// Live eids of all `EntData::Item` entities currently in this store.
+    #[inline]
+    pub fn item_eids(&self) -> &[i32] {
+        &self.item_eids
+    }
+
+    /// Live eids of all Chest / Hopper minecarts currently in this store.
+    #[inline]
+    pub fn container_cart_eids(&self) -> &[i32] {
+        &self.container_cart_eids
     }
 
     /// Read-only view of the per-tick non-spectator `PlayerGrid` (for `PlayerView`).
@@ -2775,6 +2808,21 @@ impl EntityStore {
         // during a long tick, and so a re-used eid cannot inherit a slot.
         if matches!(self.entries[i].data, EntData::Item { .. }) {
             self.item_grid.forget(eid);
+            if let Some(pos) = self.item_eids.iter().position(|&id| id == eid) {
+                self.item_eids.swap_remove(pos);
+            }
+        } else if matches!(
+            &self.entries[i].data,
+            EntData::Minecart(c)
+                if matches!(
+                    c.kind,
+                    crate::entity::vehicle::MinecartKind::Chest
+                        | crate::entity::vehicle::MinecartKind::Hopper
+                )
+        ) {
+            if let Some(pos) = self.container_cart_eids.iter().position(|&id| id == eid) {
+                self.container_cart_eids.swap_remove(pos);
+            }
         }
         let last = self.entries.len() - 1;
         self.entries.swap(i, last);
@@ -3349,7 +3397,7 @@ mod item_grid_tests {
 #[cfg(test)]
 mod shared_flag_tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use mc_rules::effects::EffectMap;
 
     fn inst(name: &str) -> mc_rules::effects::MobEffectInstance {
         mc_rules::effects::MobEffectInstance::new(
@@ -3361,7 +3409,7 @@ mod shared_flag_tests {
     /// The three bits and nothing else, from O(1) probes.
     #[test]
     fn mob_shared_flags_sets_the_fire_invisibility_and_glowing_bits() {
-        let mut effects = BTreeMap::new();
+        let mut effects = EffectMap::new();
         assert_eq!(mob_shared_flags(false, &effects), 0);
         assert_eq!(mob_shared_flags(true, &effects), 1, "bit 0 on fire");
 
@@ -3377,7 +3425,7 @@ mod shared_flag_tests {
         assert_eq!(flags & crate::shared_flags::GLOWING, crate::shared_flags::GLOWING);
 
         // An unrelated effect sets neither.
-        let mut other = BTreeMap::new();
+        let mut other = EffectMap::new();
         other.insert(13u16, inst("minecraft:glowing"));
         other.clear();
         other.insert(18, inst("minecraft:poison"));

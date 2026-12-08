@@ -93,6 +93,7 @@ fn build_32x32_terrain_snapshot(store: &mut ArenaSnapshotStore) -> (u64, Vec<std
                     chunk: c,
                     unviewed_ticks: 0,
                     status: ChunkStatus::Full,
+                    in_halo: false,
                 },
             );
         }
@@ -421,6 +422,7 @@ fn sync_template_to_world_preserves_block_entities_and_cleans_live_stores() {
             chunk: c,
             unviewed_ticks: 0,
             status: ChunkStatus::Full,
+            in_halo: false,
         },
     );
 

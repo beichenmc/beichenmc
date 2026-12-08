@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 
 const FIXTURE: &str = include_str!("fixtures/palette_26_3.json");
 
-/// 26.3 `world_version` (`.vanilla/version.json`) and the reference regions' DataVersion.
-const WORLD_VERSION_26_3: i32 = 5023;
+/// 26.4 `world_version` (`.vanilla/version.json`) and the reference regions' DataVersion.
+const WORLD_VERSION_26_3: i32 = 5136;
 
 /// A written palette tag as the reference JSON shape: strings and compounds only.
 fn tag_json(tag: &Tag) -> Value {

@@ -43,7 +43,7 @@ impl FunctionContext {
 }
 
 /// `UnaryFunction.Type` (`UnaryFunction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryKind {
     Abs,
     Square,
@@ -109,7 +109,7 @@ impl UnaryKind {
 }
 
 /// `BinaryFunction.Type` (`BinaryFunction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryKind {
     Add,
     Sub,
@@ -120,7 +120,7 @@ pub enum BinaryKind {
 }
 
 /// `RoundFunction.Type` (`RoundFunction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RoundKind {
     Floor,
     Round,
@@ -131,7 +131,7 @@ pub enum RoundKind {
 impl RoundKind {
     /// `RoundFunction.roundToInteger` (`RoundFunction`).
     #[inline]
-    fn round_to_integer(self, input: f32) -> f32 {
+    pub(crate) fn round_to_integer(self, input: f32) -> f32 {
         match self {
             RoundKind::Floor => input.floor(),
             // `Math.round(float)` rounds half up.
@@ -149,7 +149,7 @@ impl RoundKind {
 }
 
 /// `DistanceMetric` (`DistanceMetric`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DistanceMetric {
     Euclidean,
     EuclideanSquared,
@@ -181,7 +181,7 @@ impl DistanceMetric {
 }
 
 /// `Direction.Axis`: the axis a `gradient` or `slice` varies along.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
     X,
     Y,
@@ -209,7 +209,7 @@ impl Axis {
 }
 
 /// `TilingMode` (`TilingMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TilingMode {
     ClampToEdge,
     Repeat,
@@ -340,7 +340,7 @@ pub(crate) enum Node {
 }
 
 /// `ShiftNoiseFunction` variants (`ShiftNoiseFunction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShiftKind {
     Shift,
     ShiftA,
@@ -360,6 +360,9 @@ pub struct DensityFunction {
     /// short-circuits and by the callers that bound a field.
     pub(crate) min_v: std::sync::Arc<[f32]>,
     pub(crate) max_v: std::sync::Arc<[f32]>,
+    /// Precomputed per-node Y-invariance table (computed once at compile time in O(N),
+    /// replacing repeated recursive tree walks per chunk in `NoiseChunk::wrap_df`).
+    y_inv: std::sync::Arc<[bool]>,
     /// The chunk's `Beardifier` (`Beardifier.CONTEXT_KEY`); `None` is
     /// `Beardifier.EMPTY` (0).
     beardifier: Option<std::sync::Arc<crate::structure::beardifier::Beardifier>>,
@@ -514,6 +517,12 @@ impl DensityFunction {
 
     pub fn max_value(&self, idx: u32) -> f32 {
         self.max_v[idx as usize]
+    }
+
+    /// O(1) lookup of precomputed Y-invariance for node `idx` (matching `density_sampler::y_invariant`).
+    #[inline]
+    pub(crate) fn is_y_invariant_node(&self, idx: u32) -> bool {
+        self.y_inv[idx as usize]
     }
 
     pub(crate) fn node(&self, idx: u32) -> &Node {
@@ -1139,7 +1148,7 @@ pub(crate) fn binary(kind: BinaryKind, left: f32, right: impl FnOnce() -> f32) -
 
 /// `GradientFunction.compute` per `TilingMode` (`GradientFunction`).
 #[allow(clippy::too_many_arguments)]
-fn gradient_at(
+pub(crate) fn gradient_at(
     axis: Axis,
     tiling: TilingMode,
     from_coordinate: i32,
@@ -1278,6 +1287,123 @@ fn canon(s: &str) -> String {
     }
 }
 
+/// Structural hash-consing key for pure, cache-free AST nodes so identical
+/// inline sub-expressions share one DAG node (never merging `Cache` or `Interpolated`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PureNodeKey {
+    Constant(u32),
+    Unary(UnaryKind, u32),
+    Binary(BinaryKind, u32, u32),
+    BinaryConst(BinaryKind, u32, u32, bool),
+    Clamp { input: u32, min: u32, max: u32 },
+    Round { kind: RoundKind, input: u32, multiple: u32 },
+    Pow { base: u32, exponent: u32 },
+    Lerp { alpha: u32, first: u32, second: u32 },
+    Gradient {
+        axis: Axis,
+        tiling: TilingMode,
+        from_coordinate: i32,
+        to_coordinate: i32,
+        from_value: u32,
+        to_value: u32,
+    },
+    Slice { axis: Axis, coordinate: i32, input: u32 },
+    Noise {
+        noise: u32,
+        xz_scale: u64,
+        y_scale: u64,
+        shift_x: Option<u32>,
+        shift_z: Option<u32>,
+    },
+    Shift { kind: ShiftKind, noise: u32 },
+    BlendAlpha,
+    BlendOffset,
+    Beardifier,
+    BlendDensity(u32),
+    RangeChoice {
+        input: u32,
+        min_inclusive: u32,
+        max_exclusive: u32,
+        when_in_range: u32,
+        when_out_of_range: u32,
+    },
+    DistanceToPoint { x: i32, y: i32, z: i32, metric: DistanceMetric },
+}
+
+fn pure_node_key(node: &Node) -> Option<PureNodeKey> {
+    Some(match *node {
+        Node::Constant(v) => PureNodeKey::Constant(v.to_bits()),
+        Node::Unary(k, a) => PureNodeKey::Unary(k, a),
+        Node::Binary(k, a, b) => PureNodeKey::Binary(k, a, b),
+        Node::BinaryConst(k, o, c, l) => PureNodeKey::BinaryConst(k, o, c.to_bits(), l),
+        Node::Clamp { input, min, max } => PureNodeKey::Clamp {
+            input,
+            min: min.to_bits(),
+            max: max.to_bits(),
+        },
+        Node::Round { kind, input, multiple } => PureNodeKey::Round { kind, input, multiple },
+        Node::Pow { base, exponent } => PureNodeKey::Pow { base, exponent },
+        Node::Lerp { alpha, first, second } => PureNodeKey::Lerp { alpha, first, second },
+        Node::Gradient {
+            axis,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } => PureNodeKey::Gradient {
+            axis,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value: from_value.to_bits(),
+            to_value: to_value.to_bits(),
+        },
+        Node::Slice { axis, coordinate, input } => PureNodeKey::Slice { axis, coordinate, input },
+        Node::Noise { noise, xz_scale, y_scale, shift_x, shift_z } => PureNodeKey::Noise {
+            noise,
+            xz_scale: xz_scale.to_bits(),
+            y_scale: y_scale.to_bits(),
+            shift_x,
+            shift_z,
+        },
+        Node::Shift { kind, noise } => PureNodeKey::Shift { kind, noise },
+        Node::BlendAlpha => PureNodeKey::BlendAlpha,
+        Node::BlendOffset => PureNodeKey::BlendOffset,
+        Node::Beardifier => PureNodeKey::Beardifier,
+        Node::BlendDensity(inner) => PureNodeKey::BlendDensity(inner),
+        Node::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } => PureNodeKey::RangeChoice {
+            input,
+            min_inclusive: min_inclusive.to_bits(),
+            max_exclusive: max_exclusive.to_bits(),
+            when_in_range,
+            when_out_of_range,
+        },
+        Node::DistanceToPoint { x, y, z, metric } => PureNodeKey::DistanceToPoint { x, y, z, metric },
+        Node::Cache(_)
+        | Node::Interpolated { .. }
+        | Node::IntervalSelect { .. }
+        | Node::Spline(_)
+        | Node::FindTopSurface { .. }
+        | Node::OldBlendedNoise(_)
+        | Node::EndIsland(_) => return None,
+    })
+}
+
+fn spline_y_inv(spline: &Spline, y_inv: &[bool]) -> bool {
+    y_inv[spline.coordinate as usize]
+        && spline.values.iter().all(|v| match v {
+            SplineValue::Constant(_) => true,
+            SplineValue::Multi(inner) => spline_y_inv(inner, y_inv),
+        })
+}
+
 /// Compiles one density document into a [`DensityFunction`].
 pub struct Compiler<'a> {
     pub density_json: &'a FxHashMap<String, Value>,
@@ -1286,6 +1412,7 @@ pub struct Compiler<'a> {
     pub use_legacy: bool,
     pub positional: mc_random::PositionalRandomFactory,
     nodes: Vec<Node>,
+    cse: FxHashMap<PureNodeKey, u32>,
     named: FxHashMap<String, u32>,
     noise_by_id: FxHashMap<String, u32>,
     noises: Vec<NoiseStack>,
@@ -1308,6 +1435,7 @@ impl<'a> Compiler<'a> {
             use_legacy,
             positional,
             nodes: Vec::new(),
+            cse: FxHashMap::default(),
             named: FxHashMap::default(),
             noise_by_id: FxHashMap::default(),
             noises: Vec::new(),
@@ -1317,15 +1445,33 @@ impl<'a> Compiler<'a> {
     }
 
     fn push(&mut self, n: Node) -> u32 {
+        if let Some(key) = pure_node_key(&n) {
+            if let Some(&existing) = self.cse.get(&key) {
+                return existing;
+            }
+            let i = self.nodes.len() as u32;
+            self.nodes.push(n);
+            self.cse.insert(key, i);
+            return i;
+        }
         let i = self.nodes.len() as u32;
         self.nodes.push(n);
         i
+    }
+
+    #[inline]
+    fn const_val(&self, idx: u32) -> Option<f32> {
+        match self.nodes[idx as usize] {
+            Node::Constant(v) => Some(v),
+            _ => None,
+        }
     }
 
     pub fn finish(self, root: u32) -> DensityFunction {
         let n = self.nodes.len();
         let mut min_v = vec![0.0f32; n];
         let mut max_v = vec![0.0f32; n];
+        let mut y_inv = vec![false; n];
         for i in 0..n {
             let (lo, hi) = node_bounds(
                 &self.nodes[i],
@@ -1336,6 +1482,40 @@ impl<'a> Compiler<'a> {
             );
             min_v[i] = lo;
             max_v[i] = hi;
+            y_inv[i] = match &self.nodes[i] {
+                Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
+                Node::Gradient { axis, .. } => !matches!(axis, Axis::Y),
+                Node::Slice { axis: Axis::Y, .. } => true,
+                Node::Slice { input, .. }
+                | Node::Cache(input)
+                | Node::Unary(_, input)
+                | Node::BinaryConst(_, input, _, _)
+                | Node::Clamp { input, .. } => y_inv[*input as usize],
+                Node::Binary(_, a, b)
+                | Node::Pow { base: a, exponent: b }
+                | Node::Round { input: a, multiple: b, .. } => {
+                    y_inv[*a as usize] && y_inv[*b as usize]
+                }
+                Node::Lerp { alpha, first, second } => {
+                    y_inv[*alpha as usize] && y_inv[*first as usize] && y_inv[*second as usize]
+                }
+                Node::Noise { y_scale, shift_x, shift_z, .. } => {
+                    *y_scale == 0.0
+                        && shift_x.is_none_or(|s| y_inv[s as usize])
+                        && shift_z.is_none_or(|s| y_inv[s as usize])
+                }
+                Node::Shift { kind, .. } => !matches!(kind, ShiftKind::Shift),
+                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                    y_inv[*input as usize]
+                        && y_inv[*when_in_range as usize]
+                        && y_inv[*when_out_of_range as usize]
+                }
+                Node::IntervalSelect { input, functions, .. } => {
+                    y_inv[*input as usize] && functions.iter().all(|&f| y_inv[f as usize])
+                }
+                Node::Spline(spline) => spline_y_inv(spline, &y_inv),
+                _ => false,
+            };
         }
         DensityFunction {
             nodes: self.nodes.into(),
@@ -1345,6 +1525,7 @@ impl<'a> Compiler<'a> {
             islands: self.islands.into(),
             min_v: min_v.into(),
             max_v: max_v.into(),
+            y_inv: y_inv.into(),
             beardifier: None,
             #[cfg(feature = "vanilla-aot")]
             aot_ore_vein: None,
@@ -1407,6 +1588,9 @@ impl<'a> Compiler<'a> {
                 let input = self.compile_value(&v["input"]);
                 let min = v["min"].as_f64().unwrap() as f32;
                 let max = v["max"].as_f64().unwrap() as f32;
+                if let Some(val) = self.const_val(input) {
+                    return self.push(Node::Constant(mth::clamp_f32(val, min, max)));
+                }
                 self.push(Node::Clamp { input, min, max })
             }
             "floor" => self.round(RoundKind::Floor, v),
@@ -1422,6 +1606,17 @@ impl<'a> Compiler<'a> {
                 let alpha = self.compile_value(&v["alpha"]);
                 let first = self.compile_value(&v["first"]);
                 let second = self.compile_value(&v["second"]);
+                if let Some(a) = self.const_val(alpha) {
+                    if a == 0.0 {
+                        return first;
+                    }
+                    if a == 1.0 {
+                        return second;
+                    }
+                    if let (Some(f), Some(s)) = (self.const_val(first), self.const_val(second)) {
+                        return self.push(Node::Constant(mth::lerp_f32(a, f, s)));
+                    }
+                }
                 self.push(Node::Lerp {
                     alpha,
                     first,
@@ -1455,6 +1650,18 @@ impl<'a> Compiler<'a> {
                     input,
                     cell_size_xz: v["cell_size_xz"].as_i64().unwrap() as i32,
                     cell_size_y: v["cell_size_y"].as_i64().unwrap() as i32,
+                })
+            }
+            "upscale" => {
+                let input = self.compile_value(&v["input"]);
+                let cx = v["x"]["cell_size"].as_i64().unwrap() as i32;
+                let cy = v["y"]["cell_size"].as_i64().unwrap() as i32;
+                let cz = v["z"]["cell_size"].as_i64().unwrap() as i32;
+                assert_eq!(cx, cz, "asymmetric upscale x/z cell_size unsupported yet");
+                self.push(Node::Interpolated {
+                    input,
+                    cell_size_xz: cx,
+                    cell_size_y: cy,
                 })
             }
             "cache" => {
@@ -1527,10 +1734,19 @@ impl<'a> Compiler<'a> {
                 let input = self.compile_value(&v["input"]);
                 let when_in_range = self.compile_value(&v["when_in_range"]);
                 let when_out_of_range = self.compile_value(&v["when_out_of_range"]);
+                let min_inclusive = v["min_inclusive"].as_f64().unwrap() as f32;
+                let max_exclusive = v["max_exclusive"].as_f64().unwrap() as f32;
+                if let Some(val) = self.const_val(input) {
+                    return if val >= min_inclusive && val < max_exclusive {
+                        when_in_range
+                    } else {
+                        when_out_of_range
+                    };
+                }
                 self.push(Node::RangeChoice {
                     input,
-                    min_inclusive: v["min_inclusive"].as_f64().unwrap() as f32,
-                    max_exclusive: v["max_exclusive"].as_f64().unwrap() as f32,
+                    min_inclusive,
+                    max_exclusive,
                     when_in_range,
                     when_out_of_range,
                 })
@@ -1610,11 +1826,14 @@ impl<'a> Compiler<'a> {
 
     fn unary(&mut self, kind: UnaryKind, v: &Value) -> u32 {
         let input = self.compile_value(&v["input"]);
+        if let Some(val) = self.const_val(input) {
+            return self.push(Node::Constant(kind.apply(val)));
+        }
         self.push(Node::Unary(kind, input))
     }
 
     /// `BinaryFunction.compileSampler`'s constant folds
-    /// (`BinaryFunction`).
+    /// (`BinaryFunction`), plus bit-exact constant folding for named/folded constants.
     fn binary(&mut self, kind: BinaryKind, v: &Value) -> u32 {
         let left_v = &v["left"];
         let right_v = &v["right"];
@@ -1622,27 +1841,53 @@ impl<'a> Compiler<'a> {
         let right_const = right_v.as_f64();
         match (left_const, right_const) {
             (Some(c), _) => {
+                let c = c as f32;
                 let other = self.compile_value(right_v);
-                self.push(Node::BinaryConst(kind, other, c as f32, true))
+                if let Some(r) = self.const_val(other) {
+                    return self.push(Node::Constant(binary(kind, c, || r)));
+                }
+                self.push(Node::BinaryConst(kind, other, c, true))
             }
             (None, Some(c)) => {
+                let c = c as f32;
                 let other = self.compile_value(left_v);
                 // A constant divisor folds to a multiply by the reciprocal
                 // (`BinaryFunction`).
                 if kind == BinaryKind::Div {
-                    return self.push(Node::BinaryConst(
-                        BinaryKind::Mul,
-                        other,
-                        1.0 / c as f32,
-                        false,
-                    ));
+                    let recip = 1.0 / c;
+                    if let Some(l) = self.const_val(other) {
+                        return self.push(Node::Constant(binary(BinaryKind::Mul, l, || recip)));
+                    }
+                    return self.push(Node::BinaryConst(BinaryKind::Mul, other, recip, false));
                 }
-                self.push(Node::BinaryConst(kind, other, c as f32, false))
+                if let Some(l) = self.const_val(other) {
+                    return self.push(Node::Constant(binary(kind, l, || c)));
+                }
+                self.push(Node::BinaryConst(kind, other, c, false))
             }
             (None, None) => {
                 let a = self.compile_value(left_v);
                 let b = self.compile_value(right_v);
-                self.push(Node::Binary(kind, a, b))
+                match (self.const_val(a), self.const_val(b)) {
+                    (Some(av), Some(bv)) => self.push(Node::Constant(binary(kind, av, || bv))),
+                    (Some(av), None)
+                        if matches!(
+                            kind,
+                            BinaryKind::Add | BinaryKind::Sub | BinaryKind::Mul | BinaryKind::Div
+                        ) =>
+                    {
+                        self.push(Node::BinaryConst(kind, b, av, true))
+                    }
+                    (None, Some(bv))
+                        if matches!(
+                            kind,
+                            BinaryKind::Add | BinaryKind::Sub | BinaryKind::Mul | BinaryKind::Div
+                        ) =>
+                    {
+                        self.push(Node::BinaryConst(kind, a, bv, false))
+                    }
+                    _ => self.push(Node::Binary(kind, a, b)),
+                }
             }
         }
     }
@@ -1935,7 +2180,7 @@ pub trait BlendSamples {
 const DENSITY_TYPES: &[&str] = &[
     "constant", "abs", "square", "cube", "sqrt", "half_negative", "quarter_negative", "reciprocal",
     "negate", "squeeze", "log", "sign", "add", "sub", "mul", "div", "min", "max", "clamp", "floor",
-    "round", "ceil", "truncate", "pow", "lerp", "gradient", "slice", "interpolated", "cache",
+    "round", "ceil", "truncate", "pow", "lerp", "gradient", "slice", "interpolated", "upscale", "cache",
     "blend_alpha", "blend_offset", "blend_density", "beardifier", "noise", "shift", "shift_a",
     "shift_b", "interval_select", "range_choice", "spline", "old_blended_noise", "end_outer_islands",
     "find_top_surface", "distance_to_point",
@@ -2007,6 +2252,7 @@ fn node_fields(bare: &str) -> &'static [NodeField] {
             NodeField::Integer("cell_size_xz"),
             NodeField::Integer("cell_size_y"),
         ],
+        "upscale" => &[NodeField::Child("input")],
         "noise" => &[NodeField::Number("xz_scale"), NodeField::Number("y_scale")],
         // `noise` is checked by the registry walk (`noise_known`).
         "shift" | "shift_a" | "shift_b" | "blend_alpha" | "blend_offset" | "beardifier"

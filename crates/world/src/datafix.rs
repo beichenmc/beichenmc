@@ -49,9 +49,10 @@
 
 use mc_nbt::{Compound, Tag};
 
-/// Key of the newest fixer this module runs (`UnfilledBuriedTreasureMapFix`, `DataFixers`).
+/// Key of the newest fixer this module runs (26.4 `5123`: Remove flowing fluid types fix).
 /// Data at or above it needs nothing from here.
-const NEWEST_KEY: i32 = 5016;
+const NEWEST_KEY: i32 = 5123;
+const KEY_REMOVE_FLOWING_FLUIDS: i32 = 5123;
 
 /// Key of the newest level-key fixer this module runs (`LevelDatDifficultyFix`, 4771,
 /// `DataFixers`; the 4771 `LevelDatToSavedDataPreparationFix` renames are NOT applied —
@@ -518,8 +519,27 @@ pub fn fix_chunk(chunk: &mut Compound, from: i32) {
         return;
     }
     fix_blending_heights(chunk, from);
+    fix_fluid_ticks(chunk, from);
     list_compounds(chunk.get_mut("block_entities"), |be| {
         fix_block_entity(be, from)
+    });
+}
+
+/// 26.4 schema 5123 (`Remove flowing fluid types fix`): rewrites legacy
+/// `minecraft:flowing_water` -> `minecraft:water` and `minecraft:flowing_lava` -> `minecraft:lava`
+/// inside saved `fluid_ticks`.
+fn fix_fluid_ticks(chunk: &mut Compound, from: i32) {
+    if from >= KEY_REMOVE_FLOWING_FLUIDS {
+        return;
+    }
+    list_compounds(chunk.get_mut("fluid_ticks"), |tick| {
+        if let Some(Tag::String(id)) = tick.get_mut("i") {
+            match id.as_str() {
+                "minecraft:flowing_water" => *id = "minecraft:water".to_string(),
+                "minecraft:flowing_lava" => *id = "minecraft:lava".to_string(),
+                _ => {}
+            }
+        }
     });
 }
 

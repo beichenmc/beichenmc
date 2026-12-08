@@ -118,13 +118,14 @@ pub fn cached_limbo_update_tags(client_ver: ProtocolVersion) -> Option<(i32, Vec
                 } else {
                     maps.play_s2c(ver, PlayClientbound::UpdateTags)?
                 };
-                if ver == ProtocolVersion::V26_3 {
+                if ver == ProtocolVersion::V26_4 {
                     Some((pkt_id, body_263.clone()))
                 } else {
-                    let cfg_state = build_limbo_config_state(ver);
+                    let cfg_state =
+                        beichen_via::config_phase::build_config_state_between(ProtocolVersion::V26_4, ver);
                     let mut r = body_263.as_slice();
                     let mut out = Vec::with_capacity(body_263.len());
-                    translate_update_tags(&mut r, &mut out, ProtocolVersion::V26_3, ver, &cfg_state)
+                    translate_update_tags(&mut r, &mut out, ProtocolVersion::V26_4, ver, &cfg_state)
                         .ok()?;
                     Some((pkt_id, out))
                 }
@@ -146,7 +147,13 @@ pub(crate) fn is_minecraft_brand_payload(body: &[u8]) -> bool {
 
 fn block_state_id_or(name: &str, fallback: i32) -> i32 {
     Block::from_name(name)
-        .map(|b| b.default_state().0 as i32)
+        .map(|b| {
+            ViaMappings::global().map_block_state(
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V26_3,
+                b.default_state().0 as i32,
+            )
+        })
         .unwrap_or(fallback)
 }
 

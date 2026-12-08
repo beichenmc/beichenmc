@@ -141,6 +141,8 @@ fn a_warden_vibration_in_flight_reaches_its_source_after_a_restart() {
         post_step_from(&mut srv, source, BlockPos::new(-1, 201, 0));
         srv.tick_n(2);
         assert!(warden_in_flight(&srv, eid), "the vibration is still travelling at the save");
+        // Drop setup_platform's persisted /forceload pin so the rebooted chunks stay idle until a player joins.
+        srv.cmd("forceload remove all");
         srv.server.save_all();
     }
 
@@ -173,6 +175,8 @@ fn a_sculk_sensor_vibration_in_flight_is_delivered_after_a_restart() {
         // Two ticks: the candidate is chosen on the second, travelling from then on.
         srv.tick_n(2);
         assert!(sensor_in_flight(&srv), "the sensor's vibration is still travelling at the save");
+        // Drop setup_platform's persisted /forceload pin so the rebooted chunks stay idle until a player joins.
+        srv.cmd("forceload remove all");
         srv.server.save_all();
     }
 

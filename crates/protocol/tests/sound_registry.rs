@@ -293,16 +293,14 @@ const SOUNDS_EMITTED: &[&str] = &[
     "minecraft:entity.generic.hurt",
     "minecraft:entity.generic.death",
     "minecraft:ui.cartography_table.take_result",
-    // Parrot imitations (`PARROT_IMITATIONS`, `pets.rs`): the table's sound
-    // column, including HAPPY_GHAST -> SoundEvents.EMPTY, which is the
-    // registered `intentionally_empty` (`SoundEvents`).
+    // Parrot imitations (`PARROT_IMITATIONS`, `pets.rs`): 26.4 removed
+    // `SoundEvents.EMPTY` (`minecraft:intentionally_empty`) and `HAPPY_GHAST`.
     "minecraft:entity.parrot.ambient",
     "minecraft:entity.parrot.imitate.blaze",
     "minecraft:entity.parrot.imitate.creeper",
     "minecraft:entity.parrot.imitate.ghast",
     "minecraft:entity.parrot.imitate.warden",
     "minecraft:entity.parrot.imitate.zombie",
-    "minecraft:intentionally_empty",
     "minecraft:block.respawn_anchor.deplete",
     "minecraft:block.respawn_anchor.set_spawn",
     "minecraft:block.respawn_anchor.ambient",

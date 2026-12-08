@@ -288,6 +288,10 @@ pub struct Chunk {
     /// without duplicating section palettes or block arrays; mutations call
     /// `Arc::make_mut` only on touched sections.
     pub sections: Vec<Option<Arc<Section>>>,
+    /// Bitmask of content section indices (`< 32`) whose `Section::is_randomly_ticking()`
+    /// is true. Lets random-tick loops skip inert sections via `trailing_zeros()` without
+    /// chasing `Option<Arc<Section>>` pointers.
+    pub random_tick_section_mask: u32,
     /// `FINAL_HEIGHTMAPS` in `HEIGHTMAP_KINDS` order
     /// [WorldSurface, OceanFloor, MotionBlocking, MotionBlockingNoLeaves].
     pub heightmaps: [Heightmap; 4],
@@ -353,6 +357,7 @@ impl Chunk {
             replaceable: false,
             range,
             sections: (0..range.section_count()).map(|_| None).collect(),
+            random_tick_section_mask: 0,
             // `Heightmap(chunk, type)` sizes and offsets by the level range
             // (`Heightmap`) — an overworld-shaped map would read
             // every End/Nether height 64 blocks low.
@@ -544,6 +549,32 @@ impl Chunk {
         y >= r.min_y && y < r.max_y()
     }
 
+    /// Recompute [`Self::random_tick_section_mask`] from `self.sections`.
+    #[inline]
+    pub fn sync_random_tick_mask(&mut self) {
+        let mut mask = 0u32;
+        for (i, sec_opt) in self.sections.iter().enumerate().take(32) {
+            if sec_opt.as_deref().is_some_and(Section::is_randomly_ticking) {
+                mask |= 1u32 << i;
+            }
+        }
+        self.random_tick_section_mask = mask;
+    }
+
+    /// Install section `idx` and keep [`Self::random_tick_section_mask`] in sync.
+    #[inline]
+    pub fn set_section(&mut self, idx: usize, section: Option<Arc<Section>>) {
+        let ticking = section.as_deref().is_some_and(Section::is_randomly_ticking);
+        self.sections[idx] = section;
+        if idx < 32 {
+            if ticking {
+                self.random_tick_section_mask |= 1u32 << idx;
+            } else {
+                self.random_tick_section_mask &= !(1u32 << idx);
+            }
+        }
+    }
+
     /// Read-only access to section `idx`.
     #[inline]
     pub fn section(&self, idx: usize) -> Option<&Section> {
@@ -613,10 +644,20 @@ impl Chunk {
                 }
             }
         }
-        let section = self.ensure_section_mut(idx);
-        let old = section.set_block(lx, ly, lz, state);
+        let (old, now_ticking) = {
+            let section = self.ensure_section_mut(idx);
+            let old = section.set_block(lx, ly, lz, state);
+            (old, section.is_randomly_ticking())
+        };
         if old == state {
             return None;
+        }
+        if idx < 32 {
+            if now_ticking {
+                self.random_tick_section_mask |= 1u32 << idx;
+            } else {
+                self.random_tick_section_mask &= !(1u32 << idx);
+            }
         }
         // Heightmap updates (LevelChunk).
         let mut maps = std::mem::take(&mut self.heightmaps);

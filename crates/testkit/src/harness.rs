@@ -495,6 +495,22 @@ impl TestServer {
         self.rt.as_ref().expect("runtime live")
     }
 
+    /// Start a native in-process Bedrock UDP (RakNet + NetherNet) + signaling listener
+    /// bound to `127.0.0.1:0` wired directly into this `TestServer`'s `NetShared` (no proxy hop).
+    pub fn start_bedrock_listener(
+        &self,
+    ) -> anyhow::Result<beichen_server::net::bedrock_listener::RunningBedrockListener> {
+        let mut cfg = self.server.core.config.clone();
+        cfg.bedrock.enabled = true;
+        cfg.bedrock.bind = "127.0.0.1:0".into();
+        cfg.bedrock.transport = "both".into();
+        cfg.bedrock.auth_type = "offline".into();
+        cfg.bedrock.view_distance = 2;
+        cfg.bedrock.motd_line1 = "BeichenMC Native Bedrock".into();
+        self.rt()
+            .block_on(self.shared.start_bedrock_listener(Arc::new(cfg)))
+    }
+
     /// Run one tick (`tick::run`'s loop body without the pacing sleep), delivery-aware. Before it, every connected client
     /// answers its pending KeepAlives (`ClientLink::answer_keepalives`): a server-only loop must not look like an
     /// unresponsive client to the server's 15 s rule (`ServerCommonPacketListenerImpl.keepConnectionAlive`). Then the tick

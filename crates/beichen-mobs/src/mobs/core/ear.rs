@@ -124,6 +124,7 @@ pub fn activation_type_for_type(entity_type: &str) -> ActivationType {
         "minecraft:breeze" | "minecraft:cave_spider" | "minecraft:creaking" |
         "minecraft:creeper" | "minecraft:drowned" |
         "minecraft:elder_guardian" | "minecraft:enderman" | "minecraft:endermite" |
+        "minecraft:frostbite" |
         "minecraft:giant" | "minecraft:guardian" | "minecraft:hoglin" | "minecraft:husk" |
         "minecraft:magma_cube" | "minecraft:parched" | "minecraft:piglin" |
         "minecraft:piglin_brute" | "minecraft:shulker" | "minecraft:silverfish" |

@@ -194,6 +194,28 @@ pub fn build_engine_config(opts: &EngineConfigOptions<'_>) -> wasmtime::Result<C
     config.wasm_component_model(true);
     config.consume_fuel(opts.fuel);
     config.epoch_interruption(true);
+    // Zero-bounds-check + loop-invariant linear-memory base pointers on 64-bit
+    // hosts: 4 GiB virtual reservation + 32 MiB guard region + signals-based
+    // traps + immobile base pointers let Cranelift hoist the memory base out
+    // of guest loops and eliminate per-load bounds checks without changing
+    // `StoreLimitsBuilder` per-plugin RAM caps.
+    #[cfg(target_pointer_width = "64")]
+    {
+        config.signals_based_traps(true);
+        config.memory_reservation(1u64 << 32);
+        config.memory_guard_size(32 * 1024 * 1024);
+        config.memory_may_move(false);
+        config.memory_init_cow(true);
+    }
+    // Enable Cranelift cross-module & intra-module function inlining so
+    // Component Model adapter calls inline away in `.cwasm` AOT output.
+    // Set unconditionally (even when `compiler` is disabled) because Wasmtime
+    // serializes `tunables.inlining` and checks it on `.cwasm` deserialization.
+    config.compiler_inlining(wasmtime::Inlining::Yes);
+    #[cfg(feature = "compiler")]
+    {
+        config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+    }
     // Name compiled guest functions in /tmp/perf-<pid>.map so the
     // built-in sampling profiler can attribute their frames (Wasmtime 49
     // already keeps frame pointers in guest code unconditionally). Only
@@ -734,7 +756,20 @@ pub mod item_meta {
     });
 }
 
+/// Optional host import (`beichenmc:bedrock@0.1.0`) exposing native Bedrock crossplay
+/// session metadata (`is-bedrock`, `device-os`, `input-mode`, `xuid`, `get-player-info`)
+/// without modifying the frozen `0.14.0` WIT surface.
+pub mod bedrock {
+    wasmtime::component::bindgen!({
+        world: "bedrock-guest",
+        path: "wit-bedrock",
+        imports: { default: trappable },
+    });
+}
+
 use arena::beichenmc::arena::arena as arena_wit;
+use bedrock::beichenmc::bedrock::host as bedrock_wit;
+use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
@@ -879,6 +914,8 @@ pub trait PluginCtx:
     + 'static
     + GuiInstanceLookup
     + arena_wit::Host
+    + bedrock_wit::Host
+    + bedrock_types_wit::Host
     + item_meta_wit::Host
     + team_nametag_wit::Host
     + udp_wit::Host
@@ -912,6 +949,8 @@ impl<T> PluginCtx for T where
         + 'static
         + GuiInstanceLookup
         + arena_wit::Host
+        + bedrock_wit::Host
+        + bedrock_types_wit::Host
         + item_meta_wit::Host
         + team_nametag_wit::Host
         + udp_wit::Host
@@ -1413,6 +1452,8 @@ impl<C: PluginCtx> PluginHost<C> {
         gui_context_wit::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
         // Server-facing interfaces: registered against the context.
         arena_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        bedrock_types_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        bedrock_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         item_meta_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;

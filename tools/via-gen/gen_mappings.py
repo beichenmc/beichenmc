@@ -2,7 +2,7 @@
 """
 Generate runtime multi-version mapping archive `vanilla-data/via/mappings.bin.zlib`
 (and optionally `crates/beichen-via/src/generated.rs`) locally from official Mojang
-server JAR `--reports --server` outputs for protocols 763 (1.20) ..= 777 (26.3).
+server JAR `--reports --server` outputs for protocols 763 (1.20) ..= 778 (26.4).
 
 Minecraft EULA Notice:
   The generated `mappings.bin.zlib` archive contains Mojang-derived registry tables
@@ -25,24 +25,25 @@ import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# Ordered protocol versions covered by `beichen-via` (15 versions: 763..=777).
+# Ordered protocol versions covered by `beichen-via` (16 versions: 763..=778).
 # (rust_variant, proto_num, report_dir, display_name, pack_version, prismarine_ver_if_no_packets_json)
 VERSIONS: List[Tuple[str, int, str, str, str, Optional[str]]] = [
-    ("V1_20",    763, "1.20.1",  "1.20.1",  "1.20.1",  "1.20"),
-    ("V1_20_2",  764, "1.20.2",  "1.20.2",  "1.20.2",  "1.20.2"),
-    ("V1_20_3",  765, "1.20.4",  "1.20.4",  "1.20.4",  "1.20.3"),
-    ("V1_20_5",  766, "1.20.6",  "1.20.6",  "1.20.6",  "1.20.5"),
-    ("V1_21",    767, "1.21.1",  "1.21.1",  "1.21.1",  None),
-    ("V1_21_2",  768, "1.21.3",  "1.21.3",  "1.21.3",  None),
-    ("V1_21_4",  769, "1.21.4",  "1.21.4",  "1.21.4",  None),
-    ("V1_21_5",  770, "1.21.5",  "1.21.5",  "1.21.5",  None),
-    ("V1_21_6",  771, "1.21.6",  "1.21.6",  "1.21.6",  None),
-    ("V1_21_7",  772, "1.21.8",  "1.21.8",  "1.21.8",  None),
-    ("V1_21_9",  773, "1.21.10", "1.21.10", "1.21.10", None),
-    ("V1_21_11", 774, "1.21.11", "1.21.11", "1.21.11", None),
-    ("V26_1",    775, "26.1.2",  "26.1.2",  "26.1.2",  None),
-    ("V26_2",    776, "26.2",    "26.2",    "26.2",    None),
-    ("V26_3",    777, "26.3",    "26.3",    "26.3",    None),
+    ("V1_20",    763, "1.20.1",    "1.20.1",    "1.20.1",    "1.20"),
+    ("V1_20_2",  764, "1.20.2",    "1.20.2",    "1.20.2",    "1.20.2"),
+    ("V1_20_3",  765, "1.20.4",    "1.20.4",    "1.20.4",    "1.20.3"),
+    ("V1_20_5",  766, "1.20.6",    "1.20.6",    "1.20.6",    "1.20.5"),
+    ("V1_21",    767, "1.21.1",    "1.21.1",    "1.21.1",    None),
+    ("V1_21_2",  768, "1.21.3",    "1.21.3",    "1.21.3",    None),
+    ("V1_21_4",  769, "1.21.4",    "1.21.4",    "1.21.4",    None),
+    ("V1_21_5",  770, "1.21.5",    "1.21.5",    "1.21.5",    None),
+    ("V1_21_6",  771, "1.21.6",    "1.21.6",    "1.21.6",    None),
+    ("V1_21_7",  772, "1.21.8",    "1.21.8",    "1.21.8",    None),
+    ("V1_21_9",  773, "1.21.10",   "1.21.10",   "1.21.10",   None),
+    ("V1_21_11", 774, "1.21.11",   "1.21.11",   "1.21.11",   None),
+    ("V26_1",    775, "26.1.2",    "26.1.2",    "26.1.2",    None),
+    ("V26_2",    776, "26.2",      "26.2",      "26.2",      None),
+    ("V26_3",    777, "26.3",      "26.3",      "26.3",      None),
+    ("V26_4",    778, "26.4",      "26.4",      "26.4",      None),
 ]
 
 STATIC_REGISTRIES: List[Tuple[str, str]] = [
@@ -372,6 +373,42 @@ SYNCED_REGISTRIES_BY_PROTO: Dict[int, List[str]] = {
         "minecraft:block_transformer",
         "minecraft:worldgen/block_state_provider",
     ],
+    778: [
+        "minecraft:worldgen/biome",
+        "minecraft:chat_type",
+        "minecraft:trim_pattern",
+        "minecraft:trim_material",
+        "minecraft:wolf_variant",
+        "minecraft:wolf_sound_variant",
+        "minecraft:pig_variant",
+        "minecraft:pig_sound_variant",
+        "minecraft:frog_variant",
+        "minecraft:cat_variant",
+        "minecraft:cat_sound_variant",
+        "minecraft:cow_variant",
+        "minecraft:cow_sound_variant",
+        "minecraft:chicken_variant",
+        "minecraft:chicken_sound_variant",
+        "minecraft:zombie_nautilus_variant",
+        "minecraft:painting_variant",
+        "minecraft:sulfur_cube_archetype",
+        "minecraft:dimension_type",
+        "minecraft:damage_type",
+        "minecraft:banner_pattern",
+        "minecraft:enchantment",
+        "minecraft:jukebox_song",
+        "minecraft:instrument",
+        "minecraft:test_environment",
+        "minecraft:test_instance",
+        "minecraft:dialog",
+        "minecraft:world_clock",
+        "minecraft:timeline",
+        "minecraft:decorated_pot_pattern",
+        "minecraft:block_transformer",
+        "minecraft:worldgen/block_state_provider",
+        "minecraft:block_sound_set",
+        "minecraft:dispense_behavior",
+    ],
 }
 
 # Packet resource renames unified to a single canonical resource name across versions.
@@ -478,6 +515,16 @@ BLOCK_FALLBACK_RULES: List[Tuple[str, str]] = [
     ("golden_dandelion", "dandelion"),
     ("test_block", "structure_block"),
     ("test_instance_block", "structure_block"),
+    # 26.4 ice/calcite/snow/soulshale blocks
+    ("brittle_ice", "packed_ice"),
+    ("chiseled_packed_ice", "packed_ice"),
+    ("packed_ice_brick", "packed_ice"),
+    ("chiseled_soulshale", "soul_sand"),
+    ("ice_crystal", "blue_ice"),
+    ("icicle", "pointed_dripstone"),
+    ("snow_brick", "snow_block"),
+    ("polished_calcite", "calcite"),
+    ("calcite_", "calcite"),
 ]
 
 ENTITY_DOWNGRADE_FALLBACKS: Dict[str, str] = {
@@ -498,6 +545,8 @@ ENTITY_DOWNGRADE_FALLBACKS: Dict[str, str] = {
     "minecraft:parched": "minecraft:skeleton",
     "minecraft:sulfur_cube": "minecraft:slime",
     "minecraft:cushion": "minecraft:armor_stand",
+    "minecraft:frostbite": "minecraft:stray",
+    "minecraft:ice_ball": "minecraft:snowball",
 }
 
 
@@ -866,7 +915,7 @@ def generate_rust(
 ) -> str:
     lines: List[str] = []
     lines.append("// @generated by tools/via-gen/gen_mappings.py — DO NOT EDIT BY HAND.")
-    lines.append("// Source: official Mojang server.jar --reports for 1.20.1 (763) .. 26.3 (777).")
+    lines.append("// Source: official Mojang server.jar --reports for 1.20.1 (763) .. 26.4 (778).")
     lines.append("")
     lines.append("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]")
     lines.append("#[repr(u8)]")

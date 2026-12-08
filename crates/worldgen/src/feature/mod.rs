@@ -843,6 +843,21 @@ pub trait FeatureLevel {
     /// `chunk.getHeight(type, x&15, z&15) + 1`.
     fn get_height(&mut self, map: HeightmapType, x: i32, z: i32) -> i32;
 
+    /// Read-only heightmap query used by `BlockPredicate::BelowHeightmap`.
+    /// Defaults to scanning the column from top to bottom via `get_block_state`;
+    /// `FeatureRegion` and `LiveLevel` override it to read their live heightmaps.
+    fn get_height_readonly(&self, map: HeightmapType, x: i32, z: i32) -> i32 {
+        let min_y = self.min_y();
+        let top_y = min_y + self.height() - 1;
+        for y in (min_y..=top_y).rev() {
+            let s = self.get_block_state(BlockPos::new(x, y, z));
+            if !s.is_air() && map.is_opaque(s) {
+                return y + 1;
+            }
+        }
+        min_y
+    }
+
     /// `LevelHeightAccessor.getMinY`.
     fn min_y(&self) -> i32;
 

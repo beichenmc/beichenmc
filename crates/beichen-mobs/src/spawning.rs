@@ -744,7 +744,7 @@ impl SpawnState {
         spawnable_chunk_count: i32,
         players: &[PlayerSnapshot],
         per_player: bool,
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&beichen_world::fork_join::ForkJoinPool>,
     ) -> SpawnState {
         let mut spawn_potential = PotentialCalculator::default();
         let mut mob_counts = [0i32; MOB_CATEGORY_COUNT];
@@ -766,64 +766,61 @@ impl SpawnState {
         if let Some(pool) = pool
             && entries.len() >= 256
         {
-            use rayon::prelude::*;
             struct CensusSlice {
                 mob_counts: [i32; MOB_CATEGORY_COUNT],
                 chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]>,
                 charges: Vec<(BlockPos, f64)>,
             }
-            let slices: Vec<CensusSlice> = pool.install(|| {
-                entries
-                    .par_chunks(256)
-                    .map(|slice| {
-                        let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
-                        let mut local_chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> =
-                            FxHashMap::default();
-                        let mut local_charges: Vec<(BlockPos, f64)> = Vec::new();
-                        for e in slice {
-                            if e.removed {
-                                continue;
+            let num_slices = entries.len().div_ceil(256);
+            let slices: Vec<CensusSlice> = pool.map_indexed(num_slices, |si| {
+                let start = si * 256;
+                let slice = &entries[start..(start + 256).min(entries.len())];
+                let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
+                let mut local_chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> =
+                    FxHashMap::default();
+                let mut local_charges: Vec<(BlockPos, f64)> = Vec::new();
+                for e in slice {
+                    if e.removed {
+                        continue;
+                    }
+                    let beichen_player::entity::store::EntData::Mob(mob) = &e.data else {
+                        continue;
+                    };
+                    if mobs::is_persistent(e, mob) {
+                        continue;
+                    }
+                    let type_id = mob.type_id();
+                    let (category, has_cost) = types[type_id as usize];
+                    let Some(category) = category else {
+                        continue;
+                    };
+                    if category == MobCategory::Misc {
+                        continue;
+                    }
+                    let pos = BlockPos::new(
+                        e.pos.x.floor() as i32,
+                        e.pos.y.floor() as i32,
+                        e.pos.z.floor() as i32,
+                    );
+                    let cp = chunk_of(pos);
+                    if has_cost {
+                        let biome = full_resolution_biome_with_seed(level, pos, biome_seed);
+                        if let Some(cost) = mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
+                            if cost.charge != 0.0 {
+                                local_charges.push((pos, cost.charge));
                             }
-                            let beichen_player::entity::store::EntData::Mob(mob) = &e.data else {
-                                continue;
-                            };
-                            if mobs::is_persistent(e, mob) {
-                                continue;
-                            }
-                            let type_id = mob.type_id();
-                            let (category, has_cost) = types[type_id as usize];
-                            let Some(category) = category else {
-                                continue;
-                            };
-                            if category == MobCategory::Misc {
-                                continue;
-                            }
-                            let pos = BlockPos::new(
-                                e.pos.x.floor() as i32,
-                                e.pos.y.floor() as i32,
-                                e.pos.z.floor() as i32,
-                            );
-                            let cp = chunk_of(pos);
-                            if has_cost {
-                                let biome = full_resolution_biome_with_seed(level, pos, biome_seed);
-                                if let Some(cost) = mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
-                                    if cost.charge != 0.0 {
-                                        local_charges.push((pos, cost.charge));
-                                    }
-                                }
-                            }
-                            local_chunk_counts
-                                .entry(cp)
-                                .or_insert([0; MOB_CATEGORY_COUNT])[category.index()] += 1;
-                            local_mob_counts[category.index()] += 1;
                         }
-                        CensusSlice {
-                            mob_counts: local_mob_counts,
-                            chunk_counts: local_chunk_counts,
-                            charges: local_charges,
-                        }
-                    })
-                    .collect()
+                    }
+                    local_chunk_counts
+                        .entry(cp)
+                        .or_insert([0; MOB_CATEGORY_COUNT])[category.index()] += 1;
+                    local_mob_counts[category.index()] += 1;
+                }
+                CensusSlice {
+                    mob_counts: local_mob_counts,
+                    chunk_counts: local_chunk_counts,
+                    charges: local_charges,
+                }
             });
             for slice in slices {
                 for (dst, src) in mob_counts.iter_mut().zip(slice.mob_counts) {
@@ -2153,9 +2150,8 @@ fn tick_level_parallel(
     knobs: &SpawnKnobs,
     players: &[PlayerSnapshot],
     random: &mut LegacyRandomSource,
-    pool: &rayon::ThreadPool,
+    pool: &beichen_world::fork_join::ForkJoinPool,
 ) {
-    use rayon::prelude::*;
 
     // Derive a deterministic base seed from the level stream so the stream
     // advances every tick and each chunk gets an independent stream.
@@ -2168,13 +2164,11 @@ fn tick_level_parallel(
         let state_ref: &SpawnState = &*state;
         let level_min_y = min_y(env.level);
 
-        pool.install(|| {
-            chunks
-                .par_chunks(64)
-                .enumerate()
-                .map(|(batch_idx, batch)| {
-                    let mut out = ParallelSpawnBatch::default();
-                    let base_chunk_idx = batch_idx * 64;
+        let num_batches = chunks.len().div_ceil(64);
+        pool.map_indexed(num_batches, |batch_idx| {
+            let base_chunk_idx = batch_idx * 64;
+            let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
+            let mut out = ParallelSpawnBatch::default();
                     for (local_idx, &cp) in batch.iter().enumerate() {
                         if !can_spawn_entities_in_chunk(&env, level_id, cp) {
                             continue;
@@ -2306,8 +2300,6 @@ fn tick_level_parallel(
                         }
                     }
                     out
-                })
-                .collect()
         })
     };
 
@@ -6166,8 +6158,8 @@ fn lava_fluid_id() -> u16 {
 }
 
 fn flowing_lava_fluid_id() -> u16 {
-    mc_data::registry::protocol_id("minecraft:fluid", "minecraft:flowing_lava")
-        .unwrap_or(u16::MAX as i32) as u16
+    // 26.4 unified `minecraft:flowing_lava` into `minecraft:lava`.
+    lava_fluid_id()
 }
 
 /// `DimensionType.hasCeiling()` — true for the nether (Phase 10). The

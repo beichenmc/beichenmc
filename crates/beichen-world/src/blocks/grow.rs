@@ -156,7 +156,7 @@ fn is_near_water(server: &impl LevelAccess, pos: BlockPos) -> bool {
             for dx in -4..=4 {
                 let p = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
                 let ph = at(server, p).physics();
-                if ph.has_fluid && matches!(ph.fluid_type, 1 | 2) {
+                if ph.has_fluid && ph.fluid_type == crate::fluid::FluidKind::WATER.id() {
                     return true;
                 }
             }

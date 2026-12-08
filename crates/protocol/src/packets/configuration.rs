@@ -467,12 +467,12 @@ impl Encode for StoreCookie {
     }
 }
 
-/// `ClientboundTransferPacket` — `utf8 host | VarInt port`
-/// (common/ClientboundTransferPacket).
+/// `ClientboundTransferPacket` (26.4) — `utf8 host | VarInt port | map(utf8, utf8) properties`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transfer {
     pub host: String,
     pub port: i32,
+    pub properties: Vec<(String, String)>,
 }
 impl Transfer {
     pub const ID: PacketId = mc_data::packets::configuration::clientbound::TRANSFER;
@@ -481,6 +481,11 @@ impl Encode for Transfer {
     fn encode(&self, out: &mut Vec<u8>) {
         write_utf8(out, &self.host, 32767);
         VarInt(self.port).encode(out);
+        VarInt(self.properties.len() as i32).encode(out);
+        for (k, v) in &self.properties {
+            write_utf8(out, k, 32767);
+            write_utf8(out, v, 32767);
+        }
     }
 }
 

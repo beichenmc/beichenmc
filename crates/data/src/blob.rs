@@ -1203,11 +1203,11 @@ fn load_block_transformers(
             .map_err(|e| DataError(format!("serializing {}: {e}", path.display())))?;
         entries.push((intern.intern(&format!("minecraft:{stem}")), intern.intern(&min)));
     }
-    let order = ["minecraft:axe", "minecraft:hoe", "minecraft:shovel"];
+    let order = ["minecraft:axe", "minecraft:hoe", "minecraft:honeycomb", "minecraft:shovel"];
     entries.sort_by_key(|(name, _)| order.iter().position(|o| o == name).unwrap_or(usize::MAX));
     if entries.len() != order.len() {
         return Err(DataError(
-            "expected the three vanilla block_transformer entries (axe, hoe, shovel)".into(),
+            "expected the four vanilla block_transformer entries (axe, hoe, honeycomb, shovel)".into(),
         ));
     }
     Ok(entries)

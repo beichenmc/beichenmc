@@ -162,6 +162,97 @@ impl Api<'_> {
         p.container_counter = (p.container_counter % 100) + 1;
         menu.id = p.container_counter;
         let menu_id = menu.id;
+        if p.conn.is_bedrock() {
+            let rows_u8 = rows.clamp(1, 6) as u8;
+            let title_plain = title.to_plain();
+            let bx = p.pos.x.floor() as i32;
+            let by = (p.pos.y.floor() as i32 + 3).clamp(-60, 315);
+            let bz = p.pos.z.floor() as i32;
+            let p1 = mc_data::math::BlockPos::new(bx, by, bz);
+            let chest_base = mc_data::block::Block::from_name("minecraft:chest")
+                .map(|b| b.default_state())
+                .unwrap_or(mc_data::block::BlockState(0));
+            let chest_be_type =
+                mc_data::registry::protocol_id("minecraft:block_entity_type", "minecraft:chest")
+                    .unwrap_or(1);
+            let mut fake_positions = vec![[p1.x, p1.y, p1.z]];
+            if rows_u8 > 3 {
+                let p2 = mc_data::math::BlockPos::new(bx + 1, by, bz);
+                fake_positions.push([p2.x, p2.y, p2.z]);
+                let st1 = chest_base
+                    .with_property("facing", "north")
+                    .and_then(|s| s.with_property("type", "left"))
+                    .unwrap_or(chest_base);
+                let st2 = chest_base
+                    .with_property("facing", "north")
+                    .and_then(|s| s.with_property("type", "right"))
+                    .unwrap_or(chest_base);
+                p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: p1, state: st1 });
+                p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: p2, state: st2 });
+
+                let mut t1 = mc_nbt::Compound::new();
+                t1.insert("pairx", mc_nbt::Tag::Int(p2.x));
+                t1.insert("pairz", mc_nbt::Tag::Int(p2.z));
+                t1.insert("pairlead", mc_nbt::Tag::Byte(0));
+                if !title_plain.is_empty() {
+                    t1.insert("CustomName", mc_nbt::Tag::String(title_plain.clone()));
+                }
+                let mut t2 = mc_nbt::Compound::new();
+                t2.insert("pairx", mc_nbt::Tag::Int(p1.x));
+                t2.insert("pairz", mc_nbt::Tag::Int(p1.z));
+                t2.insert("pairlead", mc_nbt::Tag::Byte(1));
+                if !title_plain.is_empty() {
+                    t2.insert("CustomName", mc_nbt::Tag::String(title_plain.clone()));
+                }
+                p.conn.send(
+                    wp::BlockEntityData::ID,
+                    &wp::BlockEntityData {
+                        pos: p1,
+                        entity_type: chest_be_type,
+                        tag: t1,
+                    },
+                );
+                p.conn.send(
+                    wp::BlockEntityData::ID,
+                    &wp::BlockEntityData {
+                        pos: p2,
+                        entity_type: chest_be_type,
+                        tag: t2,
+                    },
+                );
+            } else {
+                let st1 = chest_base
+                    .with_property("facing", "north")
+                    .and_then(|s| s.with_property("type", "single"))
+                    .unwrap_or(chest_base);
+                p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: p1, state: st1 });
+                if !title_plain.is_empty() {
+                    let mut t1 = mc_nbt::Compound::new();
+                    t1.insert("CustomName", mc_nbt::Tag::String(title_plain.clone()));
+                    p.conn.send(
+                        wp::BlockEntityData::ID,
+                        &wp::BlockEntityData {
+                            pos: p1,
+                            entity_type: chest_be_type,
+                            tag: t1,
+                        },
+                    );
+                }
+            }
+            beichen_net::bedrock::record_virtual_gui_blocks(eid, p.level.0, fake_positions);
+            p.conn.send_bedrock(beichen_net::BedrockOutboundEvent::OpenContainer(
+                beichen_net::BedrockContainerOpenSpec {
+                    window_id: menu_id as u8,
+                    container_type: 0,
+                    pos: [p1.x, p1.y, p1.z],
+                    entity_unique_id: -1,
+                    local_slot_count: menu.locals.len(),
+                    java_menu_type: menu_type,
+                    virtual_rows: Some(rows_u8),
+                    title: title_plain,
+                },
+            ));
+        }
         p.conn.send(
             wp::OpenScreen::ID,
             &wp::OpenScreen {

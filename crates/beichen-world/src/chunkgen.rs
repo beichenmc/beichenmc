@@ -354,9 +354,57 @@ pub fn load_datapacks(packs: &[std::path::PathBuf]) -> Result<Option<DatapackRun
     Ok(Some(DatapackRuntime { set, data }))
 }
 
+/// Completion barrier for an offline batch pregen wave (`PrepareCarvers` / `DecoratePass`).
+pub struct BatchLatch {
+    remaining: std::sync::atomic::AtomicUsize,
+    done: std::sync::Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl BatchLatch {
+    pub fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            done: std::sync::Mutex::new(count == 0),
+            cond: std::sync::Condvar::new(),
+        })
+    }
+
+    fn complete_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.cond.notify_all();
+        }
+    }
+
+    /// Block until every item in this batch has completed (or been cancelled).
+    pub fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.cond.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct LatchGuard(Arc<BatchLatch>);
+
+impl Drop for LatchGuard {
+    fn drop(&mut self) {
+        self.0.complete_one();
+    }
+}
+
 /// One unit of work for a generator thread.
 pub enum GenReq {
     Generate(ChunkPos),
+    /// Offline batch pregen helper: drive `pos` through `ChunkStatus::Carvers` across all workers.
+    PrepareCarvers(ChunkPos, Arc<BatchLatch>),
+    /// Offline batch pregen helper: run one decoration pass (`GenDriver::decorate_only`) in a phase wave.
+    DecoratePass(ChunkPos, Arc<BatchLatch>),
     Stop,
 }
 
@@ -865,6 +913,33 @@ impl ChunkGenerator {
         self.pregen.push(pos);
     }
 
+    /// Dispatch a batch of terrain (`ChunkStatus::Carvers`) warm-up jobs across all workers with zero
+    /// `PREGEN_GUARD_CHUNKS` throttling. Used by offline `beichen-pregen` before phase-ordered decoration waves.
+    pub fn dispatch_carvers(&self, positions: &[ChunkPos]) -> Arc<BatchLatch> {
+        let latch = BatchLatch::new(positions.len());
+        if !positions.is_empty() {
+            self.cache.note_activity();
+            for &pos in positions {
+                let _ = self.req.send(GenReq::PrepareCarvers(pos, latch.clone()));
+            }
+        }
+        latch
+    }
+
+    /// Dispatch one equal-phase decoration wave (`GenDriver::decorate_only`) across all workers.
+    /// Equal-phase centres are strictly farther apart than `DECO_CONFLICT_RADIUS`, so they execute in parallel
+    /// with zero dependency waits while preserving exact `DecoOrder::PhaseOrdered` determinism.
+    pub fn dispatch_decorate(&self, positions: &[ChunkPos]) -> Arc<BatchLatch> {
+        let latch = BatchLatch::new(positions.len());
+        if !positions.is_empty() {
+            self.cache.note_activity();
+            for &pos in positions {
+                let _ = self.req.send(GenReq::DecoratePass(pos, latch.clone()));
+            }
+        }
+        latch
+    }
+
     /// Actual pool width, including explicit `gen_threads = 0` resolution.
     pub fn threads(&self) -> usize {
         self.workers.len()
@@ -1089,6 +1164,38 @@ fn worker(
             recv(rx) -> req => match req {
                 Ok(GenReq::Stop) | Err(_) => return,
                 Ok(GenReq::Generate(_)) if cancel.load(Ordering::Acquire) => {}
+                Ok(GenReq::PrepareCarvers(pos, latch)) => {
+                    let _guard = LatchGuard(latch);
+                    if !cancel.load(Ordering::Acquire) && flat.is_none() {
+                        let d = ensure_worker_driver(
+                            &mut driver,
+                            &cache,
+                            preset,
+                            &data,
+                            level_min_y,
+                            level_height,
+                            &old_chunks,
+                            seed,
+                        );
+                        let _ = d.ensure(pos, mc_worldgen::chunkgen::ChunkStatus::Carvers);
+                    }
+                }
+                Ok(GenReq::DecoratePass(pos, latch)) => {
+                    let _guard = LatchGuard(latch);
+                    if !cancel.load(Ordering::Acquire) && flat.is_none() {
+                        let d = ensure_worker_driver(
+                            &mut driver,
+                            &cache,
+                            preset,
+                            &data,
+                            level_min_y,
+                            level_height,
+                            &old_chunks,
+                            seed,
+                        );
+                        let _ = d.decorate_pass_only(pos);
+                    }
+                }
                 Ok(GenReq::Generate(pos)) => {
                     if let Some(ref flat) = flat {
                         let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
@@ -1244,7 +1351,7 @@ fn proto_to_chunk_with_references(
         if blocks.bits_per_entry() == 0 && biomes.bits_per_entry() == 0 && biome_src[0] == 0 {
             continue;
         }
-        chunk.sections[i] = Some(Arc::new(Section::new(blocks, biomes)));
+        chunk.set_section(i, Some(Arc::new(Section::new(blocks, biomes))));
     }
     // Heightmaps: prime from the proto's live maps, then pack
     // (`Heightmap.setRawData` semantics).

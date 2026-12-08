@@ -31,7 +31,7 @@ fn report_path() -> std::path::PathBuf {
     if primary.is_file() {
         primary
     } else {
-        root.join(".vanilla-cache/26.3/generated/reports/commands.json")
+        root.join(format!(".vanilla-cache/{}/generated/reports/commands.json", mc_data::GAME_VERSION))
     }
 }
 

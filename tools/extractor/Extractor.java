@@ -61,7 +61,6 @@ import net.minecraft.world.level.pathfinder.PathComputationType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.EntityBlock;
-import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.SupportType;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
@@ -132,15 +131,6 @@ public class Extractor {
    private record ShapeKey(List<List<Double>> aabbs) {}
 
    private static void dumpBlocks(Path outDir) throws IOException {
-      // SoundType has no registry/name -> reflect the named constants (Blocks use these).
-      IdentityHashMap<SoundType, String> soundNames = new IdentityHashMap<>();
-      for (Field f : SoundType.class.getFields()) {
-         if (Modifier.isStatic(f.getModifiers()) && f.getType() == SoundType.class) {
-            try {
-               soundNames.put((SoundType) f.get(null), f.getName().toLowerCase(java.util.Locale.ROOT));
-            } catch (IllegalAccessException ignored) {}
-         }
-      }
       List<String> extraSoundTypes = new ArrayList<>();
 
       JsonObject root = new JsonObject();
@@ -294,14 +284,10 @@ public class Extractor {
          // hand-written list of block classes.
          sj.add(state.isPathfindable(PathComputationType.LAND)); // pf_land
          sj.add(state.isPathfindable(PathComputationType.WATER)); // pf_water
-         // sound type
-         SoundType st = state.getSoundType();
-         String stName = soundNames.get(st);
-         if (stName == null) {
-            int idx = extraSoundTypes.indexOf(st.toString());
-            stName = "custom_" + extraSoundTypes.size();
-            extraSoundTypes.add(st.getVolume() + "/" + st.getPitch());
-         }
+         // sound set (26.4: data-driven `block_sound_set` registry replaces `SoundType`)
+         String stName = state.getSounds()
+            .map(key -> key.identifier().getPath())
+            .orElse("empty");
          sj.add(stName); // sound
          // fluid: string when empty, else [type, amount, source, falling, random_tick, water]
          FluidState fs = state.getFluidState();
@@ -312,7 +298,7 @@ public class Extractor {
             fj.add(BuiltInRegistries.FLUID.getKey(fs.getType()).toString());
             fj.add(fs.getAmount());
             fj.add(fs.isSource());
-            fj.add(fs.hasProperty(FlowingFluid.FALLING) && fs.getValue(FlowingFluid.FALLING));
+            fj.add(fs.isFalling());
             fj.add(fs.isRandomlyTicking());
             fj.add(fs.is(net.minecraft.tags.FluidTags.WATER));
             sj.add(fj);

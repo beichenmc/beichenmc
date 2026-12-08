@@ -265,6 +265,8 @@ pub struct RuntimeServices {
     pub metrics_http: Option<beichen_telemetry::MetricsHttpServer>,
     pub game: GameSlot,
     pub listen_mask: EventMask,
+    pub base_listen_mask: EventMask,
+    pub native_listen_mask: EventMask,
     pub plugin_commands: Vec<String>,
     /// Bukkit/Paper `commands.yml` aliases: lowercase alias name → target templates.
     pub command_aliases: std::collections::BTreeMap<String, Vec<String>>,

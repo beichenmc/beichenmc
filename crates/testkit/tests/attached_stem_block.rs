@@ -56,9 +56,9 @@ fn fruit_removal_grows_the_free_stem_and_support_loss_pops_it() {
     // Pick block returns the seeds (`getCloneItemStack`) — `addAndPickItem`
     // grants the fresh stack in creative only (`tryPickItem`).
     srv.cmd(&format!("gamemode creative {N}"));
-    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 1));
+    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 1), false);
     assert!(srv.find_slot(N, "melon_seeds").is_some(), "pick block gives melon_seeds");
-    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(4, 201, 1));
+    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(4, 201, 1), false);
     assert!(srv.find_slot(N, "pumpkin_seeds").is_some(), "pick block gives pumpkin_seeds");
 
     // Removing the melon converts the stem to `melon_stem` with age = 7.

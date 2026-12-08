@@ -191,6 +191,16 @@ impl BitStorage {
     #[inline(always)]
     pub(crate) unsafe fn get_nonzero_unchecked(&self, index: usize) -> u32 {
         debug_assert!(self.bits > 0 && index < self.size as usize);
+        if self.bits == 4 {
+            // Fast path (~85% of block sections): 16 × 4-bit entries per u64, zero multiplies.
+            let word = unsafe { *self.data.get_unchecked(index >> 4) };
+            return ((word >> ((index & 15) << 2)) as u32) & 0xF;
+        }
+        if self.bits == 8 {
+            // Fast path (dense surface sections): 8 × 8-bit entries per u64, zero multiplies.
+            let word = unsafe { *self.data.get_unchecked(index >> 3) };
+            return ((word >> ((index & 7) << 3)) as u32) & 0xFF;
+        }
         let (cell, bit) = self.cell_and_bit(index);
         // SAFETY: `self.bits in 1..=32` and `index < self.size <= CELL_MUL_MAX_SIZE`,
         // so `cell = index / values_per_long < self.size.div_ceil(vpl) == self.data.len()`.
@@ -221,7 +231,13 @@ impl BitStorage {
             index_out_of_bounds(index, self.size);
         }
         debug_assert!(value <= self.mask);
-        let (cell, bit) = self.cell_and_bit(index);
+        let (cell, bit) = if self.bits == 4 {
+            (index >> 4, ((index & 15) << 2) as u32)
+        } else if self.bits == 8 {
+            (index >> 3, ((index & 7) << 3) as u32)
+        } else {
+            self.cell_and_bit(index)
+        };
         let mask = self.mask as u64;
         let v = (value as u64) & mask;
         // SAFETY: `self.bits > 0` and `index < self.size` => `cell < self.data.len()`.
@@ -239,7 +255,13 @@ impl BitStorage {
         if index >= self.size as usize {
             index_out_of_bounds(index, self.size);
         }
-        let (cell, bit) = self.cell_and_bit(index);
+        let (cell, bit) = if self.bits == 4 {
+            (index >> 4, ((index & 15) << 2) as u32)
+        } else if self.bits == 8 {
+            (index >> 3, ((index & 7) << 3) as u32)
+        } else {
+            self.cell_and_bit(index)
+        };
         let mask = self.mask as u64;
         let v = (value as u64) & mask;
         // SAFETY: `self.bits > 0` and `index < self.size` => `cell < self.data.len()`.

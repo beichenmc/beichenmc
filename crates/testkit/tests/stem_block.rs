@@ -294,8 +294,8 @@ fn pick_block_gives_the_seeds() {
 
     // `getCloneItemStack` (`StemBlock`) picks the seed item.
     srv.cmd(&format!("gamemode creative {N}"));
-    inventory::handle_pick_item_block(&mut srv.server, eid, pumpkin);
+    inventory::handle_pick_item_block(&mut srv.server, eid, pumpkin, false);
     assert!(srv.find_slot(N, "pumpkin_seeds").is_some(), "pick block gives pumpkin_seeds");
-    inventory::handle_pick_item_block(&mut srv.server, eid, melon);
+    inventory::handle_pick_item_block(&mut srv.server, eid, melon, false);
     assert!(srv.find_slot(N, "melon_seeds").is_some(), "pick block gives melon_seeds");
 }

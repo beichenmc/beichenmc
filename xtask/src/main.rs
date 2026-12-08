@@ -144,6 +144,7 @@ fn usage() -> ! {
          worldgen-starts <seed> <cx0> <cz0> <cx1> <cz1>   overworld structure starts of a chunk rect (port StructureCheck)\n\
          config-schema [--reference DIR]     rebuild crates/paper/assets/schema.json from the reference configs\n\
          extract-vanilla [--accept-eula ...] extract local vanilla assets from Mojang's official server JAR (EULA-compliant)\n\
+         extract-bedrock [--accept-eula ...] extract local Bedrock mappings from Mojang's official BDS archive (EULA-compliant)\n\
          check-eula                          verify zero Mojang assets or forbidden claims are tracked in git\n"
     );
     exit(2);
@@ -200,6 +201,7 @@ fn real_main(args: Vec<String>) -> Res<i32> {
         "oracle-front" => front::oracle_front(&args[1..]),
         "config-schema" => config_schema::config_schema(&args[1..]),
         "extract-vanilla" => run_vanilla_extract("extract", &args[1..]),
+        "extract-bedrock" => run_vanilla_extract("extract-bedrock", &args[1..]),
         "check-eula" => run_vanilla_extract("check-eula", &args[1..]),
 
         "fuzz" => fuzz_run(&args[1..]),

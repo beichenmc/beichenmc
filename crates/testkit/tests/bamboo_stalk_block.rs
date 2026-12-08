@@ -139,6 +139,6 @@ fn bamboo_stalk_grows_ages_and_survives_per_vanilla() {
     // Middle-click picks bamboo (`getCloneItemStack` default).
     let eid = srv.eid(N);
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
-    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 0));
+    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 201, 0), false);
     assert!(srv.find_slot(N, "bamboo").is_some(), "pick block gives bamboo");
 }

@@ -106,11 +106,21 @@ pub async fn connect_backend(
 
     // 3. Drive backend Login loop until `LoginFinished`
     let id_disconnect = maps.login_s2c(backend_ver, LoginClientbound::LoginDisconnect);
-    let id_compression = maps.login_s2c(backend_ver, LoginClientbound::LoginCompression);
+    let id_compression = if backend_ver >= ProtocolVersion::V26_4 {
+        maps.login_s2c(backend_ver, LoginClientbound::SetupCompression)
+    } else {
+        maps.login_s2c(backend_ver, LoginClientbound::LoginCompression)
+    };
+    let id_apply_options = maps.login_s2c(backend_ver, LoginClientbound::ApplyOptions);
+    let id_options_applied = maps.login_c2s(backend_ver, LoginServerbound::OptionsApplied);
     let id_query = maps.login_s2c(backend_ver, LoginClientbound::CustomQuery);
     let id_cookie_req = maps.login_s2c(backend_ver, LoginClientbound::CookieRequest);
     let id_finished = maps.login_s2c(backend_ver, LoginClientbound::LoginFinished);
-    let id_hello_enc = maps.login_s2c(backend_ver, LoginClientbound::Hello);
+    let id_hello_enc = if backend_ver >= ProtocolVersion::V26_4 {
+        maps.login_s2c(backend_ver, LoginClientbound::Key)
+    } else {
+        maps.login_s2c(backend_ver, LoginClientbound::Hello)
+    };
     let id_query_ans = maps
         .login_c2s(backend_ver, LoginServerbound::CustomQueryAnswer)
         .unwrap_or(2);
@@ -121,6 +131,7 @@ pub async fn connect_backend(
 
     let cfg_cookie_req = maps.config_s2c(client_ver, ConfigClientbound::CookieRequest);
     let cfg_cookie_resp = maps.config_c2s(client_ver, ConfigServerbound::CookieResponse);
+    let mut pending_compression: Option<Option<usize>> = None;
 
     loop {
         let Some(pkt) = conn.read_packet().await? else {
@@ -130,7 +141,22 @@ pub async fn connect_backend(
         if Some(pkt.id) == id_compression {
             let mut r = pkt.body.as_ref();
             let threshold = VarInt::decode(&mut r)?.0;
-            conn.set_compression((threshold >= 0).then_some(threshold as usize));
+            let comp = (threshold >= 0).then_some(threshold as usize);
+            if backend_ver >= ProtocolVersion::V26_4 {
+                pending_compression = Some(comp);
+            } else {
+                conn.set_compression(comp);
+            }
+        } else if Some(pkt.id) == id_apply_options {
+            let options = pkt.body.first().copied().unwrap_or(0);
+            if let Some(ack_opt) = id_options_applied {
+                conn.write_packet(ack_opt, &[]).await?;
+            }
+            if (options & mc_protocol::packets::login::connection_options::FLAG_COMPRESSION) != 0
+                && let Some(comp) = pending_compression.take()
+            {
+                conn.set_compression(comp);
+            }
         } else if Some(pkt.id) == id_cookie_req {
             // Relay Login-phase CookieRequest via client's active Configuration phase!
             if let (Some(c_req_id), Some(c_resp_id), Some(b_resp_id)) =
@@ -197,11 +223,31 @@ pub async fn connect_backend(
             let backend_uuid = Uuid::decode(&mut r).unwrap_or(uuid);
             let backend_name =
                 mc_protocol::read_utf8(&mut r, 16).unwrap_or_else(|_| username.to_owned());
+            let mut fin_options: u8 = 0;
+            if backend_ver >= ProtocolVersion::V26_4 {
+                if let Ok(prop_count) = VarInt::decode(&mut r) {
+                    for _ in 0..prop_count.0.max(0) {
+                        let _ = mc_protocol::read_utf8(&mut r, 32767);
+                        let _ = mc_protocol::read_utf8(&mut r, 32767);
+                        if bool::decode(&mut r).unwrap_or(false) {
+                            let _ = mc_protocol::read_utf8(&mut r, 32767);
+                        }
+                    }
+                }
+                let _ = Uuid::decode(&mut r);
+                fin_options = u8::decode(&mut r).unwrap_or(0);
+            }
 
             // Acknowledge login -> 1.20.2+ backends transition into Configuration phase;
             // 1.20.1 (proto 763) transitions directly into Play without LoginAcknowledged!
             if backend_ver.has_configuration_phase() {
                 conn.write_packet(id_login_ack, &[]).await?;
+            }
+            if backend_ver >= ProtocolVersion::V26_4
+                && (fin_options & mc_protocol::packets::login::connection_options::FLAG_COMPRESSION) != 0
+                && let Some(comp) = pending_compression.take()
+            {
+                conn.set_compression(comp);
             }
             return Ok(BackendConnection {
                 server_name: server_name.to_owned(),

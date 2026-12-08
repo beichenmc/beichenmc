@@ -23,6 +23,14 @@
 #   --dry-run             : Print the resolved exec command and exit 0
 #   --arch <arch>         : Override `uname -m` for testing
 #   --cpuinfo <path>      : Override `/proc/cpuinfo` path for testing
+#
+# Recommended bare-metal Linux THP host sysctl (avoids synchronous compaction stalls
+# while allowing asynchronous 64 KiB mTHP / 2 MiB THP promotion under mimalloc v3):
+#   echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+#   echo defer   > /sys/kernel/mm/transparent_hugepage/defrag
+#   echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled  # Linux >= 6.8
+# (If defrag stays `[madvise]`/`[always]`, BeichenMC automatically disables mimalloc THP
+# hinting at boot unless overridden via `MIMALLOC_ALLOW_THP=1`.)
 set -eu
 
 DETECT_ONLY=0

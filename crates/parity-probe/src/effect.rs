@@ -8,8 +8,6 @@
 //! effects through `ConsumeTarget`, `drink_actions` and `splash_effect`. Health and absorption are clamped to the
 //! attribute maxima the effects give, as `onAttributeUpdated` does.
 
-use std::collections::BTreeMap;
-
 use mc_data::entity::EntityType;
 use mc_data::item::Item;
 use mc_data::math::Aabb;
@@ -17,8 +15,8 @@ use mc_rules::attributes;
 use mc_rules::consumables::{self, ConsumeTarget, PotionAction, PotionContents, SplashAction};
 use mc_rules::damage::{self, DamageSource, Difficulty, HurtInput};
 use mc_rules::effects::{
-    self, AttributeOp, DamageType, EffectTickCtx, InstantOutcome, MobEffect, MobEffectInstance, TickAction,
-    TickOutcome,
+    self, AttributeOp, DamageType, EffectMap, EffectTickCtx, InstantOutcome, MobEffect, MobEffectInstance,
+    TickAction, TickOutcome,
 };
 use mc_rules::enchant::{self as rules_enchant, NoRand};
 use mc_rules::food::FoodData;
@@ -32,7 +30,7 @@ pub(crate) struct Ent {
     pub(crate) health: f32,
     pub(crate) absorption: f32,
     pub(crate) food: FoodData,
-    pub(crate) effects: BTreeMap<u16, MobEffectInstance>,
+    pub(crate) effects: EffectMap,
     pub(crate) tick_count: i32,
     pub(crate) damage_cooldown_time: i32,
     pub(crate) last_hurt: f32,
@@ -64,7 +62,7 @@ impl Ent {
             health: 0.0,
             absorption: 0.0,
             food: FoodData::default(),
-            effects: BTreeMap::new(),
+            effects: EffectMap::new(),
             tick_count: 0,
             damage_cooldown_time: 0,
             last_hurt: 0.0,
@@ -81,7 +79,7 @@ impl Ent {
             health: 0.0,
             absorption: 0.0,
             food: FoodData::default(),
-            effects: BTreeMap::new(),
+            effects: EffectMap::new(),
             tick_count: 0,
             damage_cooldown_time: 0,
             last_hurt: 0.0,

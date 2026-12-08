@@ -174,6 +174,7 @@ impl FrameDecoder {
             return Ok(None);
         };
         if frame_len > self.max_frame_length {
+            core::hint::cold_path();
             return Err(DecodeError::FrameTooLong(frame_len as u64, self.max_frame_length as u64));
         }
         if buf.len() < frame_len {
@@ -196,9 +197,11 @@ impl FrameDecoder {
                     Ok(BytesMut::from(&raw[..]))
                 } else {
                     if declared < 0 || declared as usize > MAX_UNCOMPRESSED_LENGTH {
+                        core::hint::cold_path();
                         return Err(DecodeError::FrameTooLong(declared as i64 as u64, MAX_UNCOMPRESSED_LENGTH as u64));
                     }
                     if self.validate_decompressed && (declared as usize) < threshold {
+                        core::hint::cold_path();
                         return Err(DecodeError::BelowCompressionThreshold { declared: declared as usize, threshold });
                     }
                     self.inflate(raw, declared as usize)
@@ -228,6 +231,7 @@ impl FrameDecoder {
                 .map_err(|e| DecodeError::Zlib(e.to_string()))?;
             let actual = self.inflater.total_out() as usize;
             if actual > declared || (status == Status::StreamEnd && actual != declared) {
+                core::hint::cold_path();
                 return Err(DecodeError::InflatedSizeMismatch { declared, actual });
             }
             out.truncate(actual);
@@ -235,6 +239,7 @@ impl FrameDecoder {
                 return Ok(out);
             }
             if actual == before_out && self.inflater.total_in() as usize == before_in {
+                core::hint::cold_path();
                 return Err(if actual != declared {
                     DecodeError::InflatedSizeMismatch { declared, actual }
                 } else {
@@ -266,6 +271,7 @@ fn try_read_frame_len(buf: &mut BytesMut, max_frame_len: usize) -> Result<Option
         len |= usize::from(b & 0x7f) << (7 * i);
         if b & 0x80 == 0 {
             if len > max_frame_len {
+                core::hint::cold_path();
                 return Err(DecodeError::FrameTooLong(len as u64, max_frame_len as u64));
             }
             let header = i + 1;
@@ -276,6 +282,7 @@ fn try_read_frame_len(buf: &mut BytesMut, max_frame_len: usize) -> Result<Option
             return Ok(Some(len));
         }
     }
+    core::hint::cold_path();
     Err(DecodeError::FrameLengthTooWide)
 }
 

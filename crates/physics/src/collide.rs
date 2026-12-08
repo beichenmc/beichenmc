@@ -1102,8 +1102,8 @@ fn lava_standing_shape(
         .is_some_and(|l| l == "0")
         && {
             let p = state.physics();
-            // `minecraft:fluid` ids: 3 = flowing_lava, 4 = lava.
-            matches!(p.fluid_type, 3 | 4)
+            // 26.4 `minecraft:fluid` ids: 0 = empty, 1 = water, 2 = lava.
+            p.fluid_type == 2
         };
     if !is_source {
         return &EMPTY;
@@ -1116,7 +1116,7 @@ fn lava_standing_shape(
     // fluid above must not be lava (flowing or source).
     let above = getter.block_state(BlockPos::new(pos.x, pos.y + 1, pos.z));
     let p_above = above.physics();
-    if matches!(p_above.fluid_type, 3 | 4) {
+    if p_above.fluid_type == 2 {
         return &EMPTY;
     }
     &STANDING

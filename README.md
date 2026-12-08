@@ -5,7 +5,7 @@
 <h1 align="center">BeichenMC <span lang="zh-Hans">北辰</span></h1>
 
 <p align="center">
-  A fast, MIT-licensed Minecraft: Java Edition 26.3 server built from scratch in Rust.
+  A fast, MIT-licensed Minecraft: Java Edition 26.4 server built from scratch in Rust.
 </p>
 
 <p align="center">
@@ -19,11 +19,11 @@
 
 <p align="center">
   <a href="https://beichen.uhce.top">
-    <img src="docs/assets/world-preview.jpg" alt="Minecraft 26.3 gameplay running on BeichenMC" width="100%">
+    <img src="docs/assets/world-preview.jpg" alt="Minecraft 26.4 gameplay running on BeichenMC" width="100%">
   </a>
 </p>
 
-BeichenMC boots a 26.3 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server — or pair it with the built-in proxy and 27 free WebAssembly plugins when you need more.
+BeichenMC boots a 26.4 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server — with optional built-in Bedrock cross-play, companion edge proxy, and 27 free WebAssembly plugins when you need more.
 
 ## Running
 
@@ -40,19 +40,19 @@ chmod +x beichenmc
 On Windows (PowerShell):
 
 ```powershell
-.\beichenmc-v0.2.4-windows-x86_64.exe --extract --accept-eula
-.\beichenmc-v0.2.4-windows-x86_64.exe nogui
+.\beichenmc-v0.3.0-windows-x86_64.exe --extract --accept-eula
+.\beichenmc-v0.3.0-windows-x86_64.exe nogui
 ```
 
-BeichenMC bundles zero Mojang files. The one-time `--extract --accept-eula` step downloads Mojang's official 26.3 server JAR and unpacks game tables locally into `./vanilla-data/` under the [Minecraft EULA](https://aka.ms/MinecraftEULA) (Java 25 is used only for this step; once `./vanilla-data/` exists, you can copy it anywhere and run BeichenMC with zero Java installed).
+BeichenMC bundles zero Mojang files. The one-time `--extract --accept-eula` step downloads Mojang's official 26.4 server JAR and unpacks game tables locally into `./vanilla-data/` under the [Minecraft EULA](https://aka.ms/MinecraftEULA) (Java 25 is used only for this step; once `./vanilla-data/` exists, you can copy it anywhere and run BeichenMC with zero Java installed).
 
 The [docs](https://beichen.uhce.top/docs) cover moving an existing Vanilla/Paper/Purpur world, `systemd`, hosting panels, plugins, and updating.
 
 ## What's included
 
-- **`beichenmc` (Standalone Server)** — Minecraft: Java Edition 26.3 server with built-in Mojang `online-mode=true` auth, multi-core mob ticking, fast `/pregen` world generation, and Paper/Spigot/Purpur gameplay knobs in `beichenmc.yml`.
-- **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.3** support, **Bedrock Edition** cross-play, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
-- **27 Free MIT Plugins** — Java `.jar` plugins don't run without a JVM; instead, plugins compile to sandboxed WebAssembly (`.wasm`) files that drop into `plugins/`. Browse all 27 ready-to-use plugins (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
+- **`beichenmc` (Standalone Server)** — Minecraft: Java Edition 26.4 server with built-in Mojang `online-mode=true` auth (X25519 + HKDF-SHA256), optional native **Bedrock Edition** cross-play (`[bedrock]`), multi-core mob ticking, fast `/pregen` world generation, and Paper/Spigot/Purpur gameplay knobs in `beichenmc.yml`.
+- **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.4** support, **Bedrock Edition** cross-play, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
+- **27 Free MIT Plugins** — Java `.jar` plugins don't run without a JVM; instead, plugins compile to sandboxed WebAssembly (`.wasm`) files that drop into `plugins/` (plus an opt-in native C-ABI plugin host when built with `--features native-plugins`). Browse all 27 ready-to-use plugins (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
 
 ## Benchmarks at a glance
 
@@ -87,7 +87,7 @@ cargo build --release -p beichen-plugin-compile
 
 - [Admin Docs (Website)](https://beichen.uhce.top/docs) — setup, moving worlds, `systemd`, Pterodactyl/Pelican egg
 - [`docs/configuration.md`](docs/configuration.md) — `server.properties`, `beichenmc.yml`, `/pregen`, console options, and full crate layout
-- [`deploy/proxy/README.md`](deploy/proxy/README.md) — Java 1.20–26.3 & Bedrock proxy templates
+- [`deploy/proxy/README.md`](deploy/proxy/README.md) — Java 1.20–26.4 & Bedrock proxy templates
 - [`docs/plugin-api.md`](docs/plugin-api.md) — WebAssembly Plugin SDK reference
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — tick loop, parallel entity engine, and runtime data model
 - [`SECURITY.md`](SECURITY.md) — security model, fuzzing suite, and vulnerability reporting
@@ -95,7 +95,7 @@ cargo build --release -p beichen-plugin-compile
 
 ## Contributing & bug reports
 
-If a mob, farm, redstone circuit, or command behaves differently from vanilla 26.3, please [open an issue](https://github.com/beichenmc/beichenmc/issues/new/choose) with steps to reproduce it — real-world parity reports are hugely helpful. For setup questions or ideas, join [GitHub Discussions](https://github.com/beichenmc/beichenmc/discussions).
+If a mob, farm, redstone circuit, or command behaves differently from vanilla 26.4, please [open an issue](https://github.com/beichenmc/beichenmc/issues/new/choose) with steps to reproduce it — real-world parity reports are hugely helpful. For setup questions or ideas, join [GitHub Discussions](https://github.com/beichenmc/beichenmc/discussions).
 
 ## License
 

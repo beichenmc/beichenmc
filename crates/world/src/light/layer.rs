@@ -56,13 +56,13 @@ impl LightData {
 
     /// `DataLayer.get(x, y, z)` on a present layer; `Absent` reads 0
     /// (callers check existence first, like vanilla `storingLightForSection`).
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, x: usize, y: usize, z: usize) -> u8 {
         self.get_index(layer_index(x, y, z))
     }
 
     /// `DataLayer.get(index)` (DataLayer).
-    #[inline]
+    #[inline(always)]
     pub fn get_index(&self, index: usize) -> u8 {
         match self {
             LightData::Absent | LightData::Empty => 0,
@@ -104,7 +104,7 @@ impl LightData {
     }
 
     /// Layer exists at all (`getDataLayerData != null`).
-    #[inline]
+    #[inline(always)]
     pub fn exists(&self) -> bool {
         !matches!(self, LightData::Absent)
     }

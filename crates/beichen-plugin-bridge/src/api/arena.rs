@@ -419,6 +419,7 @@ impl Api<'_> {
             tag.remove("LootTableSeed");
         }
         lc.chunk.set_block_entity(pos, tag);
+        world.wake_hoppers_near(pos);
         true
     }
 

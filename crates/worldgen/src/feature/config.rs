@@ -537,9 +537,10 @@ impl ConfiguredFeature {
             "minecraft:speleothem_cluster" => ConfiguredFeature::SpeleothemCluster(
                 crate::feature::dripstone::SpeleothemClusterConfiguration::parse(config),
             ),
-            "minecraft:large_dripstone" => ConfiguredFeature::LargeDripstone(
+            "minecraft:large_dripstone" | "minecraft:large_speleothem" => ConfiguredFeature::LargeDripstone(
                 crate::feature::dripstone::LargeDripstoneConfiguration::parse(config),
             ),
+            "minecraft:crevasse" => ConfiguredFeature::NoOp,
             "minecraft:speleothem" => ConfiguredFeature::Speleothem(
                 crate::feature::dripstone::SpeleothemConfiguration::parse(config),
             ),

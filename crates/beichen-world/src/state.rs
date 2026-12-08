@@ -185,6 +185,19 @@ pub struct LoadedChunk {
     pub unviewed_ticks: u32,
     /// Promotion stage (see [`ChunkStatus`]).
     pub status: ChunkStatus,
+    /// Cached mirror of `world.halo.contains(&pos)` so [`World::is_ticking`]
+    /// and [`World::framed_probe`] resolve in a single chunk-map lookup with
+    /// zero secondary `halo` hash probe, while remaining automatically coherent
+    /// whenever `self.status` is mutated directly.
+    pub in_halo: bool,
+}
+
+impl LoadedChunk {
+    /// True iff this chunk is promoted (`ChunkStatus::Full`) and not ring support (`!in_halo`).
+    #[inline(always)]
+    pub fn is_ticking(&self) -> bool {
+        self.status == ChunkStatus::Full && !self.in_halo
+    }
 }
 
 /// Adapter so `mc_world`'s light engine can read/mutate loaded chunks
@@ -533,6 +546,13 @@ pub struct World {
     framed_cache: FramedChunkCache,
     /// Optional custom section wire encoder (e.g. zero-copy inline Anti-Xray obfuscation).
     section_encoder: Option<std::sync::Arc<mc_world::packet::SectionWireEncoder>>,
+    /// Lazy in-flight off-thread Bedrock chunk frame jobs (empty when 0 Bedrock viewers).
+    bedrock_frame_jobs: FxHashMap<ChunkPos, FrameSlot>,
+    /// Lazy bounded LRU of Bedrock `PKT_LEVEL_CHUNK` (`0x3A`) body bytes keyed by `ChunkPos`
+    /// and guarded by `cache_generation` (empty when 0 Bedrock viewers).
+    bedrock_framed_cache: FramedChunkCache,
+    /// Optional block-state-level section obfuscator for Bedrock chunks (e.g. Anti-Xray).
+    bedrock_obfuscator: Option<std::sync::Arc<mc_world::SectionBlockObfuscator>>,
     /// Ticks seen by [`World::drain_io`] (one call per tick per level): the clock
     /// the frame fail-safe counts misses in.
     io_epoch: u64,
@@ -684,6 +704,12 @@ pub struct World {
     pub daylight_detectors: Vec<BlockPos>,
     /// Per-level hopper positions (`HopperBlockEntity`, backed by chunk BE NBT).
     pub hoppers: Vec<BlockPos>,
+    /// Idle hoppers currently asleep (cooldown 0, no transfer on last tick,
+    /// woken immediately on any adjacent block/container/entity change).
+    pub hopper_sleeping: FxHashSet<BlockPos>,
+    /// In-memory `HopperBlockEntity.tickedGameTime` (never serialized into NBT
+    /// on idle ticks, avoiding per-tick chunk dirtying and compound clones).
+    pub hopper_ticked_time: FxHashMap<BlockPos, i64>,
     /// Per-level crafter positions (`CrafterBlockEntity`, backed by chunk BE NBT).
     pub crafters: Vec<BlockPos>,
     /// Per-level command-block list (`CommandBlockEntity`, `command_block.rs`).
@@ -1231,6 +1257,9 @@ impl World {
             frame_jobs: FxHashMap::default(),
             framed_cache: FramedChunkCache::from_env(),
             section_encoder: None,
+            bedrock_frame_jobs: FxHashMap::default(),
+            bedrock_framed_cache: FramedChunkCache::from_env(),
+            bedrock_obfuscator: None,
             io_epoch: 0,
             spawn_hold: FxHashSet::default(),
             unload_journal: VecDeque::new(),
@@ -1269,6 +1298,8 @@ impl World {
             conduits: Vec::new(),
             daylight_detectors: Vec::new(),
             hoppers: Vec::new(),
+            hopper_sleeping: FxHashSet::default(),
+            hopper_ticked_time: FxHashMap::default(),
             crafters: Vec::new(),
             command_blocks: Vec::new(),
             end_gateways: Vec::new(),
@@ -1364,6 +1395,9 @@ impl World {
             frame_jobs: FxHashMap::default(),
             framed_cache: FramedChunkCache::from_env(),
             section_encoder: None,
+            bedrock_frame_jobs: FxHashMap::default(),
+            bedrock_framed_cache: FramedChunkCache::from_env(),
+            bedrock_obfuscator: None,
             io_epoch: 0,
             spawn_hold: FxHashSet::default(),
             unload_journal: VecDeque::new(),
@@ -1402,6 +1436,8 @@ impl World {
             conduits: Vec::new(),
             daylight_detectors: Vec::new(),
             hoppers: Vec::new(),
+            hopper_sleeping: FxHashSet::default(),
+            hopper_ticked_time: FxHashMap::default(),
             crafters: Vec::new(),
             command_blocks: Vec::new(),
             end_gateways: Vec::new(),
@@ -1665,10 +1701,31 @@ impl World {
     /// `ensureChunkQueuedForLoad`, which fires as soon as a chunk becomes
     /// visible); known-empty chunks skip the entity read
     /// (`EntityStorage.emptyChunks`).
+    /// Mark `pos` as ring support (`halo`) and set `LoadedChunk::in_halo` if resident.
+    #[inline]
+    fn mark_halo(&mut self, pos: ChunkPos) {
+        self.halo.insert(pos);
+        if let Some(lc) = self.chunks.get_mut(&pos) {
+            lc.in_halo = true;
+        }
+    }
+
+    /// Clear ring-support (`halo`) tracking for `pos` and clear `LoadedChunk::in_halo`.
+    #[inline]
+    fn unmark_halo(&mut self, pos: ChunkPos) -> bool {
+        let was_halo = self.halo.remove(&pos);
+        if was_halo
+            && let Some(lc) = self.chunks.get_mut(&pos)
+        {
+            lc.in_halo = false;
+        }
+        was_halo
+    }
+
     pub fn request_load(&mut self, pos: ChunkPos) {
         // A view, ticket or spawn-area request makes the chunk ticking, not
         // ring support (see [`World::halo`]).
-        let was_halo = self.halo.remove(&pos);
+        let was_halo = self.unmark_halo(pos);
         // A chunk installed as ring support at `Full` status never took the
         // ticking half (no packet body, no frame, block entities not
         // registered, entity payload held back). Now that a view wants it, it
@@ -1691,7 +1748,7 @@ impl World {
             return;
         }
         self.poi_probes.insert(pos);
-        self.halo.insert(pos);
+        self.mark_halo(pos);
         self.io.load(pos);
     }
 
@@ -1749,7 +1806,7 @@ impl World {
     pub fn pregen_probe(&mut self, pos: ChunkPos, fast: bool) -> bool {
         // A pregeneration request wants a real chunk, not ring support: clear the mark as `request_load` does, and
         // queue a resident `Full` halo for its ticking half.
-        let was_halo = self.halo.remove(&pos);
+        let was_halo = self.unmark_halo(pos);
         if was_halo && self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full) {
             self.promoted_pending.push(pos);
         }
@@ -2087,7 +2144,7 @@ impl World {
                             tracing::warn!("POI gate probe {pos:?}: {e}; nothing to rebuild from");
                         }
                         self.loading.remove(&pos);
-                        self.halo.remove(&pos);
+                        self.unmark_halo(pos);
                         if self.poi_probe_misses.len() >= POI_PROBE_MISS_CAP {
                             self.poi_probe_misses.clear();
                         }
@@ -2207,6 +2264,29 @@ impl World {
                             self.io.frame(pos, current, snap, threshold, self.section_encoder.clone());
                         } else {
                             self.frame_jobs.remove(&key);
+                        }
+                    }
+                }
+            }
+            IoResp::FramedBedrock { pos, generation, framed } => {
+                match self.chunks.get(&pos).map(|lc| lc.chunk.cache_generation()) {
+                    None => {
+                        self.bedrock_frame_jobs.remove(&pos);
+                    }
+                    Some(current) if current == generation => {
+                        self.bedrock_framed_cache.insert(pos, None, current, framed);
+                        self.bedrock_frame_jobs.remove(&pos);
+                    }
+                    Some(_) => {
+                        // Superseded while in flight: clear `job` so the next probe
+                        // re-dispatches with the caller's mapper while keeping `misses`
+                        // intact for the bounded inline fail-safe.
+                        if let Some(slot) = self.bedrock_frame_jobs.get_mut(&pos) {
+                            if slot.wanted {
+                                slot.job = None;
+                            } else {
+                                self.bedrock_frame_jobs.remove(&pos);
+                            }
                         }
                     }
                 }
@@ -2407,6 +2487,16 @@ impl World {
         generated: Option<u16>,
         ready: &mut Vec<ReadyChunk>,
     ) {
+        if chunk.range != self.range || chunk.sections.len() != self.range.section_count() {
+            tracing::error!(
+                "refusing chunk {pos:?} with mismatched height range {:?} (sections {}) for world range {:?} (expected {} sections)",
+                chunk.range,
+                chunk.sections.len(),
+                self.range,
+                self.range.section_count(),
+            );
+            return;
+        }
         self.poi_probe_misses.remove(&pos);
         // References recorded while this chunk was not resident (`add_structure_reference`).
         if let Some(starts) = self.unapplied_structure_refs.remove(&pos) {
@@ -2421,7 +2511,8 @@ impl World {
             ChunkStatus::Full
         };
         self.index_pending_tick_keys(pos, &chunk);
-        self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status });
+        let in_halo = self.halo.contains(&pos);
+        self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status, in_halo });
         self.register_moving_pistons_in_chunk(pos);
         // `ThreadedLevelLightEngine.initializeLight/lightChunk` +
         // `runLightUpdates`: seed engine layers (creating `Empty` rows where
@@ -2600,7 +2691,7 @@ impl World {
     /// stamping a Full chunk directly (e.g. via CoW snapshot restore).
     #[inline]
     pub fn clear_halo(&mut self, pos: ChunkPos) {
-        self.halo.remove(&pos);
+        self.unmark_halo(pos);
     }
 
     /// Whether `pos` is resident only as ring support ([`World::halo`]).
@@ -2614,7 +2705,7 @@ impl World {
     /// `request_missing_ring`'s 3×3 walk.
     #[cfg(test)]
     pub fn mark_halo_for_test(&mut self, pos: ChunkPos) {
-        self.halo.insert(pos);
+        self.mark_halo(pos);
     }
 
     /// `ChunkLevel` `FullChunkStatus.ENTITY_TICKING`: a resident
@@ -2624,8 +2715,14 @@ impl World {
     /// block-entity ticks, no entity ticks, nothing to send.
     #[inline]
     pub fn is_ticking(&self, pos: ChunkPos) -> bool {
-        self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full)
-            && (self.halo.is_empty() || !self.halo.contains(&pos))
+        let ticking = self.chunks.get(&pos).is_some_and(LoadedChunk::is_ticking);
+        debug_assert_eq!(
+            ticking,
+            self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full)
+                && (self.halo.is_empty() || !self.halo.contains(&pos)),
+            "LoadedChunk::in_halo out of sync with halo at {pos:?}",
+        );
+        ticking
     }
 
     /// Apply one generator-pool response (`ChunkStatus.FULL`'s platform
@@ -2647,7 +2744,7 @@ impl World {
                 // and every ticking-list register, and `advance` saves it
                 // once its 3×3 settles — it was never going to tick anyway.
                 if self.pregen_probes.remove(&pos) {
-                    self.halo.insert(pos);
+                    self.mark_halo(pos);
                 }
                 // The SPAWN step payload: structure entities
                 // (`ChunkStatusTasks.postLoadProtoChunk`).
@@ -2734,7 +2831,7 @@ impl World {
                 // Evicted before promotion: it can never promote. Its marks
                 // stay in the chunk and replay on the next load.
                 self.post_process_pending.remove(&pos);
-                self.halo.remove(&pos);
+                self.unmark_halo(pos);
                 self.pregen_generated.remove(&pos);
                 self.pregen_targets.remove(&pos);
                 continue;
@@ -2759,13 +2856,15 @@ impl World {
             self.post_process_pending.remove(&pos);
             self.pregen_generated.remove(&pos);
             self.pregen_targets.remove(&pos);
+            let is_halo = self.halo.contains(&pos);
             if let Some(lc) = self.chunks.get_mut(&pos) {
                 lc.status = ChunkStatus::Full;
+                lc.in_halo = is_halo;
             }
             // A `/pregen`-generated chunk is halo on purpose: it gets the
             // replay but never the ticking half (no packet body, no frame —
             // `prepareTickingChunk` without `startTickingChunk`).
-            if !self.halo.contains(&pos) {
+            if !is_halo {
                 self.promoted_pending.push(pos);
             }
             ready.push(pos);
@@ -2804,7 +2903,7 @@ impl World {
                 }
                 settled = false;
                 if !self.loading.contains(&n) {
-                    self.halo.insert(n);
+                    self.mark_halo(n);
                     if self.pregen_targets.contains(&pos) {
                         self.pregen_targets.insert(n);
                     }
@@ -2824,7 +2923,7 @@ impl World {
         self.index_pending_tick_keys(pos, &chunk);
         // Offline hosts run the replay explicitly (`OfflineLevel::promote_all`),
         // so the chunk is promoted from the start.
-        self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full });
+        self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: self.halo.contains(&pos) });
     }
 
     /// `ThreadedLevelLightEngine.initializeLight` + `lightChunk` over every
@@ -3047,6 +3146,7 @@ impl World {
             (old, now_empty)
         };
         if old != state {
+            self.wake_hoppers_near(pos);
             if self.replay_deltas.active() {
                 if !is_replay_visual_noop(old, state) {
                     self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
@@ -3148,6 +3248,7 @@ impl World {
             let delta: i32 = (!state.is_air()) as i32 - (!old.is_air()) as i32;
             let was_empty = (now_nonempty as i32 - delta) == 0;
             if old != state {
+                self.wake_hoppers_near(pos);
                 if self.replay_deltas.active() {
                     if !is_replay_visual_noop(old, state) {
                         self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
@@ -3356,14 +3457,56 @@ impl World {
         }
     }
 
+    /// Wake any sleeping hopper that reads from, writes to, or sits at `pos`
+    /// (including hoppers adjacent to a double-chest partner of `pos`).
+    /// Called on block writes, block-entity updates, and typed-container mutations.
+    #[inline]
+    pub fn wake_hoppers_near(&mut self, pos: BlockPos) {
+        if self.hopper_sleeping.is_empty() {
+            return;
+        }
+        core::hint::cold_path();
+        self.wake_hoppers_near_cold(pos);
+    }
+
+    #[cold]
+    fn wake_hoppers_near_cold(&mut self, pos: BlockPos) {
+        const NEIGHBORS: [(i32, i32, i32); 7] = [
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+        for (dx, dy, dz) in NEIGHBORS {
+            self.hopper_sleeping
+                .remove(&BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz));
+        }
+        // Double chests span two adjacent horizontal blocks; wake any hopper
+        // touching an adjacent horizontal neighbor so partner chest writes
+        // never leave a connected hopper asleep.
+        for (hx, hz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let p2 = BlockPos::new(pos.x + hx, pos.y, pos.z + hz);
+            for (dx, dy, dz) in NEIGHBORS {
+                self.hopper_sleeping
+                    .remove(&BlockPos::new(p2.x + dx, p2.y + dy, p2.z + dz));
+            }
+        }
+    }
+
     pub fn ensure_hopper(&mut self, pos: BlockPos) {
         if !self.hoppers.contains(&pos) {
             self.hoppers.push(pos);
         }
+        self.hopper_sleeping.remove(&pos);
     }
 
     pub fn remove_hopper(&mut self, pos: BlockPos) {
         self.hoppers.retain(|p| *p != pos);
+        self.hopper_sleeping.remove(&pos);
+        self.hopper_ticked_time.remove(&pos);
     }
 
     pub fn ensure_crafter(&mut self, pos: BlockPos) {
@@ -3400,6 +3543,10 @@ impl World {
 
     pub fn unload_hoppers_and_crafters_in_chunk(&mut self, chunk: ChunkPos) {
         self.hoppers.retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
+        self.hopper_sleeping
+            .retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
+        self.hopper_ticked_time
+            .retain(|p, _| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
         self.crafters.retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
     }
 
@@ -3524,7 +3671,7 @@ impl World {
     pub fn packet_body(&mut self, pos: ChunkPos) -> Option<Bytes> {
         // Only a ticking chunk has a sendable body (`ChunkLevel`);
         // a halo/undecorated chunk encodes lazily at promotion.
-        if !self.is_ticking(pos) || self.halo.contains(&pos) {
+        if !self.is_ticking(pos) {
             return None;
         }
         self.chunks.get_mut(&pos).map(|lc| lc.chunk.packet_body())
@@ -3565,7 +3712,17 @@ impl World {
         // same `Unsendable` case: it must NOT hold a batch the way an
         // in-flight frame does.
         let Some(lc) = self.chunks.get_mut(&pos) else { return FrameProbe::Unsendable };
-        if lc.status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+        if !lc.is_ticking() {
+            return FrameProbe::Unsendable;
+        }
+        if lc.chunk.range != self.range || lc.chunk.sections.len() != self.range.section_count() {
+            tracing::error!(
+                "skipping chunk frame {pos:?}: chunk range {:?} (sections {}) != world range {:?} (expected {})",
+                lc.chunk.range,
+                lc.chunk.sections.len(),
+                self.range,
+                self.range.section_count(),
+            );
             return FrameProbe::Unsendable;
         }
         let generation = lc.chunk.cache_generation();
@@ -3640,6 +3797,127 @@ impl World {
     pub fn framed_cache_len(&self) -> usize {
         self.framed_cache.len()
     }
+
+    /// Lazy Bedrock chunk-frame probe mirroring [`World::framed_probe`].
+    ///
+    /// Returns cached `PKT_LEVEL_CHUNK` (`0x3A`) body `Bytes` when the chunk's
+    /// live `cache_generation` matches, dispatches an off-thread `IoReq::FrameBedrock`
+    /// job on `ChunkIo` on a cache miss, or falls back inline after `FRAME_FAILSAFE_MISSES`.
+    /// When never called (Java-only server / 0 Bedrock players), zero Bedrock frames are
+    /// ever requested or cached.
+    pub fn get_or_request_bedrock_chunk_frame(
+        &mut self,
+        pos: ChunkPos,
+        dimension: i32,
+        mapper: &std::sync::Arc<dyn mc_world::BedrockWorldMapper>,
+    ) -> FrameProbe {
+        let Some(lc) = self.chunks.get(&pos) else {
+            return FrameProbe::Unsendable;
+        };
+        if lc.status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+            return FrameProbe::Unsendable;
+        }
+        let generation = lc.chunk.cache_generation();
+        if let Some(b) = self.bedrock_framed_cache.get(pos, None, generation) {
+            self.bedrock_frame_jobs.remove(&pos);
+            return FrameProbe::Ready(b);
+        }
+        let slot = self.bedrock_frame_jobs.entry(pos).or_default();
+        slot.wanted = true;
+        if slot.job.is_none() {
+            slot.job = Some(generation);
+            slot.misses = 0;
+            let snap = Box::new(lc.chunk.packet_snapshot());
+            self.io.frame_bedrock(
+                pos,
+                generation,
+                dimension,
+                snap,
+                mapper.clone(),
+                self.bedrock_obfuscator.clone(),
+            );
+            return FrameProbe::InFlight;
+        }
+        if slot.miss_epoch != self.io_epoch {
+            slot.miss_epoch = self.io_epoch;
+            slot.misses = slot.misses.saturating_add(1);
+        }
+        if slot.misses < FRAME_FAILSAFE_MISSES {
+            return FrameProbe::InFlight;
+        }
+        let misses = slot.misses;
+        slot.misses = 0;
+        slot.wanted = false;
+        tracing::debug!(
+            "bedrock chunk frame fail-safe: {pos:?} framed inline after {misses} misses (dim {dimension})"
+        );
+        let framed = mc_world::frame_bedrock_chunk_packet(
+            pos,
+            dimension,
+            lc.chunk.packet_parts(),
+            mapper.as_ref(),
+            self.bedrock_obfuscator.as_deref(),
+        );
+        self.bedrock_framed_cache.insert(pos, None, generation, framed.clone());
+        FrameProbe::Ready(framed)
+    }
+
+    /// Install or clear an optional block-state-level section obfuscator (e.g. Anti-Xray) for
+    /// Bedrock chunk encoding, invalidating any cached Bedrock chunk frames.
+    pub fn set_bedrock_obfuscator(
+        &mut self,
+        obfuscator: Option<std::sync::Arc<mc_world::SectionBlockObfuscator>>,
+    ) {
+        self.bedrock_obfuscator = obfuscator;
+        self.bedrock_framed_cache.clear();
+        self.bedrock_frame_jobs.clear();
+    }
+
+    /// Whether a Bedrock `PKT_LEVEL_CHUNK` body for `pos` is currently resident in the
+    /// lazy Bedrock LRU cache and matches the chunk's live `cache_generation`.
+    pub fn has_bedrock_framed_cached(&self, pos: ChunkPos) -> bool {
+        self.chunks.get(&pos).is_some_and(|lc| {
+            self.bedrock_framed_cache
+                .contains_current(pos, None, lc.chunk.cache_generation())
+        })
+    }
+
+    /// Current entry count of the lazy Bedrock framed-packet LRU cache (0 when no Bedrock
+    /// players have requested chunks).
+    pub fn bedrock_framed_cache_len(&self) -> usize {
+        self.bedrock_framed_cache.len()
+    }
+
+    /// Encode a single Bedrock Version 9 [`mc_world::BedrockSubChunkEntry`] for chunk `pos` at
+    /// section Y `sub_y` (relative offset `offset` from the `SubChunk` packet center), honoring
+    /// the installed Bedrock Anti-Xray obfuscator if any.
+    pub fn encode_bedrock_subchunk(
+        &self,
+        pos: ChunkPos,
+        sub_y: i8,
+        offset: [i8; 3],
+        mapper: &dyn mc_world::BedrockWorldMapper,
+    ) -> mc_world::BedrockSubChunkEntry {
+        let Some(lc) = self.chunks.get(&pos) else {
+            return mc_world::BedrockSubChunkEntry::empty(
+                offset,
+                mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND,
+            );
+        };
+        if lc.status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+            return mc_world::BedrockSubChunkEntry::empty(
+                offset,
+                mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND,
+            );
+        }
+        mc_world::encode_bedrock_subchunk_entry(
+            lc.chunk.packet_parts(),
+            sub_y,
+            offset,
+            mapper,
+            self.bedrock_obfuscator.as_deref(),
+        )
+    }
     /// `Level.getBlockEntity` — read the stored BE compound at `pos`.
     /// Every block-entity position of the loaded chunks (the `tickBlockEntities` walk).
     pub fn block_entity_positions(&self) -> Vec<BlockPos> {
@@ -3686,6 +3964,7 @@ impl World {
             lc.chunk.set_block_entity(pos, tag);
         }
         if changed {
+            self.wake_hoppers_near(pos);
             self.reload_block_entity(pos);
         }
     }
@@ -3711,6 +3990,7 @@ impl World {
             // The chunk skips an identical compound (no dirty flag, no packet invalidation).
             lc.chunk.set_block_entity(pos, tag);
         }
+        self.wake_hoppers_near(pos);
         self.reload_runtime_block_entity(pos, load);
     }
 
@@ -3991,7 +4271,7 @@ impl World {
             }
             self.unload_journal.push_back(pos);
             self.unload_block_entities_in_chunk(pos);
-            self.halo.remove(&pos);
+            self.unmark_halo(pos);
             self.pregen_generated.remove(&pos);
             self.pregen_targets.remove(&pos);
             if !self.promoted_pending.is_empty() {
@@ -4032,6 +4312,10 @@ impl World {
                 self.frame_jobs.retain(|(p, _), _| *p != pos);
             }
             self.framed_cache.remove(pos);
+            if !self.bedrock_frame_jobs.is_empty() {
+                self.bedrock_frame_jobs.remove(&pos);
+            }
+            self.bedrock_framed_cache.remove(pos);
             // `processChunkUnload` stores the chunk while its load status is
             // still LOADED, and removes the status only after the store
             // succeeded (`PersistentEntitySectionManager`). The
@@ -5320,7 +5604,10 @@ fn may_pass_blocked_install(held: &mut FxHashSet<ChunkPos>, resp: &IoResp) -> bo
             false
         }
         IoResp::Flushed => true,
-        IoResp::Framed { pos, .. } | IoResp::Saved { pos, .. } | IoResp::EntitiesSaved { pos, .. } => {
+        IoResp::Framed { pos, .. }
+        | IoResp::FramedBedrock { pos, .. }
+        | IoResp::Saved { pos, .. }
+        | IoResp::EntitiesSaved { pos, .. } => {
             !held.contains(pos)
         }
     }
@@ -5491,7 +5778,7 @@ mod light_persistence {
                     chunk.set_block(BlockPos::new(wx, 64, z), stone).unwrap();
                 }
             }
-            w.chunks.insert(cp, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full });
+            w.chunks.insert(cp, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         }
         for cp in [source, neighbor] {
             w.run_light_init(cp, false);
@@ -5725,7 +6012,7 @@ mod fill_bench {
         for cx in 0..chunks_x {
             for cz in 0..chunks_z {
                 let pos = ChunkPos::new(cx, cz);
-                w.chunks.insert(pos, LoadedChunk { chunk: lake_chunk(pos), unviewed_ticks: 0, status: ChunkStatus::Full });
+                w.chunks.insert(pos, LoadedChunk { chunk: lake_chunk(pos), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
                 w.run_light_init(pos, false);
             }
         }
@@ -5890,7 +6177,7 @@ mod autosave_budget {
             let pos = ChunkPos::new(cx, 0);
             let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
             chunk.set_dirty(true);
-            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full });
+            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         }
         let still_dirty = |w: &World| w.chunks.values().filter(|lc| lc.chunk.is_dirty()).count();
 
@@ -5924,7 +6211,7 @@ mod autosave_budget {
         let mut w = World::open_at(dir.clone(), false, None, 1, HeightRange::OVERWORLD, true).unwrap();
         let cp = ChunkPos::new(0, 0);
         let pos = BlockPos::new(3, 80, 4);
-        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         let shelf = mc_data::block::Block::from_name("minecraft:oak_shelf").unwrap().default_state();
         // Ten shelves: more than `AUTOSAVE_BES_PER_TICK`, so a queue survives
         // the first drain and the budget is observable.
@@ -5971,7 +6258,7 @@ mod autosave_budget {
         let mut w = World::open_at(dir.clone(), false, None, 1, HeightRange::OVERWORLD, true).unwrap();
         let cp = ChunkPos::new(0, 0);
         let pos = BlockPos::new(3, 80, 4);
-        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         w.set_block(pos, mc_data::block::Block::from_name("minecraft:jukebox").unwrap().default_state());
         w.chunks.get_mut(&cp).unwrap().chunk.set_dirty(false);
 
@@ -6002,7 +6289,7 @@ mod autosave_budget {
         let mut w = World::open_at(dir.clone(), false, None, 1, HeightRange::OVERWORLD, true).unwrap();
         let cp = ChunkPos::new(0, 0);
         let pos = BlockPos::new(3, 80, 4);
-        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         w.set_block(pos, mc_data::block::Block::from_name("minecraft:command_block").unwrap().default_state());
         w.command_block_mut(pos).expect("command block BE").success_count = 7;
         w.chunks.get_mut(&cp).unwrap().chunk.set_dirty(false);
@@ -6281,6 +6568,7 @@ mod spike_budgets {
                             chunk: Chunk::new(p, HeightRange::OVERWORLD),
                             unviewed_ticks: 0,
                             status: ChunkStatus::Decorated,
+                            in_halo: false,
                         });
                     }
                 }
@@ -6344,6 +6632,7 @@ mod spike_budgets {
                 chunk: Chunk::new(pos, HeightRange::OVERWORLD),
                 unviewed_ticks: 0,
                 status: ChunkStatus::Decorated,
+                in_halo: false,
             });
             w.post_process_pending.insert(pos);
         }
@@ -6355,13 +6644,14 @@ mod spike_budgets {
                         chunk: Chunk::new(p, HeightRange::OVERWORLD),
                         unviewed_ticks: 0,
                         status: ChunkStatus::Decorated,
+                        in_halo: false,
                     });
                 }
             }
         }
         // Ring support nobody requested as a view: never promoted
         // (`ChunkMap`), but it must not block the walk.
-        w.halo.insert(halo);
+        w.mark_halo(halo);
 
         let ready = w.take_post_process_ready();
         assert_eq!(ready, vec![behind], "the marked chunk behind the ring-support one promoted");
@@ -6395,8 +6685,9 @@ mod spike_budgets {
             chunk: Chunk::new(pos, HeightRange::OVERWORLD),
             unviewed_ticks: 0,
             status: ChunkStatus::Decorated,
+            in_halo: false,
         });
-        w.halo.insert(pos);
+        w.mark_halo(pos);
         w.pregen_generated.insert(pos);
         w.pregen_targets.insert(pos);
         w.post_process_pending.insert(pos);
@@ -6409,6 +6700,7 @@ mod spike_budgets {
                         chunk: Chunk::new(p, HeightRange::OVERWORLD),
                         unviewed_ticks: 0,
                         status: ChunkStatus::Decorated,
+                        in_halo: false,
                     });
                 }
             }
@@ -6419,8 +6711,9 @@ mod spike_budgets {
             chunk: Chunk::new(ring, HeightRange::OVERWORLD),
             unviewed_ticks: 0,
             status: ChunkStatus::Decorated,
+            in_halo: false,
         });
-        w.halo.insert(ring);
+        w.mark_halo(ring);
         w.post_process_pending.insert(ring);
 
         let ready = w.take_post_process_ready();
@@ -6488,7 +6781,7 @@ mod spike_budgets {
         let (mut w, dir) = open("journal-mid-drain");
         let (a, b) = (ChunkPos::new(0, 0), ChunkPos::new(1, 0));
         for cp in [a, b] {
-            w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+            w.chunks.insert(cp, LoadedChunk { chunk: Chunk::new(cp, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         }
         let region = crate::journal::JournalRegion::from_corners(BlockPos::new(0, 60, 0), BlockPos::new(31, 70, 15));
         w.journal_begin(region);
@@ -6510,7 +6803,7 @@ mod spike_budgets {
         assert_eq!(queued + touched.len(), 2, "no queued original is dropped by the unloaded chunk");
         assert!(w.force_loaded_mode.contains(&b) || queued == 0, "the unloaded chunk is pinned until its original is written");
         // The chunk comes back: the next passes write its original, and the pin is released with the queue.
-        w.chunks.insert(b, LoadedChunk { chunk: Chunk::new(b, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(b, LoadedChunk { chunk: Chunk::new(b, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         for _ in 0..4 {
             w.journal_restore_step(16);
         }
@@ -6535,8 +6828,9 @@ mod spike_budgets {
             chunk: Chunk::new(pos, HeightRange::OVERWORLD),
             unviewed_ticks: 200,
             status: ChunkStatus::Decorated,
+            in_halo: false,
         });
-        w.halo.insert(pos);
+        w.mark_halo(pos);
         w.post_process_pending.insert(pos);
         assert!(!w.pregen_probe(pos, true), "a resident chunk needs no load");
         let evicted = w.tick(&FxHashSet::default(), &no_ticks());
@@ -6557,8 +6851,9 @@ mod spike_budgets {
             chunk: Chunk::new(pos, HeightRange::OVERWORLD),
             unviewed_ticks: 0,
             status: ChunkStatus::Decorated,
+            in_halo: false,
         });
-        w.halo.insert(pos);
+        w.mark_halo(pos);
         w.post_process_pending.insert(pos);
         for dx in -1..=1 {
             for dz in -1..=1 {
@@ -6568,6 +6863,7 @@ mod spike_budgets {
                         chunk: Chunk::new(p, HeightRange::OVERWORLD),
                         unviewed_ticks: 0,
                         status: ChunkStatus::Decorated,
+                        in_halo: false,
                     });
                 }
             }
@@ -6602,6 +6898,7 @@ mod spike_budgets {
             chunk: Chunk::new(cp, HeightRange::OVERWORLD),
             unviewed_ticks: 0,
             status: ChunkStatus::Full,
+            in_halo: false,
         });
         let pos = BlockPos::new(3, 80, 5);
         let oak = mc_data::block::Block::from_name("minecraft:oak_shelf").unwrap().default_state();
@@ -6636,6 +6933,7 @@ mod spike_budgets {
             chunk: Chunk::new(cp, HeightRange::OVERWORLD),
             unviewed_ticks: 0,
             status: ChunkStatus::Full,
+            in_halo: false,
         });
         let pos = BlockPos::new(3, 80, 5);
         let sensor = mc_data::block::Block::from_name("minecraft:sculk_sensor").unwrap().default_state();
@@ -6656,7 +6954,7 @@ mod spike_budgets {
         let total = 3 * UNLOAD_CLEAN_CHUNKS_PER_TICK + 4;
         for x in 0..total as i32 {
             let pos = ChunkPos::new(x, 0);
-            w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 201, status: ChunkStatus::Full });
+            w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 201, status: ChunkStatus::Full, in_halo: false });
         }
         let viewed = FxHashSet::default();
         let mut dropped = Vec::new();
@@ -6680,7 +6978,7 @@ mod spike_budgets {
             let pos = ChunkPos::new(x, 0);
             let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
             chunk.set_dirty(true);
-            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 201, status: ChunkStatus::Full });
+            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 201, status: ChunkStatus::Full, in_halo: false });
         }
         let viewed = FxHashSet::default();
         let sizes: Vec<usize> = (0..3).map(|_| w.tick(&viewed, &no_ticks()).len()).collect();
@@ -6692,7 +6990,7 @@ mod spike_budgets {
             let pos = ChunkPos::new(x, 5);
             let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
             chunk.set_dirty(x < UNLOAD_DIRTY_CHUNKS_PER_TICK as i32 + 3);
-            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 201, status: ChunkStatus::Full });
+            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 201, status: ChunkStatus::Full, in_halo: false });
         }
         let first = w.tick(&viewed, &no_ticks());
         assert_eq!(first.len(), UNLOAD_DIRTY_CHUNKS_PER_TICK + UNLOAD_CLEAN_CHUNKS_PER_TICK - 3);
@@ -6716,6 +7014,7 @@ mod spike_budgets {
                     chunk: Chunk::new(pos, HeightRange::OVERWORLD),
                     unviewed_ticks: 201,
                     status: ChunkStatus::Full,
+                    in_halo: false,
                 });
             }
         }
@@ -6749,7 +7048,7 @@ mod spike_budgets {
         let (mut w, dir) = open("viewed");
         for x in 0..(2 * UNLOAD_CLEAN_CHUNKS_PER_TICK) as i32 {
             let pos = ChunkPos::new(x, 0);
-            w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 201, status: ChunkStatus::Full });
+            w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 201, status: ChunkStatus::Full, in_halo: false });
         }
         let first = w.tick(&FxHashSet::default(), &no_ticks());
         assert_eq!(first.len(), UNLOAD_CLEAN_CHUNKS_PER_TICK);
@@ -6764,7 +7063,7 @@ mod spike_budgets {
     fn frame_failsafe_counts_ticks_not_viewers() {
         let (mut w, dir) = open("failsafe");
         let pos = ChunkPos::new(0, 0);
-        w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         let th = Some(256);
         // The first request starts the off-thread job; 200 more viewers in the same
         // tick keep waiting for it instead of framing inline.
@@ -6800,7 +7099,7 @@ mod spike_budgets {
     fn superseded_frames_every_tick_still_fire_the_inline_failsafe() {
         let (mut w, dir) = open("superseded");
         let pos = ChunkPos::new(0, 0);
-        w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full });
+        w.chunks.insert(pos, LoadedChunk { chunk: Chunk::new(pos, HeightRange::OVERWORLD), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         let th = Some(256);
         let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
         let dirt = mc_data::block::Block::from_name("minecraft:dirt").unwrap().default_state();
@@ -7089,6 +7388,7 @@ mod structure_reference_tests {
                     chunk: lit_chunk(pos),
                     unviewed_ticks: 201,
                     status: ChunkStatus::Full,
+                    in_halo: false,
                 });
             }
             let viewed = [resident].into_iter().collect();
@@ -7380,7 +7680,7 @@ mod level_dat_spawn {
         let (_, root) = mc_nbt::read_named(&raw).unwrap();
         let data = root.get_compound("Data").unwrap();
         assert_eq!(data.get_int("DataVersion"), Some(mc_data::DATA_VERSION), "DataVersion is the build's");
-        assert_eq!(mc_data::DATA_VERSION, 5023, "26.3 world_version");
+        assert_eq!(mc_data::DATA_VERSION, 5136, "26.4 world_version");
         let version = data.get_compound("Version").expect("Version tag written");
         assert_eq!(version.get_int("Id"), Some(mc_data::DATA_VERSION));
         assert_eq!(version.get_str("Name"), Some(mc_data::WORLD_VERSION_NAME));
@@ -7717,6 +8017,7 @@ mod halo_entity_handover {
                 chunk: Chunk::new(pos, HeightRange::OVERWORLD),
                 unviewed_ticks: 0,
                 status: ChunkStatus::Full,
+                in_halo: false,
             },
         );
         // Simulate an in-flight disk entity read when `restore_snapshot` purges the chunk.
@@ -7865,5 +8166,155 @@ mod security_tests {
             !loaded.chunk.is_dirty(),
             "transient OS I/O error must not mark chunk dirty"
         );
+    }
+
+    struct DummyBedrockMapper;
+
+    impl mc_world::BedrockWorldMapper for DummyBedrockMapper {
+        fn map_block_state(&self, java_state: BlockState) -> (u32, bool) {
+            if java_state == BlockState::AIR {
+                (100, false)
+            } else {
+                (1000 + u32::from(java_state.0), false)
+            }
+        }
+        fn map_biome(&self, java_biome_id: u32) -> u32 {
+            java_biome_id
+        }
+        fn air_runtime_id(&self) -> u32 {
+            100
+        }
+        fn water_runtime_id(&self) -> u32 {
+            200
+        }
+    }
+
+    #[test]
+    fn bedrock_chunk_cache_zero_overhead_when_unused() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-bedrock-zero-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w = World::open_at(
+            dir.clone(),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .expect("open_at");
+        let pos = ChunkPos::new(0, 0);
+        let chunk = Chunk::new(pos, mc_world::chunk::HeightRange::OVERWORLD);
+        w.chunks.insert(pos, LoadedChunk {
+            chunk,
+            unviewed_ticks: 0,
+            status: ChunkStatus::Full,
+            in_halo: false,
+        });
+        let _ = w.framed_probe(pos, None);
+        assert_eq!(w.bedrock_framed_cache_len(), 0);
+        assert!(!w.has_bedrock_framed_cached(pos));
+        assert!(w.bedrock_frame_jobs.is_empty());
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bedrock_chunk_cache_lazy_encode_and_invalidation_on_block_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-bedrock-lazy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w = World::open_at(
+            dir.clone(),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .expect("open_at");
+        let pos = ChunkPos::new(0, 0);
+        let chunk = Chunk::new(pos, mc_world::chunk::HeightRange::OVERWORLD);
+        w.chunks.insert(pos, LoadedChunk {
+            chunk,
+            unviewed_ticks: 0,
+            status: ChunkStatus::Full,
+            in_halo: false,
+        });
+
+        let mapper: std::sync::Arc<dyn mc_world::BedrockWorldMapper> =
+            std::sync::Arc::new(DummyBedrockMapper);
+
+        // First probe starts an off-thread FrameBedrock job.
+        assert!(matches!(
+            w.get_or_request_bedrock_chunk_frame(pos, 0, &mapper),
+            FrameProbe::InFlight
+        ));
+
+        // Wait for worker pool to finish and drain into cache.
+        let mut bytes1 = None;
+        for _ in 0..200 {
+            for resp in w.drain_io(16) {
+                w.on_io_resp(resp);
+            }
+            if let FrameProbe::Ready(b) = w.get_or_request_bedrock_chunk_frame(pos, 0, &mapper) {
+                bytes1 = Some(b);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bytes1 = bytes1.expect("bedrock chunk frame should complete off-thread");
+        assert!(w.has_bedrock_framed_cached(pos));
+        assert_eq!(w.bedrock_framed_cache_len(), 1);
+
+        // Editing a block bumps cache_generation -> immediate invalidation!
+        let stone = BlockState::from_id(1).unwrap();
+        w.set_block(BlockPos::new(2, 64, 3), stone);
+        assert!(
+            !w.has_bedrock_framed_cached(pos),
+            "block edit must invalidate cached Bedrock chunk frame"
+        );
+
+        // Next probe re-dispatches and produces updated bytes.
+        assert!(matches!(
+            w.get_or_request_bedrock_chunk_frame(pos, 0, &mapper),
+            FrameProbe::InFlight
+        ));
+        let mut bytes2 = None;
+        for _ in 0..200 {
+            for resp in w.drain_io(16) {
+                w.on_io_resp(resp);
+            }
+            if let FrameProbe::Ready(b) = w.get_or_request_bedrock_chunk_frame(pos, 0, &mapper) {
+                bytes2 = Some(b);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bytes2 = bytes2.expect("re-encoded bedrock chunk frame should complete");
+        assert_ne!(bytes1, bytes2, "re-encoded chunk must reflect the block edit");
+
+        // SubChunk streaming helper: section y=4 (world y=64..79) has stone, y=5 is all air, unloaded returns CHUNK_NOT_FOUND.
+        let e_hit = w.encode_bedrock_subchunk(pos, 4, [0, 0, 0], mapper.as_ref());
+        assert_eq!(e_hit.result, mc_world::SUB_CHUNK_RESULT_SUCCESS);
+        assert!(e_hit.payload.is_some());
+        let e_air = w.encode_bedrock_subchunk(pos, 5, [0, 1, 0], mapper.as_ref());
+        assert_eq!(e_air.result, mc_world::SUB_CHUNK_RESULT_SUCCESS_ALL_AIR);
+        assert!(e_air.payload.is_none());
+        let e_miss = w.encode_bedrock_subchunk(ChunkPos::new(99, 99), 4, [99, 0, 99], mapper.as_ref());
+        assert_eq!(e_miss.result, mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND);
+
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

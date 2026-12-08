@@ -23,6 +23,10 @@ pub struct Section {
     pub ticking_block_count: u16,
     /// `tickingFluidCount` (not serialized).
     pub ticking_fluid_count: u16,
+    /// Bitmask over indirect block-state palette indices (`<= 64` entries):
+    /// bit `p` is 1 iff palette entry `p` is randomly ticking (block or fluid).
+    /// `u64::MAX` signals fallback to `rt_bits` (`Single`, `Global`, or `> 64` entries).
+    pub tickable_palette_mask: u64,
     /// Block states, stored as global `BlockState` ids.
     pub states: PalettedContainer,
     /// Biomes, stored as indexes into the synced `minecraft:worldgen/biome`
@@ -43,6 +47,7 @@ impl Section {
             fluid_count: 0,
             ticking_block_count: 0,
             ticking_fluid_count: 0,
+            tickable_palette_mask: u64::MAX,
             states,
             biomes,
         };
@@ -70,6 +75,29 @@ impl Section {
         BlockState(self.states.get_block_index(index))
     }
 
+    /// Fast random-tick sample: returns `Some(state)` iff the block at pre-packed
+    /// `index` (`< 4096`) is randomly ticking (block or fluid), using the 8-byte
+    /// `tickable_palette_mask` to reject non-tickable indirect entries without
+    /// touching `palette.values` or `rt_bits`.
+    #[inline(always)]
+    pub fn random_tick_state_at(&self, index: usize, rt_bits: &[u64]) -> Option<BlockState> {
+        self.states
+            .get_block_index_if_masked(index, self.tickable_palette_mask, rt_bits)
+            .map(BlockState)
+    }
+
+    #[inline]
+    fn compute_tickable_palette_mask(states: &PalettedContainer) -> u64 {
+        states.compute_palette_mask(|v| {
+            let st = BlockState(v);
+            if st.is_air() {
+                return false;
+            }
+            let p = st.physics();
+            p.randomly_ticking || (p.has_fluid && p.fluid_randomly_ticking)
+        })
+    }
+
     /// If both block states and biomes are single-value palettes, return `(block_state, biome_id)`.
     #[inline]
     pub fn single_uniform(&self) -> Option<(u16, u16)> {
@@ -80,6 +108,7 @@ impl Section {
     pub fn compact(&mut self) {
         self.states.compact();
         self.biomes.compact();
+        self.tickable_palette_mask = Self::compute_tickable_palette_mask(&self.states);
     }
 
     /// Approximate total RAM bytes occupied by this section (struct + heap).
@@ -109,11 +138,13 @@ impl Section {
         *inp = &inp[8..];
         let states = PalettedContainer::decode_snapshot(ContainerKind::Blocks, inp)?;
         let biomes = PalettedContainer::decode_snapshot(ContainerKind::Biomes, inp)?;
+        let tickable_palette_mask = Self::compute_tickable_palette_mask(&states);
         Ok(Self {
             non_empty_block_count,
             fluid_count,
             ticking_block_count,
             ticking_fluid_count,
+            tickable_palette_mask,
             states,
             biomes,
         })
@@ -129,9 +160,16 @@ impl Section {
     /// maintains all four counters. Returns the previous state.
     #[inline]
     pub fn set_block(&mut self, x: usize, y: usize, z: usize, state: BlockState) -> BlockState {
+        let prev_palette_len = self.states.indirect_palette_len();
+        let prev_single = self.states.single_value().is_some();
         let previous = BlockState(self.states.get_and_set(x, y, z, state.0));
         if previous == state {
             return previous;
+        }
+        if self.states.indirect_palette_len() != prev_palette_len
+            || self.states.single_value().is_some() != prev_single
+        {
+            self.tickable_palette_mask = Self::compute_tickable_palette_mask(&self.states);
         }
         let prev_phys = previous.physics();
         let new_phys = state.physics();
@@ -204,6 +242,7 @@ impl Section {
         self.fluid_count = fluid as u16;
         self.ticking_block_count = ticking as u16;
         self.ticking_fluid_count = ticking_fluid as u16;
+        self.tickable_palette_mask = Self::compute_tickable_palette_mask(&self.states);
     }
 
     /// `LevelChunkSection.write` — network form appended to `out` (no

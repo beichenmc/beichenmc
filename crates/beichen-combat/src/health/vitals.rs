@@ -780,7 +780,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     let in_water = {
         let state = server.level(server.player_level(eid)).world.block_state(head_block);
         let phys = state.physics();
-        phys.has_fluid && matches!(phys.fluid_type, 1 | 2) && state.block().name() != "minecraft:bubble_column"
+        phys.has_fluid && phys.fluid_type == beichen_world::fluid::FluidKind::WATER.id() && state.block().name() != "minecraft:bubble_column"
     };
     // `Entity.isInLava` (Entity): the `LAVA` fluid AABB scan over
     // the entity box (`EntityFluidInteraction.isInFluid`), not a single
@@ -791,7 +791,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     let in_lava = {
         let s = server.level(server.player_level(eid)).world.block_state(feet_block);
         let phys = s.physics();
-        phys.has_fluid && matches!(phys.fluid_type, 3 | 4)
+        phys.has_fluid && phys.fluid_type == beichen_world::fluid::FluidKind::LAVA.id()
     };
     let on_fire = {
         let s = server.level(server.player_level(eid)).world.block_state(feet_block);

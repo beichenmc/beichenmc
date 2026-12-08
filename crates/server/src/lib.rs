@@ -25,6 +25,7 @@ pub use beichen_commands as command;
 pub mod world;
 
 pub mod anticheat_bridge;
+pub mod bedrock_play;
 pub mod boot;
 pub mod boot_plugins;
 pub mod gameplay;

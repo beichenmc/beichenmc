@@ -20,10 +20,10 @@ mod plugin_data_files;
 mod plugin_events_r7x;
 #[path = "../plugin_gui_events.rs"]
 mod plugin_gui_events;
-#[path = "../plugin_hot_reload.rs"]
-mod plugin_hot_reload;
 #[path = "../plugin_host_events.rs"]
 mod plugin_host_events;
+#[path = "../plugin_hot_reload.rs"]
+mod plugin_hot_reload;
 #[path = "../plugin_interact_hand.rs"]
 mod plugin_interact_hand;
 #[path = "../plugin_level_snapshots.rs"]

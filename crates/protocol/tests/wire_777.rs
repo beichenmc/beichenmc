@@ -92,15 +92,19 @@ fn move_entity_pos_linear_matches_the_vanilla_bytes() {
 fn move_entity_pos_stepped_matches_the_vanilla_bytes() {
     let packet = MoveEntityPos {
         entity_id: 5,
-        delta: VecDelta::Stepped(vec![
-            VecDeltaStep { ticks: 1, xa: 1, ya: 2, za: 3 },
-            VecDeltaStep { ticks: 2, xa: 0, ya: 0, za: 1 },
-        ]),
+        delta: VecDelta::Stepped {
+            steps: vec![
+                VecDeltaStep { ticks: 1, xa: 1, ya: 2, za: 3 },
+                VecDeltaStep { ticks: 2, xa: 0, ya: 0, za: 1 },
+            ],
+            start_immediately: false,
+        },
         on_ground: false,
     };
+    // 26.4 writes `bool start_immediately` immediately before the steps.
     let want = vec![
-        0x05, 0x04, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x01,
+        0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01,
     ];
     assert_eq!(encoded(&packet), want);
     assert_eq!(decode_all(&want, |r| MoveEntityPos::decode(r)), packet);

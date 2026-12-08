@@ -495,8 +495,8 @@ fn all_entity_tables_parse_and_roll() {
         .map(|(n, _)| n)
         .filter(|n| n.starts_with("minecraft:entities/"))
         .collect();
-    // 93 top-level mob tables + 16 sheep color subtables.
-    assert_eq!(names.len(), 109, "entity table count");
+    // 94 top-level mob tables + 16 sheep color subtables (26.4).
+    assert_eq!(names.len(), 110, "entity table count");
     assert!(tables.get("minecraft:entities/sheep/white").is_some());
     assert!(tables.get("minecraft:entities/zombie").is_some());
 

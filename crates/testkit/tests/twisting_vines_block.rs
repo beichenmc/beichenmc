@@ -149,6 +149,6 @@ fn bonemeal_grows_a_ladder_and_the_body_delegates_to_the_head() {
     let eid = srv.eid(N);
     srv.cmd(&format!("gamemode creative {N}"));
     c.sync(&mut srv, 2);
-    beichen_server::gameplay::inventory::handle_pick_item_block(&mut srv.server, eid, head);
+    beichen_server::gameplay::inventory::handle_pick_item_block(&mut srv.server, eid, head, false);
     assert!(srv.find_slot(N, "twisting_vines").is_some(), "pick block gives the head item");
 }

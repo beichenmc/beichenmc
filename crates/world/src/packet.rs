@@ -47,11 +47,12 @@ pub struct PacketParts<'a> {
 /// bytes + slack for heightmaps/block entities.
 pub fn estimated_body_size(parts: PacketParts<'_>) -> usize {
     let mut n = 8 + 1024 + parts.block_entities.len() * 64;
+    let empty_sz = empty_section_size();
     for s in parts.sections {
         n += s
             .as_ref()
             .map(|s| s.serialized_size())
-            .unwrap_or(EMPTY_SECTION_SIZE);
+            .unwrap_or(empty_sz);
     }
     let mut light_layers = 0usize;
     for l in parts.light {
@@ -111,12 +112,13 @@ pub fn encode_packet_body_with_encoder(
 
     // Section buffer: exact-size length prefix, then sections written
     // directly into `out` (absent sections serialize as all-air).
+    let empty_sz = empty_section_size();
     if let Some(enc) = encoder {
         let mut est = 0usize;
         for s in parts.sections {
             est += match s {
                 Some(s) => s.serialized_size(),
-                None => EMPTY_SECTION_SIZE,
+                None => empty_sz,
             };
         }
         let mut sec_buf = Vec::with_capacity(est);
@@ -134,7 +136,7 @@ pub fn encode_packet_body_with_encoder(
         for s in parts.sections {
             section_len += match s {
                 Some(s) => s.serialized_size(),
-                None => EMPTY_SECTION_SIZE,
+                None => empty_sz,
             };
         }
         write_varint(out, section_len as i32);
@@ -294,7 +296,10 @@ fn write_mask(out: &mut Vec<u8>, mask: u64) {
 /// A fully-air, all-plains section on the wire: `i16` 0, `i16` 0,
 /// 0-bit block container (`u8` 0 + VarInt air id + no packed data),
 /// 0-bit biome container (`u8` 0 + VarInt plains id + no packed data).
-const EMPTY_SECTION_SIZE: usize = 4 + 1 + 1 + 1 + 1;
+#[inline]
+fn empty_section_size() -> usize {
+    4 + 1 + crate::codec::varint_len(BlockState::AIR.0 as i32) + 1 + crate::codec::varint_len(crate::biome_plains() as i32)
+}
 
 fn write_empty_section(out: &mut Vec<u8>) {
     out.extend_from_slice(&[0; 4]);
@@ -398,8 +403,9 @@ mod tests {
     /// (`ClientboundLightUpdatePacketData`) and the block-state ids
     /// follow the 26.3 `blocks.json`; the 26.3 decode tap reads this encoder's
     /// chunks with 0 errors.
+    // Repinned for 26.4 block-state IDs.
     const OVERWORLD_BODY_SHA256: &str =
-        "371818f6ab0c40217219b3ebd8179ce5096e6e49f9fe4cb443a90ad7a565a9e8";
+        "dd8c0b14866f747267c215bfafd72d00a6ef8dd87bfba4e3050ed9e715d70eba";
 
     #[test]
     fn overworld_packet_body_unchanged() {

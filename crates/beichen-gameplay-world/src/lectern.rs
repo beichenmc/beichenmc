@@ -183,6 +183,7 @@ pub fn open_menu(server: &mut beichen_state::ServerState, player_id: i32, pos: B
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", "minecraft:lectern").unwrap_or(0);
     let mut menu = menu_lectern::lectern_menu(pos, id, &book, page);
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {

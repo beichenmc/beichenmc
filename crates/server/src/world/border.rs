@@ -175,7 +175,88 @@ pub fn tick_world_border(server: &mut Server) {
             let src = crate::gameplay::health::mk_simple_source("minecraft:outside_border");
             crate::gameplay::health::hurt_player(server, id, src, dmg, None);
         }
+
+        // Native Bedrock worldborder visual cue: emit lightweight vertical particle
+        // curtains + red warning actionbar every 10 ticks (0.5 s) for Bedrock players
+        // within `warn_blocks` of the wall. Skipped completely when 0 Bedrock players exist.
+        if server.core.tick_count % 10 == 0 {
+            let has_bedrock = server
+                .players
+                .players
+                .values()
+                .any(|p| p.level == lid && p.conn.is_bedrock());
+            if has_bedrock {
+                let border = &server.worlds.levels[li].border;
+                let warn_dist = (border.warn_blocks.max(5)) as f64;
+                let emitters: Vec<(i32, Vec<[f32; 3]>, String)> = server
+                    .players
+                    .players
+                    .iter()
+                    .filter(|(_, p)| p.level == lid && p.conn.is_bedrock())
+                    .filter_map(|(&id, p)| {
+                        let dist = border.distance_to(p.pos.x, p.pos.z);
+                        if dist > warn_dist {
+                            return None;
+                        }
+                        let points = build_bedrock_border_curtain(border, p.pos.x, p.pos.y, p.pos.z);
+                        let warning = if dist <= 0.0 {
+                            format!("§cOutside World Border ({:.1}m)", -dist)
+                        } else {
+                            format!("§cWorld Border: {:.0}m", dist)
+                        };
+                        Some((id, points, warning))
+                    })
+                    .collect();
+                for (id, points, warning) in emitters {
+                    if let Some(p) = server.players.players.get(&id) {
+                        p.conn.send_bedrock(beichen_net::BedrockOutboundEvent::BorderParticles {
+                            points,
+                            warning_text: Some(warning),
+                        });
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Build a lightweight vertical grid of particle coordinates along the nearest
+/// worldborder wall(s) around `(px, py, pz)` for Bedrock clients (which lack
+/// Java's native red striped worldborder shader).
+pub fn build_bedrock_border_curtain(
+    border: &WorldBorderState,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> Vec<[f32; 3]> {
+    let b = border.bounds();
+    let mut points = Vec::with_capacity(24);
+    let warn = (border.warn_blocks.max(5)) as f64;
+    let ys = [py as f32, (py + 1.5) as f32, (py + 3.0) as f32];
+
+    // Check East (+X) and West (-X) walls
+    for wall_x in [b.min_x, b.max_x] {
+        if (px - wall_x).abs() <= warn {
+            for dz in (-4..=4).step_by(2) {
+                let z = (pz + dz as f64).clamp(b.min_z, b.max_z) as f32;
+                for &y in &ys {
+                    points.push([wall_x as f32, y, z]);
+                }
+            }
+        }
+    }
+    // Check South (+Z) and North (-Z) walls
+    for wall_z in [b.min_z, b.max_z] {
+        if (pz - wall_z).abs() <= warn {
+            for dx in (-4..=4).step_by(2) {
+                let x = (px + dx as f64).clamp(b.min_x, b.max_x) as f32;
+                for &y in &ys {
+                    points.push([x, y, wall_z as f32]);
+                }
+            }
+        }
+    }
+    points
 }
 
 /// R6-15 / R6-49: a saved border with a NaN or infinite number must not become the live border.
@@ -211,5 +292,21 @@ mod untrusted_load_tests {
         assert_eq!(b.size, 59_999_968.0);
         let ok = border_from_nbt(&saved(|n| n.put_double("center_x", 100.0)));
         assert_eq!((ok.size, ok.center_x), (1000.0, 100.0));
+    }
+
+    #[test]
+    fn bedrock_border_curtain_emits_points_near_wall_and_empty_far_away() {
+        let mut b = WorldBorderState::default();
+        b.set_center(0.0, 0.0);
+        b.set_size(100.0); // walls at ±50
+        b.warn_blocks = 10;
+
+        // Far from border (0, 64, 0) -> no particles
+        assert!(build_bedrock_border_curtain(&b, 0.0, 64.0, 0.0).is_empty());
+
+        // Near +X wall (46, 64, 0) -> curtain points placed at x = 50.0
+        let pts = build_bedrock_border_curtain(&b, 46.0, 64.0, 0.0);
+        assert!(!pts.is_empty());
+        assert!(pts.iter().all(|p| (p[0] - 50.0).abs() < 1e-3));
     }
 }

@@ -278,13 +278,13 @@ impl BlockSet {
 // Fluids
 // ---------------------------------------------------------------------------
 
-/// Vanilla `Fluid` registry ids ( registration order, verified
-/// against `generated/reports/registries.json`).
+/// Vanilla 26.4 `Fluid` registry ids (`empty = 0`, `water = 1`, `lava = 2`;
+/// `flowing_water` / `flowing_lava` were merged into `water` / `lava` in 26.4).
 pub const FLUID_EMPTY: u16 = 0;
 pub const FLUID_FLOWING_WATER: u16 = 1;
-pub const FLUID_WATER: u16 = 2;
-pub const FLUID_FLOWING_LAVA: u16 = 3;
-pub const FLUID_LAVA: u16 = 4;
+pub const FLUID_WATER: u16 = 1;
+pub const FLUID_FLOWING_LAVA: u16 = 2;
+pub const FLUID_LAVA: u16 = 2;
 
 /// `FluidState` subset the features read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

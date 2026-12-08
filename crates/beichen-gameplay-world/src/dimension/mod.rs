@@ -50,10 +50,15 @@ pub fn change_level_with(
         let Some(p) = server.players().players.get(&eid) else { return };
         (p.conn.clone(), p.gamemode, p.previous_gamemode, p.portal_cooldown, p.pos)
     };
+    // Clear the chunk sender and bind it to `to` BEFORE emitting `Respawn` so
+    // no old-dimension chunk can ever be sent after the client switches world height.
+    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+        p.chunk_sender.clear_for_dimension_change(to.0);
+    }
     // `ClientboundRespawnPacket(this.createCommonSpawnInfo(newLevel), (byte)3)`
     // — flags 3 = keep attribute modifiers + entity data (the client
     // keeps the player model across the dimension switch).
-    let (dimension, spec, seed_hash) = {
+    let (dimension, spec, _seed_hash) = {
         let l = server.level(to);
         (l.dimension.clone(), l.spec, server.client_seed_hash())
     };
@@ -61,10 +66,8 @@ pub fn change_level_with(
         common: wp::CommonPlayerSpawnInfo {
             dimension_type: spec.dimension_type,
             dimension: dimension.clone(),
-            seed: seed_hash,
             game_type: wp::GameType(gamemode),
             previous_game_type: previous_gamemode.map(wp::GameType),
-            is_debug: false,
             is_flat: to == LevelId::OVERWORLD && server.core().config.is_flat_world(),
             // `Player.lastDeathLocation` (`Player`) rides every
             // respawn, including a dimension change.
@@ -277,7 +280,7 @@ pub fn attach_player_to_level(server: &mut beichen_state::ServerState, eid: i32,
     let Some(p) = players.players.get_mut(&eid) else { return };
     let vd = p.view.view_distance;
     p.view.center = center;
-    p.chunk_sender.reset_for_dimension_change(center, vd);
+    p.chunk_sender.reset_for_level_change(to.0, center, vd);
     let conn = p.conn.clone();
     conn.send(wp::SetChunkCacheCenter::ID, &wp::SetChunkCacheCenter { x: center.x, z: center.z });
     let view = p.view;

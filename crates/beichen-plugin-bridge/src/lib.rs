@@ -28,6 +28,7 @@
 
 pub mod anticheat_guest;
 pub mod api;
+pub mod bedrock_forms;
 mod bridge;
 pub mod ctx;
 pub mod db;

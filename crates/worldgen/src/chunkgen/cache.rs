@@ -45,20 +45,19 @@
 //!    or written again, so its proto chunk is dropped and the entry keeps only
 //!    a stub (status, shell, refs).
 
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_nbt::Compound;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::carver::CarvingMask;
@@ -403,11 +402,12 @@ impl EntryState {
             acct.discard_spill(*id);
         }
         {
-            let mut live = acct.live.lock();
+            let key = pack(pos);
+            let mut live = acct.live_shard(key).map.lock();
             if new.present() {
-                live.insert(pack(pos));
+                live.insert(key);
             } else {
-                live.remove(&pack(pos));
+                live.remove(&key);
             }
         }
         acct.count(new.kind(), true);
@@ -439,9 +439,11 @@ pub struct GenEntry {
     /// Immutable structure record, independent of the mutable terrain lock.
     pub(super) shell: OnceLock<Arc<GenShell>>,
     /// The decoration footprint lock (`GenCache::footprint`), held by a pass
-    /// for its whole run over the 5×5 around its centre. A pass takes it before
-    /// any other entry lock, in ascending `(z, x)` order.
-    pub footprint: Mutex<()>,
+    /// for its whole run over the 5×5 around its centre. A pass takes write
+    /// locks on its inner 3×3 and read locks on its outer ring in ascending
+    /// `(z, x)` order so equal-phase passes sharing only a read-only border
+    /// execute concurrently without blocking each other.
+    pub footprint: RwLock<()>,
 }
 
 impl GenEntry {
@@ -452,7 +454,7 @@ impl GenEntry {
             cond: Condvar::new(),
             completed: AtomicU8::new(0),
             shell: OnceLock::new(),
-            footprint: Mutex::new(()),
+            footprint: RwLock::new(()),
         }
     }
 
@@ -748,13 +750,70 @@ fn heap_bytes() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Number of cache-line-padded shards for `GenCache::{entries, deco}` and `CoreAccounting::live`.
+/// Power of two so shard selection is a single bitmask after mixing `(x, z)`.
+const CACHE_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct EntryShard {
+    map: Mutex<FxHashMap<i64, Arc<GenEntry>>>,
+}
+
+impl Default for EntryShard {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(FxHashMap::default()),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct DecoShard {
+    map: Mutex<FxHashMap<ChunkPos, DecoState>>,
+    cond: Condvar,
+}
+
+impl Default for DecoShard {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(FxHashMap::default()),
+            cond: Condvar::new(),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct LiveShard {
+    map: Mutex<FxHashSet<i64>>,
+}
+
+impl Default for LiveShard {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(FxHashSet::default()),
+        }
+    }
+}
+
+#[inline]
+fn pos_shard(pos: ChunkPos) -> usize {
+    let h = (pos.x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        ^ (pos.z as u32).wrapping_mul(0x85EB_CA77);
+    ((h ^ (h >> 16)) as usize) & (CACHE_SHARDS - 1)
+}
+
+#[inline]
+fn key_shard(key: i64) -> usize {
+    pos_shard(unpack(key))
+}
+
 /// The shared cache, one per generator pool (per `World`).
 pub struct GenCache {
     pub seed: i64,
     pub use_legacy_random: bool,
-    entries: Mutex<FxHashMap<i64, Arc<GenEntry>>>,
-    deco: Mutex<FxHashMap<ChunkPos, DecoState>>,
-    deco_cond: Condvar,
+    entries: Box<[EntryShard; CACHE_SHARDS]>,
+    deco: Box<[DecoShard; CACHE_SHARDS]>,
     /// How decoration passes are ordered — see [`DecoOrder`]. `ClaimOrWait`
     /// (the live server) adds no synchronization beyond the claim;
     /// `PhaseOrdered` is the batch export's reproducible mode.
@@ -768,6 +827,8 @@ pub struct GenCache {
     /// Byte and count accounting of the proto cores, and the spill file.
     acct: CoreAccounting,
     policy: Mutex<MemoryPolicy>,
+    /// Atomic mirror of `policy.retire` so `note_delivered` skips the policy mutex on every chunk.
+    retire_enabled: AtomicBool,
     /// The last memory report written to the log, and when.
     last_log: Mutex<Option<(Instant, MemoryReport)>>,
     /// POI sections resident across the levels, published by the maintenance thread (see [`Self::publish_poi_sections`]).
@@ -1010,8 +1071,8 @@ pub struct CoreAccounting {
     packed_bytes: AtomicU64,
     spilled: AtomicU64,
     retired: AtomicU64,
-    /// Positions whose core is hot, packed or spilled: the set maintenance scans.
-    live: Mutex<FxHashSet<i64>>,
+    /// Positions whose core is hot, packed or spilled: sharded set maintenance scans.
+    live: Box<[LiveShard; CACHE_SHARDS]>,
     spill: Mutex<SpillFile>,
     /// Live bytes of the residue (block entities, entities, structure data) the packed and spilled cores keep.
     residue_bytes: AtomicU64,
@@ -1030,12 +1091,30 @@ impl CoreAccounting {
             packed_bytes: AtomicU64::new(0),
             spilled: AtomicU64::new(0),
             retired: AtomicU64::new(0),
-            live: Mutex::new(FxHashSet::default()),
+            live: Box::new(std::array::from_fn(|_| LiveShard::default())),
             spill: Mutex::new(SpillFile::new(default_spill_dir())),
             residue_bytes: AtomicU64::new(0),
             palette_memos: AtomicU64::new(0),
             structure_memos: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn live_shard(&self, key: i64) -> &LiveShard {
+        &self.live[key_shard(key)]
+    }
+
+    fn live_keys(&self) -> Vec<i64> {
+        let mut keys = Vec::new();
+        for shard in self.live.iter() {
+            keys.extend(shard.map.lock().iter().copied());
+        }
+        keys
+    }
+
+    #[cfg(test)]
+    fn live_contains(&self, key: i64) -> bool {
+        self.live_shard(key).map.lock().contains(&key)
     }
 
     /// The current maintenance epoch (advanced by [`GenCache::maintain`]).
@@ -1093,24 +1172,81 @@ fn gauge_adjust(counter: &AtomicU64, before: usize, after: usize) {
     bump(counter, after.abs_diff(before) as u64, after > before);
 }
 
+thread_local! {
+    /// Reused per-thread raw deflate/inflate states + scratch buffer for cold
+    /// proto-chunk packing (avoids ~310 KiB zlib state allocation per chunk).
+    static CORE_DEFLATE_TLS: RefCell<(Compress, Decompress, Vec<u8>)> = RefCell::new((
+        Compress::new(Compression::fast(), false),
+        Decompress::new(false),
+        Vec::with_capacity(32 * 1024),
+    ));
+}
+
 /// Deflate level for packed images: the arrays are highly repetitive, so the fast level already gives most of the gain.
-/// The image is cut to its length. The packed-byte accounting, and so the spill budget, counts `image.len()`, while
-/// the encoder's buffer starts at an eighth of the raw size: about 26 KiB kept for a realistic chunk's 10 KiB image,
-/// memory the budget never saw (playtest row 44, heap profile of 2026-11-10).
+/// The returned `Vec<u8>` is sliced to exact length (`scratch[..out_pos].to_vec()`) so the packed-byte accounting and
+/// spill budget never hide spare encoder capacity.
 fn deflate(raw: &[u8]) -> Vec<u8> {
-    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 8), Compression::fast());
-    enc.write_all(raw).expect("deflate into memory");
-    let mut image = enc.finish().expect("deflate finish");
-    image.shrink_to_fit();
-    image
+    CORE_DEFLATE_TLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (comp, _, scratch) = &mut *guard;
+        comp.reset();
+        scratch.clear();
+        scratch.resize((raw.len() / 2).max(4096), 0);
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            if out_pos == scratch.len() {
+                scratch.resize(scratch.len() * 2, 0);
+            }
+            let before_in = comp.total_in() as usize;
+            let before_out = comp.total_out() as usize;
+            let status = comp
+                .compress(&raw[in_pos..], &mut scratch[out_pos..], FlushCompress::Finish)
+                .expect("deflate into memory");
+            in_pos += (comp.total_in() as usize) - before_in;
+            out_pos += (comp.total_out() as usize) - before_out;
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+        let image = scratch[..out_pos].to_vec();
+        if scratch.capacity() > 512 * 1024 {
+            *scratch = Vec::with_capacity(32 * 1024);
+        }
+        image
+    })
 }
 
 fn inflate(image: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    DeflateDecoder::new(image)
-        .read_to_end(&mut out)
-        .expect("inflate a packed proto chunk");
-    out
+    CORE_DEFLATE_TLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (_, dec, scratch) = &mut *guard;
+        dec.reset(false);
+        scratch.clear();
+        scratch.resize((image.len().saturating_mul(8)).max(64 * 1024), 0);
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            if out_pos == scratch.len() {
+                scratch.resize(scratch.len() * 2, 0);
+            }
+            let before_in = dec.total_in() as usize;
+            let before_out = dec.total_out() as usize;
+            let status = dec
+                .decompress(&image[in_pos..], &mut scratch[out_pos..], FlushDecompress::Finish)
+                .expect("inflate a packed proto chunk");
+            in_pos += (dec.total_in() as usize) - before_in;
+            out_pos += (dec.total_out() as usize) - before_out;
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+        let out = scratch[..out_pos].to_vec();
+        if scratch.capacity() > 1024 * 1024 {
+            *scratch = Vec::with_capacity(32 * 1024);
+        }
+        out
+    })
 }
 
 /// Reads little-endian values back out of an uncompressed packed image.
@@ -1348,17 +1484,19 @@ impl GenCache {
 
     /// [`Self::new`] with an explicit pass [`DecoOrder`].
     pub fn new_with(seed: i64, use_legacy_random: bool, deco_order: DecoOrder) -> Self {
+        let default_policy = MemoryPolicy::default();
+        let retire_enabled = default_policy.retire;
         Self {
             seed,
             use_legacy_random,
-            entries: Mutex::new(FxHashMap::default()),
-            deco: Mutex::new(FxHashMap::default()),
-            deco_cond: Condvar::new(),
+            entries: Box::new(std::array::from_fn(|_| EntryShard::default())),
+            deco: Box::new(std::array::from_fn(|_| DecoShard::default())),
             deco_order,
             stats: GenStats::default(),
             structure_state: std::sync::OnceLock::new(),
             acct: CoreAccounting::new(),
-            policy: Mutex::new(MemoryPolicy::default()),
+            policy: Mutex::new(default_policy),
+            retire_enabled: AtomicBool::new(retire_enabled),
             last_log: Mutex::new(None),
             poi_sections: AtomicU64::new(0),
             biome_palettes: Arc::default(),
@@ -1378,6 +1516,7 @@ impl GenCache {
             }
             remove_stale_spill_files(&dir);
         }
+        self.retire_enabled.store(policy.retire, Ordering::Relaxed);
         *self.policy.lock() = policy;
     }
 
@@ -1436,12 +1575,13 @@ impl GenCache {
 
     /// The entry for `pos`, created on first touch (`ChunkMap.acquireGeneration`).
     pub fn entry(&self, pos: ChunkPos) -> Arc<GenEntry> {
-        let mut map = self.entries.lock();
-        if let Some(e) = map.get(&pack(pos)) {
+        let key = pack(pos);
+        let mut map = self.entries[pos_shard(pos)].map.lock();
+        if let Some(e) = map.get(&key) {
             return e.clone();
         }
         let entry = Arc::new(GenEntry::new(pos));
-        map.insert(pack(pos), entry.clone());
+        map.insert(key, entry.clone());
         self.stats.entries.fetch_add(1, Ordering::Relaxed);
         entry
     }
@@ -1450,14 +1590,14 @@ impl GenCache {
     /// has run STRUCTURE_STARTS (`GenShell.starts`). Creates no entry, and never waits on a
     /// status that is running (`None`, the caller computes the starts instead).
     pub fn generated_starts(&self, pos: ChunkPos) -> Option<Vec<(String, i32)>> {
-        let entry = self.entries.lock().get(&pack(pos))?.clone();
+        let entry = self.entries[pos_shard(pos)].map.lock().get(&pack(pos))?.clone();
         let shell = entry.shell.get()?;
         Some(shell.starts.iter().map(|(id, start)| (id.clone(), start.lock().references)).collect())
     }
 
     /// Number of cached entries (memory report).
     pub fn entry_count(&self) -> usize {
-        self.entries.lock().len()
+        self.entries.iter().map(|s| s.map.lock().len()).sum()
     }
 
     /// Evict positions outside the offline bank's remaining generation
@@ -1465,23 +1605,26 @@ impl GenCache {
     /// generation in flight; an evicted position must not be touched again.
     /// The live generator never evicts (see the module's "Memory" section).
     pub fn evict_outside(&self, keep: impl Fn(ChunkPos) -> bool) -> usize {
-        let removed: Vec<Arc<GenEntry>> = {
-            let mut map = self.entries.lock();
-            map.extract_if(|k, _| !keep(unpack(*k))).map(|(_, entry)| entry).collect()
-        };
+        let mut removed: Vec<Arc<GenEntry>> = Vec::new();
+        for shard in self.entries.iter() {
+            let mut map = shard.map.lock();
+            removed.extend(map.extract_if(|k, _| !keep(unpack(*k))).map(|(_, entry)| entry));
+        }
         let evicted = removed.len();
         for entry in removed {
             let mut st = entry.lock.lock();
             st.replace_core(&self.acct, entry.pos, CoreSlot::None);
         }
-        self.deco.lock().retain(|p, _| keep(*p));
+        for shard in self.deco.iter() {
+            shard.map.lock().retain(|p, _| keep(*p));
+        }
         evicted
     }
 
     /// `StructureManager`'s cross-chunk start lookup: the published starts of
     /// `pos`, or `None` before its `STRUCTURE_STARTS` completed.
     pub fn shell(&self, pos: ChunkPos) -> Option<Arc<GenShell>> {
-        let entry = self.entries.lock().get(&pack(pos)).cloned()?;
+        let entry = self.entries[pos_shard(pos)].map.lock().get(&pack(pos)).cloned()?;
         entry.shell.get().cloned()
     }
 
@@ -1496,7 +1639,7 @@ impl GenCache {
         pos: ChunkPos,
         f: impl FnOnce(&FxHashMap<String, Vec<i64>>) -> R,
     ) -> Option<R> {
-        let entry = self.entries.lock().get(&pack(pos)).cloned()?;
+        let entry = self.entries[pos_shard(pos)].map.lock().get(&pack(pos)).cloned()?;
         let st = entry.lock.lock();
         if st.refs.is_empty() {
             return None;
@@ -1510,7 +1653,9 @@ impl GenCache {
     #[inline]
     pub fn note_activity(&self) {
         let ms = self.created.elapsed().as_millis() as u64;
-        self.last_activity_ms.store(ms, Ordering::Relaxed);
+        if self.last_activity_ms.load(Ordering::Relaxed) != ms {
+            self.last_activity_ms.store(ms, Ordering::Relaxed);
+        }
     }
 
     /// Time elapsed since the last recorded generation activity.
@@ -1523,7 +1668,7 @@ impl GenCache {
 
     pub fn claim_decoration(&self, center: ChunkPos) -> bool {
         self.note_activity();
-        let mut deco = self.deco.lock();
+        let mut deco = self.deco[pos_shard(center)].map.lock();
         match deco.get(&center) {
             Some(_) => false,
             None => {
@@ -1535,24 +1680,25 @@ impl GenCache {
 
     /// Wait until the decoration pass for `center` completes (or fails).
     pub fn wait_decoration(&self, center: ChunkPos) {
-        let mut deco = self.deco.lock();
+        let shard = &self.deco[pos_shard(center)];
+        let mut deco = shard.map.lock();
         while let Some(DecoState::Running) = deco.get(&center) {
-            self.deco_cond.wait(&mut deco);
+            shard.cond.wait(&mut deco);
         }
     }
 
-    /// Publish a finished decoration pass and wake waiters.
+    /// Publish a finished decoration pass and wake waiters on its shard.
     pub fn finish_decoration(&self, center: ChunkPos) {
-        let mut deco = self.deco.lock();
+        let shard = &self.deco[pos_shard(center)];
+        let mut deco = shard.map.lock();
         deco.insert(center, DecoState::Done);
-        self.deco_cond.notify_all();
+        shard.cond.notify_all();
     }
 
     /// The 3×3 chunks around `center` (not `center`) whose decoration pass has finished, read at the start of the pass:
     /// the chunks light-initialised before it (the mushroom light model, `FeatureRegion::light_initialised_at`). A
     /// neighbour still running is not in the set.
     pub fn decorated_neighbours(&self, center: ChunkPos) -> rustc_hash::FxHashSet<(i32, i32)> {
-        let deco = self.deco.lock();
         let mut out = rustc_hash::FxHashSet::default();
         for dz in -1..=1 {
             for dx in -1..=1 {
@@ -1560,7 +1706,7 @@ impl GenCache {
                     continue;
                 }
                 let p = ChunkPos::new(center.x + dx, center.z + dz);
-                if let Some(DecoState::Done) = deco.get(&p) {
+                if matches!(self.deco[pos_shard(p)].map.lock().get(&p), Some(DecoState::Done)) {
                     out.insert((p.x, p.z));
                 }
             }
@@ -1571,9 +1717,10 @@ impl GenCache {
     /// Mark a failed decoration pass (a step body panicked) so waiters do not
     /// hang; the entry status carries the failure.
     pub fn fail_decoration(&self, center: ChunkPos) {
-        let mut deco = self.deco.lock();
+        let shard = &self.deco[pos_shard(center)];
+        let mut deco = shard.map.lock();
         deco.insert(center, DecoState::Done);
-        self.deco_cond.notify_all();
+        shard.cond.notify_all();
     }
 
     /// Records that `pos`'s chunk was delivered to the server (its `generate`
@@ -1601,7 +1748,7 @@ impl GenCache {
     /// delivery: each entry is retired by the delivery that completes its ball.
     pub fn note_delivered(&self, pos: ChunkPos) {
         self.note_activity();
-        if !self.policy.lock().retire {
+        if !self.retire_enabled.load(Ordering::Relaxed) {
             return;
         }
         let own = self.entry(pos);
@@ -1645,14 +1792,14 @@ impl GenCache {
         let need_spill = policy.compress && self.acct.packed_bytes() > effective_budget;
         if need_compress || need_spill {
             let deadline = budget.map(|b| Instant::now() + b);
-            let keys: Vec<i64> = self.acct.live.lock().iter().copied().collect();
+            let keys: Vec<i64> = self.acct.live_keys();
             if need_compress {
                 let mut packed = 0usize;
                 for key in &keys {
                     if packed >= max_pack || deadline.is_some_and(|d| Instant::now() >= d) {
                         break;
                     }
-                    let Some(entry) = self.entries.lock().get(key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(*key)].map.lock().get(key).cloned() else {
                         continue;
                     };
                     let Some(mut st) = entry.lock.try_lock() else {
@@ -1671,7 +1818,7 @@ impl GenCache {
             if self.acct.packed_bytes() > effective_budget {
                 let mut oldest: Vec<(u64, i64)> = Vec::new();
                 for key in &keys {
-                    let Some(entry) = self.entries.lock().get(key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(*key)].map.lock().get(key).cloned() else {
                         continue;
                     };
                     let Some(st) = entry.lock.try_lock() else {
@@ -1686,7 +1833,7 @@ impl GenCache {
                     if self.acct.packed_bytes() <= effective_budget {
                         break;
                     }
-                    let Some(entry) = self.entries.lock().get(&key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(key)].map.lock().get(&key).cloned() else {
                         continue;
                     };
                     let Some(mut st) = entry.lock.try_lock() else {
@@ -1700,21 +1847,21 @@ impl GenCache {
             }
         }
         if is_idle {
-            {
-                let mut live = self.acct.live.lock();
-                if live.capacity() > live.len().saturating_mul(2).saturating_add(256) {
+            for shard in self.acct.live.iter() {
+                let mut live = shard.map.lock();
+                if live.capacity() > live.len().saturating_mul(2).saturating_add(16) {
                     live.shrink_to_fit();
                 }
             }
-            {
-                let mut entries = self.entries.lock();
-                if entries.capacity() > entries.len().saturating_mul(2).saturating_add(256) {
+            for shard in self.entries.iter() {
+                let mut entries = shard.map.lock();
+                if entries.capacity() > entries.len().saturating_mul(2).saturating_add(16) {
                     entries.shrink_to_fit();
                 }
             }
-            {
-                let mut deco = self.deco.lock();
-                if deco.capacity() > deco.len().saturating_mul(2).saturating_add(256) {
+            for shard in self.deco.iter() {
+                let mut deco = shard.map.lock();
+                if deco.capacity() > deco.len().saturating_mul(2).saturating_add(16) {
                     deco.shrink_to_fit();
                 }
             }
@@ -1832,9 +1979,38 @@ impl GenCache {
     }
 }
 
-/// Locks the footprint `entries` (from [`GenCache::footprint`], in its order).
-pub fn lock_footprint(entries: &[Arc<GenEntry>]) -> Vec<MutexGuard<'_, ()>> {
-    entries.iter().map(|e| e.footprint.lock()).collect()
+/// Guard held for one chunk of a decoration pass's 5×5 footprint:
+/// `Write` on the inner 3×3 where blocks are written, `Read` on the outer ring.
+pub enum FootprintGuard<'a> {
+    Read(RwLockReadGuard<'a, ()>),
+    Write(RwLockWriteGuard<'a, ()>),
+}
+
+/// Locks the footprint `entries` (from [`GenCache::footprint`], in ascending `(z, x)` order)
+/// exclusively on every entry.
+pub fn lock_footprint(entries: &[Arc<GenEntry>]) -> Vec<FootprintGuard<'_>> {
+    entries.iter().map(|e| FootprintGuard::Write(e.footprint.write())).collect()
+}
+
+/// Locks the 5×5 footprint around `center` in ascending `(z, x)` order: write-locks the inner
+/// 3×3 (`|dx| <= 1 && |dz| <= 1`) and read-locks the outer ring (`|dx| == 2 || |dz| == 2`).
+/// Acquiring locks in global ascending `(z, x)` order keeps mixed read/write locking deadlock-free
+/// while letting equal-phase passes (4 chunks apart, sharing only read-only outer border chunks)
+/// run concurrently with zero footprint contention.
+pub fn lock_footprint_for<'a>(
+    center: ChunkPos,
+    entries: &'a [Arc<GenEntry>],
+) -> Vec<FootprintGuard<'a>> {
+    entries
+        .iter()
+        .map(|e| {
+            if (e.pos.x - center.x).abs() <= 1 && (e.pos.z - center.z).abs() <= 1 {
+                FootprintGuard::Write(e.footprint.write())
+            } else {
+                FootprintGuard::Read(e.footprint.read())
+            }
+        })
+        .collect()
 }
 
 /// Lock a set of entries in ascending key order (deadlock-free:
@@ -1872,7 +2048,11 @@ mod evict_tests {
         for x in [3, 4, 5] {
             for z in [31, 32, 33] {
                 let pos = ChunkPos::new(x, z);
-                assert_eq!(cache.entries.lock().contains_key(&pack(pos)), keep(pos), "{pos:?}");
+                assert_eq!(
+                    cache.entries[pos_shard(pos)].map.lock().contains_key(&pack(pos)),
+                    keep(pos),
+                    "{pos:?}"
+                );
                 assert_eq!(cache.claim_decoration(pos), !keep(pos), "{pos:?}");
             }
         }
@@ -2089,7 +2269,7 @@ mod memory_tests {
         assert!(st.core.is_retired());
         assert_eq!(acct.hot.load(Ordering::Relaxed), 0);
         assert_eq!(acct.retired.load(Ordering::Relaxed), 1);
-        assert!(!acct.live.lock().contains(&pack(pos)));
+        assert!(!acct.live_contains(pack(pos)));
     }
 
     #[test]

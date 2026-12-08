@@ -187,11 +187,9 @@ pub struct CommonPlayerSpawnInfo {
     /// Registry entry id into `minecraft:dimension_type`.
     pub dimension_type: i32,
     pub dimension: Identifier,
-    pub seed: i64,
     pub game_type: GameType,
     /// `None` encodes as `VarInt 0`; `Some(g)` as `VarInt g.0 + 1`.
     pub previous_game_type: Option<GameType>,
-    pub is_debug: bool,
     pub is_flat: bool,
     pub last_death_location: Option<GlobalPos>,
     pub portal_cooldown: i32,
@@ -202,18 +200,13 @@ impl Encode for CommonPlayerSpawnInfo {
     fn encode(&self, out: &mut Vec<u8>) {
         VarInt(self.dimension_type).encode(out);
         write_resource_key(out, &self.dimension);
-        self.seed.encode(out);
-        // `GameType.STREAM_CODEC` = `idMapper` over `ByIdMap.continuous(..., ZERO)`,
-        // i.e. a VarInt of `getId()` (26.2 wrote a plain byte).
+        // `GameType.STREAM_CODEC`: VarInt of `getId()`.
         VarInt(self.game_type.0).encode(out);
-        // `GameType.OPTIONAL_STREAM_CODEC` (`GameType`): `OPTIONAL_VAR_INT`
-        // maps `OptionalInt` through `isPresent() ? getAsInt() + 1 : 0`, and the
-        // `GameType.map` wraps `getId()`/`fromId`.
+        // `GameType.OPTIONAL_STREAM_CODEC`: `0` = absent, `id + 1` = present.
         match self.previous_game_type {
             Some(g) => VarInt(g.0 + 1).encode(out),
             None => VarInt(0).encode(out),
         }
-        self.is_debug.encode(out);
         self.is_flat.encode(out);
         match &self.last_death_location {
             Some(g) => {
@@ -1152,18 +1145,43 @@ impl<'a> Decode<'a> for PositionPath {
     }
 }
 
-/// `ClientboundEntityPositionSyncPacket`: VarInt id + [`PositionPath`] +
-/// `float yRot` + `float xRot` + on-ground bool.
-///
-/// 26.3 replaced the 26.2 `PositionMoveRotation` (pos + delta + both rots)
-/// with a [`PositionPath`] plus a plain float rotation pair
-/// (`ClientboundEntityPositionSyncPacket`).
+/// `ClientboundAddEntityMotionPacket` (26.4, play/clientbound id 2):
+/// `VarInt id` + `Vec3.LP_STREAM_CODEC impulse`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AddEntityMotion {
+    pub id: i32,
+    pub impulse: Vec3,
+}
+
+impl AddEntityMotion {
+    pub const ID: PacketId = mc_data::packets::play::clientbound::ADD_ENTITY_MOTION;
+}
+
+impl Encode for AddEntityMotion {
+    fn encode(&self, out: &mut Vec<u8>) {
+        VarInt(self.id).encode(out);
+        LpVec3(self.impulse).encode(out);
+    }
+}
+
+impl Decode<'_> for AddEntityMotion {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(AddEntityMotion {
+            id: VarInt::decode(r)?.0,
+            impulse: LpVec3::decode(r)?.0,
+        })
+    }
+}
+
+/// `ClientboundEntityPositionSyncPacket` (26.4): VarInt id + [`PositionPath`] +
+/// `float yRot` + `float xRot` + `float yHeadRot` + on-ground bool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityPositionSync {
     pub id: i32,
     pub position: PositionPath,
     pub y_rot: f32,
     pub x_rot: f32,
+    pub y_head_rot: f32,
     pub on_ground: bool,
 }
 
@@ -1173,6 +1191,7 @@ impl Encode for EntityPositionSync {
         self.position.encode(out);
         self.y_rot.encode(out);
         self.x_rot.encode(out);
+        self.y_head_rot.encode(out);
         self.on_ground.encode(out);
     }
 }
@@ -1182,8 +1201,7 @@ impl EntityPositionSync {
 }
 
 /// One `VecDelta.Stepped.DeltaStep`: a 1/4096-block per-axis delta applied
-/// after `ticks` ticks (`VecDelta$Stepped$DeltaStep.STREAM_CODEC` =
-/// `writeShort x3` + `writeVarInt ticks`).
+/// after `ticks` ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VecDeltaStep {
     pub ticks: i32,
@@ -1192,44 +1210,29 @@ pub struct VecDeltaStep {
     pub za: i16,
 }
 
-/// `VecDelta`: the per-axis position deltas of a move-entity packet, either
-/// linear (one delta, applied in a single step) or stepped (a timed list).
-///
-/// `VecDelta.read` (`VecDelta` in 26.3):
-/// - `stepCount == 0` reads three shorts (`VecDelta$Linear`);
-/// - otherwise it reads `stepCount` * (`VarInt ticks`, three shorts) into
-///   `steps` (`VecDelta$Stepped`), after rejecting a count above
-///   `readableBytes() / MIN_BYTES_PER_STEP` (`MIN_BYTES_PER_STEP = 7`,
-///   `VecDelta$Stepped`).
-///
-/// `VecDelta.write` (`VecDelta`) writes the linear form as three
-/// shorts and the stepped form as `VarInt ticks` + three shorts per step.
+/// `VecDelta` (26.4): linear (three shorts) or stepped (`bool startImmediately` + `stepCount` steps).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VecDelta {
     Linear { xa: i16, ya: i16, za: i16 },
-    Stepped(Vec<VecDeltaStep>),
+    Stepped { steps: Vec<VecDeltaStep>, start_immediately: bool },
 }
 
 impl VecDelta {
-    /// `VecDelta.ZERO` (`VecDelta`): the linear all-zero delta.
+    /// `VecDelta.ZERO`: the linear all-zero delta.
     pub const ZERO: VecDelta = VecDelta::Linear { xa: 0, ya: 0, za: 0 };
 
     /// `VecDelta.stepCount`: 0 for the linear form, `steps.len()` otherwise.
-    /// Packed into the move packets' properties VarInt (`packProperties`).
     pub fn step_count(&self) -> i32 {
         match self {
             VecDelta::Linear { .. } => 0,
-            VecDelta::Stepped(steps) => steps.len() as i32,
+            VecDelta::Stepped { steps, .. } => steps.len() as i32,
         }
     }
 
-    /// The linear delta's `(xa, ya, za)`; a stepped delta reports the last
-    /// step's, which is what a caller comparing against a base position
-    /// wants (`ServerEntity` only builds stepped deltas for interpolation).
     pub fn last_delta(&self) -> (i16, i16, i16) {
         match self {
             VecDelta::Linear { xa, ya, za } => (*xa, *ya, *za),
-            VecDelta::Stepped(steps) => {
+            VecDelta::Stepped { steps, .. } => {
                 steps.last().map_or((0, 0, 0), |s| (s.xa, s.ya, s.za))
             }
         }
@@ -1244,7 +1247,8 @@ impl Encode for VecDelta {
                 ya.encode(out);
                 za.encode(out);
             }
-            VecDelta::Stepped(steps) => {
+            VecDelta::Stepped { steps, start_immediately } => {
+                start_immediately.encode(out);
                 for s in steps {
                     VarInt(s.ticks).encode(out);
                     s.xa.encode(out);
@@ -1257,21 +1261,18 @@ impl Encode for VecDelta {
 }
 
 impl<'a> Decode<'a> for VecDelta {
-    /// `VecDelta.read(buf, 0)`: the linear form. A stepped delta needs the
-    /// packet's properties VarInt, so use [`VecDelta::decode_with_steps`].
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
         VecDelta::decode_with_steps(r, 0)
     }
 }
 
 impl VecDelta {
-    /// `VecDelta.read(buf, stepCount)` (`VecDelta`).
+    /// `VecDelta.read(buf, stepCount)` (26.4: reads `bool startImmediately` before steps).
     pub fn decode_with_steps<'a>(r: &mut &'a [u8], step_count: i32) -> Result<Self, DecodeError> {
         if step_count <= 0 {
             return Ok(VecDelta::Linear { xa: i16::decode(r)?, ya: i16::decode(r)?, za: i16::decode(r)? });
         }
-        // `stepCount > readableBytes() / MIN_BYTES_PER_STEP` (7) throws
-        // `DecoderException`; reject as a decode error instead of allocating.
+        let start_immediately = bool::decode(r)?;
         let max_steps = r.len() / 7;
         if step_count as usize > max_steps {
             return Err(DecodeError::TooManyElements(step_count as usize, max_steps));
@@ -1285,7 +1286,7 @@ impl VecDelta {
                 za: i16::decode(r)?,
             });
         }
-        Ok(VecDelta::Stepped(steps))
+        Ok(VecDelta::Stepped { steps, start_immediately })
     }
 }
 
@@ -2317,22 +2318,17 @@ impl WeightedExplosionParticle {
     }
 }
 
-/// `ClientboundExplodePacket`: full Vec3 center + float radius + int block
-/// count + optional Vec3 knockback + particle + `holder(SOUND_EVENT)`
-/// sound + weighted block-particle list.
+/// `ClientboundExplodePacket` (26.4): full Vec3 center + float radius + int block
+/// count + optional particle + optional `holder(SOUND_EVENT)` sound + weighted
+/// block-particle list. (`playerKnockback` moved to [`AddEntityMotion`]; `playSound` removed.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Explode {
     pub center: Vec3,
     pub radius: f32,
     pub block_count: i32,
-    pub knockback: Option<Vec3>,
-    pub particle: ParticleOptions,
-    pub sound: SoundEvent,
+    pub particle: Option<ParticleOptions>,
+    pub sound: Option<SoundEvent>,
     pub block_particles: Vec<WeightedExplosionParticle>,
-    /// `playSound`: whether the client plays `sound` locally. Added in 26.3
-    /// (`ClientboundExplodePacket`; the server sets it from
-    /// `Explosion.shouldSoundPlay`).
-    pub play_sound: bool,
 }
 
 impl Encode for Explode {
@@ -2340,20 +2336,24 @@ impl Encode for Explode {
         self.center.encode(out);
         self.radius.encode(out);
         self.block_count.encode(out);
-        match &self.knockback {
-            Some(k) => {
+        match &self.particle {
+            Some(p) => {
                 true.encode(out);
-                k.encode(out);
+                p.encode(out);
             }
             None => false.encode(out),
         }
-        self.particle.encode(out);
-        self.sound.encode(out);
+        match &self.sound {
+            Some(s) => {
+                true.encode(out);
+                s.encode(out);
+            }
+            None => false.encode(out),
+        }
         VarInt(self.block_particles.len() as i32).encode(out);
         for p in &self.block_particles {
             p.encode_entry(out);
         }
-        self.play_sound.encode(out);
     }
 }
 
@@ -2941,13 +2941,8 @@ impl Decode<'_> for CommonPlayerSpawnInfo {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
         let dimension_type = VarInt::decode(r)?.0;
         let dimension = Identifier::decode(r)?;
-        let seed = i64::decode(r)?;
         let game_type = GameType(VarInt::decode(r)?.0);
-        // `GameType.STREAM_CODEC` is `idMapper` over `ByIdMap.continuous(..., ZERO)`
-        // (a `VarInt`); the optional form is `OPTIONAL_VAR_INT` mapped to
-        // `OptionalInt` (`GameType`).
         let prev = VarInt::decode(r)?.0;
-        let is_debug = bool::decode(r)?;
         let is_flat = bool::decode(r)?;
         let last_death_location = Option::<GlobalPos>::decode(r)?;
         let portal_cooldown = VarInt::decode(r)?.0;
@@ -2955,10 +2950,8 @@ impl Decode<'_> for CommonPlayerSpawnInfo {
         Ok(CommonPlayerSpawnInfo {
             dimension_type,
             dimension,
-            seed,
             game_type,
             previous_game_type: (prev > 0).then_some(GameType(prev - 1)),
-            is_debug,
             is_flat,
             last_death_location,
             portal_cooldown,
@@ -3205,6 +3198,7 @@ impl Decode<'_> for EntityPositionSync {
             position: PositionPath::decode(r)?,
             y_rot: f32::decode(r)?,
             x_rot: f32::decode(r)?,
+            y_head_rot: f32::decode(r)?,
             on_ground: bool::decode(r)?,
         })
     }

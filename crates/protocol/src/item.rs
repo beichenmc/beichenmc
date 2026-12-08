@@ -1247,8 +1247,8 @@ pub enum DataComponent {
     AttributeModifiers(Vec<AttributeModifierEntry>),
     /// `custom_model_data`.
     CustomModelData(CustomModelData),
-    /// `tooltip_display`.
-    TooltipDisplay { hide_tooltip: bool, hidden_components: Vec<i32> },
+    /// `tooltip_display` (26.4 added `split_lines`, default `true`).
+    TooltipDisplay { split_lines: bool, hide_tooltip: bool, hidden_components: Vec<i32> },
     /// `food`.
     Food { nutrition: i32, saturation: f32, can_always_eat: bool },
     /// `consumable`.
@@ -2909,9 +2909,10 @@ impl DataComponent {
                 colors: read_list(r, 1024, |r| i32::decode(r))?,
             }),
             "tooltip_display" => {
+                let split_lines = bool::decode(r)?;
                 let hide_tooltip = bool::decode(r)?;
                 let hidden_components = read_list(r, 1024, |r| Ok(VarInt::decode(r)?.0))?;
-                DataComponent::TooltipDisplay { hide_tooltip, hidden_components }
+                DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components }
             }
             "food" => DataComponent::Food {
                 nutrition: VarInt::decode(r)?.0,
@@ -3238,7 +3239,8 @@ impl DataComponent {
                 });
                 write_list(&d.colors, out, |v, o| v.encode(o));
             }
-            DataComponent::TooltipDisplay { hide_tooltip, hidden_components } => {
+            DataComponent::TooltipDisplay { split_lines, hide_tooltip, hidden_components } => {
+                split_lines.encode(out);
                 hide_tooltip.encode(out);
                 write_list(hidden_components, out, |v, o| VarInt(*v).encode(o));
             }
@@ -4870,22 +4872,22 @@ mod tests {
     fn lore_patch_matches_oracle_frame() {
         assert_eq!(
             mc_data::item::Item::from_name("minecraft:diamond_sword"),
-            Some(Item(1050)),
-            "26.3 item table: diamond_sword is protocol_id 1050"
+            Some(Item(1073)),
+            "26.4 item table: diamond_sword is protocol_id 1073"
         );
         let mut patch = DataComponentPatch::default();
         assert!(patch.set_named(
             "lore",
             DataComponent::Lore(vec![Text::literal("line1"), Text::literal("line2")])
         ));
-        let stack = ItemStack { item: Item(1050), count: 1, patch };
+        let stack = ItemStack { item: Item(1073), count: 1, patch };
         let mut out = Vec::new();
         stack.encode(&mut out);
         assert_eq!(
             out,
             vec![
                 0x01, // count
-                0x9a, 0x08, // item 1050 = VarInt 0x9a 0x08
+                0xb1, 0x08, // item 1073 = VarInt 0xb1 0x08
                 0x01, 0x00, // positiveCount 1, negativeCount 0
                 0x0b, // typeId = minecraft:lore
                 0x02, // two lore lines
@@ -4918,7 +4920,7 @@ mod tests {
         assert_eq!(component_id("damage"), 3, "26.3 data_component_type id");
         let bytes: &[u8] = &[
             0x01, // count 1
-            0xa7, 0x0b, // item 1447 = minecraft:wooden_spear
+            0xc0, 0x0b, // item 1472 = minecraft:wooden_spear (26.4)
             0x02, 0x00, // positiveCount 2, negativeCount 0
             0x27, // typeId = minecraft:kinetic_weapon
             0x0c, 0x0f, // contact_cooldown_ticks 12, delay_ticks 15
@@ -5051,24 +5053,24 @@ mod patch_boxing_tests {
     /// `dump_tests::fixture_dump` run there). Order matches `fixture_slots`.
     const WIRE_FIXTURES: &[&str] = &[
         "00",
-        "403e0000",
-        "019a0802000d01210506080006536c69636572",
-        "01dc0a0100390154000141020108000268690000",
-        "01910501004d030123030100030700019a08010000",
-        "019c0800010d",
-        "019d0801010b010800026c310d",
+        "404a0000",
+        "01b10802000d01210506080006536c69636572",
+        "01f50a01003a0154000141020108000268690000",
+        "01a70501004e030123030100030700019a08010000",
+        "01b30800010d",
+        "01b40801010b010800026c310d",
     ];
 
     /// `Slot::encode_untrusted` (delimited components) for the same stacks,
     /// captured from the same base run.
     const WIRE_FIXTURES_UNTRUSTED: &[&str] = &[
         "00",
-        "403e0000",
-        "019a0802000d030121050609080006536c69636572",
-        "01dc0a0100390e0154000141020108000268690000",
-        "01910501004d0f030123030100030700019a08010000",
-        "019c0800010d",
-        "019d0801010b06010800026c310d",
+        "404a0000",
+        "01b10802000d030121050609080006536c69636572",
+        "01f50a01003a0e0154000141020108000268690000",
+        "01a70501004e0f030123030100030700019a08010000",
+        "01b30800010d",
+        "01b40801010b06010800026c310d",
     ];
 
     /// One pointer for the empty patch: `u16 + i32 + Option<Box>` = 16 B.

@@ -1092,8 +1092,8 @@ impl RandomHitsScratch for Vec<(BlockPos, BlockState)> {
 /// Parallel Tier 2 random-tick pass using default partition scratch vectors.
 /// Prefer [`tick_level_random_parallel_with_scratch`] on hot server ticks to
 /// reuse persistent worker scratch buffers without per-tick allocation.
-pub fn tick_level_random_parallel(server: &mut impl LevelAccess, pool: &rayon::ThreadPool) {
-    let partitions = pool.current_num_threads().max(1);
+pub fn tick_level_random_parallel(server: &mut impl LevelAccess, pool: &crate::fork_join::ForkJoinPool) {
+    let partitions = pool.num_threads().max(1);
     tick_level_random_parallel_with_scratch(server, pool, partitions, Vec::new);
 }
 
@@ -1114,14 +1114,13 @@ pub fn tick_level_random_parallel(server: &mut impl LevelAccess, pool: &rayon::T
 ///    the live block state before dispatching block/fluid random ticks.
 pub fn tick_level_random_parallel_with_scratch<S, F>(
     server: &mut impl LevelAccess,
-    pool: &rayon::ThreadPool,
+    pool: &crate::fork_join::ForkJoinPool,
     partitions: usize,
     checkout: F,
 ) where
     S: RandomHitsScratch,
     F: Fn() -> S + Sync,
 {
-    use rayon::prelude::*;
 
     server.refresh_tickets();
     if server.world().tickets().entity_ticking().is_empty() {
@@ -1190,58 +1189,83 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
     let stride = chunks.len().div_ceil(num_parts);
     let batches: Vec<S> = {
         let world = server.world();
-        pool.install(|| {
-            chunks
-                .par_chunks(stride)
-                .enumerate()
-                .map(|(part_idx, batch)| {
-                    let mut scratch = checkout();
-                    let hits = scratch.random_hits_mut();
-                    hits.clear();
-                    let base_chunk_idx = part_idx * stride;
-                    for (local_idx, &cp) in batch.iter().enumerate() {
-                        let Some(lc) = world.chunk(cp) else {
+        let actual_parts = chunks.len().div_ceil(stride);
+        pool.map_indexed(actual_parts, |part_idx| {
+            let start = part_idx * stride;
+            let end = (start + stride).min(chunks.len());
+            let batch = &chunks[start..end];
+            let mut scratch = checkout();
+            let hits = scratch.random_hits_mut();
+            hits.clear();
+            let base_chunk_idx = start;
+            for (local_idx, &cp) in batch.iter().enumerate() {
+                let Some(lc) = world.chunk(cp) else {
+                    continue;
+                };
+                let min_x = cp.x << 4;
+                let min_z = cp.z << 4;
+                let min_section = lc.chunk.range.min_section();
+                let mut rand_value = base_rand.wrapping_add(
+                    ((base_chunk_idx + local_idx) as i32)
+                        .wrapping_mul(0x9E37_79B9u32 as i32),
+                );
+                if lc.chunk.sections.len() <= 32 {
+                    let mut mask = lc.chunk.random_tick_section_mask;
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let Some(section) = lc.chunk.sections[i].as_deref() else {
                             continue;
                         };
-                        let min_x = cp.x << 4;
-                        let min_z = cp.z << 4;
-                        let min_section = lc.chunk.range.min_section();
-                        let mut rand_value = base_rand.wrapping_add(
-                            ((base_chunk_idx + local_idx) as i32)
-                                .wrapping_mul(0x9E37_79B9u32 as i32),
-                        );
-                        for (i, sec_opt) in lc.chunk.sections.iter().enumerate() {
-                            let Some(section) = sec_opt.as_deref() else {
-                                continue;
-                            };
-                            if !section.is_randomly_ticking() {
-                                continue;
-                            }
-                            let min_y = (min_section + i as i32) << 4;
-                            for _ in 0..tick_speed {
-                                rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
-                                let val = rand_value >> 2;
-                                let lx = (val & 15) as usize;
-                                let ly = ((val >> 16) & 15) as usize;
-                                let lz = ((val >> 8) & 15) as usize;
-                                let state = section.get_block_index(((ly << 4) | lz) << 4 | lx);
-                                let sid = state.0 as usize;
-                                if (rt_bits[sid >> 6] >> (sid & 63)) & 1 != 0 {
-                                    hits.push((
-                                        BlockPos::new(
-                                            min_x.wrapping_add(lx as i32),
-                                            min_y.wrapping_add(ly as i32),
-                                            min_z.wrapping_add(lz as i32),
-                                        ),
-                                        state,
-                                    ));
-                                }
+                        let min_y = (min_section + i as i32) << 4;
+                        for _ in 0..tick_speed {
+                            rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                            let val = rand_value >> 2;
+                            let lx = (val & 15) as usize;
+                            let ly = ((val >> 16) & 15) as usize;
+                            let lz = ((val >> 8) & 15) as usize;
+                            if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
+                                hits.push((
+                                    BlockPos::new(
+                                        min_x.wrapping_add(lx as i32),
+                                        min_y.wrapping_add(ly as i32),
+                                        min_z.wrapping_add(lz as i32),
+                                    ),
+                                    state,
+                                ));
                             }
                         }
                     }
-                    scratch
-                })
-                .collect()
+                } else {
+                    for (i, sec_opt) in lc.chunk.sections.iter().enumerate() {
+                        let Some(section) = sec_opt.as_deref() else {
+                            continue;
+                        };
+                        if !section.is_randomly_ticking() {
+                            continue;
+                        }
+                        let min_y = (min_section + i as i32) << 4;
+                        for _ in 0..tick_speed {
+                            rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                            let val = rand_value >> 2;
+                            let lx = (val & 15) as usize;
+                            let ly = ((val >> 16) & 15) as usize;
+                            let lz = ((val >> 8) & 15) as usize;
+                            if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
+                                hits.push((
+                                    BlockPos::new(
+                                        min_x.wrapping_add(lx as i32),
+                                        min_y.wrapping_add(ly as i32),
+                                        min_z.wrapping_add(lz as i32),
+                                    ),
+                                    state,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            scratch
         })
     };
 
@@ -1377,7 +1401,17 @@ fn tick_chunk_with_bits(mut server: &mut dyn LevelAccess, cp: ChunkPos, tick_spe
                 // even if a callback removes the last ticking block from this
                 // section.
                 if active_remaining == 0 {
-                    if !lc.chunk.sections[i]
+                    if section_count <= 32 {
+                        let rem_mask = lc.chunk.random_tick_section_mask & (!0u32 << i);
+                        if rem_mask == 0 {
+                            i = section_count;
+                            break;
+                        }
+                        i = rem_mask.trailing_zeros() as usize;
+                        if i >= section_count {
+                            break;
+                        }
+                    } else if !lc.chunk.sections[i]
                         .as_ref()
                         .is_some_and(|section| section.is_randomly_ticking())
                     {
@@ -1396,9 +1430,7 @@ fn tick_chunk_with_bits(mut server: &mut dyn LevelAccess, cp: ChunkPos, tick_spe
                         let lx = (val & 15) as usize;
                         let ly = ((val >> 16) & 15) as usize;
                         let lz = ((val >> 8) & 15) as usize;
-                        let state = section.get_block_index(((ly << 4) | lz) << 4 | lx);
-                        let sid = state.0 as usize;
-                        if (rt_bits[sid >> 6] >> (sid & 63)) & 1 != 0 {
+                        if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
                             let pos = BlockPos::new(
                                 min_x.wrapping_add(lx as i32),
                                 min_y.wrapping_add(ly as i32),
@@ -2134,10 +2166,8 @@ mod pending_tick_key_tests {
     #[test]
     fn parallel_random_ticks_thread_count_deterministic_over_64_chunks() {
         fn run_with_threads(threads: usize) -> (i32, usize) {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("build rayon pool");
+            let pool = crate::fork_join::ForkJoinPool::new(threads)
+                .expect("build fork-join pool");
             let mut level = OfflineLevel::new(
                 HeightRange::OVERWORLD,
                 "minecraft:overworld",

@@ -13,5 +13,8 @@ pub mod mobs_at;
 pub mod status;
 
 pub use cache::{DecoBounds, DecoOrder, GenCache, GenStats, GenEntry, GenShell};
-pub use driver::{cached_block, cached_entries, cached_proto, cached_status, GeneratedChunk, GenDriver, ENGINE_STATUS};
+pub use driver::{
+    cached_block, cached_entries, cached_proto, cached_status, deco_phase, GeneratedChunk,
+    GenDriver, DECO_PHASE_MODULUS, ENGINE_STATUS,
+};
 pub use status::{ChunkStatus, GENERATION_PYRAMID};

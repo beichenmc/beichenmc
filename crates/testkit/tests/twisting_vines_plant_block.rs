@@ -133,6 +133,6 @@ fn survives_on_the_family_or_a_sturdy_face_and_picks_the_head_item() {
     let eid = srv.eid(N);
     srv.cmd(&format!("gamemode creative {N}"));
     c.sync(&mut srv, 2);
-    inventory::handle_pick_item_block(&mut srv.server, eid, body);
+    inventory::handle_pick_item_block(&mut srv.server, eid, body, false);
     assert!(srv.find_slot(N, "twisting_vines").is_some(), "pick block gives the head item");
 }

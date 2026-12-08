@@ -1,6 +1,6 @@
 //! Configuration-phase protocol translator (`SelectKnownPacks`, `RegistryData`, `UpdateTags`,
 //! `ResourcePack`/`ResourcePackPush`, `ClientInformation`, dialogs, `CodeOfConduct`, `PostEffects`)
-//! for protocols `763 (1.20.1) ..= 777 (26.3)`.
+//! for protocols `763 (1.20.1) ..= 778 (26.4)`.
 //!
 //! Also provides legacy `RegistryCodec` NBT synthesis/parsing for `1.20.1 (763)` (embedded in Play
 //! `Login`) and `1.20.2..=1.20.4 (764..=765)` (single `RegistryData` compound packet).
@@ -155,6 +155,7 @@ fn core_pack_versions(ver: ProtocolVersion) -> &'static [&'static str] {
             ProtocolVersion::V1_21_11 => &"1.21.11",
             ProtocolVersion::V26_2 => &"26.2",
             ProtocolVersion::V26_3 => &"26.3",
+            ProtocolVersion::V26_4 => &"26.4",
             _ => unreachable!(),
         }),
     }
@@ -627,13 +628,21 @@ pub fn build_missing_registries_before_finish(
 /// (for Limbo's `UpdateTags` and Play packet translation). Entries absent in `client_ver` map
 /// to `-1` so `translate_update_tags` cleanly omits them while `map_dynamic` clamps to `0`.
 pub fn build_limbo_config_state(client_ver: ProtocolVersion) -> ConfigState {
+    build_config_state_between(ProtocolVersion::V26_3, client_ver)
+}
+
+/// Build a `ConfigState` mapping `src_ver` synced registries into `client_ver` synced registries.
+pub fn build_config_state_between(
+    src_ver: ProtocolVersion,
+    client_ver: ProtocolVersion,
+) -> ConfigState {
     let maps = ViaMappings::global();
     let mut state = ConfigState::default();
 
-    for spec_src in maps.synced_registries(ProtocolVersion::V26_3) {
+    for spec_src in maps.synced_registries(src_ver) {
         if spec_src.name == "minecraft:dimension_type" {
             for (idx, (key, _)) in spec_src.entries.iter().enumerate() {
-                if let Some(h) = maps.dimension_height(ProtocolVersion::V26_3, key) {
+                if let Some(h) = maps.dimension_height(src_ver, key) {
                     state.dimension_heights.insert(idx as i32, h);
                 }
                 state.dimension_id_to_name.insert(idx as i32, key.clone());
@@ -986,6 +995,53 @@ pub fn translate_config_clientbound(
             crate::text::copy_opt_text_nbt(&mut r, &mut out, backend_ver, client_ver)?;
             Ok(vec![(dst_id, out)])
         }
+        ConfigClientbound::ServerLinks => {
+            if !crate::text::needs_text_rewrite(backend_ver, client_ver) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let mut out = Vec::with_capacity(body.len() + 16);
+            translate_server_links(&mut r, &mut out, backend_ver, client_ver)?;
+            Ok(vec![(dst_id, out)])
+        }
+        ConfigClientbound::ShowDialog => {
+            if !crate::text::needs_text_rewrite(backend_ver, client_ver) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let mut tag = read_nbt(&mut r)?;
+            sanitize_dialog_nbt(&mut tag, backend_ver, client_ver, 0);
+            let mut out = Vec::with_capacity(body.len() + 16);
+            try_write_nbt(&mut out, &tag)?;
+            Ok(vec![(dst_id, out)])
+        }
+        ConfigClientbound::Transfer => {
+            let src_264 = backend_ver >= ProtocolVersion::V26_4;
+            let dst_264 = client_ver >= ProtocolVersion::V26_4;
+            if src_264 == dst_264 {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let mut out = Vec::with_capacity(body.len() + 8);
+            copy_str(&mut r, &mut out)?;
+            write_varint(&mut out, read_varint(&mut r)?);
+            if src_264 {
+                let n = read_count(&mut r, 1024)?;
+                for _ in 0..n {
+                    let _ = read_str(&mut r)?;
+                    let _ = read_str(&mut r)?;
+                }
+            }
+            if dst_264 {
+                write_varint(&mut out, 0); // empty properties map
+            }
+            Ok(vec![(dst_id, out)])
+        }
+        ConfigClientbound::Commands => {
+            if client_ver < ProtocolVersion::V26_4 {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::with_capacity(body.len());
+            crate::commands::translate_commands(&mut r, &mut out, backend_ver, client_ver)?;
+            Ok(vec![(dst_id, out)])
+        }
         ConfigClientbound::FinishConfiguration => {
             // Synthesize any required `client_ver` synced registries (or legacy RegistryCodec for 764..=765)
             let mut packets = if client_ver != backend_ver {
@@ -1110,6 +1166,7 @@ pub fn sanitize_registry_entry_nbt(
         "minecraft:worldgen/biome" => sanitize_biome(root, src, dst),
         "minecraft:timeline" => sanitize_timeline(root, src, dst),
         "minecraft:enchantment" => sanitize_enchantment(root, src, dst),
+        "minecraft:dialog" => sanitize_dialog_compound(root, src, dst, 0),
         "minecraft:painting_variant" => sanitize_painting_variant(root, src, dst),
         "minecraft:jukebox_song" => {
             if let Some(desc) = root.get_mut("description") {
@@ -1133,6 +1190,97 @@ pub fn sanitize_registry_entry_nbt(
             }
         }
         _ => {}
+    }
+}
+
+/// Translate `ServerLinks` (`ConfigClientbound::ServerLinks` & `PlayClientbound::ServerLinks`).
+pub(crate) fn translate_server_links(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+) -> WireResult<()> {
+    let n = read_count(r, 1024)?;
+    write_varint(out, n as i32);
+    for _ in 0..n {
+        let is_builtin = read_bool(r)?;
+        write_bool(out, is_builtin);
+        if is_builtin {
+            write_varint(out, read_varint(r)?);
+        } else {
+            crate::text::copy_text_nbt(r, out, src, dst)?;
+        }
+        copy_str(r, out)?; // url
+    }
+    Ok(())
+}
+
+/// Sanitize a `Dialog` NBT tree (`ConfigClientbound::ShowDialog`, `PlayClientbound::ShowDialog`,
+/// and `minecraft:dialog` `RegistryData`) so embedded text components (e.g. `1.21.9+` `object`
+/// components) and nested item stacks decode cleanly on `1.21.6..=1.21.8` clients.
+pub(crate) fn sanitize_dialog_nbt(
+    tag: &mut Tag,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) {
+    if depth >= MAX_REG_NBT_DEPTH {
+        return;
+    }
+    match tag {
+        Tag::Compound(c) => sanitize_dialog_compound(c, src, dst, depth),
+        Tag::List(list) => {
+            for item in &mut list.0 {
+                sanitize_dialog_nbt(item, src, dst, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_dialog_compound(
+    c: &mut Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    depth: usize,
+) {
+    if depth >= MAX_REG_NBT_DEPTH {
+        return;
+    }
+    for text_key in ["title", "external_title", "label", "tooltip", "contents"] {
+        if let Some(t) = c.get_mut(text_key) {
+            crate::text::translate_text_tag(t, src, dst);
+        }
+    }
+    if let Some(desc) = c.get_mut("description") {
+        match desc {
+            Tag::Compound(dc) if dc.contains_key("contents") => {
+                sanitize_dialog_compound(dc, src, dst, depth + 1);
+            }
+            other => crate::text::translate_text_tag(other, src, dst),
+        }
+    }
+    if let Some(Tag::Compound(item)) = c.get_mut("item")
+        && let Some(raw_id) = item.get_str("id").map(str::to_owned)
+    {
+        let maps = ViaMappings::global();
+        let canon = canonical_reg_name(&raw_id);
+        if maps.registry_id_by_name(RegistryKind::Item, dst, &canon).is_none() {
+            let mapped = maps
+                .registry_id_by_name(RegistryKind::Item, src, &canon)
+                .and_then(|sid| maps.map_registry(RegistryKind::Item, src, dst, sid))
+                .and_then(|did| maps.registry_name(RegistryKind::Item, dst, did))
+                .unwrap_or("minecraft:stone");
+            item.put_str("id", mapped);
+        }
+        if dst < src {
+            item.remove("components");
+        }
+    }
+    for key in ["body", "inputs", "actions", "action", "exit_action", "yes", "no", "dialogs"] {
+        if let Some(v) = c.get_mut(key) {
+            sanitize_dialog_nbt(v, src, dst, depth + 1);
+        }
     }
 }
 
@@ -1650,6 +1798,16 @@ fn sanitize_biome(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersio
                 root.insert("effects", Tag::Compound(Compound::new()));
             }
             if let Some(Tag::Compound(eff)) = root.get_mut("effects") {
+                // 1.21.11+ encodes biome effect colors as `#rrggbb` hex strings (`ExtraCodecs.STRING_RGB_COLOR`),
+                // whereas <=1.21.10 (`1.21.6`) strictly requires `TAG_Int` RGB integers!
+                for color_key in ["water_color", "grass_color", "foliage_color", "dry_foliage_color"] {
+                    if let Some(existing) = eff.get(color_key)
+                        && !matches!(existing, Tag::Int(_))
+                        && let Some(rgb) = parse_color_int(existing)
+                    {
+                        eff.put_int(color_key, rgb);
+                    }
+                }
                 if !eff.contains_key("water_color") {
                     eff.put_int("water_color", 4159204);
                 }

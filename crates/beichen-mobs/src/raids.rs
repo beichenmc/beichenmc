@@ -1768,6 +1768,7 @@ pub fn ominous_banner_item() -> Option<ItemStack> {
         DataComponent::TooltipDisplay {
             hide_tooltip: false,
             hidden_components: vec![mc_protocol::item::component_id("banner_patterns")?],
+            split_lines: true,
         },
     );
     // `OMINOUS_BANNER_PATTERN_NAME` (`Raid`).

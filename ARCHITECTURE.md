@@ -2,7 +2,7 @@
 
 A unified Rust implementation of the Minecraft dedicated server and public edge proxy stack (**46 workspace crates** under `crates/` excluding `crates/plugin-fixtures`, plus `xtask` and the standalone 19-target `fuzz/` workspace):
 
-- **Dedicated server (`beichenmc`):** **Minecraft Java 26.3, protocol 777** — supports both standalone `online-mode=true` (Mojang `hasJoined` auth + RSA-1024 + AES-128/CFB8 encryption) and proxy-fronted `online-mode=false` Velocity modern forwarding.
+- **Dedicated server (`beichenmc`):** **Minecraft Java 26.3, protocol 777** + optional native **Bedrock Edition (`1.26.66`, protocol `2225`, plus rolling `944`)** dual-protocol crossplay (`[bedrock]` in `server.toml`, `enabled = false` by default) — supports both standalone `online-mode=true` (Mojang `hasJoined` auth + RSA-1024 + AES-128/CFB8 encryption; Bedrock OIDC/ES384 + P-384 ECDH/AES-256-CTR) and proxy-fronted `online-mode=false` Velocity modern forwarding.
 - **Edge proxy (`beichenmc-proxy` & standalone `beichen-geyser`):** Bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** cross-play (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet via `str0m`), Mojang online-mode auth & AES/CFB8 encryption, Velocity-compatible modern forwarding, Auth/Limbo (`beichen-auth`), Moderation (`beichen-bans`), and Edge Anti-Bot.
 - **AOT plugin precompiler (`beichen-plugin-compile`):** Offline `.wasm` → `.cwasm` compilation with SHA-256 `manifest.txt` verification for Cranelift-free production servers.
 
@@ -29,7 +29,8 @@ The repository houses **47 crates** under `crates/` (**46 workspace crates** exc
 | Crate | Responsibility |
 |---|---|
 | `nbt` (`mc-nbt`) | NBT binary (named root for files, nameless root for network), Java modified-UTF-8 strings, SNBT, JSON→NBT for text components |
-| `vanilla-extract` (`beichen-vanilla-extract`) | EULA-gated local Mojang 26.3 server data extractor (`--extract`) and whole-repo `check-eula` compliance auditor |
+| `vanilla-extract` (`beichen-vanilla-extract`) | EULA-gated local Mojang 26.3 server JAR (`--extract`) and BDS (`extract-bedrock`, `BCBM` v1 `mappings.bin.zlib`) data extractors plus whole-repo `check-eula` compliance auditor |
+| `beichen-bedrock` | Pure-Rust Bedrock Edition core shared by standalone `beichenmc` and `beichenmc-proxy`: RakNet v11 + WebRTC/NetherNet (`str0m`), P-384 ECDH + AES-256-CTR wire encryption, OIDC/ES384 Xbox Live auth, rolling versioned packet codec (`2225` / `944`), `OnceLock` `BCBM` v1 runtime mappings loader, and Bedrock Form builders |
 | `data` (`mc-data`) | Checked-in wire protocol integer constants + runtime `OnceLock` store loaded from `./vanilla-data/` (`mc_data::init` / `init_from_env`): block states + properties, block physics (hardness, collision boxes, …) extracted from the official server JAR, items + default components, entity types, registry protocol IDs, packet IDs, tags |
 | `protocol` (`mc-protocol`) | VarInt/VarLong, `Encode`/`Decode`, frame codec (length prefix + zlib compression threshold), packet structs per state/direction |
 | `world` (`mc-world`) | Chunk model (sections, paletted containers, heightmaps, light), Anvil region I/O, chunk-packet serialization with per-chunk encoded-packet cache |

@@ -991,3 +991,197 @@ fn two_sounds_in_one_tick_get_different_seeds() {
     assert_eq!(seeds.len(), 2, "both sounds reach the listener: {seeds:?}");
     assert_ne!(seeds[0], seeds[1], "two sounds in one tick share seed {}", seeds[0]);
 }
+
+/// Regression test: dynamic guest `set_listen_mask` updates must never clear
+/// active native addon bits published via `set_native_listen_mask` (and vice versa).
+#[test]
+fn listen_mask_preserves_native_and_guest_channels_independently() {
+    use beichen_server::gameplay::{EventKind, EventMask};
+
+    let mut srv = TestServer::with_profile_dir("test-crosslevel", fixtures_dir())
+        .expect("boot server");
+    let native_mask = EventMask::EMPTY
+        .with(EventKind::BlockPlace)
+        .with(EventKind::BlockBreakExp)
+        .with(EventKind::BlockDropItem)
+        .with(EventKind::Chat)
+        .with(EventKind::PrepareAnvil)
+        .with(EventKind::Sneak)
+        .with(EventKind::DeathCtx);
+    let guest_mask = EventMask::EMPTY
+        .with(EventKind::GuiClickApplied)
+        .with(EventKind::InventoryChanged)
+        .with(EventKind::EnderChestChanged);
+
+    srv.server.set_native_listen_mask(native_mask);
+    srv.server.set_listen_mask(guest_mask);
+    for k in [
+        EventKind::BlockPlace,
+        EventKind::BlockBreakExp,
+        EventKind::BlockDropItem,
+        EventKind::Chat,
+        EventKind::PrepareAnvil,
+        EventKind::Sneak,
+        EventKind::DeathCtx,
+        EventKind::GuiClickApplied,
+        EventKind::InventoryChanged,
+        EventKind::EnderChestChanged,
+    ] {
+        assert!(srv.server.listens(k), "expected {k:?} to be active");
+    }
+
+    // Dynamic guest mask update shrinks guest bits -> native bits MUST stay set.
+    srv.server.set_listen_mask(EventMask::EMPTY.with(EventKind::GuiClickApplied));
+    assert!(srv.server.listens(EventKind::GuiClickApplied));
+    assert!(!srv.server.listens(EventKind::InventoryChanged));
+    assert!(srv.server.listens(EventKind::BlockPlace));
+    assert!(srv.server.listens(EventKind::Chat));
+    assert!(srv.server.listens(EventKind::PrepareAnvil));
+    assert!(srv.server.listens(EventKind::Sneak));
+    assert!(srv.server.listens(EventKind::DeathCtx));
+
+    // Native mask update must preserve guest bits.
+    srv.server.set_native_listen_mask(EventMask::EMPTY.with(EventKind::BlockPlace));
+    assert!(srv.server.listens(EventKind::GuiClickApplied));
+    assert!(srv.server.listens(EventKind::BlockPlace));
+    assert!(!srv.server.listens(EventKind::Sneak));
+}
+
+/// Regression test: teleporting between a height-256 `minecraft:the_end` typed
+/// level (16 sections) and height-384 `minecraft:overworld` (24 sections) must
+/// never deliver a stale-dimension chunk across the `Respawn` boundary.
+#[test]
+fn end_to_overworld_cross_dimension_chunks_match_active_height() {
+    use mc_protocol::Decode as _;
+    use mc_protocol::VarInt;
+
+    fn count_chunk_sections(body: &[u8]) -> usize {
+        let mut r = body;
+        // Skip heightmaps: VarInt count + (VarInt type_id + VarInt long_count + 8*N bytes)
+        let hm_count = VarInt::decode(&mut r).expect("hm_count").0 as usize;
+        for _ in 0..hm_count {
+            let _ty = VarInt::decode(&mut r).expect("hm_ty");
+            let longs = VarInt::decode(&mut r).expect("hm_longs").0 as usize;
+            r = &r[longs * 8..];
+        }
+        let sec_len = VarInt::decode(&mut r).expect("sec_len").0 as usize;
+        let mut sec = &r[..sec_len];
+        let mut sections = 0usize;
+        while !sec.is_empty() {
+            // 26.3 section: non_empty_blocks (i16) + fluid_count (i16)
+            sec = &sec[4..];
+            // Block states PalettedContainer (4096 entries)
+            let bpe = sec[0];
+            sec = &sec[1..];
+            if bpe == 0 {
+                let _val = VarInt::decode(&mut sec).expect("block single");
+            } else {
+                if bpe <= 8 {
+                    let plen = VarInt::decode(&mut sec).expect("block palette len").0 as usize;
+                    for _ in 0..plen {
+                        let _ = VarInt::decode(&mut sec).expect("block palette entry");
+                    }
+                }
+                let per_long = 64usize / bpe as usize;
+                let longs = 4096usize.div_ceil(per_long);
+                sec = &sec[longs * 8..];
+            }
+            // Biomes PalettedContainer (64 entries)
+            let bbpe = sec[0];
+            sec = &sec[1..];
+            if bbpe == 0 {
+                let _val = VarInt::decode(&mut sec).expect("biome single");
+            } else {
+                if bbpe <= 3 {
+                    let plen = VarInt::decode(&mut sec).expect("biome palette len").0 as usize;
+                    for _ in 0..plen {
+                        let _ = VarInt::decode(&mut sec).expect("biome palette entry");
+                    }
+                }
+                let per_long = 64usize / bbpe as usize;
+                let longs = 64usize.div_ceil(per_long);
+                sec = &sec[longs * 8..];
+            }
+            sections += 1;
+        }
+        sections
+    }
+
+    let mut srv = TestServer::with_profile_dir("test-crosslevel", fixtures_dir())
+        .expect("boot cross-level server");
+    let custom_end = srv
+        .server
+        .add_level_typed("minecraft:custom_end_lobby", "minecraft:the_end", None)
+        .expect("create typed end level");
+    assert_eq!(srv.server.level(custom_end).world.range.height, 256);
+    assert_eq!(srv.server.level(LevelId::OVERWORLD).world.range.height, 384);
+
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, "DimHeightBot");
+    srv.tp("DimHeightBot", 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 8);
+    let eid = srv.eid("DimHeightBot");
+
+    // Teleport Overworld (384 / 24 sections) -> custom_end_lobby (256 / 16 sections).
+    c.clear_journal();
+    srv.server
+        .teleport_player(eid, custom_end, Vec3::new(0.5, 100.0, 0.5), 0.0, 0.0);
+    c.sync(&mut srv, 12);
+    assert_eq!(srv.player("DimHeightBot").level, custom_end);
+    assert_eq!(srv.player("DimHeightBot").chunk_sender.level_id(), custom_end.0);
+
+    let end_pkts = c.packets();
+    let end_respawn_idx = end_pkts
+        .iter()
+        .position(|(id, _)| *id == wp::Respawn::ID)
+        .expect("Respawn packet into custom_end_lobby");
+    let end_chunks: Vec<&[u8]> = end_pkts[end_respawn_idx + 1..]
+        .iter()
+        .filter(|(id, _)| *id == wp::LevelChunkWithLight::ID)
+        .map(|(_, body)| &body[8..])
+        .collect();
+    assert!(
+        !end_chunks.is_empty(),
+        "expected chunks in custom_end_lobby after Respawn"
+    );
+    for ch in &end_chunks {
+        assert_eq!(
+            count_chunk_sections(ch),
+            16,
+            "every chunk after Respawn(the_end) must have exactly 16 sections"
+        );
+    }
+
+    // Teleport custom_end_lobby (256 / 16 sections) -> Overworld (384 / 24 sections).
+    c.clear_journal();
+    srv.server
+        .teleport_player(eid, LevelId::OVERWORLD, Vec3::new(64.5, 201.0, 64.5), 0.0, 0.0);
+    c.sync(&mut srv, 12);
+    assert_eq!(srv.player("DimHeightBot").level, LevelId::OVERWORLD);
+    assert_eq!(
+        srv.player("DimHeightBot").chunk_sender.level_id(),
+        LevelId::OVERWORLD.0
+    );
+
+    let ow_pkts = c.packets();
+    let ow_respawn_idx = ow_pkts
+        .iter()
+        .position(|(id, _)| *id == wp::Respawn::ID)
+        .expect("Respawn packet into overworld");
+    let ow_chunks: Vec<&[u8]> = ow_pkts[ow_respawn_idx + 1..]
+        .iter()
+        .filter(|(id, _)| *id == wp::LevelChunkWithLight::ID)
+        .map(|(_, body)| &body[8..])
+        .collect();
+    assert!(
+        !ow_chunks.is_empty(),
+        "expected chunks in overworld after Respawn"
+    );
+    for ch in &ow_chunks {
+        assert_eq!(
+            count_chunk_sections(ch),
+            24,
+            "every chunk after Respawn(overworld) must have exactly 24 sections (height 384)"
+        );
+    }
+}

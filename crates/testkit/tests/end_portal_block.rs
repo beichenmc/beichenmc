@@ -109,7 +109,7 @@ fn end_portal_has_no_item_form_for_pick_block() {
     srv.tick_n(2);
     let eid = srv.eid(N);
     let held_before = srv.server.players.players.get(&eid).and_then(|p| p.inventory.main_hand().0.clone());
-    inventory::handle_pick_item_block(&mut srv.server, eid, portal);
+    inventory::handle_pick_item_block(&mut srv.server, eid, portal, false);
     let held_after = srv.server.players.players.get(&eid).and_then(|p| p.inventory.main_hand().0.clone());
     assert_eq!(held_before, held_after, "ItemStack.EMPTY: the middle click hands out nothing");
 }

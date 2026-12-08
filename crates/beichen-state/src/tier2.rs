@@ -23,6 +23,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use beichen_world::fork_join::ForkJoinPool;
 use bytes::Bytes;
 use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
@@ -359,12 +360,12 @@ pub fn default_tier2_threads() -> usize {
     clamp_default_threads(detect_physical_cores())
 }
 
-/// Dedicated Rayon fork-join pool + persistent scratch pool owned by
+/// Dedicated spin-then-futex fork-join pool + persistent scratch pool owned by
 /// `RuntimeServices`.
 pub struct Tier2Pool {
     enabled: bool,
     threads: usize,
-    pool: Option<Arc<rayon::ThreadPool>>,
+    pool: Option<Arc<ForkJoinPool>>,
     scratch: Arc<WorkerScratchPool>,
 }
 
@@ -398,15 +399,11 @@ impl Tier2Pool {
             return Self::disabled();
         }
 
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(effective)
-            .thread_name(|i| format!("beichen-tier2-{i}"))
-            .build()
-        {
+        match ForkJoinPool::new(effective) {
             Ok(pool) => {
                 tracing::info!(
                     threads = effective,
-                    "tier2 parallel engine: initialized ({effective} workers)"
+                    "tier2 parallel engine: initialized ({effective} participants, spin-then-futex)"
                 );
                 Self {
                     enabled: true,
@@ -442,11 +439,7 @@ impl Tier2Pool {
         if effective <= 1 {
             return Self::disabled();
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(effective)
-            .thread_name(|i| format!("beichen-tier2-{i}"))
-            .build()
-            .expect("build tier2 test thread pool");
+        let pool = ForkJoinPool::new(effective).expect("build tier2 test fork-join pool");
         Self {
             enabled: true,
             threads: effective,
@@ -467,17 +460,26 @@ impl Tier2Pool {
         self.threads
     }
 
-    /// Borrow the underlying Rayon thread pool when active.
+    /// Borrow the underlying [`ForkJoinPool`] when active.
     #[inline]
-    pub fn pool(&self) -> Option<&rayon::ThreadPool> {
+    pub fn pool(&self) -> Option<&ForkJoinPool> {
         self.pool.as_deref()
     }
 
-    /// Cheap ref-counted handle to the underlying Rayon thread pool so callers
-    /// can simultaneously borrow `&mut Server` / `&mut Level` while installing work.
+    /// Cheap ref-counted handle to the underlying [`ForkJoinPool`] so callers
+    /// can simultaneously borrow `&mut Server` / `&mut Level` while dispatching work.
     #[inline]
-    pub fn pool_arc(&self) -> Option<Arc<rayon::ThreadPool>> {
+    pub fn pool_arc(&self) -> Option<Arc<ForkJoinPool>> {
         self.pool.clone()
+    }
+
+    /// Park background worker threads on their futex at the end of a tick so
+    /// idle CPU remains near zero between 50 ms tick boundaries.
+    #[inline]
+    pub fn park_until_next_tick(&self) {
+        if let Some(pool) = self.pool.as_deref() {
+            pool.park_until_next_tick();
+        }
     }
 
     /// Borrow the persistent [`WorkerScratchPool`].
@@ -492,15 +494,10 @@ impl Tier2Pool {
         Arc::clone(&self.scratch)
     }
 
-    /// Run `f` inside the Tier 2 Rayon pool when active, or inline on the
-    /// current thread when disabled.
+    /// Run `f` inline (compatibility helper; prefer [`Self::pool`] / [`ForkJoinPool`] methods).
     #[inline]
     pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        if let Some(pool) = self.pool.as_deref() {
-            pool.install(f)
-        } else {
-            f()
-        }
+        f()
     }
 
     /// Coarse high-water-mark shrink check — call once per tick on the tick thread.
@@ -554,12 +551,15 @@ mod tests {
 
     #[test]
     fn active_pool_executes_parallel_work() {
-        use rayon::prelude::*;
         let p = Tier2Pool::with_threads(2);
         assert!(p.is_active());
         assert_eq!(p.threads(), 2);
         assert_eq!(p.scratch().slot_count(), 2);
-        let sum: u64 = p.install(|| (1u64..=1000).into_par_iter().sum());
+        let parts: Vec<u64> = p
+            .pool()
+            .expect("active pool")
+            .map_indexed(1000, |i| (i as u64) + 1);
+        let sum: u64 = parts.into_iter().sum();
         assert_eq!(sum, 500_500);
     }
 

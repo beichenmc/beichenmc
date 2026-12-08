@@ -191,6 +191,13 @@ pub struct Config {
     /// `[update_check]` — non-blocking version check for BeichenMC and loaded WASM plugins.
     #[serde(default)]
     pub update_check: UpdateCheckConfig,
+    /// `[bedrock]` — native Bedrock Edition crossplay listener (RakNet / NetherNet).
+    #[serde(default)]
+    pub bedrock: BedrockConfig,
+    /// `[native_plugins]` — opt-in external native C-ABI runtime addons (`beichen-native-abi`).
+    /// Disabled by default; loads `.so`/`.dll` addons from `dir` only when `enabled = true`.
+    #[serde(default)]
+    pub native_plugins: NativePluginsConfig,
     /// Top-level keys this build does not read: the tables of plugin sections
     /// that moved into their guest's directory (`[vanish]`, `[chat]`) and any
     /// unknown key. Captured so [`Config::unknown_key_warnings`] can name each
@@ -259,6 +266,8 @@ impl Default for Config {
             telemetry: TelemetryServerConfig::default(),
             replay: ReplayServerConfig::default(),
             update_check: UpdateCheckConfig::default(),
+            bedrock: BedrockConfig::default(),
+            native_plugins: NativePluginsConfig::default(),
             unknown_keys: BTreeMap::new(),
         }
     }
@@ -282,6 +291,160 @@ impl Default for UpdateCheckConfig {
             url: "https://beichen.uhce.top/versions.json".into(),
             interval_secs: 21_600,
         }
+    }
+}
+
+/// `[native_plugins]` section of `server.toml`.
+/// Opt-in loader for external native C-ABI runtime addons (`plugins/native/*.so|.dll`).
+/// Off by default so standard BeichenMC servers stay strictly sandboxed to WASM.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct NativePluginsConfig {
+    pub enabled: bool,
+    /// Directory containing native addon shared libraries (default: `<plugins_dir>/native`).
+    pub dir: Option<PathBuf>,
+    /// Optional explicit allowlist of library file names (empty = load all `.so`/`.dll` in `dir`).
+    pub addons: Vec<String>,
+}
+
+impl Default for NativePluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            addons: Vec::new(),
+        }
+    }
+}
+
+/// `[bedrock.signaling]` — optional NetherNet WebRTC signaling configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BedrockSignalingConfig {
+    pub enabled: bool,
+    /// Optional WebSocket/HTTPS signaling endpoint URL.
+    pub url: Option<String>,
+    /// NetherNet network identifier advertised to signaling peers (0 = auto-generate on boot).
+    pub network_id: u64,
+    /// STUN server URIs for ICE negotiation.
+    pub stun_servers: Vec<String>,
+    /// Optional TURN relay URIs for symmetric-NAT traversal.
+    pub turn_servers: Vec<String>,
+}
+
+impl Default for BedrockSignalingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            network_id: 0,
+            stun_servers: vec!["stun:stun.l.google.com:19302".into()],
+            turn_servers: Vec::new(),
+        }
+    }
+}
+
+/// `[bedrock]` section of `server.toml` — native Bedrock Edition crossplay listener.
+///
+/// Defaults to `enabled = false` so existing Java-only `server.toml` files work
+/// unchanged with zero overhead.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BedrockConfig {
+    pub enabled: bool,
+    /// UDP bind address (`host:port`, default `"0.0.0.0:19132"`).
+    pub bind: String,
+    /// Transport mode: `"raknet"` | `"nethernet"` | `"both"`.
+    pub transport: String,
+    /// Authentication mode: `"online"` | `"offline"` | `"floodgate"`.
+    pub auth_type: String,
+    /// Username prefix prepended to Bedrock gamertags (default `"B_"`).
+    pub username_prefix: String,
+    /// Replacement string for spaces in Xbox gamertags (default `"_"`).
+    pub replace_spaces: String,
+    /// First MOTD line advertised in RakNet/NetherNet pong (empty = inherit server MOTD).
+    pub motd_line1: String,
+    /// Second MOTD line advertised in RakNet/NetherNet pong.
+    pub motd_line2: String,
+    /// Maximum chunk radius advertised to Bedrock clients.
+    pub view_distance: i32,
+    /// Show coordinates HUD gamerule (`showcoordinates`) for Bedrock players.
+    pub show_coordinates: bool,
+    /// Allow uploading Bedrock skins to MineSkin for Java viewers (default `false`).
+    pub skins_mineskin: bool,
+    /// Optional `[bedrock.signaling]` sub-table for NetherNet ICE/WebRTC signaling.
+    #[serde(default)]
+    pub signaling: BedrockSignalingConfig,
+}
+
+impl Default for BedrockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "0.0.0.0:19132".into(),
+            transport: "both".into(),
+            auth_type: "online".into(),
+            username_prefix: "B_".into(),
+            replace_spaces: "_".into(),
+            motd_line1: String::new(),
+            motd_line2: "BeichenMC".into(),
+            view_distance: 8,
+            show_coordinates: true,
+            skins_mineskin: false,
+            signaling: BedrockSignalingConfig::default(),
+        }
+    }
+}
+
+impl BedrockConfig {
+    /// Validate `[bedrock]` fields when `enabled = true`.
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.bind.parse::<SocketAddr>().map_err(|e| {
+            anyhow::anyhow!("invalid [bedrock].bind {:?}: {e}", self.bind)
+        })?;
+        match self.transport.as_str() {
+            "raknet" | "nethernet" | "both" => {}
+            other => {
+                anyhow::bail!(
+                    "invalid [bedrock].transport {other:?}: expected \"raknet\", \"nethernet\", or \"both\""
+                );
+            }
+        }
+        match self.auth_type.as_str() {
+            "online" | "offline" | "floodgate" => {}
+            other => {
+                anyhow::bail!(
+                    "invalid [bedrock].auth_type {other:?}: expected \"online\", \"offline\", or \"floodgate\""
+                );
+            }
+        }
+        if !(2..=64).contains(&self.view_distance) {
+            anyhow::bail!(
+                "invalid [bedrock].view_distance {}: must be within 2..=64",
+                self.view_distance
+            );
+        }
+        if self.username_prefix.len() > 8 {
+            anyhow::bail!(
+                "invalid [bedrock].username_prefix {:?}: length must be <= 8",
+                self.username_prefix
+            );
+        }
+        if self.signaling.enabled
+            && let Some(url) = self.signaling.url.as_deref()
+            && !(url.starts_with("wss://")
+                || url.starts_with("ws://")
+                || url.starts_with("https://")
+                || url.starts_with("http://"))
+        {
+            anyhow::bail!(
+                "invalid [bedrock.signaling].url {url:?}: must start with ws://, wss://, http://, or https://"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -893,6 +1056,7 @@ impl Config {
                 "invalid session_server_url {url:?}: must start with https:// or http://"
             );
         }
+        self.bedrock.validate()?;
         Ok(())
     }
 

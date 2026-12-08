@@ -69,6 +69,7 @@ fn samples() -> Vec<(&'static str, DataComponent)> {
         (
             "tooltip_display",
             DataComponent::TooltipDisplay {
+                split_lines: true,
                 hide_tooltip: true,
                 hidden_components: vec![component_id("minecraft:damage").expect("damage id")],
             },

@@ -309,16 +309,27 @@ fn living_index(slot: mc_protocol::item::EquipmentSlot) -> usize {
     }
 }
 
+/// Effective `minecraft:equippable` slot for a stack, honoring patch overrides and removals.
+fn equippable_slot_of(stack: &ItemStack) -> Option<mc_protocol::item::EquipmentSlot> {
+    if let Some(DataComponent::Equippable(eq)) = stack.patch.get(mc_data::components::EQUIPPABLE) {
+        return Some(eq.slot);
+    }
+    if stack.patch.removed().contains(&mc_data::components::EQUIPPABLE) {
+        return None;
+    }
+    beichen_menu::defaults::for_item(stack.item).equippable_slot
+}
+
 /// `LivingEntity.getEquipmentSlotForItem` (`LivingEntity`): the item's `minecraft:equippable`
 /// slot, else the main hand.
 fn slot_for(stack: &ItemStack) -> usize {
-    beichen_menu::defaults::for_item(stack.item).equippable_slot.map_or(SLOT_MAINHAND, living_index)
+    equippable_slot_of(stack).map_or(SLOT_MAINHAND, living_index)
 }
 
 /// `LivingEntity.isEquippableInSlot` (`LivingEntity`): an item without an equippable component
 /// goes only in the main hand.
 fn equippable_in(stack: &ItemStack, slot: usize) -> bool {
-    match beichen_menu::defaults::for_item(stack.item).equippable_slot {
+    match equippable_slot_of(stack) {
         None => slot == SLOT_MAINHAND,
         Some(s) => living_index(s) == slot,
     }
@@ -352,10 +363,13 @@ fn rule_slot(slot: usize) -> RuleSlot {
     }
 }
 
-/// The stack's attribute modifiers: its patch override, else the item's default `attribute_modifiers`.
+/// The stack's attribute modifiers: its patch override, empty when removed, else the item's default `attribute_modifiers`.
 fn item_modifiers(stack: &ItemStack) -> Vec<attr::ItemModifier> {
     if stack.patch.get(mc_data::components::ATTRIBUTE_MODIFIERS).is_some() {
         return beichen_combat::health::stack_attribute_modifiers(stack);
+    }
+    if stack.patch.removed().contains(&mc_data::components::ATTRIBUTE_MODIFIERS) {
+        return Vec::new();
     }
     match beichen_menu::defaults::for_item(stack.item).patch.get("minecraft:attribute_modifiers") {
         Some(tag) => attr::parse_attribute_modifiers(tag),
@@ -628,5 +642,66 @@ pub fn pick_up_item(server: &mut beichen_state::ServerState, eid: i32, item_eid:
         if let EntData::Item { stack, .. } = &mut e.data {
             stack.count = remaining;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_protocol::item::{DataComponentPatch, EquipmentSlot, Equippable, SoundEvent};
+
+    fn test_equippable(slot: EquipmentSlot) -> Equippable {
+        Equippable {
+            slot,
+            equip_sound: SoundEvent::named("minecraft:item.armor.equip_generic"),
+            asset_id: None,
+            camera_overlay: None,
+            allowed_entities: None,
+            dispensable: true,
+            swappable: true,
+            damage_on_hurt: true,
+            equip_on_interact: false,
+            can_be_sheared: false,
+            shearing_sound: SoundEvent::named("minecraft:item.shears.snip"),
+        }
+    }
+
+    #[test]
+    fn equippable_patch_override_and_removal_control_slot() {
+        // An arbitrary item with an explicit `equippable` patch equips into that slot.
+        let mut custom_hat = ItemStack {
+            item: mc_data::item::Item(1),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        custom_hat.patch.set(
+            mc_data::components::EQUIPPABLE,
+            DataComponent::Equippable(test_equippable(EquipmentSlot::Head)),
+        );
+        assert_eq!(slot_for(&custom_hat), SLOT_HEAD);
+        assert!(equippable_in(&custom_hat, SLOT_HEAD));
+        assert!(!equippable_in(&custom_hat, SLOT_MAINHAND));
+
+        // Removing `equippable` forces the item back to mainhand even if it had a default slot.
+        let mut stripped = ItemStack {
+            item: mc_data::item::Item(1),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        stripped.patch.remove(mc_data::components::EQUIPPABLE);
+        assert_eq!(slot_for(&stripped), SLOT_MAINHAND);
+        assert!(equippable_in(&stripped, SLOT_MAINHAND));
+        assert!(!equippable_in(&stripped, SLOT_HEAD));
+    }
+
+    #[test]
+    fn removed_attribute_modifiers_returns_empty() {
+        let mut stripped = ItemStack {
+            item: mc_data::item::Item(1),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        stripped.patch.remove(mc_data::components::ATTRIBUTE_MODIFIERS);
+        assert!(item_modifiers(&stripped).is_empty());
     }
 }

@@ -19,9 +19,13 @@ thread_local! {
     /// Reused per-worker-thread zlib inflater — never held across `.await`,
     /// eliminating ~310 KiB of per-socket `FrameDecoder` zlib state!
     static TL_INFLATER: RefCell<Decompress> = RefCell::new(Decompress::new(true));
-    /// Reused per-worker-thread zlib deflater + scratch buffer for configured `compression-level`.
-    static TL_DEFLATER: RefCell<(i32, Compress, Vec<u8>)> =
-        RefCell::new((-1, Compress::new(Compression::default(), true), Vec::with_capacity(4096)));
+    /// Reused per-worker-thread zlib deflater + scratch buffers `(level, comp, raw, dst)`.
+    static TL_DEFLATER: RefCell<(i32, Compress, Vec<u8>, Vec<u8>)> = RefCell::new((
+        -1,
+        Compress::new(Compression::default(), true),
+        Vec::with_capacity(4096),
+        Vec::with_capacity(4096),
+    ));
 }
 
 /// Sliding-window packet/byte limiter matching Velocity's `[packet-limiter]`.
@@ -103,8 +107,23 @@ pub struct McConn {
     write_scratch: Vec<u8>,
 }
 
+#[inline]
+fn encode_varint_stack(v: i32, out: &mut [u8; 5]) -> usize {
+    let mut u = v as u32;
+    let mut i = 0;
+    loop {
+        if (u & !0x7F) == 0 {
+            out[i] = u as u8;
+            return i + 1;
+        }
+        out[i] = ((u & 0x7F) | 0x80) as u8;
+        u >>= 7;
+        i += 1;
+    }
+}
+
 /// Encode one framed packet using the thread-local zlib deflater at the configured level
-/// (`0..=9`, or `-1` for default level 6).
+/// (`0..=9`, or `-1` for default level 6) with zero intermediate heap allocations.
 fn encode_frame_with_level(
     id: i32,
     body: &[u8],
@@ -113,10 +132,7 @@ fn encode_frame_with_level(
     out: &mut Vec<u8>,
 ) {
     let mut id_buf = [0u8; 5];
-    let mut id_vec = Vec::with_capacity(5);
-    VarInt(id).encode(&mut id_vec);
-    let id_len = id_vec.len();
-    id_buf[..id_len].copy_from_slice(&id_vec);
+    let id_len = encode_varint_stack(id, &mut id_buf);
     let uncomp_len = id_len + body.len();
 
     let Some(thresh) = threshold else {
@@ -150,11 +166,12 @@ fn encode_frame_with_level(
             guard.1.reset();
         }
 
-        let mut raw = Vec::with_capacity(uncomp_len);
+        let (_, ref mut comp, ref mut raw, ref mut dst) = *guard;
+        raw.clear();
+        raw.reserve(uncomp_len);
         raw.extend_from_slice(&id_buf[..id_len]);
         raw.extend_from_slice(body);
 
-        let (_, ref mut comp, ref mut dst) = *guard;
         dst.clear();
         dst.resize(uncomp_len + 64, 0);
         let mut in_pos = 0usize;
@@ -175,12 +192,15 @@ fn encode_frame_with_level(
             }
         }
 
-        let mut dlen_buf = Vec::with_capacity(5);
-        VarInt(uncomp_len as i32).encode(&mut dlen_buf);
-        VarInt((dlen_buf.len() + out_pos) as i32).encode(out);
-        out.extend_from_slice(&dlen_buf);
+        let mut dlen_buf = [0u8; 5];
+        let dlen_len = encode_varint_stack(uncomp_len as i32, &mut dlen_buf);
+        VarInt((dlen_len + out_pos) as i32).encode(out);
+        out.extend_from_slice(&dlen_buf[..dlen_len]);
         out.extend_from_slice(&dst[..out_pos]);
 
+        if raw.capacity() > 131_072 {
+            *raw = Vec::with_capacity(4096);
+        }
         if dst.capacity() > 131_072 {
             *dst = Vec::with_capacity(4096);
         }
@@ -263,7 +283,11 @@ impl McConn {
     }
 
     pub fn enable_encryption(&mut self, shared_secret: &[u8; 16]) {
-        let mut cipher = StreamCipher::new(shared_secret);
+        self.enable_encryption_cipher(StreamCipher::new(shared_secret));
+    }
+
+    /// Enable 26.4+ split-key / split-IV AES-128/CFB8 stream encryption.
+    pub fn enable_encryption_cipher(&mut self, mut cipher: StreamCipher) {
         if !self.read_buf.is_empty() {
             cipher.decrypt(&mut self.read_buf);
         }
@@ -334,17 +358,21 @@ impl McConn {
                 return Ok(Some(RawPacket { id, body }));
             }
 
-            let mut tmp = [0u8; 8192];
-            let n = tokio::time::timeout(self.read_timeout, self.stream.read(&mut tmp))
+            // Read directly into `self.read_buf` (zero intermediate stack-buffer copy)
+            // and decrypt the newly received tail in-place.
+            if self.read_buf.capacity() - self.read_buf.len() < 4096 {
+                self.read_buf.reserve(8192);
+            }
+            let prev_len = self.read_buf.len();
+            let n = tokio::time::timeout(self.read_timeout, self.stream.read_buf(&mut self.read_buf))
                 .await
                 .map_err(|_| anyhow::anyhow!("read timeout"))??;
             if n == 0 {
                 return Ok(None);
             }
             if let Some(ref mut c) = self.cipher {
-                c.decrypt(&mut tmp[..n]);
+                c.decrypt(&mut self.read_buf[prev_len..]);
             }
-            self.read_buf.extend_from_slice(&tmp[..n]);
         }
     }
 

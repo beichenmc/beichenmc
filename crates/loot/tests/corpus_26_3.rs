@@ -18,8 +18,8 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde_json::Value;
 
-/// Pinned file count of `data/minecraft/loot_table/**` in the 26.3 corpus.
-const CORPUS_FILES: usize = 1447;
+/// Pinned file count of `data/minecraft/loot_table/**` in the 26.4 corpus.
+const CORPUS_FILES: usize = 1473;
 /// Seeds per table for the evaluation pass.
 const SEEDS: u64 = 8;
 
@@ -29,7 +29,7 @@ fn corpus_root() -> PathBuf {
     if primary.is_dir() {
         primary
     } else {
-        root.join(".vanilla-cache/26.3/generated/data/minecraft/loot_table")
+        root.join(format!(".vanilla-cache/{}/generated/data/minecraft/loot_table", mc_data::GAME_VERSION))
     }
 }
 

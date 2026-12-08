@@ -499,7 +499,7 @@ pub fn should_freeze(server: &dyn crate::access::LevelAccess, biome: u16, pos: B
     // `WaterFluid.getSource`, `FlowingFluid.getFlowing`). So only the SOURCE
     // (`level=0`) answers true — a flowing cell never freezes.
     let phys = state.physics();
-    if !(phys.has_fluid && phys.fluid_type == crate::fluid::FluidKind::WATER.id())
+    if !(phys.has_fluid && phys.fluid_source && phys.fluid_type == crate::fluid::FluidKind::WATER.id())
         || !crate::fluid::is_liquid_block(state)
     {
         return false;
@@ -510,7 +510,7 @@ pub fn should_freeze(server: &dyn crate::access::LevelAccess, biome: u16, pos: B
     let is_water = |p: BlockPos| {
         let s = server.get_block(p);
         let ph = s.physics();
-        ph.has_fluid && matches!(ph.fluid_type, 1 | 2)
+        ph.has_fluid && ph.fluid_type == crate::fluid::FluidKind::WATER.id()
     };
     !(is_water(BlockPos::new(pos.x - 1, pos.y, pos.z))
         && is_water(BlockPos::new(pos.x + 1, pos.y, pos.z))

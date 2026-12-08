@@ -8,9 +8,9 @@ use mc_data::{synced, tags, DATA_VERSION, GAME_VERSION, PROTOCOL_VERSION};
 
 #[test]
 fn versions() {
-    assert_eq!(PROTOCOL_VERSION, 777);
-    assert_eq!(GAME_VERSION, "26.3");
-    assert!(DATA_VERSION > 5020);
+    assert_eq!(PROTOCOL_VERSION, 778);
+    assert_eq!(GAME_VERSION, "26.4");
+    assert!(DATA_VERSION >= 5136);
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn tags_gameplay() {
 fn packets_known_ids() {
     // cross-check a couple of well-known 26.1 ids against the report
     use mc_data::packets::*;
-    assert_eq!(play::clientbound::LEVEL_CHUNK_WITH_LIGHT, 46);
+    assert_eq!(play::clientbound::LEVEL_CHUNK_WITH_LIGHT, 47);
     assert_eq!(play::serverbound::MOVE_PLAYER_POS_ROT, 31);
     assert_eq!(handshake::serverbound::INTENTION, 0);
 }

@@ -5,7 +5,7 @@
 
 use mc_data::block::{state_from_name_and_props, Block, BlockState};
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::aquifer::FluidPicker;
 use crate::blender::Blender;
@@ -588,30 +588,51 @@ pub enum NeighbourBiomes {
     Stored(Vec<[u16; 64]>),
 }
 
+const SHARED_PALETTE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct SharedPaletteShard {
+    palettes: parking_lot::Mutex<GenerationalMemo<(i32, i32), Arc<Vec<[u16; 64]>>>>,
+}
+
 /// The biome palettes of the chunks one world's generator threads have filled, shared by their [`BiomePaletteCache`]s.
 /// A surface pass reads up to eight neighbour palettes; each thread used to refill the ones its own cache did not hold,
 /// so a palette was computed once per thread that needed it (its 1,536 climate searches each).
+/// Sharded across cache-line-aligned `parking_lot::Mutex` buckets so 16+ worldgen workers never serialize on one lock.
 pub struct SharedBiomePalettes {
-    palettes: Mutex<GenerationalMemo<(i32, i32), Arc<Vec<[u16; 64]>>>>,
+    shards: Box<[SharedPaletteShard; SHARED_PALETTE_SHARDS]>,
 }
 
 /// Entries per generation of [`SharedBiomePalettes`]: a walk's working set is a few hundred chunks; 2048 per generation
-/// bounds the memory at about 12 MiB for the overworld.
+/// across all shards bounds the memory at about 12 MiB for the overworld.
 const SHARED_PALETTE_GENERATION: usize = 2048;
 
 impl Default for SharedBiomePalettes {
     fn default() -> Self {
-        Self { palettes: Mutex::new(GenerationalMemo::new(SHARED_PALETTE_GENERATION)) }
+        let per_shard = (SHARED_PALETTE_GENERATION / SHARED_PALETTE_SHARDS).max(16);
+        Self {
+            shards: Box::new(std::array::from_fn(|_| SharedPaletteShard {
+                palettes: parking_lot::Mutex::new(GenerationalMemo::new(per_shard)),
+            })),
+        }
     }
 }
 
 impl SharedBiomePalettes {
+    #[inline]
+    fn shard_of(&self, key: (i32, i32)) -> &SharedPaletteShard {
+        let h = (key.0 as u32)
+            .wrapping_mul(0x9E37_79B1)
+            ^ (key.1 as u32).wrapping_mul(0x85EB_CA77);
+        &self.shards[((h ^ (h >> 16)) as usize) & (SHARED_PALETTE_SHARDS - 1)]
+    }
+
     fn get(&self, key: (i32, i32)) -> Option<Arc<Vec<[u16; 64]>>> {
-        self.palettes.lock().expect("shared biome palettes").get(&key).cloned()
+        self.shard_of(key).palettes.lock().get(&key).cloned()
     }
 
     fn publish(&self, key: (i32, i32), palette: Arc<Vec<[u16; 64]>>) {
-        self.palettes.lock().expect("shared biome palettes").insert(key, palette);
+        self.shard_of(key).palettes.lock().insert(key, palette);
     }
 }
 

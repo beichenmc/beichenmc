@@ -176,8 +176,22 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             // The whole handler, including its block-change ack, runs only
             // while `hasClientLoaded()` (`ServerGamePacketListenerImpl:
             // 1409-1414`).
-            if server.0.players.players.get(&eid).is_some_and(|p| p.has_client_loaded()) {
-                server.with_acting(eid, |server| blocks::handle_use_item_on(server, eid, p.block_hit, p.sequence, p.hand))
+            let (loaded, is_bedrock) = server
+                .0
+                .players
+                .players
+                .get(&eid)
+                .map(|pl| (pl.has_client_loaded(), pl.conn.is_bedrock()))
+                .unwrap_or((false, false));
+            if loaded {
+                let consumed = server.with_acting(eid, |server| {
+                    blocks::handle_use_item_on_consumed(server, eid, p.block_hit, p.sequence, p.hand)
+                });
+                // Bedrock does not send a separate UseItem(ClickAir) after a PASSing UseItemOn;
+                // fall back to item use so food/potions/bows/shields/armor work while looking at blocks.
+                if is_bedrock && !consumed {
+                    server.with_acting(eid, |server| items::handle_use_item(server, eid, p.hand, 0));
+                }
             }
         }
         ServerboundPlay::UseItem(p) => {
@@ -221,6 +235,8 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                     // RELEASE_USE_ITEM → `Item.releaseUsing` on the using stack
                     // (bow/trident release, default `stopUsingItem`).
                     blocks::action::RELEASE_USE_ITEM => server.with_acting(eid, |server| items::handle_release_use_item(server, eid)),
+                    // CANCEL_USE_ITEM (new in 26.4) → `player.cancelUsingItem()`
+                    blocks::action::CANCEL_USE_ITEM => crate::gameplay::health::stop_using_item(server, eid),
                     // SWAP_ITEM_WITH_OFFHAND.
                     blocks::action::SWAP_ITEM_WITH_OFFHAND => inventory::handle_swap_offhand(server, eid),
                     // STAB — `PiercingWeapon.attack`
@@ -772,7 +788,7 @@ fn contains_invalid(x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) -> bool {
 
 /// Shared `handleMovePlayer` body for the four serverbound move variants.
 /// `pos`/`rot` absent = keep current (MovePlayerRot/StatusOnly).
-fn move_player(
+pub(crate) fn move_player(
     server: &mut Server,
     eid: i32,
     pos: Option<(f64, f64, f64)>,
@@ -1760,7 +1776,11 @@ fn chat_deliver(server: &mut Server, eid: i32, message: &str, timestamp: i64, sa
             salt,
             last_seen: up::PackedLastSeen::default(),
         },
-        unsigned_content: Some(mc_protocol::text::Text::literal(message)),
+        unsigned_content: Some(if message.contains('§') {
+            crate::gameplay::inventory::legacy_to_text(message)
+        } else {
+            mc_protocol::text::Text::literal(message)
+        }),
         filter_mask: up::FilterMask::PassThrough,
         chat_type: up::ChatBoundField::reference(up::ChatBoundField::CHAT, name),
     }
@@ -1809,7 +1829,7 @@ fn disconnect_for_illegal_chat(server: &mut Server, eid: i32, text: &str) -> boo
 
 /// `chat_command` (unsigned) + `chat_command_signed` (signatures ignored —
 /// we validate server-side anyway). Source-level: the player's op level.
-fn chat_command(server: &mut Server, eid: i32, command: &str) {
+pub(crate) fn chat_command(server: &mut Server, eid: i32, command: &str) {
     if disconnect_for_illegal_chat(server, eid, command) {
         return;
     }
@@ -2045,7 +2065,7 @@ fn client_information(server: &mut Server, eid: i32, info: ClientInformation) {
                 world.request_load(*pos);
             }
             // Only a ready chunk is marked (`ChunkMap.markChunkPendingToSend`, ChunkMap).
-            if world.is_ticking(*pos) {
+            if world.is_ticking(*pos) && p.chunk_sender.level_id() == p.level.0 {
                 p.chunk_sender.mark_pending(*pos);
             }
         }

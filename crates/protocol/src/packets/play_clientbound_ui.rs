@@ -1426,30 +1426,30 @@ pub enum CommandArgument {
 }
 
 impl CommandArgument {
-    /// `command_argument_type` registry id (VarInt written before the
-    /// property body).
+    /// `command_argument_type` registry id (26.4 alphabetical order: `0..=62`).
     fn parser_id(&self) -> i32 {
         match self {
-            CommandArgument::Bool => 0,
-            CommandArgument::Float { .. } => 1,
-            CommandArgument::Double { .. } => 2,
-            CommandArgument::Integer { .. } => 3,
-            CommandArgument::Long { .. } => 4,
-            CommandArgument::String(_) => 5,
-            CommandArgument::Entity { .. } => 6,
-            CommandArgument::GameProfile => 7,
-            CommandArgument::BlockPos => 8,
-            CommandArgument::Vec3 => 10,
-            CommandArgument::ItemStack => 14,
-            CommandArgument::Message => 20,
-            CommandArgument::ResourceLocation => 36,
-            CommandArgument::Time { .. } => 43,
+            CommandArgument::Bool => 4,
+            CommandArgument::Double { .. } => 11,
+            CommandArgument::Entity { .. } => 12,
+            CommandArgument::Float { .. } => 15,
+            CommandArgument::GameProfile => 18,
+            CommandArgument::BlockPos => 1,
+            CommandArgument::Integer { .. } => 24,
+            CommandArgument::ItemStack => 28,
+            CommandArgument::Long { .. } => 29,
+            CommandArgument::Message => 33,
+            CommandArgument::ResourceLocation => 44,
+            CommandArgument::String(StringArgumentKind::GreedyPhrase) => 20,
+            CommandArgument::String(StringArgumentKind::QuotablePhrase) => 42,
+            CommandArgument::String(StringArgumentKind::SingleWord) => 62,
+            CommandArgument::Time { .. } => 58,
+            CommandArgument::Vec3 => 61,
             CommandArgument::Raw { id, .. } => *id,
         }
     }
 
-    /// `ArgumentTypeInfo.serializeToNetwork` body (may be empty for
-    /// `SingletonArgumentInfo` parsers).
+    /// 26.4 `SerializableArgument` stream-codec property body.
     fn encode_properties(&self, out: &mut Vec<u8>) {
         match self {
             CommandArgument::Bool
@@ -1458,16 +1458,17 @@ impl CommandArgument {
             | CommandArgument::Vec3
             | CommandArgument::ItemStack
             | CommandArgument::Message
-            | CommandArgument::ResourceLocation => {}
+            | CommandArgument::ResourceLocation
+            | CommandArgument::String(_) => {}
             CommandArgument::Integer { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
             CommandArgument::Long { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
             CommandArgument::Float { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
             CommandArgument::Double { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
-            CommandArgument::String(kind) => write_enum(out, *kind as i32),
             CommandArgument::Entity { single, players_only } => {
                 ((*single as u8) | ((*players_only as u8) << 1)).encode(out);
             }
-            CommandArgument::Time { min } => min.encode(out),
+            // 26.4 `TimeArgument.STREAM_CODEC`: `MinMaxBounds$Bounds` of `i32` (flags byte + optional min/max).
+            CommandArgument::Time { min } => write_number_flags(out, Some(*min), None, |v, o| v.encode(o)),
             CommandArgument::Raw { bytes, .. } => write_bytes(out, bytes),
         }
     }
@@ -1587,7 +1588,15 @@ impl CommandNode {
                 VarInt(properties.parser_id()).encode(out);
                 properties.encode_properties(out);
                 if let Some(s) = suggestion {
-                    s.encode(out);
+                    // 26.4 `SerializableSuggestionTypes.STREAM_CODEC`: VarInt id in
+                    // `minecraft:command_suggestion_type` (`0=ask_server`, `1=available_sounds`,
+                    // `2=summonable_entities`, `3=post_effects`, `4=literal`).
+                    let sid = mc_data::registry::protocol_id(
+                        "minecraft:command_suggestion_type",
+                        &s.to_string(),
+                    )
+                    .unwrap_or(0);
+                    VarInt(sid).encode(out);
                 }
             }
         }
@@ -1609,7 +1618,22 @@ impl CommandNode {
                 let id = VarInt::decode(r)?.0;
                 let properties = decode_argument_properties(id, r)?;
                 let suggestion = if flags & command_flags::FLAG_CUSTOM_SUGGESTIONS != 0 {
-                    Some(Identifier::decode(r)?)
+                    let sid = VarInt::decode(r)?.0;
+                    // `minecraft:literal` (id 4) carries a VarInt-counted list of strings.
+                    if sid == 4 {
+                        let n = crate::types::read_count(r, 65536)?;
+                        for _ in 0..n {
+                            let _ = String::decode(r)?;
+                        }
+                    }
+                    let path = match sid {
+                        1 => "available_sounds",
+                        2 => "summonable_entities",
+                        3 => "post_effects",
+                        4 => "literal",
+                        _ => "ask_server",
+                    };
+                    Some(Identifier::vanilla(path))
                 } else {
                     None
                 };
@@ -1633,69 +1657,65 @@ fn read_number_flags<T>(r: &mut &[u8], get: impl Fn(&mut &[u8]) -> Result<T, Dec
     Ok((min, max))
 }
 
-/// `command_argument_type` registry ids are `ArgumentTypeInfos.bootstrap`'s
-/// registration order (`ArgumentTypeInfos`). Only the numbered
-/// serializers write a property body; every other registration is a
-/// `SingletonArgumentInfo` (`contextFree`/`contextAware`) with an EMPTY
-/// body, and the `resource*` family writes exactly one registry-key
-/// `Identifier` (`writeResourceKey`, `FriendlyByteBuf`).
-/// The body MUST be consumed exactly — the node entries are back-to-back,
-/// so an over-read (the old `bytes: r.to_vec()` fallback) swallowed every
-/// following node and dropped the whole `ClientboundCommandsPacket`.
-/// Unknown ids fail closed: their body length is unknowable from the wire.
+/// 26.4 `command_argument_type` registry ids (`0..=62`, alphabetical).
 fn decode_argument_properties(id: i32, r: &mut &[u8]) -> Result<CommandArgument, DecodeError> {
     Ok(match id {
-        0 => CommandArgument::Bool,
-        1 => {
-            let (min, max) = read_number_flags(r, |s| f32::decode(s))?;
-            CommandArgument::Float { min, max }
-        }
-        2 => {
+        1 => CommandArgument::BlockPos,
+        4 => CommandArgument::Bool,
+        11 => {
             let (min, max) = read_number_flags(r, |s| f64::decode(s))?;
             CommandArgument::Double { min, max }
         }
-        3 => {
-            let (min, max) = read_number_flags(r, |s| i32::decode(s))?;
-            CommandArgument::Integer { min, max }
-        }
-        4 => {
-            let (min, max) = read_number_flags(r, |s| i64::decode(s))?;
-            CommandArgument::Long { min, max }
-        }
-        5 => CommandArgument::String(match read_enum(r, "StringArgumentType.StringType", 2)? {
-            1 => StringArgumentKind::QuotablePhrase,
-            2 => StringArgumentKind::GreedyPhrase,
-            _ => StringArgumentKind::SingleWord,
-        }),
-        6 => {
+        12 => {
             let flags = u8::decode(r)?;
             CommandArgument::Entity { single: flags & 1 != 0, players_only: flags & 2 != 0 }
         }
-        7 => CommandArgument::GameProfile,
-        8 => CommandArgument::BlockPos,
-        10 => CommandArgument::Vec3,
-        14 => CommandArgument::ItemStack,
-        20 => CommandArgument::Message,
-        // `ScoreHolderArgument.Info` — one flags byte, bit 0 `multiple`
-        // (`ScoreHolderArgument`).
-        31 => CommandArgument::Raw { id: 31, bytes: vec![u8::decode(r)?] },
-        36 => CommandArgument::ResourceLocation,
-        // `TimeArgument.Info` — `out.writeInt(template.min)` (4-byte BE,
-        // `TimeArgument`).
-        43 => CommandArgument::Time { min: i32::decode(r)? },
-        // `resource_or_tag` / `resource_or_tag_key` / `resource` /
-        // `resource_key` / `resource_selector` — one registry-key
-        // Identifier (`ResourceArgument` and siblings).
-        44 | 45 | 46 | 47 | 48 => {
+        15 => {
+            let (min, max) = read_number_flags(r, |s| f32::decode(s))?;
+            CommandArgument::Float { min, max }
+        }
+        18 => CommandArgument::GameProfile,
+        20 => CommandArgument::String(StringArgumentKind::GreedyPhrase),
+        24 => {
+            let (min, max) = read_number_flags(r, |s| i32::decode(s))?;
+            CommandArgument::Integer { min, max }
+        }
+        28 => CommandArgument::ItemStack,
+        29 => {
+            let (min, max) = read_number_flags(r, |s| i64::decode(s))?;
+            CommandArgument::Long { min, max }
+        }
+        33 => CommandArgument::Message,
+        41 => {
+            // `minecraft:pattern` (`PatternStringArgument`): utf8 pattern + optional Text message.
+            let mut bytes = Vec::new();
+            String::decode(r)?.encode(&mut bytes);
+            let has_msg = bool::decode(r)?;
+            has_msg.encode(&mut bytes);
+            if has_msg {
+                Text::decode(r)?.encode(&mut bytes);
+            }
+            CommandArgument::Raw { id, bytes }
+        }
+        42 => CommandArgument::String(StringArgumentKind::QuotablePhrase),
+        43 | 45 | 46 => {
+            // `resource` (43), `resource_or_tag` (45), `resource_selector` (46): 1 registry Identifier.
             let mut bytes = Vec::new();
             Identifier::decode(r)?.encode(&mut bytes);
             CommandArgument::Raw { id, bytes }
         }
-        // `SingletonArgumentInfo` registrations: no property bytes at all
-        // (`ArgumentTypeInfos`).
-        9 | 11 | 12 | 13 | 15 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29
-        | 30 | 32 | 33 | 34 | 35 | 37 | 38 | 39 | 40 | 41 | 42 | 49 | 50 | 51 | 52 | 53 | 54
-        | 55 | 56 | 57 | 58 | 59 | 60 | 61 => CommandArgument::Raw { id, bytes: Vec::new() },
+        44 => CommandArgument::ResourceLocation,
+        48 => CommandArgument::Raw { id: 48, bytes: vec![u8::decode(r)?] },
+        58 => {
+            let (min, _max) = read_number_flags(r, |s| i32::decode(s))?;
+            CommandArgument::Time { min: min.unwrap_or(0) }
+        }
+        61 => CommandArgument::Vec3,
+        62 => CommandArgument::String(StringArgumentKind::SingleWord),
+        // Singleton argument types (empty property body).
+        0 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 16 | 17 | 19 | 21 | 22 | 23 | 25 | 26
+        | 27 | 30 | 31 | 32 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 47 | 49 | 50 | 51 | 52 | 53
+        | 54 | 55 | 56 | 57 | 59 | 60 => CommandArgument::Raw { id, bytes: Vec::new() },
         other => {
             return Err(DecodeError::Other(format!(
                 "unmodelled command_argument_type id {other}"
@@ -1737,6 +1757,8 @@ impl<'a> Decode<'a> for Commands {
 
 impl Commands {
     pub const ID: PacketId = mc_data::packets::play::clientbound::COMMANDS;
+    /// 26.4 also registers `minecraft:commands` in the configuration phase.
+    pub const CONFIG_ID: PacketId = mc_data::packets::configuration::clientbound::COMMANDS;
 
     /// Minimal tree: root only (declares no commands — vanilla servers must
     /// still send this so tab completion doesn't choke).
@@ -2027,17 +2049,23 @@ impl ResourcePackPop {
     pub const ID: PacketId = mc_data::packets::play::clientbound::RESOURCE_PACK_POP;
 }
 
-/// `ClientboundTransferPacket`: `utf8 host` + `VarInt port`.
+/// `ClientboundTransferPacket` (26.4): `utf8 host` + `VarInt port` + `map(utf8, utf8) properties`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transfer {
     pub host: String,
     pub port: i32,
+    pub properties: Vec<(String, String)>,
 }
 
 impl Encode for Transfer {
     fn encode(&self, out: &mut Vec<u8>) {
         self.host.encode(out);
         VarInt(self.port).encode(out);
+        VarInt(self.properties.len() as i32).encode(out);
+        for (k, v) in &self.properties {
+            k.encode(out);
+            v.encode(out);
+        }
     }
 }
 
@@ -2045,7 +2073,14 @@ impl Decode<'_> for Transfer {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
         let host = String::decode(r)?;
         let port = VarInt::decode(r)?.0;
-        Ok(Transfer { host, port })
+        let len = crate::types::read_count(r, 1024)?;
+        let mut properties = Vec::with_capacity(len.min(r.len()));
+        for _ in 0..len {
+            let k = String::decode(r)?;
+            let v = String::decode(r)?;
+            properties.push((k, v));
+        }
+        Ok(Transfer { host, port, properties })
     }
 }
 
@@ -3263,27 +3298,27 @@ mod tests {
                 CommandNode::literal("item", vec![2], true),
                 CommandNode::argument(
                     "slot",
-                    CommandArgument::Raw { id: 34, bytes: Vec::new() },
+                    CommandArgument::Raw { id: 26, bytes: Vec::new() },
                     vec![],
                     true,
                 ),
                 CommandNode::literal("gamemode", vec![4], true),
                 CommandNode::argument(
                     "gamemode",
-                    CommandArgument::Raw { id: 42, bytes: Vec::new() },
+                    CommandArgument::Raw { id: 19, bytes: Vec::new() },
                     vec![],
                     true,
                 ),
                 CommandNode::literal("summon", vec![6], true),
                 CommandNode::argument(
                     "entity",
-                    CommandArgument::Raw { id: 46, bytes: resource_bytes },
+                    CommandArgument::Raw { id: 43, bytes: resource_bytes },
                     vec![7],
                     true,
                 ),
                 CommandNode::argument(
                     "holders",
-                    CommandArgument::Raw { id: 31, bytes: vec![1] },
+                    CommandArgument::Raw { id: 48, bytes: vec![1] },
                     vec![],
                     true,
                 ),

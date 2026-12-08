@@ -41,7 +41,9 @@ use crate::commands::{
     announced_proxy_commands, complete_proxy_command, try_handle_proxy_command, CommandOutcome,
 };
 use crate::config::AuthMode;
-use crate::crypto::{minecraft_server_hash, offline_uuid, verify_has_joined};
+use crate::crypto::{
+    ct_eq, minecraft_server_hash, offline_uuid, verify_has_joined, SessionKeys264, X25519Keypair,
+};
 use crate::framing::{McConn, PacketLimiter, RawPacket};
 use crate::haproxy::read_proxy_protocol;
 use crate::limbo::{
@@ -162,7 +164,7 @@ async fn drive_session(
     }
     let mut r = hs_pkt.body.as_ref();
     let proto_num = VarInt::decode(&mut r)?.0;
-    let host = mc_protocol::read_utf8(&mut r, 255)?;
+    let host = mc_protocol::read_utf8(&mut r, 1024)?;
     let _port = u16::decode(&mut r)?;
     let next_state = VarInt::decode(&mut r)?.0;
 
@@ -207,12 +209,12 @@ async fn drive_session(
         return Ok(());
     }
 
-    // Validate protocol version in supported window (1.20..26.3)
+    // Validate protocol version in supported window (1.20..26.4)
     let Some(client_ver) = ProtocolVersion::from_protocol(proto_num) else {
         send_login_disconnect(
             client,
             &format!(
-                "Unsupported Minecraft version (protocol {proto_num}). Supported: 1.20 – 26.3 ({min_p}–{max_p})."
+                "Unsupported Minecraft version (protocol {proto_num}). Supported: 1.20 – 26.4 ({min_p}–{max_p})."
             ),
         )
         .await?;
@@ -376,64 +378,157 @@ async fn drive_session(
     let mut properties: Vec<ProfileProperty> = Vec::new();
 
     if use_online {
-        // Send EncryptionRequest (`Hello` clientbound)
-        let mut verify_token = [0u8; 4];
-        rand::rng().fill_bytes(&mut verify_token);
-        let pub_der = state.keypair.public_key_der();
+        let verified = if client_ver >= ProtocolVersion::V26_4 {
+            // Minecraft 26.4+ Login Encryption: X25519 + HKDF-SHA256 + Base32-hex hasJoined
+            // + explicit ApplyOptions(FLAG_ENCRYPTION) / OptionsApplied handshake!
+            let server_kp = X25519Keypair::generate();
+            let salt = rand::rng().next_u64() as i64;
+            let key_s2c_id = maps
+                .login_s2c(client_ver, LoginClientbound::Key)
+                .unwrap_or(1);
+            let pub_spki = server_kp.public_key_spki();
+            // 26.4 ClientboundKeyPacket: i64 salt | utf8(20) serverId ("server") | byte[] serverKey | bool shouldAuthenticate
+            let mut req = Vec::with_capacity(pub_spki.len() + 24);
+            salt.encode(&mut req);
+            mc_protocol::write_utf8(&mut req, "server", 20);
+            VarInt(pub_spki.len() as i32).encode(&mut req);
+            req.extend_from_slice(pub_spki);
+            true.encode(&mut req); // should_authenticate
+            client.write_packet(key_s2c_id, &req).await?;
 
-        let enc_req_id = maps
-            .login_s2c(client_ver, LoginClientbound::Hello)
-            .unwrap_or(1);
-        let mut req = Vec::with_capacity(pub_der.len() + 24);
-        mc_protocol::write_utf8(&mut req, "", 20); // empty server id
-        VarInt(pub_der.len() as i32).encode(&mut req);
-        req.extend_from_slice(pub_der);
-        VarInt(verify_token.len() as i32).encode(&mut req);
-        req.extend_from_slice(&verify_token);
-        if client_ver >= ProtocolVersion::V1_20_5 {
-            true.encode(&mut req); // should_authenticate (added in 1.20.5)
-        }
-        client.write_packet(enc_req_id, &req).await?;
+            let Some(key_pkt) = client.read_packet().await? else {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                return Ok(());
+            };
+            if Some(key_pkt.id) != maps.login_c2s(client_ver, LoginServerbound::Key) {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                bail!("expected Login Key response (26.4+)");
+            }
+            let mut kr = key_pkt.body.as_ref();
+            let client_pub_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
+            let client_pub = mc_protocol::take(&mut kr, client_pub_len)?;
+            let sig_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
+            let client_sig = mc_protocol::take(&mut kr, sig_len)?;
 
-        // Read EncryptionResponse (`Key` serverbound)
-        let Some(key_pkt) = client.read_packet().await? else {
-            state.auth.note_failed_online_attempt(&username, peer.ip());
-            return Ok(());
-        };
-        if Some(key_pkt.id) != maps.login_c2s(client_ver, LoginServerbound::Key) {
-            state.auth.note_failed_online_attempt(&username, peer.ip());
-            bail!("expected Login Key response");
-        }
-        let mut kr = key_pkt.body.as_ref();
-        let enc_secret_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
-        let enc_secret = mc_protocol::take(&mut kr, enc_secret_len)?;
-        let enc_token_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
-        let enc_token = mc_protocol::take(&mut kr, enc_token_len)?;
+            let sk = match SessionKeys264::derive_server(
+                &server_kp,
+                client_pub,
+                &username,
+                client_ver.protocol(),
+                salt,
+                true,
+            ) {
+                Ok(sk) => sk,
+                Err(_) => {
+                    state.auth.note_failed_online_attempt(&username, peer.ip());
+                    send_login_disconnect(client, "Encryption verification failed.").await?;
+                    return Ok(());
+                }
+            };
+            let expected_sig = sk.compute_integrity_digest();
+            if !ct_eq(&expected_sig, client_sig) {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                send_login_disconnect(client, "Encryption verification failed.").await?;
+                return Ok(());
+            }
 
-        let (Ok(shared_secret), Ok(dec_token)) = (
-            state.keypair.decrypt_pkcs1v15(enc_secret),
-            state.keypair.decrypt_pkcs1v15(enc_token),
-        ) else {
-            state.auth.note_failed_online_attempt(&username, peer.ip());
-            send_login_disconnect(client, "Encryption verification failed.").await?;
-            return Ok(());
-        };
-        if dec_token != verify_token || shared_secret.len() != 16 {
-            state.auth.note_failed_online_attempt(&username, peer.ip());
-            send_login_disconnect(client, "Encryption verification failed.").await?;
-            return Ok(());
-        }
-        let secret_arr: [u8; 16] = shared_secret.as_slice().try_into().unwrap();
-        client.enable_encryption(&secret_arr);
+            let hash = sk.compute_auth_digest();
+            let ip_str = peer.ip().to_string();
+            let ip_arg = if prevent_proxy {
+                Some(ip_str.as_str())
+            } else {
+                None
+            };
+            let verified =
+                match verify_has_joined(&state.http, &session_url, &username, &hash, ip_arg).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state.auth.note_failed_online_attempt(&username, peer.ip());
+                        send_login_disconnect(client, &format!("Authentication failed: {e}"))
+                            .await?;
+                        return Ok(());
+                    }
+                };
 
-        let hash = minecraft_server_hash("", &secret_arr, pub_der);
-        let ip_str = peer.ip().to_string();
-        let ip_arg = if prevent_proxy {
-            Some(ip_str.as_str())
+            // Explicit ApplyOptions(FLAG_ENCRYPTION) -> await OptionsApplied -> activate split cipher
+            let apply_id = maps
+                .login_s2c(client_ver, LoginClientbound::ApplyOptions)
+                .unwrap_or(6);
+            client
+                .write_packet(
+                    apply_id,
+                    &[mc_protocol::packets::login::connection_options::FLAG_ENCRYPTION],
+                )
+                .await?;
+            let applied_id = maps
+                .login_c2s(client_ver, LoginServerbound::OptionsApplied)
+                .unwrap_or(5);
+            let Some(ack_opt) = client.read_packet().await? else {
+                return Ok(());
+            };
+            if ack_opt.id != applied_id {
+                bail!("expected Login OptionsApplied (id {applied_id}), got {}", ack_opt.id);
+            }
+            client.enable_encryption_cipher(sk.build_server_cipher(&expected_sig));
+            verified
         } else {
-            None
-        };
-        let verified =
+            // Legacy <= 26.3 Login Encryption: RSA-1024 + SHA-1 server hash
+            let mut verify_token = [0u8; 4];
+            rand::rng().fill_bytes(&mut verify_token);
+            let pub_der = state.keypair.public_key_der();
+
+            let enc_req_id = maps
+                .login_s2c(client_ver, LoginClientbound::Hello)
+                .unwrap_or(1);
+            let mut req = Vec::with_capacity(pub_der.len() + 24);
+            mc_protocol::write_utf8(&mut req, "", 20); // empty server id
+            VarInt(pub_der.len() as i32).encode(&mut req);
+            req.extend_from_slice(pub_der);
+            VarInt(verify_token.len() as i32).encode(&mut req);
+            req.extend_from_slice(&verify_token);
+            if client_ver >= ProtocolVersion::V1_20_5 {
+                true.encode(&mut req); // should_authenticate (added in 1.20.5)
+            }
+            client.write_packet(enc_req_id, &req).await?;
+
+            // Read EncryptionResponse (`Key` serverbound)
+            let Some(key_pkt) = client.read_packet().await? else {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                return Ok(());
+            };
+            if Some(key_pkt.id) != maps.login_c2s(client_ver, LoginServerbound::Key) {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                bail!("expected Login Key response");
+            }
+            let mut kr = key_pkt.body.as_ref();
+            let enc_secret_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
+            let enc_secret = mc_protocol::take(&mut kr, enc_secret_len)?;
+            let enc_token_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
+            let enc_token = mc_protocol::take(&mut kr, enc_token_len)?;
+
+            let (Ok(shared_secret), Ok(dec_token)) = (
+                state.keypair.decrypt_pkcs1v15(enc_secret),
+                state.keypair.decrypt_pkcs1v15(enc_token),
+            ) else {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                send_login_disconnect(client, "Encryption verification failed.").await?;
+                return Ok(());
+            };
+            if dec_token != verify_token || shared_secret.len() != 16 {
+                state.auth.note_failed_online_attempt(&username, peer.ip());
+                send_login_disconnect(client, "Encryption verification failed.").await?;
+                return Ok(());
+            }
+            let secret_arr: [u8; 16] = shared_secret.as_slice().try_into().unwrap();
+            client.enable_encryption(&secret_arr);
+
+            let hash = minecraft_server_hash("", &secret_arr, pub_der);
+            let ip_str = peer.ip().to_string();
+            let ip_arg = if prevent_proxy {
+                Some(ip_str.as_str())
+            } else {
+                None
+            };
             match verify_has_joined(&state.http, &session_url, &username, &hash, ip_arg).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -441,7 +536,8 @@ async fn drive_session(
                     send_login_disconnect(client, &format!("Authentication failed: {e}")).await?;
                     return Ok(());
                 }
-            };
+            }
+        };
         uuid = verified.uuid;
         username = verified.name;
         properties = verified.properties;
@@ -554,18 +650,26 @@ async fn drive_session(
         .resolve_properties(&username, Some(uuid), properties)
         .await;
 
-    // 5. Enable client-side compression if configured
+    // 5. Stage / enable client-side compression if configured.
+    // On 26.4+, `SetupCompression` only stages the threshold; compression activates
+    // ONLY after `LoginFinished(FLAG_COMPRESSION)` is acknowledged by `LoginAcknowledged`.
     if comp_thresh >= 0 {
-        let comp_id = maps
-            .login_s2c(client_ver, LoginClientbound::LoginCompression)
-            .unwrap_or(3);
+        let comp_id = if client_ver >= ProtocolVersion::V26_4 {
+            maps.login_s2c(client_ver, LoginClientbound::SetupCompression)
+                .unwrap_or(3)
+        } else {
+            maps.login_s2c(client_ver, LoginClientbound::LoginCompression)
+                .unwrap_or(3)
+        };
         let mut cb = Vec::with_capacity(5);
         VarInt(comp_thresh).encode(&mut cb);
         client.write_packet(comp_id, &cb).await?;
-        client.set_compression(Some(comp_thresh as usize));
+        if client_ver < ProtocolVersion::V26_4 {
+            client.set_compression(Some(comp_thresh as usize));
+        }
     }
 
-    // 6. Send `LoginFinished` to client (with 26.2+ `session_id` when client >= 776!)
+    // 6. Send `LoginFinished` to client (26.2+: +session_id; 26.4+: +options byte!)
     {
         let fin_id = maps
             .login_s2c(client_ver, LoginClientbound::LoginFinished)
@@ -593,6 +697,14 @@ async fn drive_session(
         }
         if client_ver >= ProtocolVersion::V26_2 {
             Uuid::new_v4().encode(&mut fb);
+        }
+        if client_ver >= ProtocolVersion::V26_4 {
+            let opts = if comp_thresh >= 0 {
+                mc_protocol::packets::login::connection_options::FLAG_COMPRESSION
+            } else {
+                0
+            };
+            fb.push(opts);
         }
         client.write_packet(fin_id, &fb).await?;
     }
@@ -625,6 +737,9 @@ async fn drive_session(
                 bail!("too many non-LoginAcknowledged packets before Configuration");
             }
         }
+    }
+    if client_ver >= ProtocolVersion::V26_4 && comp_thresh >= 0 {
+        client.set_compression(Some(comp_thresh as usize));
     }
 
     state

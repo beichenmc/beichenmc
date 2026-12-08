@@ -7,8 +7,6 @@
 //!
 //! All values are `f64` (vanilla uses `double`).
 
-use std::sync::OnceLock;
-
 use mc_nbt::{Compound, Tag};
 
 use crate::enchant;
@@ -331,9 +329,10 @@ pub struct AttributeInstance {
     supplier_base: f64,
     /// `modifierById` — insertion order retained (`Object2ObjectArrayMap`).
     modifiers: Vec<(String, AttributeModifier, bool /* permanent */)>,
-    /// Empty after any value-changing write; shared readers use the same
-    /// lazy cache as `getValue` (vanilla `AttributeInstance`).
-    cached: OnceLock<f64>,
+    /// Eagerly maintained sanitized value, refreshed on every value-changing
+    /// write so hot-path `&self` reads (`value_now`) are a single `f64` load
+    /// with zero `OnceLock` atomic overhead.
+    cached_value: f64,
     /// Purpur `clamp-attributes` (`RangedAttribute`): vanilla
     /// `sanitizeValue` clamps to `[min, max]`. `false` skips the range clamp
     /// (NaN still maps to min).
@@ -368,7 +367,7 @@ impl AttributeInstance {
             base_value: def.default,
             supplier_base: def.default,
             modifiers: Vec::new(),
-            cached: OnceLock::new(),
+            cached_value: sanitize(def, def.default),
             clamp: true,
             max_override: None,
             materialized: false,
@@ -442,7 +441,7 @@ impl AttributeInstance {
         self.materialize();
         if value != self.base_value {
             self.base_value = value;
-            self.cached.take();
+            self.refresh_cached();
             self.set_dirty();
         }
     }
@@ -464,7 +463,7 @@ impl AttributeInstance {
             return false;
         }
         self.modifiers.push((modifier.id.clone(), modifier, false));
-        self.cached.take();
+        self.refresh_cached();
         self.set_dirty();
         true
     }
@@ -474,12 +473,12 @@ impl AttributeInstance {
         if let Some(entry) = self.modifiers.iter_mut().find(|(mid, _, _)| mid == &modifier.id) {
             if entry.1 != modifier {
                 entry.1 = modifier;
-                self.cached.take();
+                self.refresh_cached();
                 self.set_dirty();
             }
         } else {
             self.modifiers.push((modifier.id.clone(), modifier, false));
-            self.cached.take();
+            self.refresh_cached();
             self.set_dirty();
         }
     }
@@ -490,7 +489,7 @@ impl AttributeInstance {
             return false;
         }
         self.modifiers.push((modifier.id.clone(), modifier, true));
-        self.cached.take();
+        self.refresh_cached();
         self.set_dirty();
         true
     }
@@ -505,7 +504,7 @@ impl AttributeInstance {
     pub fn remove_modifier(&mut self, id: &str) -> bool {
         if let Some(pos) = self.modifiers.iter().position(|(mid, _, _)| mid == id) {
             self.modifiers.remove(pos);
-            self.cached.take();
+            self.refresh_cached();
             self.set_dirty();
             true
         } else {
@@ -517,7 +516,7 @@ impl AttributeInstance {
     pub fn remove_all_modifiers(&mut self) {
         if !self.modifiers.is_empty() {
             self.modifiers.clear();
-            self.cached.take();
+            self.refresh_cached();
             self.set_dirty();
         }
     }
@@ -532,7 +531,7 @@ impl AttributeInstance {
         let before = self.modifiers.len();
         self.modifiers.retain(|(_, _, permanent)| keep_permanent && *permanent);
         if self.modifiers.len() != before {
-            self.cached.take();
+            self.refresh_cached();
             self.set_dirty();
         }
     }
@@ -555,44 +554,56 @@ impl AttributeInstance {
         self.modifiers.iter().filter(|(_, _, permanent)| *permanent).map(|(_, m, _)| m)
     }
 
-    /// `getValue` — lazy `calculateValue` with dirty flag (lines 138-165).
+    /// `getValue` — cached `calculateValue`.
+    #[inline(always)]
     pub fn value(&mut self) -> f64 {
-        self.value_now()
+        self.cached_value
     }
 
-    /// `getValue` through a shared borrow: reuse until a base, modifier or
-    /// sanitization setting changes, exactly like the mutable accessor.
+    /// `getValue` through a shared borrow: single `f64` load from the eagerly
+    /// maintained cache (zero atomic / `OnceLock` overhead).
+    #[inline(always)]
     pub fn value_now(&self) -> f64 {
-        *self.cached.get_or_init(|| self.calculate_value())
+        self.cached_value
+    }
+
+    #[inline]
+    fn refresh_cached(&mut self) {
+        self.cached_value = self.calculate_value();
     }
 
     /// `calculateValue` (lines 147-165): base += Σ add_value;
     /// result = base + Σ base·amount (add_multiplied_base);
     /// result *= Π (1+amount) (add_multiplied_total); then sanitize.
     fn calculate_value(&self) -> f64 {
-        let mut base = self.base_value;
-        for (_, m, _) in self
-            .modifiers
-            .iter()
-            .filter(|(_, m, _)| m.operation == ModifierOp::AddValue)
-        {
-            base += m.amount;
-        }
-        let mut result = base;
-        for (_, m, _) in self
-            .modifiers
-            .iter()
-            .filter(|(_, m, _)| m.operation == ModifierOp::AddMultipliedBase)
-        {
-            result += base * m.amount;
-        }
-        for (_, m, _) in self
-            .modifiers
-            .iter()
-            .filter(|(_, m, _)| m.operation == ModifierOp::AddMultipliedTotal)
-        {
-            result *= 1.0 + m.amount;
-        }
+        let result = if self.modifiers.is_empty() {
+            self.base_value
+        } else {
+            let mut base = self.base_value;
+            for (_, m, _) in self
+                .modifiers
+                .iter()
+                .filter(|(_, m, _)| m.operation == ModifierOp::AddValue)
+            {
+                base += m.amount;
+            }
+            let mut result = base;
+            for (_, m, _) in self
+                .modifiers
+                .iter()
+                .filter(|(_, m, _)| m.operation == ModifierOp::AddMultipliedBase)
+            {
+                result += base * m.amount;
+            }
+            for (_, m, _) in self
+                .modifiers
+                .iter()
+                .filter(|(_, m, _)| m.operation == ModifierOp::AddMultipliedTotal)
+            {
+                result *= 1.0 + m.amount;
+            }
+            result
+        };
         if self.clamp {
             sanitize(&self.effective_def(), result)
         } else if result.is_nan() {
@@ -619,7 +630,7 @@ impl AttributeInstance {
     pub fn set_max_override(&mut self, max: f64) {
         if self.max_override.unwrap_or(self.def.max) != max {
             self.max_override = Some(max);
-            self.cached.take();
+            self.refresh_cached();
         }
     }
 
@@ -628,7 +639,7 @@ impl AttributeInstance {
     pub fn set_clamp(&mut self, clamp: bool) {
         if self.clamp != clamp {
             self.clamp = clamp;
-            self.cached.take();
+            self.refresh_cached();
         }
     }
 }
@@ -827,7 +838,7 @@ impl AttributeMap {
         let inst = &mut self.instances[pos];
         inst.base_value = base;
         inst.supplier_base = base;
-        inst.cached.take();
+        inst.refresh_cached();
         inst
     }
 
@@ -929,14 +940,13 @@ impl AttributeMap {
         };
         let inst = &mut self.instances[pos];
         inst.base_value = base;
-        inst.cached.take();
         for m in modifiers {
             if inst.has_modifier(&m.id) {
                 continue;
             }
             inst.modifiers.push((m.id.clone(), m.clone(), true));
-            inst.cached.take();
         }
+        inst.refresh_cached();
         true
     }
 
@@ -1319,10 +1329,8 @@ mod tests {
             id: id.into(), amount, operation,
         };
         let check = |inst: &AttributeInstance| {
-            assert!(inst.cached.get().is_none(), "a write invalidates the shared cache");
             let expected = inst.calculate_value();
-            assert_eq!(inst.value_now(), expected);
-            assert_eq!(inst.cached.get(), Some(&expected), "a shared read fills the cache");
+            assert_eq!(inst.cached_value, expected, "every write refreshes the cached value eagerly");
             assert_eq!(inst.value_now(), expected);
         };
         check(&inst);
@@ -1372,7 +1380,7 @@ mod tests {
         inst.add_or_update_transient_modifier(modifier.clone());
         assert!(!inst.add_transient_modifier(modifier));
         assert!(!inst.remove_modifier("missing"));
-        assert_eq!(inst.cached.get(), Some(&value));
+        assert_eq!(inst.cached_value, value);
     }
 
     #[test]

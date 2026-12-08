@@ -15,8 +15,7 @@ use mc_data::item::Item;
 use mc_protocol::item::{DataComponent, ItemStack, PotionContents};
 use serde_json::Value;
 
-/// The 279 `recipe/brewing/**` rows, as `gen_recipes.js` wrote them.
-const CORPUS: &str = include_str!("../../beichen-menu/assets/brewing.json");
+/// The `recipe/brewing/**` rows from locally extracted `menu/brewing.json`.
 
 /// The three potion containers a brewing input can be (`BrewingRecipe.input`
 /// item, `PotionIngredient` via `#minecraft:brewing_potion_inputs`).
@@ -56,7 +55,8 @@ fn potion_of(s: &ItemStack) -> Option<&'static str> {
 }
 
 fn rows() -> Vec<Value> {
-    serde_json::from_str(CORPUS).expect("brewing.json is a JSON array")
+    let raw = beichen_menu::read_menu_asset("brewing.json").expect("menu/brewing.json");
+    serde_json::from_str(&raw).expect("brewing.json is a JSON array")
 }
 
 /// Every corpus row is served as written: its input (container + potion) and
@@ -65,7 +65,7 @@ fn rows() -> Vec<Value> {
 #[test]
 fn every_corpus_row_is_served_as_written() {
     let rows = rows();
-    assert_eq!(rows.len(), 279, "the 26.3 corpus has 279 brewing files");
+    assert_eq!(rows.len(), 292, "the 26.4 corpus has 292 brewing files");
     let mut seen = HashSet::new();
     for row in &rows {
         let id = row["_id"].as_str().unwrap();

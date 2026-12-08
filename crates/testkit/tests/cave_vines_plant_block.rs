@@ -182,7 +182,7 @@ fn body_light_and_pick_block() {
     // bot — `block_interaction_range` plus the 1.0 gate buffer).
     let eid = srv.eid(N);
     srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
-    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 204, 0));
+    inventory::handle_pick_item_block(&mut srv.server, eid, BlockPos::new(2, 204, 0), false);
     assert!(
         srv.find_slot(N, "glow_berries").is_some(),
         "pick block gives glow berries"

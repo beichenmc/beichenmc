@@ -14,6 +14,32 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+fn init_mimalloc_defaults() {
+    use libmimalloc_sys::{
+        _mi_option_last, mi_option_large_os_pages, mi_option_set_default, mi_option_t,
+    };
+    const MI_OPTION_ARENA_EAGER_COMMIT: mi_option_t = 4;
+    const MI_OPTION_PURGE_DECOMMITS: mi_option_t = 5;
+    const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+    const MI_OPTION_ALLOW_THP: mi_option_t = if _mi_option_last == 47 { 43 } else { 37 };
+
+    let disable_thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .map(|s| s.split_whitespace().any(|tok| tok == "[always]" || tok == "[madvise]"))
+        .unwrap_or(false);
+
+    // SAFETY: called once at process entry before Tokio spawns worker threads.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 2000);
+        mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
+        mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        mi_option_set_default(mi_option_large_os_pages, 0);
+        if disable_thp {
+            mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
+        }
+    }
+}
+
 fn parse_schema_arg(s: &str) -> Result<AuthSchema> {
     match s.to_ascii_lowercase().as_str() {
         "auto" => Ok(AuthSchema::Auto),
@@ -28,8 +54,16 @@ fn parse_schema_arg(s: &str) -> Result<AuthSchema> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    init_mimalloc_defaults();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     beichen_online_auth::install_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(

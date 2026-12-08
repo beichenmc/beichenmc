@@ -108,6 +108,6 @@ fn body_becomes_a_random_age_head_when_the_end_leaves_and_picks_the_head_item() 
     let eid = srv.eid(N);
     srv.cmd(&format!("gamemode creative {N}"));
     c.sync(&mut srv, 2);
-    inventory::handle_pick_item_block(&mut srv.server, eid, body);
+    inventory::handle_pick_item_block(&mut srv.server, eid, body, false);
     assert!(srv.find_slot(N, "weeping_vines").is_some(), "pick block gives the head item");
 }

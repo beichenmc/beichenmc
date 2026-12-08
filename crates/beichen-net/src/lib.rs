@@ -19,12 +19,22 @@
 //! - Velocity modern forwarding — `deploy/proxy/README.md` §5.
 
 pub mod access;
+pub mod bedrock;
+pub mod bedrock_listener;
 pub mod config;
 mod online;
 pub mod rcon;
 pub mod tcp_info;
 pub mod velocity;
 
+pub use bedrock::{
+    BedrockAuthInputEvent, BedrockBlockAction, BedrockBlockActionKind, BedrockContainerCloseSpec,
+    BedrockContainerId, BedrockContainerOpenSpec, BedrockEnchantOptionData,
+    BedrockHotbarDropEvent, BedrockInputFlags, BedrockItemUseAction, BedrockOutboundEvent,
+    BedrockSessionMeta, BedrockSignUpdateEvent, BedrockStackAction, BedrockStackRequest,
+    BedrockStackResponse, BedrockStackResponseContainer, BedrockStackResponseSlot,
+    BedrockStackResponseStatus, BedrockStackSlotInfo, ClientProtocol,
+};
 pub use beichen_online_auth::install_default_crypto_provider;
 pub use tcp_info::{
     CLIENT_META_CHANNEL, EdgeClientMeta, EdgeTcpTelemetry, TCP_INFO_CHANNEL,
@@ -275,20 +285,56 @@ pub enum NetEvent {
         /// The player's save generation (`playerdata::save_generation`) captured before the login task read the three
         /// files above. The tick discards those reads when it has moved, or when this is a duplicate session (H1).
         save_generation: u64,
+        /// Wire protocol spoken by this session (`ClientProtocol::Java777` or `ClientProtocol::Bedrock`).
+        protocol: ClientProtocol,
     },
     /// A console/RCON command, run on the tick thread with op level 4.
     Command { source: String, line: String, reply: oneshot::Sender<String> },
+    /// Native Bedrock `PlayerAuthInput` tick frame.
+    BedrockAuthInput { conn: ConnId, input: BedrockAuthInputEvent },
+    /// Native Bedrock atomic `ItemStackRequest` batch.
+    BedrockItemStackRequest { conn: ConnId, requests: Vec<BedrockStackRequest> },
+    /// Native Bedrock `ModalFormResponse` (`response_json = None` means the player dismissed the form).
+    BedrockModalFormResponse { conn: ConnId, form_id: u32, response_json: Option<String> },
+    /// Native Bedrock `RequestChunkRadius` from the client.
+    BedrockChunkRadius { conn: ConnId, radius: i32 },
+    /// Native Bedrock `SubChunkRequest` (`0xAF`) from the client.
+    BedrockSubChunkRequest {
+        conn: ConnId,
+        dimension: i32,
+        base_pos: [i32; 3],
+        offsets: Vec<[i8; 3]>,
+    },
+    /// Native Bedrock hotbar `Q` / `Ctrl+Q` drop (`InventoryTransaction::Normal`).
+    BedrockHotbarDrop {
+        conn: ConnId,
+        event: BedrockHotbarDropEvent,
+    },
+    /// Native Bedrock C2S sign edit (`BlockEntityData` `0x38`).
+    BedrockSignUpdate {
+        conn: ConnId,
+        event: BedrockSignUpdateEvent,
+    },
+    /// Native Bedrock vehicle dismount (`Interact` action `3` `LeaveVehicle`).
+    BedrockLeaveVehicle {
+        conn: ConnId,
+    },
 }
 
 /// Messages flowing from the tick thread to a connection's writer task.
 pub enum OutMsg {
     /// A complete framed packet (length prefix included).
     Frame(Bytes),
-    /// Enable AES-128/CFB8 stream encryption on the outbound socket starting
-    /// with the very next message (key = IV = 16-byte shared secret). Queued
-    /// immediately after `KeyResponse` is verified, preserving exact wire order
-    /// behind the plaintext `login::Hello` frame.
-    EnableEncryption([u8; 16]),
+    /// Unframed Java 26.3 play packet `(id, body)` forwarded to a Bedrock
+    /// connection's dedicated Tokio encoder task (skips Java VarInt framing and zlib).
+    JavaPacketForBedrock { id: i32, body: Bytes },
+    /// Native Bedrock outbound event sent directly to a Bedrock connection's encoder task.
+    BedrockNative(BedrockOutboundEvent),
+    /// Enable split-key / split-IV AES-128/CFB8 stream encryption on the
+    /// outbound socket starting with the very next message. Queued immediately
+    /// after `OptionsApplied` is received, preserving exact wire order behind
+    /// the plaintext `login::ApplyOptions` frame.
+    EnableEncryption { key: [u8; 16], iv: [u8; 16] },
     /// Send a disconnect packet with this packet id for the current state,
     /// then close.
     Disconnect { packet_id: i32, reason: Text },
@@ -527,9 +573,54 @@ pub struct ConnHandle {
     pub name: Mutex<Option<String>>,
     /// Framed bytes queued while flushing is deferred (see [`OutBatch`]).
     pub out: OutBatch,
+    /// Wire protocol spoken by this connection (`Java777` or `Bedrock`).
+    pub protocol: ClientProtocol,
 }
 
 impl ConnHandle {
+    /// Construct a Bedrock `ConnHandle` backed by a dedicated Tokio Bedrock encoder task.
+    pub fn new_bedrock(
+        id: ConnId,
+        tx: mpsc::UnboundedSender<OutMsg>,
+        addr: SocketAddr,
+        meta: BedrockSessionMeta,
+    ) -> Self {
+        Self {
+            id,
+            tx: tx.clone(),
+            addr,
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+            protocol: ClientProtocol::Bedrock(meta),
+        }
+    }
+
+    /// True if this connection speaks native Bedrock Edition.
+    #[inline]
+    pub fn is_bedrock(&self) -> bool {
+        self.protocol.is_bedrock()
+    }
+
+    /// Bedrock session metadata if this is a Bedrock connection.
+    #[inline]
+    pub fn bedrock_meta(&self) -> Option<&BedrockSessionMeta> {
+        self.protocol.bedrock_meta()
+    }
+
+    /// Queue a native Bedrock outbound event directly to this connection's Bedrock encoder task.
+    /// No-op for Java connections.
+    #[inline]
+    pub fn send_bedrock(&self, event: BedrockOutboundEvent) {
+        if self.is_bedrock() {
+            self.queue_msg(OutMsg::BedrockNative(event));
+        }
+    }
+
     /// Current compression threshold for `encode_frame`.
     pub fn threshold(&self) -> Option<usize> {
         match self.compression.load(Ordering::Relaxed) {
@@ -975,6 +1066,15 @@ impl NetShared {
     pub fn handle(&self, conn: ConnId) -> Option<Arc<ConnHandle>> {
         self.conns.lock().get(&conn).cloned()
     }
+
+    /// Start the native Bedrock UDP (RakNet + NetherNet WebRTC) & signaling listener
+    /// attached to this `NetShared`. Useful for `main.rs` and `beichen-testkit` (`127.0.0.1:0`).
+    pub async fn start_bedrock_listener(
+        self: &Arc<Self>,
+        cfg: Arc<Config>,
+    ) -> anyhow::Result<bedrock_listener::RunningBedrockListener> {
+        bedrock_listener::start_bedrock_listener(cfg, Arc::clone(self)).await
+    }
 }
 
 /// The cached configuration packets `SynchronizeRegistriesTask` sends after the client answers `SelectKnownPacks`: a
@@ -1173,13 +1273,18 @@ thread_local! {
 pub fn send_framed(conn: &ConnHandle, id: i32, fill: impl FnOnce(&mut Vec<u8>)) {
     // Sequential (not nested) borrows: build the payload first, release the
     // body scratch, then frame. `encode_frame` has its own inner scratch.
-    let threshold = conn.threshold();
     let body_len = SEND_BODY.with(|b| {
         let mut body = b.borrow_mut();
         body.clear();
         fill(&mut body);
         body.len()
     });
+    if conn.is_bedrock() {
+        let body = SEND_BODY.with(|b| Bytes::copy_from_slice(&b.borrow()));
+        conn.queue_msg(OutMsg::JavaPacketForBedrock { id, body });
+        return;
+    }
+    let threshold = conn.threshold();
     SEND_OUT.with(|o| {
         let mut out = o.borrow_mut();
         out.clear();
@@ -1232,6 +1337,10 @@ thread_local! {
 /// by `(id, threshold, body pointer, body length)`; it holds the body `Bytes`, so
 /// the allocation cannot be reused for different content while the entry lives.
 pub fn send_shared(conn: &ConnHandle, id: i32, body: Bytes) {
+    if conn.is_bedrock() {
+        conn.queue_msg(OutMsg::JavaPacketForBedrock { id, body });
+        return;
+    }
     let threshold = conn.threshold();
     let frame = SHARED_FRAME.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -1313,7 +1422,7 @@ pub async fn serve(
     let online = if cfg.online_mode {
         let rt = online::OnlineAuthRuntime::init(&cfg).await?;
         tracing::info!(
-            "online-mode=true: RSA-1024 keypair ready (Mojang authentication + AES-128/CFB8 encryption)"
+            "online-mode=true: X25519 + HKDF-SHA256 ready (Mojang authentication + split AES-128/CFB8 encryption)"
         );
         Some(rt)
     } else if matches!(cfg.forwarding, Forwarding::Velocity { .. }) {
@@ -1501,6 +1610,7 @@ async fn run_connection_with_edge(
         uuid: Mutex::new(None),
         name: Mutex::new(None),
         out: OutBatch::new(tx.clone()),
+        protocol: ClientProtocol::Java777,
     });
     shared.conns.lock().insert(id, handle.clone());
     let _ = shared.inbound.send(NetEvent::Connected(id));
@@ -1755,8 +1865,8 @@ async fn writer_task<W>(
         }
         match control_msg {
             None => {}
-            Some(OutMsg::EnableEncryption(secret)) => {
-                enc = Some(beichen_online_auth::new_encryptor(&secret));
+            Some(OutMsg::EnableEncryption { key, iv }) => {
+                enc = Some(beichen_online_auth::new_encryptor_with_iv(&key, &iv));
             }
             Some(OutMsg::Disconnect { packet_id, reason }) => {
                 let mut body = Vec::new();
@@ -1771,7 +1881,8 @@ async fn writer_task<W>(
             }
             Some(OutMsg::Close) => break,
             // `Frame` never reaches here: the drain only parks non-frame messages.
-            Some(OutMsg::Frame(_)) => {}
+            // Bedrock messages are only sent to Bedrock encoder tasks, never Java TCP writers.
+            Some(OutMsg::Frame(_) | OutMsg::JavaPacketForBedrock { .. } | OutMsg::BedrockNative(_)) => {}
         }
     }
     let _ = tokio::time::timeout(WRITE_TIMEOUT, wr.shutdown()).await;
@@ -1913,21 +2024,29 @@ impl Io {
         }
     }
 
-    /// Enable AES-128/CFB8 encryption in both directions starting immediately
-    /// after `KeyResponse`: decrypts any already-buffered pipelined bytes in
-    /// `self.buf` and queues `OutMsg::EnableEncryption` on the writer channel
-    /// before any subsequent outbound frame.
-    fn enable_encryption(&mut self, secret: &[u8; 16]) {
+    /// Enable 26.4 split-key / split-IV AES-128/CFB8 encryption in both
+    /// directions immediately after `OptionsApplied`: decrypts any
+    /// already-buffered pipelined bytes in `self.buf` and queues
+    /// `OutMsg::EnableEncryption` on the writer channel before any subsequent
+    /// outbound frame.
+    fn enable_encryption_split(
+        &mut self,
+        enc_key: [u8; 16],
+        enc_iv: [u8; 16],
+        dec_key: [u8; 16],
+        dec_iv: [u8; 16],
+    ) {
         debug_assert!(
             self.pending.is_empty(),
-            "enable_encryption called with unread decoded frames"
+            "enable_encryption_split called with unread decoded frames"
         );
-        let mut dec = beichen_online_auth::new_decryptor(secret);
+        let mut dec = beichen_online_auth::new_decryptor_with_iv(&dec_key, &dec_iv);
         if !self.buf.is_empty() {
             beichen_online_auth::decrypt_cfb8(&mut dec, &mut self.buf);
         }
         self.decryptor = Some(dec);
-        self.handle.queue_msg(OutMsg::EnableEncryption(*secret));
+        self.handle
+            .queue_msg(OutMsg::EnableEncryption { key: enc_key, iv: enc_iv });
     }
 
     /// This connection's read deadline; [`NetShared::read_timeout`] carries the server's.
@@ -2253,14 +2372,15 @@ async fn run_login_with_online(
             anyhow::anyhow!("online-mode enabled without OnlineAuthRuntime")
         })?;
 
-        let mut verify_token = [0u8; 4];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut verify_token);
+        // 26.4 X25519 + HKDF-SHA256 + explicit ApplyOptions(FLAG_ENCRYPTION) / OptionsApplied
+        let server_kp = beichen_online_auth::X25519Keypair::generate();
+        let salt = rand::RngCore::next_u64(&mut rand::rng()) as i64;
         io.send(
-            login::Hello::ID,
-            &login::Hello {
-                server_id: String::new(),
-                public_key: auth.keypair.public_key_der().to_vec(),
-                challenge: verify_token.to_vec(),
+            login::Key::ID,
+            &login::Key {
+                salt,
+                server_id: "server".to_string(),
+                server_key: server_kp.public_key_spki().to_vec(),
                 should_authenticate: true,
             },
         );
@@ -2278,43 +2398,63 @@ async fn run_login_with_online(
             }
         };
 
-        let (shared_secret, dec_token) = match auth
-            .decrypt_key_response(
-                key_resp.keybytes,
-                key_resp.encrypted_challenge,
-                login_deadline.into(),
-            )
-            .await
-        {
-            Ok(pair) => pair,
+        let sk = match beichen_online_auth::SessionKeys264::derive_server(
+            &server_kp,
+            &key_resp.client_key,
+            &hello.name,
+            mc_data::PROTOCOL_VERSION,
+            salt,
+            true,
+        ) {
+            Ok(sk) => sk,
             Err(reason) => {
                 io.disconnect_login_json(
                     serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
                         .to_string(),
                 );
-                anyhow::bail!("online-mode key exchange failed for {:?} (conn {conn}): {reason}", hello.name);
+                anyhow::bail!("online-mode X25519 key exchange failed for {:?} (conn {conn}): {reason}", hello.name);
             }
         };
-        if !beichen_online_auth::constant_time_eq(&dec_token, &verify_token) {
+        let expected_sig = sk.compute_integrity_digest();
+        if !beichen_online_auth::constant_time_eq(&expected_sig, &key_resp.signature) {
             io.disconnect_login_json(
                 serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
                     .to_string(),
             );
-            anyhow::bail!("online-mode verify token mismatch for {:?} (conn {conn})", hello.name);
+            anyhow::bail!("online-mode key integrity signature mismatch for {:?} (conn {conn})", hello.name);
         }
 
-        // The client activates AES-128/CFB8 immediately after sending KeyResponse,
-        // so both directions switch BEFORE `hasJoined` so any subsequent
-        // LoginDisconnect / LoginCompression / LoginFinished is encrypted cleanly.
-        io.enable_encryption(&shared_secret);
+        // Explicitly apply stream encryption before Mojang `hasJoined` so every
+        // subsequent LoginDisconnect / SetupCompression / LoginFinished is encrypted.
+        io.send(
+            login::ApplyOptions::ID,
+            &login::ApplyOptions {
+                options: login::connection_options::FLAG_ENCRYPTION,
+            },
+        );
+        let opt_frame = next_login_frame(io, login_deadline).await?;
+        let opt_id = io.frame_id(&opt_frame)?;
+        match login::ServerboundLogin::decode(opt_id, io.body(&opt_frame))? {
+            login::ServerboundLogin::OptionsApplied(_) => {}
+            other => {
+                io.disconnect_login_json(
+                    serde_json::json!({ "translate": "multiplayer.disconnect.invalid_public_key_signature" })
+                        .to_string(),
+                );
+                anyhow::bail!("expected options_applied during online-mode login, got {other:?}");
+            }
+        }
+        let (iv_s2c, iv_c2s) = sk.generate_iv_pair(&expected_sig);
+        io.enable_encryption_split(sk.stream_a_to_b, iv_s2c, sk.stream_b_to_a, iv_c2s);
 
+        let auth_digest = sk.compute_auth_digest();
         let ip_owned = cfg
             .prevent_proxy_connections
             .then(|| addr.ip().to_canonical().to_string());
         match auth
             .verify_session(
                 &hello.name,
-                &shared_secret,
+                &auth_digest,
                 ip_owned.as_deref(),
                 login_deadline.into(),
             )
@@ -2420,18 +2560,19 @@ async fn run_login_with_online(
         anyhow::bail!("login refused for {:?} (conn {conn})", profile.name);
     }
 
-    // Compression (sent before login_finished like vanilla's
-    // `verifyLoginAndFinishConnectionSetup`).
-    if cfg.compression_threshold >= 0 {
+    // 26.4 explicit connection options: send `setup_compression` (uncompressed),
+    // carry `FLAG_COMPRESSION` inside `login_finished` (still uncompressed), and
+    // activate compression on both directions ONLY AFTER receiving `login_acknowledged`.
+    let options = if cfg.compression_threshold >= 0 {
         let t = cfg.compression_threshold;
         io.send(
-            login::LoginCompression::ID,
-            &login::LoginCompression { compression_threshold: t },
+            login::SetupCompression::ID,
+            &login::SetupCompression { compression_threshold: t },
         );
-        io.decoder.set_threshold(t as usize);
-        // Broadcasts from the tick thread reuse this threshold.
-        handle.compression.store(t, Ordering::Relaxed);
-    }
+        login::connection_options::FLAG_COMPRESSION
+    } else {
+        0
+    };
     io.send(
         login::LoginFinished::ID,
         &login::LoginFinished {
@@ -2440,17 +2581,24 @@ async fn run_login_with_online(
                 name: profile.name.clone(),
                 properties: profile.properties.clone(),
             },
-            // `ServerLoginPacketListenerImpl.finishLoginAndWaitForClient`.
             session_id,
+            options,
         },
     );
 
-    // login_acknowledged → configuration.
+    // login_acknowledged → apply connection options, then enter configuration.
     loop {
         let f = next_login_frame(io, login_deadline).await?;
         let id = io.frame_id(&f)?;
         match login::ServerboundLogin::decode(id, io.body(&f))? {
-            login::ServerboundLogin::LoginAcknowledged(_) => return Ok(profile),
+            login::ServerboundLogin::LoginAcknowledged(_) => {
+                if cfg.compression_threshold >= 0 {
+                    let t = cfg.compression_threshold;
+                    io.decoder.set_threshold(t as usize);
+                    handle.compression.store(t, Ordering::Relaxed);
+                }
+                return Ok(profile);
+            }
             other => {
                 tracing::debug!("login: ignoring {other:?} awaiting acknowledgement");
             }
@@ -2840,7 +2988,7 @@ async fn run_configuration(
     };
     shared
         .inbound
-        .send(NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels })
+        .send(NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: ClientProtocol::Java777 })
         .map_err(|_| anyhow::anyhow!("tick thread gone"))?;
 
     // Phase 4: play state — forward every packet to the tick thread.
@@ -2899,6 +3047,7 @@ mod shared_frame_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         };
         (handle, rx)
     }
@@ -3098,6 +3247,7 @@ mod flush_scope_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         };
         (handle, rx)
     }
@@ -3107,25 +3257,24 @@ mod flush_scope_tests {
 mod protocol_gate_tests {
     use super::*;
 
-    /// The reason a non-777 client gets: the same JSON shape the oracle sent
-    /// for a mismatched handshake, with the version string 26.3 (it comes from
-    /// `mc_data::GAME_VERSION`, i.e. `meta.json`, not from a literal here).
+    /// The reason a non-matching client gets: the same JSON shape the oracle sent
+    /// for a mismatched handshake, with `mc_data::GAME_VERSION` (from `meta.json`).
     #[test]
     fn incompatible_reason_matches_the_oracle_frame() {
+        let gv = mc_data::GAME_VERSION;
         assert_eq!(
             incompatible_client_reason(776),
-            r#"{"translate":"multiplayer.disconnect.incompatible","with":["26.3"]}"#
+            format!(r#"{{"translate":"multiplayer.disconnect.incompatible","with":["{gv}"]}}"#)
         );
         // Newer clients take the same key: vanilla only splits on `< 754`.
         assert_eq!(
-            incompatible_client_reason(778),
-            r#"{"translate":"multiplayer.disconnect.incompatible","with":["26.3"]}"#
+            incompatible_client_reason(779),
+            format!(r#"{{"translate":"multiplayer.disconnect.incompatible","with":["{gv}"]}}"#)
         );
-        // Anything older than the 1.20.5 protocol gets the "outdated" key
-        // (`ServerHandshakePacketListenerImpl`).
+        // Anything older than the 1.20.5 protocol gets the "outdated" key.
         assert_eq!(
             incompatible_client_reason(753),
-            r#"{"translate":"multiplayer.disconnect.outdated_client","with":["26.3"]}"#
+            format!(r#"{{"translate":"multiplayer.disconnect.outdated_client","with":["{gv}"]}}"#)
         );
     }
 
@@ -3133,28 +3282,17 @@ mod protocol_gate_tests {
     /// that declares anything else is refused before any login frame.
     #[test]
     fn the_gate_only_admits_the_current_protocol() {
-        assert_eq!(mc_data::PROTOCOL_VERSION, 777);
-        // The 26.1 (Via default) and 26.1.2 clients that used to be admitted.
-        assert_eq!(incompatible_client_reason(775).contains("incompatible"), true);
-        assert_ne!(mc_data::PROTOCOL_VERSION, 775);
+        assert_eq!(mc_data::PROTOCOL_VERSION, 778);
+        // Older clients that used to be admitted are now rejected.
+        assert_eq!(incompatible_client_reason(777).contains("incompatible"), true);
+        assert_ne!(mc_data::PROTOCOL_VERSION, 777);
     }
 
     /// A refused login encodes exactly one `login_disconnect` whose body is the
-    /// length-prefixed JSON component, then closes — the shape the oracle
-    /// produced for a mismatched handshake (`frame id=0x0`). The id and the
-    /// frame shape are version-independent
-    /// (`ClientboundLoginDisconnectPacket.STREAM_CODEC` is
-    /// `lenientJson(262144)` over `ComponentSerialization.CODEC`, identical in
-    /// 26.2 and 26.3 — `.vanilla-26.3/src/ClientboundLoginDisconnectPacket`);
-    /// only the version string inside the JSON differs. 26.3's own string is
-    /// `26.3` (`SharedConstants.getCurrentVersion().name()`,
-    /// `ServerHandshakePacketListenerImpl`), so the body is
-    /// `0x00` + VarInt(67) (the JSON's byte length) + the 67-byte JSON; the
-    /// oracle answered `00 43 <json>` for the same refusal.
+    /// length-prefixed JSON component, then closes.
     #[test]
     fn refusal_is_one_login_disconnect_frame_with_the_oracle_bytes() {
-        // A protocol that is neither ours (777) nor below 754: the
-        // "incompatible" key (`ServerHandshakePacketListenerImpl`).
+        let gv = mc_data::GAME_VERSION;
         let json = incompatible_client_reason(776);
         let mut body = Vec::new();
         VarInt(mc_data::packets::login::clientbound::LOGIN_DISCONNECT).encode(&mut body);
@@ -3162,12 +3300,10 @@ mod protocol_gate_tests {
         let mut want = vec![0x00, json.len() as u8];
         want.extend_from_slice(json.as_bytes());
         assert_eq!(body, want);
-        // Both halves of the oracle shape, spelled out: the packet id is 0 and
-        // the JSON is the 26.3 incompatibility text.
         assert_eq!(body[0], 0x00, "login_disconnect id");
         assert_eq!(
             &body[2..],
-            br#"{"translate":"multiplayer.disconnect.incompatible","with":["26.3"]}"#
+            format!(r#"{{"translate":"multiplayer.disconnect.incompatible","with":["{gv}"]}}"#).as_bytes()
         );
     }
 }
@@ -3235,6 +3371,7 @@ mod slice_path_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         };
         (handle, rx)
     }
@@ -3431,6 +3568,7 @@ mod writer_settle_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         }
     }
 
@@ -3767,6 +3905,7 @@ mod writer_burst_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         }
     }
 
@@ -4315,6 +4454,7 @@ mod connection_limit_tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
         }
     }
 
@@ -4683,7 +4823,10 @@ mod connection_limit_tests {
                         }
                     }
                 }
-                OutMsg::EnableEncryption(_) | OutMsg::Close => {}
+                OutMsg::EnableEncryption { .. }
+                | OutMsg::Close
+                | OutMsg::JavaPacketForBedrock { .. }
+                | OutMsg::BedrockNative(_) => {}
             }
         }
         (disconnect, resource_pack_push)
@@ -4718,7 +4861,9 @@ mod connection_limit_tests {
                 OutMsg::Disconnect { .. } => {
                     panic!("configuration disconnected while awaiting packet {wanted}")
                 }
-                OutMsg::EnableEncryption(_) => {}
+                OutMsg::EnableEncryption { .. }
+                | OutMsg::JavaPacketForBedrock { .. }
+                | OutMsg::BedrockNative(_) => {}
                 OutMsg::Close => panic!("configuration closed while awaiting packet {wanted}"),
             }
         }
@@ -4997,7 +5142,9 @@ mod connection_limit_tests {
         loop {
             match out.try_recv() {
                 Ok(OutMsg::Frame(frame)) => frames.push(frame),
-                Ok(OutMsg::EnableEncryption(_)) => {}
+                Ok(OutMsg::EnableEncryption { .. })
+                | Ok(OutMsg::JavaPacketForBedrock { .. })
+                | Ok(OutMsg::BedrockNative(_)) => {}
                 Ok(OutMsg::Close) => return frames,
                 Ok(OutMsg::Disconnect { .. }) => panic!("unexpected disconnect packet before Close"),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => panic!("terminal Close was not queued"),
@@ -5294,15 +5441,14 @@ mod connection_limit_tests {
 #[cfg(test)]
 mod online_mode_tests {
     use super::*;
-    use rsa::pkcs8::DecodePublicKey;
-    use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+    use beichen_online_auth::{SessionKeys264, StreamCipher, X25519Keypair};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct EncryptedTestClient {
         stream: TcpStream,
         decoder: FrameDecoder,
         buf: BytesMut,
-        cipher: Option<beichen_online_auth::StreamCipher>,
+        cipher: Option<StreamCipher>,
         threshold: Option<usize>,
     }
 
@@ -5333,8 +5479,9 @@ mod online_mode_tests {
             self.stream.write_all(&wire).await.unwrap();
         }
 
-        fn enable_encryption(&mut self, secret: &[u8; 16]) {
-            let mut cipher = beichen_online_auth::StreamCipher::new(secret);
+        fn enable_encryption_264(&mut self, sk: &SessionKeys264, integ: &[u8; 32]) {
+            let (enc, dec) = sk.build_client_parts(integ);
+            let mut cipher = StreamCipher::from_parts(enc, dec);
             if !self.buf.is_empty() {
                 cipher.decrypt(&mut self.buf);
             }
@@ -5370,6 +5517,49 @@ mod online_mode_tests {
                     c.decrypt(&mut self.buf[before..before + n]);
                 }
             }
+        }
+
+        /// Complete 26.4 X25519 key exchange + `ApplyOptions(FLAG_ENCRYPTION)` / `OptionsApplied`
+        /// and return `(sk, integ, expected_auth_digest)`.
+        async fn complete_x25519_encryption(&mut self, username: &str) -> (SessionKeys264, [u8; 32], String) {
+            let (id, body) = self.next_packet().await;
+            assert_eq!(id, login::Key::ID);
+            let key = login::Key::decode(&mut &body[..]).unwrap();
+            assert_eq!(key.server_id, "server");
+            assert!(key.should_authenticate);
+            assert_eq!(key.server_key.len(), 44);
+
+            let client_kp = X25519Keypair::generate();
+            let sk = SessionKeys264::derive_client(
+                &client_kp,
+                &key.server_key,
+                username,
+                mc_data::PROTOCOL_VERSION,
+                key.salt,
+                key.should_authenticate,
+            )
+            .unwrap();
+            let integ = sk.compute_integrity_digest();
+            let auth_digest = sk.compute_auth_digest();
+
+            self.send_packet(
+                login::KeyResponse::ID,
+                &login::KeyResponse {
+                    client_key: client_kp.public_key_spki().to_vec(),
+                    signature: integ.to_vec(),
+                },
+            )
+            .await;
+
+            let (opt_id, opt_body) = self.next_packet().await;
+            assert_eq!(opt_id, login::ApplyOptions::ID);
+            let apply = login::ApplyOptions::decode(&mut &opt_body[..]).unwrap();
+            assert_eq!(apply.options, login::connection_options::FLAG_ENCRYPTION);
+
+            self.send_packet(login::OptionsApplied::ID, &login::OptionsApplied)
+                .await;
+            self.enable_encryption_264(&sk, &integ);
+            (sk, integ, auth_digest)
         }
     }
 
@@ -5462,48 +5652,19 @@ mod online_mode_tests {
             )
             .await;
 
-        // 1. Expect plaintext login::Hello (EncryptionRequest)
+        // 1-2. Complete 26.4 X25519 key exchange + ApplyOptions(FLAG_ENCRYPTION) / OptionsApplied
+        let (_sk, _integ, expected_hash) = client.complete_x25519_encryption("StandAloneHero").await;
+
+        // 3. Receive encrypted, uncompressed SetupCompression + encrypted, uncompressed LoginFinished
         let (id, body) = client.next_packet().await;
-        assert_eq!(id, login::Hello::ID);
-        let hello = login::Hello::decode(&mut &body[..]).unwrap();
-        assert_eq!(hello.server_id, "");
-        assert!(hello.should_authenticate);
-        assert_eq!(hello.challenge.len(), 4);
-
-        // 2. Encrypt 16-byte shared secret and challenge with server's RSA-1024 key
-        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
-        let shared_secret = [0x5Au8; 16];
-        let expected_hash =
-            beichen_online_auth::minecraft_server_hash("", &shared_secret, &hello.public_key);
-        let mut rng = rsa::rand_core::OsRng;
-        let keybytes = pub_key
-            .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
-            .unwrap();
-        let encrypted_challenge = pub_key
-            .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
-            .unwrap();
-
-        client
-            .send_packet(
-                login::KeyResponse::ID,
-                &login::KeyResponse {
-                    keybytes,
-                    encrypted_challenge,
-                },
-            )
-            .await;
-        client.enable_encryption(&shared_secret);
-
-        // 3. Receive encrypted LoginCompression + encrypted LoginFinished
-        let (id, body) = client.next_packet().await;
-        assert_eq!(id, login::LoginCompression::ID);
-        let comp = login::LoginCompression::decode(&mut &body[..]).unwrap();
+        assert_eq!(id, login::SetupCompression::ID);
+        let comp = login::SetupCompression::decode(&mut &body[..]).unwrap();
         assert_eq!(comp.compression_threshold, 256);
-        client.set_compression(Some(256));
 
         let (id, body) = client.next_packet().await;
         assert_eq!(id, login::LoginFinished::ID);
         let finished = login::LoginFinished::decode(&mut &body[..]).unwrap();
+        assert_eq!(finished.options, login::connection_options::FLAG_COMPRESSION);
         assert_eq!(finished.profile.uuid, mojang_uuid);
         assert_eq!(finished.profile.name, "StandAloneHero");
         assert_eq!(finished.profile.properties.len(), 1);
@@ -5514,17 +5675,18 @@ mod online_mode_tests {
             Some("dGVzdC1zaWduYXR1cmU=")
         );
 
-        // 4. Verify mock Mojang received exact username, serverId, and ip=127.0.0.1
+        // 4. Verify mock Mojang received exact username, Base32-hex serverId, and ip=127.0.0.1
         let http_req = http_task.await.unwrap();
         assert!(http_req.contains("username=StandAloneHero"), "{http_req}");
         assert!(http_req.contains(&format!("serverId={expected_hash}")), "{http_req}");
         assert!(http_req.contains("ip=127.0.0.1"), "{http_req}");
 
-        // 5. Complete LoginAcknowledged over the encrypted stream and verify
-        //    configuration packets arrive decrypted cleanly.
+        // 5. Complete LoginAcknowledged over the encrypted stream (still uncompressed), then
+        //    activate deferred compression and verify configuration packets arrive cleanly.
         client
             .send_packet(login::LoginAcknowledged::ID, &login::LoginAcknowledged)
             .await;
+        client.set_compression(Some(256));
         let (id1, _) = client.next_packet().await;
         let (id2, _) = client.next_packet().await;
         let (id3, _) = client.next_packet().await;
@@ -5598,27 +5760,38 @@ mod online_mode_tests {
             .await;
 
         let (id, body) = client.next_packet().await;
-        assert_eq!(id, login::Hello::ID);
-        let hello = login::Hello::decode(&mut &body[..]).unwrap();
-        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
-        let shared_secret = [0x99u8; 16];
-        let mut rng = rsa::rand_core::OsRng;
-        let key_frame = client.encode_packet(
-            login::KeyResponse::ID,
-            &login::KeyResponse {
-                keybytes: pub_key
-                    .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
-                    .unwrap(),
-                encrypted_challenge: pub_key
-                    .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
-                    .unwrap(),
-            },
-        );
-        // Pipeline encrypted LoginAcknowledged in the exact same TCP write right after plaintext KeyResponse!
-        client.enable_encryption(&shared_secret);
+        assert_eq!(id, login::Key::ID);
+        let key = login::Key::decode(&mut &body[..]).unwrap();
+        let client_kp = X25519Keypair::generate();
+        let sk = SessionKeys264::derive_client(
+            &client_kp,
+            &key.server_key,
+            "PipelinedUser",
+            mc_data::PROTOCOL_VERSION,
+            key.salt,
+            key.should_authenticate,
+        )
+        .unwrap();
+        let integ = sk.compute_integrity_digest();
+        client
+            .send_packet(
+                login::KeyResponse::ID,
+                &login::KeyResponse {
+                    client_key: client_kp.public_key_spki().to_vec(),
+                    signature: integ.to_vec(),
+                },
+            )
+            .await;
+
+        let (opt_id, _) = client.next_packet().await;
+        assert_eq!(opt_id, login::ApplyOptions::ID);
+
+        // Pipeline encrypted LoginAcknowledged in the exact same TCP write right after plaintext OptionsApplied!
+        let applied_frame = client.encode_packet(login::OptionsApplied::ID, &login::OptionsApplied);
+        client.enable_encryption_264(&sk, &integ);
         let mut ack_frame = client.encode_packet(login::LoginAcknowledged::ID, &login::LoginAcknowledged);
         client.cipher.as_mut().unwrap().encrypt(&mut ack_frame);
-        let mut combined = key_frame;
+        let mut combined = applied_frame;
         combined.extend_from_slice(&ack_frame);
         client.stream.write_all(&combined).await.unwrap();
 
@@ -5639,7 +5812,7 @@ mod online_mode_tests {
 
     #[tokio::test]
     async fn online_mode_bad_verify_token_and_malformed_ciphertext_disconnect_cleanly() {
-        for case in ["wrong_token", "bad_ciphertext", "wrong_secret_len"] {
+        for case in ["wrong_signature", "bad_spki_header", "low_order_key"] {
             let (addr, shared, server_task) =
                 start_online_server("http://127.0.0.1:1/unused".into(), false, 256, None).await;
             let mut client = EncryptedTestClient::new(TcpStream::connect(addr).await.unwrap());
@@ -5665,31 +5838,27 @@ mod online_mode_tests {
                 .await;
 
             let (id, body) = client.next_packet().await;
-            assert_eq!(id, login::Hello::ID);
-            let hello = login::Hello::decode(&mut &body[..]).unwrap();
-            let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
-            let mut rng = rsa::rand_core::OsRng;
+            assert_eq!(id, login::Key::ID);
+            let _key = login::Key::decode(&mut &body[..]).unwrap();
+            let client_kp = X25519Keypair::generate();
 
             let key_resp = match case {
-                "wrong_token" => login::KeyResponse {
-                    keybytes: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x11u8; 16])
-                        .unwrap(),
-                    encrypted_challenge: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x00, 0x00, 0x00, 0x00])
-                        .unwrap(),
+                "wrong_signature" => login::KeyResponse {
+                    client_key: client_kp.public_key_spki().to_vec(),
+                    signature: vec![0x00u8; 32],
                 },
-                "wrong_secret_len" => login::KeyResponse {
-                    keybytes: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &[0x11u8; 8])
-                        .unwrap(),
-                    encrypted_challenge: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
-                        .unwrap(),
-                },
+                "low_order_key" => {
+                    let mut zero_spki = Vec::with_capacity(44);
+                    zero_spki.extend_from_slice(&beichen_online_auth::X25519_SPKI_PREFIX);
+                    zero_spki.extend_from_slice(&[0u8; 32]);
+                    login::KeyResponse {
+                        client_key: zero_spki,
+                        signature: vec![0x11u8; 32],
+                    }
+                }
                 _ => login::KeyResponse {
-                    keybytes: vec![0xFFu8; 128],
-                    encrypted_challenge: vec![0xEEu8; 128],
+                    client_key: vec![0xFFu8; 44],
+                    signature: vec![0xEEu8; 32],
                 },
             };
             client.send_packet(login::KeyResponse::ID, &key_resp).await;
@@ -5747,28 +5916,7 @@ mod online_mode_tests {
                 )
                 .await;
 
-            let (id, body) = client.next_packet().await;
-            assert_eq!(id, login::Hello::ID);
-            let hello = login::Hello::decode(&mut &body[..]).unwrap();
-            let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
-            let shared_secret = [0x33u8; 16];
-            let mut rng = rsa::rand_core::OsRng;
-            client
-                .send_packet(
-                    login::KeyResponse::ID,
-                    &login::KeyResponse {
-                        keybytes: pub_key
-                            .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
-                            .unwrap(),
-                        encrypted_challenge: pub_key
-                            .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
-                            .unwrap(),
-                    },
-                )
-                .await;
-            // Client enables encryption right after KeyResponse; the server's
-            // LoginDisconnect MUST arrive encrypted!
-            client.enable_encryption(&shared_secret);
+            let _ = client.complete_x25519_encryption("Unverified").await;
 
             let (did, dbody) = client.next_packet().await;
             assert_eq!(did, login::LoginDisconnect::ID);
@@ -5816,25 +5964,7 @@ mod online_mode_tests {
             )
             .await;
 
-        let (_, body) = client.next_packet().await;
-        let hello = login::Hello::decode(&mut &body[..]).unwrap();
-        let pub_key = RsaPublicKey::from_public_key_der(&hello.public_key).unwrap();
-        let shared_secret = [0x77u8; 16];
-        let mut rng = rsa::rand_core::OsRng;
-        client
-            .send_packet(
-                login::KeyResponse::ID,
-                &login::KeyResponse {
-                    keybytes: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
-                        .unwrap(),
-                    encrypted_challenge: pub_key
-                        .encrypt(&mut rng, Pkcs1v15Encrypt, &hello.challenge)
-                        .unwrap(),
-                },
-            )
-            .await;
-        client.enable_encryption(&shared_secret);
+        let _ = client.complete_x25519_encryption("BannedHero").await;
 
         let (did, dbody) = client.next_packet().await;
         assert_eq!(did, login::LoginDisconnect::ID);
@@ -5963,6 +6093,7 @@ mod writer_bench {
                     uuid: Mutex::new(None),
                     name: Mutex::new(None),
                     out: OutBatch::new(tx),
+                    protocol: ClientProtocol::Java777,
                 });
                 let counting = CountingTcp { inner: wr, calls: calls.clone() };
                 writers.push(if vectored {
@@ -6067,6 +6198,7 @@ mod writer_bench {
                     uuid: Mutex::new(None),
                     name: Mutex::new(None),
                     out: OutBatch::new(tx.clone()),
+                    protocol: ClientProtocol::Java777,
                 })
             })
             .collect();
@@ -6101,5 +6233,102 @@ mod writer_bench {
             assert!(sink > 0);
         }
         println!("best ns per deferred push (incl. flush point amortised): {best:.2}");
+    }
+}
+
+#[cfg(test)]
+mod bedrock_dual_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn bedrock_config_defaults_and_existing_server_toml_compatible() {
+        let cfg: Config = toml::from_str("").expect("empty server.toml parses");
+        assert!(!cfg.bedrock.enabled);
+        assert_eq!(cfg.bedrock.bind, "0.0.0.0:19132");
+        assert_eq!(cfg.bedrock.transport, "both");
+        assert_eq!(cfg.bedrock.auth_type, "online");
+        assert_eq!(cfg.bedrock.username_prefix, "B_");
+        assert_eq!(cfg.bedrock.replace_spaces, "_");
+        assert_eq!(cfg.bedrock.view_distance, 8);
+        assert!(cfg.bedrock.show_coordinates);
+        assert!(!cfg.bedrock.skins_mineskin);
+        assert!(!cfg.bedrock.signaling.enabled);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn bedrock_config_validation_rejects_bad_values_when_enabled() {
+        let mut cfg = Config::default();
+        cfg.bedrock.enabled = true;
+        assert!(cfg.validate().is_ok());
+
+        cfg.bedrock.transport = "quic".into();
+        assert!(cfg.validate().is_err());
+        cfg.bedrock.transport = "raknet".into();
+        assert!(cfg.validate().is_ok());
+
+        cfg.bedrock.auth_type = "invalid".into();
+        assert!(cfg.validate().is_err());
+        cfg.bedrock.auth_type = "offline".into();
+        assert!(cfg.validate().is_ok());
+
+        cfg.bedrock.view_distance = 1;
+        assert!(cfg.validate().is_err());
+        cfg.bedrock.view_distance = 12;
+        assert!(cfg.validate().is_ok());
+
+        cfg.bedrock.bind = "not-an-addr".into();
+        assert!(cfg.validate().is_err());
+        cfg.bedrock.bind = "127.0.0.1:19132".into();
+        assert!(cfg.validate().is_ok());
+
+        cfg.bedrock.signaling.enabled = true;
+        cfg.bedrock.signaling.url = Some("ftp://bad".into());
+        assert!(cfg.validate().is_err());
+        cfg.bedrock.signaling.url = Some("wss://signal.beichen.uhce.top".into());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn bedrock_conn_handle_routes_outbound_without_java_framing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let meta = BedrockSessionMeta {
+            xuid: "2535412345678901".into(),
+            device_os: 7,
+            input_mode: 1,
+            bedrock_protocol: 944,
+            skin_id: "skin-1".into(),
+        };
+        let handle = ConnHandle::new_bedrock(42, tx, "127.0.0.1:19132".parse().unwrap(), meta.clone());
+        assert!(handle.is_bedrock());
+        assert_eq!(handle.bedrock_meta(), Some(&meta));
+
+        send_framed(&handle, 0x1A, |buf| buf.extend_from_slice(&[1, 2, 3, 4]));
+        match rx.try_recv() {
+            Ok(OutMsg::JavaPacketForBedrock { id, body }) => {
+                assert_eq!(id, 0x1A);
+                assert_eq!(&body[..], &[1, 2, 3, 4]);
+            }
+            _ => panic!("expected JavaPacketForBedrock from send_framed"),
+        }
+
+        send_shared(&handle, 0x2B, Bytes::from_static(b"hello"));
+        match rx.try_recv() {
+            Ok(OutMsg::JavaPacketForBedrock { id, body }) => {
+                assert_eq!(id, 0x2B);
+                assert_eq!(&body[..], b"hello");
+            }
+            _ => panic!("expected JavaPacketForBedrock from send_shared"),
+        }
+
+        handle.send_bedrock(BedrockOutboundEvent::ActionBar {
+            text: "Warning".into(),
+        });
+        match rx.try_recv() {
+            Ok(OutMsg::BedrockNative(BedrockOutboundEvent::ActionBar { text })) => {
+                assert_eq!(text, "Warning");
+            }
+            _ => panic!("expected BedrockNative(ActionBar)"),
+        }
     }
 }

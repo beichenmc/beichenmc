@@ -1,6 +1,6 @@
 # `beichenmc-proxy` + `beichen-via` + `beichen-geyser`
 
-High-performance standalone **Rust Velocity-compatible Minecraft proxy** with native **Bedrock Edition** support (`crates/beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet, ES384 JWT auth, Floodgate XUIDs, live block/item/entity translation), a built-in bidirectional **Java 1.20 – 26.3 (`protocols 763..=777`)** translator (`crates/beichen-via`), 3-in-1 **FastLogin + LimboAuth + AuthMe** (`crates/beichen-auth`), **AdvancedBan / LibertyBans** moderation (`crates/beichen-bans`), **Zero-Kick Reconnect Limbo**, **SkinsRestorer** (with instant in-game `/skin` refresh), **LuckPerms** (MySQL + join sync + Redis Pub/Sub), **Anti-Bot firewall**, **full Brigadier PlHide**, **interactive stdin console**, **BungeeCord plugin messaging**, **Prometheus `/metrics`**, and **Linux kernel `TCP_INFO` telemetry forwarding** (`beichen:tcp_info`).
+High-performance standalone **Rust Velocity-compatible Minecraft proxy** with native **Bedrock Edition `1.26.66` (protocol `2225`)** support (`crates/beichen-geyser` powered by shared `crates/beichen-bedrock`: pure-Rust WebRTC/NetherNet + RakNet v11, Minecraft Services OIDC `RS256` JWKS + legacy ES384 P-384 auth, ECDH P-384 AES-256-CTR + SHA-256 MAC encryption, Floodgate XUIDs, live block/item/entity translation), a built-in bidirectional **Java 1.20 – 26.3 (`protocols 763..=777`)** translator (`crates/beichen-via`), 3-in-1 **FastLogin + LimboAuth + AuthMe** (`crates/beichen-auth`), **AdvancedBan / LibertyBans** moderation (`crates/beichen-bans`), **Zero-Kick Reconnect Limbo**, **SkinsRestorer** (with instant in-game `/skin` refresh), **LuckPerms** (MySQL + join sync + Redis Pub/Sub), **Anti-Bot firewall**, **full Brigadier PlHide**, **interactive stdin console**, **BungeeCord plugin messaging**, **Prometheus `/metrics`**, and **Linux kernel `TCP_INFO` telemetry forwarding** (`beichen:tcp_info`).
 
 Replaces the entire Java edge stack (**Velocity + ViaVersion + ViaBackwards + Geyser + Floodgate + LimboAPI + LimboAuth/VeloAuth + FastLogin + AuthMe + AdvancedBan + SkinsRestorer + LuckPerms-Velocity + Sonar + PlHide**) with a single native binary running in **~21 MiB idle RSS / ~65 MiB steady RSS at 50 mixed-version players**.
 
@@ -29,6 +29,17 @@ All 15 Minecraft protocol versions from **1.20 through 26.3** are supported bidi
 | `26.3` | `777` | Zero-copy passthrough | ViaVersion (`763 -> 777`) |
 
 Runtime Minecraft 26.3 tables are extracted locally into `./vanilla-data/` via `./beichenmc-proxy --extract --accept-eula` (`--data-dir` / `BEICHEN_DATA_DIR`), and `beichen-via` loads `via/mappings.bin.zlib` at runtime. No GPL ViaVersion/ViaBackwards source code is used.
+
+---
+
+## Native Bedrock Crossplay (`beichen-bedrock` + `beichen-geyser`)
+
+Bedrock Edition clients connect natively to `beichenmc-proxy` (via `[geyser]`) or directly to standalone `beichenmc` (via `[bedrock]`), sharing the same **`crates/beichen-bedrock`** protocol, transport, cryptography, and mapping core:
+
+- **Target Version & Protocol**: Bedrock Edition **`1.26.66`** (**protocol `2225`**, with legacy `944` fallback).
+- **Transports**: Pure-Rust **NetherNet WebRTC** (ICE/DTLS/SCTP + built-in HTTP/WS signaling on `[geyser.signaling]`) and **RakNet v11 UDP** multiplexed on a single port (`transport = "both"`).
+- **Authentication & Encryption**: Minecraft Services **OIDC (`RS256` JWKS)** + legacy Mojang ES384 P-384 Xbox Live JWT verification, Floodgate XUID UUID derivation, and **ECDH P-384 + AES-256-CTR + truncated SHA-256 MAC** session encryption (`ServerToClientHandshake` / `ClientToServerHandshake`).
+- **EULA-Gated Runtime Mappings**: Generate `./vanilla-data/bedrock/mappings.bin.zlib` locally via `beichenmc --extract-bedrock --accept-eula` (or `cargo xtask extract-bedrock --accept-eula`) for full Java 26.3 -> Bedrock `1.26.66` FNV-1a block states, items, entities, biomes, sounds, particles, and effects.
 
 ---
 

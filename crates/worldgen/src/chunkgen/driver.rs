@@ -1074,6 +1074,14 @@ impl GenDriver {
         self.run_pass_ordered(center)
     }
 
+    /// Runs the decoration pass of `center` alone without widening the CARVERS ensure beyond
+    /// `decorate_pass`'s own `±1` requirement. Used by `beichen-pregen`'s phase-wave scheduler
+    /// (which already ensured `fresh ⊕ 2` at `CARVERS`, matching `decorate_neighbourhood` with
+    /// zero extra halo chunks).
+    pub fn decorate_pass_only(&mut self, center: ChunkPos) -> Result<(), String> {
+        self.run_pass_ordered(center)
+    }
+
     /// Claim-or-wait for the decoration pass of `center`. In
     /// [`DecoOrder::PhaseOrdered`] mode it additionally runs first every
     /// conflicting pass of smaller [`deco_phase`]; claim-or-wait alone is the
@@ -1166,7 +1174,7 @@ impl GenDriver {
         // above runs before this lock and holds no entry, so it cannot join a cycle.
         let footprint = self.cache.footprint(center);
         let waited = std::time::Instant::now();
-        let _footprint = crate::chunkgen::cache::lock_footprint(&footprint);
+        let _footprint = crate::chunkgen::cache::lock_footprint_for(center, &footprint);
         self.cache
             .stats
             .footprint_wait_ns
@@ -1289,7 +1297,7 @@ impl Drop for DecoClaimGuard {
 }
 
 /// Phase modulus of the decoration passes (see `GenDriver::run_pass_ordered`).
-const DECO_PHASE_MODULUS: i32 = 4;
+pub const DECO_PHASE_MODULUS: i32 = 4;
 /// Passes whose centres are at most this many chunks apart on both axes
 /// conflict. A pass's block writes stay in its 3×3 (`WorldGenRegion.
 /// ensureCanWrite`, `WorldGenRegion`; structure pieces are
@@ -1313,7 +1321,7 @@ pub const PHASE_ORDERED_CACHE_MARGIN: i32 = 1
 
 /// Phase of a decoration pass. Centres of equal phase differ by at least
 /// `DECO_PHASE_MODULUS` on one axis, so their passes never share a chunk.
-fn deco_phase(center: ChunkPos) -> i32 {
+pub fn deco_phase(center: ChunkPos) -> i32 {
     center.x.rem_euclid(DECO_PHASE_MODULUS) * DECO_PHASE_MODULUS
         + center.z.rem_euclid(DECO_PHASE_MODULUS)
 }

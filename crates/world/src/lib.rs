@@ -5,6 +5,7 @@
 //! module cites the vanilla classes it mirrors.
 
 pub mod anvil;
+pub mod bedrock_packet;
 pub mod bits;
 pub mod block_entity_update;
 pub mod chunk;
@@ -20,6 +21,22 @@ pub mod schematic;
 pub mod section;
 
 pub use anvil::{AnvilError, ChunkStore, ReadScratch, RegionCache, RegionFile};
+pub use bedrock_packet::{
+    BLOCK_UPDATE_NEIGHBOURS, BLOCK_UPDATE_NETWORK, BLOCK_UPDATE_NO_GRAPHICS, BLOCK_UPDATE_PRIORITY,
+    BedrockBlockChange, BedrockSubChunkEntry, BedrockSubChunkRequest, BedrockWorldMapper,
+    EncodedBedrockChunkPayload, HEIGHT_MAP_ALL_COPIED, HEIGHT_MAP_HAS_DATA, HEIGHT_MAP_NONE,
+    HEIGHT_MAP_TOO_HIGH, HEIGHT_MAP_TOO_LOW, PKT_BEDROCK_BLOCK_ENTITY_DATA,
+    PKT_BEDROCK_LEVEL_CHUNK, PKT_BEDROCK_SUB_CHUNK, PKT_BEDROCK_SUB_CHUNK_REQUEST,
+    PKT_BEDROCK_UPDATE_BLOCK, PKT_BEDROCK_UPDATE_SUB_CHUNK_BLOCKS, SUB_CHUNK_RESULT_CHUNK_NOT_FOUND,
+    SUB_CHUNK_RESULT_INDEX_OUT_OF_BOUNDS, SUB_CHUNK_RESULT_INVALID_DIMENSION,
+    SUB_CHUNK_RESULT_PLAYER_NOT_FOUND, SUB_CHUNK_RESULT_SUCCESS, SUB_CHUNK_RESULT_SUCCESS_ALL_AIR,
+    SUB_CHUNK_RESULT_UNDEFINED, SectionBlockObfuscator, convert_java_block_entity_to_bedrock,
+    decode_bedrock_subchunk_request, encode_bedrock_block_entity_data, encode_bedrock_chunk_payload,
+    encode_bedrock_level_chunk_body, encode_bedrock_level_chunk_subchunk_mode,
+    encode_bedrock_subchunk_entry, encode_bedrock_subchunk_packet_body,
+    encode_bedrock_update_block, encode_bedrock_update_block_pair,
+    encode_bedrock_update_subchunk_blocks, frame_bedrock_chunk_packet,
+};
 pub use chunk::{Chunk, LIGHT_SECTIONS, MIN_LIGHT_SECTION, MIN_SECTION, MIN_Y, SECTIONS, WORLD_HEIGHT};
 pub use container::{ContainerKind, PackScratch, PalettedContainer};
 pub use heightmap::{Heightmap, HeightmapKind, HEIGHTMAP_KINDS};

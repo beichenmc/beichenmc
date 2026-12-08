@@ -160,7 +160,7 @@ fn legacy_read_enum_packets_reject_out_of_range_ids() {
         VarInt(id).encode(&mut bytes);
         assert!(matches!(SeenAdvancements::decode(&mut bytes.as_slice()), Err(DecodeError::InvalidEnum { .. })));
     }
-    for id in [-1, 9, i32::MAX] {
+    for id in [-1, 10, i32::MAX] {
         let mut bytes = Vec::new();
         VarInt(id).encode(&mut bytes);
         assert!(matches!(PlayerAction::decode(&mut bytes.as_slice()), Err(DecodeError::InvalidEnum { .. })));

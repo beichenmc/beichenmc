@@ -88,30 +88,39 @@ pub fn sync_world_xray_encoders(server: &mut Server) {
     } else {
         None
     };
+    let bedrock_obfuscator: Option<Arc<mc_world::SectionBlockObfuscator>> = if enabled {
+        let table = server.0.services.anticheat.engine.ore_table_arc();
+        Some(Arc::new(move |_sections, _idx, yzx| {
+            beichen_anticheat::xray::obfuscate_yzx_slice(yzx, &table) > 0
+        }))
+    } else {
+        None
+    };
     for lvl in &mut server.0.worlds.levels {
         lvl.world.set_section_encoder(encoder.clone());
+        lvl.world.set_bedrock_obfuscator(bedrock_obfuscator.clone());
     }
 }
 
 /// Register a joining player in the anticheat engine.
 pub fn on_player_join(server: &mut Server, eid: i32) {
-    let Some((pos, on_ground, proto, uuid, name)) = server.0
+    let Some((pos, on_ground, proto, uuid, name, is_native_bedrock)) = server.0
         .players.players
         .get(&eid)
-        .map(|p| (p.pos, p.on_ground, p.handshake.protocol_version, p.identity.uuid, p.identity.name.clone()))
+        .map(|p| (p.pos, p.on_ground, p.handshake.protocol_version, p.identity.uuid, p.identity.name.clone(), p.conn.is_bedrock()))
     else {
         return;
     };
     server.0.services.telemetry.network().upsert_player(uuid, name);
     let pid = PlayerId(eid as u64);
     server.0.services.anticheat.engine.add_player(pid, pos, on_ground);
-    // Seed initial version tier from handshake + Floodgate Bedrock UUID convention
+    // Seed initial version tier from native Bedrock protocol or Floodgate UUID convention
     // (high 64 bits == 0) until signed `beichen:client_meta` arrives from the proxy.
-    let is_floodgate_bedrock = (uuid.as_u128() >> 64) == 0 && uuid != uuid::Uuid::nil();
+    let is_bedrock = is_native_bedrock || ((uuid.as_u128() >> 64) == 0 && uuid != uuid::Uuid::nil());
     let profile = ClientVersionProfile::from_client(
         proto,
         mc_data::PROTOCOL_VERSION,
-        is_floodgate_bedrock,
+        is_bedrock,
     );
     server.0.services.anticheat.engine.set_player_version(pid, profile);
     sync_guest_net_telemetry(server, eid);

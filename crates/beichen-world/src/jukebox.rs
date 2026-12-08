@@ -358,6 +358,7 @@ impl World {
     }
 
     pub fn jukebox_mut(&mut self, pos: BlockPos) -> Option<&mut Jukebox> {
+        self.wake_hoppers_near(pos);
         self.jukeboxes.iter_mut().find(|(p, _)| *p == pos).map(|(_, j)| j)
     }
 

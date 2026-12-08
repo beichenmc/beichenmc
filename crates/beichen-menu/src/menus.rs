@@ -2208,6 +2208,7 @@ pub fn flush_chest(menu: &mut Menu, world: &mut beichen_world::World) {
         let tag = mc_nbt::Tag::List(mc_nbt::List::from_vec(items));
         menu.backing_items[half] = Some(std::sync::Arc::new(Some(tag.clone())));
         be.insert("Items", tag);
+        world.wake_hoppers_near(half_pos);
     }
 }
 

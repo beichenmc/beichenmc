@@ -1,5 +1,5 @@
 //! `beichen-proxy` (`beichenmc-proxy`): Standalone Velocity-compatible Rust Minecraft proxy
-//! with built-in 1.20–26.3 bidirectional protocol translation (`beichen-via`),
+//! with built-in 1.20–26.4 bidirectional protocol translation (`beichen-via`),
 //! 3-in-1 FastLogin/LimboAuth/AuthMe (`beichen-auth`), AdvancedBan (`beichen-bans`),
 //! Skins, LuckPerms (MySQL + Redis), Anti-Bot firewall, BungeeCord messaging,
 //! full Brigadier PlHide, interactive console, and Linux kernel `TCP_INFO` edge telemetry bridge.
@@ -38,11 +38,39 @@ use tokio::sync::watch;
 use crate::config::ProxyConfig;
 use crate::state::ProxyState;
 
-/// Bind the proxy listening socket with optional `SO_REUSEPORT` and Linux `TCP_FASTOPEN`.
+/// Apply optional Linux `SO_BUSY_POLL` to a listening or accepted TCP socket.
+#[cfg(target_os = "linux")]
+fn apply_linux_busy_poll(fd: std::os::fd::RawFd, busy_poll_us: u32) {
+    if busy_poll_us == 0 {
+        return;
+    }
+    let val: libc::c_int = busy_poll_us.min(i32::MAX as u32) as libc::c_int;
+    // SAFETY: valid socket fd and properly sized `c_int` option value.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            err = %std::io::Error::last_os_error(),
+            busy_poll_us,
+            "SO_BUSY_POLL could not be enabled; continuing"
+        );
+    }
+}
+
+/// Bind the proxy listening socket with optional `SO_REUSEPORT`, Linux `TCP_FASTOPEN`,
+/// and optional Linux `SO_BUSY_POLL`.
 fn bind_proxy_listener(
     addr: SocketAddr,
     enable_reuse_port: bool,
     tcp_fast_open: bool,
+    linux_busy_poll_us: u32,
 ) -> Result<TcpListener> {
     let sock = if addr.is_ipv4() {
         TcpSocket::new_v4()?
@@ -63,30 +91,33 @@ fn bind_proxy_listener(
     let _ = enable_reuse_port;
 
     #[cfg(target_os = "linux")]
-    if tcp_fast_open {
+    {
         use std::os::fd::AsRawFd;
-        let qlen: libc::c_int = 256;
-        // SAFETY: valid listening socket fd and properly sized `c_int` option value.
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_FASTOPEN,
-                (&qlen as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            tracing::info!(bind = %addr, qlen, "enabled TCP_FASTOPEN on proxy listener");
-        } else {
-            tracing::warn!(
-                err = %std::io::Error::last_os_error(),
-                "TCP_FASTOPEN could not be enabled; continuing"
-            );
+        if tcp_fast_open {
+            let qlen: libc::c_int = 256;
+            // SAFETY: valid listening socket fd and properly sized `c_int` option value.
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_FASTOPEN,
+                    (&qlen as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                tracing::info!(bind = %addr, qlen, "enabled TCP_FASTOPEN on proxy listener");
+            } else {
+                tracing::warn!(
+                    err = %std::io::Error::last_os_error(),
+                    "TCP_FASTOPEN could not be enabled; continuing"
+                );
+            }
         }
+        apply_linux_busy_poll(sock.as_raw_fd(), linux_busy_poll_us);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = tcp_fast_open;
+    let _ = (tcp_fast_open, linux_busy_poll_us);
 
     sock.bind(addr)?;
     Ok(sock.listen(1024)?)
@@ -98,7 +129,7 @@ pub struct RunningProxy {
     pub state: Arc<ProxyState>,
     pub geyser: Option<beichen_geyser::RunningGeyser>,
     shutdown_tx: watch::Sender<bool>,
-    join_handle: tokio::task::JoinHandle<()>,
+    join_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningProxy {
@@ -108,6 +139,7 @@ impl RunningProxy {
         let bind_addr = cfg.bind_addr()?;
         let reuse_port = cfg.advanced.enable_reuse_port;
         let tcp_fast_open = cfg.advanced.tcp_fast_open;
+        let linux_busy_poll_us = cfg.advanced.linux_busy_poll_us;
         let metrics_bind = cfg.telemetry.metrics_bind.clone();
         let mut geyser_cfg = cfg.geyser.clone();
         let lp_poll_secs = cfg.luckperms.poll_interval_secs.max(5);
@@ -179,13 +211,32 @@ impl RunningProxy {
             tracing::warn!(err = %e, "initial LuckPerms DB sync failed (will retry)");
         }
 
-        let listener = bind_proxy_listener(bind_addr, reuse_port, tcp_fast_open)?;
-        let local_addr = listener.local_addr()?;
+        let primary_listener =
+            bind_proxy_listener(bind_addr, reuse_port, tcp_fast_open, linux_busy_poll_us)?;
+        let local_addr = primary_listener.local_addr()?;
+        #[allow(unused_mut)]
+        let mut listeners = vec![primary_listener];
+        #[cfg(target_os = "linux")]
+        if reuse_port && local_addr.port() != 0 {
+            let acceptor_shards = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(1);
+            for _ in 1..acceptor_shards {
+                match bind_proxy_listener(local_addr, true, tcp_fast_open, linux_busy_poll_us) {
+                    Ok(l) => listeners.push(l),
+                    Err(e) => {
+                        tracing::warn!(err = %e, "extra SO_REUSEPORT listener bind failed; continuing");
+                        break;
+                    }
+                }
+            }
+        }
         let boot_secs = boot_started.elapsed().as_secs_f64();
         // Matches BOTH Pterodactyl BungeeCord/Velocity eggs (`Listening on /...`) AND Vanilla eggs (`Done (...s)!`)
         tracing::info!(
             bind = %local_addr,
-            via_range = "1.20.1 (763) - 26.3 (777)",
+            acceptors = listeners.len(),
+            via_range = "1.20.1 (763) - 26.4 (778)",
             favicon = state.favicon.read().is_some(),
             "Listening on /{local_addr} — Done ({boot_secs:.3}s)! beichenmc-proxy listening"
         );
@@ -194,7 +245,7 @@ impl RunningProxy {
             tokio::spawn(metrics::serve_metrics(mbind, state.clone()));
         }
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         if lp_has_db {
             let st_lp = state.clone();
@@ -256,29 +307,39 @@ impl RunningProxy {
             });
         }
 
-        let st_accept = state.clone();
-        let join_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        tracing::info!("beichenmc-proxy shutting down accept loop");
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, peer)) => {
-                                let st = st_accept.clone();
-                                tokio::spawn(session::handle_client(st, stream, peer));
-                            }
-                            Err(e) => {
-                                tracing::warn!(err = %e, "accept error");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut join_handles = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            let st_accept = state.clone();
+            let mut sd_accept = shutdown_rx.clone();
+            join_handles.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = sd_accept.changed() => {
+                            tracing::info!("beichenmc-proxy shutting down accept loop");
+                            break;
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, peer)) => {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        use std::os::fd::AsRawFd;
+                                        apply_linux_busy_poll(stream.as_raw_fd(), linux_busy_poll_us);
+                                    }
+                                    let st = st_accept.clone();
+                                    tokio::spawn(session::handle_client(st, stream, peer));
+                                }
+                                Err(e) => {
+                                    tracing::warn!(err = %e, "accept error");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            }));
+        }
+        drop(shutdown_rx);
 
         let geyser = if geyser_cfg.enabled {
             if geyser_cfg.java_backend.trim().is_empty() {
@@ -294,7 +355,7 @@ impl RunningProxy {
             state,
             geyser,
             shutdown_tx,
-            join_handle,
+            join_handles,
         })
     }
 
@@ -303,6 +364,8 @@ impl RunningProxy {
             g.shutdown().await;
         }
         let _ = self.shutdown_tx.send(true);
-        let _ = self.join_handle.await;
+        for h in self.join_handles {
+            let _ = h.await;
+        }
     }
 }

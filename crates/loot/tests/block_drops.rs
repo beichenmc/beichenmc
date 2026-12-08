@@ -249,15 +249,14 @@ fn all_vanilla_tables_parse_and_eval() {
     let tables = mc_loot::LootTables::vanilla().expect("vanilla tables");
     // Block + entity (+ the nested gameplay/fishing table the guardians use)
     // tables share one map.
-    // 26.3 ships 1201 block tables (26.2 had 1113; the poplar/sulfur/cinnabar block
-    // families are new).
+    // 26.4 ships 1226 block tables (26.3 had 1201).
     assert_eq!(
         tables.iter().filter(|(n, _)| n.starts_with("minecraft:blocks/")).count(),
-        1201
+        1226
     );
     assert_eq!(
         tables.iter().filter(|(n, _)| n.starts_with("minecraft:entities/")).count(),
-        109
+        110
     );
     let mut rng = StdRng::seed_from_u64(11);
     let ctx = mc_loot::LootContext {

@@ -317,11 +317,10 @@ fn scan_fluid<T>(
 }
 
 fn fluid_kind_of(fluid_type: u16) -> Option<FluidKind> {
-    // `minecraft:fluid` protocol ids: 1 = flowing_water, 2 = water,
-    // 3 = flowing_lava, 4 = lava, 0 = empty.
+    // 26.4 `minecraft:fluid` protocol ids: 0 = empty, 1 = water, 2 = lava.
     match fluid_type {
-        1 | 2 => Some(FluidKind::Water),
-        3 | 4 => Some(FluidKind::Lava),
+        1 => Some(FluidKind::Water),
+        2 => Some(FluidKind::Lava),
         _ => None,
     }
 }

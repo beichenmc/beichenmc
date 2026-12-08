@@ -100,7 +100,7 @@ fn ancient_city_chest_matches_its_two_pool_shape() {
             main.push(s.inner.as_str());
         }
     }
-    assert_eq!(main.len(), 27, "the main pool's 27 item entries");
+    assert_eq!(main.len(), 28, "the main pool's 28 item entries (26.4)");
     assert!(main.contains(&"minecraft:sculk_catalyst"), "city-specific entry");
     assert!(main.contains(&"minecraft:echo_shard"), "city-specific entry");
     assert!(main.contains(&"minecraft:disc_fragment_5"), "city-specific entry");

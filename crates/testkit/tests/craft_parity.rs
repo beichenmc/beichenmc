@@ -201,9 +201,8 @@ fn every_shapeless_recipe_matches_its_own_ingredients() {
 /// a craftable item silently uncraftable.
 #[test]
 fn no_asset_row_is_dropped_by_the_parser() {
-    let json: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../beichen-menu/assets/recipes.json"))
-            .expect("assets/recipes.json");
+    let raw = beichen_menu::read_menu_asset("recipes.json").expect("menu/recipes.json");
+    let json: Vec<serde_json::Value> = serde_json::from_str(&raw).expect("menu/recipes.json");
     let assets: Vec<&str> = json.iter().filter_map(|r| r["_id"].as_str()).collect();
     let live: Vec<&str> = recipes::recipes().iter().map(|r| r.id()).collect();
     let dropped: Vec<&&str> = assets.iter().filter(|id| !live.contains(id)).collect();

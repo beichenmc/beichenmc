@@ -177,6 +177,12 @@ pub struct ChunkSender {
     /// Chunks the player currently sees (post-diff); used for the world
     /// unload bookkeeping.
     pub seen: FxHashSet<ChunkPos>,
+    /// Level id this sender's queued chunks belong to (`LevelId.0`).
+    /// Checked on every chunk batch send so a stale cross-dimension chunk
+    /// can never be transmitted after a level switch.
+    level: u8,
+    /// Monotonic counter incremented on every dimension/level reset.
+    dimension_gen: u64,
     /// Scratch for `collect_next`'s candidate keys, reused across calls.
     candidates: Vec<(i64, i32, i32)>,
     /// Scratch for one batch's `(chunk, body)` pairs, reused across calls so a sending tick allocates nothing.
@@ -197,6 +203,8 @@ impl Default for ChunkSender {
             pending_loads: std::collections::VecDeque::new(),
             view: None,
             seen: FxHashSet::default(),
+            level: 0,
+            dimension_gen: 0,
             candidates: Vec::new(),
             sent: Vec::new(),
         }
@@ -221,17 +229,49 @@ impl ChunkSender {
         self.pending.insert(pack(pos));
     }
 
-    /// Dimension change: the sender's `seen`/`pending` sets are reset with the
-    /// view, and no `ForgetLevelChunk` goes out for the old view. Vanilla's
-    /// `removePlayerImmediately(CHANGED_DIMENSION)` runs `Entity.setRemoved`,
-    /// whose level callback drops the view while `isAlive()` is already false
-    /// (`Entity`, `ChunkMap.removeEntity`), so `dropChunk`
-    /// sends nothing. The respawn packet unloads the chunks client-side, and
-    /// `ServerPlayer.teleport` re-sends the new dimension's view from scratch.
-    pub fn reset_for_dimension_change(&mut self, center: ChunkPos, view_distance: i32) {
+    /// Level id currently bound to this sender (`LevelId.0`).
+    #[inline]
+    pub fn level_id(&self) -> u8 {
+        self.level
+    }
+
+    /// Monotonic generation bumped on every dimension/level change reset.
+    #[inline]
+    pub fn dimension_gen(&self) -> u64 {
+        self.dimension_gen
+    }
+
+    /// Bind this sender's initial level id (on player join).
+    #[inline]
+    pub fn set_level(&mut self, level: u8) {
+        self.level = level;
+    }
+
+    /// Clear every pending/seen chunk and reset batch pacing BEFORE sending
+    /// `ClientboundRespawn` so no old-dimension chunk can leak across the
+    /// dimension boundary or leave stale unacknowledged batch counts behind.
+    pub fn clear_for_dimension_change(&mut self, next_level: u8) {
         self.pending.clear();
         self.pending_loads.clear();
         self.seen.clear();
+        self.view = None;
+        self.unacknowledged_batches = 0;
+        self.batch_quota = 0.0;
+        self.load_quota = 0.0;
+        self.level = next_level;
+        self.dimension_gen = self.dimension_gen.wrapping_add(1);
+    }
+
+    /// Dimension change: the sender's `seen`/`pending` sets and batch pacing are
+    /// reset with the new view, and no `ForgetLevelChunk` goes out for the old view.
+    pub fn reset_for_dimension_change(&mut self, center: ChunkPos, view_distance: i32) {
+        self.clear_for_dimension_change(self.level);
+        self.view = Some(TrackingView { center, view_distance });
+    }
+
+    /// Dimension change binding the new `level` id atomically with the fresh view.
+    pub fn reset_for_level_change(&mut self, level: u8, center: ChunkPos, view_distance: i32) {
+        self.clear_for_dimension_change(level);
         self.view = Some(TrackingView { center, view_distance });
     }
 
@@ -247,6 +287,43 @@ impl ChunkSender {
         if alive {
             conn.send(wp::ForgetLevelChunk::ID, &wp::ForgetLevelChunk { pos });
         }
+    }
+
+    /// Drain up to `max_chunks` nearest-first ready Bedrock chunks from `pending`,
+    /// emitting each via `emit` and marking it `seen`.
+    pub fn drain_bedrock_chunks(
+        &mut self,
+        player_pos: ChunkPos,
+        max_chunks: usize,
+        resolve: &mut dyn FnMut(ChunkPos) -> Probe,
+        emit: &mut dyn FnMut(ChunkPos, bytes::Bytes),
+    ) -> usize {
+        let mut pending: Vec<ChunkPos> = self.pending.iter().copied().map(unpack).collect();
+        pending.sort_by_key(|c| {
+            let dx = c.x - player_pos.x;
+            let dz = c.z - player_pos.z;
+            dx * dx + dz * dz
+        });
+        let mut sent = 0usize;
+        for pos in pending {
+            if sent >= max_chunks {
+                break;
+            }
+            let key = pack(pos);
+            match resolve(pos) {
+                Probe::Send(body) => {
+                    self.pending.remove(&key);
+                    self.seen.insert(pos);
+                    emit(pos, body);
+                    sent += 1;
+                }
+                Probe::Wait => {}
+                Probe::Gone => {
+                    self.pending.remove(&key);
+                }
+            }
+        }
+        sent
     }
 
     /// `isPending` — used by `isChunkTracked` (ChunkMap).
@@ -298,6 +375,24 @@ impl ChunkSender {
     /// not K.
     pub fn send_next_chunks_framed(&mut self, player_pos: ChunkPos, conn: &ConnHandle,
                             resolve: &mut dyn FnMut(ChunkPos) -> Probe) -> usize {
+        self.send_next_chunks_inner(player_pos, conn, resolve, true)
+    }
+
+    /// Level-guarded framed chunk batch send: refuses to transmit if `level`
+    /// does not match the sender's bound [`Self::level_id`], dropping any
+    /// stale pending entries instead of sending wrong-dimension chunks.
+    pub fn send_next_chunks_framed_for_level(
+        &mut self,
+        level: u8,
+        player_pos: ChunkPos,
+        conn: &ConnHandle,
+        resolve: &mut dyn FnMut(ChunkPos) -> Probe,
+    ) -> usize {
+        if self.level != level {
+            self.pending.clear();
+            self.pending_loads.clear();
+            return 0;
+        }
         self.send_next_chunks_inner(player_pos, conn, resolve, true)
     }
 
@@ -453,6 +548,194 @@ impl ChunkSender {
     }
 }
 
+/// Default Bedrock chunks dispatched per server tick (20 ticks/s -> up to 160 chunks/s burst).
+pub const BEDROCK_DEFAULT_CHUNKS_PER_TICK: usize = 8;
+
+/// Payload for Bedrock `NetworkChunkPublisherUpdate` (`0x79`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BedrockPublisherUpdate {
+    pub center_x: i32,
+    pub center_y: i32,
+    pub center_z: i32,
+    pub radius_blocks: u32,
+}
+
+/// Bedrock-native chunk streaming state.
+///
+/// Unlike Java's [`ChunkSender`], Bedrock has no `ChunkBatchStart`/`ChunkBatchFinished`
+/// ack loop (which would stall Bedrock clients after one batch) and unloads out-of-range
+/// chunks client-side via `NetworkChunkPublisherUpdate` (`0x79`) instead of `ForgetLevelChunk`.
+pub struct BedrockChunkSender {
+    pending: FxHashSet<i64>,
+    /// Chunks currently sent to this Bedrock client.
+    pub seen: FxHashSet<ChunkPos>,
+    /// Current tracking view.
+    pub view: Option<TrackingView>,
+    /// Negotiated chunk radius (`2..=max_radius`).
+    pub radius: i32,
+    /// Server-enforced maximum Bedrock chunk radius.
+    pub max_radius: i32,
+    /// Target chunks per tick (default [`BEDROCK_DEFAULT_CHUNKS_PER_TICK`]).
+    pub chunks_per_tick: usize,
+    /// Optional chunks/sec rate cap (`<= 0.0` = unlimited).
+    pub max_send_rate_per_sec: f64,
+    batch_quota: f32,
+    last_publisher: Option<(ChunkPos, i32)>,
+    candidates: Vec<(i64, i32, i32)>,
+    sent: Vec<(ChunkPos, bytes::Bytes)>,
+}
+
+impl BedrockChunkSender {
+    pub fn new(initial_radius: i32, max_radius: i32) -> Self {
+        let max_r = max_radius.max(2);
+        let init_r = initial_radius.clamp(2, max_r);
+        Self {
+            pending: FxHashSet::default(),
+            seen: FxHashSet::default(),
+            view: None,
+            radius: init_r,
+            max_radius: max_r,
+            chunks_per_tick: BEDROCK_DEFAULT_CHUNKS_PER_TICK,
+            max_send_rate_per_sec: -1.0,
+            batch_quota: 0.0,
+            last_publisher: None,
+            candidates: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+
+    pub fn mark_pending(&mut self, pos: ChunkPos) {
+        self.pending.insert(pack(pos));
+    }
+
+    pub fn is_pending(&self, pos: ChunkPos) -> bool {
+        self.pending.contains(&pack(pos))
+    }
+
+    /// Remove a chunk from tracking (Bedrock clients unload out-of-radius chunks
+    /// automatically on `NetworkChunkPublisherUpdate`, so no forget packet is sent).
+    pub fn drop_chunk(&mut self, pos: ChunkPos) {
+        self.seen.remove(&pos);
+        self.pending.remove(&pack(pos));
+    }
+
+    /// Reset streaming state on dimension change; forces a fresh publisher update.
+    pub fn reset_for_dimension_change(&mut self, center: ChunkPos) {
+        self.pending.clear();
+        self.seen.clear();
+        self.last_publisher = None;
+        self.view = Some(TrackingView {
+            center,
+            view_distance: self.radius,
+        });
+    }
+
+    /// Handle inbound Bedrock `RequestChunkRadius` (`0x45`).
+    ///
+    /// Clamps `requested` to `2..=self.max_radius`, updates `self.radius`, invalidates
+    /// `last_publisher` if the radius changed, and returns the clamped radius to send
+    /// in `ChunkRadiusUpdated` (`0x46`).
+    pub fn on_request_chunk_radius(&mut self, requested: i32) -> i32 {
+        let clamped = requested.clamp(2, self.max_radius.max(2));
+        if clamped != self.radius {
+            self.radius = clamped;
+            self.last_publisher = None;
+        }
+        clamped
+    }
+
+    /// Return `Some(BedrockPublisherUpdate)` whenever the player has crossed into a new
+    /// chunk or their negotiated radius changed since the last `NetworkChunkPublisherUpdate`.
+    pub fn take_publisher_update(
+        &mut self,
+        player_chunk: ChunkPos,
+        player_y: i32,
+    ) -> Option<BedrockPublisherUpdate> {
+        let key = (player_chunk, self.radius);
+        if self.last_publisher == Some(key) {
+            return None;
+        }
+        self.last_publisher = Some(key);
+        Some(BedrockPublisherUpdate {
+            center_x: player_chunk.x * 16,
+            center_y: player_y,
+            center_z: player_chunk.z * 16,
+            radius_blocks: (self.radius.max(1) as u32) * 16,
+        })
+    }
+
+    /// Pace and emit the next nearest ready Bedrock `LevelChunk` bodies without any
+    /// Java batch-ack stall. Returns the number of chunks emitted this tick.
+    pub fn send_next_chunks(
+        &mut self,
+        player_pos: ChunkPos,
+        resolve: &mut dyn FnMut(ChunkPos) -> Probe,
+        emit: &mut dyn FnMut(ChunkPos, bytes::Bytes),
+    ) -> usize {
+        let rate_cap = if self.max_send_rate_per_sec > 0.0 {
+            (self.max_send_rate_per_sec / 20.0) as f32
+        } else {
+            f32::INFINITY
+        };
+        let per_tick = (self.chunks_per_tick.max(1) as f32).min(rate_cap);
+        let max_batch = per_tick.max(1.0);
+        self.batch_quota = (self.batch_quota + per_tick).min(max_batch);
+        if self.batch_quota < 1.0 || self.pending.is_empty() {
+            return 0;
+        }
+
+        let slots = self.batch_quota.floor().max(1.0) as usize;
+        let attempts = slots * RESOLVE_ATTEMPTS_PER_SLOT;
+
+        let mut order = std::mem::take(&mut self.candidates);
+        order.clear();
+        order.extend(self.pending.iter().map(|p| {
+            let pos = unpack(*p);
+            let dx = (pos.x - player_pos.x) as i64;
+            let dz = (pos.z - player_pos.z) as i64;
+            (dx * dx + dz * dz, pos.x, pos.z)
+        }));
+        if order.len() > attempts {
+            order.select_nth_unstable(attempts - 1);
+            order.truncate(attempts);
+        }
+        order.sort_unstable();
+
+        let mut sent = std::mem::take(&mut self.sent);
+        sent.clear();
+        let mut blocked = false;
+        for &(_, x, z) in &order {
+            if sent.len() == slots {
+                break;
+            }
+            let pos = ChunkPos::new(x, z);
+            match resolve(pos) {
+                Probe::Send(body) => {
+                    if blocked || body.is_empty() {
+                        continue;
+                    }
+                    self.pending.remove(&pack(pos));
+                    sent.push((pos, body));
+                }
+                Probe::Wait => blocked = true,
+                Probe::Gone => {}
+            }
+        }
+        self.candidates = order;
+
+        let written = sent.len();
+        for (pos, body) in sent.drain(..) {
+            self.seen.insert(pos);
+            emit(pos, body);
+        }
+        self.sent = sent;
+        if written > 0 {
+            self.batch_quota -= written as f32;
+        }
+        written
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +777,7 @@ mod tests {
             uuid: Mutex::new(None),
             name: Mutex::new(None),
             out: OutBatch::new(tx),
+            protocol: beichen_net::ClientProtocol::Java777,
         };
         let pos = ChunkPos::new(0, 0);
         let mut sender = ChunkSender::default();
@@ -736,5 +1020,150 @@ mod tests {
         }
         let ref_ns = t.elapsed().as_nanos() as f64 / (iters * 50) as f64;
         println!("collect_next pending~{n}: selection {new_ns:.0} ns/call, full sort {ref_ns:.0} ns/call; sink {sink}");
+    }
+
+    #[test]
+    fn bedrock_chunk_sender_paces_without_batch_ack_stall_and_tracks_publisher_updates() {
+        let mut sender = BedrockChunkSender::new(8, 12);
+        assert_eq!(sender.radius, 8);
+
+        // First publisher update emitted on initial chunk.
+        let u1 = sender.take_publisher_update(ChunkPos::new(0, 0), 64);
+        assert_eq!(
+            u1,
+            Some(BedrockPublisherUpdate {
+                center_x: 0,
+                center_y: 64,
+                center_z: 0,
+                radius_blocks: 128,
+            })
+        );
+        // Same chunk + radius -> no duplicate update.
+        assert_eq!(sender.take_publisher_update(ChunkPos::new(0, 0), 65), None);
+
+        // Moving to a new chunk triggers a fresh publisher update.
+        let u2 = sender.take_publisher_update(ChunkPos::new(1, 0), 64);
+        assert_eq!(
+            u2,
+            Some(BedrockPublisherUpdate {
+                center_x: 16,
+                center_y: 64,
+                center_z: 0,
+                radius_blocks: 128,
+            })
+        );
+
+        // RequestChunkRadius clamps to 2..=max_radius and forces a fresh publisher update.
+        assert_eq!(sender.on_request_chunk_radius(32), 12);
+        assert_eq!(sender.on_request_chunk_radius(1), 2);
+        let u3 = sender.take_publisher_update(ChunkPos::new(1, 0), 64);
+        assert_eq!(u3.unwrap().radius_blocks, 32);
+
+        // Queue 15 chunks and send across multiple ticks without any Java batch ack.
+        sender.chunks_per_tick = 4;
+        for x in 0..15 {
+            sender.mark_pending(ChunkPos::new(x, 0));
+        }
+        let mut emitted = Vec::new();
+        let n1 = sender.send_next_chunks(
+            ChunkPos::new(0, 0),
+            &mut |p| Probe::Send(bytes::Bytes::from(vec![p.x as u8])),
+            &mut |p, _| emitted.push(p),
+        );
+        let n2 = sender.send_next_chunks(
+            ChunkPos::new(0, 0),
+            &mut |p| Probe::Send(bytes::Bytes::from(vec![p.x as u8])),
+            &mut |p, _| emitted.push(p),
+        );
+        assert_eq!(n1, 4);
+        assert_eq!(n2, 4);
+        assert_eq!(emitted.len(), 8);
+        assert_eq!(
+            emitted.iter().map(|p| p.x).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            "nearest-first ordering across consecutive ticks without batch-ack stall"
+        );
+        assert_eq!(sender.seen.len(), 8);
+
+        // Dimension change clears state and re-arms publisher update.
+        sender.reset_for_dimension_change(ChunkPos::new(0, 0));
+        assert!(sender.seen.is_empty());
+        assert!(!sender.is_pending(ChunkPos::new(8, 0)));
+        assert!(sender.take_publisher_update(ChunkPos::new(0, 0), 64).is_some());
+    }
+
+    #[test]
+    fn cross_dimension_reset_drops_stale_chunks_and_guards_level_id() {
+        use beichen_net::{ConnHandle, OutBatch};
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = ConnHandle {
+            id: 42,
+            tx: tx.clone(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+            protocol: beichen_net::ClientProtocol::Java777,
+        };
+
+        let mut sender = ChunkSender::default();
+        // Bind to level 1 (e.g. height-256 End world) and send one batch.
+        sender.set_level(1);
+        let old_pos = ChunkPos::new(0, 0);
+        sender.mark_pending(old_pos);
+        sender.mark_pending(ChunkPos::new(1, 0));
+        let sent_old = sender.send_next_chunks_framed_for_level(
+            1,
+            old_pos,
+            &conn,
+            &mut |_| Probe::Send(bytes::Bytes::from_static(&[1, 2, 3, 4])),
+        );
+        assert_eq!(sent_old, 2);
+        assert_eq!(sender.unacknowledged_batches, 1);
+        assert_eq!(sender.seen.len(), 2);
+        while rx.try_recv().is_ok() {}
+
+        // Queue another old-dimension chunk, then switch to level 0 (height-384 Overworld)
+        // BEFORE sending Respawn.
+        sender.mark_pending(ChunkPos::new(2, 0));
+        let prev_gen = sender.dimension_gen();
+        sender.clear_for_dimension_change(0);
+        assert_eq!(sender.level_id(), 0);
+        assert_eq!(sender.dimension_gen(), prev_gen + 1);
+        assert!(sender.seen.is_empty());
+        assert!(!sender.is_pending(ChunkPos::new(2, 0)));
+        assert_eq!(sender.unacknowledged_batches, 0);
+
+        // Any stale attempt to stream level 1 chunks after switching to level 0 is rejected.
+        sender.mark_pending(ChunkPos::new(3, 0));
+        let leaked = sender.send_next_chunks_framed_for_level(
+            1,
+            old_pos,
+            &conn,
+            &mut |_| Probe::Send(bytes::Bytes::from_static(&[9, 9, 9, 9])),
+        );
+        assert_eq!(leaked, 0, "stale level chunks must never transmit after dimension change");
+        assert!(rx.try_recv().is_err(), "no wire frames emitted on mismatched level");
+
+        // Re-attach on level 0 and verify fresh chunks stream cleanly without stalling.
+        let new_center = ChunkPos::new(10, -5);
+        sender.reset_for_level_change(0, new_center, 4);
+        sender.mark_pending(new_center);
+        let sent_new = sender.send_next_chunks_framed_for_level(
+            0,
+            new_center,
+            &conn,
+            &mut |_| Probe::Send(bytes::Bytes::from_static(&[5, 6, 7, 8])),
+        );
+        assert_eq!(sent_new, 1);
+        assert!(sender.seen.contains(&new_center));
+        assert!(rx.try_recv().is_ok(), "fresh destination chunks transmit cleanly");
     }
 }

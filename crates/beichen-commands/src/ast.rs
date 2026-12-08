@@ -389,17 +389,20 @@ fn registry_key_bytes(registry: &str) -> Vec<u8> {
     b
 }
 
+fn arg_id(name: &str) -> i32 {
+    mc_data::registry::protocol_id("minecraft:command_argument_type", name)
+        .unwrap_or_else(|| panic!("missing command_argument_type {name}"))
+}
+
 impl ArgumentKind {
     pub(crate) fn wire(&self) -> CommandArgument {
         use mc_protocol::packets::play_clientbound_ui::StringArgumentKind;
         match self {
             ArgumentKind::Word => CommandArgument::String(StringArgumentKind::SingleWord),
             ArgumentKind::Phrase => CommandArgument::String(StringArgumentKind::QuotablePhrase),
-            // `minecraft:block_state` (registry id 12, `BlockStateArgument`: `SingletonArgumentInfo`).
-            ArgumentKind::BlockState => CommandArgument::Raw { id: 12, bytes: Vec::new() },
+            ArgumentKind::BlockState => CommandArgument::Raw { id: arg_id("minecraft:block_state"), bytes: Vec::new() },
             ArgumentKind::GameProfile => CommandArgument::GameProfile,
-            // `minecraft:feature` (registry id 59, singleton).
-            ArgumentKind::Feature => CommandArgument::Raw { id: 59, bytes: Vec::new() },
+            ArgumentKind::Feature => CommandArgument::Raw { id: arg_id("minecraft:feature"), bytes: Vec::new() },
             ArgumentKind::Float => CommandArgument::Float { min: None, max: None },
             ArgumentKind::Greedy => CommandArgument::String(StringArgumentKind::GreedyPhrase),
             ArgumentKind::Integer => CommandArgument::Integer { min: None, max: None },
@@ -408,181 +411,98 @@ impl ArgumentKind {
             ArgumentKind::Vec3 => CommandArgument::Vec3,
             ArgumentKind::BlockPos => CommandArgument::BlockPos,
             ArgumentKind::Item => CommandArgument::ItemStack,
-            // `ArgumentTypeInfos` registry id 34 (`minecraft:item_slot`,
-            // `SingletonArgumentInfo.contextFree(SlotArgument::slot)` —
-            // no property bytes).
-            ArgumentKind::ItemSlot => CommandArgument::Raw { id: 34, bytes: Vec::new() },
+            ArgumentKind::ItemSlot => CommandArgument::Raw { id: arg_id("minecraft:item_slot"), bytes: Vec::new() },
             ArgumentKind::Message => CommandArgument::Message,
-            // `minecraft:particle` (registry id 27, `ParticleArgument` is `SingletonArgumentInfo.contextAware`).
-            ArgumentKind::Particle => CommandArgument::Raw { id: 27, bytes: Vec::new() },
-            // `minecraft:entity` (registry id 6) — the vanilla
-            // `EntityArgument.Info` wire: one flags byte, bit 0
-            // `single`, bit 1 `players_only` (EntityArgument).
+            ArgumentKind::Particle => CommandArgument::Raw { id: arg_id("minecraft:particle"), bytes: Vec::new() },
             ArgumentKind::Entity { single, players_only } => {
                 CommandArgument::Entity { single: *single, players_only: *players_only }
             }
-            // `minecraft:gamemode` (registry id 42,
-            // `SingletonArgumentInfo.contextFree(GameModeArgument::gameMode)`
-            // — no property bytes; the client suggests the four
-            // `GameType` names itself, GameModeArgument).
-            ArgumentKind::Gamemode => CommandArgument::Raw { id: 42, bytes: Vec::new() },
-            // `minecraft:swing_animation` (registry id 60, `ArgumentTypeInfos`:
-            // `SingletonArgumentInfo.contextFree(SwingAnimationArgument::swingAnimationType)`,
-            // no property bytes; the client suggests nothing for it).
-            ArgumentKind::SwingAnimation => CommandArgument::Raw { id: 60, bytes: Vec::new() },
-            // `minecraft:resource` (registry id 46,
-            // `ResourceArgument.Info.serializeToNetwork` — ONLY
-            // the registry key Identifier; the client suggests
-            // the synced registry's entries itself).
-            ArgumentKind::Resource { registry } => CommandArgument::Raw { id: 46, bytes: registry_key_bytes(registry) },
-            // `minecraft:resource_key` (registry id 47, `ResourceKeyArgument.Info.serializeToNetwork`:
-            // `out.writeResourceKey(template.registryKey)`, ResourceKeyArgument).
-            ArgumentKind::ResourceKey { registry } => CommandArgument::Raw { id: 47, bytes: registry_key_bytes(registry) },
-            // `minecraft:rotation` (registry id 29,
-            // `SingletonArgumentInfo.contextFree(RotationArgument::rotation)`).
-            ArgumentKind::Rotation => CommandArgument::Raw { id: 29, bytes: Vec::new() },
-            // `minecraft:entity_anchor` (registry id 38,
-            // `SingletonArgumentInfo.contextFree(EntityAnchorArgument::anchor)`).
-            ArgumentKind::EntityAnchor => CommandArgument::Raw { id: 38, bytes: Vec::new() },
-            // `minecraft:nbt_compound_tag` (registry id 21,
-            // `SingletonArgumentInfo.contextFree(CompoundTagArgument::compoundTag)`).
-            ArgumentKind::NbtCompound => CommandArgument::Raw { id: 21, bytes: Vec::new() },
-            // `minecraft:nbt_tag` (registry id 22,
-            // `SingletonArgumentInfo.contextFree(NbtTagArgument::nbtTag)`).
-            ArgumentKind::NbtTag => CommandArgument::Raw { id: 22, bytes: Vec::new() },
+            ArgumentKind::Gamemode => CommandArgument::Raw { id: arg_id("minecraft:gamemode"), bytes: Vec::new() },
+            ArgumentKind::SwingAnimation => {
+                CommandArgument::Raw { id: arg_id("minecraft:swing_animation"), bytes: Vec::new() }
+            }
+            // 26.4 merged `minecraft:resource_key` into `minecraft:resource`.
+            ArgumentKind::Resource { registry } | ArgumentKind::ResourceKey { registry } => {
+                CommandArgument::Raw { id: arg_id("minecraft:resource"), bytes: registry_key_bytes(registry) }
+            }
+            ArgumentKind::Rotation => CommandArgument::Raw { id: arg_id("minecraft:rotation"), bytes: Vec::new() },
+            ArgumentKind::EntityAnchor => {
+                CommandArgument::Raw { id: arg_id("minecraft:entity_anchor"), bytes: Vec::new() }
+            }
+            ArgumentKind::NbtCompound => {
+                CommandArgument::Raw { id: arg_id("minecraft:nbt_compound_tag"), bytes: Vec::new() }
+            }
+            ArgumentKind::NbtTag => CommandArgument::Raw { id: arg_id("minecraft:nbt_tag"), bytes: Vec::new() },
             ArgumentKind::Bool => CommandArgument::Bool,
-            // `brigadier:double` (registry id 2,
-            // `SingletonArgumentInfo.contextFree(DoubleArgumentType.
-            // double(0.0, …))` — the scale carries no
-            // min/max on this server's wire form).
             ArgumentKind::Double => CommandArgument::Double { min: None, max: None },
-            // `brigadier:float_range` (registry id 40,
-            // `minecraft:float_range` on the 26.1 wire
-            // carries no property bytes — the stopwatch
-            // range is unbounded here).
-            ArgumentKind::FloatRange => CommandArgument::Raw { id: 40, bytes: Vec::new() },
-            // `minecraft:swizzle` (registry id 32,
-            // `SingletonArgumentInfo.contextFree(SwizzleArgument.
-            // swizzle())` — no property bytes).
-            ArgumentKind::Swizzle => CommandArgument::Raw { id: 32, bytes: Vec::new() },
-            // `minecraft:block_predicate` (registry id 13,
-            // `SingletonArgumentInfo.contextFree(BlockPredicateArgument.
-            // blockPredicate())` — no property bytes).
-            ArgumentKind::BlockPredicate => CommandArgument::Raw { id: 13, bytes: Vec::new() },
-            // `minecraft:dimension` (registry id 41,
-            // `SingletonArgumentInfo.contextFree(DimensionArgument.
-            // dimension())` — no property bytes).
-            ArgumentKind::Dimension => CommandArgument::Raw { id: 41, bytes: Vec::new() },
-            // `minecraft:resource_or_tag` (registry id 44,
-            // `ResourceOrTagArgument.Info.serializeToNetwork` —
-            // the registry key Identifier, like `resource`).
-            ArgumentKind::ResourceOrTag { registry } => CommandArgument::Raw {
-                id: 44,
-                bytes: {
-                    let mut b = Vec::new();
-                    registry
-                        .parse::<mc_protocol::Identifier>()
-                        .expect("static registry key")
-                        .encode(&mut b);
-                    b
-                },
-            },
-            // `minecraft:resource_or_tag_key` (registry id 45, `ResourceOrTagKeyArgument.Info`:
-            // the registry key Identifier, like `resource_or_tag`).
-            ArgumentKind::ResourceOrTagKey { registry } => CommandArgument::Raw { id: 45, bytes: registry_key_bytes(registry) },
-            // `brigadier:item_predicate` (registry id 15,
-            // `SingletonArgumentInfo.contextFree(ItemPredicateArgument.
-            // itemPredicate())` — no property bytes).
-            ArgumentKind::ItemPredicate => CommandArgument::Raw { id: 15, bytes: Vec::new() },
-            // `minecraft:function` (registry id 37,
-            // `SingletonArgumentInfo.contextFree(FunctionArgument.
-            // functions())` — no property bytes).
-            ArgumentKind::Function => CommandArgument::Raw { id: 37, bytes: Vec::new() },
-            // `minecraft:objective` (registry id 24,
-            // `SingletonArgumentInfo.contextFree(ObjectiveArgument.
-            // objective())` — no property bytes).
-            ArgumentKind::Objective => CommandArgument::Raw { id: 24, bytes: Vec::new() },
-            // `minecraft:nbt_path` (registry id 23,
-            // `SingletonArgumentInfo.contextFree(NbtPathArgument.
-            // nbtPath())` — no property bytes).
-            ArgumentKind::NbtPath => CommandArgument::Raw { id: 23, bytes: Vec::new() },
-            // `minecraft:loot_predicate` (registry id 53,
-            // `SingletonArgumentInfo.contextFree(LootPredicateArgument.
-            // lootPredicate())` — no property bytes).
-            ArgumentKind::LootPredicate => CommandArgument::Raw { id: 53, bytes: Vec::new() },
-            // `minecraft:loot_table` (`ResourceOrIdArgument.LootTableArgument`,
-            // registry id 52, `SingletonArgumentInfo.contextAware(ResourceOrIdArgument::lootTable)`
-            // — no property bytes).
-            ArgumentKind::LootTable => CommandArgument::Raw { id: 52, bytes: Vec::new() },
-            // `minecraft:dialog` (`ResourceOrIdArgument.DialogArgument`, registry id 58,
-            // `SingletonArgumentInfo.contextAware` — no property bytes).
-            ArgumentKind::Dialog => CommandArgument::Raw { id: 58, bytes: Vec::new() },
-            // `minecraft:uuid` (`UuidArgument`, registry id 61 — no property bytes).
-            ArgumentKind::Uuid => CommandArgument::Raw { id: 61, bytes: Vec::new() },
-            ArgumentKind::TemplateMirror => CommandArgument::Raw { id: 49, bytes: Vec::new() },
-            ArgumentKind::TemplateRotation => CommandArgument::Raw { id: 50, bytes: Vec::new() },
-            // `brigadier:int_range` (registry id 39,
-            // `minecraft:int_range` on the 26.1 wire
-            // carries no property bytes — the
-            // `matches` range is unbounded here).
-            ArgumentKind::IntRange => CommandArgument::Raw { id: 39, bytes: Vec::new() },
-            // `minecraft:score_holder` (registry id 31,
-            // `ScoreHolderArgument.Info.serializeToNetwork` —
-            // ONE flags byte, bit 0 `multiple`
-            // (ScoreHolderArgument); the client
-            // asks the server for suggestions via
-            // `minecraft:ask_server`). The `execute score`/
-            // `store score` operands accept multiple holders.
-            ArgumentKind::ScoreHolder => CommandArgument::Raw { id: 31, bytes: vec![0x01] },
-            // `minecraft:resource_location` (registry id 36,
-            // `SingletonArgumentInfo.contextFree(ResourceLocationArgument.
-            // resourceLocation())` — no property bytes).
-            ArgumentKind::ResourceLocation => CommandArgument::Raw { id: 36, bytes: Vec::new() },
-            // `minecraft:item_slots` (registry id 35,
-            // `SingletonArgumentInfo.contextFree(ItemSlotsArgument.
-            // itemSlots())` — no property bytes).
-            ArgumentKind::ItemSlots => CommandArgument::Raw { id: 35, bytes: Vec::new() },
-            // `minecraft:heightmap` (registry id 51,
-            // `SingletonArgumentInfo.contextFree(HeightmapArgument.
-            // heightmap())` — no property bytes).
-            ArgumentKind::Heightmap => CommandArgument::Raw { id: 51, bytes: Vec::new() },
-            // `minecraft:objective_criteria` (`ObjectiveCriteriaArgument.criteria()`, registry id 25,
-            // `SingletonArgumentInfo.contextFree`, no property bytes).
-            ArgumentKind::ObjectiveCriteria => CommandArgument::Raw { id: 25, bytes: Vec::new() },
-            // `minecraft:operation` (`OperationArgument.operation()`, registry id 26, no property bytes).
-            ArgumentKind::Operation => CommandArgument::Raw { id: 26, bytes: Vec::new() },
-            // `minecraft:scoreboard_slot` (`ScoreboardSlotArgument.displaySlot()`, registry id 30, no property bytes).
-            ArgumentKind::ScoreboardSlot => CommandArgument::Raw { id: 30, bytes: Vec::new() },
-            // `ScoreHolderArgument.scoreHolder()` (single): the same registry id 31, flags bit 0 clear.
-            ArgumentKind::ScoreHolderOne => CommandArgument::Raw { id: 31, bytes: vec![0x00] },
-            // `minecraft:component` (`ComponentArgument.textComponent`, registry id 18, contextAware, no property bytes).
-            ArgumentKind::Component => CommandArgument::Raw { id: 18, bytes: Vec::new() },
-            // `minecraft:style` (`StyleArgument.style`, registry id 19, contextAware, no property bytes).
-            ArgumentKind::Style => CommandArgument::Raw { id: 19, bytes: Vec::new() },
-            // `minecraft:loot_modifier` (`ResourceOrIdArgument.LootModifierArgument`, registry id 54,
-            // `SingletonArgumentInfo.contextAware` — `serializeToNetwork` writes nothing).
-            ArgumentKind::LootModifier => CommandArgument::Raw { id: 54, bytes: Vec::new() },
-            // `minecraft:context_float_provider` (`ResourceOrIdArgument.floatProvider`, registry id 55,
-            // `SingletonArgumentInfo.contextAware` — `serializeToNetwork` writes nothing).
-            ArgumentKind::ContextFloatProvider => CommandArgument::Raw { id: 55, bytes: Vec::new() },
-            // `minecraft:context_int_provider` (`ResourceOrIdArgument.intProvider`, registry id 56,
-            // `SingletonArgumentInfo.contextAware` — `serializeToNetwork` writes nothing).
-            ArgumentKind::ContextIntProvider => CommandArgument::Raw { id: 56, bytes: Vec::new() },
-            // `minecraft:slot_source` (`SlotSourceArgument`, registry id 57,
-            // `SingletonArgumentInfo.contextAware` — `serializeToNetwork` writes nothing).
-            ArgumentKind::SlotSource => CommandArgument::Raw { id: 57, bytes: Vec::new() },
+            ArgumentKind::FloatRange => CommandArgument::Raw { id: arg_id("minecraft:float_range"), bytes: Vec::new() },
+            ArgumentKind::Swizzle => CommandArgument::Raw { id: arg_id("minecraft:swizzle"), bytes: Vec::new() },
+            ArgumentKind::BlockPredicate => {
+                CommandArgument::Raw { id: arg_id("minecraft:block_predicate"), bytes: Vec::new() }
+            }
+            ArgumentKind::Dimension => CommandArgument::Raw { id: arg_id("minecraft:dimension"), bytes: Vec::new() },
+            // 26.4 merged `minecraft:resource_or_tag_key` into `minecraft:resource_or_tag`.
+            ArgumentKind::ResourceOrTag { registry } | ArgumentKind::ResourceOrTagKey { registry } => {
+                CommandArgument::Raw { id: arg_id("minecraft:resource_or_tag"), bytes: registry_key_bytes(registry) }
+            }
+            ArgumentKind::ItemPredicate => {
+                CommandArgument::Raw { id: arg_id("minecraft:item_predicate"), bytes: Vec::new() }
+            }
+            ArgumentKind::Function => CommandArgument::Raw { id: arg_id("minecraft:function"), bytes: Vec::new() },
+            ArgumentKind::Objective => CommandArgument::Raw { id: arg_id("minecraft:objective"), bytes: Vec::new() },
+            ArgumentKind::NbtPath => CommandArgument::Raw { id: arg_id("minecraft:nbt_path"), bytes: Vec::new() },
+            ArgumentKind::LootPredicate => {
+                CommandArgument::Raw { id: arg_id("minecraft:loot_predicate"), bytes: Vec::new() }
+            }
+            ArgumentKind::LootTable => CommandArgument::Raw { id: arg_id("minecraft:loot_table"), bytes: Vec::new() },
+            ArgumentKind::Dialog => CommandArgument::Raw { id: arg_id("minecraft:dialog"), bytes: Vec::new() },
+            ArgumentKind::Uuid => CommandArgument::Raw { id: arg_id("minecraft:uuid"), bytes: Vec::new() },
+            ArgumentKind::TemplateMirror => {
+                CommandArgument::Raw { id: arg_id("minecraft:template_mirror"), bytes: Vec::new() }
+            }
+            ArgumentKind::TemplateRotation => {
+                CommandArgument::Raw { id: arg_id("minecraft:template_rotation"), bytes: Vec::new() }
+            }
+            ArgumentKind::IntRange => CommandArgument::Raw { id: arg_id("minecraft:int_range"), bytes: Vec::new() },
+            ArgumentKind::ScoreHolder => {
+                CommandArgument::Raw { id: arg_id("minecraft:score_holder"), bytes: vec![0x01] }
+            }
+            ArgumentKind::ResourceLocation => CommandArgument::ResourceLocation,
+            ArgumentKind::ItemSlots => CommandArgument::Raw { id: arg_id("minecraft:item_slots"), bytes: Vec::new() },
+            ArgumentKind::Heightmap => CommandArgument::Raw { id: arg_id("minecraft:heightmap"), bytes: Vec::new() },
+            ArgumentKind::ObjectiveCriteria => {
+                CommandArgument::Raw { id: arg_id("minecraft:objective_criteria"), bytes: Vec::new() }
+            }
+            ArgumentKind::Operation => CommandArgument::Raw { id: arg_id("minecraft:operation"), bytes: Vec::new() },
+            ArgumentKind::ScoreboardSlot => {
+                CommandArgument::Raw { id: arg_id("minecraft:scoreboard_slot"), bytes: Vec::new() }
+            }
+            ArgumentKind::ScoreHolderOne => {
+                CommandArgument::Raw { id: arg_id("minecraft:score_holder"), bytes: vec![0x00] }
+            }
+            ArgumentKind::Component => CommandArgument::Raw { id: arg_id("minecraft:component"), bytes: Vec::new() },
+            ArgumentKind::Style => CommandArgument::Raw { id: arg_id("minecraft:style"), bytes: Vec::new() },
+            ArgumentKind::LootModifier => {
+                CommandArgument::Raw { id: arg_id("minecraft:loot_modifier"), bytes: Vec::new() }
+            }
+            ArgumentKind::ContextFloatProvider => {
+                CommandArgument::Raw { id: arg_id("minecraft:context_float_provider"), bytes: Vec::new() }
+            }
+            ArgumentKind::ContextIntProvider => {
+                CommandArgument::Raw { id: arg_id("minecraft:context_int_provider"), bytes: Vec::new() }
+            }
+            ArgumentKind::SlotSource => {
+                CommandArgument::Raw { id: arg_id("minecraft:slot_source"), bytes: Vec::new() }
+            }
             ArgumentKind::DoubleRange { min, max } => CommandArgument::Double { min: *min, max: *max },
             ArgumentKind::FloatMin { min } => CommandArgument::Float { min: Some(*min), max: None },
             ArgumentKind::FloatBounded { min, max } => CommandArgument::Float { min: Some(*min), max: Some(*max) },
             ArgumentKind::Time { min } => CommandArgument::Time { min: *min },
-            ArgumentKind::Vec2 => CommandArgument::Raw { id: 11, bytes: Vec::new() },
-            ArgumentKind::ColumnPos => CommandArgument::Raw { id: 9, bytes: Vec::new() },
-            // `minecraft:team` (`SingletonArgumentInfo.contextFree(TeamArgument::team)`, id 33).
-            ArgumentKind::Team => CommandArgument::Raw { id: 33, bytes: Vec::new() },
-            // `minecraft:team_color` (`SingletonArgumentInfo.contextFree(TeamColorArgument::teamColor)`, id 16).
-            ArgumentKind::TeamColor => CommandArgument::Raw { id: 16, bytes: Vec::new() },
-            // `minecraft:hex_color` (`SingletonArgumentInfo.contextFree(HexColorArgument::hexColor)`, id 17).
-            ArgumentKind::HexColor => CommandArgument::Raw { id: 17, bytes: Vec::new() },
+            ArgumentKind::Vec2 => CommandArgument::Raw { id: arg_id("minecraft:vec2"), bytes: Vec::new() },
+            ArgumentKind::ColumnPos => CommandArgument::Raw { id: arg_id("minecraft:column_pos"), bytes: Vec::new() },
+            ArgumentKind::Team => CommandArgument::Raw { id: arg_id("minecraft:team"), bytes: Vec::new() },
+            ArgumentKind::TeamColor => CommandArgument::Raw { id: arg_id("minecraft:team_color"), bytes: Vec::new() },
+            ArgumentKind::HexColor => CommandArgument::Raw { id: arg_id("minecraft:hex_color"), bytes: Vec::new() },
         }
     }
 }

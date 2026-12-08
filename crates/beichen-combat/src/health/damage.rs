@@ -186,6 +186,15 @@ pub fn hurt_player_full(
         return None;
     }
 
+    // Resolve player attribution before the PvP and friendly-fire gates so
+    // any player-caused damage honors `gamerules::rules::PVP` and team rules.
+    let mut source = source;
+    if let Some(att) = attacker {
+        if server.players().players.contains_key(&att) {
+            source.causing_is_player = true;
+        }
+    }
+
     // Gamerule gates (`Player.hurtServer` uses `getGameRules().getBoolean`):
     // fall damage, fire damage, drowning damage, pvp.
     let ty = source.ty.name;
@@ -222,22 +231,6 @@ pub fn hurt_player_full(
                     return None;
                 }
             }
-        }
-    }
-
-    // `EntityDamageByEntityEvent` source tagging: mark the source
-    // player-caused (drives `death.attack.*.player` + the pvp gamerule
-    // gate above stays vanilla-accurate for unmarked sources). The
-    // `last_attacker` record itself is written AFTER `damage::hurt` —
-    // vanilla's `resolvePlayerResponsibleForDamage` runs inside
-    // `hurtServer` past every early-out (invulnerable/dead, fire-res on
-    // fire, the invulnerability-window `damage <= lastHurt` drop) and —
-    // in the Bukkit sense — a cancelled `EntityDamageEvent` means
-    // `hurtServer` never ran, so a vetoed hit must not mark.
-    let mut source = source;
-    if let Some(att) = attacker {
-        if server.players().players.contains_key(&att) {
-            source.causing_is_player = true;
         }
     }
     // GameMode `EntityDamageEvent` hook — after creative/gamerule gates,

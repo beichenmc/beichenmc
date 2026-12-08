@@ -369,6 +369,71 @@ impl PalettedContainer {
         }
     }
 
+    /// Compute a 64-bit palette predicate mask over indirect palette entries.
+    ///
+    /// Bit `p` is set iff `palette.entries()[p]` satisfies `pred`. Returns
+    /// `u64::MAX` as a fallback sentinel when the container is `Single`,
+    /// `Global`, or holds more than 64 indirect entries.
+    #[inline]
+    pub(crate) fn compute_palette_mask(&self, pred: impl Fn(u16) -> bool) -> u64 {
+        if self.palette.single_value().is_some() || self.palette.is_global() {
+            return u64::MAX;
+        }
+        let entries = self.palette.entries();
+        if entries.len() > 64 {
+            return u64::MAX;
+        }
+        let mut mask = 0u64;
+        for (i, &v) in entries.iter().enumerate() {
+            if pred(v) {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
+    /// Current indirect palette length (`0` for `Single` / `Global`).
+    #[inline(always)]
+    pub(crate) fn indirect_palette_len(&self) -> usize {
+        self.palette.entries().len()
+    }
+
+    /// Fast masked block lookup for random-tick sampling: when `palette_mask != u64::MAX`,
+    /// checks `(palette_mask >> raw_id) & 1 != 0` directly from `BitStorage` so >90% of
+    /// non-tickable hits (stone, dirt, air) exit without touching `palette.values` or `rt_bits`.
+    #[inline(always)]
+    pub(crate) fn get_block_index_if_masked(
+        &self,
+        index: usize,
+        palette_mask: u64,
+        rt_bits: &[u64],
+    ) -> Option<u16> {
+        if let Some(v) = self.palette.single_value() {
+            debug_assert_eq!(self.storage.bits(), 0);
+            let sid = v as usize;
+            return ((rt_bits[sid >> 6] >> (sid & 63)) & 1 != 0).then_some(v);
+        }
+        if index >= self.storage.size() {
+            container_index_oob(index, self.storage.size());
+        }
+        debug_assert!(self.storage.bits() > 0);
+        // SAFETY: `!single` guarantees `bits > 0` in `PalettedContainer`, and `index < size` checked above.
+        let id = unsafe { self.storage.get_nonzero_unchecked(index) };
+        if palette_mask != u64::MAX {
+            if (palette_mask >> id) & 1 == 0 {
+                return None;
+            }
+            return Some(self.palette.indirect_value(id));
+        }
+        let state = if self.palette.is_global() {
+            id as u16
+        } else {
+            self.palette.indirect_value(id)
+        };
+        let sid = state as usize;
+        ((rt_bits[sid >> 6] >> (sid & 63)) & 1 != 0).then_some(state)
+    }
+
     /// If this container is homogeneous (single-value palette), return that value.
     #[inline(always)]
     pub fn single_value(&self) -> Option<u16> {

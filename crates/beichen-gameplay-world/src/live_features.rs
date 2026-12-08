@@ -184,6 +184,10 @@ impl FeatureLevel for LiveLevel<'_, '_> {
     /// `ChunkAccess`), `getMinY()` without one and
     /// `getSeaLevel() + 1` outside the horizontal bounds.
     fn get_height(&mut self, map: HeightmapType, x: i32, z: i32) -> i32 {
+        self.get_height_readonly(map, x, z)
+    }
+
+    fn get_height_readonly(&self, map: HeightmapType, x: i32, z: i32) -> i32 {
         if x < -30_000_000 || z < -30_000_000 || x >= 30_000_000 || z >= 30_000_000 {
             return self.ctx.level().worldgen.sea_level + 1;
         }

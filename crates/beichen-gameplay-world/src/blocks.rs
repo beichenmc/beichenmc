@@ -27,8 +27,9 @@ pub mod action {
     pub const DROP_ALL_ITEMS: i32 = 4;
     pub const DROP_ITEM: i32 = 5;
     pub const RELEASE_USE_ITEM: i32 = 6;
-    pub const SWAP_ITEM_WITH_OFFHAND: i32 = 7;
-    pub const STAB: i32 = 8;
+    pub const CANCEL_USE_ITEM: i32 = 7;
+    pub const SWAP_ITEM_WITH_OFFHAND: i32 = 8;
+    pub const STAB: i32 = 9;
 }
 
 /// `ServerGamePacketListenerImpl.ackBlockChangesUpTo`: record
@@ -372,7 +373,7 @@ fn with_dig_inputs<R>(server: &beichen_state::ServerState, player_id: i32, f: im
             p.pos.z.floor() as i32,
         );
         let phys = server.level(level).world.block_state(eye).physics();
-        phys.has_fluid && matches!(phys.fluid_type, 1 | 2)
+        phys.has_fluid && phys.fluid_type == beichen_world::fluid::FluidKind::WATER.id()
     };
     f(&DigInputs {
         tool,
@@ -729,6 +730,19 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     } else {
         None
     };
+    // `Block.playerWillDestroy` (`Block`): Java clients predict the 2001 break
+    // sound+particles locally so vanilla leaves the breaker out; Bedrock clients
+    // under server-authoritative block breaking rely on the server's 2001 event.
+    let break_event_exclude = if server
+        .players()
+        .players
+        .get(&player_id)
+        .is_some_and(|p| p.conn.is_bedrock())
+    {
+        None
+    } else {
+        Some(player_id)
+    };
     let broke = server.level_ctx(level).destroy_block_with_drop_exp(
         pos,
         false,
@@ -736,9 +750,7 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
         Some(player_id),
         None,
         None,
-        // `Block.playerWillDestroy` (`Block`): the 2001 break event
-        // leaves the breaker out, its client predicted the break already.
-        Some(player_id),
+        break_event_exclude,
     );
     if !broke {
         // Paper's permanent block guard re-sends the predicted client state.
@@ -864,6 +876,13 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
 /// All hit coordinates must pass the strict bound at
 /// `ServerGamePacketListenerImpl`.
 pub fn handle_use_item_on(server: &mut beichen_state::ServerState, player_id: i32, hit: mc_protocol::BlockHitResult, sequence: i32, hand: i32) {
+    let _ = handle_use_item_on_consumed(server, player_id, hit, sequence, hand);
+}
+
+/// Same as [`handle_use_item_on`], returning whether the block/item-on-block interaction
+/// was consumed (used by Bedrock `UseItemOn` to fall back to `items::handle_use_item`
+/// when `false`).
+pub fn handle_use_item_on_consumed(server: &mut beichen_state::ServerState, player_id: i32, hit: mc_protocol::BlockHitResult, sequence: i32, hand: i32) -> bool {
     // `ServerGamePacketListenerImpl.handleUseItemOn`
     // (`ServerGamePacketListenerImpl`):
     // the sequence ack comes FIRST, before every gate below.
@@ -874,9 +893,9 @@ pub fn handle_use_item_on(server: &mut beichen_state::ServerState, player_id: i3
     // sequence above is still acked so the client's prediction settles. Reach is
     // the `minecraft:block_interaction_range` attribute (4.5, +0.5 in creative)
     // plus the 1.0 verification buffer — see `gameplay::interaction_range`.
-    let Some(reach) = beichen_combat::interaction_range::reach(server, player_id) else { return };
+    let Some(reach) = beichen_combat::interaction_range::reach(server, player_id) else { return false };
     if !reach.within_block(hit.pos, beichen_combat::interaction_range::BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER) {
-        return;
+        return false;
     }
     //  — the hit location must be within 1.0000001 of the block
     // centre on EVERY axis. A positive, strict comparison also rejects NaN.
@@ -885,7 +904,7 @@ pub fn handle_use_item_on(server: &mut beichen_state::ServerState, player_id: i3
         && (hit.cursor.y - 0.5).abs() < HIT_LOCATION_LIMIT
         && (hit.cursor.z - 0.5).abs() < HIT_LOCATION_LIMIT;
     if !valid_location {
-        return;
+        return false;
     }
     // `ServerGamePacketListenerImpl.handleUseItemOn`: `level.mayInteract(player, pos)` refuses a use whose
     // clicked block is outside the world border (`ServerLevel`). Nothing runs for it: no `useItemOn`, no
@@ -948,6 +967,7 @@ pub fn handle_use_item_on(server: &mut beichen_state::ServerState, player_id: i3
             Some(&tool),
         );
     }
+    consumed
 }
 
 /// `Consume` on `true`, `TRY_WITH_EMPTY_HAND` on `false`: the `useItemOn` arms, whose miss
@@ -3526,6 +3546,7 @@ fn open_chest_menu(server: &mut beichen_state::ServerState, player_id: i32, pos:
     let mut menu = beichen_menu::menus::chest_menu(left_pos, if pair.is_some() { Some(right_pos) } else { None }, cid, rows, contents);
     menu.id = cid;
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let p = server.players_mut().players.get_mut(&player_id).unwrap();
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
         container_id: cid,
@@ -3758,6 +3779,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     let id = server.players().players.get(&player_id).map(|p| p.container_counter % 100 + 1).unwrap_or(1);
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", "minecraft:anvil").unwrap_or(8);
     let menu = beichen_menu::menus::anvil_menu(pos, id);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -3784,6 +3806,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     let id = server.players().players.get(&player_id).map(|p| p.container_counter % 100 + 1).unwrap_or(1);
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", "minecraft:crafting").unwrap_or(12);
     let menu = beichen_menu::menus::crafting_menu(pos, id);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -3824,6 +3847,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     if let Some(slot) = menu.data.get_mut(3) {
         *slot = seed;
     }
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -3847,6 +3871,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     let id = server.players().players.get(&player_id).map(|p| p.container_counter % 100 + 1).unwrap_or(1);
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", "minecraft:smithing").unwrap_or(21);
     let menu = beichen_menu::menus::smithing_menu(pos, id);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -3870,6 +3895,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     let id = server.players().players.get(&player_id).map(|p| p.container_counter % 100 + 1).unwrap_or(1);
     let menu_type = mc_data::registry::protocol_id("minecraft:menu", "minecraft:grindstone").unwrap_or(15);
     let menu = beichen_menu::menus::grindstone_menu(pos, id);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {
@@ -3898,6 +3924,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
     let mut menu = beichen_menu::brewing::brewing_menu(pos, id);
     crate::brewing::fill_menu(&mut menu, &server.level(level).world, pos);
     menu.bind_block_entities(&server.level(level).world);
+    crate::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
     p.container_counter = id;
     p.conn.send(wp::OpenScreen::ID, &wp::OpenScreen {

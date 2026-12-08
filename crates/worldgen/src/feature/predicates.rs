@@ -61,6 +61,10 @@ pub enum BlockPredicate {
         max: BlockPos,
         predicate: Box<BlockPredicate>,
     },
+    /// `BelowHeightmapPredicate`, new in 26.4: `origin.y < level.getHeight(heightmap, x, z)`.
+    BelowHeightmap {
+        heightmap: crate::feature::HeightmapType,
+    },
 }
 
 impl BlockPredicate {
@@ -131,6 +135,9 @@ impl BlockPredicate {
                     }
                 }
                 true
+            }
+            BlockPredicate::BelowHeightmap { heightmap } => {
+                origin.y < level.get_height_readonly(*heightmap, origin.x, origin.z)
             }
             BlockPredicate::InsideWorldBounds { offset } => {
                 let pos = origin.offset(offset.x, offset.y, offset.z);
@@ -223,6 +230,13 @@ impl BlockPredicate {
             },
             "minecraft:unobstructed" => BlockPredicate::Unobstructed {
                 offset: parse_offset(v),
+            },
+            "minecraft:below_heightmap" => BlockPredicate::BelowHeightmap {
+                heightmap: crate::feature::HeightmapType::parse(
+                    v["heightmap"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("below_heightmap predicate needs heightmap: {v}")),
+                ),
             },
             other => panic!("unimplemented block_predicate {other}"),
         }

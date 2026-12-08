@@ -316,10 +316,9 @@ fn every_level_tag_pool_matches_26_2() {
         ("minecraft:toolsmith/level_3", 5),
         ("minecraft:toolsmith/level_4", 3),
         ("minecraft:toolsmith/level_5", 1),
-        // 26.3: the wandering trader's `common` pool grew 76 -> 78
-        // (`data/minecraft/tags/villager_trade/wandering_trader/common.json`).
+        // 26.4: the wandering trader's `common` pool grew 78 -> 80.
         ("minecraft:wandering_trader/buying", 6),
-        ("minecraft:wandering_trader/common", 78),
+        ("minecraft:wandering_trader/common", 80),
         ("minecraft:wandering_trader/uncommon", 16),
         ("minecraft:weaponsmith/level_1", 3),
         ("minecraft:weaponsmith/level_2", 2),

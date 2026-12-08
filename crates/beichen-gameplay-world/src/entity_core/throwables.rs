@@ -97,13 +97,9 @@ pub(super) fn tick_llama_spit(server: &mut beichen_state::ServerState, eid: i32,
         let pos = block_pos_of(e.pos);
         let state = server.level(e.level).world.block_state(pos);
         let phys = state.physics();
-        // `Entity.isInWater` = the `#water` fluid (`FLOWING_WATER` 1 /
-        // `WATER` 2 in `BlockStatePhysics::fluid_type`).
-        matches!(
-            beichen_world::fluid::FluidKind::from_id(phys.fluid_type),
-            Some(beichen_world::fluid::FluidKind::WATER)
-                | Some(beichen_world::fluid::FluidKind::FLOWING_WATER)
-        )
+        // `Entity.isInWater` = the `#water` fluid (`WATER` 1 in 26.4 `BlockStatePhysics::fluid_type`).
+        beichen_world::fluid::FluidKind::from_id(phys.fluid_type)
+            == Some(beichen_world::fluid::FluidKind::WATER)
     };
     if in_water {
         if let Some(e) = server.entity_of_mut(eid) {
@@ -2155,20 +2151,17 @@ pub fn explode_effect(
                 center,
                 radius,
                 block_count: blocks.len() as i32,
-                knockback: kb,
-                // `ServerLevel.explode` (`ServerLevel`): small vs large by
-                // `Explosion.isSmall` (radius < 2 or no block interaction).
-                particle: ParticleOptions::named(
+                particle: Some(ParticleOptions::named(
                     if explosion::is_small(radius, interaction) { small_particle } else { large_particle },
                     ParticleData::None,
-                ),
-                sound: SoundEvent::named(sound),
+                )),
+                sound: Some(SoundEvent::named(sound)),
                 block_particles: explosion_block_particles(DEFAULT_BLOCK_PARTICLES),
-                // `ServerLevel.explode` passes `source == null || !source.isSilent()`
-                // (`ServerLevel`, `ClientboundExplodePacket` ctor's last arg).
-                play_sound: true,
             },
         );
+        if let Some(impulse) = kb {
+            p.conn.send(wp::AddEntityMotion::ID, &wp::AddEntityMotion { id: p.eid, impulse });
+        }
     }
     // `MH-053` / `MH-037`: notify anticheat of additive explosion knockback so legit players
     // taking TNT/creeper/crystal/fireball/wind-charge KB don't flag Fly/Speed and anti-KB is caught.

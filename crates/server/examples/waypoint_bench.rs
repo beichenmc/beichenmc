@@ -55,6 +55,7 @@ fn main() -> anyhow::Result<()> {
             uuid: Default::default(),
             name: Default::default(),
             out: OutBatch::new(tx),
+            protocol: beichen_net::ClientProtocol::Java777,
         });
         net.conns.lock().insert(conn_id, handle);
 
@@ -91,6 +92,7 @@ fn main() -> anyhow::Result<()> {
             stats: None,
             advancements: None,
             save_generation: 0,
+            protocol: beichen_net::ClientProtocol::Java777,
         });
     }
 

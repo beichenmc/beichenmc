@@ -8,16 +8,14 @@
 //!    `FinishConfiguration`) -> Play!
 //! 3. Concurrent bidirectional Play bridge via [`SessionTranslator`].
 
-use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::cell::RefCell;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use hmac::{Hmac, Mac};
 use mc_data::packets::{configuration, login};
 use mc_protocol::{Decode, Encode, VarInt};
@@ -27,11 +25,12 @@ use tokio::net::TcpStream;
 
 use crate::auth::{parse_login_identity, BedrockIdentity};
 use crate::config::{GeyserConfig, JavaForwardingMode};
-use crate::proto::batch::{decode_batch, encode_batch, RawBedrockPacket};
+use crate::crypto::{server_initiate_handshake, BedrockCipher};
+use crate::proto::batch::{decode_batch_with_cipher, encode_batch_with_cipher, RawBedrockPacket};
+use crate::proto::codec::{BedrockCodec, BedrockProtocolVersion};
 use crate::proto::packets::{
-    decode_login, decode_request_network_settings, decode_resource_pack_client_response,
-    encode_disconnect, encode_network_settings, encode_play_status, encode_resource_pack_stack,
-    encode_resource_packs_info, PlayStatus, ResourcePackResponseStatus, PKT_LOGIN,
+    decode_request_network_settings,
+    PlayStatus, ResourcePackResponseStatus, PKT_CLIENT_TO_SERVER_HANDSHAKE, PKT_LOGIN,
     PKT_REQUEST_NETWORK_SETTINGS, PKT_RESOURCE_PACK_CLIENT_RESPONSE,
 };
 use crate::raknet::session::BedrockTransportConn;
@@ -41,9 +40,13 @@ const VELOCITY_CHANNEL: &str = "velocity:player_info";
 const JAVA_PROTOCOL_26_3: i32 = mc_data::PROTOCOL_VERSION;
 
 /// Minimal async Java Minecraft TCP framing helper (VarInt length + optional zlib compression).
+///
+/// Uses an internal persistent read buffer so [`Self::read_packet`] is 100% cancel-safe inside
+/// `tokio::select!` (partial frames are never lost when a Bedrock packet wakes the loop).
 struct JavaStream {
     stream: TcpStream,
     compression_threshold: i32,
+    read_buf: Vec<u8>,
 }
 
 impl JavaStream {
@@ -52,28 +55,51 @@ impl JavaStream {
         Self {
             stream,
             compression_threshold: -1,
+            read_buf: Vec::with_capacity(8192),
         }
     }
 
-    async fn read_varint(&mut self) -> Result<i32> {
+    fn try_decode_buffered_frame(&mut self) -> Result<Option<Vec<u8>>> {
         let mut out = 0i32;
-        for shift in (0..35).step_by(7) {
-            let b = self.stream.read_u8().await?;
-            out |= i32::from(b & 0x7F) << shift;
+        let mut varint_len = 0usize;
+        let mut complete_varint = false;
+        for (i, &b) in self.read_buf.iter().take(5).enumerate() {
+            out |= i32::from(b & 0x7F) << (i * 7);
+            varint_len = i + 1;
             if (b & 0x80) == 0 {
-                return Ok(out);
+                complete_varint = true;
+                break;
             }
         }
-        bail!("Java VarInt overflow")
-    }
-
-    async fn read_packet(&mut self) -> Result<(i32, Vec<u8>)> {
-        let frame_len = self.read_varint().await?;
+        if !complete_varint {
+            if self.read_buf.len() >= 5 {
+                bail!("Java VarInt overflow");
+            }
+            return Ok(None);
+        }
+        let frame_len = out;
         if !(1..=8 * 1024 * 1024).contains(&frame_len) {
             bail!("Java packet frame length out of bounds: {frame_len}");
         }
-        let mut buf = vec![0u8; frame_len as usize];
-        self.stream.read_exact(&mut buf).await?;
+        let total = varint_len + frame_len as usize;
+        if self.read_buf.len() < total {
+            return Ok(None);
+        }
+        let body = self.read_buf[varint_len..total].to_vec();
+        self.read_buf.drain(..total);
+        Ok(Some(body))
+    }
+
+    async fn read_packet(&mut self) -> Result<(i32, Vec<u8>)> {
+        let buf = loop {
+            if let Some(frame) = self.try_decode_buffered_frame()? {
+                break frame;
+            }
+            let n = self.stream.read_buf(&mut self.read_buf).await?;
+            if n == 0 {
+                bail!("Java backend closed connection");
+            }
+        };
 
         let raw: Vec<u8> = if self.compression_threshold >= 0 {
             let mut r = buf.as_slice();
@@ -83,17 +109,11 @@ impl JavaStream {
             if data_len == 0 {
                 r.to_vec()
             } else {
-                const MAX_DECOMPRESSED_JAVA_PACKET: u64 = 8 * 1024 * 1024;
-                if data_len < 0 || (data_len as u64) > MAX_DECOMPRESSED_JAVA_PACKET {
+                const MAX_DECOMPRESSED_JAVA_PACKET: usize = 8 * 1024 * 1024;
+                if data_len < 0 || (data_len as usize) > MAX_DECOMPRESSED_JAVA_PACKET {
                     bail!("Java compressed packet length out of bounds: {data_len}");
                 }
-                let mut dec = ZlibDecoder::new(r).take(MAX_DECOMPRESSED_JAVA_PACKET + 1);
-                let mut out = Vec::with_capacity((data_len as usize).min(256 * 1024));
-                dec.read_to_end(&mut out)?;
-                if out.len() as u64 > MAX_DECOMPRESSED_JAVA_PACKET {
-                    bail!("Java decompressed packet exceeds 8 MiB limit");
-                }
-                out
+                zlib_inflate_java(r, MAX_DECOMPRESSED_JAVA_PACKET)?
             }
         } else {
             buf
@@ -115,9 +135,7 @@ impl JavaStream {
             let mut inner = Vec::with_capacity(payload.len() + 8);
             if payload.len() >= self.compression_threshold as usize {
                 VarInt(payload.len() as i32).encode(&mut inner);
-                let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-                enc.write_all(&payload)?;
-                inner.extend_from_slice(&enc.finish()?);
+                zlib_deflate_java(&payload, &mut inner)?;
             } else {
                 VarInt(0).encode(&mut inner);
                 inner.extend_from_slice(&payload);
@@ -135,6 +153,95 @@ impl JavaStream {
     }
 }
 
+thread_local! {
+    /// Reused per-worker-thread Java zlib inflater/deflater + scratch buffer
+    /// (never held across `.await`), eliminating ~310 KiB allocation per packet.
+    static JAVA_ZLIB_TLS: RefCell<(Compress, Decompress, Vec<u8>)> = RefCell::new((
+        Compress::new(Compression::fast(), true),
+        Decompress::new(true),
+        Vec::with_capacity(4096),
+    ));
+}
+
+fn zlib_inflate_java(compressed: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    JAVA_ZLIB_TLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (_, dec, scratch) = &mut *guard;
+        dec.reset(true);
+        scratch.clear();
+        let init_cap = compressed.len().saturating_mul(4).clamp(256, 64 * 1024);
+        scratch.resize(init_cap, 0);
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        let res = loop {
+            if out_pos == scratch.len() {
+                if scratch.len() >= max_len + 1 {
+                    break Err(anyhow!("Java decompressed packet exceeds limit"));
+                }
+                let next_len = (scratch.len() * 2).min(max_len + 1);
+                scratch.resize(next_len, 0);
+            }
+            let before_in = dec.total_in() as usize;
+            let before_out = dec.total_out() as usize;
+            let status = match dec.decompress(
+                &compressed[in_pos..],
+                &mut scratch[out_pos..],
+                FlushDecompress::Finish,
+            ) {
+                Ok(s) => s,
+                Err(e) => break Err(anyhow!("Java zlib inflate error: {e}")),
+            };
+            let consumed = (dec.total_in() as usize) - before_in;
+            let produced = (dec.total_out() as usize) - before_out;
+            in_pos += consumed;
+            out_pos += produced;
+            if out_pos > max_len {
+                break Err(anyhow!("Java decompressed packet exceeds limit"));
+            }
+            if status == Status::StreamEnd {
+                break Ok(scratch[..out_pos].to_vec());
+            }
+            if consumed == 0 && produced == 0 {
+                break Err(anyhow!("truncated Java zlib stream"));
+            }
+        };
+        if scratch.capacity() > 131_072 {
+            *scratch = Vec::with_capacity(4096);
+        }
+        res
+    })
+}
+
+fn zlib_deflate_java(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    JAVA_ZLIB_TLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (enc, _, scratch) = &mut *guard;
+        enc.reset();
+        scratch.clear();
+        scratch.resize(raw.len() + 64, 0);
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            if out_pos == scratch.len() {
+                scratch.resize(scratch.len() * 2, 0);
+            }
+            let before_in = enc.total_in() as usize;
+            let before_out = enc.total_out() as usize;
+            let status = enc.compress(&raw[in_pos..], &mut scratch[out_pos..], FlushCompress::Finish)?;
+            in_pos += (enc.total_in() as usize) - before_in;
+            out_pos += (enc.total_out() as usize) - before_out;
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+        out.extend_from_slice(&scratch[..out_pos]);
+        if scratch.capacity() > 131_072 {
+            *scratch = Vec::with_capacity(4096);
+        }
+        Ok(())
+    })
+}
+
 /// Run a complete Bedrock client session from initial transport connect through Play teardown.
 pub async fn run_bedrock_session(
     mut conn: BedrockTransportConn,
@@ -142,33 +249,46 @@ pub async fn run_bedrock_session(
     online_players: Arc<AtomicU32>,
 ) -> Result<()> {
     let mut compression_enabled = false;
+    let mut cipher: Option<BedrockCipher> = None;
+    let mut codec = BedrockCodec::for_protocol(cfg.protocol_version)
+        .unwrap_or_else(|| BedrockCodec::new(BedrockProtocolVersion::V944(cfg.protocol_version)));
     let send_bedrock = |tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
                         pkts: &[RawBedrockPacket],
                         comp_on: bool,
-                        cfg: &GeyserConfig|
+                        cfg: &GeyserConfig,
+                        cipher: Option<&mut BedrockCipher>|
      -> Result<()> {
         if pkts.is_empty() {
             return Ok(());
         }
-        let wire = encode_batch(pkts, comp_on, cfg.compression, cfg.compression_threshold)?;
+        let wire = encode_batch_with_cipher(
+            pkts,
+            comp_on,
+            cfg.compression,
+            cfg.compression_threshold,
+            cipher,
+        )?;
         tx.send(wire).map_err(|_| anyhow!("transport closed"))
     };
 
-    // 1. Handshake phase: RequestNetworkSettings -> NetworkSettings -> Login -> ResourcePacks
+    // 1. Handshake phase: RequestNetworkSettings -> NetworkSettings -> Login -> [ECDH] -> ResourcePacks
     let mut identity: Option<BedrockIdentity> = None;
     let mut packs_done = false;
+    let mut awaiting_c2s_handshake = false;
 
     while !packs_done {
         let Some(frame) = tokio::time::timeout(Duration::from_secs(15), conn.rx.recv()).await?
         else {
             return Ok(());
         };
-        let packets = decode_batch(&frame, compression_enabled)?;
+        let packets = decode_batch_with_cipher(&frame, compression_enabled, cipher.as_mut())?;
         for pkt in packets {
             match pkt.id {
                 PKT_REQUEST_NETWORK_SETTINGS => {
                     let client_proto = decode_request_network_settings(&pkt.body)?;
-                    if !cfg.is_protocol_supported(client_proto) {
+                    if let Some(negotiated) = BedrockCodec::for_protocol(client_proto) {
+                        codec = negotiated;
+                    } else if !cfg.is_protocol_supported(client_proto) {
                         let status = if client_proto < cfg.protocol_version {
                             PlayStatus::FailedClientOutdated
                         } else {
@@ -176,72 +296,101 @@ pub async fn run_bedrock_session(
                         };
                         let _ = send_bedrock(
                             &conn.tx,
-                            &[encode_play_status(status)],
+                            &[codec.encode_play_status(status)],
                             compression_enabled,
                             &cfg,
+                            cipher.as_mut(),
                         );
                         bail!("unsupported Bedrock protocol {client_proto}");
                     }
-                    let ns = encode_network_settings(
+                    let ns = codec.encode_network_settings(
                         cfg.compression_threshold,
                         cfg.compression.wire_id(),
                     );
-                    send_bedrock(&conn.tx, &[ns], false, &cfg)?;
+                    send_bedrock(&conn.tx, &[ns], false, &cfg, None)?;
                     compression_enabled = true;
                 }
                 PKT_LOGIN => {
-                    let login_data = decode_login(&pkt.body)?;
+                    let login_data = codec.decode_login(&pkt.body)?;
+                    if let Some(negotiated) = BedrockCodec::for_protocol(login_data.protocol_version)
+                    {
+                        codec = negotiated;
+                    }
                     let id = parse_login_identity(&login_data, &cfg)?;
                     tracing::info!(
                         peer = %conn.peer,
                         transport = conn.transport_name,
+                        protocol = codec.wire_protocol(),
                         bedrock_name = %id.bedrock_name,
                         java_name = %id.java_username,
                         java_uuid = %id.java_uuid,
                         "Bedrock player logging in"
                     );
+                    let client_pk = id.client_public_key_b64.clone();
                     identity = Some(id);
+
+                    // Enable P-384 ECDH + AES-256-CTR on RakNet when the client supplied a P-384 public key
+                    // (bypassed on NetherNet where WebRTC DTLS encrypts the transport).
+                    if !conn.is_dtls_encrypted()
+                        && !client_pk.is_empty()
+                        && let Ok(bundle) = server_initiate_handshake(&client_pk)
+                    {
+                        let s2c = codec.encode_server_to_client_handshake(&bundle.handshake_jwt);
+                        send_bedrock(&conn.tx, &[s2c], compression_enabled, &cfg, None)?;
+                        cipher = Some(bundle.cipher);
+                        awaiting_c2s_handshake = true;
+                    } else {
+                        send_bedrock(
+                            &conn.tx,
+                            &[
+                                codec.encode_play_status(PlayStatus::LoginSuccess),
+                                codec.encode_resource_packs_info(),
+                            ],
+                            compression_enabled,
+                            &cfg,
+                            cipher.as_mut(),
+                        )?;
+                    }
+                }
+                PKT_CLIENT_TO_SERVER_HANDSHAKE if awaiting_c2s_handshake => {
+                    awaiting_c2s_handshake = false;
                     send_bedrock(
                         &conn.tx,
                         &[
-                            encode_play_status(PlayStatus::LoginSuccess),
-                            encode_resource_packs_info(),
+                            codec.encode_play_status(PlayStatus::LoginSuccess),
+                            codec.encode_resource_packs_info(),
                         ],
                         compression_enabled,
                         &cfg,
+                        cipher.as_mut(),
                     )?;
                 }
                 PKT_RESOURCE_PACK_CLIENT_RESPONSE => {
-                    let st = decode_resource_pack_client_response(&pkt.body)?;
+                    let st = codec.decode_resource_pack_client_response(&pkt.body)?;
                     match st {
                         ResourcePackResponseStatus::Refused => {
                             let _ = send_bedrock(
                                 &conn.tx,
-                                &[encode_disconnect("Resource pack refused")],
+                                &[codec.encode_disconnect("Resource pack refused")],
                                 compression_enabled,
                                 &cfg,
+                                cipher.as_mut(),
                             );
                             return Ok(());
                         }
-                        ResourcePackResponseStatus::HaveAllPacks => {
+                        ResourcePackResponseStatus::HaveAllPacks
+                        | ResourcePackResponseStatus::SendPacks => {
                             send_bedrock(
                                 &conn.tx,
-                                &[encode_resource_pack_stack(&cfg.game_version)],
+                                &[codec.encode_resource_pack_stack(&cfg.game_version)],
                                 compression_enabled,
                                 &cfg,
+                                cipher.as_mut(),
                             )?;
                         }
                         ResourcePackResponseStatus::Completed => {
                             packs_done = true;
                             break;
-                        }
-                        ResourcePackResponseStatus::SendPacks => {
-                            send_bedrock(
-                                &conn.tx,
-                                &[encode_resource_pack_stack(&cfg.game_version)],
-                                compression_enabled,
-                                &cfg,
-                            )?;
                         }
                     }
                 }
@@ -258,9 +407,10 @@ pub async fn run_bedrock_session(
         Err(e) => {
             let _ = send_bedrock(
                 &conn.tx,
-                &[encode_disconnect(&format!("Backend unavailable: {e}"))],
+                &[codec.encode_disconnect(&format!("Backend unavailable: {e}"))],
                 compression_enabled,
                 &cfg,
+                cipher.as_mut(),
             );
             return Err(e);
         }
@@ -269,7 +419,7 @@ pub async fn run_bedrock_session(
     online_players.fetch_add(1, Ordering::Relaxed);
     let _guard = OnlineGuard(Arc::clone(&online_players));
 
-    let mut translator = SessionTranslator::new(identity, &cfg);
+    let mut translator = SessionTranslator::with_protocol(identity, &cfg, codec.wire_protocol());
 
     // 3. Bidirectional Play loop
     loop {
@@ -286,7 +436,7 @@ pub async fn run_bedrock_session(
                     }
                 }
                 if !tr.to_bedrock.is_empty()
-                    && send_bedrock(&conn.tx, &tr.to_bedrock, compression_enabled, &cfg).is_err()
+                    && send_bedrock(&conn.tx, &tr.to_bedrock, compression_enabled, &cfg, cipher.as_mut()).is_err()
                 {
                     break;
                 }
@@ -296,7 +446,7 @@ pub async fn run_bedrock_session(
             }
             bed_opt = conn.rx.recv() => {
                 let Some(frame) = bed_opt else { break };
-                let Ok(packets) = decode_batch(&frame, compression_enabled) else { continue };
+                let Ok(packets) = decode_batch_with_cipher(&frame, compression_enabled, cipher.as_mut()) else { continue };
                 let mut bedrock_replies = Vec::new();
                 let mut java_out: Vec<JavaOutbound> = Vec::new();
                 for pkt in &packets {
@@ -310,7 +460,7 @@ pub async fn run_bedrock_session(
                     }
                 }
                 if !bedrock_replies.is_empty()
-                    && send_bedrock(&conn.tx, &bedrock_replies, compression_enabled, &cfg).is_err()
+                    && send_bedrock(&conn.tx, &bedrock_replies, compression_enabled, &cfg, cipher.as_mut()).is_err()
                 {
                     break;
                 }
@@ -368,7 +518,8 @@ async fn connect_java_backend(
     id.java_uuid.encode(&mut hello);
     java.write_packet(login::serverbound::HELLO, &hello).await?;
 
-    // 3. Drive Java Login loop until LoginFinished
+    // 3. Drive Java Login loop until LoginFinished (26.4 deferred compression via options bitmask)
+    let mut pending_compression: Option<i32> = None;
     loop {
         let (pkt_id, body) = tokio::time::timeout(Duration::from_secs(10), java.read_packet()).await??;
         let mut r = body.as_slice();
@@ -377,11 +528,20 @@ async fn connect_java_backend(
                 let reason = mc_protocol::read_utf8(&mut r, 32767).unwrap_or_default();
                 bail!("Java login disconnected: {reason}");
             }
-            x if x == login::clientbound::LOGIN_COMPRESSION => {
+            x if x == login::clientbound::SETUP_COMPRESSION => {
                 let threshold = VarInt::decode(&mut r)
                     .map_err(|e| anyhow!("compression threshold: {e}"))?
                     .0;
-                java.compression_threshold = threshold;
+                pending_compression = Some(threshold);
+            }
+            x if x == login::clientbound::APPLY_OPTIONS => {
+                let options = body.first().copied().unwrap_or(0);
+                java.write_packet(login::serverbound::OPTIONS_APPLIED, &[]).await?;
+                if (options & mc_protocol::packets::login::connection_options::FLAG_COMPRESSION) != 0
+                    && let Some(t) = pending_compression.take()
+                {
+                    java.compression_threshold = t;
+                }
             }
             x if x == login::clientbound::CUSTOM_QUERY => {
                 let tx_id = VarInt::decode(&mut r)
@@ -412,11 +572,17 @@ async fn connect_java_backend(
                     .await?;
             }
             x if x == login::clientbound::LOGIN_FINISHED => {
+                let fin_options = body.last().copied().unwrap_or(0);
                 java.write_packet(login::serverbound::LOGIN_ACKNOWLEDGED, &[])
                     .await?;
+                if (fin_options & mc_protocol::packets::login::connection_options::FLAG_COMPRESSION) != 0
+                    && let Some(t) = pending_compression.take()
+                {
+                    java.compression_threshold = t;
+                }
                 break;
             }
-            x if x == login::clientbound::HELLO => {
+            x if x == login::clientbound::KEY => {
                 bail!("Java backend requested online-mode encryption (use offline/Velocity forwarding for Geyser)");
             }
             _ => {}

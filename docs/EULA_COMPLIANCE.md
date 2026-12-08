@@ -5,7 +5,7 @@ BeichenMC is an **unofficial** Rust implementation of the Minecraft: Java Editio
 ## Core Compliance Principles
 
 1. **Zero Mojang Assets Distributed in Git, Binaries, or Releases**
-   - This repository, default/release `beichenmc` / `beichenmc-proxy` binaries, and compiled crates (`data`, `worldgen`, `loot`, `advancements`, `beichen-menu`, `beichen-world`, `beichen-player`, `replay-wasm`, `beichen-via`) distribute **zero** Mojang-copyrighted game assets, JSON/NBT data tables, localization files (`en_us.json`), structure templates (`.nbt`), multi-version `mappings.bin.zlib` bundles, textures, sounds, JARs, or bytecode.
+   - This repository, default/release `beichenmc` / `beichenmc-proxy` binaries, and compiled crates (`data`, `worldgen`, `loot`, `advancements`, `beichen-menu`, `beichen-world`, `beichen-player`, `replay-wasm`, `beichen-via`, `beichen-bedrock`) distribute **zero** Mojang-copyrighted game assets, JSON/NBT data tables, localization files (`en_us.json`), structure templates (`.nbt`), multi-version or Bedrock `mappings.bin.zlib` bundles, textures, sounds, JARs, BDS binaries, or bytecode.
    - All game data tables are **gitignored** and loaded at runtime via `OnceLock` from `./vanilla-data/` (configurable via `--data-dir <dir>` or `BEICHEN_DATA_DIR`, with local fallback to `crates/*/assets/` during development) after being extracted locally on the user's machine from an official Mojang Minecraft server JAR under the Minecraft EULA.
 
 2. **Explicit EULA Acceptance Before Extraction & Server Startup**
@@ -16,6 +16,11 @@ BeichenMC is an **unofficial** Rust implementation of the Minecraft: Java Editio
      cargo run -p beichen-vanilla-extract -- extract --accept-eula --out ./vanilla-data
      ```
      (Alternatively, set `BEICHEN_ACCEPT_EULA=1` or place `eula=true` in `eula.txt`; pass `--data-dir <dir>` or `--out <dir>` to target another directory.)
+   - **Optional Bedrock crossplay mapping archive (`beichen-bedrock`):** Operators who enable native Bedrock crossplay generate the gitignored `./vanilla-data/bedrock/mappings.bin.zlib` archive locally under the Minecraft EULA from Mojang's official Bedrock Dedicated Server (BDS) release pinned in `versions/bedrock/<id>.toml` (SHA-256 verified):
+     ```bash
+     cargo run -p beichen-vanilla-extract -- extract-bedrock --accept-eula --out ./vanilla-data
+     # or: cargo xtask extract-bedrock --accept-eula
+     ```
    - **Optional multi-version proxy translation tables (`beichen-via`):** Native Minecraft 26.3 passthrough, Bedrock (`beichen-geyser`), Auth/Limbo, and Moderation work with `./vanilla-data/` alone. Operators who want bidirectional **Java 1.20–26.2** translation in `beichenmc-proxy` generate the gitignored `./vanilla-data/via/mappings.bin.zlib` table locally under the Minecraft EULA from user-supplied official server reports:
      ```bash
      python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib
@@ -41,8 +46,8 @@ cargo run -p beichen-vanilla-extract -- check-eula
 ```
 
 This automated gate fails if:
-- Any file under the gitignored Mojang asset directories (`vanilla-data/`, `crates/{data,loot,advancements,worldgen,beichen-world,beichen-menu,beichen-player}/assets/`, `crates/beichen-via/data/`) is staged or tracked in git.
-- Any `.nbt`, `.jar`, `.class`, `.ogg`, `.mcmeta`, `en_us.json`, `mappings.bin.zlib`, `.vanilla*`, or decompiler archive is tracked in git.
+- Any file under the gitignored Mojang asset directories (`vanilla-data/`, `crates/{data,loot,advancements,worldgen,beichen-world,beichen-menu,beichen-player}/assets/`, `crates/beichen-via/data/`, `crates/beichen-bedrock/data/`) is staged or tracked in git.
+- Any `.nbt`, `.jar`, `.class`, `.ogg`, `.mcmeta`, `.mcpack`, `.mcworld`, `bedrock_server`, `bedrock_server.exe`, `en_us.json`, `mappings.bin.zlib`, `.vanilla*`, or decompiler archive is tracked in git.
 - Public-facing documentation or build scripts claim verbatim asset copying or decompiled-source porting.
 
 ## What Contributors & AI Agents Must Never Commit

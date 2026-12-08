@@ -22,8 +22,7 @@ use mc_protocol::text::Text;
 use crate::response::{ElementType, ResponseTracker};
 use beichen_player::entity::store::{EntityKind, EntData};
 use crate::host::CommandHost;
-use mc_rules::effects::MobEffectInstance;
-use std::collections::BTreeMap;
+use mc_rules::effects::{EffectMap, MobEffectInstance};
 
 /// Resolve `minecraft:<name>` or bare `name` for damage types / mob effects.
 pub(crate) fn namespaced(tok: &str) -> String {
@@ -932,7 +931,7 @@ fn sample_weather(ctx: &mut CommandCtx, input: i32, range: (i32, i32)) -> i32 {
 /// Living entity's active effects (`LivingEntity.activeEffects`): a player's
 /// or a mob's effect map. `None` for a non-living entity, which
 /// `EffectCommands` skips (`EffectCommands`, `instanceof LivingEntity`).
-fn living_effects(server: &dyn CommandHost, eid: i32) -> Option<BTreeMap<u16, MobEffectInstance>> {
+fn living_effects(server: &dyn CommandHost, eid: i32) -> Option<EffectMap> {
     if let Some(p) = server.players().players.get(&eid) {
         return Some(p.effects.clone());
     }

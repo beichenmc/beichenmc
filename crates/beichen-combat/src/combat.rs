@@ -2220,7 +2220,7 @@ pub fn broadcast_swing(
 /// (`MobEffectUtil`): haste or conduit power shortens the swing by
 /// `1 + amplifier`; mining fatigue lengthens it by `2 * (1 + amplifier)`.
 pub fn modified_swing_duration(
-    effects: &std::collections::BTreeMap<u16, mc_rules::effects::MobEffectInstance>,
+    effects: &mc_rules::effects::EffectMap,
     base: i32,
 ) -> i32 {
     let effect_amp = |name: &str| -> Option<i32> {

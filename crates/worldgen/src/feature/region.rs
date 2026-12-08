@@ -215,6 +215,40 @@ impl LiveHeightmaps {
         self.data[index][local_x + (local_z << 4)]
     }
 
+    /// Read-only equivalent of [`Self::get_or_prime`]: returns the cached heightmap
+    /// value when already primed, or scans just `(local_x, local_z)` from the top
+    /// non-empty section without mutating cache state.
+    pub fn get_readonly(
+        &self,
+        map: HeightmapType,
+        chunk: &ProtoChunkSections,
+        local_x: usize,
+        local_z: usize,
+    ) -> i32 {
+        let index = live_index(map)
+            .unwrap_or_else(|| panic!("heightmap {map:?} is not a live heightmap"));
+        if self.primed[index] {
+            return self.data[index][local_x + (local_z << 4)];
+        }
+        let Some(top_sec) = chunk.highest_non_empty_section() else {
+            return self.min_y;
+        };
+        let sections = chunk.raw_sections();
+        let air_raw = BlockState::AIR.0;
+        let col_off = (local_z << 4) | local_x;
+        for sec_i in (0..=top_sec).rev() {
+            let sec = &sections[sec_i];
+            let base_y = self.min_y + ((sec_i as i32) << 4);
+            for ly in (0..16usize).rev() {
+                let raw = sec[(ly << 8) | col_off];
+                if raw != air_raw && map.is_opaque(BlockState(raw)) {
+                    return base_y + ly as i32 + 1;
+                }
+            }
+        }
+        self.min_y
+    }
+
     /// `Heightmap.update` (`Heightmap`) — the same incremental
     /// rule the surface stage's `ProtoChunkSections::set_surface_block` uses.
     pub fn update(
@@ -652,6 +686,28 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
             .heightmaps
             .get_or_prime(map, &chunk.sections, local_x, local_z)
     }
+
+    fn height_readonly(&self, map: HeightmapType, x: i32, z: i32) -> i32 {
+        let chunk_x = x >> 4;
+        let chunk_z = z >> 4;
+        let level_min_y = self.level_min_y();
+        let Some(chunk) = self.try_chunk_at(chunk_x, chunk_z) else {
+            return level_min_y;
+        };
+        let local_x = (x & 15) as usize;
+        let local_z = (z & 15) as usize;
+        if map.is_worldgen() {
+            let chunk = &chunk.sections;
+            return if map == HeightmapType::WorldSurfaceWg {
+                chunk.world_surface_wg[local_x + (local_z << 4)]
+            } else {
+                chunk.ocean_floor_wg[local_x + (local_z << 4)]
+            };
+        }
+        chunk
+            .heightmaps
+            .get_readonly(map, &chunk.sections, local_x, local_z)
+    }
 }
 
 impl FeatureLevel for FeatureRegion<'_, '_, '_> {
@@ -839,6 +895,17 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
             };
         }
         self.height(map, x, z)
+    }
+
+    fn get_height_readonly(&self, map: HeightmapType, x: i32, z: i32) -> i32 {
+        if !self.in_region(x >> 4, z >> 4) {
+            let level_min_y = self.level_min_y();
+            return match self.outer {
+                Some(outer) => outer.height(map, x, z),
+                None => level_min_y,
+            };
+        }
+        self.height_readonly(map, x, z)
     }
 
     /// `LevelReader.getMinY` — the level's, not the generator's

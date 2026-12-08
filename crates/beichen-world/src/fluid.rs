@@ -48,10 +48,13 @@ use crate::update::flags;
 pub struct FluidKind(pub u16);
 
 impl FluidKind {
+    // 26.4 collapsed `minecraft:fluid` to 3 entries: 0=empty, 1=water, 2=lava.
+    // `FLOWING_WATER`/`FLOWING_LAVA` remain as aliases for callers while source
+    // vs flowing is tracked via `BlockStatePhysics::fluid_source` / block level.
     pub const FLOWING_WATER: FluidKind = FluidKind(1);
-    pub const WATER: FluidKind = FluidKind(2);
-    pub const FLOWING_LAVA: FluidKind = FluidKind(3);
-    pub const LAVA: FluidKind = FluidKind(4);
+    pub const WATER: FluidKind = FluidKind(1);
+    pub const FLOWING_LAVA: FluidKind = FluidKind(2);
+    pub const LAVA: FluidKind = FluidKind(2);
 
     /// Registry id backing (`fluid_type` in `BlockStatePhysics` is this).
     #[inline]
@@ -59,13 +62,11 @@ impl FluidKind {
         self.0
     }
 
-    /// `Some(kind)` for the four ids, else `None` (empty / custom).
+    /// `Some(kind)` for water/lava (`1`/`2`), else `None` (empty / custom).
     pub fn from_id(id: u16) -> Option<FluidKind> {
         match id {
-            1 => Some(FluidKind::FLOWING_WATER),
-            2 => Some(FluidKind::WATER),
-            3 => Some(FluidKind::FLOWING_LAVA),
-            4 => Some(FluidKind::LAVA),
+            1 => Some(FluidKind::WATER),
+            2 => Some(FluidKind::LAVA),
             _ => None,
         }
     }
@@ -79,26 +80,24 @@ impl FluidKind {
     /// `WaterFluid.isSame` / `LavaFluid.isSame`.
     #[inline]
     pub fn is_same(self, other: FluidKind) -> bool {
-        matches!(
-            (self.0, other.0),
-            (1 | 2, 1 | 2) | (3 | 4, 3 | 4)
-        )
+        self.0 == other.0 && matches!(self.0, 1 | 2)
     }
 
     #[inline]
     pub fn is_water(self) -> bool {
-        matches!(self.0, 1 | 2)
+        self.0 == 1
     }
 
     #[inline]
     pub fn is_lava(self) -> bool {
-        matches!(self.0, 3 | 4)
+        self.0 == 2
     }
 
-    /// `FlowingFluid.isSourceBlockOfThisType` + source state.
+    /// Registry-level source check (in 26.4 both source and flowing share the
+    /// same `minecraft:fluid` id; inspect `phys.fluid_source` for state-level).
     #[inline]
     pub fn is_source(self) -> bool {
-        matches!(self.0, 2 | 4)
+        matches!(self.0, 1 | 2)
     }
     /// `FlowingFluid.getFlowing()` — the flowing member of this fluid's
     /// family (`WaterFluid.Flowing.getFlowing()` = `FLOWING_WATER`).
@@ -403,9 +402,11 @@ fn can_hold_any_fluid(state: BlockState) -> bool {
 }
 
 /// `FlowingFluid.canHoldSpecificFluid` — container `canPlaceLiquid` gate.
-fn can_hold_specific_fluid(state: BlockState, kind: FluidKind) -> bool {
+/// In 26.4 water/lava share a single fluid registry entry each, so `is_source`
+/// preserves `SimpleWaterloggedBlock`'s rule that only source water waterlogs.
+fn can_hold_specific_fluid(state: BlockState, kind: FluidKind, is_source: bool) -> bool {
     if is_liquid_block_container(state) {
-        can_place_liquid(state, kind) || is_rejecting_container(state.block().name())
+        (is_source && can_place_liquid(state, kind)) || is_rejecting_container(state.block().name())
     } else {
         true
     }
@@ -583,7 +584,7 @@ fn can_pass_through(
         target_pos,
         target_state,
         target_cell,
-    ) && can_hold_specific_fluid(target_state, kind.flowing())
+    ) && can_hold_specific_fluid(target_state, kind.flowing(), false)
 }
 
 fn can_maybe_pass_through(
@@ -763,7 +764,7 @@ impl<'s, S: LevelAccess> SpreadContext<'s, S> {
             true
         } else {
             can_hold_any_fluid(below_state)
-                && can_hold_specific_fluid(below_state, self.kind.flowing())
+                && can_hold_specific_fluid(below_state, self.kind.flowing(), false)
         };
         self.holes.push((k.0, k.1, h));
         h
@@ -836,7 +837,7 @@ fn get_spread(
         // source-conversion result is `WATER`/`LAVA`, everything else the
         // flowing variant.
         let new_kind = if source { kind.source() } else { kind.flowing() };
-        if !can_hold_specific_fluid(tstate, new_kind) {
+        if !can_hold_specific_fluid(tstate, new_kind, source) {
             continue;
         }
         let c = ctx.get_or_insert_with(|| SpreadContext::new(server, kind, pos));
@@ -970,7 +971,7 @@ fn is_water_hole(server: &impl LevelAccess, kind: FluidKind, top_pos: BlockPos, 
     if cell_at(server, below_pos).is_some_and(|c| c.kind.is_same(kind)) {
         return true;
     }
-    can_hold_any_fluid(below_state) && can_hold_specific_fluid(below_state, kind.flowing())
+    can_hold_any_fluid(below_state) && can_hold_specific_fluid(below_state, kind.flowing(), false)
 }
 
 /// `FlowingFluid.spread` (+ `spreadToSides`).
@@ -996,7 +997,7 @@ fn spread(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: 
             // fired, else the flowing variant).
             let new_kind = if source { kind.source() } else { kind.flowing() };
             if can_be_replaced_with(server, below_pos, below_state, below_cell.as_ref(), new_kind, DOWN)
-                && can_hold_specific_fluid(below_state, new_kind)
+                && can_hold_specific_fluid(below_state, new_kind, source)
             {
                 spread_to(server, kind, pos, below_pos, below_state, DOWN, amount, falling, source);
                 // `sourceNeighborCount >= 3` fast path: spread sideways too.

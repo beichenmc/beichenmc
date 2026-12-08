@@ -2766,3 +2766,32 @@ impl beichen_plugin_host::team_nametag::beichenmc::team_nametag::team_nametag::H
         Ok(())
     }
 }
+
+impl beichen_plugin_host::bedrock::beichenmc::bedrock::types::Host for FakeCtx {}
+
+impl beichen_plugin_host::bedrock::beichenmc::bedrock::host::Host for FakeCtx {
+    fn is_bedrock(&mut self, _player: String) -> R<bool> {
+        Ok(false)
+    }
+    fn device_os(
+        &mut self,
+        _player: String,
+    ) -> R<Option<beichen_plugin_host::bedrock::beichenmc::bedrock::types::BedrockDeviceOs>> {
+        Ok(None)
+    }
+    fn input_mode(
+        &mut self,
+        _player: String,
+    ) -> R<Option<beichen_plugin_host::bedrock::beichenmc::bedrock::types::BedrockInputMode>> {
+        Ok(None)
+    }
+    fn xuid(&mut self, _player: String) -> R<Option<String>> {
+        Ok(None)
+    }
+    fn get_player_info(
+        &mut self,
+        _player: String,
+    ) -> R<Option<beichen_plugin_host::bedrock::beichenmc::bedrock::types::BedrockPlayerInfo>> {
+        Ok(None)
+    }
+}
