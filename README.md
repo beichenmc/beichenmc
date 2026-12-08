@@ -23,7 +23,7 @@
   </a>
 </p>
 
-BeichenMC starts an existing survival world in under half a second, runs 50 players in ~400 MB of RAM with zero JVM garbage-collector pauses, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server — or pair it with the built-in proxy and 27 free WebAssembly plugins when you need more.
+BeichenMC boots a 26.3 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server — or pair it with the built-in proxy and 27 free WebAssembly plugins when you need more.
 
 ## Running
 
@@ -56,14 +56,15 @@ The [docs](https://beichen.uhce.top/docs) cover moving an existing Vanilla/Paper
 
 ## Benchmarks at a glance
 
-Measured side by side against tuned Purpur 26.3 (Aikar G1GC, Ryzen 9 5900XT, 8 pinned threads — full methodology and raw traces in [`docs/perf/v0.2.0-benchmarks.md`](docs/perf/v0.2.0-benchmarks.md)):
+Measured on bare-metal **AMD Ryzen 9 9900X** (4 pinned Zen 5 cores, AVX-512) against **Purpur 26.3**, **Paper 26.3**, and **Vanilla 26.3** using fair dynamic Java 25 G1GC heaps (`-Xms512M`, zero pre-touch inflation, post-GC verified — full methodology and raw JSON in [`docs/perf/v0.2.4-9900x-benchmarks.md`](docs/perf/v0.2.4-9900x-benchmarks.md)):
 
-| Workload | Purpur 26.3 | BeichenMC | Result |
+| Workload | Purpur / Paper / Vanilla 26.3 | BeichenMC `v0.2.4` | Result |
 |---|---:|---:|---|
-| Warm startup | 37.55 s | **0.38–0.45 s** | **~83× faster boot**, 153 MB idle RAM |
-| 50 walking players | 5.55 ms / 80.2% CPU | **3.63 ms / 21.9% CPU** | **1.5× faster ticks**, **3.7× less CPU**, 399 MB RAM |
-| 30 melee PvP players | 6.92 ms / 52.2% CPU | **2.71 ms / 17.1% CPU** | **2.6× faster ticks**, **3.1× less CPU**, 329 MB RAM |
-| 50 players + ~8,000 mobs | 190.3 ms (5.3 TPS) / 4,910 MB | **53.95 ms (18.6 TPS) / 2,712 MB** | **3.5× faster ticks**, **45% less RAM** |
+| Warm startup (26.3 world) | 37.6 s / 37.6 s / 6.2 s | **1.35 s** | **28× faster** than Paper/Purpur, 161 MB idle RAM |
+| Heavy survival (`night50`, 50p + mobs) | 145.5 ms (6.9 TPS) / 143.6 ms (7.0 TPS) / saturated | **61.2 ms (16.4 TPS)** | **2.4× faster ticks**, **6.0× tighter P99**, **−64% RAM** (2.5 vs 6.8–6.9 GB) |
+| 2× heavy `night50` simultaneous (100p, 14.7k mobs) | — (1 server already uses 6.8 GB) | **96.8 ms (10.4 TPS avg)** | **4.89 GB total RAM** across 2 servers (2 cores each, 0 kicks) |
+| 4× simultaneous 15-player SMP (60p) | 5.14 GB / 5.21 GB / 4.04 GB total | **1.35 GB total** (23.6% CPU) | **3.0–3.85× less RAM**, **3.7–4.6× less CPU**, 0.91 ms MSPT |
+| Fresh Overworld worldgen (1,024 chunks) | 48.3 / 47.3 / 48.3 ch/s (21.2–21.6 s) | **273.3 ch/s (3.75 s)** | **5.7× faster wall time**, **3.8–4.4× less CPU** (AVX-512 `v4`) |
 
 ## Building from source
 
