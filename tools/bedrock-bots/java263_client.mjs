@@ -1,18 +1,19 @@
-// Zero-dependency Node.js Minecraft Java Edition 26.3 (protocol 777) TCP client.
+// Zero-dependency Node.js Minecraft Java Edition 26.4 (protocol 778) TCP client.
 //
 // Uses only built-in `node:net`, `node:zlib`, `node:crypto`, and `node:events`.
-// Implements Handshake (777) -> Login (with optional zlib compression) ->
-// Configuration (SelectKnownPacks, KeepAlive, FinishConfiguration) -> Play
-// (Login, KeepAlive, ChunkBatch, PlayerPosition/AcceptTeleportation,
-// MovePlayerPos, ClientTickEnd, Chat, Attack, and decoding PlayerInfoUpdate,
-// AddEntity, BlockUpdate, SystemChat/PlayerChat).
+// Implements Handshake (778) -> Login (26.4 SetupCompression/ApplyOptions/LoginFinished
+// deferred zlib compression) -> Configuration (SelectKnownPacks, KeepAlive,
+// FinishConfiguration) -> Play (Login, KeepAlive, ChunkBatch, PlayerPosition/
+// AcceptTeleportation, MovePlayerPos, ClientTickEnd, Chat, Attack, and decoding
+// PlayerInfoUpdate, AddEntity, BlockUpdate, SystemChat/PlayerChat).
 
 import net from 'node:net';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
-export const JAVA_PROTOCOL_777 = 777;
+export const JAVA_PROTOCOL_778 = 778;
+export const JAVA_PROTOCOL_777 = JAVA_PROTOCOL_778;
 
 const CFG_CB = {
   DISCONNECT: 2,
@@ -28,35 +29,39 @@ const CFG_SB = {
 };
 const LOGIN_CB = {
   DISCONNECT: 0,
-  HELLO: 1,
+  KEY: 1,
   LOGIN_FINISHED: 2,
-  LOGIN_COMPRESSION: 3,
+  SETUP_COMPRESSION: 3,
+  APPLY_OPTIONS: 6,
 };
 const LOGIN_SB = {
   HELLO: 0,
   LOGIN_ACKNOWLEDGED: 3,
+  OPTIONS_APPLIED: 5,
 };
+const FLAG_COMPRESSION = 2;
 const PLAY_CB = {
   ADD_ENTITY: 1,
-  BLOCK_UPDATE: 8,
-  CHUNK_BATCH_FINISHED: 11,
-  DAMAGE_EVENT: 25,
-  DISCONNECT: 32,
-  DISGUISED_CHAT: 33,
-  ENTITY_POSITION_SYNC: 35,
-  HURT_ANIMATION: 43,
-  KEEP_ALIVE: 45,
-  LOGIN: 50,
-  MOVE_ENTITY_POS: 54,
-  MOVE_ENTITY_POS_ROT: 55,
-  PLAYER_CHAT: 66,
-  PLAYER_INFO_UPDATE: 71,
-  PLAYER_POSITION: 73,
-  SECTION_BLOCKS_UPDATE: 86,
-  SET_EQUIPMENT: 104,
-  SET_HEALTH: 106,
-  SWING_ANIMATION: 123,
-  SYSTEM_CHAT: 124,
+  ADD_ENTITY_MOTION: 2,
+  BLOCK_UPDATE: 9,
+  CHUNK_BATCH_FINISHED: 12,
+  DAMAGE_EVENT: 26,
+  DISCONNECT: 33,
+  DISGUISED_CHAT: 34,
+  ENTITY_POSITION_SYNC: 36,
+  HURT_ANIMATION: 44,
+  KEEP_ALIVE: 46,
+  LOGIN: 51,
+  MOVE_ENTITY_POS: 55,
+  MOVE_ENTITY_POS_ROT: 56,
+  PLAYER_CHAT: 67,
+  PLAYER_INFO_UPDATE: 72,
+  PLAYER_POSITION: 74,
+  SECTION_BLOCKS_UPDATE: 87,
+  SET_EQUIPMENT: 105,
+  SET_HEALTH: 107,
+  SWING_ANIMATION: 124,
+  SYSTEM_CHAT: 125,
 };
 const PLAY_SB = {
   ACCEPT_TELEPORTATION: 0,
@@ -152,6 +157,7 @@ export class Java263Client extends EventEmitter {
     this.uuid = offlineUuidBytes(username);
     this.state = 'handshake';
     this.compressionThreshold = -1;
+    this.pendingCompressionThreshold = -1;
     this.recvBuf = Buffer.alloc(0);
     this.socket = null;
     this.spawned = false;
@@ -184,11 +190,11 @@ export class Java263Client extends EventEmitter {
       this.socket = sock;
 
       sock.on('connect', () => {
-        // 1. Handshake (id 0): protocol 777, host, port, intent=2 (Login)
+        // 1. Handshake (id 0): protocol 778 (26.4), host, port, intent=2 (Login)
         const portBuf = Buffer.alloc(2);
         portBuf.writeUInt16BE(this.port, 0);
         this.sendPacket(0, Buffer.concat([
-          encodeVarInt(JAVA_PROTOCOL_777),
+          encodeVarInt(JAVA_PROTOCOL_778),
           encodeString(this.host),
           portBuf,
           encodeVarInt(2),
@@ -275,11 +281,23 @@ export class Java263Client extends EventEmitter {
 
   handlePacket(id, body) {
     if (this.state === 'login') {
-      if (id === LOGIN_CB.LOGIN_COMPRESSION) {
+      if (id === LOGIN_CB.SETUP_COMPRESSION) {
         const t = decodeVarInt(body, 0);
-        if (t) this.compressionThreshold = t.value;
+        if (t) this.pendingCompressionThreshold = t.value;
+      } else if (id === LOGIN_CB.APPLY_OPTIONS) {
+        const options = body.length > 0 ? body[0] : 0;
+        this.sendPacket(LOGIN_SB.OPTIONS_APPLIED);
+        if ((options & FLAG_COMPRESSION) !== 0 && this.pendingCompressionThreshold >= 0) {
+          this.compressionThreshold = this.pendingCompressionThreshold;
+          this.pendingCompressionThreshold = -1;
+        }
       } else if (id === LOGIN_CB.LOGIN_FINISHED) {
+        const finOptions = body.length > 0 ? body[body.length - 1] : 0;
         this.sendPacket(LOGIN_SB.LOGIN_ACKNOWLEDGED);
+        if ((finOptions & FLAG_COMPRESSION) !== 0 && this.pendingCompressionThreshold >= 0) {
+          this.compressionThreshold = this.pendingCompressionThreshold;
+          this.pendingCompressionThreshold = -1;
+        }
         this.state = 'configuration';
         // Send ClientInformation (locale, viewDist, chatMode, chatColors, skinParts, mainHand, textFilter, allowListing, particleStatus)
         this.sendPacket(CFG_SB.CLIENT_INFORMATION, Buffer.concat([

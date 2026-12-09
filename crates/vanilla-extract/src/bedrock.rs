@@ -864,9 +864,67 @@ fn prop_val<'a>(props: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
 }
 
 fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockStateMapping {
-    let is_waterlogged = prop_val(props, "waterlogged") == Some("true");
+    let is_waterlogged = prop_val(props, "waterlogged") == Some("true")
+        || matches!(
+            java_name,
+            "minecraft:seagrass"
+                | "minecraft:tall_seagrass"
+                | "minecraft:kelp"
+                | "minecraft:kelp_plant"
+                | "minecraft:bubble_column"
+        );
     let mut states: BTreeMap<&str, BedrockNbtVal> = BTreeMap::new();
     let short = java_name.strip_prefix("minecraft:").unwrap_or(java_name);
+
+    // 0. Implicitly waterlogged underwater blocks requiring canonical Bedrock properties.
+    match short {
+        "seagrass" => {
+            states.insert("sea_grass_type", BedrockNbtVal::Str("default".to_owned()));
+            return BlockStateMapping {
+                bedrock_runtime_id: bedrock_block_state_hash("minecraft:seagrass", &states),
+                is_waterlogged: true,
+            };
+        }
+        "tall_seagrass" => {
+            let kind = if prop_val(props, "half") == Some("upper") {
+                "double_top"
+            } else {
+                "double_bot"
+            };
+            states.insert("sea_grass_type", BedrockNbtVal::Str(kind.to_owned()));
+            return BlockStateMapping {
+                bedrock_runtime_id: bedrock_block_state_hash("minecraft:seagrass", &states),
+                is_waterlogged: true,
+            };
+        }
+        "kelp" => {
+            let age = prop_val(props, "age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 25);
+            states.insert("kelp_age", BedrockNbtVal::Int(age));
+            return BlockStateMapping {
+                bedrock_runtime_id: bedrock_block_state_hash("minecraft:kelp", &states),
+                is_waterlogged: true,
+            };
+        }
+        "kelp_plant" => {
+            states.insert("kelp_age", BedrockNbtVal::Int(0));
+            return BlockStateMapping {
+                bedrock_runtime_id: bedrock_block_state_hash("minecraft:kelp", &states),
+                is_waterlogged: true,
+            };
+        }
+        "bubble_column" => {
+            let drag = u8::from(prop_val(props, "drag") == Some("true"));
+            states.insert("drag_down", BedrockNbtVal::Byte(drag));
+            return BlockStateMapping {
+                bedrock_runtime_id: bedrock_block_state_hash("minecraft:bubble_column", &states),
+                is_waterlogged: true,
+            };
+        }
+        _ => {}
+    }
 
     // 1. Slabs: double slab uses a separate Bedrock block identifier and still carries minecraft:vertical_half="bottom".
     if short.ends_with("_slab") {
@@ -1419,6 +1477,21 @@ fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockS
             bits |= 8;
         }
         states.insert("vine_direction_bits", BedrockNbtVal::Int(bits));
+    } else if matches!(short, "leaf_litter" | "pink_petals" | "wildflowers") {
+        let amount = prop_val(props, "segment_amount")
+            .or_else(|| prop_val(props, "flower_amount"))
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let facing = match prop_val(props, "facing") {
+            Some(f @ ("north" | "south" | "east" | "west")) => f,
+            _ => "south",
+        };
+        states.insert("growth", BedrockNbtVal::Int(amount - 1));
+        states.insert(
+            "minecraft:cardinal_direction",
+            BedrockNbtVal::Str(facing.to_owned()),
+        );
     } else if short.ends_with("_sapling") {
         let age_bit = u8::from(prop_val(props, "stage") == Some("1"));
         states.insert("age_bit", BedrockNbtVal::Byte(age_bit));

@@ -126,13 +126,7 @@ fn set_biome(srv: &mut TestServer, biome: &str) {
         .expect("spawn chunk loaded");
     let idx = lc.chunk.section_index(201).expect("section holding y 201");
     let section = lc.chunk.section_mut(idx).expect("section present");
-    for qx in 0..4 {
-        for qy in 0..4 {
-            for qz in 0..4 {
-                section.biomes.set(qx, qy, qz, id);
-            }
-        }
-    }
+    section.biomes = mc_world::PalettedContainer::new(mc_world::ContainerKind::Biomes, id);
 }
 
 #[test]

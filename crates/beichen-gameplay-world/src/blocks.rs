@@ -2053,19 +2053,33 @@ pub fn roll_block_interact_loot(
     entity: Option<i32>,
 ) -> Vec<mc_protocol::item::ItemStack> {
     let interacting = entity.and_then(|e| {
-        server.player_entity_info( e).or_else(|| server.mob_entity_info( e))
+        server.player_entity_info(e).or_else(|| server.mob_entity_info(e))
     });
-    let sequence = mc_loot::named_table_random_sequence(table);
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence(table);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         block_state: Some(state),
         tool,
         interacting_entity: interacting.as_ref(),
         origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::named_table_drops_keep_empty(table, &ctx, &mut stream.rng());
+    let drops = tables.named_table_drops_keep_empty_with_enchantments(
+        table,
+        &ctx,
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     drops
 }

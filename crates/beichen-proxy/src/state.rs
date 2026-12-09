@@ -188,11 +188,11 @@ impl ProxyState {
     pub fn new(cfg: ProxyConfig, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         cfg.validate_security()?;
         // Warm up beichen-via multi-version tables if present; otherwise fall back cleanly to
-        // native MC 26.3 (protocol 777) passthrough + Bedrock mode without crashing startup.
+        // native MC 26.4 (protocol 778) passthrough + Bedrock mode without crashing startup.
         if let Err(err) = beichen_via::ViaMappings::try_global() {
             tracing::warn!(
                 "beichen-via multi-version tables (`via/mappings.bin.zlib`) not loaded ({err}); \
-                 continuing in native MC 26.3 (protocol 777) passthrough + Bedrock mode. \
+                 continuing in native MC 26.4 (protocol 778) passthrough + Bedrock mode. \
                  Generate locally under the Minecraft EULA: \
                  python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib"
             );

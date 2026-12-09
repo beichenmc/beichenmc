@@ -1176,12 +1176,14 @@ impl OverworldBiomeBuilder {
         }
     }
 
-    /// `OverworldBiomeBuilder.addUndergroundBiomes` (`OverworldBiomeBuilder`; sulfur caves added in 26.2).
+    /// `OverworldBiomeBuilder.addUndergroundBiomes` (`OverworldBiomeBuilder`;
+    /// sulfur caves added in 26.2, ice caves and non-lush humidity clamp added in 26.4).
     fn add_underground_biomes(&self, out: &mut Vec<(ParameterPoint, u16)>) {
+        let non_lush_humidity = Parameter::span(-1.0, 0.7);
         self.add_underground_biome(
             out,
             self.full_range,
-            self.full_range,
+            non_lush_humidity,
             Parameter::span(0.8, 1.0),
             self.full_range,
             self.full_range,
@@ -1201,7 +1203,7 @@ impl OverworldBiomeBuilder {
         self.add_underground_biome(
             out,
             self.full_range,
-            self.full_range,
+            non_lush_humidity,
             Parameter::span_params(self.coast_continentalness, self.inland_continentalness),
             Parameter::span_params(self.erosions[5], self.erosions[6]),
             Parameter::span(-1.1, -0.85),
@@ -1217,6 +1219,16 @@ impl OverworldBiomeBuilder {
             self.full_range,
             0.0,
             "minecraft:deep_dark",
+        );
+        self.add_underground_biome(
+            out,
+            Parameter::span(-1.0, -0.8),
+            non_lush_humidity,
+            Parameter::span_params(self.deep_ocean_continentalness, self.ocean_continentalness),
+            self.full_range,
+            Parameter::span(0.5, 1.1),
+            0.0,
+            "minecraft:ice_caves",
         );
     }
 
@@ -1498,10 +1510,11 @@ pub fn overworld_parameter_list() -> ParameterList<u16> {
 mod tests {
     use super::*;
 
-    /// `addUndergroundBiomes` (`OverworldBiomeBuilder`, 26.2): dripstone, lush,
-    /// then sulfur caves, then the deep-dark bottom biome.
+    /// `addUndergroundBiomes` (`OverworldBiomeBuilder`, 26.4): dripstone, lush,
+    /// sulfur caves, deep dark bottom biome, then ice caves, with non-lush
+    /// cave biomes clamped to humidity `[-1.0, 0.7]`.
     #[test]
-    fn underground_biomes_add_sulfur_caves_before_deep_dark() {
+    fn underground_biomes_match_26_4_order_and_parameters() {
         let mut out = Vec::new();
         OverworldBiomeBuilder::new().add_underground_biomes(&mut out);
         let ids: Vec<u16> = out.iter().map(|(_, id)| *id).collect();
@@ -1512,7 +1525,20 @@ mod tests {
                 biome("minecraft:lush_caves"),
                 biome("minecraft:sulfur_caves"),
                 biome("minecraft:deep_dark"),
+                biome("minecraft:ice_caves"),
             ]
         );
+        // Non-lush cave biomes (dripstone, sulfur, ice) all clamp humidity to [-1.0, 0.7].
+        for &idx in &[0usize, 2, 4] {
+            assert_eq!(out[idx].0.humidity, Parameter::span(-1.0, 0.7));
+        }
+        // Ice caves: T=[-1.0,-0.8], H=[-1.0,0.7], C=[-1.05,-0.19], E=[-1.0,1.0], D=[0.2,0.9], W=[0.5,1.1].
+        let ice = &out[4].0;
+        assert_eq!(ice.temperature, Parameter::span(-1.0, -0.8));
+        assert_eq!(ice.continentalness, Parameter::span(-1.05, -0.19));
+        assert_eq!(ice.erosion, Parameter::span(-1.0, 1.0));
+        assert_eq!(ice.depth, Parameter::span(0.2, 0.9));
+        assert_eq!(ice.weirdness, Parameter::span(0.5, 1.1));
+        assert_eq!(ice.offset, 0);
     }
 }

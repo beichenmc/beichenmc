@@ -123,6 +123,8 @@ pub struct ChunkIo {
     reqs: Vec<Sender<IoReq>>,
     resp: Receiver<IoResp>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// Count of queued `Save` / `SaveOwned` chunk writes not yet finished by workers.
+    pending_saves: Arc<AtomicUsize>,
     /// Resolved chunk `region/` dir (same directory workers read and write).
     pub region_dir: PathBuf,
     /// Resolved `entities/` region dir (sibling of the chunk `region/` dir)
@@ -279,6 +281,7 @@ impl ChunkIo {
         let edir = crate::entityio::entity_dir(&dir);
         std::fs::create_dir_all(&edir).ok();
         let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<IoResp>();
+        let pending_saves = Arc::new(AtomicUsize::new(0));
         let n = workers.clamp(1, 4);
         let mut reqs = Vec::with_capacity(n);
         let mut handles = Vec::with_capacity(n);
@@ -288,6 +291,7 @@ impl ChunkIo {
             let tx_resp = resp_tx.clone();
             let dir = dir.clone();
             let edir = edir.clone();
+            let pending = Arc::clone(&pending_saves);
             let range = range;
             handles.push(
                 std::thread::Builder::new()
@@ -295,12 +299,12 @@ impl ChunkIo {
                     .stack_size(mc_nbt::DECODE_THREAD_STACK)
                     .spawn(move || {
                         beichen_profiler::register_current_thread(&format!("chunk-io-{i}"));
-                        worker(dir, edir, range, rx, tx_resp)
+                        worker(dir, edir, range, rx, tx_resp, pending)
                     })
                     .expect("spawn chunk-io"),
             );
         }
-        Self { reqs, resp: resp_rx, workers: handles, region_dir: dir, entity_dir: edir }
+        Self { reqs, resp: resp_rx, workers: handles, pending_saves, region_dir: dir, entity_dir: edir }
     }
 
     /// Inert I/O handle with zero worker threads and no directory creation,
@@ -309,7 +313,19 @@ impl ChunkIo {
         let (_resp_tx, resp_rx) = crossbeam_channel::unbounded::<IoResp>();
         let rdir = world_dir.join("region");
         let edir = world_dir.join("entities");
-        Self { reqs: Vec::new(), resp: resp_rx, workers: Vec::new(), region_dir: rdir, entity_dir: edir }
+        Self {
+            reqs: Vec::new(),
+            resp: resp_rx,
+            workers: Vec::new(),
+            pending_saves: Arc::new(AtomicUsize::new(0)),
+            region_dir: rdir,
+            entity_dir: edir,
+        }
+    }
+
+    /// Queued chunk saves (`Save` / `SaveOwned`) not yet written by storage workers.
+    pub fn pending_saves(&self) -> usize {
+        self.pending_saves.load(Ordering::Relaxed)
     }
 
     fn dispatch(&self, pos: ChunkPos) -> Option<&Sender<IoReq>> {
@@ -331,7 +347,10 @@ impl ChunkIo {
     pub fn save(&self, pos: ChunkPos, nbt: Vec<u8>) {
         crate::savetrace::record(|| format!("queued chunk {} {}", pos.x, pos.z));
         if let Some(tx) = self.dispatch(pos) {
-            let _ = tx.send(IoReq::Save { pos, nbt });
+            self.pending_saves.fetch_add(1, Ordering::Relaxed);
+            if tx.send(IoReq::Save { pos, nbt }).is_err() {
+                self.pending_saves.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -341,7 +360,10 @@ impl ChunkIo {
     pub fn save_owned(&self, pos: ChunkPos, chunk: Box<Chunk>) {
         crate::savetrace::record(|| format!("queued chunk {} {}", pos.x, pos.z));
         if let Some(tx) = self.dispatch(pos) {
-            let _ = tx.send(IoReq::SaveOwned { pos, chunk });
+            self.pending_saves.fetch_add(1, Ordering::Relaxed);
+            if tx.send(IoReq::SaveOwned { pos, chunk }).is_err() {
+                self.pending_saves.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -505,6 +527,7 @@ fn worker(
     range: HeightRange,
     rx: Receiver<IoReq>,
     resp: Sender<IoResp>,
+    pending_saves: Arc<AtomicUsize>,
 ) {
     let mut files = RegionCache::new(dir);
     // Entity region files are owned by the same worker as the chunk region
@@ -542,7 +565,7 @@ fn worker(
         }
         match writes.pop_front() {
             Some(req) => {
-                if exec_write(req, &mut files, &mut efiles, &mut nbt_scratch, &resp) {
+                if exec_write(req, &mut files, &mut efiles, &mut nbt_scratch, &resp, &pending_saves) {
                     break 'outer;
                 }
             }
@@ -646,10 +669,12 @@ fn exec_write(
     efiles: &mut RegionCache,
     nbt_scratch: &mut Vec<u8>,
     resp: &Sender<IoResp>,
+    pending_saves: &AtomicUsize,
 ) -> bool {
     match req {
         IoReq::Save { pos, nbt } => {
             let _ = resp.send(save_chunk(files, pos, &nbt));
+            let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
         }
         IoReq::SaveOwned { pos, chunk } => {
             // Stream directly into the worker's reusable NBT buffer without
@@ -662,6 +687,7 @@ fn exec_write(
                     let _ = resp.send(IoResp::Saved { pos, error: Some(format!("encode: {e}")) });
                 }
             }
+            let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
         }
         IoReq::SaveEntities { pos, tag } => {
             // The NBT encode runs here, off the tick thread.
@@ -871,8 +897,9 @@ mod tests {
                 other => writes.push_back(other),
             }
         }
+        let pending = AtomicUsize::new(0);
         while let Some(req) = writes.pop_front() {
-            exec_write(req, files, efiles, &mut Vec::new(), resp);
+            exec_write(req, files, efiles, &mut Vec::new(), resp, &pending);
         }
     }
 

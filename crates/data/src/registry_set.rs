@@ -44,12 +44,14 @@
 //! static-table copy for the default (no datapacks) path.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mc_nbt::snbt::to_snbt;
 use mc_nbt::{Compound, Tag};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
+
+use crate::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 
 /// A JSON layer merged from the packs. Keyed by the document's
 /// registry-relative path inside `data/<ns>/` (e.g. `"worldgen/biome"`,
@@ -136,12 +138,10 @@ impl RegistrySet {
         }
     }
 
-    /// Build the overlay from `packs` (directories, applied in order —
-    /// later packs win per id, like datapack priority). `base(layer)`
-    /// supplies the vanilla JSON documents of each worldgen layer the
-    /// packs may touch (`"worldgen/biome"`, `"dimension"`, …); it is
-    /// consulted once per layer, lazily, and only when a pack actually
-    /// provides that layer.
+    /// Build the overlay from `packs` (directories or `.zip` archives, applied
+    /// in order — later packs win per id, like datapack priority). `base(layer)`
+    /// supplies the vanilla JSON documents of each worldgen layer the packs may
+    /// touch (`"worldgen/biome"`, `"dimension"`, …).
     ///
     /// Layers outside [`PACK_LAYERS`] are ignored — a terrain pack's
     /// loot tables and advancements do not belong to the worldgen
@@ -150,63 +150,49 @@ impl RegistrySet {
         packs: &[PathBuf],
         base: impl Fn(&str) -> Vec<(String, String)>,
     ) -> Result<Self, String> {
+        let stack = PackStack::open_strict(packs)?;
+        Self::load_from_stack(&stack, base)
+    }
+
+    /// Build the overlay from an already-opened [`PackStack`] (supporting both
+    /// unpacked directories and `.zip` archives, `pack.mcmeta` overlays, and
+    /// `pack.mcmeta` filters).
+    pub fn load_from_stack(
+        stack: &PackStack,
+        base: impl Fn(&str) -> Vec<(String, String)>,
+    ) -> Result<Self, String> {
         let mut this = Self::vanilla();
-        this.packs = packs
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
-            })
-            .collect();
-        // `(layer, id, json-or-none)` collected per pack, plus `.nbt`
-        // templates; later packs overwrite per id.
-        let mut docs: FxHashMap<String, FxHashMap<String, Option<String>>> =
-            FxHashMap::default();
-        for pack in packs {
-            let data = pack.join("data");
-            let Ok(namespaces) = std::fs::read_dir(&data) else {
-                return Err(format!("datapack {}: no data/ directory", pack.display()));
-            };
-            for ns in namespaces.flatten() {
-                let ns_path = ns.path();
-                let ns_name = ns.file_name().to_string_lossy().into_owned();
-                for layer in PACK_LAYERS {
-                    let dir = ns_path.join(layer);
-                    if !dir.is_dir() {
-                        continue;
-                    }
-                    collect_documents(&dir, &ns_name, layer, &mut docs)?;
-                }
-                // Vanilla's template directory is `data/<ns>/structure/` (`.nbt`),
-                // not a worldgen layer (`StructureTemplateManager`).
-                collect_templates(&ns_path.join("structure"), &ns_name, &mut this.nbt)?;
+        this.packs = stack.pack_ids();
+        for pack in stack.packs() {
+            if !pack.has_data_root() {
+                return Err(format!(
+                    "datapack {}: no data/ directory",
+                    pack.display_path().display()
+                ));
             }
         }
-        // Merge each layer over its vanilla base (pack order: later
-        // packs replace earlier entries per id). Every pack layer gets its
-        // base, even when no pack carries a document for it: an overlay of a
-        // structure-only pack must still resolve the vanilla `worldgen/noise`
-        // table (the density compiler's `unknown noise` panic).
-        let mut layers: Vec<String> = PACK_LAYERS.iter().map(|l| (*l).to_string()).collect();
-        for layer in docs.keys() {
-            if !layers.contains(layer) {
-                layers.push(layer.clone());
-            }
-        }
-        for layer in &layers {
+        // Collect `.nbt` structure templates (`data/<ns>/structure/*.nbt`).
+        this.nbt = stack
+            .collect_latest("structure", "nbt", MAX_ENTRY_BYTES)?
+            .entries;
+
+        // Merge each worldgen layer over its vanilla base (pack order: later
+        // packs replace earlier entries per id, and `filter.block` masks
+        // matching vanilla entries unless a pack re-adds them).
+        for &layer in PACK_LAYERS {
+            let collected = stack.collect_latest(layer, "json", MAX_ENTRY_BYTES)?;
             let mut merged: FxHashMap<String, String> = FxHashMap::default();
             for (id, json) in base(layer) {
-                merged.insert(id, json);
-            }
-            if let Some(ids) = docs.get(layer) {
-                for (id, doc) in ids {
-                    if let Some(doc) = doc {
-                        merged.insert(id.clone(), doc.clone());
-                    }
+                if !stack.is_vanilla_filtered(layer, &id, "json") {
+                    merged.insert(id, json);
                 }
             }
-            this.layers.insert(layer.clone(), merged);
+            for (id, bytes) in collected.entries {
+                let text = utf8_strip_bom(bytes)
+                    .map_err(|e| format!("{layer}/{id}.json: invalid UTF-8: {e}"))?;
+                merged.insert(id, text);
+            }
+            this.layers.insert(layer.to_string(), merged);
         }
         // The synced overlay (biome + dimension_type) over the
         // merged worldgen/biome + dimension_type layers — built
@@ -214,13 +200,70 @@ impl RegistrySet {
         // overlaid biome ids (pack biomes included).
         this.build_synced();
         // Biome tags: base from the static table, then pack merges.
-        this.merge_biome_tags(packs)?;
+        this.merge_biome_tags(stack)?;
         Ok(this)
     }
 
     /// The packs applied, in order (diagnostics).
     pub fn packs(&self) -> &[String] {
         &self.packs
+    }
+
+    /// Whether any pack in `stack` carries worldgen/dimension/structure/biome-tag
+    /// documents (used at boot so pure function/loot packs in `<world>/datapacks`
+    /// do not force a full worldgen overlay).
+    pub fn stack_has_worldgen(stack: &PackStack) -> bool {
+        let target = crate::pack::PackFormatVersion::current_data();
+        for pack in stack.packs() {
+            let overlays = pack.meta().active_overlays(target);
+            match pack {
+                crate::pack::PackSource::Dir { root, .. } => {
+                    let mut roots = vec![root.join("data")];
+                    for ov in overlays {
+                        roots.push(root.join(ov).join("data"));
+                    }
+                    for data_dir in roots {
+                        let Ok(nss) = std::fs::read_dir(&data_dir) else {
+                            continue;
+                        };
+                        for ns in nss.flatten() {
+                            let ns_path = ns.path();
+                            if PACK_LAYERS.iter().any(|l| ns_path.join(l).is_dir())
+                                || ns_path.join("structure").is_dir()
+                                || ns_path.join("tags").join("worldgen").join("biome").is_dir()
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                crate::pack::PackSource::Zip { archive, .. } => {
+                    let mut prefixes = vec!["data/".to_string()];
+                    for ov in overlays {
+                        prefixes.push(format!("{ov}/data/"));
+                    }
+                    for entry in archive.entries() {
+                        for prefix in &prefixes {
+                            let Some(after) = entry.name.strip_prefix(prefix) else {
+                                continue;
+                            };
+                            let Some((_, rel)) = after.split_once('/') else {
+                                continue;
+                            };
+                            if rel.starts_with("worldgen/")
+                                || rel.starts_with("dimension/")
+                                || rel.starts_with("dimension_type/")
+                                || rel.starts_with("structure/")
+                                || rel.starts_with("tags/worldgen/biome/")
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// One merged JSON document by layer + id (`"worldgen/biome"`,
@@ -377,7 +420,7 @@ impl RegistrySet {
     }
 
     /// Merge biome tags from every pack over the static base.
-    fn merge_biome_tags(&mut self, packs: &[PathBuf]) -> Result<(), String> {
+    fn merge_biome_tags(&mut self, stack: &PackStack) -> Result<(), String> {
         // `(replace, ids)` per tag, in file order: the static table
         // first, then every pack's `data/<ns>/tags/worldgen/biome/*.json`.
         let mut raw: FxHashMap<String, (bool, Vec<String>)> = FxHashMap::default();
@@ -393,6 +436,9 @@ impl RegistrySet {
             .unwrap_or(&[]);
         if let Some(base) = crate::tags::registry("minecraft:worldgen/biome") {
             for (tag, ids) in base {
+                if stack.is_vanilla_filtered("tags/worldgen/biome", tag, "json") {
+                    continue;
+                }
                 let mut names: Vec<String> = Vec::with_capacity(ids.len());
                 for id in ids.iter() {
                     let index = usize::try_from(*id)
@@ -405,81 +451,52 @@ impl RegistrySet {
                 raw.insert(tag.to_string(), (false, names));
             }
         }
-        for pack in packs {
-            let dir = pack.join("data");
-            let Ok(namespaces) = std::fs::read_dir(&dir) else {
+        let layered = stack.collect_layered("tags/worldgen/biome", "json", MAX_ENTRY_BYTES)?;
+        let mut tag_keys: Vec<String> = layered.keys().cloned().collect();
+        tag_keys.sort();
+        for tag_key in tag_keys {
+            let Some(docs) = layered.get(&tag_key) else {
                 continue;
             };
-            for ns in namespaces.flatten() {
-                let tag_dir = ns.path().join("tags").join("worldgen").join("biome");
-                if !tag_dir.is_dir() {
-                    continue;
-                }
-                let ns_name = ns.file_name().to_string_lossy().into_owned();
-                // Tags may be nested (`tags/worldgen/biome/has_structure/x.json`
-                // → `#ns:has_structure/x`), so walk the tree and key by the
-                // path relative to the tag root.
-                let mut stack = vec![tag_dir.clone()];
-                while let Some(dir) = stack.pop() {
-                    let Ok(entries) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                            stack.push(path);
-                            continue;
-                        }
-                        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                            continue;
-                        }
-                        let Ok(rel) = path.strip_prefix(&tag_dir) else {
-                            continue;
-                        };
-                        let tag_path = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                        let text =
-                            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-                        let v: Value =
-                            serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
-                        let replace = v["replace"].as_bool().unwrap_or(false);
-                        let mut ids: Vec<String> = Vec::new();
-                        if let Some(arr) = v["values"].as_array() {
-                            for item in arr {
-                                let s = match item {
-                                    Value::String(s) => s.clone(),
-                                    // Optional entry wrapper: {"id": ..., "required": bool}.
-                                    Value::Object(map) => {
-                                        match map.get("id").and_then(Value::as_str) {
-                                            Some(id)
-                                                if map
-                                                    .get("required")
-                                                    .and_then(Value::as_bool)
-                                                    .unwrap_or(true) =>
-                                            {
-                                                id.to_string()
-                                            }
-                                            _ => continue,
-                                        }
-                                    }
-                                    _ => continue,
-                                };
-                                ids.push(s);
-                            }
-                        }
-                        match raw.entry(format!("{}:{tag_path}", ns_name)) {
-                            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                if replace {
-                                    slot.get_mut().1 = ids;
-                                } else {
-                                    slot.get_mut().1.extend(ids);
+            for bytes in docs {
+                let text = utf8_strip_bom(bytes.clone())
+                    .map_err(|e| format!("biome tag {tag_key}: invalid UTF-8: {e}"))?;
+                let v: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("biome tag {tag_key}: {e}"))?;
+                let replace = v["replace"].as_bool().unwrap_or(false);
+                let mut ids: Vec<String> = Vec::new();
+                if let Some(arr) = v["values"].as_array() {
+                    for item in arr {
+                        let s = match item {
+                            Value::String(s) => s.clone(),
+                            // Optional entry wrapper: {"id": ..., "required": bool}.
+                            Value::Object(map) => match map.get("id").and_then(Value::as_str) {
+                                Some(id)
+                                    if map
+                                        .get("required")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true) =>
+                                {
+                                    id.to_string()
                                 }
-                                slot.get_mut().0 |= replace;
-                            }
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert((replace, ids));
-                            }
+                                _ => continue,
+                            },
+                            _ => continue,
+                        };
+                        ids.push(s);
+                    }
+                }
+                match raw.entry(tag_key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if replace {
+                            slot.get_mut().1 = ids;
+                        } else {
+                            slot.get_mut().1.extend(ids);
                         }
+                        slot.get_mut().0 |= replace;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((replace, ids));
                     }
                 }
             }
@@ -566,83 +583,6 @@ fn compare_identifier(a: &str, b: &str) -> std::cmp::Ordering {
     let (a_ns, a_path) = a.split_once(':').unwrap_or(("minecraft", a));
     let (b_ns, b_path) = b.split_once(':').unwrap_or(("minecraft", b));
     a_path.cmp(b_path).then_with(|| a_ns.cmp(b_ns))
-}
-
-/// Collect `(layer, id, json-or-none)` pairs of every `.json` under
-/// `dir` (recursively — ids may be nested like
-/// `minecraft:village/plains/town_centers`). Ids are prefixed with the
-/// namespace.
-fn collect_documents(
-    dir: &Path,
-    ns: &str,
-    layer: &str,
-    docs: &mut FxHashMap<String, FxHashMap<String, Option<String>>>,
-) -> Result<(), String> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let id = document_id(dir, ns, &path)?;
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = match text.strip_prefix('\u{FEFF}') {
-                Some(stripped) => stripped.to_string(),
-                None => text,
-            };
-            docs.entry(layer.to_string())
-                .or_default()
-                .insert(id, Some(text));
-        }
-    }
-    Ok(())
-}
-
-/// Collect the `.nbt` structure templates under `dir` (`data/<ns>/structure/`),
-/// keyed `<ns>:<path>` (`StructureTemplateManager`:
-/// `FileToIdConverter("structure", ".nbt")`). Templates are not a worldgen
-/// registry layer: a template is referenced by pool elements and features
-/// (`TemplateFeature`, `FossilFeature`, `SinglePoolElement`), so it needs no
-/// structure JSON of its own.
-fn collect_templates(dir: &Path, ns: &str, nbt: &mut NbtMap) -> Result<(), String> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("nbt") {
-                continue;
-            }
-            let id = document_id(dir, ns, &path)?;
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            nbt.insert(id, bytes);
-        }
-    }
-    Ok(())
-}
-
-/// `<ns>:<path relative to dir, without extension>`.
-fn document_id(dir: &Path, ns: &str, path: &Path) -> Result<String, String> {
-    let rel = path
-        .strip_prefix(dir)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let stem = rel.with_extension("").to_string_lossy().replace('\\', "/");
-    Ok(format!("{ns}:{stem}"))
 }
 
 /// The synced registry's biome names, in network order.
@@ -838,15 +778,49 @@ mod datapack_tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&layer_dir, layer_dir.join("loop_back")).unwrap();
 
-        let mut docs = FxHashMap::default();
-        collect_documents(&layer_dir, "testns", "worldgen/biome", &mut docs)
+        let stack = PackStack::open_strict(std::slice::from_ref(&base))
+            .expect("pack opens");
+        let collected = stack
+            .collect_latest("worldgen/biome", "json", MAX_ENTRY_BYTES)
             .expect("cyclic symlink must not loop or error");
-        let biome_docs = docs.get("worldgen/biome").expect("layer populated");
-        let text = biome_docs
+        let raw = collected
+            .entries
             .get("testns:bom_biome")
-            .and_then(|o| o.as_deref())
             .expect("bom_biome present");
+        let text = utf8_strip_bom(raw.clone()).expect("valid utf8");
         assert_eq!(text, "{\"temperature\":0.5}", "leading UTF-8 BOM must be stripped");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registry_set_loads_zip_datapack_with_templates_and_overlays() {
+        let zip_bytes = crate::pack::zip::build_zip(&[
+            (
+                "pack.mcmeta",
+                br#"{"pack":{"description":"zip worldgen","min_format":1,"max_format":200},"overlays":{"entries":[{"directory":"ov","min_format":100,"max_format":200}]}}"#,
+                true,
+            ),
+            (
+                "data/zipns/worldgen/noise/custom.json",
+                br#"{"firstOctave":-4,"amplitudes":[1.0]}"#,
+                true,
+            ),
+            (
+                "ov/data/zipns/worldgen/noise/custom.json",
+                br#"{"firstOctave":-5,"amplitudes":[2.0]}"#,
+                true,
+            ),
+            ("data/zipns/structure/hut.nbt", b"\x0a\x00\x00", false),
+        ]);
+        let stack = PackStack::from_sources(vec![
+            crate::pack::PackSource::from_zip_bytes("wg.zip", zip_bytes).unwrap(),
+        ]);
+        let set = RegistrySet::load_from_stack(&stack, |_| Vec::new()).expect("load zip registry set");
+        assert_eq!(set.packs(), ["wg.zip"]);
+        assert_eq!(
+            set.json("worldgen/noise", "zipns:custom"),
+            Some(r#"{"firstOctave":-5,"amplitudes":[2.0]}"#)
+        );
+        assert_eq!(set.template_nbt("zipns:hut"), Some(&b"\x0a\x00\x00"[..]));
     }
 }

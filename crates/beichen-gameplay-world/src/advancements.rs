@@ -575,25 +575,37 @@ fn grant_rewards(server: &mut beichen_state::ServerState, eid: i32, rewards: &Ad
 /// `LootTable.getRandomItems` with `ADVANCEMENT_REWARD` (`this_entity` + `origin`), each stack
 /// given to the player the way `/give` hands items over.
 fn grant_loot(server: &mut beichen_state::ServerState, eid: i32, table: &str) {
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return };
+    let tables = server.core().loot_tables.clone();
     let Some(table_def) = tables.get(table) else {
-        tracing::warn!("advancement loot reward {table}: table not embedded");
+        tracing::warn!("advancement loot reward {table}: table not found");
         return;
     };
-    let Some(info) = server.player_entity_info( eid) else { return };
+    let Some(info) = server.player_entity_info(eid) else { return };
     let Some(p) = server.players().players.get(&eid) else { return };
     let origin = [p.pos.x, p.pos.y, p.pos.z];
     let level = server.entity_level(eid);
-    // `LootTable.getRandomItems(params)` (AdvancementRewards): the table's named sequence, else the level random.
-    let sequence = mc_loot::named_table_random_sequence(table);
+    let sequence = tables.named_random_sequence(table);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         this_entity: Some(&info),
         origin: Some(origin),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let stacks = mc_loot::eval_table_with_enchantments(table_def, &ctx, &server.core().enchantments, &mut stream.rng());
+    let stacks = mc_loot::eval_table_with_tables_and_enchantments(
+        table_def,
+        &ctx,
+        Some(&tables),
+        &server.core().enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     for s in stacks {
         if let Err(e) = server.give_item_stack(eid, s.item.name(), s.count, s.patch) {

@@ -781,6 +781,47 @@ pub fn translate_update_tags(
                     } else {
                         mapped_ids.push(id);
                     }
+                } else if reg_name == "minecraft:fluid" {
+                    // 26.4 removed `flowing_water` (1) and `flowing_lava` (3):
+                    //   <=26.3: 0=empty, 1=flowing_water, 2=water, 3=flowing_lava, 4=lava
+                    //   >=26.4: 0=empty, 1=water, 2=lava
+                    if backend_ver >= ProtocolVersion::V26_4 && client_ver < ProtocolVersion::V26_4 {
+                        match id {
+                            0 => mapped_ids.push(0),
+                            1 => {
+                                mapped_ids.push(1);
+                                mapped_ids.push(2);
+                            }
+                            2 => {
+                                mapped_ids.push(3);
+                                mapped_ids.push(4);
+                            }
+                            _ => {}
+                        }
+                    } else if backend_ver < ProtocolVersion::V26_4 && client_ver >= ProtocolVersion::V26_4 {
+                        let mapped = match id {
+                            0 => Some(0),
+                            1 | 2 => Some(1),
+                            3 | 4 => Some(2),
+                            _ => None,
+                        };
+                        if let Some(m) = mapped && !mapped_ids.contains(&m) {
+                            mapped_ids.push(m);
+                        }
+                    } else {
+                        mapped_ids.push(id);
+                    }
+                } else if reg_name == "minecraft:point_of_interest_type" {
+                    // 26.4 swapped `test_instance` (19 <-> 20) and `lightning_rod` (20 <-> 19).
+                    if (backend_ver >= ProtocolVersion::V26_4) != (client_ver >= ProtocolVersion::V26_4) {
+                        mapped_ids.push(match id {
+                            19 => 20,
+                            20 => 19,
+                            other => other,
+                        });
+                    } else {
+                        mapped_ids.push(id);
+                    }
                 } else if let Some(dyn_map) = state
                     .tag_dynamic_maps
                     .get(&reg_name)
@@ -1330,6 +1371,7 @@ fn is_env_attr_supported(key: &str, dst: ProtocolVersion) -> bool {
         "gameplay/straw_bed_rule"
         | "gameplay/creature_world_gen_spawn_probability"
         | "gameplay/natural_mob_spawns" => dst >= ProtocolVersion::V26_3,
+        "visual/has_sky_occluder" => dst >= ProtocolVersion::V26_4,
         _ => true,
     }
 }

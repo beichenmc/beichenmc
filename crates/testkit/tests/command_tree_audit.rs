@@ -97,6 +97,7 @@ fn sample(arg: &ArgumentKind) -> Vec<String> {
         // ships none, so an inline function is the sample, as for the providers above).
         ArgumentKind::ItemSlot => vec!["container.0".into()],
         ArgumentKind::LootPredicate => vec!["minecraft:block/fast_cooking".into()],
+        ArgumentKind::LootTable => vec!["minecraft:blocks/stone".into()],
         ArgumentKind::ItemPredicate => vec!["minecraft:stone".into()],
         // `ItemParser.readItem` checks the id at parse time: a real item, with its `[…]` list when there is one.
         ArgumentKind::Item => vec!["minecraft:stone".into()],

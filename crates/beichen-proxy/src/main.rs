@@ -197,7 +197,7 @@ async fn async_main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "beichenmc-proxy — Rust Velocity-compatible proxy with Java 1.20–26.3 translation, native Bedrock (beichen-geyser), beichen-auth & beichen-bans\n\
+                    "beichenmc-proxy — Rust Velocity-compatible proxy with Java 1.20–26.4 translation, native Bedrock (beichen-geyser), beichen-auth & beichen-bans\n\
                      \n\
                      USAGE:\n\
                        beichenmc-proxy [--config <proxy.toml|velocity.toml>] [--data-dir <dir>] [--accept-eula] [--check-config]\n\
@@ -290,8 +290,8 @@ async fn async_main() -> Result<()> {
     if let Err(err) = beichen_via::ViaMappings::try_global() {
         tracing::warn!(
             "Optional multi-version `beichen-via` tables (`via/mappings.bin.zlib`) not found ({err}); \
-             running in native MC 26.3 (protocol 777) passthrough + Bedrock mode. \
-             To enable Java 1.20–26.2 cross-version translation, generate local mappings under the \
+             running in native MC 26.4 (protocol 778) passthrough + Bedrock mode. \
+             To enable Java 1.20–26.3 cross-version translation, generate local mappings under the \
              Minecraft EULA via: python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib"
         );
         beichen_via::ViaMappings::init_native_26_3_fallback();

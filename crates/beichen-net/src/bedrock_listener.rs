@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use beichen_bedrock::auth::{parse_login_identity_full, MOJANG_BEDROCK_ROOT_KEY_B64};
+use beichen_bedrock::auth::{
+    parse_login_identity_full, verify_transport_identity_binding, AccountLinkStore,
+    SqliteAccountLinkStore, MOJANG_BEDROCK_ROOT_KEY_B64,
+};
 use beichen_bedrock::bridge::{BedrockNativeOut, JavaToBedrockEncoder};
 use beichen_bedrock::config::{BedrockAuthType, CompressionAlgo, GeyserConfig, TransportMode};
 use beichen_bedrock::crypto::{server_initiate_handshake, BedrockCipher};
@@ -20,7 +23,7 @@ use beichen_bedrock::nethernet::signaling::{spawn_nethernet_signaling, Signaling
 use beichen_bedrock::proto::batch::{
     decode_batch_with_cipher, encode_batch_with_cipher, RawBedrockPacket,
 };
-use beichen_bedrock::proto::codec::{BedrockCodec, BedrockProtocolVersion, PROTOCOL_2225};
+use beichen_bedrock::proto::codec::{BedrockCodec, BedrockProtocolVersion, PROTOCOL_2259};
 use beichen_bedrock::proto::inventory::{
     decode_item_stack_request, encode_container_close, encode_player_enchant_options,
     encode_player_hotbar, BedrockEnchantmentInstance, BedrockEnchantmentOption,
@@ -29,19 +32,21 @@ use beichen_bedrock::proto::inventory::{
 };
 use beichen_bedrock::proto::io::BedrockBlockPos;
 use beichen_bedrock::proto::packets::{
-    decode_command_request, decode_container_close_full, decode_request_chunk_radius,
-    decode_request_network_settings, decode_respawn, BedrockInventoryTx, PlayStatus,
-    PlayerAuthInputData, ResourcePackResponseStatus, PKT_ANIMATE, PKT_BLOCK_ENTITY_DATA,
-    PKT_CLIENT_TO_SERVER_HANDSHAKE, PKT_COMMAND_REQUEST, PKT_CONTAINER_CLOSE, PKT_DISCONNECT,
-    PKT_INTERACT, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST, PKT_LOGIN, PKT_MOB_EQUIPMENT,
+    decode_chat_v2259, decode_client_movement_prediction_sync, decode_command_request,
+    decode_container_close_full, decode_request_chunk_radius, decode_request_network_settings,
+    decode_respawn, BedrockInventoryTx, PlayStatus, PlayerAuthInputData,
+    ResourcePackResponseStatus, PKT_ANIMATE, PKT_BLOCK_ENTITY_DATA, PKT_CHAT,
+    PKT_CLIENT_MOVEMENT_PREDICTION_SYNC, PKT_CLIENT_TO_SERVER_HANDSHAKE, PKT_COMMAND_REQUEST,
+    PKT_CONTAINER_CLOSE, PKT_DISCONNECT, PKT_EMOTE, PKT_INTERACT, PKT_INVENTORY_TRANSACTION,
+    PKT_ITEM_STACK_REQUEST, PKT_LECTERN_UPDATE, PKT_LOGIN, PKT_MOB_EQUIPMENT,
     PKT_MODAL_FORM_RESPONSE, PKT_NETWORK_STACK_LATENCY, PKT_PACKET_VIOLATION_WARNING,
-    PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT, PKT_REQUEST_CHUNK_RADIUS,
-    PKT_REQUEST_NETWORK_SETTINGS, PKT_RESOURCE_PACK_CLIENT_RESPONSE, PKT_RESPAWN,
-    PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_SUB_CHUNK_REQUEST, PKT_TEXT,
+    PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT, PKT_POSITION_TRACKING_DB_CLIENT_REQUEST,
+    PKT_REQUEST_CHUNK_RADIUS, PKT_REQUEST_NETWORK_SETTINGS, PKT_RESOURCE_PACK_CLIENT_RESPONSE,
+    PKT_RESPAWN, PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_SUB_CHUNK_REQUEST, PKT_TEXT,
 };
 use beichen_bedrock::proto::world_ui::{
     decode_modal_form_response, decode_network_stack_latency, decode_packet_violation_warning,
-    decode_sub_chunk_request, encode_network_stack_latency,
+    decode_sub_chunk_request, encode_network_stack_latency, AIM_ASSIST_ACTION_CLEAR,
 };
 use beichen_bedrock::raknet::server::spawn_udp_transport;
 use beichen_bedrock::raknet::session::BedrockTransportConn;
@@ -55,15 +60,13 @@ use tokio::sync::{mpsc, watch};
 
 use crate::bedrock::{
     BedrockAuthInputEvent, BedrockBlockAction, BedrockBlockActionKind, BedrockContainerId,
-    BedrockHotbarDropEvent, BedrockInputFlags, BedrockItemUseAction, BedrockOutboundEvent,
-    BedrockSessionMeta, BedrockSignUpdateEvent, BedrockStackAction, BedrockStackRequest,
-    BedrockStackResponse, BedrockStackResponseStatus, BedrockStackSlotInfo, ClientProtocol,
+    BedrockEmoteEvent, BedrockHotbarDropEvent, BedrockInputFlags, BedrockItemUseAction,
+    BedrockLecternUpdateEvent, BedrockOutboundEvent, BedrockSessionMeta, BedrockSignUpdateEvent,
+    BedrockStackAction, BedrockStackRequest, BedrockStackResponse, BedrockStackResponseStatus,
+    BedrockStackSlotInfo, ClientProtocol,
 };
 use crate::config::Config;
 use crate::{ClientInfo, ConnHandle, Handshake, InGate, NetEvent, NetShared, OutMsg, Profile};
-
-/// `ClientboundCloseForm` packet ID (`0x136`).
-const PKT_CLIENTBOUND_CLOSE_FORM: u32 = 0x136;
 
 /// Running handle for the native Bedrock listener (RakNet UDP + optional NetherNet signaling).
 pub struct RunningBedrockListener {
@@ -112,10 +115,20 @@ pub fn build_geyser_config(cfg: &Config) -> GeyserConfig {
     g.motd_line1 = motd1;
     g.motd_line2 = b.motd_line2.clone();
     g.max_players = cfg.max_players.max(1) as u32;
-    g.protocol_version = PROTOCOL_2225;
-    g.game_version = "1.26.66".into();
+    g.protocol_version = PROTOCOL_2259;
+    g.game_version = "1.26.70".into();
     g.compression = CompressionAlgo::Zlib;
     g.compression_threshold = 256;
+    g.signaling.advertise_addresses = b.signaling.advertise_addresses.clone();
+    g.signaling.http_bind = b.signaling.http_bind.clone();
+    g.signaling.tls_cert = b.signaling.tls_cert.clone();
+    g.signaling.tls_key = b.signaling.tls_key.clone();
+    g.signaling.identity_key_path = b.signaling.identity_key_path.clone();
+    g.signaling.trusted_proxies = b.signaling.trusted_proxies.clone();
+    g.signaling.require_client_identity = b.signaling.require_client_identity;
+    g.signaling.account_link_db = b.signaling.account_link_db.clone();
+    g.disable_aim_assist = b.disable_aim_assist;
+    g.emote_offhand_swap = b.emote_offhand_swap;
     g
 }
 
@@ -279,7 +292,7 @@ async fn run_bedrock_session(
         "Bedrock RequestNetworkSettings received"
     );
     let codec = BedrockCodec::for_protocol(client_proto)
-        .unwrap_or_else(|| BedrockCodec::new(BedrockProtocolVersion::V2225(PROTOCOL_2225)));
+        .unwrap_or_else(|| BedrockCodec::new(BedrockProtocolVersion::V2259(PROTOCOL_2259)));
 
     send_pkts(
         &conn.tx,
@@ -304,7 +317,26 @@ async fn run_bedrock_session(
         .test_root_key_b64
         .as_deref()
         .unwrap_or(MOJANG_BEDROCK_ROOT_KEY_B64);
-    let identity = parse_login_identity_full(&login_data, &gcfg, root_key, None)?;
+    let mut identity = parse_login_identity_full(&login_data, &gcfg, root_key, None)?;
+    if let Some(ref transport_id) = conn.transport_identity {
+        if let Err(err) = verify_transport_identity_binding(&identity, transport_id) {
+            let _ = send_pkts(
+                &conn.tx,
+                &[codec.encode_disconnect("Transport identity mismatch")],
+                compression_enabled,
+                &mut cipher,
+            );
+            bail!("Bedrock transport-to-login identity mismatch: {err}");
+        }
+    }
+    if let Some(ref db_path) = gcfg.signaling.account_link_db
+        && !identity.xuid.is_empty()
+        && let Ok(store) = SqliteAccountLinkStore::open(db_path)
+        && let Ok(Some(linked)) = store.lookup_by_xuid(&identity.xuid)
+    {
+        identity.java_uuid = linked.java_uuid;
+        identity.java_username = linked.java_username;
+    }
     tracing::info!(
         peer = %conn.peer,
         transport = conn.transport_name,
@@ -470,12 +502,25 @@ async fn run_bedrock_session(
     let mut action_seq = 0i32;
     let mut last_inbound = tokio::time::Instant::now();
     let mut latency_seq = 1u64;
+    let (skin_tx, mut skin_rx) =
+        mpsc::unbounded_channel::<(uuid::Uuid, beichen_bedrock::auth::BedrockSkin)>();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(10));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     'play: loop {
         tokio::select! {
             _ = shared.cancel.cancelled() => break,
+            Some((skin_uuid, fetched_skin)) = skin_rx.recv() => {
+                let refresh_pkts = encoder.encode_skin_refresh(skin_uuid, fetched_skin);
+                if !refresh_pkts.is_empty() {
+                    let _ = send_pkts(
+                        &conn.tx,
+                        &refresh_pkts,
+                        compression_enabled,
+                        &mut cipher,
+                    );
+                }
+            }
             _ = idle_tick.tick() => {
                 if last_inbound.elapsed() >= Duration::from_secs(60) {
                     tracing::info!(
@@ -528,10 +573,56 @@ async fn run_bedrock_session(
                                         on_ground,
                                         auth.tick,
                                     );
+                                    let mut ev = map_auth_input(&auth);
+                                    // Intercept clicks & punches on cached Java ItemFrame / GlowItemFrame
+                                    // blocks (Bedrock models frames as blocks) back into Java entity actions.
                                     if let Some(ref ii) = auth.item_interaction
                                         && ii.action_type == 0
                                     {
-                                        encoder.set_last_interacted_block(ii.block_pos);
+                                        if let Some(frame_eid) = encoder.item_frame_at(ii.block_pos) {
+                                            let mut body = Vec::new();
+                                            jsb::Interact {
+                                                entity_id: frame_eid,
+                                                hand: 0,
+                                                location: Vec3::new(0.0, 0.0, 0.0),
+                                                using_secondary_action: ev.flags.sneaking,
+                                            }
+                                            .encode(&mut body);
+                                            let _ = shared.queue_play_packet(
+                                                conn_id,
+                                                js::INTERACT,
+                                                Bytes::from(body),
+                                                &in_gate,
+                                            );
+                                            ev.item_use = None;
+                                        } else {
+                                            encoder.set_last_interacted_block(ii.block_pos);
+                                        }
+                                    }
+                                    if !ev.block_actions.is_empty() {
+                                        let mut filtered = Vec::with_capacity(ev.block_actions.len());
+                                        for ba in ev.block_actions.drain(..) {
+                                            let bp = BedrockBlockPos::new(ba.pos[0], ba.pos[1], ba.pos[2]);
+                                            if let Some(frame_eid) = encoder.item_frame_at(bp) {
+                                                if matches!(
+                                                    ba.kind,
+                                                    BedrockBlockActionKind::StartBreak
+                                                        | BedrockBlockActionKind::PredictDestroyBlock
+                                                ) {
+                                                    let mut body = Vec::new();
+                                                    jsb::Attack { entity_id: frame_eid }.encode(&mut body);
+                                                    let _ = shared.queue_play_packet(
+                                                        conn_id,
+                                                        js::ATTACK,
+                                                        Bytes::from(body),
+                                                        &in_gate,
+                                                    );
+                                                }
+                                            } else {
+                                                filtered.push(ba);
+                                            }
+                                        }
+                                        ev.block_actions = filtered;
                                     }
                                     if let Some(ref req) = auth.item_stack_request {
                                         match map_stack_request(req) {
@@ -562,7 +653,6 @@ async fn run_bedrock_session(
                                             }
                                         }
                                     }
-                                    let ev = map_auth_input(&auth);
                                     let _ = shared.inbound.send(NetEvent::BedrockAuthInput {
                                         conn: conn_id,
                                         input: ev,
@@ -663,6 +753,24 @@ async fn run_bedrock_session(
                                 let _ = shared.queue_play_packet(conn_id, js::CHAT, Bytes::from(body), &in_gate);
                             }
                         }
+                        PKT_CHAT => {
+                            if let Ok((_author, msg)) = decode_chat_v2259(&pkt.body)
+                                && !msg.is_empty()
+                            {
+                                let mut body = Vec::new();
+                                jsb::Chat {
+                                    message: msg,
+                                    time_stamp: McInstant(0),
+                                    salt: 0,
+                                    signature: None,
+                                    last_seen_offset: 0,
+                                    last_seen_acknowledged: BitSet::new(),
+                                    last_seen_checksum: 0,
+                                }
+                                .encode(&mut body);
+                                let _ = shared.queue_play_packet(conn_id, js::CHAT, Bytes::from(body), &in_gate);
+                            }
+                        }
                         PKT_COMMAND_REQUEST => {
                             if let Ok(cmd) = decode_command_request(&pkt.body) {
                                 let clean = cmd.strip_prefix('/').unwrap_or(&cmd).to_string();
@@ -679,15 +787,20 @@ async fn run_bedrock_session(
                             }
                         }
                         PKT_CONTAINER_CLOSE => {
-                            if let Ok((win_id, ctype, _server_side)) = decode_container_close_full(&pkt.body) {
+                            if let Ok((win_id, ctype, server_side)) = decode_container_close_full(&pkt.body) {
+                                encoder.note_client_container_close(win_id);
                                 // Bedrock requires the server to echo ContainerClose(server_initiated=false)
-                                // before the client will allow reopening the inventory/container.
-                                let _ = send_pkts(
-                                    &conn.tx,
-                                    &[encode_container_close(win_id, ctype, false)],
-                                    compression_enabled,
-                                    &mut cipher,
-                                );
+                                // ONLY for client-initiated closes (`!server_side`). When `server_side == true`,
+                                // the client is acknowledging a server-initiated ContainerClose; echoing `false`
+                                // triggers a retail PacketViolationWarning.
+                                if !server_side {
+                                    let _ = send_pkts(
+                                        &conn.tx,
+                                        &[encode_container_close(win_id, ctype, false)],
+                                        compression_enabled,
+                                        &mut cipher,
+                                    );
+                                }
                                 let mut body = Vec::new();
                                 jsb::ContainerClose { container_id: i32::from(win_id) }.encode(&mut body);
                                 let _ = shared.queue_play_packet(conn_id, js::CONTAINER_CLOSE, Bytes::from(body), &in_gate);
@@ -697,6 +810,19 @@ async fn run_bedrock_session(
                             if let Ok((_, action, bpos, face)) = codec.decode_player_action(&pkt.body) {
                                 action_seq = action_seq.wrapping_add(1);
                                 let pos = BlockPos::new(bpos.x, bpos.y, bpos.z);
+                                if let Some(frame_eid) = encoder.item_frame_at(bpos) {
+                                    if matches!(action, 0 | 2 | 13) {
+                                        let mut body = Vec::new();
+                                        jsb::Attack { entity_id: frame_eid }.encode(&mut body);
+                                        let _ = shared.queue_play_packet(
+                                            conn_id,
+                                            js::ATTACK,
+                                            Bytes::from(body),
+                                            &in_gate,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let java_action = match action {
                                     0 => Some(0), // START_DESTROY_BLOCK
                                     1 => Some(2), // ABORT_DESTROY_BLOCK (26.3 ordinal)
@@ -753,25 +879,42 @@ async fn run_bedrock_session(
                                         ..
                                     } => {
                                         if action_type == 0 {
-                                            encoder.set_last_interacted_block(block_pos);
-                                            let mut body = Vec::new();
-                                            jsb::UseItemOn {
-                                                hand: 0,
-                                                block_hit: BlockHitResult {
-                                                    pos: BlockPos::new(block_pos.x, block_pos.y, block_pos.z),
-                                                    direction: face.clamp(0, 5) as u8,
-                                                    cursor: Vec3::new(
-                                                        click_pos.x as f64,
-                                                        click_pos.y as f64,
-                                                        click_pos.z as f64,
-                                                    ),
-                                                    inside: false,
-                                                    world_border_hit: false,
-                                                },
-                                                sequence: action_seq,
+                                            if let Some(frame_eid) = encoder.item_frame_at(block_pos) {
+                                                let mut body = Vec::new();
+                                                jsb::Interact {
+                                                    entity_id: frame_eid,
+                                                    hand: 0,
+                                                    location: Vec3::new(0.0, 0.0, 0.0),
+                                                    using_secondary_action: false,
+                                                }
+                                                .encode(&mut body);
+                                                let _ = shared.queue_play_packet(
+                                                    conn_id,
+                                                    js::INTERACT,
+                                                    Bytes::from(body),
+                                                    &in_gate,
+                                                );
+                                            } else {
+                                                encoder.set_last_interacted_block(block_pos);
+                                                let mut body = Vec::new();
+                                                jsb::UseItemOn {
+                                                    hand: 0,
+                                                    block_hit: BlockHitResult {
+                                                        pos: BlockPos::new(block_pos.x, block_pos.y, block_pos.z),
+                                                        direction: face.clamp(0, 5) as u8,
+                                                        cursor: Vec3::new(
+                                                            click_pos.x as f64,
+                                                            click_pos.y as f64,
+                                                            click_pos.z as f64,
+                                                        ),
+                                                        inside: false,
+                                                        world_border_hit: false,
+                                                    },
+                                                    sequence: action_seq,
+                                                }
+                                                .encode(&mut body);
+                                                let _ = shared.queue_play_packet(conn_id, js::USE_ITEM_ON, Bytes::from(body), &in_gate);
                                             }
-                                            .encode(&mut body);
-                                            let _ = shared.queue_play_packet(conn_id, js::USE_ITEM_ON, Bytes::from(body), &in_gate);
                                         } else if action_type == 1 {
                                             let mut body = Vec::new();
                                             jsb::UseItem {
@@ -992,6 +1135,63 @@ async fn run_bedrock_session(
                                 );
                             }
                         }
+                        PKT_EMOTE => {
+                            if cfg.bedrock.emote_offhand_swap
+                                && let Ok(emote) = codec.decode_emote(&pkt.body)
+                            {
+                                let _ = shared.inbound.send(NetEvent::BedrockEmote {
+                                    conn: conn_id,
+                                    event: BedrockEmoteEvent {
+                                        emote_id: emote.emote_id,
+                                    },
+                                });
+                            }
+                        }
+                        PKT_LECTERN_UPDATE => {
+                            if let Ok(lu) = codec.decode_lectern_update(&pkt.body) {
+                                let _ = shared.inbound.send(NetEvent::BedrockLecternUpdate {
+                                    conn: conn_id,
+                                    event: BedrockLecternUpdateEvent {
+                                        pos: [lu.pos.x, lu.pos.y, lu.pos.z],
+                                        page: lu.page,
+                                        page_count: lu.page_count,
+                                        drop_book: lu.drop_book,
+                                    },
+                                });
+                            }
+                        }
+                        PKT_POSITION_TRACKING_DB_CLIENT_REQUEST => {
+                            if let Ok((_req_action, tracking_id)) =
+                                codec.decode_position_tracking_db_client_request(&pkt.body)
+                            {
+                                let resp = encoder.handle_position_tracking_request(tracking_id);
+                                let _ = send_pkts(
+                                    &conn.tx,
+                                    &[resp],
+                                    compression_enabled,
+                                    &mut cipher,
+                                );
+                            }
+                        }
+                        PKT_CLIENT_MOVEMENT_PREDICTION_SYNC => {
+                            if let Ok(sync) = decode_client_movement_prediction_sync(&pkt.body) {
+                                tracing::debug!(
+                                    conn_id,
+                                    flags_lo = format!("0x{:x}", sync.actor_flags_low),
+                                    flags_hi = format!("0x{:x}", sync.actor_flags_high),
+                                    scale = sync.bounding_box_scale,
+                                    bbox_w = sync.bounding_box_width,
+                                    bbox_h = sync.bounding_box_height,
+                                    speed = sync.movement_speed,
+                                    jump = sync.jump_strength,
+                                    flying = sync.flying,
+                                    "Bedrock ClientMovementPredictionSync diagnostic"
+                                );
+                            }
+                        }
+                        // Client-side visual/telemetry hints handled server-authoritatively:
+                        // 0x1B = ActorEvent (client eating-bite echo), 0x166 = ServerboundCursorItemDrag.
+                        beichen_bedrock::proto::packets::PKT_ACTOR_EVENT | 0x166 => {}
                         other_id => {
                             tracing::debug!(
                                 conn_id,
@@ -1019,7 +1219,9 @@ async fn run_bedrock_session(
                     match msg {
                         OutMsg::BedrockNative(ev) => match ev {
                             BedrockOutboundEvent::CloseForms => {
-                                out_pkts.push(RawBedrockPacket::new(PKT_CLIENTBOUND_CLOSE_FORM, Vec::new()));
+                                let p = beichen_bedrock::forms::encode_close_form();
+                                out_bytes += p.body.len() + 4;
+                                out_pkts.push(p);
                             }
                             BedrockOutboundEvent::OpenContainer(spec) => {
                                 let p = encoder.encode_open_container_override(
@@ -1073,6 +1275,38 @@ async fn run_bedrock_session(
                                 out_bytes += p.body.len() + 4;
                                 out_pkts.push(p);
                             }
+                            BedrockOutboundEvent::SyncSlot {
+                                window_id,
+                                slot,
+                                item,
+                            } => {
+                                let maps = beichen_bedrock::mapping::BedrockMappings::global();
+                                let br_item = encoder.java_slot_to_bedrock_with_encoder(&item, maps);
+                                let mut emitted = Vec::new();
+                                let p = encoder.codec.encode_inventory_slot_tracked(
+                                    u32::from(window_id),
+                                    slot,
+                                    &br_item,
+                                    &mut emitted,
+                                );
+                                crate::bedrock::push_emitted_slot_ids(conn_id, &emitted);
+                                out_bytes += p.body.len() + 4;
+                                out_pkts.push(p);
+                            }
+                            BedrockOutboundEvent::EatingItem { runtime_id, item } => {
+                                let maps = beichen_bedrock::mapping::BedrockMappings::global();
+                                let br_item = encoder.java_slot_to_bedrock_with_encoder(&item, maps);
+                                if br_item.network_id != 0 {
+                                    let data = (br_item.network_id << 16) | (br_item.metadata as i32 & 0xFFFF);
+                                    let p = encoder.codec.encode_actor_event(
+                                        runtime_id,
+                                        beichen_bedrock::bridge::tables::actor_event::FEED,
+                                        data,
+                                    );
+                                    out_bytes += p.body.len() + 4;
+                                    out_pkts.push(p);
+                                }
+                            }
                             BedrockOutboundEvent::Disconnect { reason } => {
                                 close_reason = Some(format!("BedrockNative::Disconnect({reason})"));
                                 out_pkts.extend(encoder.on_bedrock_native(&BedrockNativeOut::Disconnect { reason }));
@@ -1092,9 +1326,30 @@ async fn run_bedrock_session(
                             // skip Java `LevelChunkWithLight` completely.
                             if id != jc::LEVEL_CHUNK_WITH_LIGHT {
                                 let res = encoder.on_java_packet(id, &body);
+                                crate::bedrock::push_emitted_slot_ids(conn_id, &res.emitted_slot_ids);
                                 for p in res.to_bedrock {
                                     out_bytes += p.body.len() + 4;
                                     out_pkts.push(p);
+                                }
+                                if id == jc::LOGIN && cfg.bedrock.disable_aim_assist {
+                                    let p = codec.encode_client_camera_aim_assist(
+                                        "",
+                                        AIM_ASSIST_ACTION_CLEAR,
+                                        false,
+                                    );
+                                    out_bytes += p.body.len() + 4;
+                                    out_pkts.push(p);
+                                }
+                                for (suuid, surl, sslim, scape) in res.pending_skin_fetches {
+                                    let tx = skin_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(skin) = beichen_bedrock::skin::JavaSkinCache::global()
+                                            .fetch_and_cache_with_cape(&surl, sslim, scape.as_deref())
+                                            .await
+                                        {
+                                            let _ = tx.send((suuid, skin));
+                                        }
+                                    });
                                 }
                                 for (ack_id, ack_body) in res.java_acks {
                                     if ack_id == js::KEEP_ALIVE
@@ -1137,9 +1392,21 @@ async fn run_bedrock_session(
                                     && id != jc::LEVEL_CHUNK_WITH_LIGHT
                                 {
                                     let res = encoder.on_java_packet(id, r);
+                                    crate::bedrock::push_emitted_slot_ids(conn_id, &res.emitted_slot_ids);
                                     for p in res.to_bedrock {
                                         out_bytes += p.body.len() + 4;
                                         out_pkts.push(p);
+                                    }
+                                    for (suuid, surl, sslim, scape) in res.pending_skin_fetches {
+                                        let tx = skin_tx.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(skin) = beichen_bedrock::skin::JavaSkinCache::global()
+                                                .fetch_and_cache_with_cape(&surl, sslim, scape.as_deref())
+                                                .await
+                                            {
+                                                let _ = tx.send((suuid, skin));
+                                            }
+                                        });
                                     }
                                     for (ack_id, ack_body) in res.java_acks {
                                         if ack_id == js::KEEP_ALIVE
@@ -1187,6 +1454,7 @@ async fn run_bedrock_session(
     }
 
     handle.closed.store(true, Ordering::Relaxed);
+    crate::bedrock::clear_emitted_slot_ids(conn_id);
     online_players.fetch_sub(1, Ordering::Relaxed);
     shared.conns.lock().remove(&conn_id);
     let _ = shared.inbound.send(NetEvent::Disconnected(conn_id));
@@ -1236,12 +1504,23 @@ fn to_native_out(ev: BedrockOutboundEvent) -> Option<BedrockNativeOut> {
             center_z,
             radius_blocks,
         },
+        BedrockOutboundEvent::LevelEvent {
+            event_id,
+            pos,
+            data,
+        } => BedrockNativeOut::LevelEvent {
+            event_id,
+            pos,
+            data,
+        },
         BedrockOutboundEvent::Disconnect { reason } => BedrockNativeOut::Disconnect { reason },
         BedrockOutboundEvent::CloseForms
         | BedrockOutboundEvent::OpenContainer(_)
         | BedrockOutboundEvent::CloseContainer(_)
         | BedrockOutboundEvent::EnchantOptions(_)
-        | BedrockOutboundEvent::HotbarSelect { .. } => return None,
+        | BedrockOutboundEvent::HotbarSelect { .. }
+        | BedrockOutboundEvent::SyncSlot { .. }
+        | BedrockOutboundEvent::EatingItem { .. } => return None,
     })
 }
 

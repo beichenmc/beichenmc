@@ -326,9 +326,25 @@ pub struct BedrockSignalingConfig {
     pub url: Option<String>,
     /// NetherNet network identifier advertised to signaling peers (0 = auto-generate on boot).
     pub network_id: u64,
-    /// STUN server URIs for ICE negotiation.
+    /// Public IPv4/IPv6 addresses advertised in ICE-lite SDP host candidates.
+    pub advertise_addresses: Vec<String>,
+    /// Optional separate TCP bind address for builtin `/v1/join` signaling.
+    pub http_bind: Option<String>,
+    /// PEM certificate chain path enabling native `rustls` HTTPS `/v1/join` (required for iOS).
+    pub tls_cert: Option<String>,
+    /// PEM private key path paired with `tls_cert`.
+    pub tls_key: Option<String>,
+    /// Persistent PKCS#8 P-384 operator identity key path (preserves TOFU pinning across restarts).
+    pub identity_key_path: Option<String>,
+    /// Trusted reverse-proxy IPs/CIDRs allowed to supply `X-Forwarded-For`.
+    pub trusted_proxies: Vec<String>,
+    /// Require verified `a=identity` JWS before allocating WebRTC state on `POST /v1/join`.
+    pub require_client_identity: bool,
+    /// Optional SQLite database path for `xuid -> java_uuid` account linking.
+    pub account_link_db: Option<String>,
+    /// Legacy STUN server URIs (ICE-lite does not require STUN).
     pub stun_servers: Vec<String>,
-    /// Optional TURN relay URIs for symmetric-NAT traversal.
+    /// Optional TURN relay URIs.
     pub turn_servers: Vec<String>,
 }
 
@@ -338,7 +354,15 @@ impl Default for BedrockSignalingConfig {
             enabled: false,
             url: None,
             network_id: 0,
-            stun_servers: vec!["stun:stun.l.google.com:19302".into()],
+            advertise_addresses: Vec::new(),
+            http_bind: None,
+            tls_cert: None,
+            tls_key: None,
+            identity_key_path: None,
+            trusted_proxies: Vec::new(),
+            require_client_identity: false,
+            account_link_db: None,
+            stun_servers: Vec::new(),
             turn_servers: Vec::new(),
         }
     }
@@ -372,6 +396,14 @@ pub struct BedrockConfig {
     pub show_coordinates: bool,
     /// Allow uploading Bedrock skins to MineSkin for Java viewers (default `false`).
     pub skins_mineskin: bool,
+    /// When `true`, sends `ClientCameraAimAssist(Clear, false)` on join to disable Bedrock aim
+    /// assist on competitive PvP / UHC servers (default `false`).
+    #[serde(alias = "disable-aim-assist")]
+    pub disable_aim_assist: bool,
+    /// When `true`, inbound `Emote` (`0x8A`) triggers a mainhand/offhand swap for Touch and
+    /// Gamepad players (default `true`).
+    #[serde(alias = "emote-offhand-swap")]
+    pub emote_offhand_swap: bool,
     /// Optional `[bedrock.signaling]` sub-table for NetherNet ICE/WebRTC signaling.
     #[serde(default)]
     pub signaling: BedrockSignalingConfig,
@@ -391,6 +423,8 @@ impl Default for BedrockConfig {
             view_distance: 8,
             show_coordinates: true,
             skins_mineskin: false,
+            disable_aim_assist: false,
+            emote_offhand_swap: true,
             signaling: BedrockSignalingConfig::default(),
         }
     }
@@ -2255,5 +2289,25 @@ level = 2
         cfg_plain.apply_server_property("level-type", "FLAT").unwrap();
         assert!(cfg_plain.is_flat_world());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bedrock_config_aim_assist_and_emote_offhand_defaults_and_overrides() {
+        let def = BedrockConfig::default();
+        assert!(!def.disable_aim_assist);
+        assert!(def.emote_offhand_swap);
+
+        // Legacy [bedrock] table omitting the new fields remains backwards-compatible.
+        let legacy: Config = toml::from_str("[bedrock]\nenabled = true\n").unwrap();
+        assert!(legacy.bedrock.enabled);
+        assert!(!legacy.bedrock.disable_aim_assist);
+        assert!(legacy.bedrock.emote_offhand_swap);
+
+        let explicit: Config = toml::from_str(
+            "[bedrock]\nenabled = true\ndisable_aim_assist = true\nemote_offhand_swap = false\n",
+        )
+        .unwrap();
+        assert!(explicit.bedrock.disable_aim_assist);
+        assert!(!explicit.bedrock.emote_offhand_swap);
     }
 }

@@ -68,7 +68,7 @@ function sleep(ms) {
 async function startLiveJavaBot(cfg) {
   const state = {
     available: true,
-    protocol: 777,
+    protocol: 778,
     spawned: false,
     entityId: -1,
     sawBedrockPeer: false,

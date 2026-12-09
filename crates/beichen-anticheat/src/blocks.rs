@@ -29,6 +29,8 @@ pub struct BlockPlaceInput {
     pub face: u8,
     pub creative: bool,
     pub tick: u64,
+    /// Optional server-authoritative `minecraft:block_interaction_range` attribute override.
+    pub max_reach: Option<f64>,
 }
 
 /// Inbound block-break attempt (instamine START or STOP_DESTROY_BLOCK).
@@ -46,6 +48,8 @@ pub struct BlockBreakInput {
     /// Server ticks elapsed since `START_DESTROY_BLOCK`.
     pub elapsed_ticks: u64,
     pub tick: u64,
+    /// Optional server-authoritative `minecraft:block_interaction_range` attribute override.
+    pub max_reach: Option<f64>,
 }
 
 /// Per-player block placement & break rate/geometry state.
@@ -137,10 +141,17 @@ impl BlockVerifier {
 
         // 1. Placement reach (distance from eye to closest point on clicked block).
         let clicked_box = block_aabb(input.clicked_pos);
-        let max_reach = if input.creative {
+        let default_reach = if input.creative {
             cfg.creative_place_reach
         } else {
             cfg.max_place_reach
+        };
+        let max_reach = match input.max_reach {
+            Some(r) if r.is_finite() && r > 0.0 => {
+                let slack = (default_reach - if input.creative { 5.0 } else { 4.5 }).max(0.0);
+                r + slack
+            }
+            _ => default_reach,
         };
         let reach_dist = clicked_box.distance_to_sqr(input.eye).sqrt();
         if reach_dist > max_reach {
@@ -357,12 +368,19 @@ impl BlockVerifier {
 
         // 3. Survival break reach.
         let target_box = block_aabb(input.pos);
+        let max_break_reach = match input.max_reach {
+            Some(r) if r.is_finite() && r > 0.0 => {
+                let slack = (cfg.max_break_reach - 4.5).max(0.0);
+                r + slack
+            }
+            _ => cfg.max_break_reach,
+        };
         let reach_dist = target_box.distance_to_sqr(input.eye).sqrt();
-        if reach_dist > cfg.max_break_reach {
+        if reach_dist > max_break_reach {
             out.push(Finding {
                 check: CheckKind::Nuker,
-                severity: ((reach_dist - cfg.max_break_reach) / 0.35).clamp(1.5, 10.0),
-                expected: cfg.max_break_reach,
+                severity: ((reach_dist - max_break_reach) / 0.35).clamp(1.5, 10.0),
+                expected: max_break_reach,
                 actual: reach_dist,
                 note: "block break exceeds survival interaction reach",
             });
@@ -519,6 +537,7 @@ mod tests {
             face: 1,
             creative: false,
             tick: 1,
+            max_reach: None,
         };
         assert!(bv.verify_place(&world, &inp, 100_000, &cfg).contains(CheckKind::Scaffold));
 
@@ -533,6 +552,7 @@ mod tests {
             face: 3,
             creative: false,
             tick: 2,
+            max_reach: None,
         };
         assert!(bv.verify_place(&world, &inp, 200_000, &cfg).contains(CheckKind::Scaffold));
 
@@ -547,6 +567,7 @@ mod tests {
             face: 2,
             creative: false,
             tick: 3,
+            max_reach: None,
         };
         assert!(bv.verify_place(&world, &inp, 300_000, &cfg).is_empty());
 
@@ -583,6 +604,7 @@ mod tests {
             expected_ticks: 10.0,
             elapsed_ticks: 9,
             tick: 20,
+            max_reach: None,
         };
         assert!(bv.verify_break(&world, &legit, 1_000_000, &cfg).is_empty());
 
@@ -649,6 +671,7 @@ mod tests {
             face: 2,
             creative: false,
             tick: 1,
+            max_reach: None,
         };
         assert!(!bv.verify_place(&world, &legit, 50_000, &cfg).contains(CheckKind::Scaffold));
 
@@ -671,6 +694,68 @@ mod tests {
         assert!(
             !bv.verify_place(&world, &creative_air, 150_000, &cfg).contains(CheckKind::Scaffold),
             "creative placement is exempt"
+        );
+    }
+
+    #[test]
+    fn custom_block_interaction_range_zero_fp_and_reach_cheat_detected() {
+        let world = WallWorld { wall_z: 2 };
+        let cfg = BlockConfig::default();
+
+        // 1. Legit place & break at 7.0 blocks with `block_interaction_range = 8.0` -> clean.
+        let mut bv = BlockVerifier::new();
+        let place_legit = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, -5.0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            clicked_pos: BlockPos::new(0, 65, 2),
+            placed_pos: BlockPos::new(0, 65, 1),
+            face: 2,
+            creative: false,
+            tick: 1,
+            max_reach: Some(8.0),
+        };
+        assert!(
+            bv.verify_place(&world, &place_legit, 100_000, &cfg).is_empty(),
+            "legit 7.0b place under block_interaction_range=8.0 must not flag"
+        );
+
+        let break_legit = BlockBreakInput {
+            eye: Vec3::new(0.5, 65.62, -5.0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            pos: BlockPos::new(0, 65, 2),
+            creative: false,
+            instant_break: false,
+            expected_ticks: 10.0,
+            elapsed_ticks: 10,
+            tick: 2,
+            max_reach: Some(8.0),
+        };
+        assert!(
+            bv.verify_break(&world, &break_legit, 200_000, &cfg).is_empty(),
+            "legit 7.0b break under block_interaction_range=8.0 must not flag"
+        );
+
+        // 2. Cheat trace: placing/breaking at 9.5 blocks under `block_interaction_range = 8.0` still flags.
+        let place_far = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, -7.5),
+            tick: 3,
+            ..place_legit
+        };
+        assert!(
+            bv.verify_place(&world, &place_far, 300_000, &cfg).contains(CheckKind::Scaffold),
+            "9.5b place under block_interaction_range=8.0 must flag Scaffold"
+        );
+
+        let break_far = BlockBreakInput {
+            eye: Vec3::new(0.5, 65.62, -7.5),
+            tick: 4,
+            ..break_legit
+        };
+        assert!(
+            bv.verify_break(&world, &break_far, 400_000, &cfg).contains(CheckKind::Nuker),
+            "9.5b break under block_interaction_range=8.0 must flag Nuker"
         );
     }
 }

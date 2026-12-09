@@ -52,8 +52,9 @@ impl NoiseChunkGenerator {
                 let settings_json = data
                     .noise_settings_json(&settings_id)
                     .unwrap_or_else(|| panic!("no noise settings for {settings_id}"));
-                let settings = NoiseGeneratorSettings::from_json(
+                let settings = NoiseGeneratorSettings::from_json_with_data(
                     &serde_json::from_str::<Value>(&settings_json).expect("noise settings JSON"),
+                    data,
                 );
                 Self {
                     biome_source: BiomeSource::from_data(data, preset),

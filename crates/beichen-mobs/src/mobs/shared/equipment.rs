@@ -178,7 +178,7 @@ fn equipment_slot_index(name: &str) -> Option<usize> {
 /// limits the armour, body and saddle stacks to one (`EquipmentSlot.limit`, `EquipmentSlot`) and sets the
 /// slot's drop chance when the table names one. A missing table does nothing (`table != LootTable.EMPTY`).
 pub fn equip_from_table(server: &mut beichen_state::ServerState, eid: i32, table_name: &str, chances: [Option<f32>; 8]) {
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return };
+    let tables = server.core().loot_tables.clone();
     let Some(table) = tables.get(table_name) else { return };
     let Some(info) = crate::mobs::mob_entity_info(server, eid) else { return };
     let origin = server.entity_of(eid).map(|e| {
@@ -186,11 +186,30 @@ pub fn equip_from_table(server: &mut beichen_state::ServerState, eid: i32, table
         [p.x, p.y, p.z]
     });
     let level = server.entity_level(eid);
-    let sequence = mc_loot::named_table_random_sequence(table_name);
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence(table_name);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let rolled = {
-        let ctx = mc_loot::LootContext { this_entity: Some(&info), origin, ..Default::default() };
-        mc_loot::eval_table_with_tables(table, &ctx, Some(tables), &mut stream.rng())
+        let ctx = mc_loot::LootContext {
+            this_entity: Some(&info),
+            origin,
+            item_modifiers: Some(&server.core().item_modifiers),
+            predicates: Some(&server.core().predicates),
+            raining: Some(raining),
+            thundering: Some(thundering),
+            day_time: Some(day_time),
+            ..Default::default()
+        };
+        mc_loot::eval_table_with_tables_and_enchantments(
+            table,
+            &ctx,
+            Some(&tables),
+            &enchantments,
+            &mut stream.rng(),
+        )
     };
     server.put_loot_stream(level, stream);
     let mut inserted: Vec<usize> = Vec::new();

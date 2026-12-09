@@ -99,6 +99,7 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
     }
     // `LivingEntity.die` (`LivingEntity`) stops any active use after the sleep stop.
     stop_using_item(server, eid);
+    server.bedrock_on_player_death(eid);
     // 1) Mark dead.
     server.replay_record_death(eid);
     let death_dimension = server

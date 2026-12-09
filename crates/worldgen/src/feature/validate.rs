@@ -54,6 +54,7 @@ pub const CONFIGURED_FEATURE_TYPES: &[&str] = &[
     "minecraft:coral_claw",
     "minecraft:coral_mushroom",
     "minecraft:coral_tree",
+    "minecraft:crevasse",
     "minecraft:delta_feature",
     "minecraft:desert_well",
     "minecraft:disk",
@@ -75,6 +76,7 @@ pub const CONFIGURED_FEATURE_TYPES: &[&str] = &[
     "minecraft:kelp",
     "minecraft:lake",
     "minecraft:large_dripstone",
+    "minecraft:large_speleothem",
     "minecraft:monster_room",
     "minecraft:multiface_growth",
     "minecraft:nether_forest_vegetation",
@@ -368,10 +370,12 @@ fn validate_feature_body(v: &Value, path: &str) -> Result<(), String> {
     if ty == "minecraft:spring_feature" {
         validate_fluid_state(&config["state"], &format!("{path}/config/state"))?;
         let mut rest = v.clone();
-        if let Value::Object(map) = &mut rest
-            && let Some(Value::Object(cfg)) = map.get_mut("config")
-        {
-            cfg.remove("state");
+        if let Value::Object(map) = &mut rest {
+            if let Some(Value::Object(cfg)) = map.get_mut("config") {
+                cfg.remove("state");
+            } else {
+                map.remove("state");
+            }
         }
         return validate_states(&rest, path);
     }
@@ -446,10 +450,10 @@ fn validate_fluid_state(v: &Value, path: &str) -> Result<(), String> {
                 .map(str::to_string)
                 .unwrap_or_else(|| val.to_string());
             match k.as_str() {
-                "falling" => {
+                "falling" | "source" => {
                     if text != "true" && text != "false" {
                         return Err(format!(
-                            "{path}/Properties/falling: expected a boolean, got {text}"
+                            "{path}/Properties/{k}: expected a boolean, got {text}"
                         ));
                     }
                 }
@@ -509,7 +513,7 @@ fn validate_states(v: &Value, path: &str) -> Result<(), String> {
                         // accepted for those two keys, the way the fluid codec
                         // would (e.g. `spring_feature`'s `state`).
                         let fluid_like = matches!(name.as_str(), "minecraft:water" | "minecraft:lava");
-                        let fluid_prop = matches!(k.as_str(), "falling" | "level");
+                        let fluid_prop = matches!(k.as_str(), "falling" | "level" | "source");
                         if fluid_like && fluid_prop {
                             continue;
                         }

@@ -1,7 +1,7 @@
 //! Built-in in-process multi-version Rust Limbo (Auth Limbo + Zero-Kick Reconnect Limbo).
 //!
-//! Speaks native `26.3 (777)` and routes through `beichen-via` automatically so
-//! **every Minecraft client from 1.20.1 (763) through 26.3 (777)** enters a clean,
+//! Speaks native `26.4 (778)` and routes through `beichen-via` automatically so
+//! **every Minecraft client from 1.20.1 (763) through 26.4 (778)** enters a clean,
 //! lightweight 1-chunk void Limbo with zero external NanoLimbo JVM process!
 
 use std::net::IpAddr;
@@ -12,9 +12,8 @@ use anyhow::{bail, Result};
 use beichen_via::text::{write_normalized_text_ver, write_plain_text_ver};
 use beichen_via::wire::{write_bitset_bytes, write_byte_array, write_str, write_varint};
 use beichen_via::{
-    build_all_vanilla_registries, build_limbo_config_state, translate_update_tags,
-    ConfigClientbound, ConfigServerbound, Phase, PlayClientbound, PlayServerbound,
-    ProtocolVersion, ViaMappings, ViaSession,
+    build_all_vanilla_registries, translate_update_tags, ConfigClientbound, ConfigServerbound,
+    Phase, PlayClientbound, PlayServerbound, ProtocolVersion, ViaMappings, ViaSession,
 };
 use mc_data::block::Block;
 use mc_data::math::BlockPos;
@@ -136,8 +135,16 @@ pub fn cached_limbo_update_tags(client_ver: ProtocolVersion) -> Option<(i32, Vec
     table.get(client_ver.idx()).and_then(|entry| entry.clone())
 }
 
-/// Returns true if `body` is a `CustomPayload` packet carrying `minecraft:brand` (or legacy `MC|Brand`).
+/// Maximum byte length of a client `minecraft:brand` / `MC|Brand` payload cached across Limbo
+/// and server switches (prevents session memory pinning via oversized custom payloads).
+pub(crate) const MAX_CACHED_BRAND_BYTES: usize = 1024;
+
+/// Returns true if `body` is a `CustomPayload` packet carrying `minecraft:brand` (or legacy `MC|Brand`)
+/// within the safe cache bound.
 pub(crate) fn is_minecraft_brand_payload(body: &[u8]) -> bool {
+    if body.len() > MAX_CACHED_BRAND_BYTES {
+        return false;
+    }
     let mut r = body;
     matches!(
         beichen_via::wire::read_str(&mut r).as_deref(),
@@ -147,19 +154,13 @@ pub(crate) fn is_minecraft_brand_payload(body: &[u8]) -> bool {
 
 fn block_state_id_or(name: &str, fallback: i32) -> i32 {
     Block::from_name(name)
-        .map(|b| {
-            ViaMappings::global().map_block_state(
-                ProtocolVersion::V26_4,
-                ProtocolVersion::V26_3,
-                b.default_state().0 as i32,
-            )
-        })
+        .map(|b| b.default_state().0 as i32)
         .unwrap_or(fallback)
 }
 
 fn end_dimension_type_id() -> i32 {
     ViaMappings::global()
-        .synced_registry(ProtocolVersion::V26_3, "minecraft:dimension_type")
+        .synced_registry(ProtocolVersion::V26_4, "minecraft:dimension_type")
         .and_then(|s| {
             s.entries
                 .iter()
@@ -171,7 +172,7 @@ fn end_dimension_type_id() -> i32 {
 
 fn end_biome_id() -> i32 {
     ViaMappings::global()
-        .synced_registry(ProtocolVersion::V26_3, "minecraft:worldgen/biome")
+        .synced_registry(ProtocolVersion::V26_4, "minecraft:worldgen/biome")
         .and_then(|s| {
             s.entries
                 .iter()
@@ -181,10 +182,10 @@ fn end_biome_id() -> i32 {
         .unwrap_or(0)
 }
 
-/// Build one 26.3 `LevelChunkWithLight` body for the 16-section `minecraft:the_end` Restart-Limbo
+/// Build one 26.4 `LevelChunkWithLight` body for the 16-section `minecraft:the_end` Restart-Limbo
 /// world. Chunk `(0, 0)` holds a lit 7x7 Beichen sanctuary platform at `y = 63` (section 3,
 /// local `y = 15`); surrounding chunks `(-1..=1, -1..=1)` are lightweight empty End air chunks.
-fn build_restart_end_chunk_263(cx: i32, cz: i32, with_platform: bool) -> Vec<u8> {
+fn build_restart_end_chunk_264(cx: i32, cz: i32, with_platform: bool) -> Vec<u8> {
     let biome = end_biome_id();
     let mut b = Vec::with_capacity(if with_platform { 9 * 1024 } else { 384 });
     cx.encode(&mut b);
@@ -287,7 +288,7 @@ fn build_restart_end_chunk_263(cx: i32, cz: i32, with_platform: bool) -> Vec<u8>
 }
 
 /// Pre-encoded & Via-translated 3x3 chunk batch (`ChunkBatchStart` + 9 End chunks + `ChunkBatchFinished`)
-/// for the Restart-Limbo floating sanctuary world, cached once per `ProtocolVersion` (`769..=777`).
+/// for the Restart-Limbo floating sanctuary world, cached once per `ProtocolVersion` (`763..=778`).
 /// Entering Restart-Limbo costs O(1) slice clone with zero per-player chunk packing or Via work!
 pub fn cached_restart_platform_chunks(client_ver: ProtocolVersion) -> Vec<(i32, Vec<u8>)> {
     type CachedBatch = Vec<(i32, Vec<u8>)>;
@@ -295,38 +296,44 @@ pub fn cached_restart_platform_chunks(client_ver: ProtocolVersion) -> Vec<(i32, 
     let table = CACHE.get_or_init(|| {
         let maps = ViaMappings::global();
         let end_dim = end_dimension_type_id();
-        let start_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ChunkBatchStart);
+        let start_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::ChunkBatchStart);
         let chunk_id = maps
-            .play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelChunkWithLight)
-            .expect("26.3 LevelChunkWithLight id");
-        let fin_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ChunkBatchFinished);
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::LevelChunkWithLight)
+            .expect("26.4 LevelChunkWithLight id");
+        let fin_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::ChunkBatchFinished);
 
-        let mut raw_263: Vec<(i32, Vec<u8>)> = Vec::with_capacity(11);
+        let mut raw_264: Vec<(i32, Vec<u8>)> = Vec::with_capacity(11);
         if let Some(id) = start_id {
-            raw_263.push((id, Vec::new()));
+            raw_264.push((id, Vec::new()));
         }
         for cz in -1..=1 {
             for cx in -1..=1 {
-                raw_263.push((
+                raw_264.push((
                     chunk_id,
-                    build_restart_end_chunk_263(cx, cz, cx == 0 && cz == 0),
+                    build_restart_end_chunk_264(cx, cz, cx == 0 && cz == 0),
                 ));
             }
         }
         if let Some(id) = fin_id {
             let mut fb = Vec::with_capacity(4);
             write_varint(&mut fb, 9);
-            raw_263.push((id, fb));
+            raw_264.push((id, fb));
         }
 
         ProtocolVersion::ALL
             .iter()
             .map(|&ver| {
-                let mut via = ViaSession::new(ver, ProtocolVersion::V26_3);
-                via.config = build_limbo_config_state(ver);
+                if ver == ProtocolVersion::V26_4 {
+                    return raw_264.clone();
+                }
+                let mut via = ViaSession::new(ver, ProtocolVersion::V26_4);
+                via.config = beichen_via::config_phase::build_config_state_between(
+                    ProtocolVersion::V26_4,
+                    ver,
+                );
                 via.play.current_sections = via.config.section_count_for_dim(end_dim);
-                let mut out = Vec::with_capacity(raw_263.len());
-                for (id, body) in &raw_263 {
+                let mut out = Vec::with_capacity(raw_264.len());
+                for (id, body) in &raw_264 {
                     if let Ok(pkts) = via.translate_clientbound(Phase::Play, *id, body) {
                         out.extend(pkts);
                     }
@@ -341,7 +348,7 @@ pub fn cached_restart_platform_chunks(client_ver: ProtocolVersion) -> Vec<(i32, 
 
 fn overworld_dimension_type_id() -> i32 {
     ViaMappings::global()
-        .synced_registry(ProtocolVersion::V26_3, "minecraft:dimension_type")
+        .synced_registry(ProtocolVersion::V26_4, "minecraft:dimension_type")
         .and_then(|s| {
             s.entries
                 .iter()
@@ -351,10 +358,10 @@ fn overworld_dimension_type_id() -> i32 {
         .unwrap_or(0)
 }
 
-/// Build one 26.3 `LevelChunkWithLight` body for a 24-section empty Overworld void chunk, with all
+/// Build one 26.4 `LevelChunkWithLight` body for a 24-section empty Overworld void chunk, with all
 /// 26 light sections (`0..=25`) explicitly marked empty-initialized so `LevelLightEngine` marks the
 /// chunk light-ready immediately.
-fn build_void_overworld_chunk_263(cx: i32, cz: i32) -> Vec<u8> {
+fn build_void_overworld_chunk_264(cx: i32, cz: i32) -> Vec<u8> {
     const ALL_OW_LIGHT_SECTIONS: u64 = (1u64 << 26) - 1;
     let mut b = Vec::with_capacity(384);
     cx.encode(&mut b);
@@ -381,44 +388,50 @@ fn build_void_overworld_chunk_263(cx: i32, cz: i32) -> Vec<u8> {
 }
 
 /// Pre-encoded & Via-translated 3x3 Overworld void chunk batch (`ChunkBatchStart` + 9 empty chunks
-/// `(-1..=1, -1..=1)` + `ChunkBatchFinished(9)`), cached once per `ProtocolVersion` (`769..=777`).
+/// `(-1..=1, -1..=1)` + `ChunkBatchFinished(9)`), cached once per `ProtocolVersion` (`763..=778`).
 /// Sending all 8 neighbors around `(0, 0)` ensures vanilla `RenderSection.hasAllNeighbors()` is
-/// true on frame 1 so Minecraft 1.21.9–26.3 never stalls on `"Loading terrain..."`!
+/// true on frame 1 so Minecraft 1.21.9–26.4 never stalls on `"Loading terrain..."`!
 pub fn cached_auth_void_chunks(client_ver: ProtocolVersion) -> Vec<(i32, Vec<u8>)> {
     type CachedBatch = Vec<(i32, Vec<u8>)>;
     static CACHE: OnceLock<Vec<CachedBatch>> = OnceLock::new();
     let table = CACHE.get_or_init(|| {
         let maps = ViaMappings::global();
         let ow_dim = overworld_dimension_type_id();
-        let start_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ChunkBatchStart);
+        let start_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::ChunkBatchStart);
         let chunk_id = maps
-            .play_s2c(ProtocolVersion::V26_3, PlayClientbound::LevelChunkWithLight)
-            .expect("26.3 LevelChunkWithLight id");
-        let fin_id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ChunkBatchFinished);
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::LevelChunkWithLight)
+            .expect("26.4 LevelChunkWithLight id");
+        let fin_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::ChunkBatchFinished);
 
-        let mut raw_263: Vec<(i32, Vec<u8>)> = Vec::with_capacity(11);
+        let mut raw_264: Vec<(i32, Vec<u8>)> = Vec::with_capacity(11);
         if let Some(id) = start_id {
-            raw_263.push((id, Vec::new()));
+            raw_264.push((id, Vec::new()));
         }
         for cz in -1..=1 {
             for cx in -1..=1 {
-                raw_263.push((chunk_id, build_void_overworld_chunk_263(cx, cz)));
+                raw_264.push((chunk_id, build_void_overworld_chunk_264(cx, cz)));
             }
         }
         if let Some(id) = fin_id {
             let mut fb = Vec::with_capacity(4);
             write_varint(&mut fb, 9);
-            raw_263.push((id, fb));
+            raw_264.push((id, fb));
         }
 
         ProtocolVersion::ALL
             .iter()
             .map(|&ver| {
-                let mut via = ViaSession::new(ver, ProtocolVersion::V26_3);
-                via.config = build_limbo_config_state(ver);
+                if ver == ProtocolVersion::V26_4 {
+                    return raw_264.clone();
+                }
+                let mut via = ViaSession::new(ver, ProtocolVersion::V26_4);
+                via.config = beichen_via::config_phase::build_config_state_between(
+                    ProtocolVersion::V26_4,
+                    ver,
+                );
                 via.play.current_sections = via.config.section_count_for_dim(ow_dim);
-                let mut out = Vec::with_capacity(raw_263.len());
-                for (id, body) in &raw_263 {
+                let mut out = Vec::with_capacity(raw_264.len());
+                for (id, body) in &raw_264 {
                     if let Ok(pkts) = via.translate_clientbound(Phase::Play, *id, body) {
                         out.extend(pkts);
                     }
@@ -466,6 +479,33 @@ pub(crate) fn parse_select_known_packs(body: &[u8], expected_pack_ver: &str) -> 
     Ok(accepted)
 }
 
+/// Encode the 26.4 `PlayClientbound::Login` body for Limbo (translated via `beichen-via` for <= 26.3).
+pub(crate) fn build_limbo_login_body_264(dim_name: &str, dim_id: i32, sea_level: i32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(128);
+    1i32.encode(&mut b); // player_id = 1
+    false.encode(&mut b); // hardcore
+    write_varint(&mut b, 1);
+    write_str(&mut b, dim_name);
+    write_varint(&mut b, 1); // max_players
+    write_varint(&mut b, 2); // view_distance
+    write_varint(&mut b, 2); // simulation_distance
+    false.encode(&mut b); // reduced_debug_info
+    true.encode(&mut b); // enable_respawn_screen
+    false.encode(&mut b); // do_limited_crafting
+    // CommonPlayerSpawnInfo (26.4: omits hashed_seed and is_debug)
+    write_varint(&mut b, dim_id);
+    write_str(&mut b, dim_name);
+    write_varint(&mut b, 2); // Adventure gamemode
+    write_varint(&mut b, 0); // previous = None
+    true.encode(&mut b); // is_flat
+    false.encode(&mut b); // no death pos
+    write_varint(&mut b, 0); // portal cooldown
+    write_varint(&mut b, sea_level);
+    false.encode(&mut b); // online_mode (26.2+)
+    false.encode(&mut b); // enforces_secure_chat
+    b
+}
+
 async fn enter_limbo_play(
     client: &mut McConn,
     client_ver: ProtocolVersion,
@@ -477,8 +517,9 @@ async fn enter_limbo_play(
 ) -> Result<ViaSession> {
     let maps = ViaMappings::global();
     let cp_c2s = maps.config_c2s(client_ver, ConfigServerbound::CustomPayload);
-    let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_3);
-    via.config = build_limbo_config_state(client_ver);
+    let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_4);
+    via.config =
+        beichen_via::config_phase::build_config_state_between(ProtocolVersion::V26_4, client_ver);
 
     if client_ver.has_configuration_phase() {
         // 1. Send `minecraft:brand` custom payload + `UpdateEnabledFeatures(["minecraft:vanilla"])`
@@ -545,6 +586,7 @@ async fn enter_limbo_play(
 
         // 3. Send exact vanilla registries + UpdateTags + FinishConfiguration for `client_ver`!
         let mut batch = build_all_vanilla_registries(client_ver, client_accepted_pack);
+        let n_registries = batch.len();
         if let Some(tags_pkt) = cached_limbo_update_tags(client_ver) {
             batch.push(tags_pkt);
         }
@@ -555,7 +597,8 @@ async fn enter_limbo_play(
 
         // 4. Wait for client's `FinishConfiguration` ack
         let fin_c2s = maps.config_c2s(client_ver, ConfigServerbound::FinishConfiguration);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let fin_wait_start = Instant::now();
+        let deadline = fin_wait_start + Duration::from_secs(15);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -564,7 +607,16 @@ async fn enter_limbo_play(
             let pkt = match tokio::time::timeout(rem, client.read_packet()).await {
                 Ok(Ok(Some(p))) => p,
                 Ok(Ok(None)) => {
-                    bail!("client disconnected waiting for Limbo FinishConfiguration ({client_ver})")
+                    tracing::debug!(
+                        version = %client_ver,
+                        client_accepted_pack,
+                        n_registries,
+                        elapsed_ms = fin_wait_start.elapsed().as_millis() as u64,
+                        "client closed connection waiting for Limbo FinishConfiguration"
+                    );
+                    bail!(
+                        "client disconnected waiting for Limbo FinishConfiguration ({client_ver}, known_pack={client_accepted_pack})"
+                    )
                 }
                 Ok(Err(e)) => {
                     bail!("read error waiting for Limbo FinishConfiguration ({client_ver}): {e}")
@@ -609,54 +661,30 @@ async fn enter_limbo_play(
     };
     via.play.current_dimension = dim_name.to_owned();
     via.play.current_sections = via.config.section_count_for_dim(dim_id);
-    let mut pre_chunk_263: Vec<(i32, Vec<u8>)> = Vec::with_capacity(8);
-    let mut post_chunk_263: Vec<(i32, Vec<u8>)> = Vec::with_capacity(2);
+    let mut pre_chunk_264: Vec<(i32, Vec<u8>)> = Vec::with_capacity(8);
+    let mut post_chunk_264: Vec<(i32, Vec<u8>)> = Vec::with_capacity(2);
 
-    // 5a. Login (26.3 format, translated by `via` to any `client_ver`!)
+    // 5a. Login (26.4 format, translated by `via` to any `client_ver`!)
     {
-        let id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::Login).unwrap();
-        let mut b = Vec::with_capacity(128);
-        1i32.encode(&mut b); // player_id = 1
-        false.encode(&mut b); // hardcore
-        write_varint(&mut b, 1);
-        write_str(&mut b, dim_name);
-        write_varint(&mut b, 1); // max_players
-        write_varint(&mut b, 2); // view_distance
-        write_varint(&mut b, 2); // simulation_distance
-        false.encode(&mut b); // reduced_debug_info
-        true.encode(&mut b); // enable_respawn_screen
-        false.encode(&mut b); // do_limited_crafting
-        // CommonPlayerSpawnInfo (26.3)
-        write_varint(&mut b, dim_id);
-        write_str(&mut b, dim_name);
-        0i64.encode(&mut b); // seed
-        write_varint(&mut b, 2); // Adventure gamemode
-        write_varint(&mut b, 0); // previous = None
-        false.encode(&mut b); // is_debug
-        true.encode(&mut b); // is_flat
-        false.encode(&mut b); // no death pos
-        write_varint(&mut b, 0); // portal cooldown
-        write_varint(&mut b, sea_level);
-        false.encode(&mut b); // online_mode (26.2+)
-        false.encode(&mut b); // enforces_secure_chat
-        pre_chunk_263.push((id, b));
+        let id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::Login).unwrap();
+        pre_chunk_264.push((id, build_limbo_login_body_264(dim_name, dim_id, sea_level)));
     }
 
     // 5b. ChangeDifficulty (Peaceful, locked)
-    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::ChangeDifficulty) {
+    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::ChangeDifficulty) {
         let mut b = Vec::with_capacity(4);
         ChangeDifficulty {
             difficulty: Difficulty(0),
             locked: true,
         }
         .encode(&mut b);
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5c. PlayerAbilities: grounded & invulnerable on platform, or hovering in void Limbo
     {
         let id = maps
-            .play_s2c(ProtocolVersion::V26_3, PlayClientbound::PlayerAbilities)
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::PlayerAbilities)
             .unwrap();
         let mut b = Vec::with_capacity(10);
         if use_platform {
@@ -667,18 +695,18 @@ async fn enter_limbo_play(
             0.0f32.encode(&mut b); // fly_speed = 0
         }
         0.1f32.encode(&mut b); // walk_speed
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5d. SetHeldSlot(0)
-    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::SetHeldSlot) {
+    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetHeldSlot) {
         let mut b = Vec::with_capacity(2);
         SetHeldSlot { slot: 0 }.encode(&mut b);
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5e. SetDefaultSpawnPosition (required ahead of PlayerPosition/chunks on modern clients)
-    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::SetDefaultSpawnPosition)
+    if let Some(id) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetDefaultSpawnPosition)
     {
         let mut b = Vec::with_capacity(40);
         SetDefaultSpawnPosition {
@@ -692,14 +720,14 @@ async fn enter_limbo_play(
             },
         }
         .encode(&mut b);
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5f. PlayerPosition BEFORE GameEvent(13) and chunks so LevelLoadStatusManager tracks chunk (0,0) at y=64
     {
         let (sx, sy, sz) = spawn_pos;
         let id = maps
-            .play_s2c(ProtocolVersion::V26_3, PlayClientbound::PlayerPosition)
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::PlayerPosition)
             .unwrap();
         let mut b = Vec::with_capacity(64);
         write_varint(&mut b, initial_teleport_id);
@@ -712,43 +740,43 @@ async fn enter_limbo_play(
         0.0f32.encode(&mut b);
         0.0f32.encode(&mut b);
         0i32.encode(&mut b); // relative flags
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5g. GameEvent(13 = START_WAITING_FOR_LEVEL_CHUNKS)
     {
-        let id = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::GameEvent).unwrap();
+        let id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::GameEvent).unwrap();
         let mut b = Vec::with_capacity(5);
         13u8.encode(&mut b);
         0.0f32.encode(&mut b);
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5h. SetChunkCacheCenter(0, 0)
     {
         let id = maps
-            .play_s2c(ProtocolVersion::V26_3, PlayClientbound::SetChunkCacheCenter)
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetChunkCacheCenter)
             .unwrap();
         let mut b = Vec::new();
         write_varint(&mut b, 0);
         write_varint(&mut b, 0);
-        pre_chunk_263.push((id, b));
+        pre_chunk_264.push((id, b));
     }
 
     // 5i. SetHealth (20 HP, 20 food, 5.0 sat) — sent after the cached 3x3 chunk batch
     {
-        if let Some(id) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::SetHealth) {
+        if let Some(id) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetHealth) {
             let mut b = Vec::with_capacity(12);
             20.0f32.encode(&mut b);
             write_varint(&mut b, 20);
             5.0f32.encode(&mut b);
-            post_chunk_263.push((id, b));
+            post_chunk_264.push((id, b));
         }
     }
 
-    // 5j. Optional AuthMe `applyBlindEffect` (`minecraft:blindness` = 14 in 26.3, mapped by `beichen-via`!)
+    // 5j. Optional AuthMe `applyBlindEffect` (`minecraft:blindness` = 14 in 26.4, mapped by `beichen-via`!)
     if apply_blindness
-        && let Some(id) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::UpdateMobEffect)
+        && let Some(id) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::UpdateMobEffect)
     {
         let mut b = Vec::with_capacity(16);
         write_varint(&mut b, 1); // entity_id = 1 (matches Login player_id)
@@ -756,12 +784,12 @@ async fn enter_limbo_play(
         write_varint(&mut b, 0); // amplifier = 0
         write_varint(&mut b, -1); // infinite duration while in Auth Limbo
         0u8.encode(&mut b); // flags = 0 (no particles, no HUD icon)
-        post_chunk_263.push((id, b));
+        post_chunk_264.push((id, b));
     }
 
     // Translate Play setup packets through `via`, splice cached 3x3 chunk batch, and flush in one batch!
-    let mut out_batch = Vec::with_capacity(pre_chunk_263.len() + post_chunk_263.len() + 11);
-    for (id, body) in pre_chunk_263 {
+    let mut out_batch = Vec::with_capacity(pre_chunk_264.len() + post_chunk_264.len() + 11);
+    for (id, body) in pre_chunk_264 {
         let translated = via.translate_clientbound(Phase::Play, id, &body)?;
         out_batch.extend(translated);
     }
@@ -770,7 +798,7 @@ async fn enter_limbo_play(
     } else {
         out_batch.extend(cached_auth_void_chunks(client_ver));
     }
-    for (id, body) in post_chunk_263 {
+    for (id, body) in post_chunk_264 {
         let translated = via.translate_clientbound(Phase::Play, id, &body)?;
         out_batch.extend(translated);
     }
@@ -944,7 +972,7 @@ async fn send_limbo_teleport(
     z: f64,
 ) -> Result<()> {
     let maps = ViaMappings::global();
-    if let Some(id_263) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::PlayerPosition) {
+    if let Some(id_264) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::PlayerPosition) {
         let mut b = Vec::with_capacity(64);
         write_varint(&mut b, teleport_id);
         x.encode(&mut b);
@@ -956,7 +984,7 @@ async fn send_limbo_teleport(
         0.0f32.encode(&mut b);
         0.0f32.encode(&mut b);
         0i32.encode(&mut b);
-        let translated = via.translate_clientbound(Phase::Play, id_263, &b)?;
+        let translated = via.translate_clientbound(Phase::Play, id_264, &b)?;
         client.write_packets_batch(&translated).await?;
     }
     Ok(())
@@ -1039,10 +1067,10 @@ async fn send_bossbar_add(
     overlay: LimboBossBarOverlay,
 ) -> Result<()> {
     let maps = ViaMappings::global();
-    if let Some(id_263) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::BossEvent) {
+    if let Some(id_264) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::BossEvent) {
         let pkt = BossEvent::add(
             bar_id,
-            bossbar_text(title, ProtocolVersion::V26_3),
+            bossbar_text(title, ProtocolVersion::V26_4),
             progress.clamp(0.0, 1.0),
             map_bossbar_color(color),
             map_bossbar_overlay(overlay),
@@ -1050,8 +1078,8 @@ async fn send_bossbar_add(
         );
         let mut body = Vec::with_capacity(96);
         pkt.encode(&mut body);
-        let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_3);
-        let translated = via.translate_clientbound(Phase::Play, id_263, &body)?;
+        let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_4);
+        let translated = via.translate_clientbound(Phase::Play, id_264, &body)?;
         client.write_packets_batch(&translated).await?;
     }
     Ok(())
@@ -1065,14 +1093,14 @@ async fn send_bossbar_update(
     progress: f32,
 ) -> Result<()> {
     let maps = ViaMappings::global();
-    if let Some(id_263) = maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::BossEvent) {
+    if let Some(id_264) = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::BossEvent) {
         let mut p_body = Vec::with_capacity(24);
         BossEvent::update_progress(bar_id, progress.clamp(0.0, 1.0)).encode(&mut p_body);
         let mut n_body = Vec::with_capacity(96);
-        BossEvent::update_name(bar_id, bossbar_text(title, ProtocolVersion::V26_3)).encode(&mut n_body);
-        let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_3);
-        let mut batch = via.translate_clientbound(Phase::Play, id_263, &p_body)?;
-        batch.extend(via.translate_clientbound(Phase::Play, id_263, &n_body)?);
+        BossEvent::update_name(bar_id, bossbar_text(title, ProtocolVersion::V26_4)).encode(&mut n_body);
+        let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_4);
+        let mut batch = via.translate_clientbound(Phase::Play, id_264, &p_body)?;
+        batch.extend(via.translate_clientbound(Phase::Play, id_264, &n_body)?);
         client.write_packets_batch(&batch).await?;
     }
     Ok(())
@@ -2227,6 +2255,47 @@ mod tests {
         other.extend_from_slice(b"fabric:test");
         assert!(!is_minecraft_brand_payload(&other));
         assert!(!is_minecraft_brand_payload(&[]));
+
+        // Oversized brand payloads must not be cached in session memory
+        let mut huge = Vec::new();
+        write_str(&mut huge, "minecraft:brand");
+        huge.extend(std::iter::repeat_n(b'x', MAX_CACHED_BRAND_BYTES));
+        assert!(!is_minecraft_brand_payload(&huge));
+    }
+
+    #[test]
+    fn limbo_login_264_decodes_natively_and_translates_to_all_versions() {
+        use mc_protocol::packets::play_clientbound_world::Login;
+
+        let body = build_limbo_login_body_264("minecraft:overworld", 0, 63);
+        let mut r = body.as_slice();
+        let decoded = Login::decode(&mut r).expect("26.4 Limbo Login must decode cleanly");
+        assert!(r.is_empty(), "trailing bytes after 26.4 Limbo Login");
+        assert_eq!(decoded.player_id, 1);
+        assert_eq!(decoded.common.dimension.to_string(), "minecraft:overworld");
+        assert_eq!(decoded.common.sea_level, 63);
+        assert!(!decoded.enforces_secure_chat);
+
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            return;
+        };
+        let login_id_264 = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::Login)
+            .expect("26.4 Login id");
+        for ver in ProtocolVersion::ALL {
+            let mut via = ViaSession::new(ver, ProtocolVersion::V26_4);
+            via.config = beichen_via::config_phase::build_config_state_between(
+                ProtocolVersion::V26_4,
+                ver,
+            );
+            let translated = via
+                .translate_clientbound(Phase::Play, login_id_264, &body)
+                .unwrap_or_else(|e| panic!("failed translating 26.4 Limbo Login to {ver}: {e}"));
+            assert!(
+                !translated.is_empty(),
+                "{ver}: expected at least 1 translated Login packet"
+            );
+        }
     }
 
     #[test]

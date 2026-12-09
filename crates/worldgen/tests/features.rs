@@ -146,8 +146,8 @@ fn gen_context() -> WorldgenContext {
 #[test]
 fn all_configured_and_placed_feature_json_decodes() {
     let registry = registry::registry();
-    assert_eq!(CONFIGURED_FEATURE.len(), 240, "configured_feature asset count");
-    assert_eq!(PLACED_FEATURE.len(), 273, "placed_feature asset count");
+    assert_eq!(CONFIGURED_FEATURE.len(), 261, "configured_feature asset count");
+    assert_eq!(PLACED_FEATURE.len(), 299, "placed_feature asset count");
     // Spot-check lookups the decoration loop performs.
     assert!(registry.configured_by_id("minecraft:oak").is_some());
     assert!(registry.placed_by_id("minecraft:trees_plains").is_some());

@@ -336,9 +336,22 @@ impl CommandHost for Server {
             return false;
         };
         let info = subject.info();
+        let level = self.player_level(eid);
+        let holder = self.players.players.get(&eid).map(|p| p.identity.name.as_str());
+        let score_fn = |target: mc_loot::EntityTarget, obj: &str| match target {
+            mc_loot::EntityTarget::This => holder
+                .and_then(|h| self.players.scoreboard.score(h, obj))
+                .map(|s| s.value),
+            _ => None,
+        };
         let ctx = mc_loot::LootContext {
             this_entity: Some(&info),
             origin: info.pos,
+            predicates: Some(&self.0.core.predicates),
+            raining: Some(self.0.core.weather_rain),
+            thundering: Some(self.0.core.weather_thunder),
+            day_time: Some(self.level(level).world.level_dat.time_of_day),
+            entity_score: Some(&score_fn),
             ..Default::default()
         };
         let mut rng = self.game_rng();
@@ -369,9 +382,29 @@ impl CommandHost for Server {
             Some(s) => Some(s.info()),
             None => mob_info,
         };
+        let level = entity.map(|eid| self.entity_level(eid)).unwrap_or(LevelId::OVERWORLD);
+        let holder: Option<String> = entity.and_then(|eid| {
+            if let Some(p) = self.players.players.get(&eid) {
+                Some(p.identity.name.clone())
+            } else {
+                self.entity_of(eid).map(|e| e.uuid.to_string())
+            }
+        });
+        let score_fn = |target: mc_loot::EntityTarget, obj: &str| match target {
+            mc_loot::EntityTarget::This => holder
+                .as_deref()
+                .and_then(|h| self.players.scoreboard.score(h, obj))
+                .map(|s| s.value),
+            _ => None,
+        };
         let ctx = mc_loot::LootContext {
             this_entity: info.as_ref(),
             origin: Some(origin),
+            predicates: Some(&self.0.core.predicates),
+            raining: Some(self.0.core.weather_rain),
+            thundering: Some(self.0.core.weather_thunder),
+            day_time: Some(self.level(level).world.level_dat.time_of_day),
+            entity_score: Some(&score_fn),
             ..Default::default()
         };
         let mut rng = self.game_rng();
@@ -960,6 +993,10 @@ impl CommandHost for Server {
         if flush {
             beichen_world::fswriter::drain();
         }
+    }
+
+    fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
+        Server::set_view_distance(self, new_vd)
     }
 
     fn anticheat_format_status(&self) -> String {

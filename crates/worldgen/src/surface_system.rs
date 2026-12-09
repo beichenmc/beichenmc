@@ -82,6 +82,7 @@ pub(crate) fn stone_run_bottom(chunk: &ProtoChunkSections, xz: usize, mut y: i32
 /// `SurfaceSystem` (`SurfaceSystem`).
 pub struct SurfaceSystem {
     default_block: BlockState,
+    clear_unmatched_to_air: bool,
     sea_level: i32,
     /// Per-biome `Biome.ClimateSettings`, indexed by the (overlaid) synced
     /// biome id (W11: the overlay's table when the world has datapacks).
@@ -124,6 +125,7 @@ impl SurfaceSystem {
         let clay_bands = generate_bands(&mut bands_random);
         Self {
             default_block,
+            clear_unmatched_to_air: false,
             sea_level,
             climates: Arc::from(data.climates()),
             eroded_badlands: data.biome_id("minecraft:eroded_badlands"),
@@ -149,6 +151,13 @@ impl SurfaceSystem {
 
     pub fn get_sea_level(&self) -> i32 {
         self.sea_level
+    }
+
+    /// Enable 26.4 behavior where solid noise cells unmatched by `material_rule`
+    /// clear to `BlockState::AIR` (since `noise_settings.default_block` was removed).
+    pub fn with_clear_unmatched_to_air(mut self, clear: bool) -> Self {
+        self.clear_unmatched_to_air = clear;
+        self
     }
 
     /// `SurfaceSystem.buildSurface` (`SurfaceSystem`).
@@ -225,6 +234,7 @@ impl SurfaceSystem {
                 let mut water_height = i32::MIN;
                 let default_block = self.default_block;
                 let default_is_stone = is_stone(default_block);
+                let clear_unmatched = self.clear_unmatched_to_air;
                 let ow_fast = rule.has_overworld_underground_fast();
                 // Only the initial out-of-bounds air (if firstAvailable is
                 // above the top section) is skipped; both counters start empty.
@@ -238,16 +248,19 @@ impl SurfaceSystem {
                         let old = BlockState(ctx.chunk.section(section_y as usize)[column_index(col, y)]);
                         if default_is_stone && old == default_block {
                             stone_above_depth += 1;
-                            if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
+                            let next = if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
                                 ctx.block_y = y;
-                                if let Some(state) = rule.try_apply_overworld_underground(&mut ctx) {
-                                    ctx.chunk.set_column_block(block_x, y, block_z, state);
-                                }
+                                rule.try_apply_overworld_underground(&mut ctx)
                             } else {
                                 ctx.update_y_lazy(stone_above_depth, water_height, y);
-                                if let Some(state) = rule.try_apply(&mut ctx) {
+                                rule.try_apply(&mut ctx)
+                            };
+                            if let Some(state) = next {
+                                if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }
+                            } else if clear_unmatched {
+                                ctx.chunk.set_column_block(block_x, y, block_z, BlockState::AIR);
                             }
                         } else if old.is_air() {
                             stone_above_depth = 0;
@@ -260,16 +273,19 @@ impl SurfaceSystem {
                             ctx.invalidate_ceiling_run();
                         } else {
                             stone_above_depth += 1;
-                            if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
+                            let next = if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
                                 ctx.block_y = y;
-                                if let Some(state) = rule.try_apply_overworld_underground(&mut ctx) {
-                                    ctx.chunk.set_column_block(block_x, y, block_z, state);
-                                }
+                                rule.try_apply_overworld_underground(&mut ctx)
                             } else {
                                 ctx.update_y_lazy(stone_above_depth, water_height, y);
-                                if let Some(state) = rule.try_apply(&mut ctx) {
+                                rule.try_apply(&mut ctx)
+                            };
+                            if let Some(state) = next {
+                                if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }
+                            } else if clear_unmatched {
+                                ctx.chunk.set_column_block(block_x, y, block_z, BlockState::AIR);
                             }
                         }
                         y -= 1;

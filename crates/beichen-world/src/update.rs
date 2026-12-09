@@ -137,12 +137,17 @@ impl BlockDropSnapshot {
         this_entity: Option<&mc_loot::EntityInfo<'_>>,
     ) -> Vec<mc_protocol::item::ItemStack> {
         let Self { state, components, sherds } = self;
-        // `BlockBehaviour.getDrops` (`BlockBehaviour`): a block
-        // with no loot table returns before the loot bridge.
-        if mc_loot::LootTables::vanilla()
-            .map(|tables| tables.for_block(state).is_none())
-            .unwrap_or(true)
-        {
+        // Resolve against the server's datapack-overlaid loot table registry
+        // (falling back to vanilla only for minimal test mocks).
+        let (has_table, sequence) = if let Some(tables) = server.loot_tables() {
+            (tables.for_block(state).is_some(), tables.block_random_sequence(state))
+        } else {
+            let Ok(tables) = mc_loot::LootTables::vanilla() else {
+                return Vec::new();
+            };
+            (tables.for_block(state).is_some(), tables.block_random_sequence(state))
+        };
+        if !has_table {
             return Vec::new();
         }
         let getter = |name: &str| -> Option<mc_protocol::item::DataComponent> {
@@ -153,17 +158,124 @@ impl BlockDropSnapshot {
                 out.extend(sherds.iter().cloned());
             }
         };
-        let sequence = mc_loot::block_table_random_sequence(state);
-        let mut drops = crate::access::with_loot_stream(server, sequence.as_deref(), |rng| {
-            let components = (!components.is_empty()).then_some(&getter as &dyn Fn(&str) -> _);
-            let dynamic = (!sherds.is_empty()).then_some(&dynamic as &dyn Fn(&str, &mut Vec<_>));
-            mc_loot::block_drops_keep_empty_with_components(state, tool, None, this_entity, components, dynamic, rng)
-        });
+        let components_cb = (!components.is_empty()).then_some(&getter as &dyn Fn(&str) -> _);
+        let dynamic_cb = (!sherds.is_empty()).then_some(&dynamic as &dyn Fn(&str, &mut Vec<_>));
+        let weather = server.loot_weather();
+        let day_time = server.loot_day_time();
+        let mut drops = if let Some(key) = sequence.as_deref() {
+            if let Some(mut rng) = server.take_random_sequence(key) {
+                let mut stream = crate::access::LootStreamRng::Sequence(&mut rng);
+                let out = roll_block_drops_from_access(
+                    server,
+                    state,
+                    tool,
+                    this_entity,
+                    components_cb,
+                    dynamic_cb,
+                    weather,
+                    day_time,
+                    &mut stream,
+                );
+                server.put_random_sequence(key, rng);
+                out
+            } else {
+                roll_block_drops_level_rng(
+                    server,
+                    state,
+                    tool,
+                    this_entity,
+                    components_cb,
+                    dynamic_cb,
+                    weather,
+                    day_time,
+                )
+            }
+        } else {
+            roll_block_drops_level_rng(
+                server,
+                state,
+                tool,
+                this_entity,
+                components_cb,
+                dynamic_cb,
+                weather,
+                day_time,
+            )
+        };
         // `LootModifierListener.onBlockDropItem` synthetic bridge.
         let path = mc_loot::block_path(state);
         server.block_loot_hook(&format!("minecraft:blocks/{path}"), &mut drops);
         drops
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn roll_block_drops_from_access<R: mc_loot::LootRng>(
+    server: &impl LevelAccess,
+    state: BlockState,
+    tool: Option<&mc_protocol::item::ItemStack>,
+    this_entity: Option<&mc_loot::EntityInfo<'_>>,
+    components: Option<&dyn Fn(&str) -> Option<mc_protocol::item::DataComponent>>,
+    dynamic: Option<&dyn Fn(&str, &mut Vec<mc_protocol::item::ItemStack>)>,
+    weather: Option<(bool, bool)>,
+    day_time: Option<i64>,
+    rng: &mut R,
+) -> Vec<mc_protocol::item::ItemStack> {
+    let tables = match server.loot_tables() {
+        Some(t) => t,
+        None => match mc_loot::LootTables::vanilla() {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        },
+    };
+    tables.block_drops_full(
+        state,
+        tool,
+        None,
+        this_entity,
+        components,
+        dynamic,
+        server.loot_enchantments(),
+        server.loot_item_modifiers(),
+        server.loot_predicates(),
+        weather.map(|(r, _)| r),
+        weather.map(|(_, t)| t),
+        day_time,
+        rng,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn roll_block_drops_level_rng(
+    server: &mut impl LevelAccess,
+    state: BlockState,
+    tool: Option<&mc_protocol::item::ItemStack>,
+    this_entity: Option<&mc_loot::EntityInfo<'_>>,
+    components: Option<&dyn Fn(&str) -> Option<mc_protocol::item::DataComponent>>,
+    dynamic: Option<&dyn Fn(&str, &mut Vec<mc_protocol::item::ItemStack>)>,
+    weather: Option<(bool, bool)>,
+    day_time: Option<i64>,
+) -> Vec<mc_protocol::item::ItemStack> {
+    // Borrow `level.world_ticks.random` without conflicting with immutable `server`
+    // queries by taking a clone of `game_rng` when needed, or taking the level
+    // random out temporarily if present.
+    let mut rng_taken = server.world_ticks_mut().random.clone();
+    let mut stream = crate::access::LootStreamRng::Level(&mut rng_taken);
+    let out = roll_block_drops_from_access(
+        server,
+        state,
+        tool,
+        this_entity,
+        components,
+        dynamic,
+        weather,
+        day_time,
+        &mut stream,
+    );
+    server.world_ticks_mut().random = rng_taken;
+    out
 }
 
 /// The block-entity source of loot `copy_components`

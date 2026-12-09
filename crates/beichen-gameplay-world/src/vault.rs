@@ -301,20 +301,30 @@ fn cycle_display_item(
 /// `getRandomDisplayItemFromLootTable` (`VaultBlockEntity`): the table
 /// rolled with the VAULT context, then `Util.getRandom(results, random)`.
 fn random_display_item(
-    _server: &beichen_state::ServerState,
+    server: &beichen_state::ServerState,
     pos: BlockPos,
     table: &str,
     random: &mut mc_random::LegacyRandomSource,
 ) -> ItemStack {
     let empty = beichen_world::items_nbt::empty_stack();
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return empty };
+    let tables = &server.core().loot_tables;
     let Some(loot) = tables.get(table) else { return empty };
     let ctx = mc_loot::LootContext {
         origin: Some(center_array(pos)),
+        item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
+        raining: Some(server.core().weather_rain),
+        thundering: Some(server.core().weather_thunder),
         ..Default::default()
     };
     let mut rng = LegacyLoot(random);
-    let results = mc_loot::eval_table_with_tables(loot, &ctx, Some(tables), &mut rng);
+    let results = mc_loot::eval_table_with_tables_and_enchantments(
+        loot,
+        &ctx,
+        Some(tables),
+        &server.core().enchantments,
+        &mut rng,
+    );
     if results.is_empty() {
         return empty;
     }
@@ -396,23 +406,37 @@ fn resolve_items_to_eject(
     pos: BlockPos,
     stack: &ItemStack,
 ) -> Vec<ItemStack> {
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return Vec::new() };
+    let tables = server.core().loot_tables.clone();
     let Some(loot) = tables.get(&config.loot_table) else { return Vec::new() };
     let player_info = mc_loot::EntityInfo {
         type_name: Some("minecraft:player"),
         ..Default::default()
     };
-    // `getRandomItems(params)` (VaultBlockEntity): the table's named sequence, else the level random.
-    let sequence = mc_loot::named_table_random_sequence(&config.loot_table);
+    let sequence = tables.named_random_sequence(&config.loot_table);
+    let luck = player_luck(server, eid);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let ctx = mc_loot::LootContext {
         origin: Some(center_array(pos)),
-        luck: player_luck(server, eid),
+        luck,
         this_entity: Some(&player_info),
         tool: Some(stack),
+        item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::eval_table_with_tables(loot, &ctx, Some(tables), &mut stream.rng());
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        loot,
+        &ctx,
+        Some(&tables),
+        &server.core().enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     drops
 }

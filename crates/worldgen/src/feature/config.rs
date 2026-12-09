@@ -217,8 +217,10 @@ pub enum ConfiguredFeature {
     Geode(crate::feature::geode::GeodeConfiguration),
     /// `minecraft:speleothem_cluster` (`SpeleothemClusterFeature`).
     SpeleothemCluster(crate::feature::dripstone::SpeleothemClusterConfiguration),
-    /// `minecraft:large_dripstone` (`LargeDripstoneFeature`).
+    /// `minecraft:large_dripstone` / 26.4 `minecraft:large_speleothem`.
     LargeDripstone(crate::feature::dripstone::LargeDripstoneConfiguration),
+    /// 26.4 `minecraft:crevasse`.
+    Crevasse(crate::feature::crevasse::CrevasseConfiguration),
     /// `minecraft:speleothem` (`SpeleothemFeature`).
     Speleothem(crate::feature::dripstone::SpeleothemConfiguration),
     /// `minecraft:template` (`TemplateFeature`).
@@ -540,7 +542,9 @@ impl ConfiguredFeature {
             "minecraft:large_dripstone" | "minecraft:large_speleothem" => ConfiguredFeature::LargeDripstone(
                 crate::feature::dripstone::LargeDripstoneConfiguration::parse(config),
             ),
-            "minecraft:crevasse" => ConfiguredFeature::NoOp,
+            "minecraft:crevasse" => ConfiguredFeature::Crevasse(
+                crate::feature::crevasse::CrevasseConfiguration::parse(config),
+            ),
             "minecraft:speleothem" => ConfiguredFeature::Speleothem(
                 crate::feature::dripstone::SpeleothemConfiguration::parse(config),
             ),
@@ -801,6 +805,9 @@ impl ConfiguredFeature {
             }
             ConfiguredFeature::LargeDripstone(config) => {
                 crate::feature::dripstone::place_large_dripstone(ctx, config)
+            }
+            ConfiguredFeature::Crevasse(config) => {
+                crate::feature::crevasse::place_crevasse(ctx, config)
             }
             ConfiguredFeature::Speleothem(config) => {
                 crate::feature::dripstone::place_speleothem(ctx, config)

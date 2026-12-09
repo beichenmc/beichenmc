@@ -81,40 +81,40 @@ impl DatapackSelection {
     }
 }
 
-/// Every pack directory the world can load: `<world>/datapacks/*` (a
-/// directory with `pack.mcmeta`), as `(id, dir)` sorted by id.
+/// Every pack the world can load: `<world>/datapacks/*` (either a directory
+/// with `pack.mcmeta` or a `.zip` archive with root `pack.mcmeta`), as
+/// `(id, path)` sorted by id.
 pub fn available_packs(world_dir: &Path) -> Vec<(String, PathBuf)> {
-    let dir = world_dir.join("datapacks");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut packs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("pack.mcmeta").is_file())
-        .filter_map(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            name.map(|n| (n, p))
-        })
-        .collect();
-    packs.sort_by(|a, b| a.0.cmp(&b.0));
-    packs
+    mc_data::pack::discover_packs_in(&world_dir.join("datapacks"))
 }
 
-/// The pack directories the resource loaders read: the profile's
-/// `[world] datapacks` (always on, in list order) followed by the enabled
+/// The pack paths (directories or `.zip` archives) the resource loaders read:
+/// the profile's `[world] datapacks` (always on, in list order; a folder of
+/// packs expands to its sorted child packs) followed by the enabled
 /// `<world>/datapacks/*` in selection order.
 pub fn resolve(world_dir: &Path, profile_packs: &[String], selection: &DatapackSelection) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = profile_packs.iter().map(PathBuf::from).collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in profile_packs {
+        let path = PathBuf::from(raw);
+        let expanded = mc_data::pack::expand_pack_arg(&path);
+        if expanded.is_empty() {
+            out.push(path);
+        } else {
+            out.extend(expanded);
+        }
+    }
     if DatapackSelection::exists(world_dir) {
         let available = available_packs(world_dir);
         for id in &selection.enabled {
-            if let Some((_, dir)) = available.iter().find(|(name, _)| name == id) {
-                out.push(dir.clone());
+            let norm = id.strip_prefix("file/").unwrap_or(id.as_str());
+            if let Some((_, path)) = available.iter().find(|(name, _)| name == norm) {
+                out.push(path.clone());
             }
         }
     } else {
         // No saved selection: every world pack stays on (the pre-`/datapack`
         // behaviour).
-        out.extend(available_packs(world_dir).into_iter().map(|(_, dir)| dir));
+        out.extend(available_packs(world_dir).into_iter().map(|(_, path)| path));
     }
     out
 }
@@ -140,6 +140,7 @@ pub fn register(d: &mut Dispatcher) {
         GAMEMASTERS,
     );
     d.ask_server(name);
+    d.suggests(name, crate::suggest::Values::Datapacks { enabled: false });
     d.on(name, GAMEMASTERS, |ctx| enable_pack(ctx, Insert::Last, None));
     let first = d.child(name, NodeKind::Literal("first".into()), GAMEMASTERS);
     d.on(first, GAMEMASTERS, |ctx| enable_pack(ctx, Insert::First, None));
@@ -153,6 +154,7 @@ pub fn register(d: &mut Dispatcher) {
             GAMEMASTERS,
         );
         d.ask_server(existing);
+        d.suggests(existing, crate::suggest::Values::Datapacks { enabled: true });
         d.on(existing, GAMEMASTERS, move |ctx| {
             let anchor = ctx.parsed.args.get(1).cloned().unwrap_or_default();
             enable_pack(ctx, insert, Some(anchor))
@@ -166,6 +168,7 @@ pub fn register(d: &mut Dispatcher) {
         GAMEMASTERS,
     );
     d.ask_server(disable_name);
+    d.suggests(disable_name, crate::suggest::Values::Datapacks { enabled: true });
     d.on(disable_name, GAMEMASTERS, disable_pack);
     // `create <id> <description>`.
     let create = d.child(root, NodeKind::Literal("create".into()), OWNERS);
@@ -198,7 +201,11 @@ enum Insert {
 /// must be disabled to be enabled or enabled to be disabled. The feature checks (`ERROR_CANNOT_DISABLE_FEATURE`,
 /// `ERROR_PACK_FEATURES_NOT_ENABLED`) have nothing to test here: this port has no feature packs.
 fn get_pack(available: &[(String, PathBuf)], selection: &DatapackSelection, name: &str, enabling: bool) -> Result<String, String> {
-    let Some((id, _)) = available.iter().find(|(id, _)| id.as_str() == name) else {
+    let normalized = name.strip_prefix("file/").unwrap_or(name);
+    let Some((id, _)) = available
+        .iter()
+        .find(|(id, _)| id.as_str() == name || id.as_str() == normalized)
+    else {
         return Err(lang_msg("commands.datapack.unknown", &[name]));
     };
     let enabled = selection.enabled.contains(id);
@@ -355,6 +362,12 @@ fn create_pack(ctx: &mut CommandCtx) -> Result<(), String> {
     );
     ctx.result = Some((true, 1));
     Ok(())
+}
+
+/// Current enabled pack ids for tab completion and `/datapack list`.
+pub fn current_selection_for_world(world_dir: &Path) -> DatapackSelection {
+    let available = available_packs(world_dir);
+    current_selection(world_dir, &[], &available)
 }
 
 /// The current selection: the saved file, or — before one is written — every

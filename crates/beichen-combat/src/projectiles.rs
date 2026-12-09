@@ -666,6 +666,9 @@ fn riptide_spin(
         p.delta.z += launch.z;
     }
     health::send_push_motion(server, eid);
+    // Notify anticheat of the authoritative Riptide launch so Bedrock players receive
+    // the 20-tick spin-attack movement grace window without false rollbacks.
+    server.ac_on_riptide_launch(eid);
     // `player.startAutoSpinAttack(20, 8.0F, itemStack)` (
     // `Player`): 20 ticks, 8.0F, the held stack as the spin
     // weapon; living-flag bit 4 goes out with it.

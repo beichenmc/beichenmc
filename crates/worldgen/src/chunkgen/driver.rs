@@ -140,7 +140,8 @@ impl GenDriver {
             &mut rs,
             settings.default_block,
             settings.sea_level,
-        );
+        )
+        .with_clear_unmatched_to_air(settings.clear_unmatched_to_air);
         let structure_state = cache.structure_state(&data, &generator.biome_source, &sampler);
         let worldgen = WorldgenContext::for_settings(&settings, &data, cache.seed);
         // The chunk's `LevelHeightAccessor` (`ChunkMap.createEmptyChunk`):

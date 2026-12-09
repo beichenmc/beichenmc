@@ -171,6 +171,7 @@ pub struct ServerCore {
     pub predicates: PredicateLibrary,
     pub dialogs: HashMap<String, mc_nbt::Compound>,
     pub item_modifiers: ItemModifierLibrary,
+    pub loot_tables: Arc<mc_loot::LootTables>,
     pub maps: MapStore,
     pub debug_done: bool,
     pub stopping: Arc<AtomicBool>,

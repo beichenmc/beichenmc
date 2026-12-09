@@ -771,10 +771,18 @@ fn advance(task: &mut Task, world: &mut World, ticks: &WorldTicks, now: Instant,
     }
 
     // Requests: the window refills while the task runs; retries go first.
+    // Backpressure: cap new walk probes while storage writes or unpinned resident chunks
+    // are backed up so empty-server fast pregen cannot outrun disk/unload and OOM small
+    // containers. In-flight chunks and retries always drain unhindered.
+    const PREGEN_MAX_PENDING_SAVES: usize = 512;
+    const PREGEN_MAX_RESIDENT_CHUNKS: usize = 1536;
+    let backpressured = world.pending_chunk_saves() >= PREGEN_MAX_PENDING_SAVES
+        || world.chunks.len() >= world.pinned_chunks_approx() + PREGEN_MAX_RESIDENT_CHUNKS;
     let window = if fast { FAST_IN_FLIGHT.max(task.lanes.len()) } else { task.window };
     while !paused && *budget > 0 && task.in_flight.len() < window {
         let next = match task.retry.pop() {
             Some(pos) => pos,
+            None if backpressured => break,
             None if !task.exhausted => match task.next_pos(fast) {
                 Some(pos) => pos,
                 None => {

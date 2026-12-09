@@ -496,3 +496,234 @@ fn summoned_entity_pairs_once_its_chunk_is_sent() {
         "the zombie was paired before its chunk went out (spawn at tick {spawn_tick:?}, chunk at {chunk_tick:?})"
     );
 }
+
+fn client_options_vd(view_distance: i8) -> cfg::ClientInformation {
+    cfg::ClientInformation {
+        language: "en_us".into(),
+        view_distance,
+        chat_visibility: 0,
+        chat_colors: true,
+        model_customisation: 0x7f,
+        main_hand: 1,
+        text_filtering_enabled: false,
+        allows_listing: true,
+        particle_status: 0,
+    }
+}
+
+fn decode_cache_radius(body: &[u8]) -> i32 {
+    use mc_protocol::Decode;
+    let mut slice = body;
+    mc_protocol::VarInt::decode(&mut slice).expect("SetChunkCacheRadius VarInt").0
+}
+
+#[test]
+fn viewdistance_command_enforces_op_level_and_configured_max() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    assert_eq!(srv.server.core.knobs.beichen.view_distance.max, 12, "default max is 12");
+
+    let initial = srv.server.core.config.view_distance;
+    let query = srv.cmd("viewdistance");
+    assert!(
+        query.contains(&format!("{initial} chunks")) && query.contains("max: 12"),
+        "query should report current and configured max, got: {query}"
+    );
+
+    // Above default max (12) returns an explicit error and does not silently clamp.
+    let too_high = srv.cmd("viewdistance 13");
+    assert!(
+        too_high.contains("exceeds") && too_high.contains("12"),
+        "setting above max must error clearly, got: {too_high}"
+    );
+    assert_eq!(srv.server.core.config.view_distance, initial);
+
+    // Below minimum (2) fails without changing view distance.
+    let too_low = srv.cmd("viewdistance 1");
+    assert!(!too_low.is_empty());
+    assert_eq!(srv.server.core.config.view_distance, initial);
+
+    // Non-op and op level 1 players are refused; op level 2 succeeds.
+    let mut c = FakeClient::connect(&mut srv, "OpCheck");
+    c.sync(&mut srv, 4);
+    let eid = srv.eid("OpCheck");
+    for level in [0u8, 1u8] {
+        let out = srv.server.run_command(Some(eid), "OpCheck", "viewdistance 6", level);
+        assert!(
+            out.contains("Unknown or incomplete command"),
+            "op level {level} must not run /viewdistance: {out}"
+        );
+        assert_eq!(srv.server.core.config.view_distance, initial);
+    }
+
+    let ok = srv.server.run_command(Some(eid), "OpCheck", "viewdistance 6", 2);
+    assert!(
+        !ok.contains("Unknown") && !ok.contains("exceeds"),
+        "op level 2 should succeed: {ok}"
+    );
+    assert_eq!(srv.server.core.config.view_distance, 6);
+    assert_eq!(srv.server.core.knobs.server.view_distance, 6);
+
+    // Raising the configured ceiling allows higher values up to the new cap.
+    srv.server.core.knobs.beichen.view_distance.max = 16;
+    let raised = srv.cmd("viewdistance 14");
+    assert!(
+        raised.contains("from 6 to 14"),
+        "raising max to 16 should permit 14: {raised}"
+    );
+    assert_eq!(srv.server.core.config.view_distance, 14);
+
+    let over_raised = srv.cmd("viewdistance 17");
+    assert!(
+        over_raised.contains("exceeds") && over_raised.contains("16"),
+        "values over raised max 16 must still fail: {over_raised}"
+    );
+    assert_eq!(srv.server.core.config.view_distance, 14);
+}
+
+#[test]
+fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.server.core.config.view_distance = 4;
+    srv.server.core.knobs.server.view_distance = 4;
+
+    let mut wide = FakeClient::connect(&mut srv, "Wide");
+    let mut tight = FakeClient::connect(&mut srv, "Tight");
+    srv.tp("Wide", 0.5, 201.0, 0.5);
+    srv.tp("Tight", 0.5, 201.0, 0.5);
+    wide.send_client_options(&mut srv, client_options_vd(10));
+    tight.send_client_options(&mut srv, client_options_vd(3));
+    wide.sync(&mut srv, 4);
+    tight.sync(&mut srv, 4);
+
+    assert_eq!(srv.player("Wide").view.view_distance, 4);
+    assert_eq!(srv.player("Tight").view.view_distance, 3);
+
+    let center = srv.player("Wide").view.center;
+    let expected_at = |vd: i32| -> HashSet<ChunkPos> {
+        let mut set = HashSet::new();
+        TrackingView { center, view_distance: vd }.for_each(|c| {
+            set.insert(c);
+        });
+        set
+    };
+    let view4 = expected_at(4);
+    let view6 = expected_at(6);
+    let view3 = expected_at(3);
+
+    // Wait for Wide's initial vd=4 view to settle completely.
+    let deadline = std::time::Instant::now() + beichen_testkit::HANG_GUARD;
+    for _ in 0..SETTLE_TICKS {
+        wide.sync(&mut srv, 1);
+        tight.sync(&mut srv, 1);
+        if view4.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(std::time::Instant::now() < deadline, "initial vd=4 settle hung");
+    }
+    assert!(
+        view4.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)),
+        "initial vd=4 view did not settle"
+    );
+    wide.clear_journal();
+    tight.clear_journal();
+
+    // --- Expand 4 -> 6 ---
+    let out = srv.cmd("viewdistance 6");
+    assert!(
+        out.contains("from 4 to 6") && out.contains("1 player resized"),
+        "expected only Wide to resize (Tight slider is 3), got: {out}"
+    );
+    assert_eq!(srv.server.core.config.view_distance, 6);
+    assert_eq!(srv.server.core.knobs.server.view_distance, 6);
+    assert_eq!(srv.player("Wide").view.view_distance, 6);
+    assert_eq!(srv.player("Tight").view.view_distance, 3, "client slider must remain the cap");
+
+    let mut wide_first_radius_idx: Option<usize> = None;
+    let mut wide_first_chunk_idx: Option<usize> = None;
+    let mut wide_seen_packets = 0usize;
+    let mut tight_got_radius = false;
+    let mut tight_extra_chunks = 0usize;
+
+    let deadline = std::time::Instant::now() + beichen_testkit::HANG_GUARD;
+    for _ in 0..SETTLE_TICKS {
+        wide.sync(&mut srv, 1);
+        tight.sync(&mut srv, 1);
+        for (id, body) in wide.packets() {
+            if id == wp::SetChunkCacheRadius::ID && decode_cache_radius(&body) == 6 {
+                wide_first_radius_idx.get_or_insert(wide_seen_packets);
+            } else if id == wp::LevelChunkWithLight::ID {
+                wide_first_chunk_idx.get_or_insert(wide_seen_packets);
+            }
+            wide_seen_packets += 1;
+        }
+        for (id, body) in tight.packets() {
+            if id == wp::SetChunkCacheRadius::ID && decode_cache_radius(&body) == 6 {
+                tight_got_radius = true;
+            } else if id == wp::LevelChunkWithLight::ID {
+                tight_extra_chunks += 1;
+            }
+        }
+        wide.clear_journal();
+        tight.clear_journal();
+        if view6.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(std::time::Instant::now() < deadline, "expanded vd=6 settle hung");
+    }
+
+    assert!(
+        view6.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)),
+        "Wide did not receive full expanded vd=6 view"
+    );
+    let r_idx = wide_first_radius_idx.expect("Wide must receive SetChunkCacheRadius(6)");
+    let c_idx = wide_first_chunk_idx.expect("Wide must receive entering chunks after expand");
+    assert!(
+        r_idx < c_idx,
+        "SetChunkCacheRadius(6) (pkt #{r_idx}) must precede first entering LevelChunkWithLight (pkt #{c_idx})"
+    );
+    assert!(tight_got_radius, "Tight must still receive server-wide SetChunkCacheRadius(6)");
+    assert_eq!(tight_extra_chunks, 0, "Tight (slider 3) must not receive extra chunks when server expands 4->6");
+
+    // --- Shrink 6 -> 3 ---
+    wide.clear_journal();
+    tight.clear_journal();
+    let out = srv.cmd("viewdistance 3");
+    assert!(
+        out.contains("from 6 to 3") && out.contains("1 player resized"),
+        "expected only Wide to shrink 6->3, got: {out}"
+    );
+    assert_eq!(srv.player("Wide").view.view_distance, 3);
+    assert_eq!(srv.player("Tight").view.view_distance, 3);
+
+    wide.sync(&mut srv, 4);
+    tight.sync(&mut srv, 4);
+    let mut forgot = 0usize;
+    let mut last_forget_idx: Option<usize> = None;
+    let mut shrink_radius_idx: Option<usize> = None;
+    for (idx, (id, body)) in wide.packets().into_iter().enumerate() {
+        if id == wp::ForgetLevelChunk::ID {
+            forgot += 1;
+            last_forget_idx = Some(idx);
+        } else if id == wp::SetChunkCacheRadius::ID && decode_cache_radius(&body) == 3 {
+            shrink_radius_idx = Some(idx);
+        }
+    }
+    let expected_leaves = view6.difference(&view3).count();
+    assert_eq!(forgot, expected_leaves, "Wide must forget every chunk leaving view(6) \\ view(3)");
+    let sr_idx = shrink_radius_idx.expect("Wide must receive SetChunkCacheRadius(3)");
+    let lf_idx = last_forget_idx.expect("Wide must receive ForgetLevelChunk on shrink");
+    assert!(
+        lf_idx < sr_idx,
+        "ForgetLevelChunk (pkt #{lf_idx}) must precede SetChunkCacheRadius(3) (pkt #{sr_idx})"
+    );
+    let seen_set: HashSet<ChunkPos> = srv.player("Wide").chunk_sender.seen.iter().copied().collect();
+    assert_eq!(
+        seen_set,
+        view3,
+        "Wide seen set must converge exactly to view(3)"
+    );
+}

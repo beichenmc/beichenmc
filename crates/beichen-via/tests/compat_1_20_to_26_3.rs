@@ -1839,3 +1839,239 @@ fn layer7_java_1_21_6_join_and_play_from_26_2_and_26_3() {
         stone_771 | (stone_771 << 15) | (stone_771 << 30) | (stone_771 << 45);
     assert_eq!(first_word, expected_word_15);
 }
+
+#[test]
+fn layer8_264_to_263_commands_resource_keys_fluid_tags_env_attr_and_block_transformer() {
+    let maps = require_via_mappings!();
+
+    // 1. 26.4 `Commands` containing merged `resource_or_tag(minecraft:worldgen/structure)`,
+    //    `resource(minecraft:worldgen/template_pool)`, `resource(minecraft:worldgen/biome)`,
+    //    `resource(minecraft:world_clock)`, and `minecraft:integer` -> 26.3 & 1.21.4!
+    let res_264 = maps
+        .registry_id_by_name(RegistryKind::CommandArgumentType, ProtocolVersion::V26_4, "minecraft:resource")
+        .unwrap();
+    let res_tag_264 = maps
+        .registry_id_by_name(RegistryKind::CommandArgumentType, ProtocolVersion::V26_4, "minecraft:resource_or_tag")
+        .unwrap();
+    let int_264 = maps
+        .registry_id_by_name(RegistryKind::CommandArgumentType, ProtocolVersion::V26_4, "minecraft:integer")
+        .unwrap();
+
+    let mut cmd_body = Vec::new();
+    write_varint(&mut cmd_body, 6); // root + 5 arg nodes
+    // Node 0: root -> children [1, 2, 3, 4, 5]
+    cmd_body.push(0x00);
+    write_varint(&mut cmd_body, 5);
+    for c in 1..=5 {
+        write_varint(&mut cmd_body, c);
+    }
+    // Node 1: `structure` resource_or_tag("minecraft:worldgen/structure") (server-only!)
+    cmd_body.push(0x02 | 0x04);
+    write_varint(&mut cmd_body, 0);
+    write_str(&mut cmd_body, "structure");
+    write_varint(&mut cmd_body, res_tag_264);
+    write_str(&mut cmd_body, "minecraft:worldgen/structure");
+    // Node 2: `pool` resource("minecraft:worldgen/template_pool") (server-only!)
+    cmd_body.push(0x02 | 0x04);
+    write_varint(&mut cmd_body, 0);
+    write_str(&mut cmd_body, "pool");
+    write_varint(&mut cmd_body, res_264);
+    write_str(&mut cmd_body, "minecraft:worldgen/template_pool");
+    // Node 3: `biome` resource("minecraft:worldgen/biome") (client-known synced registry)
+    cmd_body.push(0x02 | 0x04);
+    write_varint(&mut cmd_body, 0);
+    write_str(&mut cmd_body, "biome");
+    write_varint(&mut cmd_body, res_264);
+    write_str(&mut cmd_body, "minecraft:worldgen/biome");
+    // Node 4: `clock` resource("minecraft:world_clock") (synced in 26.1+, absent in 1.21.4!)
+    cmd_body.push(0x02 | 0x04);
+    write_varint(&mut cmd_body, 0);
+    write_str(&mut cmd_body, "clock");
+    write_varint(&mut cmd_body, res_264);
+    write_str(&mut cmd_body, "minecraft:world_clock");
+    // Node 5: `amount` minecraft:integer(min=1) -> brigadier:integer(min=1)
+    cmd_body.push(0x02 | 0x04);
+    write_varint(&mut cmd_body, 0);
+    write_str(&mut cmd_body, "amount");
+    write_varint(&mut cmd_body, int_264);
+    cmd_body.push(0x01); // min flag
+    1i32.encode(&mut cmd_body);
+    // root index
+    write_varint(&mut cmd_body, 0);
+
+    let cmd_264_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::Commands).unwrap();
+    for (dst_ver, expect_clock_parser) in [
+        (ProtocolVersion::V26_3, "minecraft:resource"),
+        (ProtocolVersion::V1_21_4, "minecraft:resource_key"),
+    ] {
+        let mut sess = ViaSession::new(dst_ver, ProtocolVersion::V26_4);
+        let out = sess.translate_clientbound(Phase::Play, cmd_264_id, &cmd_body).unwrap();
+        assert_eq!(out.len(), 1);
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 6);
+        // Skip root
+        assert_eq!(read_u8(&mut r).unwrap(), 0);
+        assert_eq!(read_varint(&mut r).unwrap(), 5);
+        for _ in 0..5 {
+            let _ = read_varint(&mut r).unwrap();
+        }
+        let mut parsers = Vec::new();
+        for _ in 0..5 {
+            let flags = read_u8(&mut r).unwrap();
+            assert_eq!(flags & 0x03, 2);
+            assert_eq!(read_varint(&mut r).unwrap(), 0);
+            let nm = read_str(&mut r).unwrap();
+            let pid = read_varint(&mut r).unwrap();
+            let pname = maps
+                .registry_name(RegistryKind::CommandArgumentType, dst_ver, pid)
+                .expect("valid dst parser id");
+            let prop = match pname {
+                "minecraft:resource"
+                | "minecraft:resource_key"
+                | "minecraft:resource_or_tag"
+                | "minecraft:resource_or_tag_key" => read_str(&mut r).unwrap(),
+                "brigadier:integer" => {
+                    assert_eq!(read_u8(&mut r).unwrap(), 0x01);
+                    format!("min={}", read_i32(&mut r).unwrap())
+                }
+                other => panic!("{dst_ver}: unexpected parser `{other}` for arg `{nm}`"),
+            };
+            parsers.push((nm, pname, prop));
+        }
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert!(r.is_empty(), "{dst_ver}: trailing bytes in Commands");
+        assert_eq!(
+            parsers,
+            vec![
+                ("structure".into(), "minecraft:resource_or_tag_key", "minecraft:worldgen/structure".into()),
+                ("pool".into(), "minecraft:resource_key", "minecraft:worldgen/template_pool".into()),
+                ("biome".into(), "minecraft:resource", "minecraft:worldgen/biome".into()),
+                ("clock".into(), expect_clock_parser, "minecraft:world_clock".into()),
+                ("amount".into(), "brigadier:integer", "min=1".into()),
+            ]
+        );
+    }
+
+    // 2. `UpdateTags` remaps `minecraft:fluid` (26.4: 1=water, 2=lava <-> 26.3: 1,2=water, 3,4=lava)
+    //    and `minecraft:point_of_interest_type` (19 <-> 20 swap) in both directions!
+    let tags_264_id = maps.config_s2c(ProtocolVersion::V26_4, ConfigClientbound::UpdateTags).unwrap();
+    let mut tags_264 = Vec::new();
+    write_varint(&mut tags_264, 2);
+    write_str(&mut tags_264, "minecraft:fluid");
+    write_varint(&mut tags_264, 2);
+    write_str(&mut tags_264, "minecraft:water");
+    write_varint(&mut tags_264, 1);
+    write_varint(&mut tags_264, 1);
+    write_str(&mut tags_264, "minecraft:lava");
+    write_varint(&mut tags_264, 1);
+    write_varint(&mut tags_264, 2);
+    write_str(&mut tags_264, "minecraft:point_of_interest_type");
+    write_varint(&mut tags_264, 1);
+    write_str(&mut tags_264, "minecraft:acquirable_job_site");
+    write_varint(&mut tags_264, 2);
+    write_varint(&mut tags_264, 19);
+    write_varint(&mut tags_264, 20);
+
+    let mut cfg_down = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
+    let tags_263 = cfg_down
+        .translate_clientbound(Phase::Configuration, tags_264_id, &tags_264)
+        .unwrap();
+    assert_eq!(tags_263.len(), 1);
+    let mut r = tags_263[0].1.as_slice();
+    assert_eq!(read_varint(&mut r).unwrap(), 2);
+    assert_eq!(read_str(&mut r).unwrap(), "minecraft:fluid");
+    assert_eq!(read_varint(&mut r).unwrap(), 2);
+    assert_eq!(read_str(&mut r).unwrap(), "minecraft:water");
+    assert_eq!(read_varint(&mut r).unwrap(), 2);
+    assert_eq!((read_varint(&mut r).unwrap(), read_varint(&mut r).unwrap()), (1, 2));
+    assert_eq!(read_str(&mut r).unwrap(), "minecraft:lava");
+    assert_eq!(read_varint(&mut r).unwrap(), 2);
+    assert_eq!((read_varint(&mut r).unwrap(), read_varint(&mut r).unwrap()), (3, 4));
+    assert_eq!(read_str(&mut r).unwrap(), "minecraft:point_of_interest_type");
+    assert_eq!(read_varint(&mut r).unwrap(), 1);
+    assert_eq!(read_str(&mut r).unwrap(), "minecraft:acquirable_job_site");
+    assert_eq!(read_varint(&mut r).unwrap(), 2);
+    assert_eq!((read_varint(&mut r).unwrap(), read_varint(&mut r).unwrap()), (20, 19));
+    assert!(r.is_empty());
+
+    // Roundtrip 26.3 -> 26.4 deduplicates [1,2] -> [1] and [3,4] -> [2]!
+    let tags_263_id = maps.config_s2c(ProtocolVersion::V26_3, ConfigClientbound::UpdateTags).unwrap();
+    let mut cfg_up = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V26_3);
+    let back_264 = cfg_up
+        .translate_clientbound(Phase::Configuration, tags_263_id, &tags_263[0].1)
+        .unwrap();
+    assert_eq!(back_264[0].1, tags_264);
+
+    // 3. Custom `dimension_type` NBT strips `minecraft:visual/has_sky_occluder` for `<= 26.3`
+    let mut attrs = Compound::new();
+    attrs.put_byte("minecraft:visual/has_sky_occluder", 1);
+    attrs.put_str("minecraft:visual/sky_color", "#78a7ff");
+    let mut dim_root = Compound::new();
+    dim_root.insert("attributes", Tag::Compound(attrs));
+    let mut dim_tag = Tag::Compound(dim_root);
+    beichen_via::config_phase::sanitize_registry_entry_nbt(
+        "minecraft:dimension_type",
+        &mut dim_tag,
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V26_3,
+    );
+    let Tag::Compound(cleaned) = dim_tag else { unreachable!() };
+    let Some(Tag::Compound(cleaned_attrs)) = cleaned.get("attributes") else {
+        panic!("expected attributes compound");
+    };
+    assert!(cleaned_attrs.get("minecraft:visual/has_sky_occluder").is_none());
+    assert!(cleaned_attrs.get("minecraft:visual/sky_color").is_some());
+
+    // 4. `block_transformer` item component remaps through synced `minecraft:block_transformer` IDs
+    //    (26.4 inserted `minecraft:honeycomb`, shifting `minecraft:shovel`).
+    let cfg_state = beichen_via::config_phase::build_config_state_between(
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V26_3,
+    );
+    let bt_264_entries = &maps
+        .synced_registry(ProtocolVersion::V26_4, "minecraft:block_transformer")
+        .unwrap()
+        .entries;
+    let bt_263_entries = &maps
+        .synced_registry(ProtocolVersion::V26_3, "minecraft:block_transformer")
+        .unwrap()
+        .entries;
+    let shovel_264 = bt_264_entries
+        .iter()
+        .position(|(k, _)| k == "minecraft:shovel")
+        .unwrap() as i32;
+    let shovel_263 = bt_263_entries
+        .iter()
+        .position(|(k, _)| k == "minecraft:shovel")
+        .unwrap() as i32;
+    assert_ne!(
+        shovel_264, shovel_263,
+        "26.4 honeycomb insertion must shift minecraft:shovel index vs 26.3"
+    );
+    let bt_cid_264 = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, "minecraft:block_transformer")
+        .unwrap();
+    let bt_cid_263 = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:block_transformer")
+        .unwrap();
+    let mut patch_264 = Vec::new();
+    write_varint(&mut patch_264, 1); // 1 added
+    write_varint(&mut patch_264, 0); // 0 removed
+    write_varint(&mut patch_264, bt_cid_264);
+    write_varint(&mut patch_264, shovel_264);
+    let mut patch_263 = Vec::new();
+    beichen_via::items::translate_component_patch_with_cfg(
+        &mut patch_264.as_slice(),
+        &mut patch_263,
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V26_3,
+        Some(&cfg_state),
+    )
+    .unwrap();
+    let mut pr = patch_263.as_slice();
+    assert_eq!(read_varint(&mut pr).unwrap(), 1);
+    assert_eq!(read_varint(&mut pr).unwrap(), 0);
+    assert_eq!(read_varint(&mut pr).unwrap(), bt_cid_263);
+    assert_eq!(read_varint(&mut pr).unwrap(), shovel_263);
+    assert!(pr.is_empty());
+}

@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::domains::{PlayerSet, ServerCore};
 use crate::item_modifier_library::ItemModifierLibrary;
 use crate::level::{Level, LevelId, knobs_of_level};
+use crate::predicate_library::PredicateLibrary;
 use crate::scoreboard::Scoreboard;
 
 /// Immutable per-level player view (`Copy + Sync`) for simulation kernels.
@@ -64,6 +65,8 @@ pub struct TickContext<'a> {
     pub behaviors: &'a beichen_world::blocks::BlockBehaviors,
     pub enchantments: &'a mc_rules::enchant::Enchantments,
     pub item_modifiers: &'a ItemModifierLibrary,
+    pub predicates: &'a PredicateLibrary,
+    pub loot_tables: &'a mc_loot::LootTables,
     pub world_seed: i64,
 }
 
@@ -88,6 +91,8 @@ impl<'a> TickContext<'a> {
             behaviors: &core.behaviors,
             enchantments: &core.enchantments,
             item_modifiers: &core.item_modifiers,
+            predicates: &core.predicates,
+            loot_tables: &core.loot_tables,
             world_seed: core.profile.world.seed,
         }
     }

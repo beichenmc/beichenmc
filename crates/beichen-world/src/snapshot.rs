@@ -165,7 +165,7 @@ impl RegionSnapshot {
             if let Some(bsec) = biome_sec {
                 for bz in 0..4 {
                     for bx in 0..4 {
-                        biomes_4x4[bz * 4 + bx] = bsec.biomes.get(bx, 0, bz);
+                        biomes_4x4[bz * 4 + bx] = bsec.biomes.get(bx * 4, 0, bz * 4);
                     }
                 }
             }
@@ -872,7 +872,7 @@ impl ArenaSnapshotStore {
             }
         }
 
-        // Apply schematic biomes (sampled per 4×4×4 biome quart cell).
+        // Apply schematic biomes at full 16×16×16 block resolution (MC 26.4).
         if let Some(biomes) = &schem.biomes {
             for cz in 0..depth_chunks {
                 for cx in 0..width_chunks {
@@ -885,21 +885,21 @@ impl ArenaSnapshotStore {
                         }
                         // Only allocate empty sections for biomes if the schematic covers them.
                         let sec = chunk.ensure_section_mut(sec_idx);
-                        for qy in 0..4usize {
-                            let wy = sec_min_y + (qy as i32) * 4;
+                        for by in 0..16usize {
+                            let wy = sec_min_y + by as i32;
                             let sy = (wy - base_y).clamp(0, (h - 1) as i32) as usize;
-                            for qz in 0..4usize {
-                                let wz = cz * 16 + (qz as i32) * 4;
+                            for bz in 0..16usize {
+                                let wz = cz * 16 + bz as i32;
                                 if wz >= l as i32 {
                                     continue;
                                 }
-                                for qx in 0..4usize {
-                                    let wx = cx * 16 + (qx as i32) * 4;
+                                for bx in 0..16usize {
+                                    let wx = cx * 16 + bx as i32;
                                     if wx >= w as i32 {
                                         continue;
                                     }
                                     if let Some(bid) = biomes.get(wx as usize, sy, wz as usize, w, l) {
-                                        sec.biomes.set(qx, qy, qz, bid);
+                                        sec.biomes.set(bx, by, bz, bid);
                                     }
                                 }
                             }

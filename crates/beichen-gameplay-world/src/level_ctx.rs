@@ -537,6 +537,30 @@ impl LevelAccess for LevelCtx<'_> {
     /// list in place. No killer/tool context exists on this path (vanilla's
     /// `Block.dropResources` block-drop bridge runs without one in the
     /// current port), so `LootInfo` carries `None`s.
+    fn loot_tables(&self) -> Option<&mc_loot::LootTables> {
+        Some(self.sim.loot_tables)
+    }
+
+    fn loot_enchantments(&self) -> Option<&mc_loot::Enchantments> {
+        Some(self.sim.enchantments)
+    }
+
+    fn loot_item_modifiers(&self) -> Option<&dyn mc_loot::ItemModifierLookup> {
+        Some(self.sim.item_modifiers)
+    }
+
+    fn loot_predicates(&self) -> Option<&dyn mc_loot::PredicateLookup> {
+        Some(self.sim.predicates)
+    }
+
+    fn loot_weather(&self) -> Option<(bool, bool)> {
+        Some((self.sim.weather_rain, self.sim.weather_thunder))
+    }
+
+    fn loot_day_time(&self) -> Option<i64> {
+        Some(self.level.world.level_dat.time_of_day)
+    }
+
     fn block_loot_hook(&mut self, table: &str, drops: &mut Vec<ItemStack>) {
         if !self
             .game
@@ -1078,10 +1102,21 @@ impl LevelCtx<'_> {
                 // The first `getItem` unpacks a pending table with no player
                 // (`RandomizableContainerBlockEntity`).
                 let sequence = (seed == crate::chest_loot::RANDOMIZE_SEED)
-                    .then(|| mc_loot::named_table_random_sequence(&table)).flatten();
+                    .then(|| self.sim.loot_tables.named_random_sequence(&table))
+                    .flatten();
                 let mut stream = self.take_loot_stream(sequence.as_deref());
                 let stacks = crate::chest_loot::unpack_for_drop(
-                    &self.level.world, &mut stream.rng(), pos, size, self.sim.enchantments, self.sim.item_modifiers,
+                    &self.level.world,
+                    &mut stream.rng(),
+                    pos,
+                    size,
+                    self.sim.loot_tables,
+                    self.sim.enchantments,
+                    self.sim.item_modifiers,
+                    self.sim.predicates,
+                    self.sim.weather_rain,
+                    self.sim.weather_thunder,
+                    self.level.world.level_dat.time_of_day,
                 );
                 self.put_loot_stream(stream);
                 let Some(stacks) = stacks else { return };
@@ -1216,6 +1251,8 @@ pub fn level_ctx(state: &mut ServerState, id: LevelId) -> LevelCtx<'_> {
         behaviors: &core.behaviors,
         enchantments: &core.enchantments,
         item_modifiers: &core.item_modifiers,
+        predicates: &core.predicates,
+        loot_tables: &core.loot_tables,
         world_seed: core.profile.world.seed,
     };
     LevelCtx {

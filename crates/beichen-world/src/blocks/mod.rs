@@ -1405,6 +1405,31 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
             return Some(set(cur, "candles", &(n % 4 + 1).to_string()));
         }
     }
+    // `SegmentableBlock.getStateForPlacement` (`LeafLitterBlock`, `FlowerBedBlock`):
+    // using the same item on an existing cell increments `segment_amount` / `flower_amount`
+    // up to 4; a fresh placement faces opposite the placer's horizontal direction.
+    if matches!(
+        bname,
+        "minecraft:leaf_litter" | "minecraft:pink_petals" | "minecraft:wildflowers"
+    ) {
+        let cur = at(server, ctx.pos);
+        let prop_name = if bname == "minecraft:leaf_litter" {
+            "segment_amount"
+        } else {
+            "flower_amount"
+        };
+        if cur.block() == block {
+            let n = prop(cur, prop_name)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1);
+            return Some(set(cur, prop_name, &n.saturating_add(1).min(4).to_string()));
+        }
+        return Some(set(
+            me,
+            "facing",
+            dir::name(dir::opposite(dir::from_yaw(ctx.yaw as f64))),
+        ));
+    }
     // `CocoaBlock.getStateForPlacement` (`CocoaBlock`): the
     // first horizontal `getNearestLookingDirections()` entry whose FACING
     // cell is `#supports_cocoa`; none supports the pod → null (no

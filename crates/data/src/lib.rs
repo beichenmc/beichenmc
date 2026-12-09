@@ -23,6 +23,7 @@ pub mod item;
 pub mod javahash;
 pub mod lang;
 pub mod math;
+pub mod pack;
 pub mod packets;
 pub mod registry;
 pub mod registry_set;

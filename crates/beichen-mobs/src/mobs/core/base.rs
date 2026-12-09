@@ -951,15 +951,24 @@ pub fn drop_gift_loot(server: &mut beichen_state::ServerState, eid: i32, table: 
     let Some(feet) = server.entity_of(eid).map(|e| e.feet_pos()) else { return };
     let level = server.entity_level(eid);
     let info = mob_entity_info(server, eid);
-    let sequence = mc_loot::named_table_random_sequence(table);
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence(table);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         origin: Some([feet.x, feet.y, feet.z]),
         this_entity: info.as_ref(),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::named_table_drops(table, &ctx, &mut stream.rng());
+    let drops = tables.named_table_drops_with_enchantments(table, &ctx, &enchantments, &mut stream.rng());
     server.put_loot_stream(level, stream);
     for stack in drops {
         entities::spawn_at_location(server, eid, stack);

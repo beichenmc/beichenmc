@@ -88,7 +88,7 @@ fn summon(srv: &mut TestServer, kind: &str, x: f64, y: f64, z: f64) -> i32 {
     srv.summon_plain(kind, x, y, z)
 }
 
-/// Give the biome quart (the 4x4x4 cell `LevelChunkSection` stores biomes in) holding `pos` the
+/// Give the block cell holding `pos` (MC 26.4 16×16×16 biome storage) the
 /// biome `name`. `ServerLevel.getBiome` reads it back through `World::biome_at`.
 fn set_biome(srv: &mut TestServer, pos: BlockPos, name: &str) {
     let id = mc_data::synced::entry_id("minecraft:worldgen/biome", name).unwrap_or_else(|| panic!("{name} is a biome"));
@@ -102,9 +102,9 @@ fn set_biome(srv: &mut TestServer, pos: BlockPos, name: &str) {
     let idx = chunk.chunk.section_index(pos.y).expect("section for the position");
     let section = chunk.chunk.section_mut(idx).expect("section present");
     section.biomes.set(
-        ((pos.x & 15) >> 2) as usize,
-        ((pos.y & 15) >> 2) as usize,
-        ((pos.z & 15) >> 2) as usize,
+        (pos.x & 15) as usize,
+        (pos.y & 15) as usize,
+        (pos.z & 15) as usize,
         id,
     );
 }

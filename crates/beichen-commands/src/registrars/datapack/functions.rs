@@ -59,6 +59,15 @@ pub fn load_library(packs: &[PathBuf], dispatcher: &Dispatcher) -> FunctionLibra
     })
 }
 
+pub fn load_library_from_stack(
+    stack: &mc_data::pack::PackStack,
+    dispatcher: &Dispatcher,
+) -> FunctionLibrary {
+    FunctionLibrary::load_from_stack(stack, |line| {
+        dispatcher.parse(line).map(|p| p.ok).unwrap_or(false)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
@@ -249,45 +258,58 @@ fn with_dispatcher<R>(server: &mut dyn CommandHost, f: impl FnOnce(&Dispatcher, 
     r
 }
 
-/// Rebuild the function library from the profile's datapack list plus
-/// `<world>/datapacks/*` (`/reload`; `ServerFunctionManager
-/// .replaceLibrary`).
+/// Rebuild every runtime datapack registry from the profile's datapack list
+/// plus enabled `<world>/datapacks/*` (both directories and `.zip` archives),
+/// opening the [`mc_data::pack::PackStack`] once and swapping registries
+/// atomically onto `ServerCore`.
 pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
     let server = server.as_command_host_mut();
     let packs = crate::functions::function_packs(server);
-    // `RegistryDataLoader` reloads the predicate and item_modifier registries with the packs.
-    let predicates = crate::predicate_library::PredicateLibrary::load(&packs);
-    let item_modifiers = crate::item_modifier_library::ItemModifierLibrary::load(&packs);
-    // The parser reads these ids while it reads a command line (`ParseRegistries`), so the function lines below
-    // parse against the reloaded registries.
-    dispatcher.set_parse_registries(crate::ParseRegistries::load(&item_modifiers, &predicates));
-    let library = load_library(&packs, dispatcher);
-    server.core_mut().predicates = predicates;
-    server.core_mut().item_modifiers = item_modifiers;
-    // ... and the `minecraft:dialog` registry (`data/<ns>/dialog/*.json`): the compound each file is.
-    server.core_mut().dialogs = crate::enchantment_packs::collect_registry_json(&packs, "dialog")
-        .into_iter()
-        .filter_map(|(id, tag)| match tag {
-            mc_nbt::Tag::Compound(c) => Some((id, c)),
-            _ => None,
-        })
-        .collect();
-    // ... and the `minecraft:enchantment` registry (vanilla synced set
-    // plus the packs' `data/<ns>/enchantment/*.json`).
-    let extra = crate::enchantment_packs::collect_enchantments(&packs);
+    let stack = mc_data::pack::PackStack::open_lenient(&packs);
+
+    let predicates = crate::predicate_library::PredicateLibrary::load_from_stack(&stack);
+    let item_modifiers = crate::item_modifier_library::ItemModifierLibrary::load_from_stack(&stack);
+    let loot_tables = std::sync::Arc::new(mc_loot::LootTables::load_from_stack(&stack));
+
+    // Update the command parser's registry ids before parsing functions so
+    // `/loot`, `/item modify`, and `execute if predicate` validate against the
+    // newly reloaded registries.
+    dispatcher.set_parse_registries(crate::ParseRegistries::load(
+        &item_modifiers,
+        &predicates,
+        &loot_tables,
+    ));
+    let library = load_library_from_stack(&stack, dispatcher);
+    let dialogs: std::collections::HashMap<String, mc_nbt::Compound> =
+        crate::enchantment_packs::collect_registry_json_from_stack(&stack, "dialog")
+            .into_iter()
+            .filter_map(|(id, tag)| match tag {
+                mc_nbt::Tag::Compound(c) => Some((id, c)),
+                _ => None,
+            })
+            .collect();
+    let extra = crate::enchantment_packs::collect_enchantments_from_stack(&stack);
     let (enchantments, failed) = mc_rules::enchant::Enchantments::build(extra);
     for e in failed {
         tracing::error!("Failed to load enchantment {e}");
     }
-    server.core_mut().enchantments = std::sync::Arc::new(enchantments);
-    // The client must index `minecraft:enchantment` the same way, so the
-    // configuration-phase `RegistryData` carries the extended list.
-    let ids = std::sync::Arc::new(server.core().enchantments.ids().to_vec());
+    let enchantments = std::sync::Arc::new(enchantments);
+    let ids = std::sync::Arc::new(enchantments.ids().to_vec());
+
+    // Atomic swap onto `ServerCore` once all pack registries have built.
+    let loot_overrides = loot_tables.override_count();
+    server.core_mut().predicates = predicates;
+    server.core_mut().item_modifiers = item_modifiers;
+    server.core_mut().loot_tables = loot_tables;
+    server.core_mut().dialogs = dialogs;
+    server.core_mut().enchantments = enchantments;
     server.services().shared_net.set_enchantment_ids(ids);
     tracing::info!(
-        "reload: {} function(s), {} tag(s)",
+        "reload: {} pack(s), {} function(s), {} tag(s), {} loot_table override(s)",
+        stack.packs().len(),
         library.functions.len(),
-        library.tags.len()
+        library.tags.len(),
+        loot_overrides,
     );
     server.core_mut().functions = library;
 }

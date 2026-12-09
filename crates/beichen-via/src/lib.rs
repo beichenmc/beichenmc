@@ -1455,6 +1455,146 @@ mod security_tests {
         .is_err());
     }
 
+    #[test]
+    fn biomes_26_4_cross_grid_translation_in_chunks_and_chunks_biomes() {
+        let _maps = require_via_mappings!();
+
+        // Build a 26.4 16×16×16 indirect biome container with 2 biomes (bpe=1, 64 longs):
+        // quart (1, 2, 3) = blocks x=4..8, y=8..12, z=12..16 -> biome 5; elsewhere -> biome 1.
+        let mut biome_264 = Vec::new();
+        biome_264.push(1u8); // bpe=1 (Linear(1))
+        write_varint(&mut biome_264, 2); // palette len
+        write_varint(&mut biome_264, 1); // id 0 -> biome 1
+        write_varint(&mut biome_264, 5); // id 1 -> biome 5
+        let mut words_264 = [0u64; 64];
+        for y in 8..12usize {
+            for z in 12..16usize {
+                for x in 4..8usize {
+                    let idx = (y << 8) | (z << 4) | x;
+                    words_264[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+        }
+        for w in words_264 {
+            (w as i64).encode(&mut biome_264);
+        }
+
+        // 1. ChunksBiomes: 26.4 (4096) -> 26.3 (64) -> 26.4 (4096)
+        let mut pkt_264 = Vec::new();
+        write_varint(&mut pkt_264, 1);
+        0i64.encode(&mut pkt_264);
+        write_byte_array(&mut pkt_264, &biome_264);
+
+        let mut pkt_263 = Vec::new();
+        translate_chunks_biomes(
+            &mut pkt_264.as_slice(),
+            &mut pkt_263,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_3,
+            &[],
+        )
+        .expect("26.4 -> 26.3 ChunksBiomes");
+
+        // Verify 26.3 output is 1-bit 64-entry (1 long) with bit set at quart (1, 2, 3) = (2<<4)|(3<<2)|1 = 45.
+        let mut r = pkt_263.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_i64(&mut r).unwrap(), 0);
+        let raw_263 = read_byte_array(&mut r).unwrap();
+        assert!(r.is_empty());
+        let mut br = raw_263;
+        assert_eq!(read_u8(&mut br).unwrap(), 1); // bpe=1
+        assert_eq!(read_varint(&mut br).unwrap(), 2); // palette len
+        assert_eq!(read_varint(&mut br).unwrap(), 1);
+        assert_eq!(read_varint(&mut br).unwrap(), 5);
+        assert_eq!(br.len(), 8, "26.3 1-bit 64-entry biome must have exactly 1 long (8 bytes)");
+        let word_263 = read_i64(&mut br).unwrap() as u64;
+        assert_eq!(word_263, 1u64 << ((2 << 4) | (3 << 2) | 1));
+
+        // Round-trip back 26.3 (64) -> 26.4 (4096) must match original 26.4 container byte-for-byte!
+        let mut pkt_264_back = Vec::new();
+        translate_chunks_biomes(
+            &mut pkt_263.as_slice(),
+            &mut pkt_264_back,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+            &[],
+        )
+        .expect("26.3 -> 26.4 ChunksBiomes");
+        assert_eq!(pkt_264_back, pkt_264);
+
+        // 2. 26.4 indirect bpe=7 (65 distinct biomes, 456 longs) in LevelChunkWithLight -> 1.21.4 (direct + long_count prefix)
+        let mut biome_65 = Vec::new();
+        biome_65.push(7u8); // bpe=7 (Hash(7) indirect on 26.4!)
+        write_varint(&mut biome_65, 65);
+        for id in 0..65i32 {
+            write_varint(&mut biome_65, id);
+        }
+        // Pack 4096 entries at 7 bits (9 per long => 456 longs)
+        let mut cur_word = 0u64;
+        let mut slot = 0usize;
+        for i in 0..4096usize {
+            let qx = (i & 15) >> 2;
+            let qz = ((i >> 4) & 15) >> 2;
+            let qy = ((i >> 8) & 15) >> 2;
+            let val = ((qy << 4) | (qz << 2) | qx) as u64; // 64 distinct quart ids (0..64)
+            let pal_idx = if i == 4095 { 64u64 } else { val };
+            cur_word |= (pal_idx & 0x7F) << (slot * 7);
+            slot += 1;
+            if slot == 9 {
+                (cur_word as i64).encode(&mut biome_65);
+                cur_word = 0;
+                slot = 0;
+            }
+        }
+        if slot > 0 {
+            (cur_word as i64).encode(&mut biome_65);
+        }
+
+        let mut sec_264 = Vec::new();
+        0i16.encode(&mut sec_264); // non_empty_block_count
+        0i16.encode(&mut sec_264); // fluid_count
+        sec_264.push(0); // single-valued blocks (air)
+        write_varint(&mut sec_264, 0);
+        sec_264.extend_from_slice(&biome_65);
+
+        let mut chunk_264 = Vec::new();
+        0i32.encode(&mut chunk_264);
+        0i32.encode(&mut chunk_264);
+        write_varint(&mut chunk_264, 0); // heightmaps
+        write_byte_array(&mut chunk_264, &sec_264);
+        write_varint(&mut chunk_264, 0); // block entities
+        for _ in 0..4 {
+            write_byte_array(&mut chunk_264, &[]); // 26.3+ byte bitsets
+        }
+        write_varint(&mut chunk_264, 0);
+        write_varint(&mut chunk_264, 0);
+
+        let mut chunk_1214 = Vec::new();
+        translate_level_chunk_with_light(
+            &mut chunk_264.as_slice(),
+            &mut chunk_1214,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_4,
+            1,
+            &[],
+        )
+        .expect("26.4 -> 1.21.4 LevelChunkWithLight with 65-biome indirect section");
+
+        // Verify 1.21.4 received 64 distinct biomes -> Direct 6-bit (7 longs) with long_count prefix!
+        let mut r = chunk_1214.as_slice();
+        let _ = (read_i32(&mut r).unwrap(), read_i32(&mut r).unwrap());
+        let _ = read_nbt_ver(&mut r, ProtocolVersion::V1_21_4).unwrap();
+        let out_sec = read_byte_array(&mut r).unwrap();
+        let mut sr = out_sec;
+        assert_eq!(read_i16(&mut sr).unwrap(), 0); // non_empty_block_count
+        assert_eq!(read_u8(&mut sr).unwrap(), 0); // single blocks
+        assert_eq!(read_varint(&mut sr).unwrap(), 0);
+        assert_eq!(read_varint(&mut sr).unwrap(), 0); // 1.21.4 long_count=0
+        assert_eq!(read_u8(&mut sr).unwrap(), 6, "64 distinct biomes on 1.21.4 must use 6-bit direct");
+        assert_eq!(read_varint(&mut sr).unwrap(), 7, "64 entries at 6 bits (10/long) => 7 longs");
+        assert_eq!(sr.len(), 7 * 8);
+    }
+
     // -----------------------------------------------------------------------
     // [BP-H9] SetCreativeModeSlot untrusted delimited framing & sanitization
     // -----------------------------------------------------------------------

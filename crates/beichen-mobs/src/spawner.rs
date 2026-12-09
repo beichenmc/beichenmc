@@ -1014,11 +1014,15 @@ fn ensure_dispensing_items(
         .level_dat
         .seed
         .wrapping_add(beichen_world::trial_spawner::packed_block_pos(low));
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return };
+    let tables = server.core().loot_tables.clone();
     let Some(loot) = tables.get(&table_name) else { return };
     let enchantments = server.core().enchantments.clone();
     let lc = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
+        raining: Some(server.core().weather_rain),
+        thundering: Some(server.core().weather_thunder),
+        day_time: Some(server.level(level).world.level_dat.time_of_day),
         ..Default::default()
     };
     // `RandomSource.create(seed)` (`LootContext.Builder.withOptionalRandomSeed`).
@@ -1026,7 +1030,7 @@ fn ensure_dispensing_items(
     let drops = mc_loot::eval_table_with_tables_and_enchantments(
         loot,
         &lc,
-        Some(tables),
+        Some(&tables),
         &enchantments,
         &mut LegacyLootRng(&mut rng),
     );
@@ -1271,32 +1275,49 @@ fn eject_reward(
     table: &str,
     random: &mut mc_random::LegacyRandomSource,
 ) {
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return };
+    let tables = server.core().loot_tables.clone();
     let Some(loot) = tables.get(table) else { return };
-    // `TrialSpawner.ejectReward` builds an empty `LootContext`, but the table still resolves the
-    // server's registries (pack enchantments, `reference` modifiers).
     let enchantments = server.core().enchantments.clone();
-    // `ejectReward` → `LootTable.getRandomItems(params)` (TrialSpawner): the table's named sequence, else the
-    // level random. The spawner tick holds the level random in `random` (`spawner.rs` tick, `level.random` taken out),
-    // so only a named sequence takes a stream; the level-random case draws from `random`.
-    let drops = match mc_loot::named_table_random_sequence(table) {
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
+    let drops = match tables.named_random_sequence(table) {
         Some(key) => {
             let mut stream = server.take_loot_stream(level, Some(key.as_str()));
             let lc = mc_loot::LootContext {
                 item_modifiers: Some(&server.core().item_modifiers),
+                predicates: Some(&server.core().predicates),
+                raining: Some(raining),
+                thundering: Some(thundering),
+                day_time: Some(day_time),
                 ..Default::default()
             };
-            let drops =
-                mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), &enchantments, &mut stream.rng());
+            let drops = mc_loot::eval_table_with_tables_and_enchantments(
+                loot,
+                &lc,
+                Some(&tables),
+                &enchantments,
+                &mut stream.rng(),
+            );
             server.put_loot_stream(level, stream);
             drops
         }
         None => {
             let lc = mc_loot::LootContext {
                 item_modifiers: Some(&server.core().item_modifiers),
+                predicates: Some(&server.core().predicates),
+                raining: Some(raining),
+                thundering: Some(thundering),
+                day_time: Some(day_time),
                 ..Default::default()
             };
-            mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), &enchantments, &mut LegacyLootRng(random))
+            mc_loot::eval_table_with_tables_and_enchantments(
+                loot,
+                &lc,
+                Some(&tables),
+                &enchantments,
+                &mut LegacyLootRng(random),
+            )
         }
     };
     if drops.is_empty() {

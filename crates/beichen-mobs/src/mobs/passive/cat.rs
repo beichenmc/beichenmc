@@ -498,18 +498,35 @@ pub fn morning_gift(server: &mut beichen_state::ServerState, eid: i32, chance: f
 /// One roll of `gameplay/cat_morning_gift` for the cat (the `Cat` as `this_entity`).
 fn roll_gift(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, eid: i32) -> Vec<mc_protocol::item::ItemStack> {
     let Some(info) = crate::mobs::mob_entity_info(server, eid) else { return Vec::new() };
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return Vec::new() };
+    let tables = server.core().loot_tables.clone();
     let Some(table) = tables.get("minecraft:gameplay/cat_morning_gift") else { return Vec::new() };
     let origin = server.entity_of(eid).map(|e| {
         let p = e.feet_pos();
         [p.x, p.y, p.z]
     });
-    let loot_ctx = mc_loot::LootContext { this_entity: Some(&info), origin, ..Default::default() };
-    // `dropFromGiftLootTable` → `LootTable.getRandomItems(params)` (LivingEntity): the table's
-    // named sequence, else the level random.
-    let sequence = mc_loot::named_table_random_sequence("minecraft:gameplay/cat_morning_gift");
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence("minecraft:gameplay/cat_morning_gift");
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
-    let drops = mc_loot::eval_table_with_tables(table, &loot_ctx, Some(tables), &mut stream.rng());
+    let loot_ctx = mc_loot::LootContext {
+        this_entity: Some(&info),
+        origin,
+        item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
+        ..Default::default()
+    };
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        table,
+        &loot_ctx,
+        Some(&tables),
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     drops
 }

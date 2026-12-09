@@ -586,12 +586,29 @@ pub fn retrieve(server: &mut ServerState, player_id: i32, hook_eid: i32, rod: &I
             .get_mut(&player_id)
             .map(|p| p.attributes.value("luck"))
             .unwrap_or(0.0) as f32;
+        let tables = server.core().loot_tables.clone();
         let enchantments = server.core().enchantments.clone();
         let modifiers = server.core().item_modifiers.clone();
-        // `FishingHook.retrieve` rolls `gameplay/fishing` through `LootContext.Builder.create`: the table's named sequence.
-        let sequence = mc_loot::named_table_random_sequence("minecraft:gameplay/fishing");
+        let predicates = server.core().predicates.clone();
+        let raining = server.core().weather_rain;
+        let thundering = server.core().weather_thunder;
+        let day_time = server.level(level).world.level_dat.time_of_day;
+        let sequence = tables.named_random_sequence("minecraft:gameplay/fishing");
         let mut stream = server.take_loot_stream(level, sequence.as_deref());
-        let drops = roll_fishing_loot(&h, feet, rod, owner_luck, &enchantments, &modifiers, &mut stream.rng());
+        let drops = roll_fishing_loot(
+            &h,
+            feet,
+            rod,
+            owner_luck,
+            &tables,
+            &enchantments,
+            &modifiers,
+            &predicates,
+            raining,
+            thundering,
+            day_time,
+            &mut stream.rng(),
+        );
         server.put_loot_stream(level, stream);
         // `CriteriaTriggers.FISHING_ROD_HOOKED.trigger(owner, rod, this, items)`
         // (`FishingHook`), before the items are spawned.
@@ -1118,8 +1135,13 @@ fn roll_fishing_loot(
     feet: Vec3,
     rod: &ItemStack,
     owner_luck: f32,
+    tables: &mc_loot::LootTables,
     enchantments: &mc_rules::enchant::Enchantments,
     modifiers: &beichen_state::item_modifier_library::ItemModifierLibrary,
+    predicates: &beichen_state::predicate_library::PredicateLibrary,
+    raining: bool,
+    thundering: bool,
+    day_time: i64,
     rng: &mut impl mc_loot::LootRng,
 ) -> Vec<ItemStack> {
     let info = mc_loot::EntityInfo {
@@ -1135,10 +1157,11 @@ fn roll_fishing_loot(
         // `.withLuck(this.luck + owner.getLuck())`.
         luck: hook.luck as f32 + owner_luck,
         item_modifiers: Some(modifiers),
+        predicates: Some(predicates),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
-    };
-    let Ok(tables) = mc_loot::LootTables::vanilla() else {
-        return Vec::new();
     };
     let Some(table) = tables.get("minecraft:gameplay/fishing") else {
         return Vec::new();

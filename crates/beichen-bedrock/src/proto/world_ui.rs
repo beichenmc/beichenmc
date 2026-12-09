@@ -1,17 +1,20 @@
 //! Additional Bedrock Edition handshake, world/chunk, movement prediction, command, and form packets.
 
-use mc_nbt::Compound;
+use mc_nbt::{Compound, List, Tag};
 
 use crate::proto::batch::RawBedrockPacket;
 use crate::proto::io::{BedrockBlockPos, BedrockIoError, BedrockReader, BedrockWriter, IoResult, Vec2f, Vec3f};
 use crate::proto::nbt::{read_network_nbt_compound, write_network_nbt_compound};
 use crate::proto::packets::{
     PKT_AVAILABLE_ACTOR_IDENTIFIERS, PKT_AVAILABLE_COMMANDS, PKT_BIOME_DEFINITION_LIST,
-    PKT_BLOCK_ENTITY_DATA, PKT_CLIENT_TO_SERVER_HANDSHAKE, PKT_CORRECT_PLAYER_MOVE_PREDICTION,
-    PKT_CRAFTING_DATA, PKT_CREATIVE_CONTENT, PKT_JIGSAW_STRUCTURE_DATA, PKT_LEVEL_EVENT,
-    PKT_LEVEL_SOUND_EVENT, PKT_MODAL_FORM_RESPONSE, PKT_NETWORK_STACK_LATENCY,
-    PKT_SERVER_TO_CLIENT_HANDSHAKE, PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_SUB_CHUNK,
-    PKT_SUB_CHUNK_REQUEST, PKT_UPDATE_SUB_CHUNK_BLOCKS, PKT_VOXEL_SHAPES,
+    PKT_BLOCK_ENTITY_DATA, PKT_CLIENTBOUND_CLOSE_FORM, PKT_CLIENTBOUND_MAP_ITEM_DATA,
+    PKT_CLIENT_CAMERA_AIM_ASSIST, PKT_CLIENT_START_ITEM_COOLDOWN, PKT_CLIENT_TO_SERVER_HANDSHAKE,
+    PKT_CORRECT_PLAYER_MOVE_PREDICTION, PKT_CRAFTING_DATA, PKT_CREATIVE_CONTENT, PKT_EMOTE,
+    PKT_JIGSAW_STRUCTURE_DATA, PKT_LEVEL_EVENT, PKT_LEVEL_SOUND_EVENT,
+    PKT_MODAL_FORM_RESPONSE, PKT_NETWORK_STACK_LATENCY,
+    PKT_POSITION_TRACKING_DB_SERVER_BROADCAST, PKT_SERVER_TO_CLIENT_HANDSHAKE,
+    PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_SUB_CHUNK, PKT_SUB_CHUNK_REQUEST, PKT_TRIM_DATA,
+    PKT_UPDATE_SUB_CHUNK_BLOCKS, PKT_VOXEL_SHAPES,
 };
 
 // ============================================================================
@@ -232,7 +235,7 @@ pub fn encode_start_game_v2225(p: &crate::proto::packets::StartGameParams) -> Ra
     w.write_bool(false); // created_in_editor
     w.write_bool(false); // exported_from_editor
     w.write_i8(0); // editor_level_migration_version (NEW in 2225)
-    w.write_var_i32(0); // day_cycle_stop_time
+    w.write_var_i32(-1); // day_cycle_stop_time (-1 = unlocked normal day/night cycle)
     w.write_var_u32(0); // edu_edition_offer (VarUInt32 in 2225)
     w.write_bool(false); // edu_features_enabled
     w.write_string(""); // edu_product_uuid
@@ -287,7 +290,7 @@ pub fn encode_start_game_v2225(p: &crate::proto::packets::StartGameParams) -> Ra
     w.write_string(""); // template_content_identity
     w.write_bool(false); // is_trial
     // PlayerMovementSettings
-    w.write_var_i32(0); // rewind_history_size
+    w.write_var_i32(40); // rewind_history_size (40 ticks = 2.0 s rewind window)
     w.write_bool(true); // server_authoritative_block_breaking
     w.write_i64_le(0); // current_tick
     w.write_var_i32(0); // enchantment_seed
@@ -1249,10 +1252,29 @@ pub fn encode_text_v2225(
     source: &str,
     message: &str,
 ) -> RawBedrockPacket {
+    encode_text_cereal(text_type, source, message, false)
+}
+
+/// Encode `Text` (`0x09`) for Bedrock `1.26.70+` (`2259+`), including the `queue: bool`
+/// field after `parameters` in category `2` (`Translation` / `Popup` / `JukeboxPopup`).
+pub fn encode_text_v2259(
+    text_type: crate::proto::packets::BedrockTextType,
+    source: &str,
+    message: &str,
+) -> RawBedrockPacket {
+    encode_text_cereal(text_type, source, message, true)
+}
+
+fn encode_text_cereal(
+    text_type: crate::proto::packets::BedrockTextType,
+    source: &str,
+    message: &str,
+    include_queue: bool,
+) -> RawBedrockPacket {
     use crate::proto::packets::BedrockTextType;
-    // Bedrock 2225 rejects empty Text.Message strings at decode time.
+    // Bedrock 2225+ rejects empty Text.Message strings at decode time.
     let message = if message.is_empty() { " " } else { message };
-    let mut w = BedrockWriter::with_capacity(source.len() + message.len() + 24);
+    let mut w = BedrockWriter::with_capacity(source.len() + message.len() + 25);
     w.write_bool(false); // needs_translation
     let category: u8 = match text_type {
         BedrockTextType::Chat | BedrockTextType::Whisper | BedrockTextType::Announcement => 1,
@@ -1269,6 +1291,9 @@ pub fn encode_text_v2225(
         2 => {
             w.write_string(message);
             w.write_var_u32(0); // parameters
+            if include_queue {
+                w.write_bool(false); // queue
+            }
         }
         _ => {
             w.write_string(message);
@@ -1280,10 +1305,24 @@ pub fn encode_text_v2225(
     RawBedrockPacket::new(crate::proto::packets::PKT_TEXT, w.into_bytes())
 }
 
-/// Decode `Text` (`0x09`) for BDS `2225+`:
+/// Decode `Text` (`0x09`) for BDS `2225`:
 /// `NeedsTranslation: bool` + `CategoryType: u8` + `TextType: u8` + body + `XUID` + `PlatformChatID` + `Optional<FilteredMessage>`.
 pub fn decode_text_v2225(
     body: &[u8],
+) -> IoResult<(crate::proto::packets::BedrockTextType, String, String)> {
+    decode_text_cereal(body, false)
+}
+
+/// Decode `Text` (`0x09`) for Bedrock `1.26.70+` (`2259+`), reading `queue: bool` in category `2`.
+pub fn decode_text_v2259(
+    body: &[u8],
+) -> IoResult<(crate::proto::packets::BedrockTextType, String, String)> {
+    decode_text_cereal(body, true)
+}
+
+fn decode_text_cereal(
+    body: &[u8],
+    include_queue: bool,
 ) -> IoResult<(crate::proto::packets::BedrockTextType, String, String)> {
     use crate::proto::packets::BedrockTextType;
     let mut r = BedrockReader::new(body);
@@ -1301,6 +1340,9 @@ pub fn decode_text_v2225(
             let p_count = r.read_var_u32()? as usize;
             for _ in 0..p_count.min(32) {
                 let _ = r.read_string(512)?;
+            }
+            if include_queue {
+                let _queue = r.read_bool()?;
             }
             (String::new(), msg)
         }
@@ -1372,6 +1414,39 @@ fn full_container_id_for_window(window_id: u32) -> u8 {
         124 => 59, // ContainerCursor
         _ => 7,    // ContainerLevelEntity (open chest/furnace/container)
     }
+}
+
+/// Map a Bedrock `(window_id, slot)` pair to its canonical `2225` `FullContainerName.ContainerID`
+/// for `InventorySlot` (`0x32`). `WindowIDUI (124)` multiplexes cursor + all workstation UI slots.
+#[inline]
+fn full_container_id_for_window_slot(window_id: u32, slot: u32) -> u8 {
+    if window_id == 124 {
+        return match slot {
+            0 => 59,       // ContainerCursor
+            1 => 0,        // ContainerAnvilInput
+            2 => 1,        // ContainerAnvilMaterial
+            3 => 53,       // ContainerStonecutterInput
+            4 => 31,       // ContainerTradeIngredient1
+            5 => 32,       // ContainerTradeIngredient2
+            9 => 41,       // ContainerLoomInput
+            10 => 42,      // ContainerLoomDye
+            11 => 43,      // ContainerLoomMaterial
+            12 => 55,      // ContainerCartographyInput
+            13 => 56,      // ContainerCartographyAdditional
+            14 => 22,      // ContainerEnchantingInput
+            15 => 23,      // ContainerEnchantingMaterial
+            16 => 50,      // ContainerGrindstoneInput
+            17 => 51,      // ContainerGrindstoneAdditional
+            27 => 8,       // ContainerBeaconPayment
+            28..=40 => 13, // ContainerCraftingInput (2x2: 28..=31, 3x3: 32..=40)
+            50 => 60,      // ContainerCreatedOutput
+            51 => 3,       // ContainerSmithingTableInput
+            52 => 4,       // ContainerSmithingTableMaterial
+            53 => 61,      // ContainerSmithingTableTemplate
+            _ => 59,
+        };
+    }
+    full_container_id_for_window(window_id)
 }
 
 /// Encode Bedrock `2225+` `ItemInstance` with an explicit optional `stack_network_id`
@@ -1517,14 +1592,35 @@ pub fn encode_actor_event_v2225(runtime_id: u64, event_id: u8, data: i32) -> Raw
     RawBedrockPacket::new(crate::proto::packets::PKT_ACTOR_EVENT, w.into_bytes())
 }
 
-/// Encode `PlaySound` (`0x56`) for BDS `2225+` (trailing `LoopCount`, `BypassListenerRangeCheck`, `Handle`, `PlaybackPositionSeconds`).
+/// Encode `PlaySound` (`0x56`) for BDS `2225` (trailing `LoopCount`, `BypassListenerRangeCheck`, `Handle`, `PlaybackPositionSeconds`).
 pub fn encode_play_sound_v2225(
     sound_name: &str,
     pos: Vec3f,
     volume: f32,
     pitch: f32,
 ) -> RawBedrockPacket {
-    let mut w = BedrockWriter::with_capacity(sound_name.len() + 40);
+    encode_play_sound_cereal(sound_name, pos, volume, pitch, false)
+}
+
+/// Encode `PlaySound` (`0x56`) for Bedrock `1.26.70+` (`2259+`), appending optional
+/// `StartDelaySeconds = None` and `AttachOptions = None`.
+pub fn encode_play_sound_v2259(
+    sound_name: &str,
+    pos: Vec3f,
+    volume: f32,
+    pitch: f32,
+) -> RawBedrockPacket {
+    encode_play_sound_cereal(sound_name, pos, volume, pitch, true)
+}
+
+fn encode_play_sound_cereal(
+    sound_name: &str,
+    pos: Vec3f,
+    volume: f32,
+    pitch: f32,
+    include_attach_options: bool,
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(sound_name.len() + 42);
     w.write_string(sound_name);
     w.write_s_block_pos(BedrockBlockPos::new(
         (pos.x * 8.0) as i32,
@@ -1533,10 +1629,14 @@ pub fn encode_play_sound_v2225(
     ));
     w.write_f32_le(volume);
     w.write_f32_le(pitch);
-    w.write_var_i32(-1); // loop_count (-1 = no looping)
+    w.write_var_i32(0); // loop_count (0 = play once; -1 loops infinitely in FMOD)
     w.write_bool(false); // bypass_listener_range_check
     w.write_bool(false); // handle = None
     w.write_bool(false); // playback_position_seconds = None
+    if include_attach_options {
+        w.write_bool(false); // start_delay_seconds = None
+        w.write_bool(false); // attach_options = None
+    }
     RawBedrockPacket::new(crate::proto::packets::PKT_PLAY_SOUND, w.into_bytes())
 }
 
@@ -1563,13 +1663,24 @@ pub fn encode_level_sound_event_v2225(
     RawBedrockPacket::new(PKT_LEVEL_SOUND_EVENT, w.into_bytes())
 }
 
-/// Encode `Transfer` (`0x55`) for BDS `2225+` (trailing `GatheringJoinInfo: Optional = None`).
+/// Encode `Transfer` (`0x55`) for BDS `2225` (trailing `GatheringJoinInfo: Optional = None`).
 pub fn encode_transfer_v2225(address: &str, port: u16) -> RawBedrockPacket {
     let mut w = BedrockWriter::with_capacity(address.len() + 10);
     w.write_string(address);
     w.write_u16_le(port);
     w.write_bool(false); // reload_world
     w.write_bool(false); // gathering_join_info = None
+    RawBedrockPacket::new(crate::proto::packets::PKT_TRANSFER, w.into_bytes())
+}
+
+/// Encode `Transfer` (`0x55`) for Bedrock `1.26.70+` (`2259+`), appending `UIOptions: Optional = None`.
+pub fn encode_transfer_v2259(address: &str, port: u16) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(address.len() + 11);
+    w.write_string(address);
+    w.write_u16_le(port);
+    w.write_bool(false); // reload_world
+    w.write_bool(false); // gathering_join_info = None
+    w.write_bool(false); // ui_options = None
     RawBedrockPacket::new(crate::proto::packets::PKT_TRANSFER, w.into_bytes())
 }
 
@@ -1606,20 +1717,23 @@ pub fn encode_available_commands_v2225(commands: &[AvailableCommandEntry]) -> Ra
     RawBedrockPacket::new(PKT_AVAILABLE_COMMANDS, w.into_bytes())
 }
 
-/// Encode `InventoryContent` (`0x31`) for BDS `2225+` (`ItemInstance` + `FullContainerName`).
-pub fn encode_inventory_content_v2225(
+/// Encode `InventoryContent` (`0x31`) for BDS `2225+` (`ItemInstance` + `FullContainerName`),
+/// recording each emitted `(window_id, slot, stack_network_id)` into `emitted`.
+pub fn encode_inventory_content_v2225_tracked(
     window_id: u32,
     items: &[crate::proto::packets::BedrockItemStack],
+    emitted: &mut Vec<(u32, u32, i32)>,
 ) -> RawBedrockPacket {
     let mut w = BedrockWriter::with_capacity(items.len() * 14 + 24);
     w.write_var_u32(window_id);
     w.write_var_u32(items.len() as u32);
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let net_id = if item.network_id != 0 {
             crate::proto::inventory::alloc_stack_network_id()
         } else {
             0
         };
+        emitted.push((window_id, idx as u32, net_id));
         encode_item_instance_v2225_with_net_id(item, net_id, &mut w);
     }
     // FullContainerName: container_id(u8) + dynamic_id(Optional<u32_le>)
@@ -1630,17 +1744,27 @@ pub fn encode_inventory_content_v2225(
     RawBedrockPacket::new(crate::proto::packets::PKT_INVENTORY_CONTENT, w.into_bytes())
 }
 
-/// Encode `InventorySlot` (`0x32`) for BDS `2225+` (`Optional<FullContainerName>` + `Optional<ItemInstance>` + `ItemInstance`).
-pub fn encode_inventory_slot_v2225(
+/// Encode `InventoryContent` (`0x31`) for BDS `2225+` (`ItemInstance` + `FullContainerName`).
+pub fn encode_inventory_content_v2225(
+    window_id: u32,
+    items: &[crate::proto::packets::BedrockItemStack],
+) -> RawBedrockPacket {
+    let mut unused = Vec::new();
+    encode_inventory_content_v2225_tracked(window_id, items, &mut unused)
+}
+
+/// Encode `InventorySlot` (`0x32`) for BDS `2225+`, recording `(window_id, slot, stack_network_id)`.
+pub fn encode_inventory_slot_v2225_tracked(
     window_id: u32,
     slot: u32,
     item: &crate::proto::packets::BedrockItemStack,
+    emitted: &mut Vec<(u32, u32, i32)>,
 ) -> RawBedrockPacket {
     let mut w = BedrockWriter::with_capacity(32);
     w.write_var_u32(window_id);
     w.write_var_u32(slot);
     w.write_bool(true); // container = Some(FullContainerName)
-    w.write_u8(full_container_id_for_window(window_id));
+    w.write_u8(full_container_id_for_window_slot(window_id, slot));
     w.write_bool(false); // dynamic_id = None
     w.write_bool(false); // storage_item = None
     let net_id = if item.network_id != 0 {
@@ -1648,8 +1772,19 @@ pub fn encode_inventory_slot_v2225(
     } else {
         0
     };
+    emitted.push((window_id, slot, net_id));
     encode_item_instance_v2225_with_net_id(item, net_id, &mut w);
     RawBedrockPacket::new(crate::proto::packets::PKT_INVENTORY_SLOT, w.into_bytes())
+}
+
+/// Encode `InventorySlot` (`0x32`) for BDS `2225+` (`Optional<FullContainerName>` + `Optional<ItemInstance>` + `ItemInstance`).
+pub fn encode_inventory_slot_v2225(
+    window_id: u32,
+    slot: u32,
+    item: &crate::proto::packets::BedrockItemStack,
+) -> RawBedrockPacket {
+    let mut unused = Vec::new();
+    encode_inventory_slot_v2225_tracked(window_id, slot, item, &mut unused)
 }
 
 /// Encode `AddItemActor` (`0x0F`) for BDS `2225+` (uses `ItemInstance`).
@@ -1717,4 +1852,592 @@ pub fn encode_mob_armor_equipment_v2225(
     encode_item_instance_v2225(boots, &mut w);
     encode_item_instance_v2225(body, &mut w);
     RawBedrockPacket::new(crate::proto::packets::PKT_MOB_ARMOR_EQUIPMENT, w.into_bytes())
+}
+
+// ============================================================================
+// TrimData (302), ItemCooldown (176), AimAssist (321), CloseForm (310),
+// MapItemData (67), PositionTrackingDB (153/154), LecternUpdate (125), Emote (138)
+// ============================================================================
+
+/// One armor trim pattern definition in `TrimData` (`0x12E` / `302`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimPattern {
+    /// Smithing template item identifier (e.g. `"minecraft:wayfinder_armor_trim_smithing_template"`).
+    pub item_name: &'static str,
+    /// Trim pattern identifier (e.g. `"wayfinder"`).
+    pub pattern_id: &'static str,
+}
+
+/// One armor trim material definition in `TrimData` (`0x12E` / `302`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimMaterial {
+    /// Trim material identifier (e.g. `"netherite"`).
+    pub material_id: &'static str,
+    /// Bedrock text colour code (e.g. `"§j"`).
+    pub colour: &'static str,
+    /// Ingredient item identifier (e.g. `"minecraft:netherite_ingot"`).
+    pub item_name: &'static str,
+}
+
+/// Encode `TrimData` (`0x12E` / `302`) — armor trim patterns and materials.
+pub fn encode_trim_data(
+    patterns: &[TrimPattern],
+    materials: &[TrimMaterial],
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(patterns.len() * 64 + materials.len() * 48 + 16);
+    w.write_var_u32(patterns.len() as u32);
+    for p in patterns {
+        w.write_string(p.item_name);
+        w.write_string(p.pattern_id);
+    }
+    w.write_var_u32(materials.len() as u32);
+    for m in materials {
+        w.write_string(m.material_id);
+        w.write_string(m.colour);
+        w.write_string(m.item_name);
+    }
+    RawBedrockPacket::new(PKT_TRIM_DATA, w.into_bytes())
+}
+
+/// Encode `ClientStartItemCooldown` (`0xB0` / `176`) — starts an item category cooldown in ticks.
+pub fn encode_client_start_item_cooldown(category: &str, duration_ticks: i32) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(category.len() + 8);
+    w.write_string(category);
+    w.write_var_i32(duration_ticks);
+    RawBedrockPacket::new(PKT_CLIENT_START_ITEM_COOLDOWN, w.into_bytes())
+}
+
+/// `ClientCameraAimAssist` (`0x141` / `321`) action: set an aim assist preset.
+pub const AIM_ASSIST_ACTION_SET: u8 = 0;
+/// `ClientCameraAimAssist` (`0x141` / `321`) action: clear active aim assist.
+pub const AIM_ASSIST_ACTION_CLEAR: u8 = 1;
+
+/// Encode `ClientCameraAimAssist` (`0x141` / `321`).
+pub fn encode_client_camera_aim_assist(
+    preset_id: &str,
+    action: u8,
+    allow_aim_assist: bool,
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(preset_id.len() + 6);
+    w.write_string(preset_id);
+    w.write_u8(action);
+    w.write_bool(allow_aim_assist);
+    RawBedrockPacket::new(PKT_CLIENT_CAMERA_AIM_ASSIST, w.into_bytes())
+}
+
+/// Encode `ClientBoundCloseForm` (`0x136` / `310`) — clears the client's open form stack (empty body).
+pub fn encode_clientbound_close_form() -> RawBedrockPacket {
+    RawBedrockPacket::new(PKT_CLIENTBOUND_CLOSE_FORM, Vec::new())
+}
+
+/// `MapTrackedObject` type: tracked entity (`0`).
+pub const MAP_OBJECT_TYPE_ENTITY: i32 = 0;
+/// `MapTrackedObject` type: tracked block (`1`).
+pub const MAP_OBJECT_TYPE_BLOCK: i32 = 1;
+
+/// One tracked object in `ClientBoundMapItemData` (`0x43` / `67`, protocol `2225`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BedrockMapTrackedObject {
+    /// `0` = entity ([`MAP_OBJECT_TYPE_ENTITY`]), `1` = block ([`MAP_OBJECT_TYPE_BLOCK`]).
+    pub object_type: i32,
+    pub entity_unique_id: Option<i64>,
+    pub block_pos: Option<BedrockBlockPos>,
+}
+
+/// One map decoration marker in `ClientBoundMapItemData` (`0x43` / `67`, protocol `2225`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockMapDecoration {
+    pub deco_type: u8,
+    pub rotation: u8,
+    pub x: u8,
+    pub y: u8,
+    pub label: String,
+    pub rgba: [u8; 4],
+}
+
+/// Full `ClientBoundMapItemData` (`0x43` / `67`, protocol `2225`) payload.
+#[derive(Debug, Clone)]
+pub struct BedrockMapItemData<'a> {
+    pub map_id: i64,
+    pub dimension: u8,
+    pub locked: bool,
+    pub origin: BedrockBlockPos,
+    pub maps_included_in: Option<&'a [i64]>,
+    pub scale: Option<u8>,
+    pub tracked_objects: Option<&'a [BedrockMapTrackedObject]>,
+    pub decorations: Option<&'a [BedrockMapDecoration]>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub x_offset: Option<i32>,
+    pub y_offset: Option<i32>,
+    pub pixels_rgba: Option<&'a [[u8; 4]]>,
+}
+
+/// Write a `[r, g, b, a]` colour in Bedrock `BEARGB` wire order (`[b, g, r, a]`, matching
+/// `gophertunnel@v1.63.1` `Writer.BEARGB` / `Reader.BEARGB`).
+#[inline]
+fn write_beargb(w: &mut BedrockWriter, [r, g, b, a]: [u8; 4]) {
+    w.write_raw(&[b, g, r, a]);
+}
+
+/// Encode `ClientBoundMapItemData` (`0x43` / `67`) for BDS `1.26.66.1` (`2225+`).
+///
+/// Exact field order verified against `gophertunnel@v1.63.1`:
+/// `MapID`, `Dimension`, `LockedMap`, `Origin`, `Optional<MapsIncludedIn>`, `Optional<Scale>`,
+/// `Optional<TrackedObjects>`, `Optional<Decorations>`, `Optional<Width>`, `Optional<Height>`,
+/// `Optional<XOffset>`, `Optional<YOffset>`, `Optional<Pixels>`.
+pub fn encode_clientbound_map_item_data_v2225(data: &BedrockMapItemData<'_>) -> RawBedrockPacket {
+    let pixel_bytes = data.pixels_rgba.map_or(0, |p| p.len() * 4);
+    let mut w = BedrockWriter::with_capacity(64 + pixel_bytes);
+    w.write_var_i64(data.map_id);
+    w.write_u8(data.dimension);
+    w.write_bool(data.locked);
+    w.write_s_block_pos(data.origin);
+
+    match data.maps_included_in {
+        Some(ids) => {
+            w.write_bool(true);
+            w.write_var_u32(ids.len() as u32);
+            for &id in ids {
+                w.write_var_i64(id);
+            }
+        }
+        None => w.write_bool(false),
+    }
+
+    match data.scale {
+        Some(s) => {
+            w.write_bool(true);
+            w.write_u8(s);
+        }
+        None => w.write_bool(false),
+    }
+
+    match data.tracked_objects {
+        Some(objs) => {
+            w.write_bool(true);
+            w.write_var_u32(objs.len() as u32);
+            for obj in objs {
+                w.write_i32_le(obj.object_type);
+                match obj.entity_unique_id {
+                    Some(uid) => {
+                        w.write_bool(true);
+                        w.write_var_i64(uid);
+                    }
+                    None => w.write_bool(false),
+                }
+                match obj.block_pos {
+                    Some(pos) => {
+                        w.write_bool(true);
+                        w.write_s_block_pos(pos);
+                    }
+                    None => w.write_bool(false),
+                }
+            }
+        }
+        None => w.write_bool(false),
+    }
+
+    match data.decorations {
+        Some(decos) => {
+            w.write_bool(true);
+            w.write_var_u32(decos.len() as u32);
+            for d in decos {
+                w.write_u8(d.deco_type);
+                w.write_u8(d.rotation);
+                w.write_u8(d.x);
+                w.write_u8(d.y);
+                w.write_string(&d.label);
+                write_beargb(&mut w, d.rgba);
+            }
+        }
+        None => w.write_bool(false),
+    }
+
+    // Wire order: Width BEFORE Height, then XOffset, YOffset.
+    for opt in [data.width, data.height, data.x_offset, data.y_offset] {
+        match opt {
+            Some(v) => {
+                w.write_bool(true);
+                w.write_var_i32(v);
+            }
+            None => w.write_bool(false),
+        }
+    }
+
+    match data.pixels_rgba {
+        Some(pixels) => {
+            w.write_bool(true);
+            w.write_var_u32(pixels.len() as u32);
+            for &px in pixels {
+                write_beargb(&mut w, px);
+            }
+        }
+        None => w.write_bool(false),
+    }
+
+    RawBedrockPacket::new(PKT_CLIENTBOUND_MAP_ITEM_DATA, w.into_bytes())
+}
+
+/// `PositionTrackingDBServerBroadcast` (`0x99` / `153`) action: update tracked lodestone target.
+pub const POS_TRACK_BROADCAST_UPDATE: u8 = 0;
+/// `PositionTrackingDBServerBroadcast` (`0x99` / `153`) action: target lodestone destroyed.
+pub const POS_TRACK_BROADCAST_DESTROY: u8 = 1;
+/// `PositionTrackingDBServerBroadcast` (`0x99` / `153`) action: tracking ID not found.
+pub const POS_TRACK_BROADCAST_NOT_FOUND: u8 = 2;
+/// `PositionTrackingDBClientRequest` (`0x9A` / `154`) action: query tracking ID.
+pub const POS_TRACK_REQUEST_QUERY: u8 = 0;
+
+/// Encode `PositionTrackingDBServerBroadcast` (`0x99` / `153`).
+pub fn encode_position_tracking_db_server_broadcast(
+    action: u8,
+    tracking_id: i32,
+    payload: &Compound,
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(64);
+    w.write_u8(action);
+    w.write_var_i32(tracking_id);
+    write_network_nbt_compound(&mut w, "", payload);
+    RawBedrockPacket::new(PKT_POSITION_TRACKING_DB_SERVER_BROADCAST, w.into_bytes())
+}
+
+/// Build the Network-NBT compound payload expected by Bedrock for lodestone compass tracking.
+///
+/// Produces `{version: Byte(1), dim: Int(dim), id: String("0x{:08x}"), pos: List<Int>([x, y, z]), status: Byte(0)}`
+/// when `pos` is `Some([x, y, z])`, or `{version: Byte(1), dim: Int(dim), id: String("0x{:08x}"), status: Byte(2)}`
+/// when `pos` is `None` (destroyed / not found).
+pub fn build_lodestone_tracking_nbt(
+    tracking_id: i32,
+    dim: i32,
+    pos: Option<[i32; 3]>,
+) -> Compound {
+    let mut c = Compound::new();
+    c.insert("version", Tag::Byte(1));
+    c.insert("dim", Tag::Int(dim));
+    c.insert("id", Tag::String(format!("0x{:08x}", tracking_id as u32)));
+    if let Some([x, y, z]) = pos {
+        c.insert(
+            "pos",
+            Tag::List(List(vec![Tag::Int(x), Tag::Int(y), Tag::Int(z)])),
+        );
+        c.insert("status", Tag::Byte(0));
+    } else {
+        c.insert("status", Tag::Byte(2));
+    }
+    c
+}
+
+/// Decode `PositionTrackingDBClientRequest` (`0x9A` / `154`) -> `(request_action, tracking_id)`.
+pub fn decode_position_tracking_db_client_request(body: &[u8]) -> IoResult<(u8, i32)> {
+    let mut r = BedrockReader::new(body);
+    let request_action = r.read_u8()?;
+    let tracking_id = r.read_var_i32()?;
+    Ok((request_action, tracking_id))
+}
+
+/// Decoded `LecternUpdate` (`0x7D` / `125`) packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BedrockLecternUpdate {
+    pub page: u8,
+    pub page_count: u8,
+    pub pos: BedrockBlockPos,
+    /// Trailing `drop_book` bool present on legacy `944` clients (always `false` on `2225+`).
+    pub drop_book: bool,
+}
+
+/// Decode `LecternUpdate` (`0x7D` / `125`).
+///
+/// Reads `u8(page)`, `u8(page_count)`, signed `BlockPos(pos)`, plus optional trailing `bool(drop_book)`
+/// when bytes remain (`944` fallback).
+pub fn decode_lectern_update(body: &[u8]) -> IoResult<BedrockLecternUpdate> {
+    let mut r = BedrockReader::new(body);
+    let page = r.read_u8()?;
+    let page_count = r.read_u8()?;
+    let pos = r.read_s_block_pos()?;
+    let drop_book = if r.remaining() >= 1 {
+        r.read_bool()?
+    } else {
+        false
+    };
+    Ok(BedrockLecternUpdate {
+        page,
+        page_count,
+        pos,
+        drop_book,
+    })
+}
+
+/// `Emote` (`0x8A` / `138`) flag: server-relayed broadcast to other viewers.
+pub const EMOTE_FLAG_SERVER_SIDE: u8 = 1 << 0;
+/// `Emote` (`0x8A` / `138`) flag: suppress emote chat message.
+pub const EMOTE_FLAG_MUTE_CHAT: u8 = 1 << 1;
+
+/// Decoded/encodable `Emote` (`0x8A` / `138`) packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockEmote {
+    pub entity_runtime_id: u64,
+    pub emote_id: String,
+    pub emote_length: u32,
+    pub xuid: String,
+    pub platform_id: String,
+    pub flags: u8,
+}
+
+/// Decode `Emote` (`0x8A` / `138`) (`ActorRuntimeID`, `EmoteID`, `EmoteLength`, `XUID`, `PlatformID`, `Flags`).
+pub fn decode_emote(body: &[u8]) -> IoResult<BedrockEmote> {
+    let mut r = BedrockReader::new(body);
+    let entity_runtime_id = r.read_var_u64()?;
+    let emote_id = r.read_string(256)?;
+    let emote_length = r.read_var_u32()?;
+    let xuid = r.read_string(64)?;
+    let platform_id = r.read_string(128)?;
+    let flags = r.read_u8()?;
+    Ok(BedrockEmote {
+        entity_runtime_id,
+        emote_id,
+        emote_length,
+        xuid,
+        platform_id,
+        flags,
+    })
+}
+
+/// Encode `Emote` (`0x8A` / `138`) (`ActorRuntimeID`, `EmoteID`, `EmoteLength`, `XUID`, `PlatformID`, `Flags`).
+pub fn encode_emote(emote: &BedrockEmote) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(
+        emote.emote_id.len() + emote.xuid.len() + emote.platform_id.len() + 24,
+    );
+    w.write_var_u64(emote.entity_runtime_id);
+    w.write_string(&emote.emote_id);
+    w.write_var_u32(emote.emote_length);
+    w.write_string(&emote.xuid);
+    w.write_string(&emote.platform_id);
+    w.write_u8(emote.flags);
+    RawBedrockPacket::new(PKT_EMOTE, w.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_data_wire_layout_matches_v2225() {
+        let patterns = [TrimPattern {
+            item_name: "minecraft:wayfinder_armor_trim_smithing_template",
+            pattern_id: "wayfinder",
+        }];
+        let materials = [TrimMaterial {
+            material_id: "netherite",
+            colour: "§j",
+            item_name: "minecraft:netherite_ingot",
+        }];
+        let pkt = encode_trim_data(&patterns, &materials);
+        assert_eq!(pkt.id, PKT_TRIM_DATA);
+        let mut r = BedrockReader::new(&pkt.body);
+        assert_eq!(r.read_var_u32().unwrap(), 1);
+        assert_eq!(
+            r.read_string(256).unwrap(),
+            "minecraft:wayfinder_armor_trim_smithing_template"
+        );
+        assert_eq!(r.read_string(256).unwrap(), "wayfinder");
+        assert_eq!(r.read_var_u32().unwrap(), 1);
+        assert_eq!(r.read_string(256).unwrap(), "netherite");
+        assert_eq!(r.read_string(256).unwrap(), "§j");
+        assert_eq!(r.read_string(256).unwrap(), "minecraft:netherite_ingot");
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn item_cooldown_aim_assist_and_close_form_wire_layouts() {
+        let cd = encode_client_start_item_cooldown("ender_pearl", 20);
+        assert_eq!(cd.id, PKT_CLIENT_START_ITEM_COOLDOWN);
+        let mut r = BedrockReader::new(&cd.body);
+        assert_eq!(r.read_string(64).unwrap(), "ender_pearl");
+        assert_eq!(r.read_var_i32().unwrap(), 20);
+        assert_eq!(r.remaining(), 0);
+
+        let aim = encode_client_camera_aim_assist("", AIM_ASSIST_ACTION_CLEAR, false);
+        assert_eq!(aim.id, PKT_CLIENT_CAMERA_AIM_ASSIST);
+        let mut r = BedrockReader::new(&aim.body);
+        assert_eq!(r.read_string(64).unwrap(), "");
+        assert_eq!(r.read_u8().unwrap(), AIM_ASSIST_ACTION_CLEAR);
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+
+        let cf = encode_clientbound_close_form();
+        assert_eq!(cf.id, PKT_CLIENTBOUND_CLOSE_FORM);
+        assert!(cf.body.is_empty());
+    }
+
+    #[test]
+    fn map_item_data_v2225_beargb_and_field_order() {
+        let included = [100i64, 101i64];
+        let tracked = [
+            BedrockMapTrackedObject {
+                object_type: MAP_OBJECT_TYPE_ENTITY,
+                entity_unique_id: Some(42),
+                block_pos: None,
+            },
+            BedrockMapTrackedObject {
+                object_type: MAP_OBJECT_TYPE_BLOCK,
+                entity_unique_id: None,
+                block_pos: Some(BedrockBlockPos::new(-12, 64, 30)),
+            },
+        ];
+        let decos = [BedrockMapDecoration {
+            deco_type: 14,
+            rotation: 8,
+            x: 64,
+            y: 96,
+            label: "Mansion".to_string(),
+            rgba: [0x11, 0x22, 0x33, 0xFF],
+        }];
+        let pixels = [[0xAA, 0xBB, 0xCC, 0xDD]];
+        let pkt = encode_clientbound_map_item_data_v2225(&BedrockMapItemData {
+            map_id: 7,
+            dimension: 0,
+            locked: true,
+            origin: BedrockBlockPos::new(-64, 0, 128),
+            maps_included_in: Some(&included),
+            scale: Some(2),
+            tracked_objects: Some(&tracked),
+            decorations: Some(&decos),
+            width: Some(128),
+            height: Some(64),
+            x_offset: Some(1),
+            y_offset: Some(2),
+            pixels_rgba: Some(&pixels),
+        });
+        assert_eq!(pkt.id, PKT_CLIENTBOUND_MAP_ITEM_DATA);
+
+        let mut r = BedrockReader::new(&pkt.body);
+        assert_eq!(r.read_var_i64().unwrap(), 7);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_s_block_pos().unwrap(), BedrockBlockPos::new(-64, 0, 128));
+
+        // MapsIncludedIn
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_u32().unwrap(), 2);
+        assert_eq!(r.read_var_i64().unwrap(), 100);
+        assert_eq!(r.read_var_i64().unwrap(), 101);
+
+        // Scale
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_u8().unwrap(), 2);
+
+        // TrackedObjects
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_u32().unwrap(), 2);
+        assert_eq!(r.read_i32_le().unwrap(), MAP_OBJECT_TYPE_ENTITY);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_i64().unwrap(), 42);
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_i32_le().unwrap(), MAP_OBJECT_TYPE_BLOCK);
+        assert!(!r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_s_block_pos().unwrap(), BedrockBlockPos::new(-12, 64, 30));
+
+        // Decorations (BEARGB: [B, G, R, A])
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_u32().unwrap(), 1);
+        assert_eq!(r.read_u8().unwrap(), 14);
+        assert_eq!(r.read_u8().unwrap(), 8);
+        assert_eq!(r.read_u8().unwrap(), 64);
+        assert_eq!(r.read_u8().unwrap(), 96);
+        assert_eq!(r.read_string(64).unwrap(), "Mansion");
+        assert_eq!(r.read_exact(4).unwrap(), &[0x33, 0x22, 0x11, 0xFF]);
+
+        // Width BEFORE Height, then XOffset, YOffset
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_i32().unwrap(), 128);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_i32().unwrap(), 64);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_i32().unwrap(), 1);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_i32().unwrap(), 2);
+
+        // Pixels (BEARGB: [B, G, R, A])
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_var_u32().unwrap(), 1);
+        assert_eq!(r.read_exact(4).unwrap(), &[0xCC, 0xBB, 0xAA, 0xDD]);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn position_tracking_db_broadcast_and_request_roundtrip() {
+        let nbt = build_lodestone_tracking_nbt(0x1A, 0, Some([-299, 86, 74]));
+        assert_eq!(nbt.get("version"), Some(&Tag::Byte(1)));
+        assert_eq!(nbt.get("dim"), Some(&Tag::Int(0)));
+        assert_eq!(nbt.get("id"), Some(&Tag::String("0x0000001a".to_string())));
+        assert_eq!(nbt.get("status"), Some(&Tag::Byte(0)));
+        assert_eq!(
+            nbt.get("pos"),
+            Some(&Tag::List(List(vec![Tag::Int(-299), Tag::Int(86), Tag::Int(74)])))
+        );
+
+        let nbt_missing = build_lodestone_tracking_nbt(5, 1, None);
+        assert_eq!(nbt_missing.get("status"), Some(&Tag::Byte(2)));
+        assert!(nbt_missing.get("pos").is_none());
+
+        let bcast = encode_position_tracking_db_server_broadcast(POS_TRACK_BROADCAST_UPDATE, 0x1A, &nbt);
+        assert_eq!(bcast.id, PKT_POSITION_TRACKING_DB_SERVER_BROADCAST);
+        let mut r = BedrockReader::new(&bcast.body);
+        assert_eq!(r.read_u8().unwrap(), POS_TRACK_BROADCAST_UPDATE);
+        assert_eq!(r.read_var_i32().unwrap(), 0x1A);
+        let (root_name, decoded_nbt) = read_network_nbt_compound(&mut r).unwrap();
+        assert_eq!(root_name, "");
+        assert_eq!(decoded_nbt.get("id"), Some(&Tag::String("0x0000001a".to_string())));
+        assert_eq!(r.remaining(), 0);
+
+        let mut req_w = BedrockWriter::with_capacity(8);
+        req_w.write_u8(POS_TRACK_REQUEST_QUERY);
+        req_w.write_var_i32(42);
+        let (act, tid) = decode_position_tracking_db_client_request(req_w.as_slice()).unwrap();
+        assert_eq!((act, tid), (POS_TRACK_REQUEST_QUERY, 42));
+    }
+
+    #[test]
+    fn lectern_update_v2225_and_v944_fallback_decode() {
+        let mut w2225 = BedrockWriter::with_capacity(16);
+        w2225.write_u8(3);
+        w2225.write_u8(12);
+        w2225.write_s_block_pos(BedrockBlockPos::new(-5, 70, 14));
+        let u2225 = decode_lectern_update(w2225.as_slice()).unwrap();
+        assert_eq!(
+            u2225,
+            BedrockLecternUpdate {
+                page: 3,
+                page_count: 12,
+                pos: BedrockBlockPos::new(-5, 70, 14),
+                drop_book: false,
+            }
+        );
+
+        let mut w944 = BedrockWriter::with_capacity(16);
+        w944.write_u8(0);
+        w944.write_u8(4);
+        w944.write_s_block_pos(BedrockBlockPos::new(10, 64, -20));
+        w944.write_bool(true);
+        let u944 = decode_lectern_update(w944.as_slice()).unwrap();
+        assert!(u944.drop_book);
+        assert_eq!(u944.pos, BedrockBlockPos::new(10, 64, -20));
+    }
+
+    #[test]
+    fn emote_encode_decode_roundtrip() {
+        let emote = BedrockEmote {
+            entity_runtime_id: 99,
+            emote_id: "4c8ae710-df2e-47cd-814d-cc7bf21a3d67".to_string(),
+            emote_length: 80,
+            xuid: "2535412345678901".to_string(),
+            platform_id: "".to_string(),
+            flags: EMOTE_FLAG_SERVER_SIDE | EMOTE_FLAG_MUTE_CHAT,
+        };
+        let pkt = encode_emote(&emote);
+        assert_eq!(pkt.id, PKT_EMOTE);
+        let decoded = decode_emote(&pkt.body).unwrap();
+        assert_eq!(decoded, emote);
+    }
 }

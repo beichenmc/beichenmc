@@ -1852,6 +1852,21 @@ pub static WIRED: &[Wired] = &[
             Ok(())
         },
     ),
+    w(
+        "beichen",
+        &["view-distance", "max"],
+        LeafType::Int,
+        |k| int(k.beichen.view_distance.max as i64),
+        |k, v| {
+            let mut n = k.beichen.view_distance.max;
+            set_i32(v, &mut n, "beichen.view-distance.max")?;
+            if !(2..=32).contains(&n) {
+                return Err("beichen.view-distance.max must be in 2..=32".into());
+            }
+            k.beichen.view_distance.max = n;
+            Ok(())
+        },
+    ),
 ];
 
 // ---------------------------------------------------------------------------

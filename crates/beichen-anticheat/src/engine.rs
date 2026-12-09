@@ -31,7 +31,7 @@ use serde::Serialize;
 use crate::antiesp::{AntiEspTracker, ImpulseKind, TargetInfo, ViewerInfo, VisibilityDecision};
 use crate::blocks::{BlockBreakInput, BlockPlaceInput, BlockVerifier};
 use crate::combat::{AttackCheckInput, AttackMetrics, CombatVerifier, EntityHistory};
-use crate::config::{AnticheatConfig, ClientVersionProfile, Mode};
+use crate::config::{AnticheatConfig, ClientPhysicsTier, ClientVersionProfile, Mode};
 use crate::movement::{ClientMove, MovementVerifier, PlayerContext, VehicleMoveInput};
 use crate::timing::{TcpTelemetry, TimingVerifier};
 use crate::xray::{OreTable, SectionNeighbors, TunnelScorer, write_obfuscated_section_network};
@@ -240,6 +240,20 @@ impl AnticheatEngine {
         self.players.get(&id).map_or_default(|p| p.version_profile)
     }
 
+    /// Update whether `id` is using Bedrock Touch input (only takes effect for Bedrock players).
+    pub fn set_player_touch_input(&mut self, id: PlayerId, is_touch_input: bool) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.version_profile = p.version_profile.with_touch_input(is_touch_input);
+        }
+    }
+
+    /// Whether `id` currently has Bedrock Touch attack-angle relaxation enabled.
+    pub fn is_player_touch_input(&self, id: PlayerId) -> bool {
+        self.players
+            .get(&id)
+            .is_some_and(|p| p.version_profile.is_touch_input)
+    }
+
     pub fn add_player(&mut self, id: PlayerId, spawn_pos: Vec3, on_ground: bool) {
         self.players.insert(id, PlayerState::new(spawn_pos, on_ground));
     }
@@ -346,6 +360,49 @@ impl AnticheatEngine {
         }
     }
 
+    /// Record a canceled/rolled-back Elytra firework rocket (Bedrock 6-tick rollback grace).
+    pub fn record_firework_cancel(&mut self, id: PlayerId, grace_ticks: u8) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.record_firework_cancel(grace_ticks);
+        }
+    }
+
+    /// Record a server Wind Charge impulse for Bedrock vertical/horizontal impulse envelope tracking.
+    pub fn record_wind_charge_impulse(&mut self, id: PlayerId, vel: Vec3, tick: u64) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.record_wind_charge_impulse(vel, tick);
+        }
+    }
+
+    /// Record a Riptide trident spin-attack launch (20-tick Bedrock movement grace).
+    pub fn record_riptide_launch(&mut self, id: PlayerId) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.record_riptide_launch();
+        }
+    }
+
+    /// Notify anticheat of a dimension change (resets anchor + arms Bedrock 5-tick abstention).
+    pub fn notify_dimension_change(&mut self, id: PlayerId, spawn_pos: Vec3, on_ground: bool) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.notify_dimension_change(spawn_pos, on_ground);
+            p.combat.reset_rotation();
+        }
+    }
+
+    /// Notify anticheat of a gamemode change (arms Bedrock 5-tick abstention).
+    pub fn notify_gamemode_change(&mut self, id: PlayerId) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.notify_gamemode_change();
+        }
+    }
+
+    /// Notify anticheat of a mount/dismount event (arms Bedrock 5-tick abstention).
+    pub fn notify_mount_change(&mut self, id: PlayerId) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.movement.notify_mount_change();
+        }
+    }
+
     pub fn push_velocity(&mut self, id: PlayerId, vel: Vec3, tick: u64) {
         self.push_velocity_tx(id, vel, tick, None);
     }
@@ -439,15 +496,28 @@ impl AnticheatEngine {
         let last_valid_pos = p.movement.pos;
         let last_valid_ground = p.movement.on_ground;
         let version = p.version_profile;
-        let move_cfg = version.effective_movement_config(&self.config.movement);
 
-        let timing_findings = p.timing.record_packet(ts_us, tcp, &self.config.timing);
-        let move_findings = if !version.has_native_player_input() && ctx.declared_input.is_some() {
-            let mut fallback_ctx = ctx.clone();
-            fallback_ctx.declared_input = None;
-            p.movement.verify_tick_dyn(world, client, &fallback_ctx, &move_cfg)
+        // Zero-copy fast path for Native Java players; compute tier-adjusted configs only for
+        // TranslatedJava / Bedrock sessions.
+        let (timing_findings, move_findings) = if version.tier == ClientPhysicsTier::Native {
+            let tf = p.timing.record_packet(ts_us, tcp, &self.config.timing);
+            let mf = p
+                .movement
+                .verify_tick_dyn(world, client, ctx, &self.config.movement);
+            (tf, mf)
         } else {
-            p.movement.verify_tick_dyn(world, client, ctx, &move_cfg)
+            let timing_cfg = version.effective_timing_config(&self.config.timing);
+            let move_cfg = version.effective_movement_config(&self.config.movement);
+            let tf = p.timing.record_packet(ts_us, tcp, &timing_cfg);
+            let mf = if !version.has_native_player_input() && ctx.declared_input.is_some() {
+                let mut fallback_ctx = ctx.clone();
+                fallback_ctx.declared_input = None;
+                p.movement
+                    .verify_tick_dyn(world, client, &fallback_ctx, &move_cfg)
+            } else {
+                p.movement.verify_tick_dyn(world, client, ctx, &move_cfg)
+            };
+            (tf, mf)
         };
 
         let mut should_setback = false;
@@ -531,10 +601,19 @@ impl AnticheatEngine {
         bounded.rtt_us = attack.rtt_us.min(p.timing.authoritative_rtt_us.max(50_000));
 
         let version = p.version_profile;
-        let combat_cfg = version.effective_combat_config(&self.config.combat);
-        let (findings, metrics) =
+        let (findings, metrics) = if version.tier == ClientPhysicsTier::Native && !self.config.combat.is_touch_input {
+            p.combat.verify_attack_with_metrics_dyn(
+                target,
+                world,
+                &bounded,
+                hist,
+                &self.config.combat,
+            )
+        } else {
+            let combat_cfg = version.effective_combat_config(&self.config.combat);
             p.combat
-                .verify_attack_with_metrics_dyn(target, world, &bounded, hist, &combat_cfg);
+                .verify_attack_with_metrics_dyn(target, world, &bounded, hist, &combat_cfg)
+        };
         let policy = p.policy;
         let silent_cancel = !attack.creative
             && policy.silent_reach_clamp > 0.0
@@ -661,10 +740,19 @@ impl AnticheatEngine {
         let Some(p) = self.players.get_mut(&id) else {
             return events;
         };
-        let findings = p.movement.verify_vehicle_dyn(world, input, &self.config.movement);
-        for f in findings.iter() {
-            if let Some(ev) = record_finding(
+        let version = p.version_profile;
+        let findings = if version.tier == ClientPhysicsTier::Native {
+            p.movement
+                .verify_vehicle_dyn(world, input, &self.config.movement)
+        } else {
+            let move_cfg = version.effective_movement_config(&self.config.movement);
+            p.movement.verify_vehicle_dyn(world, input, &move_cfg)
+        };
+        let policy = p.policy;
+        for f in findings.iter().filter(|f| !version.is_check_exempt(f.check)) {
+            if let Some(ev) = record_finding_with_policy(
                 &self.config,
+                policy,
                 id,
                 &mut p.vls,
                 f,
@@ -1203,6 +1291,7 @@ mod tests {
             tick: 40,
             creative: false,
             rtt_us: 100_000,
+            max_reach: None,
         };
         let t1 = Instant::now();
         for i in 0..2000u64 {
@@ -1531,6 +1620,7 @@ mod tests {
             tick: 12,
             creative: false,
             rtt_us: 20_000,
+            max_reach: None,
         };
         let (evs, metrics, silent_cancel) =
             eng.on_attack_with_metrics(pid, target, &world, &attack, 2_000_000);
@@ -1582,6 +1672,7 @@ mod tests {
             tick: 12,
             creative: false,
             rtt_us: 20_000,
+            max_reach: None,
         };
         let (evs, _, _) = eng.on_attack_with_metrics(pid, target, &world, &far_attack, 1_000_000);
         assert!(
@@ -1594,5 +1685,123 @@ mod tests {
             let ev = eng.on_rotation(pid, i as f32 * 0.137, (i as f32 * 0.071) % 30.0, 12 + i, 1_100_000 + i * 50_000);
             assert!(ev.is_none(), "Bedrock tier must exempt Java mouse-GCD AimAssist");
         }
+    }
+
+    #[test]
+    fn bedrock_end_to_end_engine_timer_touch_combat_fly_phase_and_boatfly() {
+        let world = FlatStone;
+        let mut eng = AnticheatEngine::new(AnticheatConfig {
+            mode: Mode::Alert,
+            ..Default::default()
+        });
+        let pid_touch = PlayerId(701);
+        let pid_mouse = PlayerId(702);
+        let pid_java = PlayerId(703);
+        let target = EntityId(950);
+
+        eng.add_player(pid_touch, Vec3::new(0.5, 64.0, 0.5), true);
+        eng.set_player_version(
+            pid_touch,
+            ClientVersionProfile::from_client_with_input(777, 777, true, true),
+        );
+        eng.add_player(pid_mouse, Vec3::new(0.5, 64.0, 0.5), true);
+        eng.set_player_version(pid_mouse, ClientVersionProfile::from_client(777, 777, true));
+        eng.add_player(pid_java, Vec3::new(0.5, 64.0, 0.5), true);
+        // Attempting to enable touch on Java must stay false.
+        eng.set_player_touch_input(pid_java, true);
+        assert!(!eng.is_player_touch_input(pid_java));
+        assert!(eng.is_player_touch_input(pid_touch));
+
+        // 1. Touch off-center attack (dot = 0.87) allowed for Bedrock Touch, flagged as Hitbox for Mouse & Java.
+        eng.record_entity_pose(target, 10, Aabb::new(0.2, 64.0, 2.2, 0.8, 65.8, 2.8));
+        let yaw_087 = 0.87_f64.acos().to_degrees() as f32;
+        let atk_087 = AttackCheckInput {
+            attacker_eye: Vec3::new(0.5, 64.9, 0.5),
+            y_rot: yaw_087,
+            x_rot: 0.0,
+            tick: 14,
+            creative: false,
+            rtt_us: 50_000,
+            max_reach: None,
+        };
+        let evs_touch = eng.on_attack(pid_touch, target, &world, &atk_087, 1_000_000);
+        assert!(evs_touch.is_empty(), "Bedrock Touch off-center hit (dot=0.87) must be allowed: {evs_touch:?}");
+        let evs_mouse = eng.on_attack(pid_mouse, target, &world, &atk_087, 1_000_000);
+        assert!(
+            evs_mouse.iter().any(|e| e.check == CheckKind::Hitbox),
+            "Bedrock non-touch off-center hit (dot=0.87) must flag Hitbox: {evs_mouse:?}"
+        );
+        let evs_java = eng.on_attack(pid_java, target, &world, &atk_087, 1_000_000);
+        assert!(
+            evs_java.iter().any(|e| e.check == CheckKind::Hitbox),
+            "Java off-center hit (dot=0.87) must flag Hitbox: {evs_java:?}"
+        );
+
+        // 2. Bedrock sustained 1.15x Timer over 600 ticks reliably flagged via `on_move`.
+        let ctx = PlayerContext::default();
+        let mut ts = 2_000_000_u64;
+        let mut caught_timer = false;
+        for t in 1..=600u64 {
+            ts += 43_478; // 1.15x speedup
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 64.0, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let evs = eng.on_move(pid_mouse, &world, &cm, &ctx, ts, None);
+            if evs.iter().any(|e| e.check == CheckKind::Timer) {
+                caught_timer = true;
+            }
+        }
+        assert!(caught_timer, "Bedrock sustained 1.15x Timer over 600 ticks must flag Timer in engine");
+
+        // 3. Bedrock sustained Fly via `on_move` reliably flagged.
+        let pid_fly = PlayerId(704);
+        eng.add_player(pid_fly, Vec3::new(0.5, 70.0, 0.5), false);
+        eng.set_player_version(pid_fly, ClientVersionProfile::from_client(777, 777, true));
+        let mut caught_fly = false;
+        for t in 1..=8u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 70.0 + t as f64 * 0.4, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let evs = eng.on_move(pid_fly, &world, &cm, &ctx, 5_000_000 + t * 50_000, None);
+            if evs.iter().any(|e| e.check == CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "Bedrock sustained Fly must flag Fly in engine");
+
+        // 4. Bedrock BoatFly via `on_vehicle_move` reliably flagged.
+        let pid_boat = PlayerId(705);
+        eng.add_player(pid_boat, Vec3::new(0.5, 75.0, 0.5), false);
+        eng.set_player_version(pid_boat, ClientVersionProfile::from_client(777, 777, true));
+        let mut caught_boatfly = false;
+        for t in 1..=6u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new(0.5, 75.0 + (t - 1) as f64 * 0.4, 0.5),
+                pos: Vec3::new(0.5, 75.0 + t as f64 * 0.4, 0.5),
+                half_extents: Vec3::new(0.700, 0.2275, 0.700),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            let evs = eng.on_vehicle_move(pid_boat, &world, &inp, 6_000_000 + t * 50_000);
+            if evs.iter().any(|e| e.check == CheckKind::BoatFly) {
+                caught_boatfly = true;
+            }
+        }
+        assert!(caught_boatfly, "Bedrock mid-air BoatFly must flag BoatFly in engine");
     }
 }

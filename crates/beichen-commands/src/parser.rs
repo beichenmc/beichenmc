@@ -826,6 +826,7 @@ impl Dispatcher {
         let (registry, key) = match arg {
             ArgumentKind::LootModifier => ("minecraft:item_modifier", "argument.resource_or_id.no_such_element"),
             ArgumentKind::LootPredicate => ("minecraft:predicate", "argument.resource_or_id.no_such_element"),
+            ArgumentKind::LootTable => ("minecraft:loot_table", "argument.resource_or_id.no_such_element"),
             _ => return Ok(()),
         };
         let len = identifier_len(tok);
@@ -839,6 +840,9 @@ impl Dispatcher {
             }
             ArgumentKind::LootPredicate => {
                 self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).predicates.contains(&id)
+            }
+            ArgumentKind::LootTable => {
+                self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).loot_tables.contains(&id)
             }
             _ => mc_data::registry::protocol_id(registry, &id).is_some(),
         };
@@ -985,6 +989,7 @@ impl Dispatcher {
             ArgumentKind::BlockState | ArgumentKind::BlockPredicate => item_predicate::token_extent(tokens),
             ArgumentKind::Entity { .. } => crate::selectors::token_count(tokens),
             ArgumentKind::LootModifier => item_predicate::token_extent(tokens),
+            ArgumentKind::LootTable => item_predicate::token_extent(tokens),
             ArgumentKind::Dialog => item_predicate::token_extent(tokens),
             ArgumentKind::LootPredicate => item_predicate::token_extent(tokens),
             ArgumentKind::Feature => item_predicate::token_extent(tokens),
@@ -1644,7 +1649,6 @@ impl Dispatcher {
             | ArgumentKind::Function
             | ArgumentKind::Objective
             | ArgumentKind::NbtPath
-            | ArgumentKind::LootTable
             | ArgumentKind::Uuid
             | ArgumentKind::IntRange
             | ArgumentKind::ScoreHolder
@@ -1691,6 +1695,7 @@ impl Dispatcher {
             ArgumentKind::ItemPredicate
             | ArgumentKind::Item
             | ArgumentKind::LootModifier
+            | ArgumentKind::LootTable
             | ArgumentKind::Feature
             | ArgumentKind::Dialog
             | ArgumentKind::LootPredicate
@@ -2259,6 +2264,7 @@ impl Dispatcher {
                         ArgumentKind::Vec3 | ArgumentKind::BlockPos => 3,
                         ArgumentKind::Rotation | ArgumentKind::Vec2 | ArgumentKind::ColumnPos => 2,
                         ArgumentKind::LootModifier => item_predicate::token_extent(&tokens).max(1),
+                        ArgumentKind::LootTable => item_predicate::token_extent(&tokens).max(1),
                         ArgumentKind::Dialog => item_predicate::token_extent(&tokens).max(1),
                         ArgumentKind::LootPredicate => item_predicate::token_extent(&tokens).max(1),
                         ArgumentKind::Feature => item_predicate::token_extent(&tokens).max(1),

@@ -150,7 +150,21 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             if !crate::anticheat_bridge::check_attack(server, eid, p.entity_id) {
                 return;
             }
-            server.with_acting(eid, |server| combat::handle_attack(server, eid, p.entity_id))
+            // Bedrock clients report melee attacks on entities via `InventoryTransaction`
+            // (mapped to `Attack`) rather than Java 26.4 `PlayerAction::STAB`, so route a
+            // Bedrock player wielding a piercing spear straight into `spear::handle_stab`.
+            let bedrock_spear = server.0.players.players.get(&eid).is_some_and(|pl| {
+                pl.conn.is_bedrock()
+                    && pl.inventory.slots[pl.inventory.selected_flat()]
+                        .0
+                        .as_ref()
+                        .is_some_and(crate::gameplay::spear::is_piercing_weapon)
+            });
+            if bedrock_spear {
+                server.with_acting(eid, |server| crate::gameplay::spear::handle_stab(server, eid));
+            } else {
+                server.with_acting(eid, |server| combat::handle_attack(server, eid, p.entity_id));
+            }
         }
         // `handleSelectTrade` (`ServerGamePacketListenerImpl`) —
         // `MerchantMenu.setSelectionHint` + `tryMoveItems`.
@@ -160,7 +174,20 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
         // `handlePunch` (`ServerGamePacketListenerImpl`): 26.3's packet is
         // empty; the handler always swings the main hand with the held item's
         // attack animation and resets the attack-strength ticker.
-        ServerboundPlay::Punch(_) => server.with_acting(eid, |server| combat::handle_punch(server, eid)),
+        ServerboundPlay::Punch(_) => {
+            let bedrock_spear = server.0.players.players.get(&eid).is_some_and(|pl| {
+                pl.conn.is_bedrock()
+                    && pl.inventory.slots[pl.inventory.selected_flat()]
+                        .0
+                        .as_ref()
+                        .is_some_and(crate::gameplay::spear::is_piercing_weapon)
+            });
+            if bedrock_spear {
+                server.with_acting(eid, |server| crate::gameplay::spear::handle_stab(server, eid));
+            } else {
+                server.with_acting(eid, |server| combat::handle_punch(server, eid));
+            }
+        }
         ServerboundPlay::Interact(p) => {
             // `handleInteract` (`ServerGamePacketListenerImpl`).
             server.with_acting(eid, |server| {
@@ -168,14 +195,22 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                     server, eid, p.entity_id, p.hand as u8, p.using_secondary_action, p.location,
                 )
             });
+            if server
+                .0
+                .players
+                .players
+                .get(&eid)
+                .is_some_and(|pl| pl.conn.is_bedrock() && pl.open_menu.is_some())
+            {
+                crate::bedrock_play::on_bedrock_container_open(server, eid);
+            }
         }
         ServerboundPlay::UseItemOn(p) => {
             // `useItemOn`. A PASS (non-block item, bucket) does nothing more:
             // vanilla `handleUseItemOn` never calls `useItem`; the client sends
             // its own `ServerboundUseItemPacket` after the PASS.
             // The whole handler, including its block-change ack, runs only
-            // while `hasClientLoaded()` (`ServerGamePacketListenerImpl:
-            // 1409-1414`).
+            // while `hasClientLoaded()`.
             let (loaded, is_bedrock) = server
                 .0
                 .players
@@ -187,10 +222,18 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 let consumed = server.with_acting(eid, |server| {
                     blocks::handle_use_item_on_consumed(server, eid, p.block_hit, p.sequence, p.hand)
                 });
-                // Bedrock does not send a separate UseItem(ClickAir) after a PASSing UseItemOn;
-                // fall back to item use so food/potions/bows/shields/armor work while looking at blocks.
-                if is_bedrock && !consumed {
-                    server.with_acting(eid, |server| items::handle_use_item(server, eid, p.hand, 0));
+                if is_bedrock {
+                    if server
+                        .0
+                        .players
+                        .players
+                        .get(&eid)
+                        .is_some_and(|pl| pl.open_menu.is_some())
+                    {
+                        crate::bedrock_play::on_bedrock_container_open(server, eid);
+                    } else if !consumed {
+                        crate::bedrock_play::handle_use_item_on_fallback(server, eid, p.block_hit, p.hand);
+                    }
                 }
             }
         }
@@ -198,7 +241,14 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             // `handleUseItem` applies rotation, acks the sequence and uses
             // the item only while `hasClientLoaded()`
             // (`ServerGamePacketListenerImpl`).
-            if server.0.players.players.get(&eid).is_some_and(|p| p.has_client_loaded()) {
+            let (loaded, is_bedrock) = server
+                .0
+                .players
+                .players
+                .get(&eid)
+                .map(|pl| (pl.has_client_loaded(), pl.conn.is_bedrock()))
+                .unwrap_or((false, false));
+            if loaded {
                 // `handleUseItem` also applies the supplied rotation. Vanilla wraps
                 // yaw/pitch, clamps pitch, and `Entity.setYRot`/`setXRot` discard a
                 // non-finite axis independently (`Entity`).
@@ -210,13 +260,16 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                         pl.x_rot = movement::wrap_degrees(p.x_rot).clamp(-90.0, 90.0);
                     }
                 }
-                server.with_acting(eid, |server| items::handle_use_item(server, eid, p.hand, p.sequence));
+                if is_bedrock {
+                    let _ = crate::bedrock_play::start_bedrock_use_item(server, eid, p.hand, p.sequence);
+                } else {
+                    server.with_acting(eid, |server| items::handle_use_item(server, eid, p.hand, p.sequence));
+                }
             }
         }
         ServerboundPlay::PlayerAction(p) => {
             // `handlePlayerAction` runs the WHOLE action switch only while
-            // `hasClientLoaded()` is true (`ServerGamePacketListenerImpl:
-            // 1338-1395`). A dead player stays waiting-for-respawn until it
+            // `hasClientLoaded()` is true. A dead player stays waiting-for-respawn until it
             // requests respawn; the respawn starts a 60-tick load window. Drop,
             // swap-offhand, stab, release-use and block-dig packets inside that
             // window must all be ignored, not merely `ContainerClick`.
@@ -230,15 +283,25 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 match p.action {
                     // DROP_ALL_ITEMS / DROP_ITEM.
                     blocks::action::DROP_ALL_ITEMS | blocks::action::DROP_ITEM => {
-                        inventory::handle_drop_items(server, eid, p.action == blocks::action::DROP_ALL_ITEMS)
+                        crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, true);
+                        inventory::handle_drop_items(server, eid, p.action == blocks::action::DROP_ALL_ITEMS);
                     }
                     // RELEASE_USE_ITEM → `Item.releaseUsing` on the using stack
                     // (bow/trident release, default `stopUsingItem`).
-                    blocks::action::RELEASE_USE_ITEM => server.with_acting(eid, |server| items::handle_release_use_item(server, eid)),
+                    blocks::action::RELEASE_USE_ITEM => {
+                        server.with_acting(eid, |server| items::handle_release_use_item(server, eid));
+                        crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, false);
+                    }
                     // CANCEL_USE_ITEM (new in 26.4) → `player.cancelUsingItem()`
-                    blocks::action::CANCEL_USE_ITEM => crate::gameplay::health::stop_using_item(server, eid),
+                    blocks::action::CANCEL_USE_ITEM => {
+                        crate::gameplay::health::stop_using_item(server, eid);
+                        crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, false);
+                    }
                     // SWAP_ITEM_WITH_OFFHAND.
-                    blocks::action::SWAP_ITEM_WITH_OFFHAND => inventory::handle_swap_offhand(server, eid),
+                    blocks::action::SWAP_ITEM_WITH_OFFHAND => {
+                        inventory::handle_swap_offhand(server, eid);
+                        crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, false);
+                    }
                     // STAB — `PiercingWeapon.attack`
                     // (`ServerGamePacketListenerImpl`).
                     blocks::action::STAB => server.with_acting(eid, |server| crate::gameplay::spear::handle_stab(server, eid)),
@@ -475,7 +538,26 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 if !crate::gameplay::glide::try_to_start_fall_flying(server, eid) {
                     // `this.player.stopFallFlying()`.
                     crate::gameplay::glide::stop_fall_flying(server, eid);
+                    if server
+                        .0
+                        .players
+                        .players
+                        .get(&eid)
+                        .is_some_and(|pl| pl.conn.is_bedrock())
+                    {
+                        crate::anticheat_bridge::on_firework_cancel(server, eid);
+                    }
                 }
+            }
+            if p.action == 5
+                && server
+                    .0
+                    .players
+                    .players
+                    .get(&eid)
+                    .is_some_and(|pl| pl.conn.is_bedrock() && pl.open_menu.is_some())
+            {
+                crate::bedrock_play::on_bedrock_container_open(server, eid);
             }
         }
         ServerboundPlay::PlayerAbilities(p) => {
@@ -501,6 +583,7 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             // (`stats().sendStats(this)`), 2 =
             // REQUEST_GAMERULE_VALUES (`sendGameRuleValues`).
             if p.action == 0 {
+                crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, true);
                 crate::gameplay::health::handle_respawn_packet(server, eid);
             } else if p.action == 1 {
                 crate::gameplay::statistics::send_stats(server, eid);
@@ -510,7 +593,18 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
         }
 
         // --- inventory ---
-        ServerboundPlay::SetCarriedItem(p) => inventory::handle_set_carried_item(server, eid, p.slot),
+        ServerboundPlay::SetCarriedItem(p) => {
+            let slot_changed = server
+                .0
+                .players
+                .players
+                .get(&eid)
+                .is_some_and(|pl| pl.conn.is_bedrock() && pl.inventory.selected != i32::from(p.slot));
+            if slot_changed {
+                crate::bedrock_play::cancel_or_clear_bedrock_use(server, eid, true);
+            }
+            inventory::handle_set_carried_item(server, eid, p.slot);
+        }
         ServerboundPlay::SetCreativeModeSlot(p) => {
             inventory::handle_creative_slot(server, eid, p.slot_num, p.item_stack)
         }
@@ -523,7 +617,8 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             })
         }
         ServerboundPlay::ContainerClose(p) => {
-            inventory::handle_container_close(server, eid, p.container_id)
+            inventory::handle_container_close(server, eid, p.container_id);
+            crate::bedrock_play::on_bedrock_container_close(eid);
         }
         ServerboundPlay::PickItemFromBlock(p) => {
             inventory::handle_pick_item_block(server, eid, p.pos, p.include_data)
@@ -951,7 +1046,13 @@ pub(crate) fn move_player(
     {
         let back = p.pos;
         let (yr, xr) = (p.y_rot, p.x_rot);
-        server.send_connection_teleport(eid, back, yr, xr);
+        if p.conn.is_bedrock() {
+            p.first_good = back;
+            p.last_good = back;
+            p.delta = Vec3::default();
+        } else {
+            server.send_connection_teleport(eid, back, yr, xr);
+        }
         return;
     }
     // `PlayerMoveEvent` gate — false cancels (combat locks, dome walls).
@@ -1115,11 +1216,17 @@ pub(crate) fn move_player(
         // the `new EntityCollisionContext(entity, false, false)` branch):
         // `entityBottom` = the pre-move `entity.getY()` (feet), `descending`
         // = `isShiftKeyDown`. Scaffolding + powder snow read this.
+        let is_bedrock = server
+            .0
+            .players
+            .players
+            .get(&eid)
+            .is_some_and(|p| p.conn.is_bedrock());
         let mut ctx = mc_physics::EntityCtx::moving(cur_pos.y, sneaking);
         ctx.fall_distance = fall_dist;
         ctx.can_walk_on_powder_snow = walk_powder;
         let mut d = delta_claim;
-        if sneaking && d.y <= 0.0 && cur_on_ground && gamemode != crate::player::GAMEMODE_CREATIVE {
+        if !is_bedrock && sneaking && d.y <= 0.0 && cur_on_ground && gamemode != crate::player::GAMEMODE_CREATIVE {
             d = sneak_backoff(d, step, &old_box, &getter, &colliders, ctx);
         }
         // `Entity.move` (`Entity`): the stuck multiplier scales
@@ -1137,17 +1244,44 @@ pub(crate) fn move_player(
         let old_collides = mc_physics::box_collides(old_box, &getter, &colliders, Some(ctx))
             || mc_physics::collide::box_hits_border(old_box, &getter);
         // `isEntityCollidingWithAnythingNew(level, player, oldAABB, target)`.
-        let new_box = movement::player_box(pose_id, target);
+        // Bedrock transmits `PlayerAuthInput` in `f32`, whose ULP quantization (~1e-4 at large coords)
+        // can graze a floor or adjacent wall by a fraction of a millimeter; shrink `new_box` by 1 mm
+        // for Bedrock players so legitimate walking/swimming never false-rejects on flat floors or corners.
+        let mut new_box = movement::player_box(pose_id, target);
+        if is_bedrock {
+            const EPS: f64 = 1.0e-3;
+            new_box = mc_data::math::Aabb::new(
+                new_box.min_x + EPS,
+                new_box.min_y + EPS,
+                new_box.min_z + EPS,
+                new_box.max_x - EPS,
+                new_box.max_y - EPS,
+                new_box.max_z - EPS,
+            );
+        }
         let any_new = mc_physics::collides_with_anything_new(old_box, new_box, &getter, &colliders, Some(ctx));
         (sim, old_collides, any_new)
     };
+    let is_bedrock = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .is_some_and(|p| p.conn.is_bedrock());
     // `moved wrongly` residual + fail bit (`ServerGamePacketListenerImpl`). Exemptions: creative,
     // spectator, sleeping, a dimension change and `isInPostImpulseGraceTime()` — the grace window
     // after a wind charge, mace smash or enchantment impulse (`LivingEntity, 1829-1831`), because the
     // client cannot predict a server-side impulse and its claim clips where the server's delta does not.
+    // For Bedrock clients, use BDS's `movement-correction-threshold` (`0.5` blocks -> `0.25` sq)
+    // to absorb step-height (`0.5625` vs `0.6`) and water-acceleration differences without rubber-banding.
     let mc = movement::validate_move(target, simulated);
     let exempt = movement::moved_wrongly_exempt(gamemode) || in_impulse_grace;
-    let fail = mc.fail && !exempt;
+    let moved_wrongly = if is_bedrock {
+        mc.residual_sq > 0.25
+    } else {
+        mc.fail
+    };
+    let fail = moved_wrongly && !exempt;
     if !movement::accept_move(fail, old_collides, anything_new, no_physics, sleeping) {
         // `player.move(MoverType.PLAYER, …)` runs before the validation (`ServerGamePacketListenerImpl`), so the
         // simulated collision has already set the flags on a rejected claim: `verticalCollisionBelow` refreshes on-ground
@@ -1181,7 +1315,18 @@ pub(crate) fn move_player(
             }
             p.fall_distance = 0.0;
         }
-        server.send_connection_teleport(eid, start, y_rot, x_rot);
+        if is_bedrock {
+            // Bedrock handles movement setbacks via native `CorrectPlayerMovePrediction` in `bedrock_play.rs`;
+            // avoid sending Java `MovePlayer::Teleport` + `awaiting_pos` stalls that cause double rollbacks.
+            if let Some(p) = server.0.players.players.get_mut(&eid) {
+                p.pos = start;
+                p.first_good = start;
+                p.last_good = start;
+                p.delta = Vec3::default();
+            }
+        } else {
+            server.send_connection_teleport(eid, start, y_rot, x_rot);
+        }
         if let Some(start_pos) = rejected_fall_from {
             crate::gameplay::advancements::fall_from_height(server, eid, [start_pos.x, start_pos.y, start_pos.z]);
         }
@@ -1612,7 +1757,18 @@ pub(crate) fn move_player(
     // `ServerChunkCache`).
     crate::gameplay::waypoints::on_move(server, eid);
     if let Some(back) = crate::anticheat_bridge::check_move(server, eid, start, target, y_rot, x_rot, on_ground) {
-        server.send_connection_teleport(eid, back, y_rot, x_rot);
+        if is_bedrock {
+            if let Some(p) = server.0.players.players.get_mut(&eid) {
+                p.pos = back;
+                p.first_good = back;
+                p.last_good = back;
+                p.delta = Vec3::default();
+            }
+            server.0.services.anticheat.engine.push_teleport(beichen_anticheat::PlayerId(eid as u64), back);
+            server.check_chunk_crossing(eid);
+        } else {
+            server.send_connection_teleport(eid, back, y_rot, x_rot);
+        }
     } else if batch_move {
         server.0.effects.move_batch.push((eid, start, target));
     }
@@ -2012,71 +2168,100 @@ pub(crate) fn requested_view_distance(requested: i32, server_view: i32) -> i32 {
     requested.max(2).min(server_view)
 }
 
-fn client_information(server: &mut Server, eid: i32, info: ClientInformation) {
-    let vd = requested_view_distance(info.view_distance as i32, server.0.core.config.view_distance);
-    let Some(p) = server.0.players.players.get_mut(&eid) else { return };
-    p.locale = info.language.clone();
-    // `ServerPlayer.updateOptions`: a changed skin-part or main-hand value is queued as entity
-    // data; the tick flush sends it to the viewers and to the player (vanilla `sendChanges`).
-    p.update_client_model_options(info.model_customisation, info.main_hand);
-    p.client_options = beichen_player::ClientOptions {
-        view_distance: info.view_distance,
-        chat_visibility: info.chat_visibility,
-        chat_colors: info.chat_colors,
-        text_filtering: info.text_filtering_enabled,
-        allows_listing: info.allows_listing,
-        particle_status: info.particle_status,
+/// Resize one player's active chunk tracking view to `new_vd` chunks, queuing
+/// entering chunks nearest-first, dropping leaving chunks (`ForgetLevelChunk`
+/// when alive), and marking entity tracking dirty. Returns `true` if the
+/// player's active view distance changed.
+///
+/// Shared between client-initiated `ClientInformation` / `BedrockChunkRadius`
+/// updates and server-initiated [`Server::set_view_distance`] broadcasts.
+pub(crate) fn apply_player_view_resize(server: &mut Server, eid: i32, new_vd: i32) -> bool {
+    let spectators_load =
+        crate::level::spectators_load_chunks(&server.0.core.gamerules, &server.0.core.knobs);
+    let Some(p) = server.0.players.players.get_mut(&eid) else {
+        return false;
     };
-    if vd != p.view.view_distance {
-        let old = p.view;
-        p.requested_view_distance = vd;
-        p.view.view_distance = vd;
-        let new_view = p.view;
-        // No `SetChunkCacheRadius` and no `SetChunkCacheCenter` here. Vanilla's `ServerPlayer.updateOptions`
-        // only stores `requestedViewDistance` (ServerPlayer); the view changes on the next
-        // `ChunkMap.tick`, and `applyChunkTrackingView` sends a center only when the center moved
-        // (ChunkMap). The radius packet is server-wide (`PlayerList.setViewDistance`, PlayerList).
-        let conn = p.conn.clone();
-        let mut enters = Vec::new();
-        let mut leaves = Vec::new();
-        crate::player::chunk_stream::TrackingView::difference(
-            Some(old),
-            new_view,
-            |c| enters.push(c),
-            |c| leaves.push(c),
-        );
-        // Nearest-first requests, as on the move path (server.rs): the IO
-        // workers serve a region's queue FIFO, so entering chunks load and
-        // promote roughly distance-ordered, like vanilla's
-        // `ChunkTaskPriorityQueue` spread (ChunkMap).
-        let ctr = new_view.center;
-        enters.sort_by_key(|pos| {
-            let dx = (pos.x - ctr.x) as i64;
-            let dz = (pos.z - ctr.z) as i64;
-            dx * dx + dz * dz
-        });
-        let spectators_load = crate::level::spectators_load_chunks(&server.0.core.gamerules, &server.0.core.knobs);
-        let loads = beichen_player::chunk_stream::view_loads_chunks(p.gamemode, spectators_load);
-        for pos in &enters {
-            // The player's own level streams its chunks — `levels[0]` would
-            // pre-load overworld regions for a player standing elsewhere.
-            let world = &mut server.0.worlds.levels[p.level.0 as usize].world;
-            if loads {
+    if new_vd == p.view.view_distance {
+        return false;
+    }
+    let old = p.view;
+    p.requested_view_distance = new_vd;
+    p.view.view_distance = new_vd;
+    let new_view = p.view;
+    let conn = p.conn.clone();
+    let mut enters = Vec::new();
+    let mut leaves = Vec::new();
+    crate::player::chunk_stream::TrackingView::difference(
+        Some(old),
+        new_view,
+        |c| enters.push(c),
+        |c| leaves.push(c),
+    );
+    // Nearest-first requests, as on the move path (server.rs): the IO
+    // workers serve a region's queue FIFO, so entering chunks load and
+    // promote roughly distance-ordered, like vanilla's
+    // `ChunkTaskPriorityQueue` spread (ChunkMap).
+    let ctr = new_view.center;
+    enters.sort_by_key(|pos| {
+        let dx = (pos.x - ctr.x) as i64;
+        let dz = (pos.z - ctr.z) as i64;
+        dx * dx + dz * dz
+    });
+    let loads = beichen_player::chunk_stream::view_loads_chunks(p.gamemode, spectators_load);
+    let throttle_loads = p.chunk_sender.max_load_rate_per_sec > 0.0;
+    for pos in &enters {
+        // The player's own level streams its chunks — `levels[0]` would
+        // pre-load overworld regions for a player standing elsewhere.
+        let world = &mut server.0.worlds.levels[p.level.0 as usize].world;
+        if loads {
+            if throttle_loads {
+                p.chunk_sender.pending_loads.push_back(*pos);
+            } else {
                 world.request_load(*pos);
             }
-            // Only a ready chunk is marked (`ChunkMap.markChunkPendingToSend`, ChunkMap).
-            if world.is_ticking(*pos) && p.chunk_sender.level_id() == p.level.0 {
-                p.chunk_sender.mark_pending(*pos);
-            }
         }
+        // Only a ready chunk is marked (`ChunkMap.markChunkPendingToSend`, ChunkMap).
+        if world.is_ticking(*pos) && p.chunk_sender.level_id() == p.level.0 {
+            p.chunk_sender.mark_pending(*pos);
+        }
+    }
+    if !leaves.is_empty() {
+        p.chunk_sender
+            .pending_loads
+            .retain(|c| new_view.contains(c.x, c.z));
         // `dropChunk` sends `ForgetLevelChunk` only for a living player (PlayerChunkSender).
         let alive = !p.dead && p.health > 0.0;
         for pos in &leaves {
             p.chunk_sender.drop_chunk(&conn, *pos, alive);
         }
-        server.0.players.tracker.mark_dirty(eid);
-        server.0.players.tracker.mark_viewer_dirty(eid);
     }
+    server.0.players.tracker.mark_dirty(eid);
+    server.0.players.tracker.mark_viewer_dirty(eid);
+    true
+}
+
+fn client_information(server: &mut Server, eid: i32, info: ClientInformation) {
+    let vd = requested_view_distance(info.view_distance as i32, server.0.core.config.view_distance);
+    {
+        let Some(p) = server.0.players.players.get_mut(&eid) else { return };
+        p.locale = info.language.clone();
+        // `ServerPlayer.updateOptions`: a changed skin-part or main-hand value is queued as entity
+        // data; the tick flush sends it to the viewers and to the player (vanilla `sendChanges`).
+        p.update_client_model_options(info.model_customisation, info.main_hand);
+        p.client_options = beichen_player::ClientOptions {
+            view_distance: info.view_distance,
+            chat_visibility: info.chat_visibility,
+            chat_colors: info.chat_colors,
+            text_filtering: info.text_filtering_enabled,
+            allows_listing: info.allows_listing,
+            particle_status: info.particle_status,
+        };
+    }
+    // No `SetChunkCacheRadius` and no `SetChunkCacheCenter` here. Vanilla's `ServerPlayer.updateOptions`
+    // only stores `requestedViewDistance` (ServerPlayer); the view changes on the next
+    // `ChunkMap.tick`, and `applyChunkTrackingView` sends a center only when the center moved
+    // (ChunkMap). The radius packet is server-wide (`PlayerList.setViewDistance`, PlayerList).
+    apply_player_view_resize(server, eid, vd);
 }
 
 /// `ServerGamePacketListenerImpl.handleCustomPayload` discards every payload; the server

@@ -766,6 +766,10 @@ pub struct NoiseGeneratorSettings {
     pub aquifers: bool,
     pub default_block: BlockState,
     pub default_fluid: BlockState,
+    /// `true` when `noise_settings` omitted `default_block` (Minecraft 26.4+):
+    /// `material_rule` owns every terrain block and any solid noise cell left
+    /// unmatched by `material_rule` clears back to air during SURFACE.
+    pub clear_unmatched_to_air: bool,
     /// `NoiseGeneratorSettings.useLegacyRandomSource` (`NoiseGeneratorSettings`).
     pub use_legacy_random_source: bool,
 }
@@ -817,12 +821,38 @@ pub fn noise_settings_for(rs: &RandomState) -> NoiseGeneratorSettings {
 
 impl NoiseGeneratorSettings {
     pub fn from_json(v: &Value) -> Self {
-        // 26.3 `NoiseSettings` is only `{min_y, height}` (`NoiseSettings:
+        Self::from_json_with_data(v, &crate::worldgen_data::WorldgenData::Vanilla)
+    }
+
+    pub fn from_json_with_data(v: &Value, data: &crate::worldgen_data::WorldgenData) -> Self {
+        // 26.3+ `NoiseSettings` is only `{min_y, height}` (`NoiseSettings:
         // 12-18`): the cell size left the settings and lives on the
-        // `interpolated` density nodes (`InterpolatedFunction`), so
-        // these defaults are the vanilla 4/8 (`NoiseChunk`'s cell width/height
-        // for every vanilla noise settings document).
+        // `interpolated`/`upscale` density nodes, so these defaults are the
+        // vanilla 4/8 (`NoiseChunk`'s cell width/height for every vanilla noise
+        // settings document).
         let noise = &v["noise"];
+        // Minecraft 26.4 removed `default_block` from `noise_settings` and moved
+        // the fallback terrain block to the trailing `minecraft:block` rule in
+        // `material_rule` (e.g. `stone`, `netherrack`, `end_stone`), with unmatched
+        // solid cells clearing to air during SURFACE. During NOISE (`doFill`,
+        // `getBaseHeight`, `getBaseColumn`), solid cells still fill with that
+        // fallback block (or `stone` as a solid sentinel if a custom `material_rule`
+        // has no unconditional fallback) so heightmaps, aquifers, and surface depth
+        // tracking behave identically to vanilla.
+        let (default_block, clear_unmatched_to_air) = match v.get("default_block") {
+            Some(db) if !db.is_null() => (parse_state(db), false),
+            _ => {
+                let fallback = v
+                    .get("material_rule")
+                    .and_then(|mr| crate::surface_rules::fallback_block_from_json(data, mr))
+                    .unwrap_or_else(|| {
+                        Block::from_name("minecraft:stone")
+                            .map(|b| b.default_state())
+                            .unwrap_or(BlockState::AIR)
+                    });
+                (fallback, true)
+            }
+        };
         Self {
             min_y: noise["min_y"].as_i64().unwrap() as i32,
             height: noise["height"].as_i64().unwrap() as i32,
@@ -833,8 +863,9 @@ impl NoiseGeneratorSettings {
             // (`docs/26.3-upgrade-diff.md` §5): aquifers are on when the
             // `aquifers` object is present (`Aquifer`).
             aquifers: v.get("aquifers").map(|a| !a.is_null()).unwrap_or(false),
-            default_block: parse_state(&v["default_block"]),
+            default_block,
             default_fluid: parse_state(&v["default_fluid"]),
+            clear_unmatched_to_air,
             use_legacy_random_source: v["legacy_random_source"].as_bool().unwrap_or(false),
         }
     }
@@ -1110,7 +1141,8 @@ pub fn generate_to_surface(
     out.fill_biomes_from_noise(biome_source, &Sampler::from_router(rs.router()), blender);
     fill_into(&mut noise, &settings, &mut out);
 
-    let system = SurfaceSystem::new(rs, settings.default_block, settings.sea_level);
+    let system = SurfaceSystem::new(rs, settings.default_block, settings.sea_level)
+        .with_clear_unmatched_to_air(settings.clear_unmatched_to_air);
     let mut rule = rule_source.apply(out.gen_min_y, out.gen_depth, settings.sea_level, rs);
     system.build_surface(
         rs.seed,
@@ -1174,7 +1206,8 @@ pub fn generate_to_carvers(
     out.fill_biomes_from_noise(biome_source, &sampler, blender);
     fill_into(&mut noise, &settings, &mut out);
 
-    let system = SurfaceSystem::new(rs, settings.default_block, settings.sea_level);
+    let system = SurfaceSystem::new(rs, settings.default_block, settings.sea_level)
+        .with_clear_unmatched_to_air(settings.clear_unmatched_to_air);
     let mut rule = rule_source.apply(out.gen_min_y, out.gen_depth, settings.sea_level, rs);
     system.build_surface(
         rs.seed,

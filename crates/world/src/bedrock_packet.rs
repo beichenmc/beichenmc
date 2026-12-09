@@ -244,7 +244,6 @@ pub fn encode_bedrock_chunk_payload(
     // 2. 3D Paletted Biomes (one paletted 4096-entry biome storage per dimension section).
     let biome_sections = dimension_section_count.max(1);
     let default_biome = mapper.map_biome(crate::biome_plains() as u32);
-    let mut biome_cells = [0u32; 64];
     for idx in 0..biome_sections {
         let Some(Some(sec)) = parts.sections.get(idx) else {
             out.push(0x01);
@@ -257,16 +256,18 @@ pub fn encode_bedrock_chunk_payload(
             write_var_i32(&mut out, b_id as i32);
             continue;
         }
-        // Map all 64 4x4x4 biome cells and check if they collapse to a single Bedrock biome.
+        // Map all 4096 16×16×16 biome entries into Bedrock XZY storage and collapse
+        // back to single-valued if all mapped Bedrock biomes are identical.
         let mut first = 0u32;
         let mut uniform = true;
-        for by in 0..4usize {
-            for bz in 0..4usize {
-                for bx in 0..4usize {
-                    let j_biome = sec.biomes.get(bx, by, bz) as u32;
-                    let b_id = mapper.map_biome(j_biome);
-                    let cell_idx = (by << 4) | (bz << 2) | bx;
-                    biome_cells[cell_idx] = b_id;
+        for x in 0..16usize {
+            let x_off = x << 8;
+            for z in 0..16usize {
+                let xz_off = x_off | (z << 4);
+                for y in 0..16usize {
+                    let b_id = mapper.map_biome(sec.biomes.get(x, y, z) as u32);
+                    let cell_idx = xz_off | y;
+                    layer0[cell_idx] = b_id;
                     if cell_idx == 0 {
                         first = b_id;
                     } else if b_id != first {
@@ -279,19 +280,6 @@ pub fn encode_bedrock_chunk_payload(
             out.push(0x01);
             write_var_i32(&mut out, first as i32);
         } else {
-            // Expand 4x4x4 biome grid into 16x16x16 XZY storage.
-            for x in 0..16usize {
-                let bx = x >> 2;
-                let x_off = x << 8;
-                for z in 0..16usize {
-                    let bz = z >> 2;
-                    let xz_off = x_off | (z << 4);
-                    for y in 0..16usize {
-                        let by = y >> 2;
-                        layer0[xz_off | y] = biome_cells[(by << 4) | (bz << 2) | bx];
-                    }
-                }
-            }
             encode_bedrock_paletted_storage(
                 &mut out,
                 &layer0,
@@ -363,7 +351,6 @@ pub fn encode_bedrock_level_chunk_subchunk_mode(
     let mut palette_scratch: Vec<u32> = Vec::with_capacity(64);
     let mut indices_scratch = [0u16; SECTION_SIZE];
     let mut map_scratch: FxHashMap<u32, u16> = FxHashMap::default();
-    let mut biome_cells = [0u32; 64];
 
     let biome_sections = dimension_section_count.max(1);
     let default_biome = mapper.map_biome(crate::biome_plains() as u32);
@@ -381,13 +368,14 @@ pub fn encode_bedrock_level_chunk_subchunk_mode(
         }
         let mut first = 0u32;
         let mut uniform = true;
-        for by in 0..4usize {
-            for bz in 0..4usize {
-                for bx in 0..4usize {
-                    let j_biome = sec.biomes.get(bx, by, bz) as u32;
-                    let b_id = mapper.map_biome(j_biome);
-                    let cell_idx = (by << 4) | (bz << 2) | bx;
-                    biome_cells[cell_idx] = b_id;
+        for x in 0..16usize {
+            let x_off = x << 8;
+            for z in 0..16usize {
+                let xz_off = x_off | (z << 4);
+                for y in 0..16usize {
+                    let b_id = mapper.map_biome(sec.biomes.get(x, y, z) as u32);
+                    let cell_idx = xz_off | y;
+                    layer0[cell_idx] = b_id;
                     if cell_idx == 0 {
                         first = b_id;
                     } else if b_id != first {
@@ -400,18 +388,6 @@ pub fn encode_bedrock_level_chunk_subchunk_mode(
             payload.push(0x01);
             write_var_i32(&mut payload, first as i32);
         } else {
-            for x in 0..16usize {
-                let bx = x >> 2;
-                let x_off = x << 8;
-                for z in 0..16usize {
-                    let bz = z >> 2;
-                    let xz_off = x_off | (z << 4);
-                    for y in 0..16usize {
-                        let by = y >> 2;
-                        layer0[xz_off | y] = biome_cells[(by << 4) | (bz << 2) | bx];
-                    }
-                }
-            }
             encode_bedrock_paletted_storage(
                 &mut payload,
                 &layer0,
@@ -1924,11 +1900,19 @@ mod tests {
     }
 
     #[test]
-    fn multi_biome_3d_section_expands_4x4x4_to_xzy() {
+    fn multi_biome_3d_section_encodes_block_accurate_xzy() {
         let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
-        // Materialize section 0 and set distinct biomes: (bx=1, by=2, bz=3) -> biome id 5.
+        // Materialize section 0 and set a 4x4x4 region x=4..8, y=8..12, z=12..16 to biome id 5,
+        // plus a single block at (1, 2, 3) to biome id 9.
         let mut sec = Section::empty();
-        sec.biomes.set(1, 2, 3, 5);
+        for x in 4..8 {
+            for y in 8..12 {
+                for z in 12..16 {
+                    sec.biomes.set(x, y, z, 5);
+                }
+            }
+        }
+        sec.biomes.set(1, 2, 3, 9);
         chunk.sections[0] = Some(Arc::new(sec));
 
         let mapper = TestMapper::new(u16::MAX);
@@ -1937,10 +1921,13 @@ mod tests {
 
         let mut c = Cursor::new(&encoded.payload);
         let b0 = c.read_paletted_storage();
-        // Every block in x=4..8, y=8..12, z=12..16 must have mapped biome 5 (15).
+        // Every block in x=4..8, y=8..12, z=12..16 must have mapped biome 5.
         assert_eq!(b0[(4 << 8) | (12 << 4) | 8], mapper.map_biome(5));
         assert_eq!(b0[(7 << 8) | (15 << 4) | 11], mapper.map_biome(5));
-        // Outside that 4x4x4 cell must be default plains.
+        // Block-accurate single entry at (1, 2, 3) must map to biome 9, while adjacent (2, 2, 3) stays plains.
+        assert_eq!(b0[(1 << 8) | (3 << 4) | 2], mapper.map_biome(9));
+        assert_eq!(b0[(2 << 8) | (3 << 4) | 2], mapper.map_biome(crate::biome_plains() as u32));
+        // Outside painted regions must be default plains.
         assert_eq!(b0[0], mapper.map_biome(crate::biome_plains() as u32));
     }
 

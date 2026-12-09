@@ -322,13 +322,11 @@ fn block_entity_id(block: &str) -> Option<&'static str> {
     })
 }
 
-/// The quart-palette biome of a live cell (`ChunkAccess.getNoiseBiome`,
-/// `ChunkAccess`).
+/// The stored biome of a live block position (MC 26.4 16×16×16 biome storage).
 fn biome_at(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> u16 {
-    let Some(lc) = ctx.world().chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4)) else {
-        return mc_data::synced::biome_id("minecraft:plains").expect("plains biome");
-    };
-    beichen_state::entity_util::chunk_noise_biome(&lc.chunk, pos.x >> 2, pos.y >> 2, pos.z >> 2)
+    ctx.world()
+        .biome_at(pos)
+        .unwrap_or_else(|| mc_data::synced::biome_id("minecraft:plains").expect("plains biome"))
 }
 
 /// `Level.random` as the feature `Rng`: the level's `RandomSource.create()`

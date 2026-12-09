@@ -34,6 +34,7 @@ pub mod states;
 pub mod trace;
 pub mod validate;
 // Feature families (one module per `Feature` subclass group).
+pub mod crevasse;
 pub mod disk;
 pub mod dripstone;
 pub mod end;

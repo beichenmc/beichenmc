@@ -1157,6 +1157,17 @@ pub struct Beichen {
     pub spectators: BeichenSpectators,
     /// Intra-tick Tier 2 parallel compute engine (`beichen.threading`).
     pub threading: BeichenThreading,
+    /// Runtime `/viewdistance` command bounds (`beichen.view-distance`).
+    pub view_distance: BeichenViewDistance,
+}
+
+/// `beichen.view-distance` — runtime view distance command settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeichenViewDistance {
+    /// Maximum view distance (chunks) allowed by `/viewdistance <chunks>`.
+    /// Valid range: `2..=32`. Default: `12`.
+    /// YAML: beichen/view-distance/max
+    pub max: i32,
 }
 
 /// `beichen.threading` — Tier 2 intra-tick fork-join worker pool settings.
@@ -1388,6 +1399,7 @@ impl Beichen {
                 tier2_enabled: true,
                 tier2_threads: 0,
             },
+            view_distance: BeichenViewDistance { max: 12 },
             pregen: BeichenPregen {
                 shape: "square".to_string(),
                 center_x: 0.0,

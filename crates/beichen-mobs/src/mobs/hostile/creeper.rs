@@ -333,17 +333,31 @@ pub fn killed_entity(server: &mut beichen_state::ServerState, killer: i32, victi
     // .CHARGED_CREEPER, …)` — no `killing_blow` (the `false` argument), the
     // victim is `this_entity`, the creeper the attacker.
     let loot_level = server.entity_level(victim);
-    let sequence = mc_loot::named_table_random_sequence("minecraft:charged_creeper/root");
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence("minecraft:charged_creeper/root");
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(loot_level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(loot_level, sequence.as_deref());
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         this_entity: Some(&victim_info),
         attacker: Some(&killer_info),
         direct_attacker: Some(&killer_info),
         origin: Some([pos.x, pos.y, pos.z]),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::named_table_drops("minecraft:charged_creeper/root", &ctx, &mut stream.rng());
+    let drops = tables.named_table_drops_with_enchantments(
+        "minecraft:charged_creeper/root",
+        &ctx,
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(loot_level, stream);
     for stack in drops {
         entities::drop_item(server, victim, stack, true, 40);

@@ -438,3 +438,41 @@ fn a_pregen_deny_beats_the_root_wildcard() {
     let out = srv.server.run_command(Some(eid), NAME, "pregenerate progress", 0);
     assert!(out.contains("Unknown or incomplete command"), "the deny refuses the /pregenerate alias: {out}");
 }
+
+/// `/viewdistance` is a server-native root gated on `beichen.viewdistance` (or OP level 2):
+/// `minecraft.command.viewdistance` / `minecraft.command.*` open nothing, `beichen.viewdistance=true`
+/// opens it for a non-op player, and `beichen.viewdistance=false` beats `*`.
+#[test]
+fn viewdistance_permission_node_gates_server_native_root() {
+    for node in ["minecraft.command.viewdistance", "minecraft.command.*"] {
+        let (mut srv, mut c) = boot();
+        let eid = c.eid;
+        grant(&mut srv, resolved(&[(node, true)]));
+        srv.server.send_permission_level(eid);
+        c.sync(&mut srv, 2);
+        let roots = root_names(c.commands.as_ref().expect("the level change sends ClientboundCommands"));
+        assert!(!roots.iter().any(|n| n == "viewdistance"), "{node} must not show /viewdistance: {roots:?}");
+        let out = srv.server.run_command(Some(eid), NAME, "viewdistance", 0);
+        assert!(out.contains("Unknown or incomplete command"), "{node} must not run /viewdistance: {out}");
+    }
+
+    let (mut srv, mut c) = boot();
+    let eid = c.eid;
+    grant(&mut srv, resolved(&[("beichen.viewdistance", true)]));
+    srv.server.send_permission_level(eid);
+    c.sync(&mut srv, 2);
+    let roots = root_names(c.commands.as_ref().expect("the level change sends ClientboundCommands"));
+    assert!(roots.iter().any(|n| n == "viewdistance"), "`beichen.viewdistance` must show /viewdistance: {roots:?}");
+    let out = srv.server.run_command(Some(eid), NAME, "viewdistance 6", 0);
+    assert!(!out.contains("Unknown"), "`beichen.viewdistance` must run /viewdistance: {out}");
+    assert_eq!(srv.server.core.config.view_distance, 6);
+
+    grant(&mut srv, resolved(&[("*", true), ("beichen.viewdistance", false)]));
+    srv.server.send_permission_level(eid);
+    c.sync(&mut srv, 2);
+    let roots = root_names(c.commands.as_ref().expect("the level change sends ClientboundCommands"));
+    assert!(!roots.iter().any(|n| n == "viewdistance"), "explicit deny must hide /viewdistance: {roots:?}");
+    let out = srv.server.run_command(Some(eid), NAME, "viewdistance 4", 0);
+    assert!(out.contains("Unknown or incomplete command"), "explicit deny must refuse /viewdistance: {out}");
+    assert_eq!(srv.server.core.config.view_distance, 6);
+}

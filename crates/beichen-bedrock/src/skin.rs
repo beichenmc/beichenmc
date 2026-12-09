@@ -273,8 +273,62 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Build a [`BedrockSkin`] from decoded PNG RGBA pixels (upgrading legacy 64×32 skins to 64×64)
-/// with the correct Bedrock `geometry.humanoid.custom` (classic) or `geometry.humanoid.customSlim` (Alex).
+/// Sanitize an arbitrary [`BedrockSkin`] (including inbound Bedrock Persona skins or
+/// third-party skins) so retail Bedrock `1.26.50+` clients with "Only Allow Trusted Skins"
+/// enabled always render it cleanly instead of falling back to blank Steve/Alex.
+pub fn sanitize_bedrock_skin(skin: &mut BedrockSkin, fallback_uuid: Uuid) {
+    let valid_dims = matches!(
+        (skin.skin_image_width, skin.skin_image_height),
+        (64, 64) | (128, 128) | (64, 32)
+    );
+    let expected_len = (skin.skin_image_width as usize)
+        .saturating_mul(skin.skin_image_height as usize)
+        .saturating_mul(4);
+    if !valid_dims || expected_len == 0 || skin.skin_data.len() != expected_len {
+        *skin = deterministic_fallback_skin(fallback_uuid, Some(skin.arm_size.eq_ignore_ascii_case("slim")));
+        return;
+    }
+    if skin.skin_image_width == 64 && skin.skin_image_height == 32 {
+        skin.skin_image_height = 64;
+        skin.skin_data.resize(64 * 64 * 4, 0);
+    }
+    // We serialize 0 persona pieces on the wire, so `persona_skin` MUST be false
+    // (retail 1.26.5x renders blank Steve/Alex if `persona_skin == true` with 0 pieces).
+    skin.persona_skin = false;
+    // Validate cape dimensions; clear `cape_on_classic_skin` if cape pixels are absent/invalid.
+    let cape_expected = (skin.cape_image_width as usize)
+        .saturating_mul(skin.cape_image_height as usize)
+        .saturating_mul(4);
+    if cape_expected == 0 || skin.cape_data.len() != cape_expected {
+        skin.cape_image_width = 0;
+        skin.cape_image_height = 0;
+        skin.cape_data.clear();
+        skin.cape_id.clear();
+        skin.cape_on_classic_skin = false;
+    }
+    let slim = skin.arm_size.eq_ignore_ascii_case("slim");
+    skin.arm_size = if slim {
+        "slim".to_string()
+    } else {
+        "wide".to_string()
+    };
+    if !skin.skin_resource_patch.trim_start().starts_with('{')
+        || serde_json::from_str::<serde_json::Value>(&skin.skin_resource_patch).is_err()
+    {
+        let geom = if slim {
+            "geometry.humanoid.customSlim"
+        } else {
+            "geometry.humanoid.custom"
+        };
+        skin.skin_resource_patch = format!(r#"{{"geometry":{{"default":"{geom}"}}}}"#);
+    }
+    if skin.skin_id.is_empty() {
+        skin.skin_id = format!("Player_{}", fallback_uuid.simple());
+    }
+}
+
+/// Build a [`BedrockSkin`] from decoded PNG RGBA pixels (upgrading legacy 64×32 skins to 64×64,
+/// preserving 64×64 and HD 128×128 skins) with `geometry.humanoid.custom` or `customSlim`.
 pub fn bedrock_skin_from_rgba(skin_id: String, img: &DecodedRgba, slim: bool) -> BedrockSkin {
     let (w, h, data) = if img.width == 64 && img.height == 32 {
         // Legacy 64x32 skin -> pad bottom 32 rows transparently to 64x64
@@ -379,14 +433,42 @@ impl JavaSkinCache {
         self.insert_png(url.to_string(), &bytes, slim)
     }
 
-    /// Synchronous resolution for `PlayerInfoUpdate`: checks the `"textures"` property,
-    /// returns the cached decoded PNG skin if present, or returns a deterministic Steve/Alex
-    /// fallback with the exact `wide`/`slim` model from the profile!
-    pub fn resolve_from_textures_property(
+    /// Async helper: fetch a Mojang skin PNG (and optional 64×32 cape PNG) over HTTPS from
+    /// trusted `textures.minecraft.net`, decode to RGBA, attach the cape if valid, and cache it.
+    pub async fn fetch_and_cache_with_cape(
+        &self,
+        url: &str,
+        slim: bool,
+        cape_url: Option<&str>,
+    ) -> Result<BedrockSkin> {
+        let mut skin = self.fetch_and_cache(url, slim).await?;
+        if let Some(cu) = cape_url
+            && (cu.starts_with("http://textures.minecraft.net/")
+                || cu.starts_with("https://textures.minecraft.net/"))
+            && let Ok(resp) = reqwest::get(cu).await
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(cape) = decode_png_to_rgba(&bytes)
+            && cape.width == 64
+            && cape.height == 32
+            && cape.rgba.len() == 64 * 32 * 4
+        {
+            skin.cape_id = format!("Cape_{}", crc32fast::hash(cu.as_bytes()));
+            skin.cape_image_width = cape.width;
+            skin.cape_image_height = cape.height;
+            skin.cape_data = cape.rgba;
+            skin.cape_on_classic_skin = false;
+            self.insert(url.to_string(), skin.clone());
+        }
+        Ok(skin)
+    }
+
+    /// Synchronous resolution for `PlayerInfoUpdate`: returns `(skin, pending_fetch)` where
+    /// `pending_fetch` is `Some((skin_url, slim, cape_url))` when the URL is not yet cached.
+    pub fn resolve_from_textures_property_full(
         &self,
         uuid: Uuid,
         textures_b64: Option<&str>,
-    ) -> (BedrockSkin, Option<(String, bool)>) {
+    ) -> (BedrockSkin, Option<(String, bool, Option<String>)>) {
         if let Some(raw) = textures_b64
             && let Ok(info) = parse_mojang_textures_property(raw)
         {
@@ -396,12 +478,24 @@ impl JavaSkinCache {
                 }
                 return (
                     deterministic_fallback_skin(uuid, Some(info.slim)),
-                    Some((url, info.slim)),
+                    Some((url, info.slim, info.cape_url)),
                 );
             }
             return (deterministic_fallback_skin(uuid, Some(info.slim)), None);
         }
         (deterministic_fallback_skin(uuid, None), None)
+    }
+
+    /// Synchronous resolution for `PlayerInfoUpdate`: checks the `"textures"` property,
+    /// returns the cached decoded PNG skin if present, or returns a deterministic Steve/Alex
+    /// fallback with the exact `wide`/`slim` model from the profile!
+    pub fn resolve_from_textures_property(
+        &self,
+        uuid: Uuid,
+        textures_b64: Option<&str>,
+    ) -> (BedrockSkin, Option<(String, bool)>) {
+        let (skin, pending) = self.resolve_from_textures_property_full(uuid, textures_b64);
+        (skin, pending.map(|(url, slim, _)| (url, slim)))
     }
 }
 

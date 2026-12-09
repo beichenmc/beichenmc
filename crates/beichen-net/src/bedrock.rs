@@ -477,6 +477,25 @@ pub enum BedrockOutboundEvent {
     HotbarSelect {
         slot: u32,
     },
+    /// Native Bedrock `LevelEvent` (`0x19`) — used for Java-paced mining cracks (`3600/3601/3602`).
+    LevelEvent {
+        event_id: i32,
+        pos: [f32; 3],
+        data: i32,
+    },
+    /// Targeted `InventorySlot` (`0x32`) resync — used on `ItemStackResponse::Error` to flush
+    /// `src`, `dst`, and `WindowIDUI(124)` cursor slot `0` and prevent permanent slot/cursor lockups.
+    SyncSlot {
+        window_id: u8,
+        slot: u32,
+        item: mc_protocol::item::Slot,
+    },
+    /// Native Bedrock `ActorEvent::FEED` (`57`) eating-bite cue with packed `(item_net_id << 16) | meta`
+    /// so Bedrock clients render first/third-person eating particles, chewing sounds, and mouth animation.
+    EatingItem {
+        runtime_id: u64,
+        item: mc_protocol::item::Slot,
+    },
 }
 
 /// One enchanting table option prepared for Bedrock `PlayerEnchantOptions` (`0x92`).
@@ -532,6 +551,22 @@ pub struct BedrockSignUpdateEvent {
     pub back_text: String,
 }
 
+/// Emote packet submitted by a Bedrock client (`Emote` `0x8A`), optionally mapped
+/// to offhand swap for touch/gamepad ergonomics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockEmoteEvent {
+    pub emote_id: String,
+}
+
+/// Lectern page turn or take-book action submitted by a Bedrock client (`LecternUpdate` `0x7D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BedrockLecternUpdateEvent {
+    pub pos: [i32; 3],
+    pub page: u8,
+    pub page_count: u8,
+    pub drop_book: bool,
+}
+
 static BEDROCK_VIRTUAL_GUI_BLOCKS: std::sync::LazyLock<
     parking_lot::Mutex<rustc_hash::FxHashMap<i32, (u8, Vec<[i32; 3]>)>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rustc_hash::FxHashMap::default()));
@@ -548,4 +583,37 @@ pub fn record_virtual_gui_blocks(player_eid: i32, level_id: u8, positions: Vec<[
 /// so the server can restore the real world blocks on container close or disconnect.
 pub fn take_virtual_gui_blocks(player_eid: i32) -> Option<(u8, Vec<[i32; 3]>)> {
     BEDROCK_VIRTUAL_GUI_BLOCKS.lock().remove(&player_eid)
+}
+
+static BEDROCK_EMITTED_SLOT_IDS: std::sync::LazyLock<
+    parking_lot::Mutex<rustc_hash::FxHashMap<u64, Vec<(u32, u32, i32)>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rustc_hash::FxHashMap::default()));
+
+/// Record `(window_id, slot, stack_network_id)` tuples emitted on the wire by the Bedrock
+/// network task (`InventoryContent` / `InventorySlot`) so the tick-thread `ItemStackRequest`
+/// latency grace ring always observes exact server-pushed ID rotations.
+pub fn push_emitted_slot_ids(conn_id: u64, entries: &[(u32, u32, i32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut guard = BEDROCK_EMITTED_SLOT_IDS.lock();
+    let buf = guard.entry(conn_id).or_default();
+    if buf.len() > 2048 {
+        buf.drain(..buf.len() - 1024);
+    }
+    buf.extend_from_slice(entries);
+}
+
+/// Drain all recorded `(window_id, slot, stack_network_id)` rotations for `conn_id`.
+pub fn drain_emitted_slot_ids(conn_id: u64) -> Vec<(u32, u32, i32)> {
+    BEDROCK_EMITTED_SLOT_IDS
+        .lock()
+        .get_mut(&conn_id)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+/// Clear emitted slot-id tracking when a Bedrock connection terminates.
+pub fn clear_emitted_slot_ids(conn_id: u64) {
+    BEDROCK_EMITTED_SLOT_IDS.lock().remove(&conn_id);
 }

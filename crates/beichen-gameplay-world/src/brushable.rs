@@ -143,13 +143,14 @@ pub fn use_tick(server: &mut beichen_state::ServerState, eid: i32, ticks_remaini
 fn brush_entity(server: &mut beichen_state::ServerState, eid: i32, level: LevelId, pos: BlockPos, face: u8, state: BlockState) {
     let Some(mut be) = server.level(level).world.brushable(pos).cloned() else { return };
     let game_time = server.level(level).world_ticks.game_time();
-    let ctx = match roll_context(server, eid, pos) {
+    let ctx = match roll_context(server, level, eid, pos) {
         Some(ctx) => ctx,
         None => return,
     };
-    // `BrushableBlockEntity.unpackLootTable` rolls the pending table with `LootContext.Builder.create`: an unseeded roll
-    // draws the table's named sequence, else the level random; a seeded roll never reads the stream.
-    let sequence = be.loot_table().filter(|_| be.loot_table_seed() == 0).and_then(mc_loot::named_table_random_sequence);
+    let sequence = be
+        .loot_table()
+        .filter(|_| be.loot_table_seed() == 0)
+        .and_then(|t| ctx.tables.named_random_sequence(t));
     let fallback = RefCell::new(server.take_loot_stream(level, sequence.as_deref()));
     let pending_table = be.loot_table().map(str::to_owned);
     let outcome = be.brush(game_time, face, &mut |table: &str, seed: i64| roll(table, seed, &ctx, &fallback));
@@ -222,14 +223,21 @@ struct RollContext {
     player_pos: [f64; 3],
     luck: f32,
     origin: [f64; 3],
-    /// The server's enchantment registry (vanilla set + pack entries), so `enchant_randomly`
-    /// and the enchantment predicates resolve pack ids in this roll.
+    tables: std::sync::Arc<mc_loot::LootTables>,
     enchantments: std::sync::Arc<mc_rules::enchant::Enchantments>,
-    /// The datapack `item_modifier` registry, so `reference` resolves in this roll.
     modifiers: beichen_state::item_modifier_library::ItemModifierLibrary,
+    predicates: beichen_state::predicate_library::PredicateLibrary,
+    raining: bool,
+    thundering: bool,
+    day_time: i64,
 }
 
-fn roll_context(server: &mut beichen_state::ServerState, eid: i32, pos: BlockPos) -> Option<RollContext> {
+fn roll_context(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    eid: i32,
+    pos: BlockPos,
+) -> Option<RollContext> {
     let (brush, player_pos, luck) = {
         let p = server.players_mut().players.get_mut(&eid)?;
         let hand = p.use_item_hand;
@@ -239,15 +247,25 @@ fn roll_context(server: &mut beichen_state::ServerState, eid: i32, pos: BlockPos
         (brush, [p.pos.x, p.pos.y, p.pos.z], p.attributes.value("luck") as f32)
     };
     let centre = block_center(pos);
+    let tables = server.core().loot_tables.clone();
     let enchantments = server.core().enchantments.clone();
     let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     Some(RollContext {
         brush,
         player_pos,
         luck,
         origin: [centre.x, centre.y, centre.z],
+        tables,
         enchantments,
         modifiers,
+        predicates,
+        raining,
+        thundering,
+        day_time,
     })
 }
 
@@ -271,8 +289,7 @@ impl mc_loot::LootRng for VanillaRng<'_> {
 /// rolled with the `ARCHAEOLOGY` context. Keeps the first stack.
 fn roll(table: &str, seed: i64, ctx: &RollContext, fallback: &RefCell<LootStream>) -> ItemStack {
     let empty = beichen_world::items_nbt::empty_stack();
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return empty };
-    let Some(loot) = tables.get(table) else { return empty };
+    let Some(loot) = ctx.tables.get(table) else { return empty };
     let player = mc_loot::EntityInfo {
         type_name: Some("minecraft:player"),
         pos: Some(ctx.player_pos),
@@ -284,15 +301,30 @@ fn roll(table: &str, seed: i64, ctx: &RollContext, fallback: &RefCell<LootStream
         origin: Some(ctx.origin),
         luck: ctx.luck,
         item_modifiers: Some(&ctx.modifiers),
+        predicates: Some(&ctx.predicates),
+        raining: Some(ctx.raining),
+        thundering: Some(ctx.thundering),
+        day_time: Some(ctx.day_time),
         ..Default::default()
     };
     let drops = if seed != 0 {
-        // `LootContext.Builder.withOptionalRandomSeed` → `RandomSource.create(seed)` (`LootContext`).
         let mut rng = mc_random::RandomSource::create(seed);
-        mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), &ctx.enchantments, &mut VanillaRng(&mut rng))
+        mc_loot::eval_table_with_tables_and_enchantments(
+            loot,
+            &lc,
+            Some(&ctx.tables),
+            &ctx.enchantments,
+            &mut VanillaRng(&mut rng),
+        )
     } else {
         let mut stream = fallback.borrow_mut();
-        mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), &ctx.enchantments, &mut stream.rng())
+        mc_loot::eval_table_with_tables_and_enchantments(
+            loot,
+            &lc,
+            Some(&ctx.tables),
+            &ctx.enchantments,
+            &mut stream.rng(),
+        )
     };
     drops.into_iter().next().unwrap_or(empty)
 }

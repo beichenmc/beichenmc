@@ -61,11 +61,12 @@ pub mod enchant_provider;
 pub use trade::{ExplorationMap, ExplorerMaps, NoOrigin};
 mod xp;
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use mc_data::block::BlockState;
+use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 use mc_protocol::item::ItemStack;
+use rustc_hash::FxHashMap;
 
 pub use eval::{set_component_decoder, ComponentDecoder};
 pub use eval::{
@@ -86,8 +87,12 @@ pub use eval::{
     item_predicate_matches, location_predicate_matches, stack_damage_value, stack_max_damage,
 };
 pub use eval::{block_predicate_matches, mob_effects_match, state_properties_match};
-pub use eval::{apply_item_modifier, EntityComponentSource, EntityRole, EnvironmentAttributeLookup, ItemModifierLookup, ENTITY_SAVE_NBT};
-pub use model::{parse_block_predicate, parse_item_modifier, parse_item_predicate};
+pub use eval::{
+    apply_item_modifier, EntityComponentSource, EntityRole, EnvironmentAttributeLookup,
+    ItemModifierLookup, PredicateLookup, PredicateResolve, ENTITY_SAVE_NBT,
+};
+pub use mc_rules::enchant::Enchantments;
+pub use model::{parse_block_predicate, parse_item_modifier, parse_item_predicate, parse_table_with_providers};
 pub use model::{context_provider_ids, context_provider_json};
 pub use eval::{context_float_value, context_int_value};
 pub use enchant_provider::{
@@ -156,10 +161,13 @@ pub use model::{
     TagCheck, TagEntryData, TypeSpecificPredicate,
 };
 
-/// Vanilla loot tables, keyed by full resource name (`"minecraft:blocks/stone"`,
-/// `"minecraft:entities/zombie"`).
+/// Loot table registry: either the process-wide vanilla set (`base: None`) or
+/// a zero-copy datapack overlay (`base: Some(&'static VANILLA)`) whose
+/// `overrides` map holds only pack-added/overridden tables (`Some(table)`) and
+/// `pack.mcmeta` `filter.block` tombstones (`None`).
 pub struct LootTables {
-    map: HashMap<String, LootTable>,
+    base: Option<&'static LootTables>,
+    overrides: FxHashMap<String, Option<LootTable>>,
 }
 
 pub(crate) mod tables_data {
@@ -339,46 +347,167 @@ pub fn init() -> Result<(), mc_data::DataError> {
 
 static VANILLA: LazyLock<Result<LootTables, ParseError>> = LazyLock::new(|| {
     let tables = tables_data::assets().tables;
-    let mut map = HashMap::with_capacity(tables.len());
+    let mut overrides = FxHashMap::with_capacity_and_hasher(tables.len(), Default::default());
     for (name, json) in tables {
         let v: serde_json::Value = serde_json::from_str(json)
             .map_err(|e| ParseError(format!("{name}: {e}")))?;
-        map.insert((*name).to_string(), parse_table(&v)?);
+        overrides.insert((*name).to_string(), Some(parse_table(&v)?));
     }
-    Ok(LootTables { map })
+    Ok(LootTables { base: None, overrides })
 });
 
+impl Default for LootTables {
+    fn default() -> Self {
+        Self::vanilla_overlay()
+    }
+}
+
 impl LootTables {
-    /// All vanilla `blocks/*` tables (lazy-parsed once, process-wide).
-    /// `Err` only if shipped data is malformed — a build-time check keeps
-    /// that impossible for checked-in vanilla assets.
+    /// All vanilla loot tables (lazy-parsed once, process-wide).
     pub fn vanilla() -> Result<&'static LootTables, &'static ParseError> {
         VANILLA.as_ref().map_err(|e| e)
     }
 
-    /// `ResourceKey<LootTable>` lookup by full name (`minecraft:blocks/stone`).
-    pub fn get(&self, name: &str) -> Option<&LootTable> {
-        self.map.get(name)
+    /// Zero-copy overlay over the vanilla loot tables with no pack overrides.
+    pub fn vanilla_overlay() -> Self {
+        Self {
+            base: Self::vanilla().ok(),
+            overrides: FxHashMap::default(),
+        }
     }
 
-    /// The table vanilla binds to this block state
-    /// (`Block.getLootTable` = `blocks/<block path>`).
+    /// Overlay `overrides` (`Some(table)` to add/replace, `None` to mask a
+    /// vanilla table) on top of the embedded vanilla tables without cloning
+    /// vanilla entries.
+    pub fn with_overlay(overrides: FxHashMap<String, Option<LootTable>>) -> Self {
+        Self {
+            base: Self::vanilla().ok(),
+            overrides,
+        }
+    }
+
+    /// Build a server loot-table overlay from an opened [`PackStack`], loading
+    /// every `data/<ns>/loot_table/**/*.json` (plus pack-defined
+    /// `context_int_provider` / `context_float_provider` documents for number
+    /// provider resolution) and applying `pack.mcmeta` `filter.block` masks
+    /// against the vanilla base.
+    ///
+    /// Malformed pack tables are logged and skipped rather than aborting load.
+    pub fn load_from_stack(stack: &PackStack) -> Self {
+        let base = Self::vanilla().ok();
+        if stack.is_empty() {
+            return Self { base, overrides: FxHashMap::default() };
+        }
+        // Collect pack context number providers so custom loot tables can
+        // reference pack-defined `context_int_provider` / `context_float_provider`.
+        let mut extra_providers: FxHashMap<String, serde_json::Value> = FxHashMap::default();
+        for layer in ["context_int_provider", "context_float_provider"] {
+            let collected = stack.collect_latest_lenient(layer, "json", MAX_ENTRY_BYTES);
+            for (id, bytes) in collected.entries {
+                if let Ok(text) = utf8_strip_bom(bytes) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        extra_providers.insert(id, v);
+                    }
+                }
+            }
+        }
+
+        let collected = stack.collect_latest_lenient("loot_table", "json", MAX_ENTRY_BYTES);
+        let mut keys: Vec<String> = collected.entries.keys().cloned().collect();
+        keys.sort();
+        let mut overrides = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        for id in keys {
+            let Some(bytes) = collected.entries.get(&id) else {
+                continue;
+            };
+            let text = match utf8_strip_bom(bytes.clone()) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("Failed to read loot_table {id}: invalid UTF-8: {e}");
+                    continue;
+                }
+            };
+            let json = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!("Failed to parse loot_table {id}: {e}");
+                    continue;
+                }
+            };
+            match parse_table_with_providers(&json, &extra_providers) {
+                Ok(table) => {
+                    overrides.insert(id, Some(table));
+                }
+                Err(e) => {
+                    tracing::error!("Failed to parse loot_table {id}: {e}");
+                }
+            }
+        }
+
+        // Apply `pack.mcmeta` `filter.block` masks against vanilla tables not
+        // re-provided by a higher-priority pack.
+        if let Some(vanilla) = base {
+            for (vid, _) in vanilla.iter() {
+                if !overrides.contains_key(vid)
+                    && stack.is_vanilla_filtered("loot_table", vid, "json")
+                {
+                    overrides.insert(vid.to_string(), None);
+                }
+            }
+        }
+
+        Self { base, overrides }
+    }
+
+    /// Number of pack overrides (adds, replacements, and filter tombstones).
+    pub fn override_count(&self) -> usize {
+        self.overrides.len()
+    }
+
+    /// `ResourceKey<LootTable>` lookup by full name (`minecraft:blocks/stone`,
+    /// `custom:chests/boss`). Bare paths without `:` default to `minecraft:`.
+    pub fn get(&self, name: &str) -> Option<&LootTable> {
+        if !self.overrides.is_empty() {
+            if let Some(slot) = self.overrides.get(name) {
+                return slot.as_ref();
+            }
+            if !name.contains(':') {
+                let full = format!("minecraft:{name}");
+                if let Some(slot) = self.overrides.get(&full) {
+                    return slot.as_ref();
+                }
+            }
+        }
+        if let Some(base) = self.base {
+            if let Some(t) = base.get(name) {
+                return Some(t);
+            }
+            if !name.contains(':') {
+                return base.get(&format!("minecraft:{name}"));
+            }
+        }
+        None
+    }
+
+    /// The table bound to this block state (`minecraft:blocks/<block path>`).
     pub fn for_block(&self, state: BlockState) -> Option<&LootTable> {
         self.get(&format!("minecraft:blocks/{}", block_path(state)))
     }
 
-    /// The table vanilla binds to this entity type
-    /// (`EntityType.getDefaultLootTable` = `entities/<type path>`; sheep use
-    /// the color subtable via `Sheep.getLootTable`, so callers resolving a
-    /// sheep should prefer `entities/sheep/<color>`).
+    /// The table bound to this entity type (`minecraft:entities/<type path>`).
     pub fn for_entity(&self, entity_type: &str) -> Option<&LootTable> {
         let path = entity_type.rsplit(':').next().unwrap_or(entity_type);
         self.get(&format!("minecraft:entities/{path}"))
     }
 
-    /// The container table `minecraft:chests/<path>` (a full
-    /// `minecraft:chests/simple_dungeon`-style name or the bare path).
+    /// The container table (preserves non-`minecraft:` namespaces; bare paths
+    /// resolve to `minecraft:chests/<path>` unless already starting with `chests/`).
     pub fn for_chest(&self, name: &str) -> Option<&LootTable> {
+        if let Some((ns, _)) = name.split_once(':') {
+            if ns != "minecraft" {
+                return self.get(name);
+            }
+        }
         let path = name.strip_prefix("minecraft:").unwrap_or(name);
         let full = if path.starts_with("chests/") {
             format!("minecraft:{path}")
@@ -388,17 +517,218 @@ impl LootTables {
         self.get(&full)
     }
 
-    /// Number of loaded tables.
+    /// Number of active tables in the merged view.
     pub fn len(&self) -> usize {
-        self.map.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        let own = self.overrides.values().filter(|v| v.is_some()).count();
+        let Some(base) = self.base else {
+            return own;
+        };
+        let inherited = base
+            .overrides
+            .iter()
+            .filter(|(k, v)| v.is_some() && !self.overrides.contains_key(k.as_str()))
+            .count();
+        own + inherited
     }
 
-    /// Iterate `(resource name, table)`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Iterate `(resource name, table)` across the merged view (pack overrides
+    /// plus un-overridden/un-masked vanilla tables).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &LootTable)> {
-        self.map.iter().map(|(k, v)| (k.as_str(), v))
+        let own = self
+            .overrides
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|t| (k.as_str(), t)));
+        let base_iter = self.base.into_iter().flat_map(move |b| {
+            b.overrides.iter().filter_map(move |(k, v)| {
+                if self.overrides.contains_key(k.as_str()) {
+                    None
+                } else {
+                    v.as_ref().map(|t| (k.as_str(), t))
+                }
+            })
+        });
+        own.chain(base_iter)
+    }
+
+    /// All active table ids in the merged view.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(|(id, _)| id)
+    }
+
+    /// Named `random_sequence` declared by a block's loot table.
+    pub fn block_random_sequence(&self, state: BlockState) -> Option<String> {
+        self.for_block(state)?.random_sequence.clone()
+    }
+
+    /// Named `random_sequence` declared by an entity's loot table.
+    pub fn entity_random_sequence(&self, entity_type: &str) -> Option<String> {
+        self.for_entity(entity_type)?.random_sequence.clone()
+    }
+
+    /// Named `random_sequence` declared by an arbitrary named loot table.
+    pub fn named_random_sequence(&self, name: &str) -> Option<String> {
+        self.get(name)?.random_sequence.clone()
+    }
+
+    /// `LootTable.fill` resolving nested `loot_table` references against `self`.
+    pub fn fill_table<R: LootRng>(
+        &self,
+        table: &LootTable,
+        ctx: &LootContext<'_>,
+        rng: &mut R,
+        slots: &mut [ItemStack],
+    ) {
+        let mut stacks = eval_table_with_tables(table, ctx, Some(self), rng);
+        distribute(&mut stacks, rng, slots);
+    }
+
+    /// [`Self::fill_table`] with a per-server enchantment registry.
+    pub fn fill_table_with_enchantments<R: LootRng>(
+        &self,
+        table: &LootTable,
+        ctx: &LootContext<'_>,
+        enchantments: &mc_rules::enchant::Enchantments,
+        rng: &mut R,
+        slots: &mut [ItemStack],
+    ) {
+        let mut stacks =
+            eval_table_with_tables_and_enchantments(table, ctx, Some(self), enchantments, rng);
+        distribute(&mut stacks, rng, slots);
+    }
+
+    /// Evaluate a block's loot table against `self` with optional harvest gate,
+    /// block-entity components, dynamic drops, and server registries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_drops_full<R: LootRng>(
+        &self,
+        state: BlockState,
+        tool: Option<&ItemStack>,
+        explosion_radius: Option<f32>,
+        this_entity: Option<&EntityInfo<'_>>,
+        components: Option<&dyn Fn(&str) -> Option<mc_protocol::item::DataComponent>>,
+        dynamic_drop: Option<&dyn Fn(&str, &mut Vec<ItemStack>)>,
+        enchantments: Option<&mc_rules::enchant::Enchantments>,
+        item_modifiers: Option<&dyn ItemModifierLookup>,
+        predicates: Option<&dyn PredicateLookup>,
+        raining: Option<bool>,
+        thundering: Option<bool>,
+        day_time: Option<i64>,
+        rng: &mut R,
+        keep_empty: bool,
+        harvest_gate: bool,
+    ) -> Vec<ItemStack> {
+        if harvest_gate
+            && explosion_radius.is_none()
+            && tool.is_some()
+            && !has_correct_tool_for_drops(state, tool)
+        {
+            return Vec::new();
+        }
+        let Some(table) = self.for_block(state) else {
+            return Vec::new();
+        };
+        let ctx = LootContext {
+            block_state: Some(state),
+            tool: match tool {
+                Some(t) => Some(t),
+                None => Some(&EMPTY_STACK),
+            },
+            this_entity,
+            explosion_radius,
+            block_entity_components: components,
+            dynamic_drop,
+            item_modifiers,
+            predicates,
+            raining,
+            thundering,
+            day_time,
+            ..Default::default()
+        };
+        let mut eval = Eval::new(&ctx, Some(self), rng);
+        if let Some(ench) = enchantments {
+            eval = eval.with_enchantments(ench);
+        }
+        if keep_empty {
+            eval = eval.with_keep_empty();
+        }
+        eval.eval(table)
+    }
+
+    /// Evaluate an entity's default loot table against `self`.
+    pub fn entity_drops<R: LootRng>(
+        &self,
+        entity_type: &str,
+        ctx: &LootContext<'_>,
+        rng: &mut R,
+    ) -> Vec<ItemStack> {
+        let Some(table) = self.for_entity(entity_type) else {
+            return Vec::new();
+        };
+        eval_table_with_tables(table, ctx, Some(self), rng)
+    }
+
+    /// Evaluate an arbitrary named loot table against `self`.
+    pub fn named_table_drops<R: LootRng>(
+        &self,
+        name: &str,
+        ctx: &LootContext<'_>,
+        rng: &mut R,
+    ) -> Vec<ItemStack> {
+        let Some(table) = self.get(name) else {
+            return Vec::new();
+        };
+        eval_table_with_tables(table, ctx, Some(self), rng)
+    }
+
+    /// Evaluate an arbitrary named loot table against `self` with a per-server
+    /// enchantment registry.
+    pub fn named_table_drops_with_enchantments<R: LootRng>(
+        &self,
+        name: &str,
+        ctx: &LootContext<'_>,
+        enchantments: &mc_rules::enchant::Enchantments,
+        rng: &mut R,
+    ) -> Vec<ItemStack> {
+        let Some(table) = self.get(name) else {
+            return Vec::new();
+        };
+        eval_table_with_tables_and_enchantments(table, ctx, Some(self), enchantments, rng)
+    }
+
+    /// Evaluate an arbitrary named loot table against `self`, keeping empty
+    /// count-0 stacks for scatter-draw parity.
+    pub fn named_table_drops_keep_empty<R: LootRng>(
+        &self,
+        name: &str,
+        ctx: &LootContext<'_>,
+        rng: &mut R,
+    ) -> Vec<ItemStack> {
+        let Some(table) = self.get(name) else {
+            return Vec::new();
+        };
+        eval_table_with_tables_keep_empty(table, ctx, Some(self), rng)
+    }
+
+    /// Same as [`Self::named_table_drops_keep_empty`] with a per-server
+    /// enchantment registry.
+    pub fn named_table_drops_keep_empty_with_enchantments<R: LootRng>(
+        &self,
+        name: &str,
+        ctx: &LootContext<'_>,
+        enchantments: &mc_rules::enchant::Enchantments,
+        rng: &mut R,
+    ) -> Vec<ItemStack> {
+        let Some(table) = self.get(name) else {
+            return Vec::new();
+        };
+        Eval::new(ctx, Some(self), rng)
+            .with_enchantments(enchantments)
+            .with_keep_empty()
+            .eval(table)
     }
 }
 

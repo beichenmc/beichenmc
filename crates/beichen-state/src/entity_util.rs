@@ -1090,19 +1090,20 @@ pub fn chunk_noise_biome(chunk: &mc_world::Chunk, qx: i32, qy: i32, qz: i32) -> 
         .and_then(|i| chunk.sections.get(i))
         .and_then(|s| s.as_ref())
     {
-        Some(section) => section
-            .biomes
-            .get((qx & 3) as usize, (qy & 3) as usize, (qz & 3) as usize),
+        Some(section) => section.biomes.get(
+            ((qx & 3) * 4) as usize,
+            ((qy & 3) * 4) as usize,
+            ((qz & 3) * 4) as usize,
+        ),
         None => mc_data::synced::biome_id("minecraft:plains").expect("plains biome"),
     }
 }
 
 /// Stored chunk biome at `pos` (plains when unloaded).
 pub fn biome_at_world(world: &World, pos: BlockPos) -> u16 {
-    match world.chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
-        Some(lc) => chunk_noise_biome(&lc.chunk, pos.x >> 2, pos.y >> 2, pos.z >> 2),
-        None => mc_data::synced::biome_id("minecraft:plains").expect("plains biome"),
-    }
+    world
+        .biome_at(pos)
+        .unwrap_or_else(|| mc_data::synced::biome_id("minecraft:plains").expect("plains biome"))
 }
 
 /// `Holder.is(tag)` against `minecraft:worldgen/biome` tags at `pos`.

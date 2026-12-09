@@ -20,6 +20,12 @@ pub struct TcpTelemetry {
     pub last_ack_age_us: Option<u64>,
 }
 
+const BEDROCK_CHECKPOINT_CAP: usize = 44;
+/// Spacing between rolling-surplus checkpoints (50 ticks = 2.5 s -> 44 slots cover ~2,200 ticks).
+const BEDROCK_CHECKPOINT_INTERVAL_US: u64 = 2_500_000;
+/// Single silence longer than 5 s resets the rolling surplus baseline (prevents app-background lag banking).
+const BEDROCK_PAUSE_RESET_US: u64 = 5_000_000;
+
 /// Per-player network/packet timing state.
 #[derive(Clone, Debug)]
 pub struct TimingVerifier {
@@ -36,6 +42,14 @@ pub struct TimingVerifier {
     spoof_len: usize,
     /// Best current authoritative RTT estimate in microseconds.
     pub authoritative_rtt_us: u64,
+    /// Bedrock `PlayerAuthInput` per-session token bucket & rolling surplus state.
+    bedrock_initialized: bool,
+    bedrock_tokens: f64,
+    bedrock_cum_packets: u64,
+    bedrock_checkpoints: [(u64, u64); BEDROCK_CHECKPOINT_CAP],
+    bedrock_cp_head: usize,
+    bedrock_cp_len: usize,
+    bedrock_last_surplus_flag_us: u64,
 }
 
 impl Default for TimingVerifier {
@@ -56,7 +70,24 @@ impl TimingVerifier {
             spoof_head: 0,
             spoof_len: 0,
             authoritative_rtt_us: 50_000,
+            bedrock_initialized: false,
+            bedrock_tokens: 6.0,
+            bedrock_cum_packets: 0,
+            bedrock_checkpoints: [(0, 0); BEDROCK_CHECKPOINT_CAP],
+            bedrock_cp_head: 0,
+            bedrock_cp_len: 0,
+            bedrock_last_surplus_flag_us: 0,
         }
+    }
+
+    /// Reset Bedrock token-bucket and rolling-surplus window state.
+    pub fn reset_bedrock_timing(&mut self) {
+        self.bedrock_initialized = false;
+        self.bedrock_tokens = 6.0;
+        self.bedrock_cum_packets = 0;
+        self.bedrock_cp_head = 0;
+        self.bedrock_cp_len = 0;
+        self.bedrock_last_surplus_flag_us = 0;
     }
 
     /// Feed a client movement/tick packet monotonic arrival timestamp (`ts_us` in microseconds).
@@ -66,6 +97,9 @@ impl TimingVerifier {
         tcp: Option<TcpTelemetry>,
         cfg: &TimingConfig,
     ) -> Findings {
+        if cfg.is_bedrock {
+            return self.record_bedrock_packet(ts_us, cfg);
+        }
         let mut out = Findings::new();
 
         let retrans_increased = match (self.last_retrans, tcp) {
@@ -141,6 +175,127 @@ impl TimingVerifier {
             });
             // Bleed half the excess so ongoing Timer keeps flagging while transient jitter settles.
             self.balance_us = cfg.timer_threshold_us / 2;
+        }
+
+        out
+    }
+
+    /// Bedrock `PlayerAuthInput` cadence detector:
+    /// 1. Per-session token bucket (`24.0` pkt/s refill, `6.0` burst capacity) absorbing mobile
+    ///    off-tick jitter and <=6-packet post-stall bursts while catching floods.
+    /// 2. Rolling 500-to-2,000-tick cumulative surplus detector comparing packet count against
+    ///    wall-clock ticks (`elapsed_ms / 50.0`), catching sustained Timer (>1.05x) with zero
+    ///    false positives under 100 ms mobile Wi-Fi/5G jitter.
+    fn record_bedrock_packet(&mut self, ts_us: u64, cfg: &TimingConfig) -> Findings {
+        let mut out = Findings::new();
+        let bcfg = &cfg.bedrock;
+
+        if !self.bedrock_initialized {
+            self.bedrock_initialized = true;
+            self.last_packet_us = Some(ts_us);
+            self.bedrock_tokens = bcfg.token_burst_capacity;
+            self.bedrock_cum_packets = 0;
+            self.bedrock_checkpoints[0] = (ts_us, 0);
+            self.bedrock_cp_head = 1;
+            self.bedrock_cp_len = 1;
+            self.bedrock_last_surplus_flag_us = 0;
+            return out;
+        }
+
+        let prev = self.last_packet_us.unwrap_or(ts_us);
+        self.last_packet_us = Some(ts_us);
+        let dt_us = ts_us.saturating_sub(prev);
+
+        // Long mobile pause / app backgrounding: rebase rolling window cleanly so AFK silence
+        // cannot bank lag credit for a later Timer burst.
+        if dt_us > BEDROCK_PAUSE_RESET_US {
+            self.bedrock_tokens = bcfg.token_burst_capacity;
+            self.bedrock_cum_packets = 0;
+            self.bedrock_checkpoints[0] = (ts_us, 0);
+            self.bedrock_cp_head = 1;
+            self.bedrock_cp_len = 1;
+            self.bedrock_last_surplus_flag_us = 0;
+            return out;
+        }
+
+        // 1. Per-session token bucket (24.0 pkt/s refill, 6.0 burst capacity).
+        let dt_sec = dt_us as f64 / 1_000_000.0;
+        self.bedrock_tokens =
+            (self.bedrock_tokens + dt_sec * bcfg.token_refill_per_sec).min(bcfg.token_burst_capacity);
+        self.bedrock_tokens -= 1.0;
+
+        let mut bucket_flagged = false;
+        // Allow up to 1.0 packet of transient debt past an exhausted 6-packet stall burst so
+        // a single early-jittered packet right after a 6-packet mobile flush never false-flags,
+        // while sustained >24 pkt/s rates and 8+ packet single-tick floods flag immediately.
+        if self.bedrock_tokens < -1.0 {
+            let deficit = -self.bedrock_tokens;
+            let inst_rate = if dt_sec > 1.0e-6 {
+                1.0 / dt_sec
+            } else {
+                bcfg.token_refill_per_sec * 4.0
+            };
+            out.push(Finding {
+                check: CheckKind::Timer,
+                severity: (1.5 + deficit).clamp(1.5, 10.0),
+                expected: bcfg.token_refill_per_sec,
+                actual: inst_rate,
+                note: "Bedrock PlayerAuthInput packet burst exceeded token bucket",
+            });
+            self.bedrock_tokens = 0.0;
+            bucket_flagged = true;
+        }
+
+        // 2. Rolling 500-to-2,000-tick cumulative surplus detector.
+        self.bedrock_cum_packets = self.bedrock_cum_packets.saturating_add(1);
+        let last_idx = (self.bedrock_cp_head + BEDROCK_CHECKPOINT_CAP - 1) % BEDROCK_CHECKPOINT_CAP;
+        let last_cp_ts = self.bedrock_checkpoints[last_idx].0;
+        if ts_us.saturating_sub(last_cp_ts) >= BEDROCK_CHECKPOINT_INTERVAL_US {
+            self.bedrock_checkpoints[self.bedrock_cp_head] = (ts_us, self.bedrock_cum_packets);
+            self.bedrock_cp_head = (self.bedrock_cp_head + 1) % BEDROCK_CHECKPOINT_CAP;
+            if self.bedrock_cp_len < BEDROCK_CHECKPOINT_CAP {
+                self.bedrock_cp_len += 1;
+            }
+        }
+
+        if !bucket_flagged {
+            let tick_us = cfg.tick_us.max(1) as f64;
+            let min_ticks = bcfg.surplus_min_ticks as f64;
+            let max_ticks = bcfg.surplus_max_ticks as f64 + 100.0;
+            let mut worst_ratio = 0.0_f64;
+
+            for i in 0..self.bedrock_cp_len {
+                let (cp_ts, cp_pkts) = self.bedrock_checkpoints[i];
+                let elapsed_us = ts_us.saturating_sub(cp_ts);
+                let elapsed_ticks = elapsed_us as f64 / tick_us;
+                if elapsed_ticks < min_ticks || elapsed_ticks > max_ticks {
+                    continue;
+                }
+                let pkts = self.bedrock_cum_packets.saturating_sub(cp_pkts) as f64;
+                let allowed =
+                    elapsed_ticks * bcfg.surplus_max_ratio + bcfg.surplus_burst_margin_packets;
+                if pkts > allowed {
+                    let ratio = pkts / elapsed_ticks;
+                    if ratio > worst_ratio {
+                        worst_ratio = ratio;
+                    }
+                }
+            }
+
+            if worst_ratio > 0.0
+                && (self.bedrock_last_surplus_flag_us == 0
+                    || ts_us.saturating_sub(self.bedrock_last_surplus_flag_us) >= 1_000_000)
+            {
+                self.bedrock_last_surplus_flag_us = ts_us;
+                out.push(Finding {
+                    check: CheckKind::Timer,
+                    severity: (1.5 + (worst_ratio - bcfg.surplus_max_ratio) * 30.0)
+                        .clamp(1.5, 10.0),
+                    expected: bcfg.surplus_max_ratio,
+                    actual: worst_ratio,
+                    note: "Bedrock PlayerAuthInput sustained tick-rate surplus (timer)",
+                });
+            }
         }
 
         out
@@ -284,5 +439,95 @@ mod tests {
             }
         }
         assert!(caught_ps, "PingSpoof +250ms not detected");
+    }
+
+    #[test]
+    fn bedrock_mobile_jitter_and_six_packet_stall_burst_zero_false_positives() {
+        let mut cfg = TimingConfig::default();
+        cfg.is_bedrock = true;
+        let mut tv = TimingVerifier::new();
+
+        // Simulate 2,000 ticks (100 s) of realistic mobile Wi-Fi/5G +/- 100 ms jitter plus
+        // periodic 260 ms stalls followed by a 6-packet single-tick burst.
+        let base_ts = 10_000_000_u64;
+        let mut t_wall = base_ts;
+        // First packet initializes the session at t = 0.
+        assert!(tv.record_packet(t_wall, None, &cfg).is_empty());
+
+        let mut tick = 1u64;
+        while tick <= 2_000 {
+            if tick % 120 == 0 && tick + 5 <= 2_000 {
+                // 260 ms mobile stall, then 6 packets flush in the same 3 ms window (1 tick).
+                let burst_ts = (base_ts + (tick + 5) * 50_000).max(t_wall + 260_000);
+                for k in 0..6u64 {
+                    let arrival = burst_ts + k * 500; // 0.5 ms apart
+                    t_wall = arrival;
+                    let f = tv.record_packet(arrival, None, &cfg);
+                    assert!(
+                        f.is_empty(),
+                        "Bedrock 6-packet post-stall burst false-flagged at tick {}: {f:?}",
+                        tick + k
+                    );
+                }
+                tick += 6;
+                continue;
+            }
+            // Realistic mobile Wi-Fi/5G 100 ms queueing jitter (0..100 ms one-sided delay around
+            // the 50 ms tick clock, monotonically clamped on the wire).
+            let ideal_ts = base_ts + tick * 50_000;
+            let jitter_ms = (tick.wrapping_mul(2654435761) >> 16) % 101;
+            let arrival = (ideal_ts + jitter_ms * 1_000).max(t_wall + 1_000);
+            t_wall = arrival;
+            let f = tv.record_packet(arrival, None, &cfg);
+            assert!(
+                f.is_empty(),
+                "Bedrock 100ms mobile jitter false-flagged at tick {tick}: {f:?}"
+            );
+            tick += 1;
+        }
+    }
+
+    #[test]
+    fn bedrock_timing_catches_sustained_1_15x_timer_1_08x_timer_and_packet_flood() {
+        let mut cfg = TimingConfig::default();
+        cfg.is_bedrock = true;
+
+        // 1. Sustained 1.15x Timer over 600 ticks (dt = 43_478 us; stays under 24 pkt/s bucket
+        // so it specifically exercises the rolling 500-to-2,000-tick surplus detector!).
+        let mut tv115 = TimingVerifier::new();
+        let mut ts = 1_000_000_u64;
+        let mut caught_115 = false;
+        for _ in 0..600 {
+            ts += 43_478;
+            if tv115.record_packet(ts, None, &cfg).contains(CheckKind::Timer) {
+                caught_115 = true;
+            }
+        }
+        assert!(caught_115, "Bedrock sustained 1.15x Timer over 600 ticks not detected");
+
+        // 2. Subtle sustained 1.08x Timer over 700 ticks (dt = 46_296 us).
+        let mut tv108 = TimingVerifier::new();
+        let mut ts = 1_000_000_u64;
+        let mut caught_108 = false;
+        for _ in 0..700 {
+            ts += 46_296;
+            if tv108.record_packet(ts, None, &cfg).contains(CheckKind::Timer) {
+                caught_108 = true;
+            }
+        }
+        assert!(caught_108, "Bedrock subtle 1.08x Timer over 700 ticks not detected");
+
+        // 3. Extreme single-tick burst flood (10 packets in 5 ms) trips token bucket.
+        let mut tv_flood = TimingVerifier::new();
+        let mut ts = 1_000_000_u64;
+        tv_flood.record_packet(ts, None, &cfg);
+        let mut caught_flood = false;
+        for _ in 0..10 {
+            ts += 500;
+            if tv_flood.record_packet(ts, None, &cfg).contains(CheckKind::Timer) {
+                caught_flood = true;
+            }
+        }
+        assert!(caught_flood, "Bedrock 10-packet single-tick flood not detected");
     }
 }

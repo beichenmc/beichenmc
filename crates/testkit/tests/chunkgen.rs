@@ -624,19 +624,27 @@ fn live_generated_spawn_chunks_match_direct_generation() {
                 }
             }
         }
-        // Biomes (quart resolution).
+        // Biomes (expanded from quart noise to 16×16×16 in MC 26.4).
         for i in 0..mc_world::SECTIONS {
             let section = proto.sections.biome_section(i);
             let live_section = live.sections[i].as_ref();
             for qy in 0..4usize {
                 for qz in 0..4usize {
                     for qx in 0..4usize {
-                        let got = live_section.map(|s| s.biomes.get(qx, qy, qz)).unwrap_or(0);
                         let exp = section[((qy << 2) | qz) << 2 | qx];
-                        assert_eq!(
-                            got, exp,
-                            "{pos:?} section {i} quart ({qx},{qy},{qz}) biome differs"
-                        );
+                        for dy in 0..4usize {
+                            for dz in 0..4usize {
+                                for dx in 0..4usize {
+                                    let got = live_section
+                                        .map(|s| s.biomes.get(qx * 4 + dx, qy * 4 + dy, qz * 4 + dz))
+                                        .unwrap_or(0);
+                                    assert_eq!(
+                                        got, exp,
+                                        "{pos:?} section {i} quart ({qx},{qy},{qz}) offset ({dx},{dy},{dz}) biome differs"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -3232,15 +3232,13 @@ fn player_within<H: SpawnHost + ?Sized>(
 // Biome access
 // ---------------------------------------------------------------------------
 
-/// `Level.getBiome(pos)` — the chunk's stored biome. Vanilla reads the
-/// 3x3x3-zoomed `BiomeManager` biome here; the zoom is not ported yet, which
-/// only matters within ~4 blocks of a biome border.
+/// `Level.getBiome(pos)` — the chunk's stored biome (MC 26.4 block-resolution storage).
 fn biome_at<H: SpawnHost + ?Sized>(server: &H, level_id: LevelId, pos: BlockPos) -> u16 {
-    let level = server.host_level(level_id);
-    match level.world.chunk(chunk_of(pos)) {
-        Some(lc) => chunk_noise_biome(&lc.chunk, pos.x >> 2, pos.y >> 2, pos.z >> 2),
-        None => plains_biome(),
-    }
+    server
+        .host_level(level_id)
+        .world
+        .biome_at(pos)
+        .unwrap_or_else(plains_biome)
 }
 
 /// `Level.getBiome(pos)` as its registry name, for the biome-keyed villager
@@ -3249,8 +3247,8 @@ pub fn biome_name_at(server: &beichen_state::ServerState, level_id: LevelId, pos
     mc_world::biome_name(biome_at(server, level_id, pos)).unwrap_or("minecraft:plains")
 }
 
-/// `ChunkAccess.getNoiseBiome(quartX, quartY, quartZ)`
-/// (`ChunkAccess`): the section's 4×4×4 biome palette, plains
+/// `ChunkAccess.getNoiseBiome(quartX, quartY, quartZ)`: samples the section's
+/// 16×16×16 biome palette at the quart's origin block, falling back to plains
 /// when the section is absent.
 pub fn chunk_noise_biome(chunk: &mc_world::Chunk, qx: i32, qy: i32, qz: i32) -> u16 {
     let section_y = qy << 2;
@@ -3258,9 +3256,11 @@ pub fn chunk_noise_biome(chunk: &mc_world::Chunk, qx: i32, qy: i32, qz: i32) -> 
         .and_then(|i| chunk.sections.get(i))
         .and_then(|s| s.as_ref())
     {
-        Some(section) => section
-            .biomes
-            .get((qx & 3) as usize, (qy & 3) as usize, (qz & 3) as usize),
+        Some(section) => section.biomes.get(
+            ((qx & 3) * 4) as usize,
+            ((qy & 3) * 4) as usize,
+            ((qz & 3) * 4) as usize,
+        ),
         None => plains_biome(),
     }
 }

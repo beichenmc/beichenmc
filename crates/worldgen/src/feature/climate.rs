@@ -159,8 +159,12 @@ pub fn should_freeze_with(
     if !level.is_outside_build_height(pos.y) {
         let state = level.get_block_state(pos);
         let fluid = crate::feature::blocks::fluid_state_of(state);
-        // `fluidState.is(Fluids.WATER) && blockState.getBlock() instanceof LiquidBlock`
-        if fluid.is_water() && crate::feature::blocks::is_liquid_block(state) {
+        // `fluidState.is(Fluids.WATER) && fluidState.isSource() && blockState.getBlock() instanceof LiquidBlock`
+        // (26.4 merged `flowing_water` into `water`, so source check is required).
+        if fluid.is_water()
+            && state.physics().fluid_source
+            && crate::feature::blocks::is_liquid_block(state)
+        {
             if !check_neighbors {
                 return true;
             }

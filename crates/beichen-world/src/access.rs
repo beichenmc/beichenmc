@@ -378,6 +378,37 @@ pub trait LevelAccess {
         true
     }
 
+    /// Active server loot-table registry (vanilla base + datapack overrides).
+    /// `None` on minimal mock hosts, which fall back to `mc_loot::LootTables::vanilla()`.
+    fn loot_tables(&self) -> Option<&mc_loot::LootTables> {
+        None
+    }
+
+    /// Active server enchantment registry for block loot rolls.
+    fn loot_enchantments(&self) -> Option<&mc_loot::Enchantments> {
+        None
+    }
+
+    /// Active datapack item-modifier registry for block loot rolls.
+    fn loot_item_modifiers(&self) -> Option<&dyn mc_loot::ItemModifierLookup> {
+        None
+    }
+
+    /// Active datapack predicate registry for block loot rolls.
+    fn loot_predicates(&self) -> Option<&dyn mc_loot::PredicateLookup> {
+        None
+    }
+
+    /// Current level weather `(raining, thundering)` for `weather_check` loot conditions.
+    fn loot_weather(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    /// Current level day time in ticks for `time_check` loot conditions.
+    fn loot_day_time(&self) -> Option<i64> {
+        None
+    }
+
     /// `LootGenerateEvent` seam for block drops
     /// (`LootModifierListener.onBlockDropItem` synthetic bridge): fired from
     /// `update::drop_block_resources` after the loot table ran and before

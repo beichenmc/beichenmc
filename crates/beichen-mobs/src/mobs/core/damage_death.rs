@@ -1347,35 +1347,37 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
             _ => None,
         }
     };
+    let loot_tables = server.core().loot_tables.clone();
+    let predicates = server.core().predicates.clone();
+    let enchantments = server.core().enchantments.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let loot_level = server.entity_level(eid);
+    let day_time = server.level(loot_level).world.level_dat.time_of_day;
+    let victim_holder = server.entity_of(eid).map(|e| e.uuid.to_string());
+    let killer_holder = killer.and_then(|k| {
+        server
+            .players()
+            .players
+            .get(&k)
+            .map(|p| p.identity.name.clone())
+            .or_else(|| server.entity_of(k).map(|e| e.uuid.to_string()))
+    });
     let loot_ctx = LootContext {
-        interacting_entity: None,
         item_modifiers: Some(&item_modifiers),
-        environment: None,
+        predicates: Some(&predicates),
         bundle_set_contents: Some(&beichen_gameplay_world::containers::loot_bundle_set_contents),
         entity_components: Some(&loot_parts),
-        block_state: None,
-        tool: None,
         this_entity: Some(&victim_info),
-        target_entity: None,
         attacker: attacker_info,
         direct_attacker: direct_info.as_ref().or(attacker_info),
         attacking_player: killer_info.as_ref(),
         damage_source: Some(&damage_info),
         origin: Some([pos.x, pos.y, pos.z]),
-        explosion_radius: None,
-        block_entity_components: None,
-        dynamic_drop: None,
-        block_at: None,
-        block_at_pos: None,
-        biome_at: None,
-        structures_at: None,
-        dimension: None,
-        exploration_map: None,
-        luck: 0.0,
-        // `LootContextParamSets.ENTITY` does not list `ADDITIONAL_COST_COMPONENT_ALLOWED`.
-        additional_cost_component_allowed: false,
-        enchantment_level: 0,
-        keep_inventory: false,
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
+        ..Default::default()
     };
     // `shouldDropLoot`: `LivingEntity` drops no loot for a baby (`LivingEntity`: `!isBaby() && MOB_DROPS`), but
     // `Monster` overrides it to the gamerule alone (`Monster`), so a baby zombie still drops.
@@ -1384,12 +1386,6 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
     // The roll is held until the death event below, so a guest sees and edits the pre-scatter list.
     let mut loot_drops: Vec<ItemStack> = Vec::new();
     if should_drop_loot {
-        // `LivingEntity.dropFromLootTable` (`LivingEntity`): the table is `Mob.getLootTable()`, the
-        // `DeathLootTable` override when the mob has one (`Mob`), else `entities/<type>`
-        // (`Entity`). The roll takes `getLootTableSeed()` (`Mob`): a non-zero
-        // `DeathLootTableSeed` seeds it, zero draws the table's sequence. A sheep has no `getLootTable` override in
-        // 26.3 (`Sheep`), so its own `entities/sheep` table dispatches the colour and shearing subtables through
-        // the `minecraft:sheep/color` component (`sheep.json`).
         let (override_table, death_seed) = match server.entity_of(eid).map(|e| &e.data) {
             Some(EntData::Mob(mob)) => (mob.death_loot_table.clone(), mob.death_loot_table_seed),
             _ => (None, 0),
@@ -1398,14 +1394,76 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
             format!("minecraft:entities/{}", type_name.rsplit(':').next().unwrap_or(type_name))
         });
         let mut drops = if death_seed != 0 {
+            let scoreboard = &server.players().scoreboard;
+            let score_fn = |target: mc_loot::EntityTarget, obj: &str| {
+                let holder = match target {
+                    mc_loot::EntityTarget::This => victim_holder.as_deref(),
+                    mc_loot::EntityTarget::Attacker
+                    | mc_loot::EntityTarget::DirectAttacker
+                    | mc_loot::EntityTarget::AttackingPlayer => killer_holder.as_deref(),
+                    _ => None,
+                };
+                holder.and_then(|h| scoreboard.score(h, obj)).map(|s| s.value)
+            };
+            let roll_ctx = LootContext {
+                item_modifiers: Some(&item_modifiers),
+                predicates: Some(&predicates),
+                bundle_set_contents: Some(&beichen_gameplay_world::containers::loot_bundle_set_contents),
+                entity_components: Some(&loot_parts),
+                this_entity: Some(&victim_info),
+                attacker: attacker_info,
+                direct_attacker: direct_info.as_ref().or(attacker_info),
+                attacking_player: killer_info.as_ref(),
+                damage_source: Some(&damage_info),
+                origin: Some([pos.x, pos.y, pos.z]),
+                raining: Some(raining),
+                thundering: Some(thundering),
+                day_time: Some(day_time),
+                entity_score: Some(&score_fn),
+                ..Default::default()
+            };
             let mut seeded = mc_random::RandomSource::create(death_seed);
             let mut rng = beichen_gameplay_world::brushable::VanillaRng(&mut seeded);
-            mc_loot::named_table_drops(&roll_table, &loot_ctx, &mut rng)
+            loot_tables.named_table_drops_with_enchantments(&roll_table, &roll_ctx, &enchantments, &mut rng)
         } else {
-            let sequence = mc_loot::named_table_random_sequence(&roll_table);
-            let loot_level = server.entity_level(eid);
+            let sequence = loot_tables.named_random_sequence(&roll_table);
             let mut stream = server.take_loot_stream(loot_level, sequence.as_deref());
-            let drops = mc_loot::named_table_drops(&roll_table, &loot_ctx, &mut stream.rng());
+            let drops = {
+                let scoreboard = &server.players().scoreboard;
+                let score_fn = |target: mc_loot::EntityTarget, obj: &str| {
+                    let holder = match target {
+                        mc_loot::EntityTarget::This => victim_holder.as_deref(),
+                        mc_loot::EntityTarget::Attacker
+                        | mc_loot::EntityTarget::DirectAttacker
+                        | mc_loot::EntityTarget::AttackingPlayer => killer_holder.as_deref(),
+                        _ => None,
+                    };
+                    holder.and_then(|h| scoreboard.score(h, obj)).map(|s| s.value)
+                };
+                let roll_ctx = LootContext {
+                    item_modifiers: Some(&item_modifiers),
+                    predicates: Some(&predicates),
+                    bundle_set_contents: Some(&beichen_gameplay_world::containers::loot_bundle_set_contents),
+                    entity_components: Some(&loot_parts),
+                    this_entity: Some(&victim_info),
+                    attacker: attacker_info,
+                    direct_attacker: direct_info.as_ref().or(attacker_info),
+                    attacking_player: killer_info.as_ref(),
+                    damage_source: Some(&damage_info),
+                    origin: Some([pos.x, pos.y, pos.z]),
+                    raining: Some(raining),
+                    thundering: Some(thundering),
+                    day_time: Some(day_time),
+                    entity_score: Some(&score_fn),
+                    ..Default::default()
+                };
+                loot_tables.named_table_drops_with_enchantments(
+                    &roll_table,
+                    &roll_ctx,
+                    &enchantments,
+                    &mut stream.rng(),
+                )
+            };
             server.put_loot_stream(loot_level, stream);
             drops
         };

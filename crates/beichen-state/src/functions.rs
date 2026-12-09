@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 use mc_nbt::{Compound, Tag};
 use mc_protocol::Identifier;
 
@@ -340,29 +341,31 @@ impl FunctionLibrary {
         ids
     }
 
-    /// `ServerFunctionLibrary.reload`: walk `packs` in order
-    /// (later packs win per function id, `listMatchingResources`), parse every
-    /// `.mcfunction`, then resolve the function tags.
+    /// Walk `packs` (directories or `.zip` archives) in order (later packs win
+    /// per function id), parse every `.mcfunction`, then resolve function tags.
     pub fn load_with_validator(packs: &[PathBuf], valid: impl Fn(&str) -> bool) -> Self {
-        let mut files: HashMap<Identifier, PathBuf> = HashMap::new();
-        let mut tag_files: HashMap<Identifier, Vec<PathBuf>> = HashMap::new();
-        for pack in packs {
-            let data = pack.join("data");
-            let Ok(namespaces) = std::fs::read_dir(&data) else { continue };
-            let mut ns_dirs: Vec<PathBuf> = namespaces.flatten().map(|e| e.path()).collect();
-            ns_dirs.sort();
-            for ns_path in ns_dirs {
-                if std::fs::symlink_metadata(&ns_path)
-                    .map(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
-                    .unwrap_or(true)
-                {
-                    continue;
-                }
-                let Some(ns) = ns_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                collect_files(&ns_path.join("function"), "mcfunction", &ns, &mut files);
-                collect_tag_files(&ns_path.join("tags").join("function"), &ns, &mut tag_files);
+        let stack = PackStack::open_lenient(packs);
+        Self::load_from_stack(&stack, valid)
+    }
+
+    /// Load functions and function tags from an already-opened [`PackStack`]
+    /// (supporting directories, `.zip` archives, overlays, and `filter.block`).
+    pub fn load_from_stack(stack: &PackStack, valid: impl Fn(&str) -> bool) -> Self {
+        const MAX_FUNCTION_BYTES: u64 = 4 * 1024 * 1024;
+        let collected = stack.collect_latest_lenient("function", "mcfunction", MAX_FUNCTION_BYTES);
+        let mut files: HashMap<Identifier, Vec<u8>> = HashMap::with_capacity(collected.entries.len());
+        for (raw_id, bytes) in collected.entries {
+            if let Ok(id) = raw_id.parse::<Identifier>() {
+                files.insert(id, bytes);
+            }
+        }
+
+        let collected_tags = stack.collect_layered_lenient("tags/function", "json", MAX_ENTRY_BYTES);
+        let mut tag_files: HashMap<Identifier, Vec<Vec<u8>>> =
+            HashMap::with_capacity(collected_tags.len());
+        for (raw_id, docs) in collected_tags {
+            if let Ok(id) = raw_id.parse::<Identifier>() {
+                tag_files.insert(id, docs);
             }
         }
 
@@ -371,19 +374,11 @@ impl FunctionLibrary {
         let mut functions = Vec::with_capacity(ids.len());
         let mut index = HashMap::with_capacity(ids.len());
         for id in ids {
-            let Some(path) = files.remove(&id) else { continue };
-            const MAX_FUNCTION_BYTES: u64 = 4 * 1024 * 1024;
-            if std::fs::symlink_metadata(&path)
-                .map(|m| m.file_type().is_symlink() || m.len() > MAX_FUNCTION_BYTES)
-                .unwrap_or(true)
-            {
-                tracing::warn!("Skipping symlink or oversized function {id} at {}", path.display());
-                continue;
-            }
-            let text = match std::fs::read_to_string(&path) {
+            let Some(bytes) = files.remove(&id) else { continue };
+            let text = match utf8_strip_bom(bytes) {
                 Ok(t) => t,
                 Err(e) => {
-                    tracing::error!("Failed to load function {id} at {}: {e}", path.display());
+                    tracing::error!("Failed to load function {id}: invalid UTF-8: {e}");
                     continue;
                 }
             };
@@ -393,27 +388,24 @@ impl FunctionLibrary {
                     index.insert(id.clone(), functions.len());
                     functions.push(Arc::new(f));
                 }
-                // `ServerFunctionLibrary.reload`'s per-function handler
-                // : `LOGGER.error("Failed to load function …")`.
                 Err(e) => tracing::error!("Failed to load function {id}: {e}"),
             }
         }
 
-        // `TagLoader.load` (`TagLoader`): per tag id, every pack's
-        // entries in pack order; `replace: true` clears what came before.
+        // Per tag id, every pack's entries in pack order; `replace: true` clears
+        // what came before.
         let mut raw: HashMap<Identifier, Vec<TagEntry>> = HashMap::new();
-        for (id, paths) in &tag_files {
+        for (id, docs) in &tag_files {
             let mut entries: Vec<TagEntry> = Vec::new();
-            for path in paths {
-                let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for bytes in docs {
+                let Ok(text) = utf8_strip_bom(bytes.clone()) else { continue };
                 let json: serde_json::Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::error!("Couldn't read tag list {id} at {}: {e}", path.display());
+                        tracing::error!("Couldn't read tag list {id}: {e}");
                         continue;
                     }
                 };
-                // `TagFile.CODEC` (`TagFile`).
                 if json.get("replace").and_then(|v| v.as_bool()).unwrap_or(false) {
                     entries.clear();
                 }
@@ -497,69 +489,6 @@ impl FunctionLibrary {
 
         let ticking = tags.get(&Identifier::vanilla("tick")).cloned().unwrap_or_default();
         Self { functions, index, tags, ticking, load_pending: true }
-    }
-}
-
-/// Every `<dir>/**/<stem>.<ext>`, `id = ns:rel/path` (`FileToIdConverter`).
-fn collect_files(dir: &Path, ext: &str, ns: &str, out: &mut HashMap<Identifier, PathBuf>) {
-    if std::fs::symlink_metadata(dir)
-        .map(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
-        .unwrap_or(true)
-    {
-        return;
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !ft.is_file() || path.extension().and_then(|e| e.to_str()) != Some(ext) {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(dir) else { continue };
-            let stem = rel.with_extension("").to_string_lossy().replace('\\', "/");
-            let Ok(id) = format!("{ns}:{stem}").parse::<Identifier>() else { continue };
-            out.insert(id, path);
-        }
-    }
-}
-
-fn collect_tag_files(dir: &Path, ns: &str, out: &mut HashMap<Identifier, Vec<PathBuf>>) {
-    if std::fs::symlink_metadata(dir)
-        .map(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
-        .unwrap_or(true)
-    {
-        return;
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !ft.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(dir) else { continue };
-            let stem = rel.with_extension("").to_string_lossy().replace('\\', "/");
-            let Ok(id) = format!("{ns}:{stem}").parse::<Identifier>() else { continue };
-            out.entry(id).or_default().push(path);
-        }
     }
 }
 

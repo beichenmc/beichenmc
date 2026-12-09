@@ -71,10 +71,10 @@ impl Parameter {
         }
     }
 
-    /// `Parameter.distance(long)` (`Climate`).
+    /// `Parameter.distance(long)` (`Climate`, 26.4 half-open upper bound `[min, max)`).
     #[inline]
     pub fn distance_to(self, target: i64) -> i64 {
-        let above = target.wrapping_sub(self.max);
+        let above = target.wrapping_sub(self.max).wrapping_add(1);
         let below = self.min.wrapping_sub(target);
         if above > 0 {
             above
@@ -730,7 +730,7 @@ fn pack_bounds_i32(space: &[Parameter; PARAMETER_COUNT]) -> ([i32; 8], [i32; 8])
     let mut maxs = [0i32; 8];
     for i in 0..PARAMETER_COUNT {
         mins[i] = space[i].min as i32;
-        maxs[i] = space[i].max as i32;
+        maxs[i] = space[i].max.wrapping_sub(1) as i32;
     }
     (mins, maxs)
 }
@@ -1501,6 +1501,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parameter_distance_26_4_uses_half_open_upper_bound() {
+        let lower = Parameter::span(-1.0, 0.0);
+        let upper = Parameter::span(0.0, 1.0);
+        assert_eq!(lower.distance_to(-1), 0);
+        assert_eq!(lower.distance_to(0), 1);
+        assert_eq!(lower.distance_to(1), 2);
+        assert_eq!(upper.distance_to(-1), 1);
+        assert_eq!(upper.distance_to(0), 0);
+        assert_eq!(upper.distance_to(9999), 0);
+        assert_eq!(upper.distance_to(10000), 1);
+
+        let pt = Parameter::point(0.0);
+        assert_eq!(pt.distance_to(-1), 1);
+        assert_eq!(pt.distance_to(0), 1);
+        assert_eq!(pt.distance_to(1), 2);
+
+        // At boundary 0, the upper span [0, 1) strictly beats [-1, 0) regardless of warm-start.
+        let p_low = ParameterPoint::parameters(lower, pt, pt, pt, pt, pt, 0.0);
+        let p_high = ParameterPoint::parameters(upper, pt, pt, pt, pt, pt, 0.0);
+        let list = ParameterList::new(vec![(p_low, 1u16), (p_high, 2u16)]);
+        let neg = TargetPoint { temperature: -5000, humidity: 0, continentalness: 0, erosion: 0, depth: 0, weirdness: 0 };
+        let tie = TargetPoint { temperature: 0, humidity: 0, continentalness: 0, erosion: 0, depth: 0, weirdness: 0 };
+        assert_eq!(list.find_value(neg), 1);
+        assert_eq!(list.find_value(tie), 2);
     }
 
     #[test]

@@ -1988,44 +1988,36 @@ pub fn give_gift(server: &mut beichen_state::ServerState, eid: i32, player: i32,
     let Some(target) = server.players().players.get(&player).map(|p| p.pos) else { return };
     let Some(victim_info) = crate::mobs::mob_entity_info(server, eid) else { return };
     let attacker_info = crate::mobs::player_entity_info(server, player);
-    let Some(entry) = mc_loot::LootTables::vanilla().ok().and_then(|t| t.get(table)) else {
+    let tables = server.core().loot_tables.clone();
+    let Some(entry) = tables.get(table) else {
         return;
     };
-    // `dropFromGiftLootTable` → `LootTable.getRandomItems(params)` (LivingEntity): the table's
-    // named sequence, else the level random.
-    let sequence = mc_loot::named_table_random_sequence(table);
+    let sequence = tables.named_random_sequence(table);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let loot_ctx = mc_loot::LootContext {
-        interacting_entity: None,
         item_modifiers: Some(&server.core().item_modifiers),
-        environment: None,
+        predicates: Some(&server.core().predicates),
         bundle_set_contents: Some(&beichen_gameplay_world::containers::loot_bundle_set_contents),
-        entity_components: None,
-        block_state: None,
-        tool: None,
         this_entity: Some(&victim_info),
-        target_entity: None,
         attacker: attacker_info.as_ref(),
         direct_attacker: attacker_info.as_ref(),
         attacking_player: attacker_info.as_ref(),
-        damage_source: None,
         origin: Some([feet.x, feet.y, feet.z]),
-        explosion_radius: None,
-        block_entity_components: None,
-        dynamic_drop: None,
-        block_at: None,
-        block_at_pos: None,
-        biome_at: None,
-        structures_at: None,
-        dimension: None,
-        luck: 0.0,
-        // `LootContextParamSets.GIFT` does not list `ADDITIONAL_COST_COMPONENT_ALLOWED`.
-        additional_cost_component_allowed: false,
-        enchantment_level: 0,
-        keep_inventory: false,
-        exploration_map: None,
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
+        ..Default::default()
     };
-    let drops = mc_loot::eval_table_with_enchantments(entry, &loot_ctx, &server.core().enchantments, &mut stream.rng());
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        entry,
+        &loot_ctx,
+        Some(&tables),
+        &server.core().enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     // `BehaviorUtils.throwItem(thrower, item, target.position())` (`BehaviorUtils`): the
     // velocity is `normalize(target - thrower.position()) * 0.3` per axis from the thrower's FEET, the

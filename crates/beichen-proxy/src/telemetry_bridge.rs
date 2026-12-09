@@ -7,6 +7,7 @@
 //! channel `beichen:tcp_info` (while stripping any spoofed client-originated packets on
 //! that channel!).
 
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};

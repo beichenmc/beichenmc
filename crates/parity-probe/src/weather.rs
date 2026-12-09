@@ -121,10 +121,11 @@ fn run_precipitation_case(case: &Value, facts: &Facts) -> Result<String, String>
             for cz in -radius..=radius {
                 for qx in 0..4 {
                     for qz in 0..4 {
-                        let mut y = range.min_y;
-                        while y < range.max_y() {
-                            level.world.set_biome(BlockPos::new(cx * 16 + qx * 4, y, cz * 16 + qz * 4), id);
-                            y += 4;
+                        let mut qy = range.min_y >> 2;
+                        let max_qy = range.max_y() >> 2;
+                        while qy < max_qy {
+                            level.world.set_biome_quart(cx * 4 + qx, qy, cz * 4 + qz, id);
+                            qy += 1;
                         }
                     }
                 }
@@ -179,12 +180,13 @@ fn run_strike_case(case: &Value) -> Result<String, String> {
     };
     {
         let world = &mut srv.server.level_mut(lid).world;
-        for x in (0..16).step_by(4) {
-            for z in (0..16).step_by(4) {
-                let mut y = min_y;
-                while y < max_y {
-                    world.set_biome(BlockPos::new(x, y, z), biome);
-                    y += 4;
+        for qx in 0..4 {
+            for qz in 0..4 {
+                let mut qy = min_y >> 2;
+                let max_qy = max_y >> 2;
+                while qy < max_qy {
+                    world.set_biome_quart(qx, qy, qz, biome);
+                    qy += 1;
                 }
             }
         }

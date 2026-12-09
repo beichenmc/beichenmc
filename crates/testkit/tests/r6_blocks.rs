@@ -380,10 +380,10 @@ fn the_coral_biome_is_read_at_each_rolls_cell() {
     srv.cmd("fill 2 201 2 14 206 14 minecraft:water");
     {
         let world = &mut srv.server.overworld_mut().world;
-        for x in (0..16).step_by(4) {
-            for z in (0..16).step_by(4) {
-                for y in (200..212).step_by(4) {
-                    assert!(world.set_biome(BlockPos::new(x, y, z), warm));
+        for qx in 0..4 {
+            for qz in 0..4 {
+                for qy in (200 >> 2)..(212 >> 2) {
+                    assert!(world.set_biome_quart(qx, qy, qz, warm));
                 }
             }
         }

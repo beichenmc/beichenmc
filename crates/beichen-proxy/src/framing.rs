@@ -215,6 +215,9 @@ fn try_read_frame_len(buf: &[u8]) -> Result<Option<(usize, usize)>> {
         val |= u32::from(b & 0x7f) << (7 * i);
         if b & 0x80 == 0 {
             let len = val as usize;
+            if len == 0 {
+                bail!("empty frame (frame length 0)");
+            }
             if len > MAX_FRAME_LENGTH {
                 bail!("frame length {len} exceeds MAX_FRAME_LENGTH");
             }
@@ -227,21 +230,93 @@ fn try_read_frame_len(buf: &[u8]) -> Result<Option<(usize, usize)>> {
     Ok(None)
 }
 
+/// Incrementally inflate a zlib frame in bounded 64 KiB steps so malformed frames claiming a huge
+/// `expected_len` (up to `MAX_UNCOMPRESSED_LENGTH`) fail immediately without pre-allocating 8 MiB.
+/// Rejects trailing bytes after `StreamEnd` and streams that expand past `expected_len`.
 fn inflate_frame(compressed: &[u8], expected_len: usize) -> Result<Bytes> {
-    if expected_len > MAX_UNCOMPRESSED_LENGTH {
+    const INFLATE_CHUNK_STEP: usize = 64 * 1024;
+    if expected_len == 0 || expected_len > MAX_UNCOMPRESSED_LENGTH {
         bail!("declared uncompressed length {expected_len} exceeds cap");
     }
-    let mut out = vec![0u8; expected_len];
+    if compressed.is_empty() {
+        bail!("empty compressed payload for declared uncompressed length {expected_len}");
+    }
     TL_INFLATER.with(|cell| {
         let mut inf = cell.borrow_mut();
         inf.reset(true);
-        let status = inf
-            .decompress(compressed, &mut out, FlushDecompress::Finish)
-            .map_err(|e| anyhow::anyhow!("zlib inflate error: {e}"))?;
-        let produced = inf.total_out() as usize;
-        if status != Status::StreamEnd || produced != expected_len {
+        let mut out = Vec::with_capacity(expected_len.min(INFLATE_CHUNK_STEP));
+        let mut in_pos = 0usize;
+        loop {
+            let prev_len = out.len();
+            let target = (prev_len + INFLATE_CHUNK_STEP).min(expected_len);
+            if target == prev_len {
+                // Already filled `expected_len` bytes; probe 1 byte to confirm clean StreamEnd.
+                let mut extra = [0u8; 1];
+                let before_in = inf.total_in() as usize;
+                let before_out = inf.total_out() as usize;
+                let status = inf
+                    .decompress(&compressed[in_pos..], &mut extra, FlushDecompress::Finish)
+                    .map_err(|e| anyhow::anyhow!("zlib inflate error: {e}"))?;
+                in_pos += (inf.total_in() as usize) - before_in;
+                let produced_extra = (inf.total_out() as usize) - before_out;
+                if produced_extra > 0 {
+                    bail!("zlib stream exceeded declared uncompressed length {expected_len}");
+                }
+                if status != Status::StreamEnd {
+                    bail!(
+                        "zlib stream did not finish at declared uncompressed length {expected_len}"
+                    );
+                }
+                break;
+            }
+            out.resize(target, 0);
+            let before_in = inf.total_in() as usize;
+            let before_out = inf.total_out() as usize;
+            let flush = if target == expected_len {
+                FlushDecompress::Finish
+            } else {
+                FlushDecompress::Sync
+            };
+            let status = inf
+                .decompress(&compressed[in_pos..], &mut out[prev_len..target], flush)
+                .map_err(|e| anyhow::anyhow!("zlib inflate error: {e}"))?;
+            let consumed = (inf.total_in() as usize) - before_in;
+            let produced = (inf.total_out() as usize) - before_out;
+            in_pos += consumed;
+            out.truncate(prev_len + produced);
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok => {
+                    if consumed == 0 && produced == 0 {
+                        bail!(
+                            "truncated or stalled zlib stream (expected {expected_len}, got {})",
+                            out.len()
+                        );
+                    }
+                }
+                Status::BufError => {
+                    if out.len() >= expected_len {
+                        continue;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        bail!(
+                            "truncated zlib stream (expected {expected_len}, got {})",
+                            out.len()
+                        );
+                    }
+                }
+            }
+        }
+        if out.len() != expected_len {
             bail!(
-                "zlib inflate mismatch: status={status:?} expected={expected_len} got={produced}"
+                "zlib inflate mismatch: expected={expected_len} got={}",
+                out.len()
+            );
+        }
+        if in_pos != compressed.len() {
+            bail!(
+                "trailing bytes after zlib stream: consumed={in_pos} total={}",
+                compressed.len()
             );
         }
         Ok(Bytes::from(out))
@@ -310,7 +385,7 @@ impl McConn {
     }
 
     #[inline]
-    fn try_decode_one(&mut self) -> Result<Option<(usize, Bytes)>> {
+    fn try_decode_one(&mut self) -> Result<Option<Bytes>> {
         let Some((hdr_len, frame_len)) = try_read_frame_len(&self.read_buf)? else {
             return Ok(None);
         };
@@ -332,25 +407,36 @@ impl McConn {
                 bail!("negative compressed dataLength {data_len}");
             }
             if data_len == 0 {
+                if cur.is_empty() {
+                    bail!("empty uncompressed frame");
+                }
+                if !self.limiter.check(total, cur.len()) {
+                    bail!("packet rate/byte limit exceeded");
+                }
                 let consumed = raw_frame.len() - cur.len();
                 raw_frame.freeze().slice(consumed..)
             } else {
-                inflate_frame(cur, data_len as usize)?
+                let expected_len = data_len as usize;
+                // Enforce decompressed byte rate limit BEFORE running zlib inflate.
+                if !self.limiter.check(total, expected_len) {
+                    bail!("packet rate/byte limit exceeded");
+                }
+                inflate_frame(cur, expected_len)?
             }
         } else {
+            if !self.limiter.check(total, raw_frame.len()) {
+                bail!("packet rate/byte limit exceeded");
+            }
             raw_frame.freeze()
         };
 
-        Ok(Some((total, payload)))
+        Ok(Some(payload))
     }
 
     /// Read one complete packet (`VarInt id | body`). Returns `Ok(None)` on clean EOF.
     pub async fn read_packet(&mut self) -> Result<Option<RawPacket>> {
         loop {
-            if let Some((wire_consumed, frame)) = self.try_decode_one()? {
-                if !self.limiter.check(wire_consumed, frame.len()) {
-                    bail!("packet rate/byte limit exceeded");
-                }
+            if let Some(frame) = self.try_decode_one()? {
                 let mut cur = frame.as_ref();
                 let id = VarInt::decode(&mut cur)?.0;
                 let id_len = frame.len() - cur.len();
@@ -454,5 +540,38 @@ mod tests {
         let mut ir = inflated.as_ref();
         assert_eq!(VarInt::decode(&mut ir).unwrap().0, 7);
         assert_eq!(ir, body.as_slice());
+    }
+
+    #[test]
+    fn rejects_zero_length_frames_and_malformed_compressed_frames() {
+        // Zero-length frame must be rejected explicitly
+        assert!(try_read_frame_len(&[0x00]).is_err());
+        // Overlong VarInt (> 3 bytes) must be rejected
+        assert!(try_read_frame_len(&[0x80, 0x80, 0x80]).is_err());
+
+        // Bogus 8 MiB declared uncompressed length with garbage fails immediately without OOM
+        assert!(inflate_frame(&[0xFF, 0x00, 0x11, 0x22], MAX_UNCOMPRESSED_LENGTH).is_err());
+        assert!(inflate_frame(&[], 64).is_err());
+        assert!(inflate_frame(&[0x78, 0x9C], 0).is_err());
+
+        // Valid multi-chunk (> 64 KiB) compressed payload roundtrips cleanly
+        let big_body: Vec<u8> = (0..180_000usize).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        let mut encoded = Vec::new();
+        encode_frame_with_level(42, &big_body, Some(64), 6, &mut encoded);
+        let mut cur = encoded.as_slice();
+        let _frame_len = VarInt::decode(&mut cur).unwrap().0;
+        let data_len = VarInt::decode(&mut cur).unwrap().0 as usize;
+        let inflated = inflate_frame(cur, data_len).unwrap();
+        let mut ir = inflated.as_ref();
+        assert_eq!(VarInt::decode(&mut ir).unwrap().0, 42);
+        assert_eq!(ir, big_body.as_slice());
+
+        // Trailing garbage bytes after valid zlib stream must be rejected
+        let mut with_trailing = cur.to_vec();
+        with_trailing.extend_from_slice(&[0xDE, 0xAD]);
+        assert!(inflate_frame(&with_trailing, data_len).is_err());
+
+        // Stream expanding past declared expected_len must be rejected
+        assert!(inflate_frame(cur, data_len - 10).is_err());
     }
 }

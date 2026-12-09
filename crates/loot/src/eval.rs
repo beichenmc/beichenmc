@@ -198,10 +198,8 @@ pub fn number_get_int(np: &NumberProvider, enchantment_level: i32, rng: &mut imp
 /// providers embed only `match_block`; other conditions test
 /// false.
 pub fn number_get_int_for_block_state(np: &NumberProvider, state: BlockState, rng: &mut impl LootRng) -> i32 {
-    number_get_int_with(np, 0, rng, &mut |c| match c {
-        LootCondition::MatchBlock(p) => block_predicate_matches(p, state),
-        _ => false,
-    })
+    let ctx = LootContext { block_state: Some(state), ..Default::default() };
+    Eval::new(&ctx, None, rng).get_int(np)
 }
 
 /// `NumberProvider.getInt` against a full [`LootContext`] (`BrewingStandBlockEntity.getUses`): embedded conditions test against `ctx` through
@@ -812,6 +810,18 @@ pub struct LootContext<'a> {
     /// The datapack item-modifier registry that `reference` functions resolve against. `None` when
     /// the caller has no registry, and `reference` then keeps the stack.
     pub item_modifiers: Option<&'a dyn ItemModifierLookup>,
+    /// The datapack predicate registry that `reference` conditions (and bare-id
+    /// predicate holders) resolve against before falling back to embedded vanilla
+    /// predicates.
+    pub predicates: Option<&'a dyn PredicateLookup>,
+    /// Whether it is currently raining in the context's level (`weather_check`).
+    pub raining: Option<bool>,
+    /// Whether it is currently thundering in the context's level (`weather_check`).
+    pub thundering: Option<bool>,
+    /// Current level day time in ticks (`time_check`).
+    pub day_time: Option<i64>,
+    /// Scoreboard objective lookup for `(entity_target, objective)` (`entity_scores`).
+    pub entity_score: Option<&'a dyn Fn(EntityTarget, &str) -> Option<i32>>,
     /// Entity components for the `this`/`killer`/`killer_player`/`direct_killer` roles, read by
     /// `copy_name` and `fill_player_head`. `None` when the caller has no entity
     /// data, and those functions keep the stack.
@@ -1174,6 +1184,39 @@ fn holder_set_members(table: &NestedTable) -> &[NestedTable] {
 pub trait ItemModifierLookup {
     /// The item modifier registered under `name` (`minecraft:`-qualified), if any.
     fn item_modifier(&self, name: &str) -> Option<&LootFunction>;
+}
+
+/// Resolution outcome for a datapack `minecraft:predicate` lookup.
+pub enum PredicateResolve<'a> {
+    /// Found a pack-defined or pack-overridden predicate.
+    Found(&'a LootCondition),
+    /// Explicitly masked out by a pack's `pack.mcmeta` `filter.block` (do not
+    /// fall back to vanilla).
+    Masked,
+    /// Not provided by any pack; caller may fall back to embedded vanilla
+    /// predicates.
+    NotOverridden,
+}
+
+/// The datapack `minecraft:predicate` registry resolved by `LootCondition::Reference`.
+pub trait PredicateLookup {
+    fn resolve_predicate(&self, name: &str) -> PredicateResolve<'_>;
+}
+
+fn vanilla_predicate(name: &str) -> Option<&'static LootCondition> {
+    static VANILLA_PREDICATES: std::sync::LazyLock<rustc_hash::FxHashMap<String, LootCondition>> =
+        std::sync::LazyLock::new(|| {
+            let mut map = rustc_hash::FxHashMap::default();
+            for &(id, json) in crate::tables_data::assets().predicates {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                    if let Ok(cond) = crate::model::parse_condition(&v) {
+                        map.insert(id.to_string(), cond);
+                    }
+                }
+            }
+            map
+        });
+    VANILLA_PREDICATES.get(name)
 }
 
 /// Evaluation state (a `LootContext` + RNG + visited set + output).
@@ -2611,6 +2654,77 @@ fn synced_entry_name(registry: &str, id: i32) -> Option<&'static str> {
                 let mut test = positional(self.value_check_answers(value, range));
                 let input = number_get_float_with(value, 0, &mut *self.rng, &mut test);
                 range_matches_float(range, input, &mut *self.rng, &mut test)
+            }
+            LootCondition::Reference(name) => {
+                let full = ns_of(name);
+                let resolved = match self.ctx.predicates.map(|p| p.resolve_predicate(&full)) {
+                    Some(PredicateResolve::Found(cond)) => Some(cond),
+                    Some(PredicateResolve::Masked) => None,
+                    Some(PredicateResolve::NotOverridden) | None => vanilla_predicate(&full),
+                };
+                let Some(cond) = resolved else {
+                    return false;
+                };
+                let key = cond as *const LootCondition as usize;
+                if self.visited.contains(&key) {
+                    return false;
+                }
+                self.visited.push(key);
+                let ok = self.test(cond);
+                self.visited.pop();
+                ok
+            }
+            LootCondition::WeatherCheck { raining, thundering } => {
+                let rain_ok = raining.is_none_or(|want| self.ctx.raining == Some(want));
+                let thunder_ok = thundering.is_none_or(|want| self.ctx.thundering == Some(want));
+                rain_ok && thunder_ok
+            }
+            LootCondition::TimeCheck { value, period } => {
+                let Some(mut t) = self.ctx.day_time else {
+                    return false;
+                };
+                if let Some(p) = *period {
+                    if p > 0 {
+                        t = t.rem_euclid(p);
+                    }
+                }
+                let mut conds: Vec<&LootCondition> = Vec::new();
+                match value {
+                    RangePredicate::Point(v) => collect_conditions(v, &mut conds),
+                    RangePredicate::Line { min, max } => {
+                        for bound in [min, max].into_iter().flatten() {
+                            collect_conditions(bound, &mut conds);
+                        }
+                    }
+                }
+                let answers: Vec<bool> = conds.into_iter().map(|c| self.test(c)).collect();
+                let mut test = positional(answers);
+                range_matches_int(value, t as i32, &mut *self.rng, &mut test)
+            }
+            LootCondition::EntityScores { entity, scores } => {
+                let Some(lookup) = self.ctx.entity_score else {
+                    return false;
+                };
+                for (objective, range) in scores {
+                    let Some(val) = lookup(*entity, objective) else {
+                        return false;
+                    };
+                    let mut conds: Vec<&LootCondition> = Vec::new();
+                    match range {
+                        RangePredicate::Point(v) => collect_conditions(v, &mut conds),
+                        RangePredicate::Line { min, max } => {
+                            for bound in [min, max].into_iter().flatten() {
+                                collect_conditions(bound, &mut conds);
+                            }
+                        }
+                    }
+                    let answers: Vec<bool> = conds.into_iter().map(|c| self.test(c)).collect();
+                    let mut test = positional(answers);
+                    if !range_matches_int(range, val, &mut *self.rng, &mut test) {
+                        return false;
+                    }
+                }
+                true
             }
             LootCondition::Never => false,
             LootCondition::Inverted(term) => !self.test(term),

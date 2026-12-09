@@ -48,6 +48,16 @@ ANSI is off unless stdout is a terminal. For non-TTY panel consoles (e.g., Ptero
 
 `beichen.spectators.chunk-loading` (`paper` | `vanilla`, default `paper`) controls whether spectators load and simulate chunks: `paper` keeps spectators loading chunks regardless of `spectators_generate_chunks`, while `vanilla` stops chunk loading for spectators when that gamerule is false.
 
+### Runtime view distance (`/viewdistance`)
+
+Use `/viewdistance [chunks]` (op level 2 or permission `beichen.viewdistance`, console/RCON) to inspect or change the server's view distance live without restarting. Changes are **runtime-only** (`server.properties` is not modified, so restarts return to the configured boot value). Expanding sends `SetChunkCacheRadius` (or Bedrock `ChunkRadiusUpdated`) before streaming entering chunks; shrinking drops leaving chunks (`ForgetLevelChunk`) before updating the client cache radius. Each player's own client render-distance slider is always respected as an upper bound.
+
+```yaml
+beichen:
+  view-distance:
+    max: 12                          # upper bound for /viewdistance (2..=32); requests above it return an error
+```
+
 ### Built-in pregeneration
 
 Use `/pregen` (alias `/pregenerate`, op level 2 or permission `beichen.pregen`). Subcommands: `world`, `center`, `radius`, `shape`, `start`, `pause [world]`, `continue [world]`, `cancel [world]`, and `progress` (per-subcommand permissions `beichen.pregen.<subcommand>`).

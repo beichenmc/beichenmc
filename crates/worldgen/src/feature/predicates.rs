@@ -29,8 +29,13 @@ pub enum BlockPredicate {
     MatchingBlockTag { offset: BlockPos, tag: String },
     /// Precompiled bitset variant of [`Self::MatchingBlockTag`].
     MatchingBlockTagBits { offset: BlockPos, bits: &'static [u64] },
-    /// `MatchingFluidsPredicate` (`MatchingFluidsPredicate`).
-    MatchingFluids { offset: BlockPos, fluids: FluidSet },
+    /// `MatchingFluidsPredicate` (`MatchingFluidsPredicate`); 26.4 added an
+    /// optional `state` fluid-property filter (e.g. `{"source": "true"}`).
+    MatchingFluids {
+        offset: BlockPos,
+        fluids: FluidSet,
+        state: Option<FluidStateMatcher>,
+    },
     /// `MatchingBiomesPredicate` (`MatchingBiomesPredicate`): the biome
     /// at the origin is in `biomes`. Tags are expanded when the predicate is parsed.
     MatchingBiomes { biomes: Vec<u16> },
@@ -87,9 +92,17 @@ impl BlockPredicate {
                 let state = level.get_block_state(origin.offset(offset.x, offset.y, offset.z));
                 mc_data::tags::bitset_contains(bits, state.block().0)
             }
-            BlockPredicate::MatchingFluids { offset, fluids } => {
+            BlockPredicate::MatchingFluids {
+                offset,
+                fluids,
+                state: fluid_props,
+            } => {
                 let state = level.get_block_state(origin.offset(offset.x, offset.y, offset.z));
-                fluids.matches(fluid_state_of(state))
+                let fs = fluid_state_of(state);
+                fluids.matches(fs)
+                    && fluid_props
+                        .as_ref()
+                        .is_none_or(|m| m.matches(state))
             }
             // `MatchingBiomesPredicate.test` (`MatchingBiomesPredicate`).
             BlockPredicate::MatchingBiomes { biomes } => biomes.contains(&level.get_biome(origin)),
@@ -191,6 +204,7 @@ impl BlockPredicate {
             "minecraft:matching_fluids" => BlockPredicate::MatchingFluids {
                 offset: parse_offset(v),
                 fluids: FluidSet::parse(&v["fluids"]),
+                state: v.get("state").and_then(FluidStateMatcher::parse),
             },
             // `HeightRangePredicate.CODEC` (`HeightRangePredicate`).
             // Pack documents are checked by `validate_placement_list` /
@@ -240,6 +254,88 @@ impl BlockPredicate {
             },
             other => panic!("unimplemented block_predicate {other}"),
         }
+    }
+}
+
+/// Optional 26.4 `state` property matcher on `minecraft:matching_fluids`
+/// (e.g. `{"source": "true"}`, `{"level": "8"}`, `{"falling": "false"}`).
+#[derive(Clone, Debug, Default)]
+pub struct FluidStateMatcher {
+    pub source: Option<bool>,
+    pub falling: Option<bool>,
+    pub level_min: Option<u8>,
+    pub level_max: Option<u8>,
+}
+
+impl FluidStateMatcher {
+    fn parse(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        if obj.is_empty() {
+            return None;
+        }
+        let mut m = Self::default();
+        if let Some(s) = obj.get("source") {
+            m.source = s.as_bool().or_else(|| s.as_str().map(|t| t == "true"));
+        }
+        if let Some(f) = obj.get("falling") {
+            m.falling = f.as_bool().or_else(|| f.as_str().map(|t| t == "true"));
+        }
+        if let Some(l) = obj.get("level") {
+            if let Some(exact) = l.as_u64().or_else(|| l.as_str().and_then(|t| t.parse().ok())) {
+                m.level_min = Some(exact as u8);
+                m.level_max = Some(exact as u8);
+            } else if let Some(range) = l.as_object() {
+                m.level_min = range
+                    .get("min")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
+                    .map(|x| x as u8);
+                m.level_max = range
+                    .get("max")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
+                    .map(|x| x as u8);
+            }
+        }
+        Some(m)
+    }
+
+    fn matches(&self, block_state: BlockState) -> bool {
+        let phys = block_state.physics();
+        if !phys.has_fluid {
+            return false;
+        }
+        let amount = phys.fluid_amount;
+        let blk_level = block_state
+            .property("level")
+            .and_then(|s| s.parse::<u8>().ok());
+        // Waterlogged blocks have no `level` property and are always fluid sources (amount 8).
+        // Liquid blocks (`water`/`lava`) have `level=0` for source, `1..=7` for flowing, `8..=15` for falling.
+        let is_source = match blk_level {
+            None => amount >= 8,
+            Some(0) => true,
+            Some(_) => false,
+        };
+        let is_falling = blk_level.is_some_and(|l| l >= 8);
+        if let Some(want_src) = self.source
+            && is_source != want_src
+        {
+            return false;
+        }
+        if let Some(want_fall) = self.falling
+            && is_falling != want_fall
+        {
+            return false;
+        }
+        if let Some(min_l) = self.level_min
+            && amount < min_l
+        {
+            return false;
+        }
+        if let Some(max_l) = self.level_max
+            && amount > max_l
+        {
+            return false;
+        }
+        true
     }
 }
 

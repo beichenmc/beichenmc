@@ -421,22 +421,23 @@ pub fn fill_pending(
     luck: f32,
     slots: &mut [ItemStack],
 ) {
-    let Ok(tables) = LootTables::vanilla() else {
-        tracing::warn!("container loot {table}: embedded tables failed to parse");
-        return;
-    };
+    let tables = server.core().loot_tables.clone();
     let Some(def) = tables.get(table) else {
-        tracing::warn!("container loot {table}: table not embedded");
+        tracing::warn!("container loot {table}: table not found");
         return;
     };
     let mut seeded = RandomSource::create(seed);
     // An unseeded roll takes the table's stream (`LootContext.Builder.create`, `LootContext`): its named
     // `random_sequence` when it has one, else the level random. The stream is taken before the explorer borrows the server.
-    let sequence = mc_loot::named_table_random_sequence(table).filter(|_| seed == RANDOMIZE_SEED);
+    let sequence = tables.named_random_sequence(table).filter(|_| seed == RANDOMIZE_SEED);
     let mut stream = (seed == RANDOMIZE_SEED).then(|| server.take_loot_stream(level, sequence.as_deref()));
-    // Both registries are cheap clones and must be taken before `explorer` borrows the server.
+    // Cheap Arc clones taken before `explorer` borrows the server.
     let enchantments = server.core().enchantments.clone();
     let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     // The level's environment lookup (`LootContext.getLevel()`): the dimension layer of this level.
     let dimension = server.level(level).dimension_name.clone();
     let environment = crate::loot_environment::DimensionAttributes { dimension: &dimension };
@@ -461,9 +462,13 @@ pub fn fill_pending(
             luck,
             exploration_map: Some(&make),
             item_modifiers: Some(&modifiers),
+            predicates: Some(&predicates),
+            raining: Some(raining),
+            thundering: Some(thundering),
+            day_time: Some(day_time),
             ..Default::default()
         };
-        mc_loot::fill_table_with_enchantments(def, &ctx, &enchantments, &mut rng, slots);
+        tables.fill_table_with_enchantments(def, &ctx, &enchantments, &mut rng, slots);
     }
     if let Some(stream) = stream {
         server.put_loot_stream(level, stream);
@@ -506,36 +511,41 @@ impl LootRng for PendingRng<'_> {
 /// `GENERATE_LOOT` and no explorer map resolution — `LevelCtx` cannot borrow
 /// the map registry). Returns every slot, including empty ones: the spill's
 /// RNG advances for each slot (`Containers`).
+#[allow(clippy::too_many_arguments)]
 pub fn unpack_for_drop(
     level: &beichen_world::state::World,
     rng: &mut impl LootRng,
     pos: BlockPos,
     size: usize,
+    tables: &LootTables,
     enchantments: &mc_rules::enchant::Enchantments,
     modifiers: &beichen_state::item_modifier_library::ItemModifierLibrary,
+    predicates: &beichen_state::predicate_library::PredicateLibrary,
+    raining: bool,
+    thundering: bool,
+    day_time: i64,
 ) -> Option<Vec<ItemStack>> {
     let be = level.block_entity(pos)?;
     let (table, seed) = items_nbt::pending_loot_table(be)?;
     let mut slots = items_nbt::items_from_be(be, size);
-    let Ok(tables) = LootTables::vanilla() else {
-        return Some(slots);
-    };
     let Some(def) = tables.get(&table) else {
-        tracing::warn!("container loot {table}: table not embedded");
+        tracing::warn!("container loot {table}: table not found");
         return Some(slots);
     };
-    // The destruction path has no player handle; the caller passes the server's registries in,
-    // so pack enchantments and `reference` still resolve in this roll.
     let ctx = LootContext {
         origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
         item_modifiers: Some(modifiers),
+        predicates: Some(predicates),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
     if seed != RANDOMIZE_SEED {
         let mut seeded = RandomSource::create(seed);
-        mc_loot::fill_table_with_enchantments(def, &ctx, enchantments, &mut VanillaRng(&mut seeded), &mut slots);
+        tables.fill_table_with_enchantments(def, &ctx, enchantments, &mut VanillaRng(&mut seeded), &mut slots);
     } else {
-        mc_loot::fill_table_with_enchantments(def, &ctx, enchantments, rng, &mut slots);
+        tables.fill_table_with_enchantments(def, &ctx, enchantments, rng, &mut slots);
     }
     Some(slots)
 }

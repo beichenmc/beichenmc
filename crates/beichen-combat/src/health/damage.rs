@@ -1063,6 +1063,7 @@ pub(super) fn blocked_by_item(
         server.add_item_cooldown(victim_eid, group, ticks);
     }
     stop_using_item(server, victim_eid);
+    server.bedrock_on_shield_disabled(victim_eid, ticks);
     if let Some(snd) = &blocking_ba.disable_sound {
         let pitch = 0.8 + server.game_rng().next_f32() * 0.4;
         let pos = server.players().players.get(&victim_eid).map(|p| p.pos).unwrap_or_default();

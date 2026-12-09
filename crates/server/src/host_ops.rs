@@ -536,7 +536,7 @@ impl HostOps for Server {
     }
 
     fn roll_loot_table_for(&mut self, table: &str, origin: [f64; 3], subject: Uuid) -> Option<Vec<ItemStack>> {
-        let tables = mc_loot::LootTables::vanilla().ok()?;
+        let tables = self.0.core.loot_tables.clone();
         let loot_table = tables.get(table)?;
         let looted_eid = self
             .players
@@ -546,17 +546,34 @@ impl HostOps for Server {
             .map(|(eid, _)| *eid);
         let looted = looted_eid.and_then(|eid| crate::gameplay::advancements::PlayerSubject::capture(self, eid));
         let looted_info = looted.as_ref().map(|s| s.info());
+        let item_modifiers = self.0.core.item_modifiers.clone();
+        let predicates = self.0.core.predicates.clone();
+        let enchantments = self.0.core.enchantments.clone();
+        let raining = self.0.core.weather_rain;
+        let thundering = self.0.core.weather_thunder;
+        let day_time = self.level(LevelId::OVERWORLD).world.level_dat.time_of_day;
         let ctx = mc_loot::LootContext {
             origin: Some(origin),
             luck: 0.0,
             this_entity: looted_info.as_ref(),
             attacker: looted_info.as_ref(),
             attacking_player: looted_info.as_ref(),
+            item_modifiers: Some(&item_modifiers),
+            predicates: Some(&predicates),
+            raining: Some(raining),
+            thundering: Some(thundering),
+            day_time: Some(day_time),
             ..Default::default()
         };
-        let sequence = mc_loot::named_table_random_sequence(table);
+        let sequence = tables.named_random_sequence(table);
         let mut stream = self.take_loot_stream(LevelId::OVERWORLD, sequence.as_deref());
-        let drops = mc_loot::eval_table_with_tables(loot_table, &ctx, Some(tables), &mut stream.rng());
+        let drops = mc_loot::eval_table_with_tables_and_enchantments(
+            loot_table,
+            &ctx,
+            Some(&tables),
+            &enchantments,
+            &mut stream.rng(),
+        );
         self.put_loot_stream(LevelId::OVERWORLD, stream);
         Some(drops)
     }
@@ -569,9 +586,7 @@ impl HostOps for Server {
         killed_by_lightning: bool,
         origin: Option<[f64; 3]>,
     ) -> Vec<ItemStack> {
-        let Ok(tables) = mc_loot::LootTables::vanilla() else {
-            return Vec::new();
-        };
+        let tables = self.0.core.loot_tables.clone();
         let Some(loot_table) = tables.get(table) else {
             return Vec::new();
         };
@@ -583,8 +598,14 @@ impl HostOps for Server {
             is_direct: !killed_by_lightning,
         });
         let item_modifiers = self.0.core.item_modifiers.clone();
+        let predicates = self.0.core.predicates.clone();
+        let enchantments = self.0.core.enchantments.clone();
+        let raining = self.0.core.weather_rain;
+        let thundering = self.0.core.weather_thunder;
+        let day_time = self.level(LevelId::OVERWORLD).world.level_dat.time_of_day;
         let ctx = mc_loot::LootContext {
             item_modifiers: Some(&item_modifiers),
+            predicates: Some(&predicates),
             bundle_set_contents: Some(&crate::gameplay::containers::loot_bundle_set_contents),
             tool,
             attacker: killer.as_ref(),
@@ -592,15 +613,18 @@ impl HostOps for Server {
             attacking_player: killer.as_ref(),
             damage_source: damage.as_ref(),
             origin,
+            raining: Some(raining),
+            thundering: Some(thundering),
+            day_time: Some(day_time),
             ..Default::default()
         };
-        let sequence = mc_loot::named_table_random_sequence(table);
+        let sequence = tables.named_random_sequence(table);
         let mut stream = self.take_loot_stream(LevelId::OVERWORLD, sequence.as_deref());
         let drops = mc_loot::eval_table_with_tables_and_enchantments(
             loot_table,
             &ctx,
-            Some(tables),
-            &self.0.core.enchantments,
+            Some(&tables),
+            &enchantments,
             &mut stream.rng(),
         );
         self.put_loot_stream(LevelId::OVERWORLD, stream);

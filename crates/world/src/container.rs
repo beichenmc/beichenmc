@@ -1,26 +1,25 @@
 //! Paletted containers for block states and biomes.
 //!
-//! Port of `{PalettedContainer,Strategy,
-//! Configuration,PalettedContainerRO} Java` (26.1.2) specialized to `u16`
-//! values (block-state ids; biome indexes into the synced
+//! Specialized to `u16` values (block-state ids; biome indexes into the synced
 //! `minecraft:worldgen/biome` list).
 //!
-//! Configurations (`Strategy.getConfigurationForBitCount`, Strategy):
-//! - blocks (4 bits/axis, 4096 entries): bits 0 -> Single; 1..=4 -> Linear;
-//!   5..=8 -> Hash; 9+ -> Global (in-memory global bits = ceil(log2
+//! Configurations (MC 26.4 / protocol 778):
+//! - blocks (4 bits/axis, 4096 entries): bits 0 -> Single; 1..=4 -> Linear(4);
+//!   5..=8 -> Hash(bits); 9+ -> Global (in-memory global bits = ceil(log2
 //!   STATE_COUNT), on-disc bits = the requesting bit count).
-//! - biomes (2 bits/axis, 64 entries): bits 0 -> Single; 1..=3 -> Linear;
-//!   4+ -> Global.
+//! - biomes (4 bits/axis, 4096 entries): bits 0 -> Single; 1..=4 -> Linear(bits);
+//!   5..=8 -> Hash(bits); 9+ -> Global (in-memory global bits = ceil(log2
+//!   BIOME_COUNT)). Legacy pre-26.4 64-entry (4×4×4) Anvil biome arrays are
+//!   transparently upsampled to 16×16×16 in [`PalettedContainer::unpack`].
 //!
-//! Network write (PalettedContainer.Data.write, PalettedContainer):
-//! `u8` storage bits, palette (`VarInt` id for Single, `VarInt` len + ids for
-//! indirect, nothing for Global), then the packed longs **without a length
-//! prefix** (`writeFixedSizeLongArray` since 1.21.5).
+//! Network write: `u8` storage bits, palette (`VarInt` id for Single,
+//! `VarInt` len + ids for indirect, nothing for Global), then the packed longs
+//! **without a length prefix** (`writeFixedSizeLongArray` since 1.21.5).
 //!
-//! Disc form (PalettedContainer.pack/unpack): `palette` list + optional
-//! `data` long array packed at `bitsOnDisc = ceil(log2(palette.len()))`
-//! (also = the Global config's `bitsInStorage`), repacked whenever the
-//! in-memory configuration differs (`Global.alwaysRepack()` is true).
+//! Disc form (`pack`/`unpack`): `palette` list + optional `data` long array
+//! packed at `bitsOnDisc = ceil(log2(palette.len()))` (also = the Global
+//! config's `bitsInStorage`), repacked whenever the in-memory configuration
+//! differs (`Global.alwaysRepack()` is true).
 
 use mc_data::block::state_count;
 
@@ -28,8 +27,9 @@ use crate::bits::BitStorage;
 use crate::codec;
 use crate::palette::{IdFor, Palette};
 
-/// Which container this is; mirrors `Strategy` (createForBlockStates uses
-/// 4 bits/axis = 4096 entries, createForBiomes 2 bits/axis = 64 entries).
+/// Which container this is: both block states and 26.4 biomes use 4 bits/axis
+/// (16×16×16 = 4096 entries), differing in minimum linear bit width and global
+/// registry width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerKind {
     Blocks,
@@ -110,7 +110,7 @@ impl ContainerKind {
     pub const fn entry_count(self) -> usize {
         match self {
             ContainerKind::Blocks => 4096,
-            ContainerKind::Biomes => 64,
+            ContainerKind::Biomes => 4096,
         }
     }
 
@@ -119,19 +119,14 @@ impl ContainerKind {
     pub const fn axis_bits(self) -> u8 {
         match self {
             ContainerKind::Blocks => 4,
-            ContainerKind::Biomes => 2,
+            ContainerKind::Biomes => 4,
         }
     }
 
     /// `Strategy.getIndex`.
     #[inline(always)]
     pub const fn index(self, x: usize, y: usize, z: usize) -> usize {
-        let blk = (y << 8) | (z << 4) | x;
-        let bio = (y << 4) | (z << 2) | x;
-        match self {
-            ContainerKind::Blocks => blk,
-            ContainerKind::Biomes => bio,
-        }
+        (y << 8) | (z << 4) | x
     }
 
     /// `Strategy.globalPaletteBitsInMemory`.
@@ -167,9 +162,14 @@ impl ContainerKind {
                 1 => simple(Factory::Linear, 1),
                 2 => simple(Factory::Linear, 2),
                 3 => simple(Factory::Linear, 3),
+                4 => simple(Factory::Linear, 4),
+                5 => simple(Factory::Hash, 5),
+                6 => simple(Factory::Hash, 6),
+                7 => simple(Factory::Hash, 7),
+                8 => simple(Factory::Hash, 8),
                 _ => Config {
                     factory: Factory::Global,
-                    bits_memory: biomes_global_bits(),
+                    bits_memory: biomes_global_bits().max(entry_bits),
                     bits_storage: entry_bits,
                     repack: true,
                 },
@@ -208,6 +208,35 @@ impl PalettedContainer {
         }
     }
 
+    /// Build a 16×16×16 biome container by expanding 4×4×4 quart biomes
+    /// (indexed `(qy << 4) | (qz << 2) | qx`) into their 4×4×4 block cubes.
+    /// Uniform sections take an O(64) fast path straight to `Single`.
+    pub fn from_quart_biomes(quarts: &[u16; 64]) -> Self {
+        let first = quarts[0];
+        if quarts.iter().all(|&b| b == first) {
+            return Self::new(ContainerKind::Biomes, first);
+        }
+        let mut expanded = [0u16; 4096];
+        for qy in 0..4usize {
+            let y_base = qy << 2;
+            for qz in 0..4usize {
+                let z_base = qz << 2;
+                for qx in 0..4usize {
+                    let biome = quarts[(qy << 4) | (qz << 2) | qx];
+                    let x_base = qx << 2;
+                    for dy in 0..4usize {
+                        let y_off = (y_base + dy) << 8;
+                        for dz in 0..4usize {
+                            let row = y_off | ((z_base + dz) << 4) | x_base;
+                            expanded[row..row + 4].fill(biome);
+                        }
+                    }
+                }
+            }
+        }
+        Self::from_yzx_slice(ContainerKind::Biomes, first, &expanded)
+    }
+
     /// Build the same container as `new(kind, initial)` followed by sequential
     /// `set` calls in y/z/x order, without building any intermediate palettes.
     pub fn from_yzx_slice<const N: usize>(
@@ -220,12 +249,10 @@ impl PalettedContainer {
             return Self::new(kind, initial);
         };
 
-        // Only indirect palettes need a remap (256 block states or 8 biomes).
-        // Use a half-full stack table of (state, nonzero provisional id).
-        let limit = match kind {
-            ContainerKind::Blocks => 256,
-            ContainerKind::Biomes => 8,
-        };
+        // Indirect palettes hold at most 256 entries (up to 8 bits) for both
+        // block states and 26.4 biomes. Use a half-full stack table of
+        // (value, nonzero provisional id).
+        let limit = 256usize;
         let mut table = [0u32; 512];
         let mut entries = [initial; 256];
         let mut ids = [0u32; N];
@@ -528,6 +555,20 @@ impl PalettedContainer {
         for chunk in raw_bytes.chunks_exact(8) {
             longs.push(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
+        if kind == ContainerKind::Biomes
+            && raw_len != BitStorage::raw_len(config.bits_memory, kind.entry_count())
+            && raw_len == BitStorage::raw_len(bits, 64)
+        {
+            let old_storage = BitStorage::with_data(bits, 64, longs)
+                .map_err(|e| format!("invalid legacy biome snapshot BitStorage: {e:?}"))?;
+            let mut quarts_raw = [0u32; 64];
+            old_storage.unpack(&mut quarts_raw);
+            let mut quarts = [0u16; 64];
+            for (dst, &id) in quarts.iter_mut().zip(quarts_raw.iter()) {
+                *dst = palette.value_for(id);
+            }
+            return Ok(Self::from_quart_biomes(&quarts));
+        }
         let storage = BitStorage::with_data(config.bits_memory, kind.entry_count(), longs)
             .map_err(|e| format!("invalid snapshot BitStorage: {e:?}"))?;
         Ok(Self {
@@ -824,6 +865,25 @@ impl PalettedContainer {
         // SimpleBitStorage(bitsOnDisc, entryCount, data) length check.
         let expected = BitStorage::raw_len(bits_on_disc, entry_count);
         if longs_u64.len() != expected {
+            // Legacy pre-26.4 Anvil chunks store 4×4×4 (64-entry) biome arrays.
+            // `raw_len(bits, 64)` never collides with `raw_len(bits, 4096)` for
+            // any `bits >= 1`, so upsample transparently to 16×16×16.
+            let legacy_expected = BitStorage::raw_len(bits_on_disc, 64);
+            if kind == ContainerKind::Biomes && longs_u64.len() == legacy_expected {
+                let old_storage = BitStorage::with_data(bits_on_disc, 64, longs_u64).map_err(|_| {
+                    ContainerError::BadDataLen {
+                        got: longs.len(),
+                        expected,
+                    }
+                })?;
+                let mut raw_quarts = [0u32; 64];
+                old_storage.unpack(&mut raw_quarts);
+                let mut quarts = [default; 64];
+                for (dst, &id) in quarts.iter_mut().zip(raw_quarts.iter()) {
+                    *dst = palette_entries.get(id as usize).copied().unwrap_or(default);
+                }
+                return Ok(Self::from_quart_biomes(&quarts));
+            }
             return Err(ContainerError::BadDataLen {
                 got: longs_u64.len(),
                 expected,
@@ -960,8 +1020,8 @@ mod tests {
 
     #[test]
     fn bulk_biomes_preserve_incremental_palette_at_resize_boundaries() {
-        for distinct in [1, 2, 3, 4, 5, 8, 9, 64] {
-            let values = std::array::from_fn::<_, 64, _>(|i| (i % distinct) as u16 ^ 1);
+        for distinct in [1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257] {
+            let values = std::array::from_fn::<_, 4096, _>(|i| (i % distinct) as u16 ^ 1);
             assert_bulk_matches_set(ContainerKind::Biomes, values[0], &values);
         }
     }
@@ -970,11 +1030,8 @@ mod tests {
     fn compact_palette_matches_first_seen_reference_at_every_width() {
         for kind in [ContainerKind::Blocks, ContainerKind::Biomes] {
             for distinct in [1, 2, 3, 16, 17, 32, 64, 128, 256, 300] {
-                if matches!(kind, ContainerKind::Biomes) && distinct > 64 {
-                    continue;
-                }
                 let mut c = PalettedContainer::new(kind, 0);
-                let axis = match kind { ContainerKind::Blocks => 4, ContainerKind::Biomes => 2 };
+                let axis = kind.axis_bits() as usize;
                 let mask = (1 << axis) - 1;
                 for i in 0..kind.entry_count() {
                     // Repeated nonadjacent ids and palette entries no longer used.
@@ -1049,18 +1106,95 @@ mod tests {
         assert_eq!(c.get(0, 0, 0), 3);
         assert_eq!(c.get_and_set(0, 0, 0, 7), 3);
         assert_eq!(c.get(0, 0, 0), 7);
-        for i in 0..64usize {
-            let x = i & 3;
-            let z = (i >> 2) & 3;
-            let y = (i >> 4) & 3;
-            c.set(x, y, z, (i % 64) as u16);
+        for i in 0..4096usize {
+            let x = i & 15;
+            let z = (i >> 4) & 15;
+            let y = (i >> 8) & 15;
+            c.set(x, y, z, (i % 68) as u16);
         }
-        assert_eq!(c.bits_per_entry(), biomes_global_bits());
-        for i in 0..64usize {
-            let x = i & 3;
-            let z = (i >> 2) & 3;
-            let y = (i >> 4) & 3;
-            assert_eq!(c.get(x, y, z), (i % 64) as u16);
+        // 68 distinct biomes fit in indirect Hash(7) on MC 26.4 (indirect up to 8 bits).
+        assert_eq!(c.bits_per_entry(), 7);
+        for i in 0..4096usize {
+            let x = i & 15;
+            let z = (i >> 4) & 15;
+            let y = (i >> 8) & 15;
+            assert_eq!(c.get(x, y, z), (i % 68) as u16);
+        }
+    }
+
+    #[test]
+    fn biomes_26_4_wire_configs_match_vanilla() {
+        // Exact MC 26.4 (protocol 778) biome container bit widths & long counts:
+        // 0->Single, 1..=4->Linear(exact), 5..=8->Hash(exact), 9+->Global.
+        for (distinct, expected_bits, expected_longs) in [
+            (1usize, 0u8, 0usize),
+            (2, 1, 64),
+            (3, 2, 128),
+            (4, 2, 128),
+            (5, 3, 196),
+            (8, 3, 196),
+            (9, 4, 256),
+            (16, 4, 256),
+            (17, 5, 342),
+            (32, 5, 342),
+            (33, 6, 410),
+            (64, 6, 410),
+            (65, 7, 456),
+            (128, 7, 456),
+            (129, 8, 512),
+            (256, 8, 512),
+        ] {
+            let values = std::array::from_fn::<_, 4096, _>(|i| (i % distinct) as u16);
+            let c = PalettedContainer::from_yzx_slice(ContainerKind::Biomes, 0, &values);
+            assert_eq!(c.bits_per_entry(), expected_bits, "distinct={distinct}");
+            assert_eq!(c.storage.raw().len(), expected_longs, "distinct={distinct}");
+            assert!(!c.palette.is_global(), "distinct={distinct} must be indirect or single");
+        }
+        // >256 distinct biomes (custom datapack) transitions to Global.
+        let values = std::array::from_fn::<_, 4096, _>(|i| (i % 300) as u16);
+        let c = PalettedContainer::from_yzx_slice(ContainerKind::Biomes, 0, &values);
+        assert!(c.palette.is_global());
+        assert!(c.bits_per_entry() >= 9);
+    }
+
+    #[test]
+    fn unpack_upgrades_legacy_64_entry_biomes_to_4096() {
+        for distinct in [2usize, 3, 5, 9, 17, 33, 64] {
+            let palette: Vec<u16> = (0..distinct).map(|i| (i as u16) + 1).collect();
+            let bits = ceil_log2(palette.len());
+            let quart_ids: Vec<u32> = (0..64).map(|i| (i % distinct) as u32).collect();
+            let legacy_data: Vec<i64> = BitStorage::from_values(bits, &quart_ids)
+                .raw()
+                .iter()
+                .map(|&l| l as i64)
+                .collect();
+            let upgraded = PalettedContainer::unpack(
+                ContainerKind::Biomes,
+                &palette,
+                Some(&legacy_data),
+                |&v| Some(v),
+                0,
+                "legacy-biome-test",
+            )
+            .expect("legacy 64-entry biome array should auto-upgrade");
+            for qy in 0..4usize {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let expected = palette[((qy << 4) | (qz << 2) | qx) % distinct];
+                        for dy in 0..4 {
+                            for dz in 0..4 {
+                                for dx in 0..4 {
+                                    assert_eq!(
+                                        upgraded.get(qx * 4 + dx, qy * 4 + dy, qz * 4 + dz),
+                                        expected,
+                                        "distinct={distinct} q=({qx},{qy},{qz}) d=({dx},{dy},{dz})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1230,33 +1364,41 @@ mod tests {
             }
         }
 
-        // Biomes: 0 (Single), 1 (2), 2 (3..=4), 3 (5..=8), Global (9+) across all 64 indices.
-        let biome_limit = 1usize << ContainerKind::Biomes.global_bits();
+        // Biomes (MC 26.4): 0 (Single), 1..=4 (Linear), 5..=8 (Hash), Global (257+) across all 4096 indices.
         for (distinct, expected_bits) in [
             (1usize, 0u8),
             (2, 1),
             (4, 2),
             (5, 3),
             (8, 3),
-            (9.min(biome_limit), ContainerKind::Biomes.global_bits()),
-            (32.min(biome_limit), ContainerKind::Biomes.global_bits()),
+            (9, 4),
+            (16, 4),
+            (17, 5),
+            (32, 5),
+            (33, 6),
+            (64, 6),
+            (65, 7),
+            (128, 7),
+            (129, 8),
+            (256, 8),
+            (300, biomes_global_bits().max(9)),
         ] {
             let mut b = PalettedContainer::new(ContainerKind::Biomes, 0);
-            let mut model = [0u16; 64];
-            for i in 0..64usize {
-                let x = i & 3;
-                let z = (i >> 2) & 3;
-                let y = (i >> 4) & 3;
+            let mut model = [0u16; 4096];
+            for i in 0..4096usize {
+                let x = i & 15;
+                let z = (i >> 4) & 15;
+                let y = (i >> 8) & 15;
                 let v = (i % distinct) as u16;
                 let prev = b.get_and_set(x, y, z, v);
                 assert_eq!(prev, model[i], "biomes prev distinct={distinct} i={i}");
                 model[i] = v;
             }
             assert_eq!(b.bits_per_entry(), expected_bits, "biomes bits distinct={distinct}");
-            for i in 0..64usize {
-                let x = i & 3;
-                let z = (i >> 2) & 3;
-                let y = (i >> 4) & 3;
+            for i in 0..4096usize {
+                let x = i & 15;
+                let z = (i >> 4) & 15;
+                let y = (i >> 8) & 15;
                 assert_eq!(b.get(x, y, z), model[i], "biomes get distinct={distinct} i={i}");
             }
         }

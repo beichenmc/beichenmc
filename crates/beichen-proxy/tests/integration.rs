@@ -497,7 +497,7 @@ fn parses_production_deploy_beichenmc_proxy_toml() {
     assert_eq!(cfg.luckperms.redis_channel, "luckperms:update");
     assert_eq!(cfg.auth.floodgate_policy, beichen_auth::FloodgatePolicy::RequireAuth);
     assert_eq!(cfg.via.min_protocol, 763);
-    assert_eq!(cfg.via.max_protocol, 777);
+    assert_eq!(cfg.via.max_protocol, 778);
 }
 
 #[tokio::test]

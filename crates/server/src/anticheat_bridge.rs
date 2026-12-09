@@ -104,10 +104,20 @@ pub fn sync_world_xray_encoders(server: &mut Server) {
 
 /// Register a joining player in the anticheat engine.
 pub fn on_player_join(server: &mut Server, eid: i32) {
-    let Some((pos, on_ground, proto, uuid, name, is_native_bedrock)) = server.0
+    let Some((pos, on_ground, proto, uuid, name, is_native_bedrock, is_bedrock_touch)) = server.0
         .players.players
         .get(&eid)
-        .map(|p| (p.pos, p.on_ground, p.handshake.protocol_version, p.identity.uuid, p.identity.name.clone(), p.conn.is_bedrock()))
+        .map(|p| {
+            (
+                p.pos,
+                p.on_ground,
+                p.handshake.protocol_version,
+                p.identity.uuid,
+                p.identity.name.clone(),
+                p.conn.is_bedrock(),
+                p.conn.bedrock_meta().is_some_and(|m| m.input_mode == 2),
+            )
+        })
     else {
         return;
     };
@@ -117,10 +127,11 @@ pub fn on_player_join(server: &mut Server, eid: i32) {
     // Seed initial version tier from native Bedrock protocol or Floodgate UUID convention
     // (high 64 bits == 0) until signed `beichen:client_meta` arrives from the proxy.
     let is_bedrock = is_native_bedrock || ((uuid.as_u128() >> 64) == 0 && uuid != uuid::Uuid::nil());
-    let profile = ClientVersionProfile::from_client(
+    let profile = ClientVersionProfile::from_client_with_input(
         proto,
         mc_data::PROTOCOL_VERSION,
         is_bedrock,
+        is_bedrock_touch,
     );
     server.0.services.anticheat.engine.set_player_version(pid, profile);
     sync_guest_net_telemetry(server, eid);
@@ -320,11 +331,67 @@ pub fn on_player_firework_boost(server: &mut Server, eid: i32) {
         .record_firework_boost(PlayerId(eid as u64), 4);
 }
 
+/// Note a canceled/rolled-back Elytra firework rocket or mid-flight glide cancel
+/// (Bedrock 6-tick rollback grace).
+pub fn on_firework_cancel(server: &mut Server, eid: i32) {
+    server.0
+        .services.anticheat
+        .engine
+        .record_firework_cancel(PlayerId(eid as u64), 6);
+}
+
+/// Record a Riptide trident spin-attack launch (20-tick Bedrock movement grace).
+pub fn on_riptide_launch(server: &mut Server, eid: i32) {
+    server.0
+        .services.anticheat
+        .engine
+        .record_riptide_launch(PlayerId(eid as u64));
+}
+
+/// Record a server Wind Charge impulse for Bedrock vertical/horizontal envelope tracking.
+pub fn on_wind_charge_impulse(server: &mut Server, eid: i32, vel: Vec3) {
+    let tick = server.0.core.tick_count;
+    server.0
+        .services.anticheat
+        .engine
+        .record_wind_charge_impulse(PlayerId(eid as u64), vel, tick);
+}
+
+/// Notify anticheat of a dimension change (resets anchor + arms Bedrock 5-tick abstention).
+pub fn on_dimension_change(server: &mut Server, eid: i32, spawn_pos: Vec3, on_ground: bool) {
+    server.0
+        .services.anticheat
+        .engine
+        .notify_dimension_change(PlayerId(eid as u64), spawn_pos, on_ground);
+}
+
+/// Notify anticheat of a gamemode change (arms Bedrock 5-tick abstention).
+pub fn on_gamemode_change(server: &mut Server, eid: i32) {
+    server.0
+        .services.anticheat
+        .engine
+        .notify_gamemode_change(PlayerId(eid as u64));
+}
+
+/// Notify anticheat of a mount/dismount transition (arms Bedrock 5-tick abstention).
+pub fn on_mount_change(server: &mut Server, eid: i32) {
+    server.0
+        .services.anticheat
+        .engine
+        .notify_mount_change(PlayerId(eid as u64));
+}
+
 /// Inform movement verifier of an authoritative server velocity / knockback impulse,
 /// pinning it with a monotonic `ClientboundPing` transaction barrier when active.
 pub fn on_player_velocity(server: &mut Server, eid: i32, vel: Vec3) {
     let tick = server.0.core.tick_count;
-    let tx_id = if server.0.services.anticheat.engine.config.enabled {
+    let is_bedrock = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .is_some_and(|p| p.conn.is_bedrock());
+    let tx_id = if server.0.services.anticheat.engine.config.enabled && !is_bedrock {
         send_ac_ping(server, eid)
     } else {
         None
@@ -336,18 +403,32 @@ pub fn on_player_velocity(server: &mut Server, eid: i32, vel: Vec3) {
 }
 
 /// Inform movement verifier of an additive explosion knockback delta (`ClientboundExplodePacket`,
-/// `MH-053` / `MH-037`), pinned by a monotonic `ClientboundPing` transaction barrier.
+/// `MH-053` / `MH-037`), pinned by a monotonic `ClientboundPing` transaction barrier for Java
+/// and routed through Bedrock's Wind Charge / explosion impulse envelope for Bedrock clients.
 pub fn on_player_explosion_velocity(server: &mut Server, eid: i32, vel: Vec3) {
     let tick = server.0.core.tick_count;
-    let tx_id = if server.0.services.anticheat.engine.config.enabled {
-        send_ac_ping(server, eid)
+    let is_bedrock = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .is_some_and(|p| p.conn.is_bedrock());
+    if is_bedrock {
+        server.0
+            .services.anticheat
+            .engine
+            .record_wind_charge_impulse(PlayerId(eid as u64), vel, tick);
     } else {
-        None
-    };
-    server.0
-        .services.anticheat
-        .engine
-        .push_explosion_velocity_tx(PlayerId(eid as u64), vel, tick, tx_id);
+        let tx_id = if server.0.services.anticheat.engine.config.enabled {
+            send_ac_ping(server, eid)
+        } else {
+            None
+        };
+        server.0
+            .services.anticheat
+            .engine
+            .push_explosion_velocity_tx(PlayerId(eid as u64), vel, tick, tx_id);
+    }
     record_acoustic(server, eid, ImpulseKind::Explosion);
 }
 
@@ -703,6 +784,14 @@ fn build_player_context(p: &mut Player) -> PlayerContext {
         let bs = p.attributes.base_value("movement_speed") as f32;
         if bs > 0.0 && bs.is_finite() { bs } else { 0.1 }
     };
+    let gravity = {
+        let g = p.attributes.value("gravity");
+        if g.is_finite() && g >= 0.0 { g } else { 0.08 }
+    };
+    let jump_strength = {
+        let j = p.attributes.value("jump_strength");
+        if j.is_finite() && j >= 0.0 { j } else { 0.42 }
+    };
     PlayerContext {
         base_speed,
         speed_level: effect_level(p, "minecraft:speed"),
@@ -726,6 +815,8 @@ fn build_player_context(p: &mut Player) -> PlayerContext {
         half_extents: pose_half_extents(p.pose),
         rtt_ticks,
         declared_input,
+        gravity,
+        jump_strength,
         ..PlayerContext::default()
     }
 }
@@ -859,13 +950,38 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
             Some(krtt) if krtt > 0 => pong_rtt_us.min(u64::from(krtt).max(20_000)),
             _ => pong_rtt_us,
         };
+        let creative = p.gamemode == player::GAMEMODE_CREATIVE;
+        let attr_reach = p.attributes.value_now("entity_interaction_range");
+        let mut max_reach = if attr_reach.is_finite() && attr_reach > 0.0 {
+            Some(attr_reach)
+        } else {
+            None
+        };
+        // Respect MC 26.4 piercing weapons (e.g. spears) whose `AttackRange` exceeds base 3.0b.
+        if let Some(stack) = p
+            .inventory
+            .slots
+            .get(p.inventory.selected_flat())
+            .and_then(|s| s.0.as_ref())
+            && crate::gameplay::spear::is_piercing_weapon(stack)
+        {
+            let defaults = beichen_menu::defaults::for_item(stack.item);
+            let comps = mc_rules::spear::SpearComponents::resolve(Some(&defaults.patch), None);
+            let range = comps.range_with(attr_reach.max(3.0) as f32);
+            let spear_reach =
+                f64::from(range.effective_max_range(true, creative)) + f64::from(range.hitbox_margin);
+            if spear_reach.is_finite() && spear_reach > 0.0 {
+                max_reach = Some(max_reach.map_or(spear_reach, |r| r.max(spear_reach)));
+            }
+        }
         let inp = AttackCheckInput {
             attacker_eye: Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
             y_rot: p.y_rot,
             x_rot: p.x_rot,
             tick: server.0.core.tick_count,
-            creative: p.gamemode == player::GAMEMODE_CREATIVE,
+            creative,
             rtt_us,
+            max_reach,
         };
         (
             p.level,
@@ -1039,6 +1155,12 @@ pub fn check_block_place(
             return true;
         };
         let eye_h = player::pose_eye_height(p.pose);
+        let block_reach = p.attributes.value_now("block_interaction_range");
+        let max_reach = if block_reach.is_finite() && block_reach > 0.0 {
+            Some(block_reach)
+        } else {
+            None
+        };
         (
             p.level,
             p.identity.name.clone(),
@@ -1052,6 +1174,7 @@ pub fn check_block_place(
                 face,
                 creative: p.gamemode == player::GAMEMODE_CREATIVE,
                 tick: server.0.core.tick_count,
+                max_reach,
             },
         )
     };
@@ -1095,6 +1218,12 @@ pub fn check_block_break(
             return true;
         };
         let eye_h = player::pose_eye_height(p.pose);
+        let block_reach = p.attributes.value_now("block_interaction_range");
+        let max_reach = if block_reach.is_finite() && block_reach > 0.0 {
+            Some(block_reach)
+        } else {
+            None
+        };
         (
             p.level,
             p.identity.name.clone(),
@@ -1109,6 +1238,7 @@ pub fn check_block_break(
                 expected_ticks,
                 elapsed_ticks,
                 tick: server.0.core.tick_count,
+                max_reach,
             },
         )
     };

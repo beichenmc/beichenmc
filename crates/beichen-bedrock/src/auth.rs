@@ -6,25 +6,28 @@
 //! - Modern (`818+` / `26.x`): `{ "AuthenticationType": i32, "Certificate": "<json>", "Token": "<jwt>" }`
 //! - Legacy: `{ "chain": ["<jwt>", ...] }`
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use p384::ecdsa::signature::Verifier as EcVerifier;
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use p384::pkcs8::DecodePublicKey;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::signature::Verifier as RsaVerifier;
 use rsa::{BigUint, RsaPublicKey};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{BedrockAuthType, GeyserConfig};
-use crate::crypto::{encode_spki_b64, generate_p384_secret_key};
+use crate::crypto::{decode_spki_public_key, encode_spki_b64, generate_p384_secret_key};
 use crate::proto::packets::LoginPacketData;
 
 /// Official Mojang Bedrock Edition P-384 SPKI root public key (Base64 DER) for legacy chains.
@@ -46,6 +49,10 @@ const MAX_CHAIN_LEN: usize = 8;
 const JWT_CLOCK_SKEW_SECS: i64 = 300;
 /// Default JWKS cache TTL.
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Minimum cooldown between forced JWKS refreshes triggered by an unknown `kid`.
+const JWKS_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// HTTP timeout for fetching Mojang OIDC JWKS.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Decoded Bedrock player skin payload extracted from `clientData` JWT.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,9 +123,221 @@ pub struct BedrockIdentity {
     pub authenticated_via_oidc: bool,
 }
 
+/// Cryptographically verified NetherNet SDP `a=identity:` transport identity extracted
+/// before `str0m` WebRTC peer allocation and delivered on [`crate::raknet::session::BedrockTransportConn`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedTransportIdentity {
+    /// Canonical Standard Base64 SPKI DER encoding of the client's P-384 `cpk` public key.
+    pub cpk_spki_b64: String,
+    /// Xbox Live numeric XUID (`xid` claim) when authenticated via an OIDC `MultiplayerToken`
+    /// (empty when authenticated via a self-signed ES384 transport identity).
+    pub xuid: String,
+}
+
+/// Verify that an authenticated Bedrock `Login` [`BedrockIdentity`] matches the pre-negotiated
+/// NetherNet WebRTC transport [`VerifiedTransportIdentity`].
+///
+/// Enforces exact P-384 public key equality (`client_public_key_b64 == cpk_spki_b64`, comparing
+/// decoded SPKI keys when valid DER to tolerate padding variants) and, when both XUIDs are
+/// non-empty, exact XUID equality.
+pub fn verify_transport_identity_binding(
+    identity: &BedrockIdentity,
+    transport: &VerifiedTransportIdentity,
+) -> Result<()> {
+    let login_key = identity.client_public_key_b64.trim();
+    let transport_key = transport.cpk_spki_b64.trim();
+    if login_key.is_empty() {
+        bail!("Bedrock Login identity missing client_public_key_b64 for transport binding");
+    }
+    if transport_key.is_empty() {
+        bail!("NetherNet transport identity missing cpk_spki_b64 for transport binding");
+    }
+
+    let keys_match = match (
+        decode_spki_public_key(login_key),
+        decode_spki_public_key(transport_key),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => login_key == transport_key,
+    };
+    if !keys_match {
+        bail!("Bedrock Login client public key does not match NetherNet transport identity cpk");
+    }
+
+    if !identity.xuid.is_empty()
+        && !transport.xuid.is_empty()
+        && identity.xuid != transport.xuid
+    {
+        bail!(
+            "Bedrock Login XUID {:?} does not match NetherNet transport identity XUID {:?}",
+            identity.xuid,
+            transport.xuid
+        );
+    }
+
+    Ok(())
+}
+
+/// Linked Java Edition account metadata mapped from an authenticated Bedrock Xbox Live XUID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedAccount {
+    pub xuid: String,
+    pub java_uuid: Uuid,
+    pub java_username: String,
+    pub linked_at: i64,
+}
+
+/// Persistent account-linking backend mapping Bedrock Xbox Live XUIDs to Java Edition accounts.
+pub trait AccountLinkStore: Send + Sync {
+    fn lookup_by_xuid(&self, xuid: &str) -> Result<Option<LinkedAccount>>;
+    fn link_account(&self, xuid: &str, java_uuid: Uuid, java_username: &str) -> Result<LinkedAccount>;
+    fn unlink_xuid(&self, xuid: &str) -> Result<bool>;
+}
+
+/// SQLite-backed [`AccountLinkStore`] using the `bedrock_account_links` table.
+pub struct SqliteAccountLinkStore {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for SqliteAccountLinkStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteAccountLinkStore").finish_non_exhaustive()
+    }
+}
+
+impl SqliteAccountLinkStore {
+    /// Open or create a SQLite account-link database at `path` and initialize its schema.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for account link db {}",
+                    path.display()
+                )
+            })?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open account link db {}", path.display()))?;
+        Self::init_connection(conn)
+    }
+
+    /// Open an ephemeral in-memory SQLite account-link store (ideal for unit tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()
+            .context("failed to open in-memory SQLite account link db")?;
+        Self::init_connection(conn)
+    }
+
+    fn init_connection(conn: Connection) -> Result<Self> {
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bedrock_account_links (
+                xuid TEXT PRIMARY KEY,
+                java_uuid TEXT NOT NULL,
+                java_username TEXT NOT NULL,
+                linked_at INTEGER NOT NULL
+            );",
+        )
+        .context("failed to initialize bedrock_account_links table")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl AccountLinkStore for SqliteAccountLinkStore {
+    fn lookup_by_xuid(&self, xuid: &str) -> Result<Option<LinkedAccount>> {
+        let trimmed = xuid.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let guard = self.conn.lock();
+        let row: Option<(String, String, String, i64)> = guard
+            .query_row(
+                "SELECT xuid, java_uuid, java_username, linked_at
+                 FROM bedrock_account_links
+                 WHERE xuid = ?1",
+                params![trimmed],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .context("failed to query bedrock_account_links")?;
+        match row {
+            Some((xuid, uuid_str, java_username, linked_at)) => {
+                let java_uuid = Uuid::parse_str(&uuid_str)
+                    .with_context(|| format!("invalid stored java_uuid {uuid_str:?}"))?;
+                Ok(Some(LinkedAccount {
+                    xuid,
+                    java_uuid,
+                    java_username,
+                    linked_at,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn link_account(
+        &self,
+        xuid: &str,
+        java_uuid: Uuid,
+        java_username: &str,
+    ) -> Result<LinkedAccount> {
+        let xuid = xuid.trim();
+        let java_username = java_username.trim();
+        if xuid.is_empty() {
+            bail!("cannot link empty XUID");
+        }
+        if java_username.is_empty() {
+            bail!("cannot link empty Java username");
+        }
+        let linked_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let guard = self.conn.lock();
+        guard
+            .execute(
+                "INSERT INTO bedrock_account_links (xuid, java_uuid, java_username, linked_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(xuid) DO UPDATE SET
+                     java_uuid = excluded.java_uuid,
+                     java_username = excluded.java_username,
+                     linked_at = excluded.linked_at",
+                params![xuid, java_uuid.to_string(), java_username, linked_at],
+            )
+            .context("failed to upsert bedrock_account_links row")?;
+        Ok(LinkedAccount {
+            xuid: xuid.to_string(),
+            java_uuid,
+            java_username: java_username.to_string(),
+            linked_at,
+        })
+    }
+
+    fn unlink_xuid(&self, xuid: &str) -> Result<bool> {
+        let trimmed = xuid.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let guard = self.conn.lock();
+        let deleted = guard
+            .execute(
+                "DELETE FROM bedrock_account_links WHERE xuid = ?1",
+                params![trimmed],
+            )
+            .context("failed to delete bedrock_account_links row")?;
+        Ok(deleted > 0)
+    }
+}
+
 /// Parsed JWKS key set supporting RSA (`RS256`) and EC P-384 (`ES384`) keys.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JwksKeySet {
+    #[serde(default)]
     pub keys: Vec<JwkEntry>,
 }
 
@@ -162,6 +381,10 @@ impl JwksKeySet {
         Ok(Self { keys: parsed.keys })
     }
 
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|e| anyhow!("failed to serialize JWKS JSON: {e}"))
+    }
+
     pub fn find_by_kid(&self, kid: &str) -> Option<&JwkEntry> {
         if kid.is_empty() {
             self.keys.first()
@@ -171,11 +394,23 @@ impl JwksKeySet {
     }
 }
 
-/// Thread-safe cached Mojang OIDC JWKS store with automatic TTL expiry.
+#[derive(Debug, Default)]
+struct JwksCacheState {
+    keys: Option<JwksKeySet>,
+    fetched_at: Option<Instant>,
+    last_refresh_attempt: Option<Instant>,
+}
+
+/// Thread-safe cached Mojang OIDC JWKS store with stale-while-revalidate outage tolerance,
+/// optional on-disk bootstrap/persistence cache, and rate-limited unknown-`kid` refresh.
 #[derive(Debug, Clone)]
 pub struct JwksCache {
-    inner: Arc<RwLock<Option<(Instant, JwksKeySet)>>>,
+    inner: Arc<RwLock<JwksCacheState>>,
     jwks_url: String,
+    disk_cache_path: Option<PathBuf>,
+    ttl: Duration,
+    kid_refresh_cooldown: Duration,
+    refresh_attempts: Arc<AtomicU64>,
 }
 
 impl Default for JwksCache {
@@ -186,50 +421,222 @@ impl Default for JwksCache {
 
 impl JwksCache {
     pub fn new(jwks_url: String) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(None)),
-            jwks_url,
+        Self::with_options(jwks_url, None, JWKS_CACHE_TTL, JWKS_KID_REFRESH_COOLDOWN)
+    }
+
+    /// Construct a cache with explicit disk cache path, TTL, and forced-refresh cooldown.
+    pub fn with_options(
+        jwks_url: String,
+        disk_cache_path: Option<PathBuf>,
+        ttl: Duration,
+        kid_refresh_cooldown: Duration,
+    ) -> Self {
+        let mut state = JwksCacheState::default();
+        if let Some(ref path) = disk_cache_path
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(ks) = JwksKeySet::from_json(&raw)
+            && !ks.keys.is_empty()
+        {
+            // Bootstrapped from disk as stale so first online call refreshes when reachable,
+            // while remaining immediately usable if Mojang's JWKS endpoint is down at boot.
+            state.keys = Some(ks);
+            state.fetched_at = None;
         }
+        Self {
+            inner: Arc::new(RwLock::new(state)),
+            jwks_url,
+            disk_cache_path,
+            ttl,
+            kid_refresh_cooldown,
+            refresh_attempts: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Attach an optional disk cache path (loading any previously persisted JWKS as stale fallback).
+    pub fn with_disk_cache(self, path: impl Into<PathBuf>) -> Self {
+        Self::with_options(
+            self.jwks_url,
+            Some(path.into()),
+            self.ttl,
+            self.kid_refresh_cooldown,
+        )
     }
 
     /// Construct a cache pre-populated with a static JWKS (ideal for offline/unit tests).
     pub fn from_static(keys: JwksKeySet) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Some((Instant::now(), keys)))),
+            inner: Arc::new(RwLock::new(JwksCacheState {
+                keys: Some(keys),
+                fetched_at: Some(Instant::now()),
+                last_refresh_attempt: None,
+            })),
             jwks_url: String::new(),
+            disk_cache_path: None,
+            ttl: JWKS_CACHE_TTL,
+            kid_refresh_cooldown: JWKS_KID_REFRESH_COOLDOWN,
+            refresh_attempts: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Return the total number of outbound HTTP JWKS refresh attempts made by this cache.
+    pub fn refresh_attempts(&self) -> u64 {
+        self.refresh_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Seed the cache with a last-known-good JWKS marked stale (forces a refresh attempt on next
+    /// lookup while preserving stale-while-revalidate fallback on outage).
+    pub fn seed_stale(&self, keys: JwksKeySet) {
+        let mut guard = self.inner.write();
+        guard.keys = Some(keys);
+        guard.fetched_at = None;
     }
 
     /// Return currently cached JWKS if present and fresh.
     pub fn get_cached(&self) -> Option<JwksKeySet> {
         let guard = self.inner.read();
-        guard.as_ref().and_then(|(ts, ks)| {
-            if self.jwks_url.is_empty() || ts.elapsed() < JWKS_CACHE_TTL {
-                Some(ks.clone())
-            } else {
-                None
-            }
-        })
+        let ks = guard.keys.as_ref()?;
+        if self.jwks_url.is_empty()
+            || guard.fetched_at.is_some_and(|ts| ts.elapsed() < self.ttl)
+        {
+            Some(ks.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Return currently cached JWKS even if stale (last-known-good keys).
+    pub fn get_cached_stale(&self) -> Option<JwksKeySet> {
+        self.inner.read().keys.clone()
     }
 
     /// Fetch and cache Mojang's OIDC JWKS over HTTPS if missing or expired.
+    /// Never panics on upstream HTTP/parse outages: serves last-known-good stale JWKS when available.
     pub async fn get_or_fetch(&self) -> Result<JwksKeySet> {
         if let Some(ks) = self.get_cached() {
             return Ok(ks);
         }
         if self.jwks_url.is_empty() {
+            if let Some(stale) = self.get_cached_stale() {
+                return Ok(stale);
+            }
             bail!("JWKS cache is empty and no jwks_url configured");
         }
-        let resp = reqwest::get(&self.jwks_url)
+        // Respect refresh cooldown when we already have stale keys so outages don't stall every login.
+        {
+            let guard = self.inner.read();
+            if let Some(ref stale) = guard.keys
+                && guard
+                    .last_refresh_attempt
+                    .is_some_and(|t| t.elapsed() < self.kid_refresh_cooldown)
+            {
+                return Ok(stale.clone());
+            }
+        }
+        self.refresh_from_remote().await
+    }
+
+    /// Retrieve JWKS ensuring `kid` is checked: if `kid` is missing from a fresh cache, performs
+    /// a rate-limited forced refresh (at most once per `kid_refresh_cooldown`, default 30s) and
+    /// falls back to the last-known-good cached JWKS on upstream failure.
+    pub async fn get_or_fetch_for_kid(&self, kid: &str) -> Result<JwksKeySet> {
+        if let Some(ks) = self.get_cached() {
+            if kid.is_empty() || ks.find_by_kid(kid).is_some() || self.jwks_url.is_empty() {
+                return Ok(ks);
+            }
+            // Unknown kid: rate-limit forced refreshes to avoid amplification on forged kid floods.
+            {
+                let guard = self.inner.read();
+                if guard
+                    .last_refresh_attempt
+                    .is_some_and(|t| t.elapsed() < self.kid_refresh_cooldown)
+                {
+                    return Ok(ks);
+                }
+            }
+            return self.refresh_from_remote().await;
+        }
+        self.get_or_fetch().await
+    }
+
+    async fn refresh_from_remote(&self) -> Result<JwksKeySet> {
+        {
+            let mut guard = self.inner.write();
+            guard.last_refresh_attempt = Some(Instant::now());
+        }
+        self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+
+        let fetched = self.fetch_remote_once().await;
+        match fetched {
+            Ok(ks) => {
+                if let Some(ref path) = self.disk_cache_path {
+                    self.persist_to_disk(path, &ks);
+                }
+                let mut guard = self.inner.write();
+                guard.keys = Some(ks.clone());
+                guard.fetched_at = Some(Instant::now());
+                Ok(ks)
+            }
+            Err(err) => {
+                if let Some(stale) = self.get_cached_stale() {
+                    tracing::warn!(
+                        url = %self.jwks_url,
+                        err = %err,
+                        "Mojang OIDC JWKS refresh failed; serving stale cached keys"
+                    );
+                    Ok(stale)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn fetch_remote_once(&self) -> Result<JwksKeySet> {
+        let client = reqwest::Client::builder()
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .build()
+            .map_err(|e| anyhow!("failed to build JWKS HTTP client: {e}"))?;
+        let resp = client
+            .get(&self.jwks_url)
+            .send()
             .await
             .map_err(|e| anyhow!("failed to fetch Mojang OIDC JWKS: {e}"))?;
+        if !resp.status().is_success() {
+            bail!("Mojang OIDC JWKS returned HTTP {}", resp.status());
+        }
         let text = resp
             .text()
             .await
             .map_err(|e| anyhow!("failed to read Mojang OIDC JWKS body: {e}"))?;
         let ks = JwksKeySet::from_json(&text)?;
-        *self.inner.write() = Some((Instant::now(), ks.clone()));
+        if ks.keys.is_empty() {
+            bail!("Mojang OIDC JWKS response contained zero keys");
+        }
         Ok(ks)
+    }
+
+    fn persist_to_disk(&self, path: &Path, ks: &JwksKeySet) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(path = %path.display(), err = %e, "failed to create JWKS disk cache dir");
+            return;
+        }
+        match ks.to_json() {
+            Ok(json) => {
+                let tmp = path.with_extension("jwks.tmp");
+                if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                    return;
+                }
+                if let Err(e) = std::fs::write(path, json) {
+                    tracing::warn!(path = %path.display(), err = %e, "failed to write JWKS disk cache");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(err = %e, "failed to serialize JWKS for disk cache");
+            }
+        }
     }
 }
 
@@ -255,11 +662,11 @@ struct ChainWrapper {
 #[derive(Debug, Deserialize)]
 pub(crate) struct JwtHeader {
     #[serde(default)]
-    alg: String,
+    pub(crate) alg: String,
     #[serde(default)]
-    x5u: String,
+    pub(crate) x5u: String,
     #[serde(default)]
-    kid: String,
+    pub(crate) kid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,14 +813,14 @@ impl ClientDataPayload {
     }
 }
 
-fn decode_b64url(seg: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_b64url(seg: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(seg)
         .or_else(|_| URL_SAFE.decode(seg))
         .map_err(|e| anyhow!("invalid base64url segment: {e}"))
 }
 
-fn decode_b64_any(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_b64_any(s: &str) -> Result<Vec<u8>> {
     let t = s.trim();
     if t.is_empty() {
         return Ok(Vec::new());
@@ -440,13 +847,13 @@ fn decode_b64_utf8_or_raw(s: &str) -> String {
         .unwrap_or_else(|| t.to_string())
 }
 
-fn decode_spki_key(b64: &str) -> Result<P384VerifyingKey> {
+pub(crate) fn decode_spki_key(b64: &str) -> Result<P384VerifyingKey> {
     let der = decode_b64_any(b64)?;
     P384VerifyingKey::from_public_key_der(&der)
         .map_err(|e| anyhow!("invalid P-384 SPKI public key: {e}"))
 }
 
-fn split_jwt(jwt: &str) -> Result<(&str, &str, &str)> {
+pub(crate) fn split_jwt(jwt: &str) -> Result<(&str, &str, &str)> {
     let mut parts = jwt.split('.');
     let h = parts.next().ok_or_else(|| anyhow!("missing JWT header"))?;
     let p = parts.next().ok_or_else(|| anyhow!("missing JWT payload"))?;
@@ -462,7 +869,7 @@ fn decode_jwt_payload(jwt: &str) -> Result<Vec<u8>> {
     decode_b64url(payload_b64)
 }
 
-fn check_timestamps(exp: Option<i64>, nbf: Option<i64>, now_secs: i64) -> Result<()> {
+pub(crate) fn check_timestamps(exp: Option<i64>, nbf: Option<i64>, now_secs: i64) -> Result<()> {
     if let Some(exp) = exp
         && now_secs > exp.saturating_add(JWT_CLOCK_SKEW_SECS)
     {
@@ -1251,5 +1658,147 @@ mod security_tests {
         assert_ne!(b, "B_");
         assert_ne!(a, b);
         assert!(a.len() <= 16 && b.len() <= 16);
+    }
+
+    #[test]
+    fn transport_identity_binding_passes_and_rejects_mismatches() {
+        let (raw, jwks, _client_sk) =
+            build_oidc_es384_test_login_packet(944, "BoundPlayer", "2535400000004321");
+        let login = decode_login(&raw.body).expect("decode oidc login");
+        let cfg = GeyserConfig {
+            auth_type: BedrockAuthType::Floodgate,
+            ..GeyserConfig::default()
+        };
+        let id = parse_login_identity_full(&login, &cfg, MOJANG_BEDROCK_ROOT_KEY_B64, Some(&jwks))
+            .expect("valid OIDC login");
+
+        // Exact CPK + XUID match passes
+        let matching = VerifiedTransportIdentity {
+            cpk_spki_b64: id.client_public_key_b64.clone(),
+            xuid: "2535400000004321".to_string(),
+        };
+        verify_transport_identity_binding(&id, &matching).expect("matching binding must succeed");
+
+        // Self-signed transport identity (empty transport XUID, matching CPK) passes
+        let self_signed = VerifiedTransportIdentity {
+            cpk_spki_b64: id.client_public_key_b64.trim_end_matches('=').to_string(),
+            xuid: String::new(),
+        };
+        verify_transport_identity_binding(&id, &self_signed)
+            .expect("unpadded CPK with empty transport XUID must succeed");
+
+        // Mismatched CPK fails
+        let other_sk = generate_p384_secret_key();
+        let wrong_cpk = VerifiedTransportIdentity {
+            cpk_spki_b64: encode_spki_b64(&other_sk.public_key()).unwrap(),
+            xuid: id.xuid.clone(),
+        };
+        assert!(
+            verify_transport_identity_binding(&id, &wrong_cpk).is_err(),
+            "mismatched CPK must fail transport identity binding"
+        );
+
+        // Mismatched XUID fails
+        let wrong_xuid = VerifiedTransportIdentity {
+            cpk_spki_b64: id.client_public_key_b64.clone(),
+            xuid: "2535499999999999".to_string(),
+        };
+        assert!(
+            verify_transport_identity_binding(&id, &wrong_xuid).is_err(),
+            "mismatched XUID must fail transport identity binding"
+        );
+    }
+
+    #[test]
+    fn sqlite_account_link_store_roundtrip() {
+        let store = SqliteAccountLinkStore::open_in_memory().expect("open in-memory store");
+        let xuid = "2535400000007777";
+        assert!(store.lookup_by_xuid(xuid).unwrap().is_none());
+
+        let uuid1 = Uuid::new_v4();
+        let linked = store.link_account(xuid, uuid1, "JavaHero").unwrap();
+        assert_eq!(linked.xuid, xuid);
+        assert_eq!(linked.java_uuid, uuid1);
+        assert_eq!(linked.java_username, "JavaHero");
+        assert!(linked.linked_at > 0);
+
+        let found = store.lookup_by_xuid(xuid).unwrap().expect("linked account present");
+        assert_eq!(found, linked);
+
+        // Upsert updates existing link cleanly
+        let uuid2 = Uuid::new_v4();
+        let updated = store.link_account(xuid, uuid2, "JavaHeroV2").unwrap();
+        assert_eq!(updated.java_uuid, uuid2);
+        assert_eq!(updated.java_username, "JavaHeroV2");
+        let found2 = store.lookup_by_xuid(xuid).unwrap().expect("updated account present");
+        assert_eq!(found2.java_uuid, uuid2);
+        assert_eq!(found2.java_username, "JavaHeroV2");
+
+        // Unlink removes row and returns false on repeat unlink
+        assert!(store.unlink_xuid(xuid).unwrap());
+        assert!(!store.unlink_xuid(xuid).unwrap());
+        assert!(store.lookup_by_xuid(xuid).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn jwks_cache_serves_stale_on_outage_and_rate_limits_kid_refresh() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_, initial_jwks, _) =
+            build_oidc_es384_test_login_packet(944, "CachePlayer", "2535400000008888");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "beichen-jwks-test-{}.json",
+            Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_path, initial_jwks.to_json().unwrap()).unwrap();
+
+        // Bind a local listener that immediately returns HTTP 503 (simulating Mojang JWKS outage).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown")
+                    .await;
+            }
+        });
+
+        // Cold boot loads disk cache as stale, attempts 1 refresh -> fails -> serves stale keys!
+        let cache = JwksCache::with_options(
+            format!("http://{addr}/keys"),
+            Some(tmp_path.clone()),
+            Duration::from_secs(3600),
+            Duration::from_secs(30),
+        );
+        let ks = cache
+            .get_or_fetch()
+            .await
+            .expect("must fall back to stale disk-bootstrapped JWKS on 503 outage");
+        assert_eq!(ks.keys.len(), 1);
+        assert_eq!(ks.keys[0].kid, "test-es384-1");
+        assert_eq!(cache.refresh_attempts(), 1);
+
+        // Subsequent unknown-kid requests within 30s cooldown MUST NOT hammer the remote endpoint!
+        for _ in 0..5 {
+            let ks2 = cache
+                .get_or_fetch_for_kid("unknown-kid-flood")
+                .await
+                .expect("must still serve cached JWKS while rate-limited");
+            assert_eq!(ks2.keys[0].kid, "test-es384-1");
+        }
+        assert_eq!(
+            cache.refresh_attempts(),
+            1,
+            "unknown-kid forced refreshes must be rate-limited within cooldown"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

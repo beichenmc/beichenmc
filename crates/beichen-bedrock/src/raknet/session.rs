@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::auth::VerifiedTransportIdentity;
 use crate::raknet::codec::{
     decode_ack_or_nack, decode_frame_set, encode_ack_or_nack, encode_connected_pong,
     encode_connection_request_accepted, encode_frame_set, Frame, FrameSet, Reliability, SplitInfo,
@@ -30,6 +31,8 @@ pub struct BedrockTransportConn {
     pub transport_name: &'static str,
     pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Pre-verified NetherNet SDP `a=identity:` transport identity, when present.
+    pub transport_identity: Option<VerifiedTransportIdentity>,
 }
 
 impl BedrockTransportConn {
@@ -241,7 +244,9 @@ impl RakNetPeer {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as i64);
                 let accepted = encode_connection_request_accepted(self.addr, req_time, now_ms);
-                replies.extend(self.queue_reliable(accepted));
+                // Send ConnectionRequestAccepted Unreliable so it is NEVER cached in
+                // `sent_history` and cannot be replayed via forged `ID_NACK` amplification.
+                replies.extend(self.queue_unreliable(accepted));
             }
             ID_NEW_INCOMING_CONNECTION => {
                 if !self.connected {
@@ -255,6 +260,7 @@ impl RakNetPeer {
                         transport_name: "raknet",
                         rx: in_rx,
                         tx: out_tx,
+                        transport_identity: None,
                     });
                 }
             }
@@ -356,7 +362,9 @@ impl RakNetPeer {
         datagrams
     }
 
-    fn queue_unreliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
+    /// Wrap an outbound payload into an Unreliable FrameSet datagram without storing it
+    /// in `sent_history` (immune to `ID_NACK` replay amplification).
+    pub fn queue_unreliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
         vec![encode_frame_set(&FrameSet {
@@ -467,6 +475,7 @@ impl RakNetPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raknet::codec::ID_CONNECTION_REQUEST_ACCEPTED;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -550,5 +559,63 @@ mod tests {
         assert_eq!(conn.rx.try_recv().unwrap(), vec![0xFE, 0x01, 0x02, 0x03, 0x04]);
         assert_eq!(conn.rx.try_recv().unwrap(), vec![0xFE, 0xAA, 0xBB]);
         assert!(conn.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_request_accepted_is_unreliable_and_immune_to_nack_replay() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        let mut peer = RakNetPeer::new(addr, 1200);
+
+        // Client sends ConnectionRequest (0x09)
+        let mut cr_payload = Vec::with_capacity(18);
+        cr_payload.push(ID_CONNECTION_REQUEST);
+        cr_payload.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        cr_payload.extend_from_slice(&12345i64.to_be_bytes());
+        cr_payload.push(0);
+        let cr_wire = encode_frame_set(&FrameSet {
+            sequence_number: 0,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(0),
+                sequenced_index: None,
+                ordered_index: Some(0),
+                order_channel: 0,
+                split: None,
+                payload: cr_payload,
+            }],
+        });
+
+        let (replies, new_conn) = peer.on_datagram(&cr_wire);
+        assert!(new_conn.is_none());
+
+        // Locate the FrameSet carrying ConnectionRequestAccepted
+        let accepted_fs = replies
+            .iter()
+            .filter_map(|pkt| decode_frame_set(pkt).ok())
+            .find(|fs| {
+                fs.frames.iter().any(|f| {
+                    f.payload.first().copied() == Some(ID_CONNECTION_REQUEST_ACCEPTED)
+                })
+            })
+            .expect("ConnectionRequestAccepted FrameSet must be emitted");
+
+        assert_eq!(accepted_fs.frames.len(), 1);
+        assert_eq!(
+            accepted_fs.frames[0].reliability,
+            Reliability::Unreliable,
+            "ConnectionRequestAccepted must be sent Unreliable"
+        );
+        assert!(
+            peer.sent_history.is_empty(),
+            "ConnectionRequestAccepted must NOT be stored in sent_history"
+        );
+
+        // Flooding ID_NACK for that sequence number must produce ZERO replayed datagrams!
+        let nack = encode_ack_or_nack(ID_NACK, vec![accepted_fs.sequence_number]);
+        let (nack_replies, _) = peer.on_datagram(&nack);
+        assert!(
+            nack_replies.is_empty(),
+            "ID_NACK for ConnectionRequestAccepted sequence number must return 0 replays"
+        );
     }
 }

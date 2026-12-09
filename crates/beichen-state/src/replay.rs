@@ -510,7 +510,7 @@ pub fn build_live_arena_with_poses(
         if let Some(bsec) = biome_sec {
             for bz in 0..4 {
                 for bx in 0..4 {
-                    biomes_4x4[bz * 4 + bx] = bsec.biomes.get(bx, 0, bz);
+                    biomes_4x4[bz * 4 + bx] = bsec.biomes.get(bx * 4, 0, bz * 4);
                 }
             }
         }

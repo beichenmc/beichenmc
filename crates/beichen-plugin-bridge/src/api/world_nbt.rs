@@ -234,11 +234,16 @@ impl wn::Host for ServerCtx {
             let Some(bid) = mc_data::synced::biome_id(&ns) else {
                 continue;
             };
-            // Quart coordinates (qx, qy, qz) -> block coordinates (qx<<2, qy<<2, qz<<2).
-            let bp = BlockPos::new(qpos.x << 2, qpos.y << 2, qpos.z << 2);
-            if api.server.level_mut(level).world.set_biome(bp, bid) {
+            // Frozen WIT contract passes quart coordinates `(qx, qy, qz)`; paint the
+            // full 4×4×4 block cube in MC 26.4's 16×16×16 biome container.
+            if api
+                .server
+                .level_mut(level)
+                .world
+                .set_biome_quart(qpos.x, qpos.y, qpos.z, bid)
+            {
                 changed += 1;
-                dirty_chunks.insert(ChunkPos::new(bp.x >> 4, bp.z >> 4));
+                dirty_chunks.insert(ChunkPos::new(qpos.x >> 2, qpos.z >> 2));
             }
         }
         if !dirty_chunks.is_empty() {

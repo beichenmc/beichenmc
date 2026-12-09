@@ -12,7 +12,7 @@ use std::rc::Rc;
 use mc_data::math::BlockPos;
 use beichen_menu::container_component::{self, ComponentMut, ContainerKind};
 use beichen_world::item_provider::ItemProvider;
-use mc_loot::{ContainerKind as LootContainerKind, ItemPredicate, LootContext, LootFunction, LootTables, SlotSource};
+use mc_loot::{ContainerKind as LootContainerKind, ItemPredicate, LootContext, LootFunction, SlotSource};
 use mc_protocol::item::ItemStack;
 
 use crate::item_cmds::{
@@ -646,23 +646,29 @@ pub(crate) fn apply_function(
     func: &LootFunction,
     stack: ItemStack,
 ) -> Result<ItemStack, String> {
-    let tables = LootTables::vanilla().map_err(|e| e.to_string())?;
+    let tables = ctx.server.core().loot_tables.clone();
     let (x, y, z) = ctx.source_position();
     let this_entity = ctx
         .source_entity()
         .and_then(|eid| ctx.server.player_entity_info(eid));
     let modifiers = &ctx.server.core().item_modifiers;
+    let predicates = &ctx.server.core().predicates;
     let bundle_fn = ctx.server.loot_bundle_set_contents_fn();
+    let level = ctx.source_level();
     let loot = LootContext {
         origin: Some([x, y, z]),
         this_entity: this_entity.as_ref(),
         item_modifiers: Some(modifiers),
+        predicates: Some(predicates),
         bundle_set_contents: Some(&bundle_fn),
+        raining: Some(ctx.server.core().weather_rain),
+        thundering: Some(ctx.server.core().weather_thunder),
+        day_time: Some(ctx.server.level(level).world.level_dat.time_of_day),
         ..Default::default()
     };
     let enchantments = ctx.server.core().enchantments.clone();
     let mut rng = ctx.server.game_rng();
-    let mut out = mc_loot::apply_item_modifier(func, stack, &loot, Some(tables), &enchantments, &mut rng);
+    let mut out = mc_loot::apply_item_modifier(func, stack, &loot, Some(&tables), &enchantments, &mut rng);
     out.count = out.count.min(i32::from(out.item.max_stack_size()));
     Ok(out)
 }

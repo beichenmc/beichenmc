@@ -1114,3 +1114,19 @@ fn parse_component_patch_accepts_bare_removals() {
     assert_eq!(patch.added().len(), 1);
     assert!(parse_component_patch("!nope").is_err());
 }
+
+#[test]
+fn viewdistance_requires_op_level_2_and_validates_min_2() {
+    let d = fresh();
+    for line in ["viewdistance", "viewdistance 8"] {
+        let (msg, cursor) = d.parse_failure(line, 0);
+        assert_eq!(msg, lang_msg(UNKNOWN_COMMAND, &[]), "{line}");
+        assert_eq!(cursor, 0, "{line}");
+        assert!(d.parse_as(line, 1).is_none(), "{line} must be hidden at op level 1");
+        assert!(d.parse_as(line, 2).is_some_and(|p| p.ok), "{line} must parse at op level 2");
+    }
+    assert!(d.parse_as("viewdistance 1", 2).is_none(), "values below 2 must fail parse");
+    assert!(d.parse_as("viewdistance 12", 2).is_some_and(|p| p.ok));
+    // Values above the default max still parse so the handler can report the configured max.
+    assert!(d.parse_as("viewdistance 20", 2).is_some_and(|p| p.ok));
+}

@@ -90,15 +90,18 @@ pub fn place_spring(ctx: &mut FeaturePlaceContext, config: &SpringConfiguration)
 /// `FlowingFluid.getLegacyLevel` (`FlowingFluid`: a source —
 /// `LEVEL` 8, the state definition default — is legacy level 0).
 fn fluid_state_to_block(v: &serde_json::Value) -> mc_data::block::BlockState {
-    // 26.3 writes the fluid as a state object (`{"id": ..., "properties": ...}`,
+    // 26.3+ writes the fluid as a state object (`{"id": ..., "properties": ...}`,
     // `StateHolder.codec`); 26.2 wrote `{"Name": ..., "Properties": ...}`.
+    // 26.4 merged `flowing_water`/`flowing_lava` into `water`/`lava` with a
+    // boolean `source` property (`"true"` = source, `"false"` = flowing).
     if let Some(id) = v["id"].as_str() {
         let level: i32 = v["properties"]["level"]
             .as_str()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8);
         let falling = v["properties"]["falling"].as_str() == Some("true");
-        return fluid_legacy_block(id, level, falling);
+        let source = v["properties"]["source"].as_str().map(|s| s == "true");
+        return fluid_legacy_block(id, level, falling, source);
     }
     let name = v["Name"].as_str().unwrap();
     let level: i32 = v["Properties"]["level"]
@@ -106,7 +109,8 @@ fn fluid_state_to_block(v: &serde_json::Value) -> mc_data::block::BlockState {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
     let falling = v["Properties"]["falling"].as_str() == Some("true");
-    fluid_legacy_block(name, level, falling)
+    let source = v["Properties"]["source"].as_str().map(|s| s == "true");
+    fluid_legacy_block(name, level, falling, source)
 }
 
 /// `FluidState.createLegacyBlock` for a fluid registry id. Sources
@@ -114,9 +118,15 @@ fn fluid_state_to_block(v: &serde_json::Value) -> mc_data::block::BlockState {
 /// `falling` flag: `FlowingFluid.getLegacyLevel` returns 0 when `isSource()`
 /// (`FlowingFluid`), and `FALLING` is defined on the source too
 /// (`FlowingFluid`), so `minecraft:lava[falling=true]` is valid
-/// data that maps to the default lava block. Flowing types derive the block
-/// `level` from the fluid `LEVEL` (1..8) and `FALLING`.
-fn fluid_legacy_block(fluid: &str, level: i32, falling: bool) -> mc_data::block::BlockState {
+/// data that maps to the default lava block. Flowing types (26.3 `flowing_*`
+/// or 26.4 `source=false`) derive the block `level` from fluid `LEVEL` (1..8)
+/// and `FALLING`.
+fn fluid_legacy_block(
+    fluid: &str,
+    level: i32,
+    falling: bool,
+    source: Option<bool>,
+) -> mc_data::block::BlockState {
     let block_name = match fluid {
         "minecraft:empty" => return crate::feature::blocks::block("minecraft:air"),
         "minecraft:flowing_water" | "minecraft:water" => "minecraft:water",
@@ -124,7 +134,12 @@ fn fluid_legacy_block(fluid: &str, level: i32, falling: bool) -> mc_data::block:
         other => other,
     };
     let state = crate::feature::blocks::block(block_name);
-    if !fluid.starts_with("minecraft:flowing_") {
+    let is_flowing = match source {
+        Some(false) => true,
+        Some(true) => false,
+        None => fluid.starts_with("minecraft:flowing_"),
+    };
+    if !is_flowing {
         return state;
     }
     let legacy = 8 - level.clamp(1, 8) + if falling { 8 } else { 0 };

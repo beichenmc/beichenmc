@@ -76,6 +76,8 @@ pub enum Values {
     ItemPredicate,
     /// `ResourceOrIdArgument.lootPredicate` (`ExecuteCommand`): the predicates the server loaded, then vanilla's.
     LootPredicates,
+    /// `ResourceOrIdArgument.lootTable` (`LootCommand`): active merged loot tables (vanilla + datapacks).
+    LootTables,
     /// `minecraft:dialog` (`DialogCommand`): the dialogs the server loaded, then vanilla's.
     Dialogs,
     /// `minecraft:swing_animation` (`SwingAnimationArgument.listSuggestions`,
@@ -180,7 +182,7 @@ impl Values {
             ArgumentKind::Item => Values::ItemStack,
             ArgumentKind::ItemPredicate => Values::ItemPredicate,
             ArgumentKind::LootPredicate => Values::LootPredicates,
-            ArgumentKind::LootTable => Values::Registry { registry: "minecraft:loot_table", tags: false },
+            ArgumentKind::LootTable => Values::LootTables,
             ArgumentKind::ContextFloatProvider => Values::Registry { registry: "minecraft:context_float_provider", tags: false },
             ArgumentKind::ContextIntProvider => Values::Registry { registry: "minecraft:context_int_provider", tags: false },
             ArgumentKind::Dialog => Values::Dialogs,
@@ -636,8 +638,21 @@ fn collect(
         Values::LootPredicates => {
             // `ResourceOrIdArgument.listSuggestions`: the loaded `predicate` registry (`PredicateLibrary`), then vanilla's.
             let loaded = server.core().predicates.ids().map(|id| id.to_string());
-            let vanilla = registry_entries("minecraft:predicate").unwrap_or_default().into_iter().map(String::from);
+            let vanilla = registry_entries("minecraft:predicate")
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| !server.core().predicates.is_vanilla_masked(id))
+                .map(String::from);
             for id in loaded.chain(vanilla) {
+                if matches_prefix(remaining, &id) {
+                    push_unique(out, id);
+                }
+            }
+        }
+        Values::LootTables => {
+            let mut ids: Vec<String> = server.core().loot_tables.ids().map(str::to_string).collect();
+            ids.sort();
+            for id in ids {
                 if matches_prefix(remaining, &id) {
                     push_unique(out, id);
                 }
@@ -779,11 +794,15 @@ fn collect(
             // `StructureTemplateManager.listTemplates` — the level's template directory; a server without
             // one (ours, and the vanilla oracle with no datapack templates) suggests nothing.
         }
-        Values::Datapacks { .. } => {
-            // `DataPackCommand.getAvailablePacks`/`getSelectedPacks`: the world's `datapacks/` dirs.
-            for (name, _) in
-                crate::datapack_cmds::available_packs(&server.core().config.world_dir)
-            {
+        Values::Datapacks { enabled } => {
+            let world_dir = &server.core().config.world_dir;
+            let available = crate::datapack_cmds::available_packs(world_dir);
+            let selection = crate::datapack_cmds::current_selection_for_world(world_dir);
+            for (name, _) in available {
+                let is_enabled = selection.enabled.iter().any(|e| e == &name);
+                if is_enabled != enabled {
+                    continue;
+                }
                 if matches_prefix(remaining, &name) {
                     push_unique(out, name);
                 }

@@ -4,8 +4,9 @@
 // Starts `beichenmc` against a clean temporary world with RCON enabled and
 // `[bedrock] transport = "both"`, connects a live Java 26.3 (`protocol 777`)
 // peer bot alongside `bedrock-bots.exe --gameplay-suite` (gophertunnel@v1.63.1
-// over NetherNet WebRTC by default), executes semantic invariants T1..T7, and
-// runs T8 Log & Protocol Cleanliness Gate asserting:
+// over NetherNet WebRTC by default), executes semantic invariants T1..T7 and
+// T9..T11, runs live NetherNet edge signaling fault checks (T12), and runs T8
+// Log & Protocol Cleanliness Gate asserting:
 //   - 0 PacketViolationWarning lines
 //   - 0 decode failed lines
 //   - 0 Rust panics
@@ -273,6 +274,147 @@ export function evaluateLogCleanliness(serverLogs) {
   };
 }
 
+function httpRequestSimple({ host, port, method, reqPath, headers = {}, body = '', timeoutMs = 4000 }) {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(body, 'utf8');
+    const req = http.request(
+      {
+        host,
+        port,
+        method,
+        path: reqPath,
+        timeout: timeoutMs,
+        headers: {
+          ...headers,
+          ...(bodyBuf.length > 0 ? { 'Content-Length': bodyBuf.length } : {}),
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk.toString('utf8'); });
+        res.on('end', () => {
+          resolve({ statusCode: res.statusCode || 0, headers: res.headers, body: data });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`HTTP ${method} ${reqPath} timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    if (bodyBuf.length > 0) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
+// T12 Live NetherNet Edge Signaling Checks against the running beichenmc signaling port:
+// 1. GET /status and GET /v1/join return HTTP 200 JSON with Bedrock protocol metadata.
+// 2. POST /v1/join/42 with a forged SDP a=identity attribute is rejected pre-str0m with HTTP 401 (never 200).
+// 3. POST /v1/join/notanumber is rejected with HTTP 400.
+// 4. Subsequent GET / confirms signaling listener remains healthy after invalid probes.
+export async function runT12EdgeFaults(host, port) {
+  const start = Date.now();
+  const errs = [];
+  const details = {};
+
+  try {
+    const statusResp = await httpRequestSimple({ host, port, method: 'GET', reqPath: '/status' });
+    details.status_http = statusResp.statusCode;
+    let statusJson = null;
+    try { statusJson = JSON.parse(statusResp.body); } catch (_) {}
+    if (statusResp.statusCode !== 200 || !statusJson || statusJson.transport !== 'nethernet') {
+      errs.push(`GET /status expected HTTP 200 nethernet JSON (got HTTP ${statusResp.statusCode})`);
+    } else {
+      details.status_protocol = statusJson.protocol;
+    }
+
+    const v1StatusResp = await httpRequestSimple({ host, port, method: 'GET', reqPath: '/v1/join' });
+    details.v1_join_get_http = v1StatusResp.statusCode;
+    let v1Json = null;
+    try { v1Json = JSON.parse(v1StatusResp.body); } catch (_) {}
+    if (v1StatusResp.statusCode !== 200 || !v1Json || typeof v1Json.protocol !== 'number') {
+      errs.push(`GET /v1/join expected HTTP 200 status JSON (got HTTP ${v1StatusResp.statusCode})`);
+    }
+
+    // Build a syntactically valid SDP offer carrying a forged a=identity attribute.
+    const forgedAssertion = JSON.stringify({
+      fingerprints: 'eyJhbGciOiJFUzM4NCJ9..Zm9yZ2VkX3NpZ25hdHVyZQ',
+      token: 'eyJhbGciOiJFUzM4NCJ9.eyJjcGsiOiJpbnZhbGlkIn0.Zm9yZ2VkX3Rva2Vu',
+    });
+    const forgedIdentityB64 = Buffer.from(
+      JSON.stringify({
+        assertion: forgedAssertion,
+        idp: { domain: 'self', protocol: 'default' },
+      }),
+      'utf8',
+    ).toString('base64');
+
+    const forgedSdp = [
+      'v=0',
+      'o=- 42 2 IN IP4 127.0.0.1',
+      's=-',
+      't=0 0',
+      `a=identity:${forgedIdentityB64}`,
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 0.0.0.0',
+      'a=ice-ufrag:test',
+      'a=ice-pwd:testpassword12345678901234',
+      'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+      'a=setup:actpass',
+      'a=mid:0',
+      'a=sctp-port:5000',
+      '',
+    ].join('\r\n');
+
+    const forgedResp = await httpRequestSimple({
+      host,
+      port,
+      method: 'POST',
+      reqPath: '/v1/join/42',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: forgedSdp,
+    });
+    details.forged_identity_http = forgedResp.statusCode;
+    details.forged_identity_body = forgedResp.body.slice(0, 200);
+    if (forgedResp.statusCode !== 401 && forgedResp.statusCode !== 400) {
+      errs.push(`POST /v1/join/42 with forged a=identity expected HTTP 401/400 (got HTTP ${forgedResp.statusCode})`);
+    }
+    if (forgedResp.statusCode === 200) {
+      errs.push('POST /v1/join/42 accepted forged a=identity with HTTP 200');
+    }
+
+    const badIdResp = await httpRequestSimple({
+      host,
+      port,
+      method: 'POST',
+      reqPath: '/v1/join/notanumber',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: 'v=0\r\n',
+    });
+    details.bad_network_id_http = badIdResp.statusCode;
+    if (badIdResp.statusCode !== 400) {
+      errs.push(`POST /v1/join/notanumber expected HTTP 400 (got HTTP ${badIdResp.statusCode})`);
+    }
+
+    const postProbeHealth = await httpRequestSimple({ host, port, method: 'GET', reqPath: '/' });
+    details.post_probe_root_http = postProbeHealth.statusCode;
+    if (postProbeHealth.statusCode !== 200) {
+      errs.push(`GET / health check after fault probes expected HTTP 200 (got HTTP ${postProbeHealth.statusCode})`);
+    }
+  } catch (err) {
+    errs.push(`T12 signaling request failed: ${err.message || String(err)}`);
+  }
+
+  return {
+    name: 'T12_nethernet_edge_live',
+    passed: errs.length === 0,
+    duration_ms: Date.now() - start,
+    details,
+    ...(errs.length === 0 ? {} : { error: errs.join('; ') }),
+  };
+}
+
 async function main() {
   const cfg = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(cfg.bin)) {
@@ -345,6 +487,13 @@ async function main() {
   const startAll = Date.now();
 
   const transports = cfg.transport === 'both' ? ['nethernet', 'raknet'] : [cfg.transport];
+  const requestedTokens = cfg.tests
+    ? cfg.tests.split(',').map((t) => t.trim().toUpperCase()).filter(Boolean)
+    : [];
+  const goTestTokens = requestedTokens.filter((t) => t !== 'T8' && t !== 'T12');
+  const runGoSuite = requestedTokens.length === 0 || goTestTokens.length > 0;
+  const runT12 = requestedTokens.length === 0 || requestedTokens.includes('T12');
+
   const scorecard = {
     timestamp: new Date().toISOString(),
     binary: cfg.bin,
@@ -352,6 +501,7 @@ async function main() {
     ports: { java: javaPort, bedrock: bedrockPort, rcon: rconPort },
     transports,
     runs: [],
+    t12_nethernet_edge: null,
     t8_log_gate: null,
     all_passed: false,
     duration_ms: 0,
@@ -377,7 +527,7 @@ async function main() {
       scorecard.server_logs_tail = serverLogs.slice(-3000);
     } else {
       // 2. Connect live Java 26.3 peer bot and start local HTTP control bridge (for T7).
-      const needJava = !cfg.tests || /(^|,)T7($|,)/i.test(cfg.tests);
+      const needJava = requestedTokens.length === 0 || goTestTokens.includes('T7');
       if (needJava) {
         javaBot = await connectJava263Bot({
           host: '127.0.0.1',
@@ -395,37 +545,44 @@ async function main() {
       }
 
       // 3. Run bedrock-bots --gameplay-suite for each requested transport.
-      for (const tr of transports) {
-        const botName = transports.length > 1 ? `${cfg.botName}_${tr}` : cfg.botName;
-        const args = [
-          '--gameplay-suite',
-          '--host', '127.0.0.1',
-          '--port', String(bedrockPort),
-          '--transport', tr,
-          '--name', botName,
-          '--rcon-host', '127.0.0.1',
-          '--rcon-port', String(rconPort),
-          '--rcon-pass', cfg.rconPass,
-          '--peer-name', cfg.peerName,
-          '--timeout', '25',
-        ];
-        if (cfg.tests) {
-          args.push('--tests', cfg.tests);
+      if (runGoSuite) {
+        for (const tr of transports) {
+          const botName = transports.length > 1 ? `${cfg.botName}_${tr}` : cfg.botName;
+          const args = [
+            '--gameplay-suite',
+            '--host', '127.0.0.1',
+            '--port', String(bedrockPort),
+            '--transport', tr,
+            '--name', botName,
+            '--rcon-host', '127.0.0.1',
+            '--rcon-port', String(rconPort),
+            '--rcon-pass', cfg.rconPass,
+            '--peer-name', cfg.peerName,
+            '--timeout', '25',
+          ];
+          if (goTestTokens.length > 0) {
+            args.push('--tests', goTestTokens.join(','));
+          }
+          if (javaCtrl) {
+            args.push('--java-ctrl', javaCtrl.url);
+          }
+          const runRes = await runBedrockGameplaySuite(args, cfg.timeoutSec * 1000);
+          scorecard.runs.push({
+            transport: tr,
+            exit_code: runRes.exit_code,
+            timed_out: runRes.timed_out,
+            duration_ms: runRes.duration_ms,
+            all_passed: runRes.exit_code === 0 && !!(runRes.report && runRes.report.all_passed),
+            report: runRes.report,
+            stdout_tail: runRes.stdout_tail,
+            stderr_tail: runRes.stderr_tail,
+          });
         }
-        if (javaCtrl) {
-          args.push('--java-ctrl', javaCtrl.url);
-        }
-        const runRes = await runBedrockGameplaySuite(args, cfg.timeoutSec * 1000);
-        scorecard.runs.push({
-          transport: tr,
-          exit_code: runRes.exit_code,
-          timed_out: runRes.timed_out,
-          duration_ms: runRes.duration_ms,
-          all_passed: runRes.exit_code === 0 && !!(runRes.report && runRes.report.all_passed),
-          report: runRes.report,
-          stdout_tail: runRes.stdout_tail,
-          stderr_tail: runRes.stderr_tail,
-        });
+      }
+
+      // 3b. Run T12 live NetherNet edge signaling fault checks against the running server.
+      if (runT12) {
+        scorecard.t12_nethernet_edge = await runT12EdgeFaults('127.0.0.1', bedrockPort);
       }
     }
 
@@ -435,8 +592,8 @@ async function main() {
     scorecard.t8_log_gate = t8;
     scorecard.all_passed =
       !scorecard.boot_error &&
-      scorecard.runs.length > 0 &&
-      scorecard.runs.every((r) => r.all_passed) &&
+      (!runGoSuite || (scorecard.runs.length > 0 && scorecard.runs.every((r) => r.all_passed))) &&
+      (!runT12 || !!(scorecard.t12_nethernet_edge && scorecard.t12_nethernet_edge.passed)) &&
       t8.passed;
     scorecard.duration_ms = Date.now() - startAll;
 

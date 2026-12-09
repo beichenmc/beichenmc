@@ -189,7 +189,7 @@ fn effects_apply_in_range_with_vanilla_duration_and_amplifier() {
     assert!(
         srv.player(FAR).effects.is_empty(),
         "the player 59 blocks away gets nothing: {:?}",
-        srv.player(FAR).effects.keys()
+        srv.player(FAR).effects.keys().collect::<Vec<_>>()
     );
 }
 

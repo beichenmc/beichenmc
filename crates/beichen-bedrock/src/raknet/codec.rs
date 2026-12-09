@@ -4,6 +4,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{bail, Result};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 /// Standard 16-byte RakNet offline message magic (`0x00ffff00fefefefefdfdfdfd12345678`).
 pub const RAKNET_MAGIC: [u8; 16] = [
@@ -211,6 +213,137 @@ pub fn encode_open_connection_reply_1(server_guid: u64, mtu: u16) -> Vec<u8> {
     out.push(0); // use_security = false
     out.extend_from_slice(&mtu.to_be_bytes());
     out
+}
+
+/// Encode `OpenConnectionReply1` with `HasSecurity = true` and a 4-byte per-IP anti-spoofing cookie.
+pub fn encode_open_connection_reply_1_with_cookie(
+    server_guid: u64,
+    cookie: u32,
+    mtu: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.push(ID_OPEN_CONNECTION_REPLY_1);
+    out.extend_from_slice(&RAKNET_MAGIC);
+    out.extend_from_slice(&server_guid.to_be_bytes());
+    out.push(1); // use_security = true
+    out.extend_from_slice(&cookie.to_be_bytes());
+    out.extend_from_slice(&mtu.to_be_bytes());
+    out
+}
+
+/// Parsed `OpenConnectionRequest2` packet (with or without `HasSecurity` cookie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenConnectionRequest2 {
+    pub cookie: Option<u32>,
+    pub client_supports_security: bool,
+    pub server_addr: SocketAddr,
+    pub mtu: u16,
+    pub client_guid: u64,
+}
+
+/// Decode `OpenConnectionRequest2` (`0x07`). When `has_security` is `true`, expects the
+/// 4-byte cookie and 1-byte `client_supports_security` flag immediately after `RAKNET_MAGIC`.
+pub fn decode_open_connection_request_2(
+    buf: &[u8],
+    has_security: bool,
+) -> Result<OpenConnectionRequest2> {
+    if buf.len() < 17 || buf[0] != ID_OPEN_CONNECTION_REQUEST_2 || buf[1..17] != RAKNET_MAGIC {
+        bail!("invalid OpenConnectionRequest2 header or magic");
+    }
+    let mut pos = 17usize;
+    let (cookie, client_supports_security) = if has_security {
+        if buf.len() < pos + 5 {
+            bail!("truncated OpenConnectionRequest2 security cookie");
+        }
+        let c = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        let sec = buf[pos + 4] != 0;
+        pos += 5;
+        (Some(c), sec)
+    } else {
+        (None, false)
+    };
+    let server_addr = read_raknet_addr(buf, &mut pos)?;
+    if buf.len() < pos + 10 {
+        bail!("truncated OpenConnectionRequest2 mtu/guid");
+    }
+    let mtu = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let client_guid = u64::from_be_bytes([
+        buf[pos + 2],
+        buf[pos + 3],
+        buf[pos + 4],
+        buf[pos + 5],
+        buf[pos + 6],
+        buf[pos + 7],
+        buf[pos + 8],
+        buf[pos + 9],
+    ]);
+    Ok(OpenConnectionRequest2 {
+        cookie,
+        client_supports_security,
+        server_addr,
+        mtu,
+        client_guid,
+    })
+}
+
+/// Encode `OpenConnectionRequest2` (`0x07`), optionally including a 4-byte security cookie.
+pub fn encode_open_connection_request_2(
+    server_addr: SocketAddr,
+    mtu: u16,
+    client_guid: u64,
+    cookie: Option<u32>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.push(ID_OPEN_CONNECTION_REQUEST_2);
+    out.extend_from_slice(&RAKNET_MAGIC);
+    if let Some(c) = cookie {
+        out.extend_from_slice(&c.to_be_bytes());
+        out.push(0); // client_supports_security = false
+    }
+    write_raknet_addr(&mut out, server_addr);
+    out.extend_from_slice(&mtu.to_be_bytes());
+    out.extend_from_slice(&client_guid.to_be_bytes());
+    out
+}
+
+/// Compute a stateless 4-byte HMAC-SHA256 RakNet anti-spoofing cookie bound to `(src, bucket)`.
+pub fn compute_raknet_cookie(secret: &[u8; 32], src: SocketAddr, bucket: u64) -> u32 {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts 32-byte key");
+    mac.update(&bucket.to_be_bytes());
+    match src {
+        SocketAddr::V4(v4) => {
+            mac.update(&[4]);
+            mac.update(&v4.ip().octets());
+            mac.update(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            mac.update(&[6]);
+            mac.update(&v6.ip().octets());
+            mac.update(&v6.port().to_be_bytes());
+        }
+    }
+    let digest = mac.finalize().into_bytes();
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Verify a 4-byte RakNet cookie against the current or immediately preceding time bucket.
+pub fn verify_raknet_cookie(
+    secret: &[u8; 32],
+    src: SocketAddr,
+    cookie: u32,
+    current_bucket: u64,
+) -> bool {
+    let cur = compute_raknet_cookie(secret, src, current_bucket);
+    if cookie == cur {
+        return true;
+    }
+    if current_bucket > 0 {
+        let prev = compute_raknet_cookie(secret, src, current_bucket - 1);
+        if cookie == prev {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn encode_open_connection_reply_2(server_guid: u64, client_addr: SocketAddr, mtu: u16) -> Vec<u8> {
@@ -432,4 +565,44 @@ pub fn decode_ack_or_nack(buf: &[u8]) -> Result<Vec<SeqRange>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_connection_cookie_wire_format_and_hmac_verification() {
+        let secret = [0x42u8; 32];
+        let client: SocketAddr = "203.0.113.10:54321".parse().unwrap();
+        let other: SocketAddr = "203.0.113.11:54321".parse().unwrap();
+        let server: SocketAddr = "198.51.100.1:19132".parse().unwrap();
+
+        let cookie = compute_raknet_cookie(&secret, client, 100);
+        assert!(verify_raknet_cookie(&secret, client, cookie, 100));
+        assert!(verify_raknet_cookie(&secret, client, cookie, 101));
+        assert!(!verify_raknet_cookie(&secret, client, cookie, 102));
+        assert!(!verify_raknet_cookie(&secret, other, cookie, 100));
+
+        let reply1 = encode_open_connection_reply_1_with_cookie(0x11223344, cookie, 1200);
+        assert_eq!(reply1.len(), 32);
+        assert_eq!(reply1[0], ID_OPEN_CONNECTION_REPLY_1);
+        assert_eq!(reply1[25], 1);
+        assert_eq!(u32::from_be_bytes(reply1[26..30].try_into().unwrap()), cookie);
+        assert_eq!(u16::from_be_bytes(reply1[30..32].try_into().unwrap()), 1200);
+
+        let req2 = encode_open_connection_request_2(server, 1200, 0xAABBCCDDEEFF0011, Some(cookie));
+        let parsed = decode_open_connection_request_2(&req2, true).expect("decode with cookie");
+        assert_eq!(parsed.cookie, Some(cookie));
+        assert_eq!(parsed.server_addr, server);
+        assert_eq!(parsed.mtu, 1200);
+        assert_eq!(parsed.client_guid, 0xAABBCCDDEEFF0011);
+
+        let req2_plain = encode_open_connection_request_2(server, 1400, 77, None);
+        let parsed_plain =
+            decode_open_connection_request_2(&req2_plain, false).expect("decode without cookie");
+        assert_eq!(parsed_plain.cookie, None);
+        assert_eq!(parsed_plain.mtu, 1400);
+        assert_eq!(parsed_plain.client_guid, 77);
+    }
 }

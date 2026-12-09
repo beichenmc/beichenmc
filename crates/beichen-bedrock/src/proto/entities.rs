@@ -10,7 +10,7 @@ use crate::proto::io::{BedrockBlockPos, BedrockIoError, BedrockReader, BedrockWr
 use crate::proto::nbt::{read_network_nbt_compound, write_network_nbt_compound};
 use crate::proto::packets::{
     BedrockItemStack, PKT_ADD_ITEM_ACTOR, PKT_MOB_EFFECT, PKT_MOVE_ACTOR_DELTA, PKT_PLAYER_LIST,
-    PKT_RESPAWN, PKT_SET_ACTOR_DATA, PKT_SET_ENTITY_LINK, PKT_TAKE_ITEM_ACTOR,
+    PKT_PLAYER_SKIN, PKT_RESPAWN, PKT_SET_ACTOR_DATA, PKT_SET_ENTITY_LINK, PKT_TAKE_ITEM_ACTOR,
     PKT_UPDATE_ABILITIES,
 };
 
@@ -84,7 +84,12 @@ pub(crate) fn write_skin_bytes_v2225(w: &mut BedrockWriter, skin: &BedrockSkin) 
         &skin.skin_geometry_version
     };
 
-    w.write_string(&skin.skin_id);
+    let skin_id: &str = if skin.skin_id.is_empty() {
+        "Standard_Steve"
+    } else {
+        &skin.skin_id
+    };
+    w.write_string(skin_id);
     w.write_string(resource_patch);
     w.write_u32_le(skin.skin_image_width);
     w.write_u32_le(skin.skin_image_height);
@@ -96,24 +101,45 @@ pub(crate) fn write_skin_bytes_v2225(w: &mut BedrockWriter, skin: &BedrockSkin) 
     w.write_string(geometry_data);
     w.write_string(geometry_version);
     w.write_string(&skin.skin_animation_data);
-    w.write_string(&skin.cape_id);
-    w.write_string(&skin.skin_id); // full_id
+    w.write_string(if cape_data.is_empty() { "" } else { &skin.cape_id });
+    w.write_string(skin_id); // full_id
     let arm_size_byte: u8 = if skin.arm_size.eq_ignore_ascii_case("slim") {
         0
     } else {
         1
     };
     w.write_u8(arm_size_byte);
-    w.write_raw(&0u32.to_be_bytes()); // skin_colour (BEARGB)
+    w.write_raw(&0xFFFF_FFFFu32.to_be_bytes()); // skin_colour (non-null BEARGB)
     w.write_var_u32(0); // persona_pieces count
     w.write_var_u32(0); // piece_tint_colours count
-    w.write_bool(skin.premium_skin);
-    w.write_bool(skin.persona_skin);
-    w.write_bool(skin.cape_on_classic_skin);
+    w.write_bool(false); // premium_skin
+    w.write_bool(false); // persona_skin (must be false when persona_pieces == 0)
+    w.write_bool(skin.cape_on_classic_skin && !cape_data.is_empty());
     w.write_bool(true); // primary_user
     w.write_bool(false); // override_appearance
     w.write_string("true"); // trusted (lowercase matches BDS 1.26.66.1)
     w.write_string(""); // profile_hash
+}
+
+/// Encode `PlayerSkin` (`0x5D`) for legacy `944` clients.
+pub fn encode_player_skin(uuid: Uuid, skin: &BedrockSkin) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(skin.skin_data.len() + 256);
+    w.write_uuid(uuid);
+    write_skin(&mut w, skin);
+    w.write_string(""); // new_skin_name
+    w.write_string(""); // old_skin_name
+    w.write_bool(true); // trusted_skin
+    RawBedrockPacket::new(PKT_PLAYER_SKIN, w.into_bytes())
+}
+
+/// Encode `PlayerSkin` (`0x5D`) for BDS `2225+` clients (`UUID | Skin | NewSkinName | OldSkinName`).
+pub fn encode_player_skin_v2225(uuid: Uuid, skin: &BedrockSkin) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(skin.skin_data.len() + 256);
+    w.write_uuid(uuid);
+    write_skin_bytes_v2225(&mut w, skin);
+    w.write_string(""); // new_skin_name
+    w.write_string(""); // old_skin_name
+    RawBedrockPacket::new(PKT_PLAYER_SKIN, w.into_bytes())
 }
 
 fn write_skin(w: &mut BedrockWriter, skin: &BedrockSkin) {
@@ -323,6 +349,7 @@ pub mod actor_data_key {
     pub const SWELL: u32 = 19;
     pub const OLD_SWELL: u32 = 20;
     pub const SWELL_DIRECTION: u32 = 21;
+    pub const USING_ITEM: u32 = 25;
     pub const SCALE: u32 = 38;
     pub const AIR_SUPPLY_MAX: u32 = 42;
     pub const BOUNDING_BOX_WIDTH: u32 = 53;

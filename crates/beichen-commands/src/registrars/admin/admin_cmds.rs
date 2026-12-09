@@ -1,10 +1,11 @@
 //! Server-level admin commands: `/save-all [flush]`, `/save-on`, `/save-off`
-//! (SaveAllCommand, SaveOnCommand, SaveOffCommand) and
-//! `/defaultgamemode <gamemode>` (DefaultGameModeCommands), 26.2.
+//! (SaveAllCommand, SaveOnCommand, SaveOffCommand),
+//! `/defaultgamemode <gamemode>` (DefaultGameModeCommands), and
+//! `/viewdistance [chunks]` (runtime view-distance control).
 
 use mc_protocol::text::Text;
 
-use crate::{gamemode_at, gamemode_text, lang_msg, player_cmds, ArgumentKind, CommandCtx, Dispatcher, NodeKind};
+use crate::{gamemode_at, gamemode_text, int_min_at, lang_msg, player_cmds, ArgumentKind, CommandCtx, Dispatcher, NodeKind};
 
 /// `Commands.LEVEL_OWNERS` (SaveAllCommand, SaveOnCommand, SaveOffCommand).
 const OWNERS: u8 = 4;
@@ -33,6 +34,20 @@ pub fn register(d: &mut Dispatcher) {
         GAMEMASTERS,
     );
     d.on(mode, GAMEMASTERS, default_gamemode);
+
+    let view_distance = d.literal("viewdistance");
+    d.require(view_distance, GAMEMASTERS);
+    d.permission(view_distance, "beichen.viewdistance");
+    d.on(view_distance, GAMEMASTERS, view_distance_query);
+    let chunks = d.child(
+        view_distance,
+        NodeKind::Argument {
+            name: "chunks".into(),
+            arg: ArgumentKind::IntegerRange { min: Some(2), max: None },
+        },
+        GAMEMASTERS,
+    );
+    d.on(chunks, GAMEMASTERS, view_distance_set);
 }
 
 /// `SaveAllCommand.saveAll` (SaveAllCommand): "Saving the game (this may take a moment!)" as
@@ -76,5 +91,47 @@ fn default_gamemode(ctx: &mut CommandCtx) -> Result<(), String> {
     let line = lang_msg("commands.defaultgamemode.success", &[&gamemode_text(mode)]);
     player_cmds::send_success(ctx, Text::literal(line));
     ctx.result = Some((true, 0));
+    Ok(())
+}
+
+/// `/viewdistance`: report the live server view distance, configured ceiling,
+/// and simulation distance.
+fn view_distance_query(ctx: &mut CommandCtx) -> Result<(), String> {
+    let core = ctx.server.core();
+    let current = core.config.view_distance;
+    let max_vd = core.knobs.beichen.view_distance.max.clamp(2, 32);
+    let sim = core.config.simulation_distance;
+    player_cmds::send_feedback(
+        ctx,
+        Text::literal(format!(
+            "View distance is {current} chunks (max: {max_vd}, simulation distance: {sim})."
+        )),
+    );
+    ctx.result = Some((true, current));
+    Ok(())
+}
+
+/// `/viewdistance <chunks>`: live runtime-only view-distance update (does not
+/// modify `server.properties`). Values above `beichen.view-distance.max` return
+/// an error rather than silently clamping.
+fn view_distance_set(ctx: &mut CommandCtx) -> Result<(), String> {
+    let chunks = int_min_at(ctx, 0, 2)?;
+    let max_vd = ctx.server.core().knobs.beichen.view_distance.max.clamp(2, 32);
+    if chunks > max_vd {
+        return Err(format!(
+            "View distance {chunks} exceeds the configured maximum of {max_vd} (beichen.view-distance.max)."
+        ));
+    }
+    let (old_vd, resized) = ctx.server.set_view_distance(chunks);
+    let line = if old_vd == chunks {
+        format!("View distance is already {chunks} chunks.")
+    } else {
+        let noun = if resized == 1 { "player" } else { "players" };
+        format!(
+            "Set view distance from {old_vd} to {chunks} chunks ({resized} {noun} resized; runtime only)."
+        )
+    };
+    player_cmds::send_success(ctx, Text::literal(line));
+    ctx.result = Some((true, chunks));
     Ok(())
 }

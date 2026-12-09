@@ -218,31 +218,55 @@ pub fn projectile_hit(server: &mut beichen_state::ServerState, level: LevelId, p
 /// draws the table's named sequence, else the level random (`LootTable.fill`, `LootTable`).
 fn roll_table(ctx: &mut crate::level_ctx::LevelCtx<'_>, table: &str, seed: i64, pos: BlockPos) -> ItemStack {
     let empty = beichen_world::items_nbt::empty_stack();
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return empty };
-    let Some(loot) = tables.get(table) else { return empty };
-    // `RandomizableContainer` has no player here, but the roll still resolves the server's
-    // registries: pack enchantments and `reference` modifiers must work in a pot's loot.
+    let sequence = {
+        let tables = ctx.sim().loot_tables;
+        if tables.get(table).is_none() {
+            return empty;
+        }
+        tables.named_random_sequence(table)
+    };
+    let day_time = ctx.level.world.level_dat.time_of_day;
 
     let drops = if seed != 0 {
         let sim = ctx.sim();
+        let tables = sim.loot_tables;
+        let Some(loot) = tables.get(table) else { return empty };
         let lc = mc_loot::LootContext {
             origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
             item_modifiers: Some(sim.item_modifiers),
+            predicates: Some(sim.predicates),
+            raining: Some(sim.weather_rain),
+            thundering: Some(sim.weather_thunder),
+            day_time: Some(day_time),
             ..Default::default()
         };
         let mut rng = mc_random::RandomSource::create(seed);
         mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), sim.enchantments, &mut VanillaRng(&mut rng))
     } else {
-        let sequence = mc_loot::named_table_random_sequence(table);
         let mut stream = ctx.take_loot_stream(sequence.as_deref());
         let drops = {
             let sim = ctx.sim();
-            let lc = mc_loot::LootContext {
-                origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
-                item_modifiers: Some(sim.item_modifiers),
-                ..Default::default()
-            };
-            mc_loot::eval_table_with_tables_and_enchantments(loot, &lc, Some(tables), sim.enchantments, &mut stream.rng())
+            let tables = sim.loot_tables;
+            if let Some(loot) = tables.get(table) {
+                let lc = mc_loot::LootContext {
+                    origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
+                    item_modifiers: Some(sim.item_modifiers),
+                    predicates: Some(sim.predicates),
+                    raining: Some(sim.weather_rain),
+                    thundering: Some(sim.weather_thunder),
+                    day_time: Some(day_time),
+                    ..Default::default()
+                };
+                mc_loot::eval_table_with_tables_and_enchantments(
+                    loot,
+                    &lc,
+                    Some(tables),
+                    sim.enchantments,
+                    &mut stream.rng(),
+                )
+            } else {
+                Vec::new()
+            }
         };
         ctx.put_loot_stream(stream);
         drops

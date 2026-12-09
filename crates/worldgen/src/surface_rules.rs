@@ -172,6 +172,45 @@ impl RuleDocs<'_> {
     }
 }
 
+/// Extract the terminal unconditional `minecraft:block` fallback state from a
+/// `noise_settings.material_rule` JSON value (following registry references in
+/// `worldgen/material_rule`). Minecraft 26.4 removed `noise_settings.default_block`
+/// and places the terrain fallback block (`stone`, `netherrack`, `end_stone`) as the
+/// final entry of `material_rule`.
+pub(crate) fn fallback_block_from_json(
+    data: &crate::worldgen_data::WorldgenData,
+    v: &Value,
+) -> Option<BlockState> {
+    fn walk(
+        data: &crate::worldgen_data::WorldgenData,
+        v: &Value,
+        depth: usize,
+    ) -> Option<BlockState> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(id) = v.as_str() {
+            let doc = data.layer_json("worldgen/material_rule", &namespaced(id))?;
+            let parsed: Value = serde_json::from_str(&doc).ok()?;
+            return walk(data, &parsed, depth + 1);
+        }
+        let ty = v.get("type")?.as_str()?;
+        let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+        match short {
+            "block" => {
+                let state = crate::chunk::parse_state(v.get("result_state")?);
+                (!state.is_air()).then_some(state)
+            }
+            "sequence" => {
+                let last = v.get("sequence")?.as_array()?.last()?;
+                walk(data, last, depth + 1)
+            }
+            _ => None,
+        }
+    }
+    walk(data, v, 0)
+}
+
 /// Parse a `material_rule` document under the runtime worldgen data (W11):
 /// surface-rule biome conditions resolve to the overlay's biome ids.
 ///
@@ -1291,6 +1330,8 @@ struct OverworldUndergroundFast {
     deepslate_false_above: i32,
     deepslate_rng: PositionalRandomFactory,
     deepslate_state: BlockState,
+    /// Optional trailing unconditional fallback block (e.g. `minecraft:stone` in 26.4 `overworld.json`).
+    fallback_state: Option<BlockState>,
 }
 
 #[derive(Clone, Debug)]
@@ -1535,9 +1576,17 @@ impl SurfaceRule {
             Some(Op::State(s)) => *s,
             _ => return None,
         };
-        if (self.next_false[p4] as usize) < n {
-            return None;
-        }
+        let p5 = self.next_false[p4] as usize;
+        let fallback_state = if p5 >= n {
+            None
+        } else {
+            // `Op::State` is unconditionally terminal in `try_apply`, so any
+            // `Op::State` reached on the false branch is the exact fallback.
+            match self.ops.get(p5) {
+                Some(Op::State(s)) => Some(*s),
+                _ => return None,
+            }
+        };
         Some(OverworldUndergroundFast {
             bedrock_true_below,
             bedrock_false_above,
@@ -1553,6 +1602,7 @@ impl SurfaceRule {
             deepslate_false_above,
             deepslate_rng,
             deepslate_state,
+            fallback_state,
         })
     }
 
@@ -1599,7 +1649,7 @@ impl SurfaceRule {
                 return Some(f.deepslate_state);
             }
         }
-        None
+        f.fallback_state
     }
 
     /// Material-rule evaluation, including `OreVeinRule.compile`'s ordered

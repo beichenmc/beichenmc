@@ -1085,9 +1085,7 @@ fn translate_single_component(
         | "cat/collar"
         | "sheep/color"
         | "shulker/color"
-        | "cushion/color"
-        | "provides_pottery_pattern"
-        | "block_transformer" => {
+        | "cushion/color" => {
             let v = read_varint(r)?;
             if untrusted {
                 match short {
@@ -1121,7 +1119,9 @@ fn translate_single_component(
         | "frog/variant"
         | "cat/variant"
         | "cat/sound_variant"
-        | "chicken/sound_variant" => {
+        | "chicken/sound_variant"
+        | "provides_pottery_pattern"
+        | "block_transformer" => {
             let v = read_varint(r)?;
             let reg_name = match short {
                 "wolf/variant" => "minecraft:wolf_variant",
@@ -1134,6 +1134,8 @@ fn translate_single_component(
                 "cat/variant" => "minecraft:cat_variant",
                 "cat/sound_variant" => "minecraft:cat_sound_variant",
                 "chicken/sound_variant" => "minecraft:chicken_sound_variant",
+                "provides_pottery_pattern" => "minecraft:decorated_pot_pattern",
+                "block_transformer" => "minecraft:block_transformer",
                 _ => unreachable!(),
             };
             let mapped = cfg.map_or(v, |c| c.map_dynamic(reg_name, v));

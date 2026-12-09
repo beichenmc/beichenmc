@@ -105,6 +105,10 @@ pub struct AttackCheckInput {
     /// Authoritative RTT in microseconds (e.g. `min(pong_rtt_us, tcp_rtt_us)` so PingSpoof
     /// cannot artificially widen the backtrack window!).
     pub rtt_us: u64,
+    /// Optional server-authoritative reach override (e.g. `minecraft:entity_interaction_range`
+    /// attribute or MC 26.4 piercing weapon `AttackRange`). `None` uses `cfg.survival_reach` /
+    /// `cfg.creative_reach`.
+    pub max_reach: Option<f64>,
 }
 
 /// Summary geometry metrics captured from one lag-compensated melee attack verification.
@@ -276,18 +280,25 @@ impl CombatVerifier {
         let min_tick = center_tick.saturating_sub(slack);
         let max_tick = attack.tick.min(center_tick.saturating_add(slack + 1));
 
-        let allowed_reach = if attack.creative {
-            cfg.creative_reach
-        } else {
-            cfg.survival_reach
-        } + cfg.reach_slack;
+        let base_reach = match attack.max_reach {
+            Some(r) if r.is_finite() && r > 0.0 => r,
+            _ => {
+                if attack.creative {
+                    cfg.creative_reach
+                } else {
+                    cfg.survival_reach
+                }
+            }
+        };
+        let allowed_reach = base_reach + cfg.reach_slack;
         metrics.allowed_reach = allowed_reach;
 
         let look = view_vector(attack.x_rot, attack.y_rot);
+        let ray_len = (allowed_reach + 2.0).max(8.0);
         let ray_end = Vec3::new(
-            attack.attacker_eye.x + look.x * 8.0,
-            attack.attacker_eye.y + look.y * 8.0,
-            attack.attacker_eye.z + look.z * 8.0,
+            attack.attacker_eye.x + look.x * ray_len,
+            attack.attacker_eye.y + look.y * ray_len,
+            attack.attacker_eye.z + look.z * ray_len,
         );
 
         let mut window_count = 0usize;
@@ -303,19 +314,20 @@ impl CombatVerifier {
             let box_dist = expanded.distance_to_sqr(attack.attacker_eye).sqrt();
             let to_center = v_sub(expanded.center(), attack.attacker_eye);
             let to_len = v_len(to_center);
-            let aim_deg = if to_len > 1.0e-5 {
+            let (aim_dot, aim_deg) = if to_len > 1.0e-5 {
                 let dot = ((to_center.x * look.x + to_center.y * look.y + to_center.z * look.z)
                     / to_len)
                     .clamp(-1.0, 1.0);
-                dot.acos().to_degrees() as f32
+                (dot, dot.acos().to_degrees() as f32)
             } else {
-                0.0
+                (1.0, 0.0)
             };
             if expanded.contains_point(attack.attacker_eye) {
                 return (0.0, 0.0, true, true, 0.0);
             }
             let hit_pt = expanded.clip(attack.attacker_eye, ray_end).map(|(p, _)| p);
-            let ray_hit = hit_pt.is_some();
+            let ray_hit = hit_pt.is_some()
+                || (cfg.is_touch_input && aim_dot >= cfg.touch_hit_angle_min_dot);
             let dist = hit_pt.map_or(box_dist, |p| v_len(v_sub(p, attack.attacker_eye)));
             let target_pt = hit_pt.unwrap_or_else(|| expanded.center());
 
@@ -780,6 +792,7 @@ mod tests {
             tick: 30,
             creative: false,
             rtt_us: 150_000,
+            max_reach: None,
         };
         let f = verifier.verify_attack(crate::EntityId(1), &world, &attack, &hist, &cfg);
         assert!(f.is_empty(), "lag-compensated legit hit flagged: {f:?}");
@@ -802,6 +815,7 @@ mod tests {
             tick: 15,
             creative: false,
             rtt_us: 50_000,
+            max_reach: None,
         };
         let f = verifier.verify_attack(crate::EntityId(1), &empty, &atk, &hist, &cfg);
         assert!(f.contains(CheckKind::Reach), "3.6b Reach not detected: {f:?}");
@@ -817,6 +831,7 @@ mod tests {
             tick: 14,
             creative: false,
             rtt_us: 50_000,
+            max_reach: None,
         };
         let fw = verifier.verify_attack(crate::EntityId(1), &wall, &atk_wall, &hist_wall, &cfg);
         assert!(fw.contains(CheckKind::WallHit), "Wall-hit not detected: {fw:?}");
@@ -831,6 +846,7 @@ mod tests {
             tick: 14,
             creative: false,
             rtt_us: 50_000,
+            max_reach: None,
         };
         let fhb = verifier.verify_attack(crate::EntityId(1), &empty, &atk_hb, &hist_hb, &cfg);
         assert!(fhb.contains(CheckKind::Hitbox), "Hitbox expansion not detected: {fhb:?}");
@@ -848,6 +864,7 @@ mod tests {
             tick: 30,
             creative: false,
             rtt_us: 50_000,
+            max_reach: None,
         };
         let fbt = verifier.verify_attack(crate::EntityId(1), &empty, &atk_bt, &hist_bt, &cfg);
         assert!(fbt.contains(CheckKind::Backtrack), "Backtrack not detected: {fbt:?}");
@@ -939,6 +956,7 @@ mod tests {
             tick: 14,
             creative: false,
             rtt_us: 50_000,
+            max_reach: None,
         };
         let f = verifier.verify_attack(crate::EntityId(1), &empty, &nan_atk, &hist, &cfg);
         assert!(f.contains(CheckKind::Hitbox), "NaN attack rotation bypassed check");
@@ -966,6 +984,7 @@ mod tests {
             tick: 30,
             creative: false,
             rtt_us: 100_000,
+            max_reach: None,
         };
         let f = verifier.verify_attack(crate::EntityId(1), &empty, &atk, &hist, &cfg);
         assert!(f.is_empty(), "midpoint interpolated strafe hit false-flagged: {f:?}");
@@ -979,6 +998,123 @@ mod tests {
         let fbt = verifier.verify_attack(crate::EntityId(2), &empty, &atk, &hist_bt, &cfg);
         assert!(fbt.contains(CheckKind::Backtrack), "expected Backtrack: {fbt:?}");
         assert!(!fbt.contains(CheckKind::Hitbox), "Backtrack should not double-flag Hitbox: {fbt:?}");
+    }
+
+    #[test]
+    fn bedrock_touch_input_relaxes_hit_angle_to_0_85_while_non_touch_stays_strict() {
+        let empty = WallWorld(None);
+        let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+        let wall = WallWorld(Some((BlockPos::new(0, 65, 2), stone)));
+
+        // Target center at (0.5, 64.9, 2.5); attacker eye at (0.5, 64.9, 0.5) -> +Z axis.
+        // Yaw = acos(0.87) = 29.54 deg -> dot = 0.87 (misses expanded hitbox ray, inside 0.85 touch cone).
+        let mut hist = EntityHistory::new();
+        hist.push(10, player_box(0.5, 64.0, 2.5));
+        let yaw_dot_087 = 0.87_f64.acos().to_degrees() as f32;
+        let atk_087 = AttackCheckInput {
+            attacker_eye: Vec3::new(0.5, 64.9, 0.5),
+            y_rot: yaw_dot_087,
+            x_rot: 0.0,
+            tick: 14,
+            creative: false,
+            rtt_us: 50_000,
+            max_reach: None,
+        };
+
+        // 1. Bedrock Touch input (`is_touch_input = true`) allows dot = 0.87.
+        let mut touch_cfg = CombatConfig::default();
+        touch_cfg.reach_slack = 0.35;
+        touch_cfg.hitbox_expand = 0.20;
+        touch_cfg.is_touch_input = true;
+        let mut v_touch = CombatVerifier::new();
+        let ft = v_touch.verify_attack(crate::EntityId(1), &empty, &atk_087, &hist, &touch_cfg);
+        assert!(ft.is_empty(), "Bedrock touch hit at dot=0.87 must be allowed: {ft:?}");
+
+        // 2. Non-touch (Bedrock Mouse/KB or Java) flags the exact same dot = 0.87 hit as Hitbox.
+        let mut mouse_cfg = touch_cfg.clone();
+        mouse_cfg.is_touch_input = false;
+        let mut v_mouse = CombatVerifier::new();
+        let fm = v_mouse.verify_attack(crate::EntityId(1), &empty, &atk_087, &hist, &mouse_cfg);
+        assert!(
+            fm.contains(CheckKind::Hitbox),
+            "Non-touch hit at dot=0.87 must still flag Hitbox: {fm:?}"
+        );
+
+        // 3. Even for Touch input, severe off-angle hit (dot = 0.70 < 0.85) still flags Hitbox.
+        let atk_070 = AttackCheckInput {
+            y_rot: 0.70_f64.acos().to_degrees() as f32,
+            ..atk_087
+        };
+        let f_wide = v_touch.verify_attack(crate::EntityId(1), &empty, &atk_070, &hist, &touch_cfg);
+        assert!(
+            f_wide.contains(CheckKind::Hitbox),
+            "Bedrock touch hit at dot=0.70 (<0.85) must still flag Hitbox: {f_wide:?}"
+        );
+
+        // 4. Touch input hitting through a solid wall at dot = 0.87 still flags WallHit.
+        let mut hist_wall = EntityHistory::new();
+        hist_wall.push(10, player_box(0.5, 64.0, 3.3));
+        let atk_wall = AttackCheckInput {
+            attacker_eye: Vec3::new(0.5, 65.5, 0.5),
+            y_rot: yaw_dot_087,
+            x_rot: 0.0,
+            tick: 14,
+            creative: false,
+            rtt_us: 50_000,
+            max_reach: None,
+        };
+        let fw = v_touch.verify_attack(crate::EntityId(1), &wall, &atk_wall, &hist_wall, &touch_cfg);
+        assert!(
+            fw.contains(CheckKind::WallHit),
+            "Bedrock touch attack through solid wall must still flag WallHit: {fw:?}"
+        );
+    }
+
+    #[test]
+    fn custom_entity_interaction_range_and_spear_reach_zero_fp_and_cheat_detected() {
+        let cfg = CombatConfig::default();
+        let empty = WallWorld(None);
+        let mut verifier = CombatVerifier::new();
+
+        // 1. Legit MC 26.4 spear hit at 4.3 blocks (within 4.5 spear AttackRange).
+        let mut hist_spear = EntityHistory::new();
+        hist_spear.push(10, player_box(0.5, 64.0, 5.2)); // edge at z=4.9, +0.1 expand = 4.8; eye at z=0.5 -> dist = 4.3
+        let spear_atk = AttackCheckInput {
+            attacker_eye: Vec3::new(0.5, 65.0, 0.5),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            tick: 14,
+            creative: false,
+            rtt_us: 50_000,
+            max_reach: Some(4.5),
+        };
+        let f_spear = verifier.verify_attack(crate::EntityId(1), &empty, &spear_atk, &hist_spear, &cfg);
+        assert!(f_spear.is_empty(), "legit 4.3b spear hit flagged: {f_spear:?}");
+
+        // 2. Legit custom attribute entity_interaction_range = 10.0 at 9.2 blocks (tests ray_len > 8.0!).
+        let mut hist_long = EntityHistory::new();
+        hist_long.push(20, player_box(0.5, 64.0, 10.1)); // edge 9.8, +0.1 = 9.7; eye 0.5 -> dist = 9.2
+        let long_atk = AttackCheckInput {
+            attacker_eye: Vec3::new(0.5, 65.0, 0.5),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            tick: 24,
+            creative: false,
+            rtt_us: 50_000,
+            max_reach: Some(10.0),
+        };
+        let f_long = verifier.verify_attack(crate::EntityId(2), &empty, &long_atk, &hist_long, &cfg);
+        assert!(f_long.is_empty(), "legit 9.2b custom interaction range hit flagged: {f_long:?}");
+
+        // 3. Cheat trace: hitting at 5.4 blocks with a 4.5 spear still flags Reach.
+        let mut hist_far = EntityHistory::new();
+        hist_far.push(30, player_box(0.5, 64.0, 6.3)); // edge 6.0, +0.1 = 5.9; eye 0.5 -> dist = 5.4
+        let far_spear = AttackCheckInput {
+            tick: 34,
+            ..spear_atk
+        };
+        let f_far = verifier.verify_attack(crate::EntityId(3), &empty, &far_spear, &hist_far, &cfg);
+        assert!(f_far.contains(CheckKind::Reach), "5.4b hit with 4.5b spear must flag Reach: {f_far:?}");
     }
 }
 
@@ -1026,6 +1162,7 @@ mod killaura_tests {
             tick: 20,
             creative: false,
             rtt_us: 20_000,
+            max_reach: None,
         };
         assert!(v.verify_attack(crate::EntityId(1), &EmptyWorld, &atk_a, &hist_a, &cfg).is_empty());
         let atk_b = AttackCheckInput { y_rot: 180.0, ..atk_a };

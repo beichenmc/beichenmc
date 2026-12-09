@@ -25,19 +25,40 @@ fn load_json(path: &str) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// Compares every noise id × every point against `fixture`.
+/// Compares every noise id in `fixture` × every point against `fixture`, and
+/// asserts any newer 26.4 embedded noises not yet in the 26.3 probe fixture
+/// (e.g. `minecraft:ice_cave_gradient`) still sample finite, non-constant values.
 fn compare_noises(fixture: &Value, pts: &[(f64, f64, f64)], seed: i64) -> usize {
     let mut compared = 0usize;
     let mut rs = RandomState::create("minecraft:overworld", seed);
+    let fixture_map = fixture.as_object().expect("fixture root object");
+    let embedded: std::collections::HashSet<&str> = noise_ids().into_iter().collect();
+    for id in fixture_map.keys() {
+        assert!(
+            embedded.contains(id.as_str()),
+            "embedded noises missing fixture key {id}"
+        );
+    }
     for id in noise_ids() {
-        let expected = fixture
-            .get(id)
-            .unwrap_or_else(|| panic!("fixture {seed} missing {id}"))
-            .as_array()
-            .unwrap();
+        let Some(expected_val) = fixture_map.get(id) else {
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &(x, y, z) in pts {
+                let got = rs.noise_value(id, x, y, z);
+                assert!(got.is_finite(), "{id} seed={seed} ({x},{y},{z}) non-finite: {got}");
+                min_v = min_v.min(got);
+                max_v = max_v.max(got);
+            }
+            assert!(
+                max_v > min_v,
+                "new 26.4 noise {id} seed={seed} produced constant output {min_v}"
+            );
+            continue;
+        };
+        let expected = expected_val.as_array().unwrap();
         assert_eq!(expected.len(), pts.len(), "{id} @{seed} length");
         for (i, &(x, y, z)) in pts.iter().enumerate() {
-            // 26.3 `Noise.get` returns float, so the fixture bits are f32
+            // 26.3+ `Noise.get` returns float, so the fixture bits are f32
             // (`Noise`).
             let got = rs.noise_value(id, x, y, z);
             let exp = u32::from_str_radix(expected[i].as_str().unwrap(), 16).unwrap();
@@ -52,6 +73,11 @@ fn compare_noises(fixture: &Value, pts: &[(f64, f64, f64)], seed: i64) -> usize 
             compared += 1;
         }
     }
+    assert_eq!(
+        compared,
+        fixture_map.len() * pts.len(),
+        "must verify every fixture noise"
+    );
     compared
 }
 

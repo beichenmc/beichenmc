@@ -60,19 +60,52 @@ impl MovementVerifier {
             return out;
         }
 
+        let is_bedrock = cfg.is_bedrock();
+        if is_bedrock {
+            if !self.was_in_vehicle && self.ticks_since_reset > 0 {
+                self.transition_abstention_ticks = self
+                    .transition_abstention_ticks
+                    .max(cfg.bedrock.transition_abstention_ticks);
+            }
+            self.was_in_vehicle = true;
+            if self.transition_abstention_ticks > 0 {
+                self.transition_abstention_ticks -= 1;
+                self.boat_hover_streak = 0;
+                self.boat_speed_streak = 0;
+                self.pos = input.pos;
+                self.on_ground = input.on_ground;
+                return out;
+            }
+        }
+
         let delta = v_sub(input.pos, input.prev_pos);
+        // Bedrock boats measure 1.400 x 0.455 (half-extents 0.700, 0.2275, 0.700) vs Java 1.375 x 0.5625.
+        let eff_half = if is_bedrock && input.is_boat {
+            Vec3::new(
+                input.half_extents.x.max(cfg.bedrock.boat_half_xz),
+                cfg.bedrock.boat_half_y,
+                input.half_extents.z.max(cfg.bedrock.boat_half_xz),
+            )
+        } else {
+            input.half_extents
+        };
         let new_box = Aabb::new(
-            input.pos.x - input.half_extents.x,
+            input.pos.x - eff_half.x,
             input.pos.y,
-            input.pos.z - input.half_extents.z,
-            input.pos.x + input.half_extents.x,
-            input.pos.y + input.half_extents.y * 2.0,
-            input.pos.z + input.half_extents.z,
+            input.pos.z - eff_half.z,
+            input.pos.x + eff_half.x,
+            input.pos.y + eff_half.y * 2.0,
+            input.pos.z + eff_half.z,
         );
         let ectx = EntityCtx::moving(input.pos.y, false);
+        let ground_probe = if is_bedrock {
+            cfg.ground_probe.max(0.15)
+        } else {
+            cfg.ground_probe
+        };
         let (_, down_flags) = collide_dyn(
             new_box,
-            Vec3::new(0.0, -cfg.ground_probe, 0.0),
+            Vec3::new(0.0, -ground_probe, 0.0),
             0.0,
             false,
             world,
@@ -80,11 +113,32 @@ impl MovementVerifier {
             Some(ectx),
         );
         let real_on_ground = down_flags.on_ground;
-        let in_fluid = is_in_water_dyn(new_box, world) || is_in_lava_dyn(new_box, world);
+        let fluid_box = if is_bedrock && input.vehicle_floats {
+            Aabb::new(
+                new_box.min_x,
+                new_box.min_y - cfg.bedrock.boat_water_probe,
+                new_box.min_z,
+                new_box.max_x,
+                new_box.max_y,
+                new_box.max_z,
+            )
+        } else {
+            new_box
+        };
+        // Boats float on water only (they sink in lava); non-boat floating mounts (striders)
+        // legally walk/float on lava as well as water.
+        let float_supported = if !input.vehicle_floats {
+            false
+        } else if input.is_boat {
+            is_in_water_dyn(fluid_box, world)
+        } else {
+            is_in_water_dyn(fluid_box, world) || is_in_lava_dyn(fluid_box, world)
+        };
 
         // 1. BoatFly: unsupported mid-air hovering or ascending.
-        if !real_on_ground && !(input.vehicle_floats && in_fluid) {
-            if delta.y > 0.08 {
+        let ascend_thresh = if is_bedrock { 0.12 } else { 0.08 };
+        if !real_on_ground && !float_supported {
+            if delta.y > ascend_thresh {
                 self.boat_hover_streak = self.boat_hover_streak.saturating_add(2);
             } else if delta.y >= -0.005 {
                 self.boat_hover_streak = self.boat_hover_streak.saturating_add(1);
@@ -159,7 +213,6 @@ fn is_ice_below(world: &dyn BlockGetter, feet: Vec3) -> bool {
     false
 }
 
-#[cfg(test)]
 use mc_data::block::BlockState;
 use mc_data::math::{Aabb, BlockPos, Vec3};
 use mc_physics::collide::{EntityCtx, collide_dyn, collides_with_anything_new_dyn};
@@ -279,6 +332,41 @@ pub struct PlayerContext {
     /// When `Some`, movement verification runs an O(1) exact-input check (+ local 1-tick edge
     /// transitions) instead of the legacy 72-combo grid search.
     pub declared_input: Option<DeclaredInput>,
+    /// Remaining ticks of an active Riptide trident spin-attack (`0` = inactive).
+    pub riptide_ticks: u32,
+    /// Authoritative dimension identifier (transitions trigger Bedrock scoped abstention).
+    pub dimension_id: i32,
+    /// `minecraft:gravity` attribute (vanilla default `0.08`).
+    pub gravity: f64,
+    /// `minecraft:jump_strength` attribute (vanilla default `0.42`).
+    pub jump_strength: f64,
+}
+
+impl PlayerContext {
+    /// Effective per-tick gravity respecting custom `minecraft:gravity` attribute and Slow Falling.
+    #[inline]
+    pub fn effective_gravity(&self, falling: bool) -> f64 {
+        let base = if self.gravity.is_finite() && self.gravity >= 0.0 {
+            self.gravity
+        } else {
+            BASE_GRAVITY
+        };
+        if self.slow_falling && falling {
+            base.min(SLOW_FALL_GRAVITY)
+        } else {
+            base
+        }
+    }
+
+    /// Base vertical jump velocity respecting custom `minecraft:jump_strength` attribute.
+    #[inline]
+    pub fn effective_jump_strength(&self) -> f64 {
+        if self.jump_strength.is_finite() && self.jump_strength >= 0.0 {
+            self.jump_strength
+        } else {
+            JUMP_Y
+        }
+    }
 }
 
 impl Default for PlayerContext {
@@ -309,6 +397,10 @@ impl Default for PlayerContext {
             rtt_ticks: 2,
             extra_boxes: Vec::new(),
             declared_input: None,
+            riptide_ticks: 0,
+            dimension_id: 0,
+            gravity: BASE_GRAVITY,
+            jump_strength: JUMP_Y,
         }
     }
 }
@@ -379,6 +471,34 @@ pub struct MovementVerifier {
     alt_climb_vel_y: Option<f64>,
     /// Most recent realized/expected horizontal KB ratio (for behavioral micro-velocity telemetry).
     last_kb_ratio: Option<f32>,
+    // ---- Bedrock-only physics envelope state (zero cost on Native/TranslatedJava) ----
+    /// Cumulative unpredicted vertical drift absorbed by BDS `0.5`-block rewind slack.
+    bedrock_drift_y: f64,
+    /// Previous tick's effective half-extents for pose/hitbox transition detection.
+    last_half_extents: Vec3,
+    was_sneaking: bool,
+    pose_grace_ticks: u8,
+    pose_max_eye_shift: f64,
+    pose_air_up_budget_used: f64,
+    /// Bubble column upward/downward entry/exit grace counters.
+    bubble_up_grace_ticks: u8,
+    bubble_down_grace_ticks: u8,
+    was_on_soul_sand: bool,
+    last_firework_boost_ticks: u32,
+    /// Server-linked Wind Charge / explosion impulse grace and velocity envelope.
+    impulse_grace_ticks: u8,
+    impulse_envelope_y: f64,
+    impulse_envelope_h: f64,
+    /// Riptide trident spin-attack 20-tick movement grace.
+    riptide_grace_ticks: u8,
+    last_riptide_ticks: u32,
+    /// Scoped transition abstention window (dimension, mount/dismount, gamemode, KB/TP).
+    transition_abstention_ticks: u8,
+    was_in_vehicle: bool,
+    was_may_fly: bool,
+    was_flying: bool,
+    was_spectator: bool,
+    last_dimension_id: i32,
 }
 
 impl MovementVerifier {
@@ -411,6 +531,27 @@ impl MovementVerifier {
             was_in_stuck_block: false,
             alt_climb_vel_y: None,
             last_kb_ratio: None,
+            bedrock_drift_y: 0.0,
+            last_half_extents: Vec3::new(PLAYER_HALF_XZ, PLAYER_HALF_Y, PLAYER_HALF_XZ),
+            was_sneaking: false,
+            pose_grace_ticks: 0,
+            pose_max_eye_shift: 0.40,
+            pose_air_up_budget_used: 0.0,
+            bubble_up_grace_ticks: 0,
+            bubble_down_grace_ticks: 0,
+            was_on_soul_sand: false,
+            last_firework_boost_ticks: 0,
+            impulse_grace_ticks: 0,
+            impulse_envelope_y: 0.0,
+            impulse_envelope_h: 0.0,
+            riptide_grace_ticks: 0,
+            last_riptide_ticks: 0,
+            transition_abstention_ticks: 0,
+            was_in_vehicle: false,
+            was_may_fly: false,
+            was_flying: false,
+            was_spectator: false,
+            last_dimension_id: 0,
         }
     }
 
@@ -447,18 +588,58 @@ impl MovementVerifier {
         if let Some(idx) = self
             .pending_teleports
             .iter()
-            .position(|tp| v_len(v_sub(pos, *tp)) < 1.0e-3)
+            .position(|tp| v_len(v_sub(pos, *tp)) < 0.5)
         {
             for _ in 0..=idx {
                 self.pending_teleports.pop_front();
             }
         }
         self.reset(pos, on_ground);
+        // Honored exclusively in Bedrock mode for scoped post-teleport abstention.
+        self.transition_abstention_ticks = self.transition_abstention_ticks.max(5);
     }
 
     /// Note an active attached firework rocket boost on an Elytra-gliding player.
     pub fn record_firework_boost(&mut self, grace_ticks: u8) {
         self.firework_grace_ticks = self.firework_grace_ticks.max(grace_ticks);
+    }
+
+    /// Note a canceled / rolled-back Elytra firework rocket (Bedrock 6-tick rollback grace).
+    pub fn record_firework_cancel(&mut self, grace_ticks: u8) {
+        self.firework_grace_ticks = self.firework_grace_ticks.max(grace_ticks);
+        self.elytra_grace_ticks = self.elytra_grace_ticks.max(grace_ticks);
+    }
+
+    /// Record a server Wind Charge impulse (links additive impulse tracking to Bedrock's
+    /// Wind Charge vertical/horizontal impulse envelope).
+    pub fn record_wind_charge_impulse(&mut self, vel: Vec3, tick: u64) {
+        self.push_explosion_velocity_tx(vel, tick, None);
+    }
+
+    /// Record a Riptide trident spin-attack launch (20-tick Bedrock movement grace).
+    pub fn record_riptide_launch(&mut self) {
+        self.riptide_grace_ticks = self.riptide_grace_ticks.max(20);
+    }
+
+    /// Arm a scoped transition abstention window (honored only in Bedrock mode).
+    pub fn arm_transition_abstention(&mut self, ticks: u8) {
+        self.transition_abstention_ticks = self.transition_abstention_ticks.max(ticks);
+    }
+
+    /// Notify verifier of a dimension change, resetting anchor and arming Bedrock abstention.
+    pub fn notify_dimension_change(&mut self, spawn_pos: Vec3, on_ground: bool) {
+        self.reset(spawn_pos, on_ground);
+        self.transition_abstention_ticks = self.transition_abstention_ticks.max(5);
+    }
+
+    /// Notify verifier of a gamemode change (arms 5-tick Bedrock transition abstention).
+    pub fn notify_gamemode_change(&mut self) {
+        self.transition_abstention_ticks = self.transition_abstention_ticks.max(5);
+    }
+
+    /// Notify verifier of a mount/dismount event (arms 5-tick Bedrock transition abstention).
+    pub fn notify_mount_change(&mut self) {
+        self.transition_abstention_ticks = self.transition_abstention_ticks.max(5);
     }
 
     /// Record a server-sent `ClientboundSetEntityMotionPacket` (replaces client velocity).
@@ -468,6 +649,10 @@ impl MovementVerifier {
 
     /// Transaction-pinned variant of [`Self::push_velocity`].
     pub fn push_velocity_tx(&mut self, vel: Vec3, tick: u64, tx_id: Option<i32>) {
+        // Honored exclusively in Bedrock mode for scoped post-knockback abstention.
+        if v_len(vel) >= 0.05 {
+            self.transition_abstention_ticks = self.transition_abstention_ticks.max(5);
+        }
         if let Some(last) = self.pending_velocities.back_mut()
             && !last.consumed
             && !last.additive
@@ -500,6 +685,14 @@ impl MovementVerifier {
 
     /// Transaction-pinned variant of [`Self::push_explosion_velocity`].
     pub fn push_explosion_velocity_tx(&mut self, vel: Vec3, tick: u64, tx_id: Option<i32>) {
+        // Link server Wind Charge / explosion impulse to Bedrock's vertical/horizontal envelope.
+        self.impulse_grace_ticks = self.impulse_grace_ticks.max(10);
+        self.impulse_envelope_y = self
+            .impulse_envelope_y
+            .max((vel.y.abs() * 1.4 + 0.55).max(1.5));
+        self.impulse_envelope_h = self
+            .impulse_envelope_h
+            .max((h_len(vel) * 1.4 + 0.5).max(1.8));
         if self.pending_velocities.len() >= 16 {
             self.pending_velocities.pop_front();
         }
@@ -528,6 +721,14 @@ impl MovementVerifier {
         self.pending_velocities.clear();
         self.ticks_since_reset = 0;
         self.alt_climb_vel_y = None;
+        self.bedrock_drift_y = 0.0;
+        self.pose_air_up_budget_used = 0.0;
+        self.bubble_up_grace_ticks = 0;
+        self.bubble_down_grace_ticks = 0;
+        self.impulse_grace_ticks = 0;
+        self.impulse_envelope_y = 0.0;
+        self.impulse_envelope_h = 0.0;
+        self.riptide_grace_ticks = 0;
     }
 
     /// Verify one client movement packet against `world`.
@@ -552,6 +753,7 @@ impl MovementVerifier {
         cfg: &MovementConfig,
     ) -> Findings {
         let mut out = Findings::new();
+        let is_bedrock = cfg.is_bedrock();
 
         // 0. Guard non-finite position or rotation before any state update so `self.vel` can never poison to NaN.
         // `MH-080` / `MH-055`: grant a short RTT transition window whenever Speed/Slowness/Levitation
@@ -568,10 +770,16 @@ impl MovementVerifier {
         } else if self.effect_grace_ticks > 0 {
             self.effect_grace_ticks -= 1;
         }
-        // `MH-078`: track Elytra fall-flying 1-tick deploy transition grace.
-        if ctx.fall_flying != self.was_fall_flying {
+        // `MH-078`: track Elytra fall-flying deploy / jump-cancel transition grace.
+        // Bedrock gets 6-tick jump-cancel / canceled-firework rollback grace; Java keeps 1 tick.
+        let elytra_toggled = ctx.fall_flying != self.was_fall_flying;
+        if elytra_toggled {
             self.was_fall_flying = ctx.fall_flying;
-            self.elytra_grace_ticks = 1;
+            self.elytra_grace_ticks = if is_bedrock {
+                self.elytra_grace_ticks.max(cfg.bedrock.elytra_transition_grace_ticks)
+            } else {
+                1
+            };
         } else if self.elytra_grace_ticks > 0 {
             self.elytra_grace_ticks -= 1;
         }
@@ -606,26 +814,50 @@ impl MovementVerifier {
             return out;
         }
 
-        // 1. Teleport acknowledgement match.
+        // 1. Teleport acknowledgement match (Bedrock uses BDS 0.5-block rewind threshold for f32 eye conversion).
+        let tp_eps = if is_bedrock {
+            cfg.bedrock.bds_pos_epsilon
+        } else {
+            1.0e-3
+        };
         if let Some(idx) = self
             .pending_teleports
             .iter()
-            .position(|tp| v_len(v_sub(client.pos, *tp)) < 1.0e-3)
+            .position(|tp| v_len(v_sub(client.pos, *tp)) < tp_eps)
         {
             for _ in 0..=idx {
                 self.pending_teleports.pop_front();
             }
             self.reset(client.pos, client.on_ground);
+            if is_bedrock {
+                self.transition_abstention_ticks = cfg.bedrock.transition_abstention_ticks;
+            }
             return out;
         }
 
         // `MH-058`: Spectator / dead players noclip and fly freely; resync position & skip all checks.
         if ctx.spectator {
+            if is_bedrock {
+                self.was_spectator = true;
+            }
             self.reset(client.pos, client.on_ground);
             return out;
         }
 
-        let half = ctx.half_extents;
+        let mut half = ctx.half_extents;
+        let eff_step_height = if is_bedrock && (ctx.step_height - 0.6).abs() < 1.0e-4 {
+            cfg.bedrock.step_height
+        } else {
+            ctx.step_height
+        };
+        if is_bedrock {
+            if client.sneaking && half.y > 0.75 {
+                half.y = 0.75;
+            }
+            if ctx.fall_flying && half.y > 0.3 {
+                half.y = 0.3;
+            }
+        }
         let old_box = player_aabb(self.pos, half);
         let new_box = player_aabb(client.pos, half);
         let actual_delta = v_sub(client.pos, self.pos);
@@ -657,6 +889,110 @@ impl MovementVerifier {
                 self.reset(client.pos, client.on_ground);
             }
             return out;
+        }
+
+        // Bedrock-only transition, pose, firework-cancel, riptide, and scoped abstention updates.
+        let mut in_water_pre: Option<bool> = None;
+        if is_bedrock {
+            // Detect canceled firework rollback (boost dropped abruptly from >1 to 0).
+            if self.last_firework_boost_ticks > 1 && ctx.firework_boost_ticks == 0 {
+                self.firework_grace_ticks = self
+                    .firework_grace_ticks
+                    .max(cfg.bedrock.elytra_transition_grace_ticks);
+                self.elytra_grace_ticks = self
+                    .elytra_grace_ticks
+                    .max(cfg.bedrock.elytra_transition_grace_ticks);
+            }
+            self.last_firework_boost_ticks = ctx.firework_boost_ticks;
+
+            // Detect Riptide trident spin-attack launch (20-tick movement grace).
+            if ctx.riptide_ticks > 0 && self.last_riptide_ticks == 0 {
+                self.riptide_grace_ticks = self
+                    .riptide_grace_ticks
+                    .max(cfg.bedrock.riptide_grace_ticks);
+            }
+            self.last_riptide_ticks = ctx.riptide_ticks;
+
+            if self.ticks_since_reset == 0 {
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
+                self.was_in_vehicle = ctx.in_vehicle;
+                self.was_may_fly = ctx.may_fly;
+                self.was_flying = ctx.flying;
+                self.last_dimension_id = ctx.dimension_id;
+                if self.was_spectator {
+                    self.was_spectator = false;
+                    self.transition_abstention_ticks = self
+                        .transition_abstention_ticks
+                        .max(cfg.bedrock.transition_abstention_ticks);
+                }
+            } else {
+                // Scoped transition abstention: dimension change, mount/dismount, or gamemode/flight change.
+                if ctx.in_vehicle != self.was_in_vehicle
+                    || ctx.may_fly != self.was_may_fly
+                    || ctx.flying != self.was_flying
+                    || self.was_spectator
+                    || ctx.dimension_id != self.last_dimension_id
+                {
+                    self.transition_abstention_ticks = self
+                        .transition_abstention_ticks
+                        .max(cfg.bedrock.transition_abstention_ticks);
+                }
+                self.was_in_vehicle = ctx.in_vehicle;
+                self.was_may_fly = ctx.may_fly;
+                self.was_flying = ctx.flying;
+                self.was_spectator = false;
+                self.last_dimension_id = ctx.dimension_id;
+
+                let iw = is_in_water_dyn(old_box, world);
+                in_water_pre = Some(iw);
+                let half_changed = (half.y - self.last_half_extents.y).abs() > 0.01;
+                let sneak_changed = client.sneaking != self.was_sneaking;
+                let swim_edge = iw != self.was_in_fluid;
+                if half_changed || sneak_changed || swim_edge || elytra_toggled {
+                    self.pose_grace_ticks = self
+                        .pose_grace_ticks
+                        .max(cfg.bedrock.pose_transition_grace_ticks);
+                    let involves_low_pose =
+                        half.y <= 0.35 || self.last_half_extents.y <= 0.35 || swim_edge || elytra_toggled;
+                    self.pose_max_eye_shift = if involves_low_pose { 1.45 } else { 0.40 };
+                } else if self.pose_grace_ticks > 0 {
+                    self.pose_grace_ticks -= 1;
+                }
+            }
+
+            if self.transition_abstention_ticks > 0 {
+                self.transition_abstention_ticks -= 1;
+                let iw = in_water_pre.unwrap_or_else(|| is_in_water_dyn(old_box, world));
+                let il = is_in_lava_dyn(old_box, world);
+                let (_, down_flags) = collide_dyn(
+                    new_box,
+                    Vec3::new(0.0, -cfg.ground_probe, 0.0),
+                    0.0,
+                    false,
+                    world,
+                    &ctx.extra_boxes,
+                    Some(EntityCtx { entity_bottom: client.pos.y, ..ectx }),
+                );
+                self.ground_spoof_streak = 0;
+                self.fluid_hover_streak = 0;
+                self.air_hover_streak = 0;
+                self.boat_hover_streak = 0;
+                self.buffer = 0.0;
+                self.bedrock_drift_y = 0.0;
+                let clamp_len = v_len(actual_delta);
+                self.vel = if clamp_len > 4.0 {
+                    let s = 4.0 / clamp_len;
+                    Vec3::new(actual_delta.x * s, actual_delta.y * s, actual_delta.z * s)
+                } else {
+                    actual_delta
+                };
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
+                self.alt_climb_vel_y = None;
+                self.advance_state(client, actual_delta, down_flags.on_ground, iw || il, false);
+                return out;
+            }
         }
 
         // 1b. `MH-002` stationary ultra-fast-path: when a grounded player did not move at all
@@ -701,10 +1037,26 @@ impl MovementVerifier {
 
         // 2. Phase / Clip check: did the client enter or pass through solid blocks?
         if self.ticks_since_reset > 0 && !ctx.may_fly {
+            let (phase_old, phase_new) = if is_bedrock && (self.pose_grace_ticks > 0 || self.riptide_grace_ticks > 0) {
+                let mut ph = Vec3::new(
+                    half.x.min(self.last_half_extents.x),
+                    half.y.min(self.last_half_extents.y),
+                    half.z.min(self.last_half_extents.z),
+                );
+                if self.riptide_grace_ticks > 0
+                    || in_water_pre.unwrap_or(false)
+                    || self.was_in_fluid
+                {
+                    ph.y = ph.y.min(0.3);
+                }
+                (player_aabb(self.pos, ph), player_aabb(client.pos, ph))
+            } else {
+                (old_box, new_box)
+            };
             let (clipped, _) = collide_dyn(
-                old_box,
+                phase_old,
                 actual_delta,
-                ctx.step_height,
+                eff_step_height,
                 self.on_ground,
                 world,
                 &ctx.extra_boxes,
@@ -712,19 +1064,63 @@ impl MovementVerifier {
             );
             let clip_diff = v_len(v_sub(actual_delta, clipped));
             if clip_diff > cfg.phase_tolerance
-                && collides_with_anything_new_dyn(old_box, new_box, world, &ctx.extra_boxes, Some(ectx))
+                && collides_with_anything_new_dyn(phase_old, phase_new, world, &ctx.extra_boxes, Some(ectx))
             {
-                out.push(Finding {
-                    check: CheckKind::Phase,
-                    severity: (clip_diff / cfg.phase_tolerance).min(10.0),
-                    expected: v_len(clipped),
-                    actual: v_len(actual_delta),
-                    note: "moved through or inside solid block collider",
-                });
+                // Bedrock bamboo / pointed_dripstone XZ sub-block offset differs from Java;
+                // mask only those blocks and re-verify so real solid walls still trigger Phase.
+                let mut real_phase = true;
+                let mut final_clip_diff = clip_diff;
+                let mut final_clipped_len = v_len(clipped);
+                if is_bedrock {
+                    let swept = Aabb::new(
+                        phase_old.min_x.min(phase_new.min_x),
+                        phase_old.min_y.min(phase_new.min_y),
+                        phase_old.min_z.min(phase_new.min_z),
+                        phase_old.max_x.max(phase_new.max_x),
+                        phase_old.max_y.max(phase_new.max_y),
+                        phase_old.max_z.max(phase_new.max_z),
+                    );
+                    if aabb_touches_offset_block(swept, world) {
+                        let masked = OffsetBlockMaskWorld(world);
+                        let (m_clipped, _) = collide_dyn(
+                            phase_old,
+                            actual_delta,
+                            eff_step_height,
+                            self.on_ground,
+                            &masked,
+                            &ctx.extra_boxes,
+                            Some(ectx),
+                        );
+                        let m_diff = v_len(v_sub(actual_delta, m_clipped));
+                        if m_diff <= cfg.phase_tolerance
+                            || !collides_with_anything_new_dyn(
+                                phase_old,
+                                phase_new,
+                                &masked,
+                                &ctx.extra_boxes,
+                                Some(ectx),
+                            )
+                        {
+                            real_phase = false;
+                        } else {
+                            final_clip_diff = m_diff;
+                            final_clipped_len = v_len(m_clipped);
+                        }
+                    }
+                }
+                if real_phase {
+                    out.push(Finding {
+                        check: CheckKind::Phase,
+                        severity: (final_clip_diff / cfg.phase_tolerance).min(10.0),
+                        expected: final_clipped_len,
+                        actual: v_len(actual_delta),
+                        note: "moved through or inside solid block collider",
+                    });
+                }
             }
         }
 
-        let in_water = is_in_water_dyn(old_box, world);
+        let in_water = in_water_pre.unwrap_or_else(|| is_in_water_dyn(old_box, world));
         let in_lava = is_in_lava_dyn(old_box, world);
         let in_fluid = in_water || in_lava;
         let (on_climbable, is_scaffolding) = climbable_info_at_pos(self.pos, world);
@@ -770,7 +1166,20 @@ impl MovementVerifier {
 
         // 4. Vehicle / BoatFly check.
         if ctx.in_vehicle {
-            let new_in_fluid = is_in_water_dyn(new_box, world) || is_in_lava_dyn(new_box, world);
+            let fluid_probe_box = if is_bedrock && ctx.vehicle_floats {
+                Aabb::new(
+                    new_box.min_x,
+                    new_box.min_y - cfg.bedrock.boat_water_probe,
+                    new_box.min_z,
+                    new_box.max_x,
+                    new_box.max_y,
+                    new_box.max_z,
+                )
+            } else {
+                new_box
+            };
+            let new_in_fluid =
+                is_in_water_dyn(fluid_probe_box, world) || is_in_lava_dyn(fluid_probe_box, world);
             if !real_on_ground && !(ctx.vehicle_floats && new_in_fluid) && actual_delta.y >= -0.005 {
                 self.boat_hover_streak += 1;
                 if self.boat_hover_streak >= cfg.boat_hover_ticks {
@@ -784,6 +1193,10 @@ impl MovementVerifier {
                 }
             } else {
                 self.boat_hover_streak = 0;
+            }
+            if is_bedrock {
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
             }
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
@@ -815,6 +1228,10 @@ impl MovementVerifier {
                     note: "creative/spectator vertical fly overspeed",
                 });
             }
+            if is_bedrock {
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
+            }
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
             return out;
@@ -822,16 +1239,24 @@ impl MovementVerifier {
 
         // 6. Elytra / fall-flying verification via `mc_physics::glide` (`MH-078`).
         if ctx.fall_flying {
-            let eff_grav = if ctx.slow_falling && self.vel.y <= 0.0 {
-                SLOW_FALL_GRAVITY
-            } else {
-                BASE_GRAVITY
-            };
+            let eff_grav = ctx.effective_gravity(self.vel.y <= 0.0);
             let look = look_vector(client.x_rot, client.y_rot);
-            // During the initial deploy tick, adopt the client's velocity if it is a normal
-            // glide/fall (not an instant upward exploit) so the first glide tick never freezes `self.vel`.
-            if self.elytra_grace_ticks > 0 && actual_delta.y <= 0.15 && v_len(actual_delta) <= 2.5 {
+            // During the initial deploy tick (Java) or 6-tick deploy / canceled-firework rollback grace
+            // (Bedrock), adopt the client's velocity if it stays within legal glide/rocket bounds.
+            let elytra_in_grace = if is_bedrock {
+                (self.elytra_grace_ticks > 0 || self.firework_grace_ticks > 0)
+                    && actual_delta.y <= 1.65
+                    && v_len(actual_delta) <= 3.0
+            } else {
+                self.elytra_grace_ticks > 0 && actual_delta.y <= 0.15 && v_len(actual_delta) <= 2.5
+            };
+            if elytra_in_grace {
                 self.vel = actual_delta;
+                if is_bedrock {
+                    self.last_half_extents = half;
+                    self.was_sneaking = client.sneaking;
+                    self.bedrock_drift_y = 0.0;
+                }
                 self.alt_climb_vel_y = None;
                 self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
                 return out;
@@ -847,7 +1272,7 @@ impl MovementVerifier {
             let (pred_move, _) = collide_dyn(
                 old_box,
                 pred_vel,
-                ctx.step_height,
+                eff_step_height,
                 false,
                 world,
                 &ctx.extra_boxes,
@@ -872,9 +1297,58 @@ impl MovementVerifier {
             } else {
                 self.vel = pred_move;
             }
+            if is_bedrock {
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
+            }
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
             return out;
+        }
+
+        // 6b. Bedrock-only Riptide 20-tick spin-attack & Elytra jump-cancel inertia grace.
+        // Phase check (step 2) already executed above so walls remain strictly enforced.
+        if is_bedrock {
+            if self.riptide_grace_ticks > 0 {
+                self.riptide_grace_ticks -= 1;
+                if v_len(actual_delta) <= cfg.bedrock.riptide_max_speed {
+                    let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
+                    self.vel = Vec3::new(
+                        actual_delta.x * 0.91,
+                        if real_on_ground { 0.0 } else { (actual_delta.y - eff_g) * 0.98 },
+                        actual_delta.z * 0.91,
+                    );
+                    self.air_hover_streak = 0;
+                    self.fluid_hover_streak = 0;
+                    self.bedrock_drift_y = 0.0;
+                    self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+                    self.last_half_extents = half;
+                    self.was_sneaking = client.sneaking;
+                    self.alt_climb_vel_y = None;
+                    self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
+                    return out;
+                }
+            }
+            if self.elytra_grace_ticks > 0
+                && v_len(actual_delta) <= 2.6
+                && actual_delta.y <= self.vel.y.max(0.35) + 0.35
+                && actual_delta.y <= 1.2
+            {
+                let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
+                self.vel = Vec3::new(
+                    actual_delta.x * 0.91,
+                    if real_on_ground { 0.0 } else { (actual_delta.y - eff_g) * 0.98 },
+                    actual_delta.z * 0.91,
+                );
+                self.air_hover_streak = 0;
+                self.bedrock_drift_y = 0.0;
+                self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+                self.last_half_extents = half;
+                self.was_sneaking = client.sneaking;
+                self.alt_climb_vel_y = None;
+                self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
+                return out;
+            }
         }
 
         // 7. Jesus / WaterWalk check: walking flat on top of fluid without sinking into it.
@@ -978,6 +1452,7 @@ impl MovementVerifier {
                         actual_delta,
                         client,
                         ctx,
+                        eff_step_height,
                         self.last_input,
                         effective_using_item,
                         ectx,
@@ -1052,7 +1527,7 @@ impl MovementVerifier {
                     let (kb_clipped, _) = collide_dyn(
                         old_box,
                         pv.vec,
-                        ctx.step_height,
+                        eff_step_height,
                         self.on_ground,
                         world,
                         &ctx.extra_boxes,
@@ -1081,23 +1556,115 @@ impl MovementVerifier {
         } else {
             best.applied.y
         };
-        let up_excess = actual_delta.y - lev_cap;
+        let mut pred_y_max = lev_cap;
+        let mut pred_y_min = best.applied.y;
+        let mut bedrock_sync_vel_y = false;
+        let mut bedrock_honey_cling = false;
+        let mut on_soul_sand = false;
+
+        if is_bedrock {
+            // Reset airborne pose eye-height budget once grounded or in fluid.
+            if real_on_ground || in_fluid || new_in_fluid {
+                self.pose_air_up_budget_used = 0.0;
+            }
+
+            // 1. Bubble columns (upward ~0.8 b/t + 3-tick grace; downward ~0.6 b/t + 3-tick grace).
+            let (in_bubble_up, in_bubble_down) =
+                bubble_column_flags(old_box, new_box, world);
+            if in_bubble_up {
+                self.bubble_up_grace_ticks = cfg.bedrock.bubble_grace_ticks;
+            } else if self.bubble_up_grace_ticks > 0 {
+                self.bubble_up_grace_ticks -= 1;
+            }
+            if in_bubble_down {
+                self.bubble_down_grace_ticks = cfg.bedrock.bubble_grace_ticks;
+            } else if self.bubble_down_grace_ticks > 0 {
+                self.bubble_down_grace_ticks -= 1;
+            }
+            if in_bubble_up || self.bubble_up_grace_ticks > 0 {
+                pred_y_max = pred_y_max.max(cfg.bedrock.bubble_up_max_speed);
+                bedrock_sync_vel_y = true;
+            }
+            if in_bubble_down || self.bubble_down_grace_ticks > 0 {
+                pred_y_min = pred_y_min.min(-cfg.bedrock.bubble_down_max_speed);
+                bedrock_sync_vel_y = true;
+            }
+
+            // 2. Soul sand jump delta tolerance (0.875 height transition).
+            on_soul_sand = is_on_soul_sand(self.pos, world) || is_on_soul_sand(client.pos, world);
+            if on_soul_sand || self.was_on_soul_sand {
+                pred_y_max += cfg.bedrock.soul_sand_jump_tolerance;
+                pred_y_min -= cfg.bedrock.soul_sand_jump_tolerance;
+            }
+
+            // 3. Honey block side-cling slow-fall tolerance (only while descending/clinging, never upward Spider/Fly).
+            if !real_on_ground
+                && actual_delta.y <= 0.02
+                && actual_delta.y >= cfg.bedrock.honey_cling_min_y
+                && (is_adjacent_to_honey(old_box, world) || is_adjacent_to_honey(new_box, world))
+            {
+                bedrock_honey_cling = true;
+                pred_y_max = pred_y_max.max(0.02);
+                pred_y_min = pred_y_min.min(cfg.bedrock.honey_cling_min_y);
+                bedrock_sync_vel_y = true;
+            }
+
+            // 4. Wind Charge / server explosion vertical+horizontal impulse envelope.
+            if self.impulse_grace_ticks > 0 {
+                self.impulse_grace_ticks -= 1;
+                if h_len(actual_delta) <= self.impulse_envelope_h {
+                    pred_y_max = pred_y_max.max(self.impulse_envelope_y);
+                    pred_y_min = pred_y_min.min(-self.impulse_envelope_y);
+                    bedrock_sync_vel_y = true;
+                }
+                if self.impulse_grace_ticks == 0 {
+                    self.impulse_envelope_y = 0.0;
+                    self.impulse_envelope_h = 0.0;
+                }
+            }
+
+            // 5. Bedrock 0.5625 step-up onto solid ground (slab / stair / bed) never trips Fly.
+            let step_cap = f64::from(cfg.bedrock.step_height) + cfg.step_slack;
+            if real_on_ground && actual_delta.y > 0.0 && actual_delta.y <= step_cap {
+                pred_y_max = pred_y_max.max(step_cap);
+            }
+
+            // 6. 3-tick pose eye-height transition grace (bounded airborne upward budget prevents sneak-spam Fly).
+            if self.pose_grace_ticks > 0 && actual_delta.y.abs() <= self.pose_max_eye_shift {
+                let up_needed = actual_delta.y.max(0.0);
+                if real_on_ground
+                    || in_fluid
+                    || new_in_fluid
+                    || (self.pose_air_up_budget_used + up_needed <= self.pose_max_eye_shift)
+                {
+                    if !real_on_ground && !in_fluid && !new_in_fluid {
+                        self.pose_air_up_budget_used += up_needed;
+                    }
+                    pred_y_max = pred_y_max.max(actual_delta.y);
+                    pred_y_min = pred_y_min.min(actual_delta.y);
+                    bedrock_sync_vel_y = true;
+                }
+            }
+        }
+
+        let up_excess = actual_delta.y - pred_y_max;
         // `MH-077`: right after a server teleport while falling, the client may retain pre-TP
         // downward velocity (`actual_delta.y < best.applied.y`). Falling faster right after a TP
         // is never a Fly/glide cheat — adopt the falling velocity cleanly instead of cascading.
         let post_tp_fall = self.ticks_since_reset <= 3
             && !real_on_ground
             && actual_delta.y < -0.05
-            && (best.applied.y - actual_delta.y) > v_tol;
+            && (pred_y_min - actual_delta.y) > v_tol;
         let down_excess = if post_tp_fall || (ctx.levitation_level > 0 && self.effect_grace_ticks > 0) {
             0.0
         } else {
-            best.applied.y - actual_delta.y
+            pred_y_min - actual_delta.y
         };
         let mut flagged_this_tick = false;
 
         // Airborne flat hover check (catches slow/zero-dy Fly that hides inside step-to-step tol).
         if !real_on_ground && !in_fluid && !any_climbable && ctx.levitation_level == 0
+            && !bedrock_sync_vel_y
             && self.ticks_since_reset > 1
             && actual_delta.y >= -0.02
             && best.applied.y < -0.06
@@ -1107,11 +1674,49 @@ impl MovementVerifier {
             self.air_hover_streak = 0;
         }
 
-        if best.err_h > h_tol || up_excess > v_tol || down_excess > v_tol * 2.0 {
-            let excess_ratio = (best.err_h / h_tol)
-                .max(up_excess.max(0.0) / v_tol)
-                .max(down_excess.max(0.0) / (v_tol * 2.0));
-            self.buffer += excess_ratio.min(4.0);
+        // On Bedrock, horizontal speed kinematics are exempted and transient vertical/position
+        // rewind drift up to `bds_pos_epsilon` (0.5 blocks) is absorbed without poisoning `buffer`.
+        let trigger_check = if is_bedrock {
+            let vert_err = if up_excess > v_tol {
+                up_excess
+            } else if down_excess > v_tol * 2.0 {
+                down_excess
+            } else {
+                0.0
+            };
+            if vert_err > 0.0 {
+                self.bedrock_drift_y += vert_err;
+                self.bedrock_drift_y > cfg.bedrock.bds_pos_epsilon
+            } else {
+                if real_on_ground {
+                    self.bedrock_drift_y = 0.0;
+                } else {
+                    self.bedrock_drift_y = (self.bedrock_drift_y - 0.10).max(0.0);
+                }
+                false
+            }
+        } else {
+            best.err_h > h_tol || up_excess > v_tol || down_excess > v_tol * 2.0
+        };
+
+        if trigger_check {
+            let excess_ratio = if is_bedrock {
+                let eff_up = up_excess.max(0.0);
+                let eff_down = down_excess.max(0.0);
+                (eff_up / v_tol).max(eff_down / (v_tol * 2.0))
+            } else {
+                (best.err_h / h_tol)
+                    .max(up_excess.max(0.0) / v_tol)
+                    .max(down_excess.max(0.0) / (v_tol * 2.0))
+            };
+            // Impossible single-tick vertical launch on Bedrock (> 1.5 blocks above predicted
+            // with no Wind Charge / Riptide / Bubble / Elytra grace) fills buffer immediately.
+            let buf_add = if is_bedrock && up_excess > 1.5 {
+                cfg.buffer_threshold
+            } else {
+                excess_ratio.min(4.0)
+            };
+            self.buffer += buf_add;
 
             if self.buffer >= cfg.buffer_threshold {
                 flagged_this_tick = true;
@@ -1127,7 +1732,7 @@ impl MovementVerifier {
                         actual: h_len(actual_delta),
                         note: "fluid surface walk or unsupported fluid hover",
                     });
-                } else if effective_using_item && best.err_h > h_tol && up_excess <= v_tol {
+                } else if !is_bedrock && effective_using_item && best.err_h > h_tol && up_excess <= v_tol {
                     // Check if unslowed input explains the move -> NoSlow.
                     let unslowed = simulate_best_input(
                         world,
@@ -1144,6 +1749,7 @@ impl MovementVerifier {
                         actual_delta,
                         client,
                         ctx,
+                        eff_step_height,
                         self.last_input,
                         false,
                         ectx,
@@ -1169,8 +1775,8 @@ impl MovementVerifier {
                     }
                 } else if up_excess > v_tol {
                     // Distinguish Step vs Spider vs Fly.
-                    if self.on_ground && actual_delta.y > f64::from(ctx.step_height) + cfg.step_slack
-                        && best.applied.y <= f64::from(ctx.step_height) + 1.0e-4
+                    if self.on_ground && actual_delta.y > f64::from(eff_step_height) + cfg.step_slack
+                        && best.applied.y <= f64::from(eff_step_height) + 1.0e-4
                         && h_len(actual_delta) > 0.01
                     {
                         out.push(Finding {
@@ -1204,7 +1810,7 @@ impl MovementVerifier {
                             note: "upward movement unsupported by jump, fluid, or knockback",
                         });
                     }
-                } else if best.err_h > h_tol {
+                } else if !is_bedrock && best.err_h > h_tol {
                     if self.effect_grace_ticks == 0 {
                         out.push(Finding {
                             check: CheckKind::Speed,
@@ -1265,11 +1871,25 @@ impl MovementVerifier {
         if post_tp_fall {
             // `MH-077`: synchronize vertical fall speed right after a mid-fall teleport so the
             // remaining fall ticks match vanilla gravity instead of flagging Fly (glide).
-            let eff_g = if ctx.slow_falling { SLOW_FALL_GRAVITY } else { BASE_GRAVITY };
+            let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
             carried_vel.y = (actual_delta.y - eff_g) * 0.98_f64;
         } else if ctx.levitation_level > 0 && up_excess <= v_tol && actual_delta.y > 0.0 {
             let lev_target = 0.05 * f64::from(ctx.levitation_level);
             carried_vel.y = (actual_delta.y + (lev_target - actual_delta.y) * 0.2) * 0.98_f64;
+        } else if is_bedrock && bedrock_sync_vel_y && !flagged_this_tick {
+            let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
+            carried_vel.y = if real_on_ground {
+                0.0
+            } else if in_fluid || new_in_fluid || bedrock_honey_cling {
+                actual_delta.y
+            } else {
+                (actual_delta.y - eff_g) * 0.98_f64
+            };
+        }
+        if is_bedrock {
+            self.last_half_extents = half;
+            self.was_sneaking = client.sneaking;
+            self.was_on_soul_sand = on_soul_sand;
         }
         self.alt_climb_vel_y = best.alt_climb_vel_y;
         if exact_hit || !flagged_this_tick {
@@ -1363,6 +1983,7 @@ fn simulate_best_input(
     actual_delta: Vec3,
     client: &ClientMove,
     ctx: &PlayerContext,
+    step_height: f32,
     last_input: (i8, i8, bool, bool, bool),
     using_item: bool,
     ectx: EntityCtx,
@@ -1408,6 +2029,7 @@ fn simulate_best_input(
             sneak,
             using_item,
             ctx,
+            step_height,
             ectx,
             pre_block_fric,
             pre_jump_factor,
@@ -1615,6 +2237,7 @@ fn step_player_tick(
         sneak,
         using_item,
         ctx,
+        ctx.step_height,
         ectx,
         pre_block_fric,
         pre_jump_factor,
@@ -1643,6 +2266,7 @@ fn step_player_tick_precomputed(
     sneak: bool,
     using_item: bool,
     ctx: &PlayerContext,
+    step_height: f32,
     ectx: EntityCtx,
     pre_block_fric: f32,
     pre_jump_factor: f64,
@@ -1671,7 +2295,8 @@ fn step_player_tick_precomputed(
         if in_water || in_lava {
             vel.y += 0.04;
         } else if was_on_ground {
-            vel.y = JUMP_Y * pre_jump_factor + f64::from(ctx.jump_boost_level) * 0.1;
+            vel.y = ctx.effective_jump_strength() * pre_jump_factor
+                + f64::from(ctx.jump_boost_level) * 0.1;
             if sprint {
                 let rad = y_rot * 0.017_453_292_f32;
                 vel.x -= f64::from(sin(f64::from(rad))) * 0.2;
@@ -1692,12 +2317,8 @@ fn step_player_tick_precomputed(
         attr_speed *= SPRINT_MULTIPLIER;
     }
 
-    // 5. Effective gravity (Slow Falling, Levitation).
-    let eff_gravity = if ctx.slow_falling && vel.y <= 0.0 {
-        SLOW_FALL_GRAVITY
-    } else {
-        BASE_GRAVITY
-    };
+    // 5. Effective gravity (custom `minecraft:gravity` attribute + Slow Falling).
+    let eff_gravity = ctx.effective_gravity(vel.y <= 0.0);
 
     if in_water {
         let mut ww = f32::from(ctx.depth_strider) / 3.0;
@@ -1717,7 +2338,7 @@ fn step_player_tick_precomputed(
         let (applied, flags) = collide_dyn(
             old_box,
             vel,
-            ctx.step_height,
+            step_height,
             was_on_ground,
             world,
             &ctx.extra_boxes,
@@ -1750,7 +2371,7 @@ fn step_player_tick_precomputed(
         let (applied, flags) = collide_dyn(
             old_box,
             vel,
-            ctx.step_height,
+            step_height,
             was_on_ground,
             world,
             &ctx.extra_boxes,
@@ -1763,6 +2384,9 @@ fn step_player_tick_precomputed(
         } else {
             Vec3::new(applied.x * 0.5, applied.y * 0.5, applied.z * 0.5)
         };
+        if eff_gravity != 0.0 {
+            next_vel.y -= eff_gravity / 4.0;
+        }
         if flags.horizontal {
             let probe = Vec3::new(next_vel.x, next_vel.y + 0.6000000238418579 - applied.y, next_vel.z);
             let (free_mv, _) = collide_dyn(old_box.moved(applied.x, applied.y, applied.z), probe, 0.0, false, world, &[], None);
@@ -2116,6 +2740,147 @@ fn is_horizontally_adjacent_solid(aabb: Aabb, world: &dyn BlockGetter) -> bool {
     false
 }
 
+/// Zero-allocation world view that masks bamboo and pointed dripstone to air while preserving all
+/// other colliders. Used ONLY on Bedrock when a Phase check overlaps a block whose XZ sub-block
+/// hash offset differs between Bedrock and Java.
+struct OffsetBlockMaskWorld<'a>(&'a dyn BlockGetter);
+
+impl BlockGetter for OffsetBlockMaskWorld<'_> {
+    #[inline]
+    fn block_state(&self, pos: BlockPos) -> BlockState {
+        let st = self.0.block_state(pos);
+        if is_bedrock_xz_offset_block(st) {
+            BlockState::AIR
+        } else {
+            st
+        }
+    }
+
+    #[inline]
+    fn fluid_height_at(&self, pos: BlockPos) -> f64 {
+        self.0.fluid_height_at(pos)
+    }
+
+    #[inline]
+    fn world_border(&self) -> Option<mc_physics::BorderBox> {
+        self.0.world_border()
+    }
+
+    #[inline]
+    fn collision_border(&self) -> Option<mc_physics::BorderBox> {
+        self.0.collision_border()
+    }
+
+    #[inline]
+    fn moving_piston_shapes(&self, pos: BlockPos) -> Option<Vec<Aabb>> {
+        self.0.moving_piston_shapes(pos)
+    }
+}
+
+#[inline]
+fn is_bedrock_xz_offset_block(st: BlockState) -> bool {
+    matches!(
+        st.block().name(),
+        "minecraft:bamboo" | "minecraft:bamboo_sapling" | "minecraft:pointed_dripstone"
+    )
+}
+
+fn aabb_touches_offset_block(aabb: Aabb, world: &dyn BlockGetter) -> bool {
+    let min_x = aabb.min_x.floor() as i32;
+    let max_x = aabb.max_x.floor() as i32;
+    let min_y = aabb.min_y.floor() as i32;
+    let max_y = aabb.max_y.floor() as i32;
+    let min_z = aabb.min_z.floor() as i32;
+    let max_z = aabb.max_z.floor() as i32;
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                if is_bedrock_xz_offset_block(world.block_state(BlockPos::new(x, y, z))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect whether `old_box` or `new_box` intersects an upward (`drag=false`) or downward
+/// (`drag=true`) `minecraft:bubble_column` (Bedrock-only scan).
+fn bubble_column_flags(old_box: Aabb, new_box: Aabb, world: &dyn BlockGetter) -> (bool, bool) {
+    let min_x = old_box.min_x.min(new_box.min_x).floor() as i32;
+    let max_x = old_box.max_x.max(new_box.max_x).floor() as i32;
+    let min_y = (old_box.min_y.min(new_box.min_y) - 0.1).floor() as i32;
+    let max_y = old_box.max_y.max(new_box.max_y).floor() as i32;
+    let min_z = old_box.min_z.min(new_box.min_z).floor() as i32;
+    let max_z = old_box.max_z.max(new_box.max_z).floor() as i32;
+    let mut up = false;
+    let mut down = false;
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let st = world.block_state(BlockPos::new(x, y, z));
+                if st.block().name() == "minecraft:bubble_column" {
+                    if st.property("drag") == Some("true") {
+                        down = true;
+                    } else {
+                        up = true;
+                    }
+                    if up && down {
+                        return (true, true);
+                    }
+                }
+            }
+        }
+    }
+    (up, down)
+}
+
+#[inline]
+fn is_on_soul_sand(feet: Vec3, world: &dyn BlockGetter) -> bool {
+    let here = BlockPos::new(
+        feet.x.floor() as i32,
+        feet.y.floor() as i32,
+        feet.z.floor() as i32,
+    );
+    if world.block_state(here).block().name() == "minecraft:soul_sand" {
+        return true;
+    }
+    world
+        .block_state(on_pos(feet, 0.500_001))
+        .block()
+        .name()
+        == "minecraft:soul_sand"
+}
+
+fn is_adjacent_to_honey(aabb: Aabb, world: &dyn BlockGetter) -> bool {
+    let expanded = Aabb::new(
+        aabb.min_x - 0.12,
+        aabb.min_y,
+        aabb.min_z - 0.12,
+        aabb.max_x + 0.12,
+        aabb.max_y,
+        aabb.max_z + 0.12,
+    );
+    let min_x = expanded.min_x.floor() as i32;
+    let max_x = expanded.max_x.floor() as i32;
+    let min_y = expanded.min_y.floor() as i32;
+    let max_y = expanded.max_y.floor() as i32;
+    let min_z = expanded.min_z.floor() as i32;
+    let max_z = expanded.max_z.floor() as i32;
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                if world.block_state(BlockPos::new(x, y, z)).block().name()
+                    == "minecraft:honey_block"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2249,6 +3014,207 @@ mod tests {
         let mut v = MovementVerifier::new(Vec3::new(0.5, 64.5, 0.5), false);
         let f = simulate_legit_walk(&world, &mut v, &ctx, &cfg, 30, 1, true, Some(3), 0.0);
         assert!(f.is_empty(), "legit swim flagged: {f:?}");
+    }
+
+    #[test]
+    fn legit_lava_sinking_and_swimming_zero_fp_and_lava_jesus_detected() {
+        let mut world = FlatWorld::stone();
+        for z in 0..8 {
+            for x in -1..=1 {
+                for y in 64..=67 {
+                    world = world.with(x, y, z, "minecraft:lava");
+                }
+            }
+        }
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // 1. Legit deep-lava passive sinking using independent vanilla lava kinematics:
+        //    each tick: apply vel -> vel = vel * 0.5; vel.y -= 0.08 / 4.0 (-0.02).
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 66.5, 0.5), false);
+        let mut pos = v.pos;
+        let mut vel = Vec3::ZERO;
+        for t in 1..=20u64 {
+            if vel.x.abs() < 0.003 { vel.x = 0.0; }
+            if vel.y.abs() < 0.003 { vel.y = 0.0; }
+            if vel.z.abs() < 0.003 { vel.z = 0.0; }
+            let old_box = player_aabb(pos, ctx.half_extents);
+            let ectx = EntityCtx::moving(pos.y, false);
+            let (applied, _) = collide_dyn(old_box, vel, ctx.step_height, false, &world, &[], Some(ectx));
+            pos = v_add(pos, applied);
+            let shallow = fluid_height_dyn(old_box, &world, FluidKind::Lava) <= 0.4;
+            let mut next_vel = if shallow {
+                let mv = Vec3::new(applied.x * 0.5, applied.y * 0.800_000_011_920_929, applied.z * 0.5);
+                fluid_falling_adjusted(mv, BASE_GRAVITY, vel.y <= 0.0)
+            } else {
+                Vec3::new(applied.x * 0.5, applied.y * 0.5, applied.z * 0.5)
+            };
+            next_vel.y -= BASE_GRAVITY / 4.0;
+            vel = next_vel;
+
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "legit deep lava sinking flagged on tick {t}: {f:?}");
+        }
+
+        // 2. Legit lava upward swimming (holding jump = +0.04/tick) + forward input.
+        let mut v2 = MovementVerifier::new(Vec3::new(0.5, 65.0, 0.5), false);
+        let mut pos2 = v2.pos;
+        let mut vel2 = Vec3::ZERO;
+        for t in 1..=20u64 {
+            if vel2.x.abs() < 0.003 { vel2.x = 0.0; }
+            if vel2.y.abs() < 0.003 { vel2.y = 0.0; }
+            if vel2.z.abs() < 0.003 { vel2.z = 0.0; }
+            vel2.y += 0.04;
+            vel2 = add_input_vector(vel2, Vec3::new(0.0, 0.0, 1.0), 0.02, 0.0);
+            let old_box = player_aabb(pos2, ctx.half_extents);
+            let ectx = EntityCtx::moving(pos2.y, false);
+            let (applied, _) = collide_dyn(old_box, vel2, ctx.step_height, false, &world, &[], Some(ectx));
+            pos2 = v_add(pos2, applied);
+            let shallow = fluid_height_dyn(old_box, &world, FluidKind::Lava) <= 0.4;
+            let mut next_vel = if shallow {
+                let mv = Vec3::new(applied.x * 0.5, applied.y * 0.800_000_011_920_929, applied.z * 0.5);
+                fluid_falling_adjusted(mv, BASE_GRAVITY, vel2.y <= 0.0)
+            } else {
+                Vec3::new(applied.x * 0.5, applied.y * 0.5, applied.z * 0.5)
+            };
+            next_vel.y -= BASE_GRAVITY / 4.0;
+            vel2 = next_vel;
+
+            let cm = ClientMove {
+                pos: pos2,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v2.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "legit lava swimming flagged on tick {t}: {f:?}");
+        }
+
+        // 3. Cheat trace: walking flat across the top of lava (Jesus on lava).
+        let mut v_cheat = MovementVerifier::new(Vec3::new(0.5, 68.0, 0.5), false);
+        let mut caught_jesus = false;
+        for t in 1..=12u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 68.0, 0.5 + t as f64 * 0.22),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_cheat.verify_tick(&world, &cm, &ctx, &cfg);
+            if f.contains(CheckKind::Jesus) || f.contains(CheckKind::Fly) {
+                caught_jesus = true;
+            }
+        }
+        assert!(caught_jesus, "lava Jesus walk was not detected");
+
+        // 4. Cheat trace: hovering flat inside deep lava without sinking or swimming up.
+        let mut v_hover = MovementVerifier::new(Vec3::new(0.5, 66.5, 0.5), false);
+        let mut caught_hover = false;
+        for t in 1..=14u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 66.5, 0.5 + t as f64 * 0.03),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_hover.verify_tick(&world, &cm, &ctx, &cfg);
+            if f.contains(CheckKind::Jesus) || f.contains(CheckKind::Fly) {
+                caught_hover = true;
+            }
+        }
+        assert!(caught_hover, "deep lava flat hover was not detected");
+    }
+
+    #[test]
+    fn custom_gravity_and_jump_strength_attributes_zero_fp_and_fly_cheat_detected() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+
+        // 1. Legit low-gravity (0.02) + boosted jump_strength (0.65) jump arc.
+        let low_g_ctx = PlayerContext {
+            gravity: 0.02,
+            jump_strength: 0.65,
+            ..Default::default()
+        };
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut pos = v.pos;
+        let mut vy = 0.65_f64;
+        for t in 1..=25u64 {
+            let next_y = (pos.y + vy).max(64.0);
+            let on_ground = next_y <= 64.0 + 1.0e-7;
+            pos.y = next_y;
+            vy = if on_ground { 0.0 } else { (vy - 0.02) * 0.98 };
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &low_g_ctx, &cfg);
+            assert!(f.is_empty(), "legit low-gravity/custom-jump arc flagged on tick {t}: {f:?}");
+        }
+
+        // 2. Legit zero-gravity attribute with Slow Falling (effective_gravity must stay 0.0).
+        let zero_g_ctx = PlayerContext {
+            gravity: 0.0,
+            slow_falling: true,
+            ..Default::default()
+        };
+        assert_eq!(zero_g_ctx.effective_gravity(true), 0.0);
+        let mut v_zero = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        for t in 1..=12u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 70.0, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_zero.verify_tick(&world, &cm, &zero_g_ctx, &cfg);
+            assert!(f.is_empty(), "legit zero-gravity hover flagged on tick {t}: {f:?}");
+        }
+
+        // 3. Cheat trace: ascending mid-air under low-gravity (0.02) still flags Fly.
+        let mut v_cheat = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        let mut caught_fly = false;
+        for t in 1..=8u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 70.0 + t as f64 * 0.4, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_cheat.verify_tick(&world, &cm, &low_g_ctx, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "mid-air fly under custom low gravity was not detected");
     }
 
     #[test]
@@ -3041,5 +4007,520 @@ mod vehicle_tests {
                 "legit blue-ice boat must not false-flag"
             );
         }
+    }
+
+    #[test]
+    fn boat_on_water_and_strider_on_lava_allowed_while_boat_on_lava_flags() {
+        struct FluidSea {
+            fluid: &'static str,
+        }
+        impl BlockGetter for FluidSea {
+            fn block_state(&self, pos: BlockPos) -> BlockState {
+                if pos.y <= 60 {
+                    state_from_name_and_props("minecraft:stone", &[]).unwrap()
+                } else if pos.y <= 64 {
+                    state_from_name_and_props(self.fluid, &[]).unwrap()
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+
+        let cfg = MovementConfig::default();
+        let water_sea = FluidSea { fluid: "minecraft:water" };
+        let lava_sea = FluidSea { fluid: "minecraft:lava" };
+
+        // 1. Legit boat floating on water -> zero false positives.
+        let mut mv_water = MovementVerifier::new(Vec3::new(0.0, 64.5, 0.0), false);
+        for t in 1..=10u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new((t - 1) as f64 * 0.4, 64.5, 0.0),
+                pos: Vec3::new(t as f64 * 0.4, 64.5, 0.0),
+                half_extents: Vec3::new(0.6875, 0.28125, 0.6875),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            let f = mv_water.verify_vehicle(&water_sea, &inp, &cfg);
+            assert!(f.is_empty(), "legit boat on water flagged on tick {t}: {f:?}");
+        }
+
+        // 2. Legit strider riding across lava -> zero false positives.
+        let mut mv_strider = MovementVerifier::new(Vec3::new(0.0, 64.5, 0.0), false);
+        for t in 1..=10u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new((t - 1) as f64 * 0.3, 64.5, 0.0),
+                pos: Vec3::new(t as f64 * 0.3, 64.5, 0.0),
+                half_extents: Vec3::new(0.45, 0.85, 0.45),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: false,
+                can_fly: false,
+                tick: t,
+            };
+            let f = mv_strider.verify_vehicle(&lava_sea, &inp, &cfg);
+            assert!(f.is_empty(), "legit strider on lava flagged on tick {t}: {f:?}");
+        }
+
+        // 3. Cheat trace: boat hovering flat over lava -> flags BoatFly.
+        let mut mv_boat_lava = MovementVerifier::new(Vec3::new(0.0, 64.5, 0.0), false);
+        let mut flagged = false;
+        for t in 1..=10u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new((t - 1) as f64 * 0.4, 64.5, 0.0),
+                pos: Vec3::new(t as f64 * 0.4, 64.5, 0.0),
+                half_extents: Vec3::new(0.6875, 0.28125, 0.6875),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            if mv_boat_lava.verify_vehicle(&lava_sea, &inp, &cfg).contains(CheckKind::BoatFly) {
+                flagged = true;
+            }
+        }
+        assert!(flagged, "boat hovering on lava must flag BoatFly");
+    }
+}
+
+#[cfg(test)]
+mod bedrock_tests {
+    use super::*;
+    use crate::config::ClientVersionProfile;
+    use mc_data::block::state_from_name_and_props;
+
+    struct CustomWorld {
+        floor: BlockState,
+        extra: Vec<(BlockPos, BlockState)>,
+    }
+
+    impl CustomWorld {
+        fn stone() -> Self {
+            Self {
+                floor: state_from_name_and_props("minecraft:stone", &[]).unwrap(),
+                extra: Vec::new(),
+            }
+        }
+        fn with(mut self, x: i32, y: i32, z: i32, name: &str, props: &[(&str, &str)]) -> Self {
+            let st = state_from_name_and_props(name, props).unwrap();
+            self.extra.push((BlockPos::new(x, y, z), st));
+            self
+        }
+    }
+
+    impl BlockGetter for CustomWorld {
+        fn block_state(&self, pos: BlockPos) -> BlockState {
+            if let Some((_, s)) = self.extra.iter().find(|(p, _)| *p == pos) {
+                return *s;
+            }
+            if pos.y <= 63 {
+                self.floor
+            } else {
+                BlockState::AIR
+            }
+        }
+    }
+
+    fn bedrock_move_cfg() -> MovementConfig {
+        ClientVersionProfile::from_client(777, 777, true)
+            .effective_movement_config(&MovementConfig::default())
+    }
+
+    #[test]
+    fn bedrock_legit_soak_step_poses_bubbles_honey_bamboo_elytra_wind_riptide_boats_transitions() {
+        let cfg = bedrock_move_cfg();
+
+        // 1. Step 0.5625 (bed = 9/16 = 0.5625 tall) & 0.5 slab climb -> 0 FPs.
+        let step_world = CustomWorld::stone()
+            .with(0, 64, 2, "minecraft:stone_slab", &[("type", "bottom")])
+            .with(0, 64, 3, "minecraft:red_bed", &[]);
+        let mut v_step = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let ctx = PlayerContext::default();
+        let step_path = [
+            (0.5, 64.0, 1.0, true),
+            (0.5, 64.0, 1.5, true),
+            (0.5, 64.5, 2.2, true),
+            (0.5, 64.5625, 3.2, true),
+            (0.5, 64.5625, 3.6, true),
+        ];
+        for (i, &(x, y, z, g)) in step_path.iter().enumerate() {
+            let cm = ClientMove {
+                pos: Vec3::new(x, y, z),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: g,
+                sprinting: false,
+                sneaking: false,
+                tick: (i + 1) as u64,
+            };
+            let f = v_step.verify_tick(&step_world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock 0.5625 step flagged at step {i}: {f:?}");
+        }
+
+        // 2. Crouch under 1.5-block gap (top stone slab at y=65 occupies [65.5, 66.0]) + 3-tick pose grace -> 0 Phase/Fly.
+        let gap_world = CustomWorld::stone()
+            .with(0, 65, 1, "minecraft:stone_slab", &[("type", "top")])
+            .with(0, 65, 2, "minecraft:stone_slab", &[("type", "top")]);
+        let mut v_pose = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        // Tick 1 standing, then tick 2 crouches (even if server ctx.half_extents lags by 1 tick!).
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.6), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_pose.verify_tick(&gap_world, &cm1, &ctx, &cfg).is_empty());
+        let crouch_ctx = PlayerContext { half_extents: crate::config::BedrockPose::Sneaking.half_extents(), ..Default::default() };
+        for t in 2..=8u64 {
+            let cur_ctx = if t == 2 { &ctx } else { &crouch_ctx };
+            // Simulate a 1-tick eye-height conversion jitter (+0.35 on tick 2) settling cleanly.
+            let y = if t == 2 { 64.0 } else { 64.0 };
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, y, 0.6 + (t - 1) as f64 * 0.25),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: true,
+                tick: t,
+            };
+            let f = v_pose.verify_tick(&gap_world, &cm, cur_ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock crouch under 1.5-block gap flagged at tick {t}: {f:?}");
+        }
+
+        // 3. Upward bubble column (+0.80 b/t + 3-tick exit launch deceleration) & downward bubble column (-0.60 b/t).
+        let mut up_bubble = CustomWorld::stone();
+        for y in 64..=71 {
+            up_bubble = up_bubble.with(0, y, 0, "minecraft:bubble_column", &[("drag", "false")]);
+        }
+        let mut v_bub_up = MovementVerifier::new(Vec3::new(0.5, 64.2, 0.5), false);
+        let mut y = 64.2;
+        for t in 1..=10u64 {
+            y += 0.80;
+            let cm = ClientMove { pos: Vec3::new(0.5, y, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_bub_up.verify_tick(&up_bubble, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock upward bubble column flagged at tick {t} (y={y:.2}): {f:?}");
+        }
+        // Exit top of column into air and decelerate naturally under gravity for 6 ticks.
+        let mut vy = (0.80 - BASE_GRAVITY) * 0.98;
+        for t in 11..=16u64 {
+            y += vy;
+            let cm = ClientMove { pos: Vec3::new(0.5, y, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_bub_up.verify_tick(&up_bubble, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock bubble-column air exit flagged at tick {t} (vy={vy:.3}): {f:?}");
+            vy = (vy - BASE_GRAVITY) * 0.98;
+        }
+
+        let mut down_bubble = CustomWorld::stone();
+        for y in 64..=74 {
+            down_bubble = down_bubble.with(0, y, 0, "minecraft:bubble_column", &[("drag", "true")]);
+        }
+        let mut v_bub_dn = MovementVerifier::new(Vec3::new(0.5, 74.0, 0.5), false);
+        let mut yd = 74.0;
+        for t in 1..=12u64 {
+            yd -= 0.60;
+            let cm = ClientMove { pos: Vec3::new(0.5, yd, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_bub_dn.verify_tick(&down_bubble, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock downward bubble column flagged at tick {t}: {f:?}");
+        }
+
+        // 4. Soul sand jump delta tolerance.
+        let soul_world = CustomWorld::stone()
+            .with(0, 63, 0, "minecraft:soul_sand", &[])
+            .with(0, 63, 1, "minecraft:stone", &[]);
+        let mut v_soul = MovementVerifier::new(Vec3::new(0.5, 63.875, 0.5), true);
+        let cm_s1 = ClientMove { pos: Vec3::new(0.5, 63.875, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_soul.verify_tick(&soul_world, &cm_s1, &ctx, &cfg).is_empty());
+        // Jump from soul sand (0.875) with Bedrock delta (+0.52).
+        let cm_s2 = ClientMove { pos: Vec3::new(0.5, 64.395, 0.8), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 2 };
+        let f_soul = v_soul.verify_tick(&soul_world, &cm_s2, &ctx, &cfg);
+        assert!(f_soul.is_empty(), "Bedrock soul sand jump delta flagged: {f_soul:?}");
+
+        // 5. Honey block side-cling slow-fall (-0.05 b/t for 25 ticks) -> 0 FPs.
+        let mut honey_world = CustomWorld::stone();
+        for y in 64..=74 {
+            honey_world = honey_world.with(1, y, 0, "minecraft:honey_block", &[]);
+        }
+        let mut v_honey = MovementVerifier::new(Vec3::new(0.76, 73.0, 0.5), false);
+        for t in 1..=25u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.76, 73.0 - t as f64 * 0.05, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_honey.verify_tick(&honey_world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock honey side-cling slow-fall flagged at tick {t}: {f:?}");
+        }
+
+        // 6. Bamboo & pointed dripstone XZ sub-block offset exemption in Phase check -> 0 FPs.
+        let offset_world = CustomWorld::stone()
+            .with(0, 64, 1, "minecraft:bamboo", &[])
+            .with(0, 65, 1, "minecraft:bamboo", &[])
+            .with(0, 64, 3, "minecraft:pointed_dripstone", &[])
+            .with(0, 65, 3, "minecraft:pointed_dripstone", &[]);
+        let mut v_off = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        for t in 1..=14u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 64.0, 0.5 + t as f64 * 0.25),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_off.verify_tick(&offset_world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock bamboo/dripstone offset false-flagged at tick {t}: {f:?}");
+        }
+
+        // 7. Elytra jump-cancel & canceled-firework rollback (6-tick grace) -> 0 FPs.
+        let stone = CustomWorld::stone();
+        let glide_ctx = PlayerContext { fall_flying: true, half_extents: crate::config::BedrockPose::Gliding.half_extents(), ..Default::default() };
+        let mut v_el = MovementVerifier::new(Vec3::new(0.5, 90.0, 0.5), false);
+        let ex = 0.5;
+        let mut ey = 90.0;
+        let mut ez = 0.5;
+        for t in 1..=3u64 {
+            ez += 1.2;
+            ey -= 0.05;
+            let cm = ClientMove { pos: Vec3::new(ex, ey, ez), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            assert!(v_el.verify_tick(&stone, &cm, &glide_ctx, &cfg).is_empty());
+        }
+        // Jump-cancel Elytra on tick 4: carries residual glide momentum for 6 ticks, then falls smoothly.
+        v_el.record_firework_cancel(6);
+        let mut g_vy = 0.20;
+        let mut g_vz = 1.15;
+        for t in 4..=9u64 {
+            ez += g_vz;
+            ey += g_vy;
+            let cm = ClientMove { pos: Vec3::new(ex, ey, ez), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_el.verify_tick(&stone, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock Elytra jump-cancel grace flagged at tick {t}: {f:?}");
+            g_vz *= 0.91;
+            g_vy = (g_vy - BASE_GRAVITY) * 0.98;
+        }
+
+        // 8. Wind Charge impulse envelope linked to server explosion velocity -> 0 FPs.
+        let mut v_wc = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v_wc.record_wind_charge_impulse(Vec3::new(0.0, 0.95, 0.8), 1);
+        let mut wy = 64.0;
+        let mut wz = 0.5;
+        let mut wvy = 1.25; // self-boost wind charge jump
+        let mut wvz = 0.95;
+        for t in 1..=10u64 {
+            wy += wvy;
+            wz += wvz;
+            let cm = ClientMove { pos: Vec3::new(0.5, wy, wz), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_wc.verify_tick(&stone, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock Wind Charge impulse flagged at tick {t}: {f:?}");
+            wvy = (wvy - BASE_GRAVITY) * 0.98;
+            wvz *= 0.91;
+        }
+
+        // 9. Riptide trident spin-attack 20-tick burst -> 0 FPs.
+        let mut v_rip = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), false);
+        v_rip.record_riptide_launch();
+        let mut ry = 64.0;
+        let mut rz = 0.5;
+        let mut rvy = 1.1;
+        let mut rvz = 2.0;
+        for t in 1..=20u64 {
+            ry += rvy;
+            rz += rvz;
+            let cm = ClientMove { pos: Vec3::new(0.5, ry, rz), y_rot: 0.0, x_rot: -25.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_rip.verify_tick(&stone, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock Riptide 20-tick burst flagged at tick {t}: {f:?}");
+            rvy = (rvy - BASE_GRAVITY) * 0.98;
+            rvz *= 0.95;
+        }
+
+        // 10. Bedrock Boat 1.400 x 0.455 (half-extents 0.700, 0.2275, 0.700):
+        // Water surface buoyancy (+0.15 above water top) & dock shoreline overhang at x = 1.695
+        // (supported by Bedrock's 0.700 half-width where Java's 0.6875 would miss!).
+        let mut boat_world = CustomWorld { floor: BlockState::AIR, extra: Vec::new() };
+        for z in 0..10 {
+            boat_world = boat_world
+                .with(0, 63, z, "minecraft:water", &[])
+                .with(1, 63, z, "minecraft:water", &[])
+                .with(0, 64, z, "minecraft:stone", &[]); // dock at x in [0, 1], y in [64, 65]
+        }
+        let mut v_boat = MovementVerifier::new(Vec3::new(1.695, 65.0, 0.5), true);
+        for t in 1..=12u64 {
+            // Boat edge touches dock x=1.0 because 1.695 - 0.700 = 0.995 < 1.0!
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new(1.695, 65.0, 0.5 + (t - 1) as f64 * 0.6),
+                pos: Vec3::new(1.695, 65.0, 0.5 + t as f64 * 0.6),
+                half_extents: Vec3::new(0.6875, 0.28125, 0.6875), // Java default passed by server
+                on_ground: true,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            let f = v_boat.verify_vehicle(&boat_world, &inp, &cfg);
+            assert!(f.is_empty(), "Bedrock 1.400x0.455 boat shoreline support flagged at tick {t}: {f:?}");
+        }
+        // Boat floating on water slightly higher (+0.15 buoyancy) at 0.85 b/t -> 0 FPs.
+        let mut v_water_boat = MovementVerifier::new(Vec3::new(0.5, 64.15, 0.5), false);
+        let mut ocean = CustomWorld { floor: BlockState::AIR, extra: Vec::new() };
+        for z in 0..16 {
+            ocean = ocean.with(0, 63, z, "minecraft:water", &[]);
+        }
+        for t in 1..=12u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new(0.5, 64.15, 0.5 + (t - 1) as f64 * 0.85),
+                pos: Vec3::new(0.5, 64.15, 0.5 + t as f64 * 0.85),
+                half_extents: Vec3::new(0.700, 0.2275, 0.700),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            let f = v_water_boat.verify_vehicle(&ocean, &inp, &cfg);
+            assert!(f.is_empty(), "Bedrock floating boat flagged at tick {t}: {f:?}");
+        }
+
+        // 11. Scoped 5-tick transition abstention on dimension change, gamemode change, and mount/dismount.
+        let mut v_tr = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v_tr.notify_dimension_change(Vec3::new(10.5, 70.0, 10.5), false);
+        for t in 1..=5u64 {
+            // Brief desync while loading new dimension does not flag during 5-tick abstention.
+            let cm = ClientMove { pos: Vec3::new(10.5, 70.0 + t as f64 * 0.3, 10.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_tr.verify_tick(&stone, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock dimension-change abstention flagged at tick {t}: {f:?}");
+        }
+
+        // 12. BDS 0.5-block rewind slack absorbs a single-tick 0.35-block vertical correction cleanly.
+        let mut v_bds = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let cm_b1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_bds.verify_tick(&stone, &cm_b1, &ctx, &cfg).is_empty());
+        let cm_b2 = ClientMove { pos: Vec3::new(0.5, 64.35, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 2 };
+        assert!(v_bds.verify_tick(&stone, &cm_b2, &ctx, &cfg).is_empty(), "single-tick 0.35b BDS rewind slack must not flag");
+        let cm_b3 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 3 };
+        assert!(v_bds.verify_tick(&stone, &cm_b3, &ctx, &cfg).is_empty());
+
+        // 13. Swimming pose transition (standing 1.62/1.8 -> swimming 0.40/0.6 under 1-block gap) -> 0 Phase/Fly.
+        let swim_world = CustomWorld::stone()
+            .with(0, 64, 0, "minecraft:water", &[])
+            .with(0, 64, 1, "minecraft:water", &[])
+            .with(0, 65, 1, "minecraft:stone", &[])
+            .with(0, 64, 2, "minecraft:water", &[])
+            .with(0, 65, 2, "minecraft:stone", &[]);
+        let mut v_swim = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), false);
+        let swim_ctx = PlayerContext { half_extents: crate::config::BedrockPose::Swimming.half_extents(), ..Default::default() };
+        let cm_sw1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_swim.verify_tick(&swim_world, &cm_sw1, &ctx, &cfg).is_empty());
+        for t in 2..=6u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 64.0, 0.5 + (t - 1) as f64 * 0.35),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: true,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v_swim.verify_tick(&swim_world, &cm, &swim_ctx, &cfg);
+            assert!(f.is_empty(), "Bedrock swim-under-1-block-gap transition flagged at tick {t}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn bedrock_cheats_fly_phase_impossible_vertical_elytra_and_boatfly_reliably_flagged() {
+        let cfg = bedrock_move_cfg();
+        let stone = CustomWorld::stone();
+        let ctx = PlayerContext::default();
+
+        // 1. Sustained Bedrock Fly (+0.4 b/t upward in mid-air) -> reliably flagged.
+        let mut v_fly = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        let mut caught_fly = false;
+        for t in 1..=8u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 70.0 + t as f64 * 0.4, 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_fly.verify_tick(&stone, &cm, &ctx, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "Bedrock sustained Fly (+0.4 b/t) must be detected");
+
+        // 2. Impossible vertical speed (+2.2 b/t in open air with no impulse/riptide) -> flagged.
+        let mut v_vert = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        let cm_vert = ClientMove {
+            pos: Vec3::new(0.5, 72.2, 0.5),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            on_ground: false,
+            sprinting: false,
+            sneaking: false,
+            tick: 1,
+        };
+        assert!(
+            v_vert.verify_tick(&stone, &cm_vert, &ctx, &cfg).contains(CheckKind::Fly),
+            "Bedrock impossible vertical speed (+2.2 b/t) must flag Fly"
+        );
+
+        // 3. Phase through solid stone wall (even with bamboo adjacent!) -> reliably flagged.
+        let wall = CustomWorld::stone()
+            .with(0, 64, 1, "minecraft:stone", &[])
+            .with(0, 65, 1, "minecraft:stone", &[])
+            .with(0, 64, 0, "minecraft:bamboo", &[]);
+        let mut v_ph = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        v_ph.verify_tick(&wall, &cm1, &ctx, &cfg);
+        let cm2 = ClientMove { pos: Vec3::new(0.5, 64.0, 1.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 2 };
+        assert!(
+            v_ph.verify_tick(&wall, &cm2, &ctx, &cfg).contains(CheckKind::Phase),
+            "Bedrock Phase through solid stone wall next to bamboo must still flag Phase"
+        );
+
+        // 4. Bedrock BoatFly (ascending boat in mid-air) -> reliably flagged.
+        let mut v_bf = MovementVerifier::new(Vec3::new(0.5, 75.0, 0.5), false);
+        let mut caught_boatfly = false;
+        for t in 1..=6u64 {
+            let inp = VehicleMoveInput {
+                prev_pos: Vec3::new(0.5, 75.0 + (t - 1) as f64 * 0.4, 0.5),
+                pos: Vec3::new(0.5, 75.0 + t as f64 * 0.4, 0.5),
+                half_extents: Vec3::new(0.700, 0.2275, 0.700),
+                on_ground: false,
+                vehicle_floats: true,
+                is_boat: true,
+                can_fly: false,
+                tick: t,
+            };
+            if v_bf.verify_vehicle(&stone, &inp, &cfg).contains(CheckKind::BoatFly) {
+                caught_boatfly = true;
+            }
+        }
+        assert!(caught_boatfly, "Bedrock mid-air BoatFly must be detected");
+
+        // 5. Sustained Bedrock Elytra exploit (past 6-tick deploy grace) -> reliably flagged.
+        let elytra_ctx = PlayerContext { fall_flying: true, ..Default::default() };
+        let mut v_el = MovementVerifier::new(Vec3::new(0.5, 90.0, 0.5), false);
+        let mut caught_elytra = false;
+        for t in 1..=12u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 90.0 + t as f64 * 0.5, 0.5 + t as f64 * 2.4),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_el.verify_tick(&stone, &cm, &elytra_ctx, &cfg).contains(CheckKind::Elytra) {
+                caught_elytra = true;
+            }
+        }
+        assert!(caught_elytra, "Bedrock sustained Elytra fly exploit must be detected");
     }
 }

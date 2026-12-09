@@ -714,3 +714,48 @@ purpur:
     assert!(second.warnings.is_empty(), "round-trip warnings: {:?}", second.warnings);
     assert_eq!(second.knobs, first.knobs);
 }
+
+#[test]
+fn view_distance_max_defaults_to_12_and_validates_bounds() {
+    let defaults = load_settings(None, None).expect("default settings load");
+    assert_eq!(defaults.knobs.beichen.view_distance.max, 12);
+
+    let ok_path = temp_file(
+        "vd-max-ok.yml",
+        "base: purpur\nbeichen:\n  view-distance:\n    max: 16\n",
+    );
+    let ok = load_settings(None, Some(&ok_path)).expect("valid max loads");
+    assert!(ok.warnings.is_empty(), "warnings: {:?}", ok.warnings);
+    assert_eq!(ok.knobs.beichen.view_distance.max, 16);
+
+    let rendered = render_file(&ok.tree);
+    let beichen_sec = rendered
+        .split("\nbeichen:\n")
+        .nth(1)
+        .expect("beichen section rendered");
+    assert!(
+        !beichen_sec
+            .split("  view-distance:")
+            .nth(1)
+            .expect("beichen.view-distance section rendered")
+            .lines()
+            .take(2)
+            .any(|l| l.contains("# not wired")),
+        "beichen.view-distance.max must be wired"
+    );
+    let again = temp_file("vd-max-roundtrip.yml", &rendered);
+    let reloaded = load_settings(None, Some(&again)).expect("rendered file reloads");
+    assert_eq!(reloaded.knobs.beichen.view_distance.max, 16);
+
+    for bad in ["1", "0", "-4", "33", "64"] {
+        let bad_path = temp_file(
+            &format!("vd-max-bad-{bad}.yml"),
+            &format!("beichen:\n  view-distance:\n    max: {bad}\n"),
+        );
+        let err = load_settings(None, Some(&bad_path)).unwrap_err();
+        assert!(
+            err.contains("beichen.view-distance.max"),
+            "bad value {bad} should name key, got: {err}"
+        );
+    }
+}

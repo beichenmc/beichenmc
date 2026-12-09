@@ -29,6 +29,7 @@ async fn proxy_embedded_bedrock_raknet_and_nethernet_protocol_2225_handshake() {
             mode: "builtin".to_string(),
             advertise_addresses: vec!["127.0.0.1".to_string()],
             http_bind: Some("127.0.0.1:0".to_string()),
+            ..SignalingConfig::default()
         },
         motd_line1: "BeichenProxy Bedrock QA".to_string(),
         motd_line2: "Crossplay".to_string(),

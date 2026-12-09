@@ -12,6 +12,8 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::proto::batch::RawBedrockPacket;
+
 /// Button image icon for [`SimpleFormButton`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormImage {
@@ -87,6 +89,32 @@ impl SimpleForm {
         })
         .to_string()
     }
+}
+
+/// Build a [`SimpleForm`] from `(label, optional_icon)` pairs as a touch-friendly menu
+/// alternative to fake chest GUIs. Icons beginning with `http://` or `https://` use
+/// [`FormImage::url`]; all other icon strings use [`FormImage::path`].
+pub fn simple_form_from_entries(
+    title: impl Into<String>,
+    content: impl Into<String>,
+    entries: &[(&str, Option<&str>)],
+) -> SimpleForm {
+    let mut form = SimpleForm::new(title, content);
+    for &(label, icon) in entries {
+        form = match icon {
+            Some(path) if path.starts_with("http://") || path.starts_with("https://") => {
+                form.button_with_image(label, FormImage::url(path))
+            }
+            Some(path) => form.button_with_image(label, FormImage::path(path)),
+            None => form.button(label),
+        };
+    }
+    form
+}
+
+/// Encode a `ClientBoundCloseForm` (`0x136` / `310`) packet to clear all open forms on the client.
+pub fn encode_close_form() -> RawBedrockPacket {
+    crate::proto::world_ui::encode_clientbound_close_form()
 }
 
 /// Bedrock Modal Confirmation Form (`"type": "modal"`). Response JSON is `null` or `bool` (`true` = button1).
@@ -402,5 +430,32 @@ mod tests {
             }
             _ => panic!("expected Custom response"),
         }
+    }
+
+    #[test]
+    fn builds_simple_form_from_entries_and_encodes_close_form() {
+        let form = simple_form_from_entries(
+            "Kit Menu",
+            "Select a kit",
+            &[
+                ("Warrior", Some("textures/items/iron_sword")),
+                ("Archer", None),
+                ("WebIcon", Some("https://example.invalid/icon.png")),
+            ],
+        );
+        assert_eq!(form.buttons.len(), 3);
+        assert_eq!(
+            form.buttons[0].image,
+            Some(FormImage::path("textures/items/iron_sword"))
+        );
+        assert_eq!(form.buttons[1].image, None);
+        assert_eq!(
+            form.buttons[2].image,
+            Some(FormImage::url("https://example.invalid/icon.png"))
+        );
+
+        let close_pkt = encode_close_form();
+        assert_eq!(close_pkt.id, crate::proto::packets::PKT_CLIENTBOUND_CLOSE_FORM);
+        assert!(close_pkt.body.is_empty());
     }
 }

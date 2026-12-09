@@ -155,6 +155,8 @@ fn script_edits(level: &mut Level, shift: i32) {
     let mut effects = beichen_server::effects::EffectQueue::default();
     let knobs = beichen_paper::Knobs::base(beichen_paper::KnobBase::Vanilla);
     let item_modifiers = beichen_server::command::item_modifier_library::ItemModifierLibrary::default();
+    let predicates = beichen_server::command::predicate_library::PredicateLibrary::default();
+    let loot_tables = mc_loot::LootTables::vanilla_overlay();
     let sim = beichen_server::player_view::TickContext {
         tick_count: 0,
         game_time: level.world_ticks.game_time(),
@@ -168,6 +170,8 @@ fn script_edits(level: &mut Level, shift: i32) {
         behaviors: &behaviors,
         enchantments: mc_rules::enchant::registry(),
         item_modifiers: &item_modifiers,
+        predicates: &predicates,
+        loot_tables: &loot_tables,
         world_seed: 0,
     };
     let mut ctx = LevelCtx {
@@ -255,6 +259,8 @@ fn tick_level(level: &mut Level, behaviors: &BlockBehaviors, gamerules: &rustc_h
     let mut opener_rechecks = Vec::new();
     let mut effects = beichen_server::effects::EffectQueue::default();
     let item_modifiers = beichen_server::command::item_modifier_library::ItemModifierLibrary::default();
+    let predicates = beichen_server::command::predicate_library::PredicateLibrary::default();
+    let loot_tables = mc_loot::LootTables::vanilla_overlay();
     for _ in 0..ticks {
         {
             let knobs = beichen_paper::Knobs::base(beichen_paper::KnobBase::Vanilla);
@@ -271,6 +277,8 @@ fn tick_level(level: &mut Level, behaviors: &BlockBehaviors, gamerules: &rustc_h
                 behaviors,
                 enchantments: mc_rules::enchant::registry(),
                 item_modifiers: &item_modifiers,
+                predicates: &predicates,
+                loot_tables: &loot_tables,
                 world_seed: 0,
             };
             let mut ctx = LevelCtx {

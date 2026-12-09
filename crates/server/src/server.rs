@@ -215,18 +215,32 @@ impl Server {
         // responder pushes `ViewerMsg` here, `pump_events` drains it.
         let (viewer_tx, viewer_rx) = tokio::sync::mpsc::unbounded_channel::<crate::profiler::ViewerMsg>();
         let ops = OpsFile::load(&config.ops_file);
-        // W11 datapack terrain packs: one registry overlay per world, shared
-        // by worldgen and the client registry sync. `None` for region-backed
-        // profiles and empty `[world] datapacks`.
+        // Datapack terrain packs: one registry overlay per world, shared by
+        // worldgen and the client registry sync. Loads `[world] datapacks`
+        // (strict) plus any enabled `<world>/datapacks/*` (dirs or `.zip`s)
+        // when at least one pack carries worldgen/biome/structure content.
         let datapack_runtime: Option<beichen_world::chunkgen::DatapackRuntime> = {
-            let packs: Vec<std::path::PathBuf> = profile
-                .world
-                .datapacks
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect();
-            let runtime = beichen_world::chunkgen::load_datapacks(&packs)
-                .map_err(|e| anyhow::anyhow!("[world] datapacks: {e}"))?;
+            let selection = crate::command::datapack_cmds::DatapackSelection::load(&config.world_dir);
+            let resolved = crate::command::datapack_cmds::resolve(
+                &config.world_dir,
+                &profile.world.datapacks,
+                &selection,
+            );
+            let has_profile_packs = !profile.world.datapacks.is_empty();
+            let stack = if has_profile_packs {
+                mc_data::pack::PackStack::open_strict(&resolved)
+                    .map_err(|e| anyhow::anyhow!("[world] datapacks: {e}"))?
+            } else {
+                mc_data::pack::PackStack::open_lenient(&resolved)
+            };
+            let runtime = if has_profile_packs
+                || mc_data::registry_set::RegistrySet::stack_has_worldgen(&stack)
+            {
+                beichen_world::chunkgen::load_datapacks_from_stack(&stack)
+                    .map_err(|e| anyhow::anyhow!("[world] datapacks: {e}"))?
+            } else {
+                None
+            };
             if let Some(rt) = &runtime {
                 net.set_worldgen(rt.set.clone());
                 let skipped = rt.data.feature_registry().skipped();
@@ -556,6 +570,7 @@ impl Server {
                 predicates,
                 dialogs: Default::default(),
                 item_modifiers: Default::default(),
+                loot_tables: std::sync::Arc::new(mc_loot::LootTables::vanilla_overlay()),
                 maps: crate::gameplay::maps::MapStore::default(),
                 debug_done: false,
                 stopping,
@@ -1050,6 +1065,7 @@ impl Server {
         // vehicle's own transition (`calculatePassengerTransition`) and never reaches this entry.
         if self.0.players.players.get(&id).is_some_and(|p| p.vehicle.is_some()) {
             crate::gameplay::passengers::detach(self, id);
+            crate::anticheat_bridge::on_mount_change(self, id);
         }
         self.teleport_player_keeping_seat(id, to, pos, y_rot, x_rot, relatives);
     }
@@ -1097,6 +1113,9 @@ impl Server {
                 yaw: abs_y_rot,
                 pitch: abs_x_rot,
             });
+            crate::bedrock_play::cancel_or_clear_bedrock_use(self, id, true);
+            crate::gameplay::inventory::restore_bedrock_virtual_gui_blocks(&mut self.0, id);
+            crate::anticheat_bridge::on_dimension_change(self, id, pos, false);
             return;
         }
         // Teleports reset fall distance (vanilla `Entity.teleportTo` → fall
@@ -1332,6 +1351,7 @@ impl Server {
         if let Some(p) = self.0.players.players.get_mut(&id) {
             p.conn.send(wp::GameEvent::ID, &wp::GameEvent { event: 3, param: mode as f32 });
         }
+        crate::anticheat_bridge::on_gamemode_change(self, id);
         // The spectator edges (`ServerPlayer`).
         if mode == crate::player::GAMEMODE_SPECTATOR {
             // `removeEntitiesOnShoulder` — a parrot riding in pops back out.
@@ -1618,6 +1638,16 @@ impl Server {
                         crate::bedrock_play::handle_leave_vehicle(self, eid);
                     }
                 }
+                NetEvent::BedrockEmote { conn, event } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_emote(self, eid, event);
+                    }
+                }
+                NetEvent::BedrockLecternUpdate { conn, event } => {
+                    if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
+                        crate::bedrock_play::handle_lectern_update(self, eid, event);
+                    }
+                }
             }
         }
         // Deliver batched `PlayerMove` / `ClientTickEnd` events to opting-in
@@ -1778,6 +1808,82 @@ impl Server {
         let mut body = Vec::with_capacity(32);
         self.default_spawn_packet(pos).encode(&mut body);
         self.broadcast_raw(wp::SetDefaultSpawnPosition::ID, bytes::Bytes::from(body));
+    }
+
+    /// Runtime view-distance update (`PlayerList.setViewDistance`, runtime-only;
+    /// does not modify `server.properties`). Updates the server and per-level
+    /// knobs, broadcasts `SetChunkCacheRadius` / Bedrock `ChunkRadiusUpdated`
+    /// in safe order (expand: radius packet before new chunks; shrink: drop
+    /// leaving chunks before radius packet), and resizes each online player's
+    /// tracking view without exceeding their own client slider.
+    ///
+    /// Returns `(old_view_distance, players_resized)`.
+    pub fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
+        let new_vd = new_vd.clamp(2, 32);
+        let old_vd = self.0.core.config.view_distance;
+        self.0.core.config.view_distance = new_vd;
+        self.0.core.knobs.server.view_distance = new_vd;
+        for lk in self.0.core.level_knobs.iter_mut().flatten() {
+            lk.server.view_distance = new_vd;
+        }
+        if new_vd == old_vd {
+            return (old_vd, 0);
+        }
+
+        let expanding = new_vd > old_vd;
+        let bedrock_cap = self.0.core.config.bedrock.view_distance.clamp(2, 32);
+        let targets: Vec<_> = self
+            .0
+            .players
+            .players
+            .iter()
+            .map(|(&eid, p)| (eid, p.conn.clone(), p.client_options.view_distance as i32))
+            .collect();
+
+        let mut resized = 0usize;
+        for (eid, conn, client_vd) in targets {
+            if conn.is_bedrock() {
+                let target_vd =
+                    crate::play::requested_view_distance(client_vd, new_vd.min(bedrock_cap));
+                if expanding {
+                    conn.send_bedrock(beichen_net::BedrockOutboundEvent::ChunkRadiusUpdated {
+                        radius: target_vd,
+                    });
+                    if crate::play::apply_player_view_resize(self, eid, target_vd) {
+                        resized += 1;
+                    }
+                } else {
+                    if crate::play::apply_player_view_resize(self, eid, target_vd) {
+                        resized += 1;
+                    }
+                    conn.send_bedrock(beichen_net::BedrockOutboundEvent::ChunkRadiusUpdated {
+                        radius: target_vd,
+                    });
+                }
+            } else {
+                let target_vd = crate::play::requested_view_distance(client_vd, new_vd);
+                if expanding {
+                    // Expand client chunk-cache ring BEFORE entering chunks can be sent.
+                    conn.send(
+                        wp::SetChunkCacheRadius::ID,
+                        &wp::SetChunkCacheRadius { radius: new_vd },
+                    );
+                    if crate::play::apply_player_view_resize(self, eid, target_vd) {
+                        resized += 1;
+                    }
+                } else {
+                    // Drop leaving chunks (`ForgetLevelChunk`) before shrinking client cache.
+                    if crate::play::apply_player_view_resize(self, eid, target_vd) {
+                        resized += 1;
+                    }
+                    conn.send(
+                        wp::SetChunkCacheRadius::ID,
+                        &wp::SetChunkCacheRadius { radius: new_vd },
+                    );
+                }
+            }
+        }
+        (old_vd, resized)
     }
 
     /// `set_time`'s clock payload — the overworld day clock's total ticks
@@ -3318,6 +3424,7 @@ impl Server {
             beichen_plugin_bridge::bedrock_forms::clear_player_forms(uuid);
         }
         let _ = beichen_net::bedrock::take_virtual_gui_blocks(eid);
+        crate::bedrock_play::clear_bedrock_play_state(eid);
         crate::anticheat_bridge::on_player_quit(self, eid);
         // `ServerGamePacketListenerImpl.removePlayerFromWorld` → `Player.disconnect`
         // → `stopSleepInBed(true, false)` (`ServerPlayer`), before the save.
@@ -4346,22 +4453,26 @@ impl Server {
         if players_saved > 0 {
             probes.push(("players", players_ns));
         }
+        let fast_pregen = self.pregen_fast_mode();
         let mut total_unloaded_chunks = 0usize;
         for i in 0..self.0.worlds.levels.len() {
             let lid = self.0.worlds.levels[i].id;
-            if !self.0.worlds.levels[i].world.wants_housekeeping() {
+            let fast_level = fast_pregen && self.0.services.pregen.running_in(lid);
+            let unload_grace = if fast_level { 40 } else { 200 };
+            if !self.0.worlds.levels[i].world.wants_housekeeping_with_grace(unload_grace) {
                 probe!("tick-fast", {
                     let l = &mut self.0.worlds.levels[i];
                     l.world.tick_fast(&l.world_ticks)
                 });
                 // `PoiManager.tick(haveTime)` — bound the dirty-chunk writes
                 // per tick (vanilla's `SectionStorage.tick` budget).
-                probe!("poi", self.0.worlds.levels[i].poi.tick(4));
+                probe!("poi", self.0.worlds.levels[i].poi.tick(if fast_level { 64 } else { 4 }));
                 // The entity store drains the same way:
                 // `PersistentEntitySectionManager.autoSave`'s queued chunks.
                 if !hold {
                     let budget = self.level_knobs(lid).paper_world.max_auto_save_chunks_per_tick.max(1) as usize;
-                    probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(budget.max(ENTITY_AUTOSAVE_PER_TICK)));
+                    let limit = if fast_level { 64 } else { budget.max(ENTITY_AUTOSAVE_PER_TICK) };
+                    probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(limit));
                 }
                 // `WanderingTraderSpawner.tick` (a per-level `CustomSpawner`).
                 probe!("wandering-trader", crate::gameplay::wandering_trader::tick(self, lid));
@@ -4385,7 +4496,14 @@ impl Server {
             probe!("world-tick", {
                 let unloaded = {
                     let l = &mut self.0.worlds.levels[i];
-                    l.world.tick(&viewed, &l.world_ticks)
+                    if fast_level {
+                        // Match `chunk_io_tick`'s 256/tick install cap and shorten halo
+                        // retention to 40 ticks (2 s) so empty-server pregen chunks unload
+                        // continuously at full throughput without OOMing small containers.
+                        l.world.tick_with_unload_limits(&viewed, &l.world_ticks, 256, 256, unload_grace)
+                    } else {
+                        l.world.tick(&viewed, &l.world_ticks)
+                    }
                 };
                 total_unloaded_chunks += unloaded.len();
                 // `SectionStorage` leaves with the chunk (`processChunkUnload`): a dirty POI chunk is written, then its
@@ -4424,11 +4542,12 @@ impl Server {
                     );
                 }
             }
-            // `SectionStorage.tick` — write up to 4 dirty POI chunks.
-            probe!("poi", self.0.worlds.levels[i].poi.tick(4));
+            // `SectionStorage.tick` — write up to 4 dirty POI chunks (64 in empty-server pregen).
+            probe!("poi", self.0.worlds.levels[i].poi.tick(if fast_level { 64 } else { 4 }));
             // `PersistentEntitySectionManager.autoSave`'s queued chunks.
             if !hold {
-                probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(ENTITY_AUTOSAVE_PER_TICK));
+                let limit = if fast_level { 64 } else { ENTITY_AUTOSAVE_PER_TICK };
+                probe!("entity-drain", self.0.worlds.levels[i].drain_entity_autosave(limit));
             }
             // `WanderingTraderSpawner.tick`.
             probe!("wandering-trader", crate::gameplay::wandering_trader::tick(self, lid));

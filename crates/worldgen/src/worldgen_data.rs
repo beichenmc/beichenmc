@@ -75,11 +75,17 @@ impl WorldgenData {
         WorldgenData::Vanilla
     }
 
-    /// Build the overlay from datapack directories (applied in order, later
-    /// packs win per id). The embedded assets back every document the packs
-    /// do not carry, exactly like the vanilla datapack stack.
+    /// Build the overlay from datapack directories or `.zip` archives (applied
+    /// in order, later packs win per id). The embedded assets back every
+    /// document the packs do not carry, exactly like the vanilla datapack stack.
     pub fn load(packs: &[PathBuf]) -> Result<Self, String> {
         let set = RegistrySet::load(packs, embedded_layer)?;
+        Self::from_set(Arc::new(set))
+    }
+
+    /// Build the overlay from an already-opened [`mc_data::pack::PackStack`].
+    pub fn load_from_stack(stack: &mc_data::pack::PackStack) -> Result<Self, String> {
+        let set = RegistrySet::load_from_stack(stack, embedded_layer)?;
         Self::from_set(Arc::new(set))
     }
 

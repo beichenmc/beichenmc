@@ -725,9 +725,32 @@ pub fn drop_carried_block(server: &mut beichen_state::ServerState, eid: i32) {
         mc_loot::enchant_item_from_provider(&mut axe, "minecraft:enderman_loot_drop", special, random);
     }
     let this_entity = crate::mobs::mob_entity_info(server, eid);
-    let sequence = mc_loot::block_table_random_sequence(carried);
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
+    let sequence = tables.block_random_sequence(carried);
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
-    let drops = mc_loot::block_get_drops(carried, &axe, this_entity.as_ref(), &mut stream.rng());
+    let drops = tables.block_drops_full(
+        carried,
+        Some(&axe),
+        None,
+        this_entity.as_ref(),
+        None,
+        None,
+        Some(&enchantments),
+        Some(&modifiers),
+        Some(&predicates),
+        Some(raining),
+        Some(thundering),
+        Some(day_time),
+        &mut stream.rng(),
+        false,
+        false,
+    );
     server.put_loot_stream(level, stream);
     for stack in drops {
         crate::entities::spawn_at_location(server, eid, stack);

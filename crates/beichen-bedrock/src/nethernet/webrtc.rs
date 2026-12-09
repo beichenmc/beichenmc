@@ -18,7 +18,9 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
+use sha1::Sha1;
 use str0m::channel::ChannelId;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::net::{Protocol, Receive};
@@ -26,8 +28,9 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::auth::VerifiedTransportIdentity;
 use crate::nethernet::framing::{
-    segment_nethernet_message, NetherNetReassembler, STUN_MAGIC_COOKIE,
+    parse_stun_binding_request, segment_nethernet_message, NetherNetReassembler, STUN_MAGIC_COOKIE,
 };
 use crate::raknet::session::BedrockTransportConn;
 
@@ -63,6 +66,8 @@ pub fn is_webrtc_udp(buf: &[u8]) -> bool {
 }
 
 const MAX_WEBRTC_PEERS: usize = 256;
+const PENDING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const IDLE_PEER_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
@@ -118,6 +123,9 @@ fn is_forbidden_ice_ip(ip: IpAddr, allow_loopback: bool, owner_ip: Option<IpAddr
 struct WebRtcPeer {
     connection_id: u64,
     owner_ip: Option<IpAddr>,
+    local_ufrag: Option<String>,
+    local_pwd: Option<String>,
+    transport_identity: Option<VerifiedTransportIdentity>,
     rtc: Rtc,
     peer_addr: Option<SocketAddr>,
     reliable_ch: Option<ChannelId>,
@@ -234,6 +242,7 @@ impl WebRtcPeer {
                                 transport_name: "nethernet",
                                 rx: in_rx,
                                 tx: out_tx,
+                                transport_identity: self.transport_identity.clone(),
                             });
                         }
                     }
@@ -283,11 +292,64 @@ impl WebRtcPeer {
     }
 }
 
+#[derive(Default)]
+struct HubInner {
+    peers: HashMap<u64, WebRtcPeer>,
+    ufrag_to_conn: HashMap<String, u64>,
+    addr_to_conn: HashMap<SocketAddr, u64>,
+}
+
+impl HubInner {
+    fn remove_peer(&mut self, conn_id: u64) {
+        if let Some(peer) = self.peers.remove(&conn_id) {
+            if let Some(ref ufrag) = peer.local_ufrag
+                && self.ufrag_to_conn.get(ufrag).copied() == Some(conn_id)
+            {
+                self.ufrag_to_conn.remove(ufrag);
+            }
+            if let Some(addr) = peer.peer_addr
+                && self.addr_to_conn.get(&addr).copied() == Some(conn_id)
+            {
+                self.addr_to_conn.remove(&addr);
+            }
+        }
+    }
+
+    fn bind_peer_addr(&mut self, conn_id: u64, new_addr: SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(&conn_id) {
+            if let Some(old_addr) = peer.peer_addr
+                && old_addr != new_addr
+                && self.addr_to_conn.get(&old_addr).copied() == Some(conn_id)
+            {
+                self.addr_to_conn.remove(&old_addr);
+            }
+            peer.peer_addr = Some(new_addr);
+            self.addr_to_conn.insert(new_addr, conn_id);
+        }
+    }
+
+    fn reap_stale(&mut self) {
+        let dead: Vec<u64> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| {
+                let expired = p.closed
+                    || (p.game_tx.is_none() && p.created.elapsed() > PENDING_HANDSHAKE_TIMEOUT)
+                    || p.last_activity.elapsed() > IDLE_PEER_TIMEOUT;
+                expired.then_some(id)
+            })
+            .collect();
+        for id in dead {
+            self.remove_peer(id);
+        }
+    }
+}
+
 /// Shared registry of active NetherNet WebRTC (`str0m`) peers.
 pub struct NetherNetMediaHub {
     local_udp_addr: SocketAddr,
     advertise_ips: Vec<IpAddr>,
-    peers: Mutex<HashMap<u64, WebRtcPeer>>,
+    inner: Mutex<HubInner>,
 }
 
 impl NetherNetMediaHub {
@@ -308,12 +370,26 @@ impl NetherNetMediaHub {
         Self {
             local_udp_addr,
             advertise_ips: ips,
-            peers: Mutex::new(HashMap::new()),
+            inner: Mutex::new(HubInner::default()),
         }
     }
 
     pub fn local_udp_addr(&self) -> SocketAddr {
         self.local_udp_addr
+    }
+
+    /// Number of currently tracked WebRTC peers (pending + active).
+    pub fn peer_count(&self) -> usize {
+        self.inner.lock().peers.len()
+    }
+
+    /// Current remote UDP socket address bound to `connection_id`, if any.
+    pub fn peer_addr_for(&self, connection_id: u64) -> Option<SocketAddr> {
+        self.inner
+            .lock()
+            .peers
+            .get(&connection_id)
+            .and_then(|p| p.peer_addr)
     }
 
     /// Accept a remote WebRTC SDP offer (`CONNECTREQUEST`), allocate a real `str0m::Rtc` peer,
@@ -329,17 +405,29 @@ impl NetherNetMediaHub {
         sdp_offer: &str,
         owner_ip: Option<IpAddr>,
     ) -> Result<String> {
+        self.accept_offer_with_identity(connection_id, sdp_offer, owner_ip, None)
+    }
+
+    /// Same as [`Self::accept_offer_from`], additionally attaching a pre-verified SDP `a=identity:`
+    /// [`VerifiedTransportIdentity`] that will be delivered on [`BedrockTransportConn`].
+    pub fn accept_offer_with_identity(
+        &self,
+        connection_id: u64,
+        sdp_offer: &str,
+        owner_ip: Option<IpAddr>,
+        transport_identity: Option<VerifiedTransportIdentity>,
+    ) -> Result<String> {
         ensure_crypto_provider();
         {
-            let mut guard = self.peers.lock();
-            guard.retain(|_, p| !p.closed && p.last_activity.elapsed() < Duration::from_secs(60));
-            if let Some(existing) = guard.get(&connection_id)
+            let mut guard = self.inner.lock();
+            guard.reap_stale();
+            if let Some(existing) = guard.peers.get(&connection_id)
                 && existing.owner_ip.is_some()
                 && existing.owner_ip != owner_ip
             {
                 anyhow::bail!("connection_id {connection_id} is owned by another peer");
             }
-            if !guard.contains_key(&connection_id) && guard.len() >= MAX_WEBRTC_PEERS {
+            if !guard.peers.contains_key(&connection_id) && guard.peers.len() >= MAX_WEBRTC_PEERS {
                 anyhow::bail!("WebRTC peer limit ({MAX_WEBRTC_PEERS}) reached");
             }
         }
@@ -371,6 +459,8 @@ impl NetherNetMediaHub {
 
         let now = Instant::now();
         let mut rtc = RtcConfig::new()
+            .set_ice_lite(true)
+            .set_mtu(1100..=1200)
             .set_sctp_max_buffered_amount(4 * 1024 * 1024)
             .build(now);
         let mut added_ips: Vec<IpAddr> = Vec::new();
@@ -421,17 +511,27 @@ impl NetherNetMediaHub {
             .accept_offer(offer)
             .map_err(|e| anyhow!("str0m accept_offer failed: {e}"))?;
         let answer_sdp = answer.to_sdp_string();
+        let local_ufrag = extract_sdp_attr(&answer_sdp, "a=ice-ufrag:");
+        let local_pwd = extract_sdp_attr(&answer_sdp, "a=ice-pwd:");
 
-        let mut guard = self.peers.lock();
-        guard.retain(|_, p| !p.closed && p.last_activity.elapsed() < Duration::from_secs(60));
-        if !guard.contains_key(&connection_id) && guard.len() >= MAX_WEBRTC_PEERS {
+        let mut guard = self.inner.lock();
+        guard.reap_stale();
+        if !guard.peers.contains_key(&connection_id) && guard.peers.len() >= MAX_WEBRTC_PEERS {
             anyhow::bail!("WebRTC peer limit ({MAX_WEBRTC_PEERS}) reached");
         }
-        guard.insert(
+        // Clean up any prior index entries if replacing an existing peer for the same owner.
+        guard.remove_peer(connection_id);
+        if let Some(ref ufrag) = local_ufrag {
+            guard.ufrag_to_conn.insert(ufrag.clone(), connection_id);
+        }
+        guard.peers.insert(
             connection_id,
             WebRtcPeer {
                 connection_id,
                 owner_ip,
+                local_ufrag,
+                local_pwd,
+                transport_identity,
                 rtc,
                 peer_addr: None,
                 reliable_ch: None,
@@ -472,7 +572,8 @@ impl NetherNetMediaHub {
         if is_forbidden_ice_ip(cand.addr().ip(), allow_loopback, owner_ip) {
             return false;
         }
-        if let Some(peer) = self.peers.lock().get_mut(&connection_id)
+        let mut guard = self.inner.lock();
+        if let Some(peer) = guard.peers.get_mut(&connection_id)
             && (peer.owner_ip.is_none() || peer.owner_ip == owner_ip)
         {
             peer.rtc.add_remote_candidate(cand);
@@ -488,16 +589,24 @@ impl NetherNetMediaHub {
 
     /// Close & remove a peer only if called by the owning IP (or unbound local caller).
     pub fn close_session_from(&self, connection_id: u64, owner_ip: Option<IpAddr>) {
-        let mut guard = self.peers.lock();
+        let mut guard = self.inner.lock();
         if guard
+            .peers
             .get(&connection_id)
             .is_some_and(|p| p.owner_ip.is_none() || p.owner_ip == owner_ip)
         {
-            guard.remove(&connection_id);
+            guard.remove_peer(connection_id);
         }
     }
 
     /// Feed one incoming STUN/DTLS UDP packet into the matching `str0m` peer.
+    ///
+    /// Routes via:
+    /// 1. O(1) bound `peer_addr` lookup (`addr_to_conn`).
+    /// 2. O(1) RFC 5389 STUN Binding Request `USERNAME` (`0x0006`, `<local_ufrag>:<remote_ufrag>`)
+    ///    lookup (`ufrag_to_conn`) with `MESSAGE-INTEGRITY` verification for seamless Wi-Fi <-> 5G
+    ///    NAT roaming rebinding.
+    /// 3. Fallback `str0m::Rtc::accepts` scan for initial candidate pairs.
     pub fn on_udp_packet(
         &self,
         buf: &[u8],
@@ -526,49 +635,81 @@ impl NetherNetMediaHub {
         };
         let input = Input::Receive(now, recv);
 
-        let mut guard = self.peers.lock();
-        let target_id = guard
-            .iter()
-            .find(|(_, p)| p.peer_addr == Some(src))
-            .or_else(|| guard.iter().find(|(_, p)| p.rtc.accepts(&input)))
-            .map(|(&id, _)| id);
+        let mut guard = self.inner.lock();
+        let mut routed_via_stun_ufrag = false;
 
-        if let Some(id) = target_id
-            && let Some(peer) = guard.get_mut(&id)
+        let target_id = if let Some(&id) = guard.addr_to_conn.get(&src)
+            && guard.peers.contains_key(&id)
         {
-            peer.peer_addr = Some(src);
-            peer.last_activity = now;
-            if peer.rtc.handle_input(input).is_ok() {
-                peer.drain_outputs(conn_tx, &mut transmits);
-                peer.flush_outbound();
-                peer.drain_outputs(conn_tx, &mut transmits);
+            Some(id)
+        } else if let Some(req) = parse_stun_binding_request(buf)
+            && let Some(ref username) = req.username
+            && let Some((local_ufrag, _remote_ufrag)) = username.split_once(':')
+            && let Some(&id) = guard.ufrag_to_conn.get(local_ufrag)
+        {
+            // Authenticate the STUN packet against the peer's ICE password (or str0m's own
+            // `accepts` check) so a spoofed USERNAME packet cannot hijack `peer_addr`.
+            let verified = guard.peers.get(&id).is_some_and(|p| {
+                p.rtc.accepts(&input)
+                    || p.local_pwd
+                        .as_deref()
+                        .is_some_and(|pwd| verify_stun_message_integrity(buf, pwd))
+            });
+            if verified {
+                routed_via_stun_ufrag = true;
+                Some(id)
+            } else {
+                None
             }
-            if peer.closed {
-                guard.remove(&id);
+        } else {
+            guard
+                .peers
+                .iter()
+                .find(|(_, p)| p.rtc.accepts(&input))
+                .map(|(&id, _)| id)
+        };
+
+        if let Some(id) = target_id {
+            let old_addr = guard.peers.get(&id).and_then(|p| p.peer_addr);
+            if routed_via_stun_ufrag && old_addr != Some(src) {
+                tracing::debug!(
+                    conn_id = id,
+                    old_addr = ?old_addr,
+                    new_addr = %src,
+                    "NetherNet peer NAT rebind via STUN USERNAME"
+                );
+            }
+            guard.bind_peer_addr(id, src);
+            let mut should_remove = false;
+            if let Some(peer) = guard.peers.get_mut(&id) {
+                peer.last_activity = now;
+                if peer.rtc.handle_input(input).is_ok() {
+                    peer.drain_outputs(conn_tx, &mut transmits);
+                    peer.flush_outbound();
+                    peer.drain_outputs(conn_tx, &mut transmits);
+                }
+                should_remove = peer.closed;
+            }
+            if should_remove {
+                guard.remove_peer(id);
             }
         }
         transmits
     }
 
-    /// Periodic 5ms tick: flush outbound `0xFE` Bedrock batches through SCTP `ReliableDataChannel`
-    /// and advance `str0m` ICE/DTLS/SCTP timers.
+    /// Periodic 5ms tick: flush outbound `0xFE` Bedrock batches through SCTP `ReliableDataChannel`,
+    /// reap unestablished peers after 8 seconds, and advance `str0m` ICE/DTLS/SCTP timers.
     pub fn poll_tick(
         &self,
         conn_tx: &mpsc::UnboundedSender<BedrockTransportConn>,
     ) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut transmits = Vec::new();
         let now = Instant::now();
-        let mut guard = self.peers.lock();
+        let mut guard = self.inner.lock();
+        guard.reap_stale();
         let mut dead = Vec::new();
 
-        for (&id, peer) in guard.iter_mut() {
-            if peer.closed
-                || (peer.game_tx.is_none() && peer.created.elapsed() > Duration::from_secs(30))
-                || peer.last_activity.elapsed() > Duration::from_secs(60)
-            {
-                dead.push(id);
-                continue;
-            }
+        for (&id, peer) in guard.peers.iter_mut() {
             peer.flush_outbound();
             let _ = peer.rtc.handle_input(Input::Timeout(now));
             peer.drain_outputs(conn_tx, &mut transmits);
@@ -578,10 +719,58 @@ impl NetherNetMediaHub {
         }
 
         for id in dead {
-            guard.remove(&id);
+            guard.remove_peer(id);
         }
         transmits
     }
+}
+
+fn extract_sdp_attr(sdp: &str, prefix: &str) -> Option<String> {
+    sdp.lines()
+        .find_map(|l| l.trim().strip_prefix(prefix))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Verify RFC 5389 STUN `MESSAGE-INTEGRITY` (attribute `0x0008`, HMAC-SHA1) against `ice_pwd`.
+pub(crate) fn verify_stun_message_integrity(pkt: &[u8], ice_pwd: &str) -> bool {
+    if pkt.len() < 20 {
+        return false;
+    }
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if pkt.len() < 20 + msg_len {
+        return false;
+    }
+    let end = 20 + msg_len;
+    let mut pos = 20usize;
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]) as usize;
+        let val_start = pos + 4;
+        if val_start + attr_len > end {
+            break;
+        }
+        if attr_type == 0x0008 && attr_len == 20 {
+            // RFC 5389 §15.4: HMAC-SHA1 over STUN header (with length adjusted to include
+            // up through the end of MESSAGE-INTEGRITY) + all attributes preceding MESSAGE-INTEGRITY.
+            let adjusted_len = ((pos - 20) + 24) as u16;
+            let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(ice_pwd.as_bytes()) else {
+                return false;
+            };
+            mac.update(&pkt[0..2]);
+            mac.update(&adjusted_len.to_be_bytes());
+            mac.update(&pkt[4..pos]);
+            let expected = mac.finalize().into_bytes();
+            let actual = &pkt[val_start..val_start + 20];
+            let mut diff = 0u8;
+            for (a, b) in expected.iter().zip(actual.iter()) {
+                diff |= a ^ b;
+            }
+            return diff == 0;
+        }
+        pos = val_start + ((attr_len + 3) & !3);
+    }
+    false
 }
 
 fn normalize_sdp_newlines(sdp: &str) -> String {
@@ -769,5 +958,220 @@ impl NetherNetTestClient {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{GeyserConfig, TransportMode};
+    use crate::nethernet::framing::{STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE};
+    use crate::nethernet::signaling::{spawn_nethernet_signaling, SignalingState};
+    use crate::raknet::server::spawn_udp_transport;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+
+    fn build_stun_binding_request(username: &str, ice_pwd: &str, tx_id: [u8; 12]) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        // Attribute 0x0006: USERNAME
+        let u_bytes = username.as_bytes();
+        attrs.extend_from_slice(&0x0006u16.to_be_bytes());
+        attrs.extend_from_slice(&(u_bytes.len() as u16).to_be_bytes());
+        attrs.extend_from_slice(u_bytes);
+        while attrs.len() % 4 != 0 {
+            attrs.push(0);
+        }
+        // Attribute 0x0024: PRIORITY
+        attrs.extend_from_slice(&0x0024u16.to_be_bytes());
+        attrs.extend_from_slice(&4u16.to_be_bytes());
+        attrs.extend_from_slice(&1853824767u32.to_be_bytes());
+        // Attribute 0x802A: ICE-CONTROLLING
+        attrs.extend_from_slice(&0x802Au16.to_be_bytes());
+        attrs.extend_from_slice(&8u16.to_be_bytes());
+        attrs.extend_from_slice(&0x0102030405060708u64.to_be_bytes());
+        // Attribute 0x0025: USE-CANDIDATE
+        attrs.extend_from_slice(&0x0025u16.to_be_bytes());
+        attrs.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut pkt = Vec::with_capacity(20 + attrs.len() + 32);
+        pkt.extend_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+        let len_with_mi = (attrs.len() + 24) as u16;
+        pkt.extend_from_slice(&len_with_mi.to_be_bytes());
+        pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        pkt.extend_from_slice(&tx_id);
+        pkt.extend_from_slice(&attrs);
+
+        // Attribute 0x0008: MESSAGE-INTEGRITY (HMAC-SHA1)
+        let mut mac = Hmac::<Sha1>::new_from_slice(ice_pwd.as_bytes()).unwrap();
+        mac.update(&pkt);
+        let tag = mac.finalize().into_bytes();
+        pkt.extend_from_slice(&0x0008u16.to_be_bytes());
+        pkt.extend_from_slice(&20u16.to_be_bytes());
+        pkt.extend_from_slice(&tag);
+
+        // Attribute 0x8028: FINGERPRINT
+        let final_len = (pkt.len() - 20 + 8) as u16;
+        pkt[2..4].copy_from_slice(&final_len.to_be_bytes());
+        let crc = crc32fast::hash(&pkt) ^ 0x5354_554E;
+        pkt.extend_from_slice(&0x8028u16.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&crc.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn stun_username_fallback_rebinds_peer_addr_on_nat_roam() {
+        ensure_crypto_provider();
+        let hub_addr: SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let hub = NetherNetMediaHub::new(hub_addr, &["127.0.0.1".to_string()]);
+
+        // Produce a valid client SDP offer using a second str0m Rtc instance.
+        let mut client_rtc = Rtc::new(Instant::now());
+        let wifi_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let cellular_addr: SocketAddr = "127.0.0.1:52002".parse().unwrap();
+        let attacker_addr: SocketAddr = "127.0.0.1:63003".parse().unwrap();
+        client_rtc
+            .add_local_candidate(Candidate::host(wifi_addr, Protocol::Udp).unwrap());
+        let mut changes = client_rtc.sdp_api();
+        changes.add_channel("ReliableDataChannel".to_string());
+        let (offer, _pending) = changes.apply().expect("offer");
+        let offer_sdp = offer.to_sdp_string();
+        let remote_ufrag = extract_sdp_attr(&offer_sdp, "a=ice-ufrag:").expect("remote ufrag");
+
+        let conn_id = 777u64;
+        let answer_sdp = hub
+            .accept_offer_with_identity(
+                conn_id,
+                &offer_sdp,
+                Some(wifi_addr.ip()),
+                Some(VerifiedTransportIdentity {
+                    cpk_spki_b64: "test-cpk".to_string(),
+                    xuid: "2535400000001111".to_string(),
+                }),
+            )
+            .expect("accept offer");
+        assert!(
+            answer_sdp.contains("a=ice-lite"),
+            "server SDP answer should advertise a=ice-lite"
+        );
+
+        let local_ufrag = extract_sdp_attr(&answer_sdp, "a=ice-ufrag:").expect("local ufrag");
+        let local_pwd = extract_sdp_attr(&answer_sdp, "a=ice-pwd:").expect("local pwd");
+        let username = format!("{local_ufrag}:{remote_ufrag}");
+        let (conn_tx, _conn_rx) = mpsc::unbounded_channel();
+
+        // 1. Initial STUN check from Wi-Fi address binds `peer_addr = Some(wifi_addr)`
+        let stun_wifi = build_stun_binding_request(&username, &local_pwd, [1u8; 12]);
+        let tx_wifi = hub.on_udp_packet(&stun_wifi, wifi_addr, &conn_tx);
+        assert_eq!(hub.peer_addr_for(conn_id), Some(wifi_addr));
+        assert!(
+            tx_wifi
+                .iter()
+                .any(|(dst, pkt)| *dst == wifi_addr
+                    && pkt.len() >= 20
+                    && u16::from_be_bytes([pkt[0], pkt[1]]) == STUN_BINDING_RESPONSE),
+            "expected STUN Binding Success Response to initial Wi-Fi addr"
+        );
+
+        // 2. Forged STUN packet with valid USERNAME but WRONG password MUST NOT hijack peer_addr
+        let stun_forged = build_stun_binding_request(&username, "wrong-ice-password-0000", [2u8; 12]);
+        let tx_forged = hub.on_udp_packet(&stun_forged, attacker_addr, &conn_tx);
+        assert!(tx_forged.is_empty());
+        assert_eq!(
+            hub.peer_addr_for(conn_id),
+            Some(wifi_addr),
+            "forged STUN packet must not rebind peer_addr"
+        );
+
+        // 3. Roaming player sends authenticated STUN check from new cellular address -> rebinds immediately!
+        let stun_5g = build_stun_binding_request(&username, &local_pwd, [3u8; 12]);
+        let tx_5g = hub.on_udp_packet(&stun_5g, cellular_addr, &conn_tx);
+        assert_eq!(
+            hub.peer_addr_for(conn_id),
+            Some(cellular_addr),
+            "NAT roam STUN USERNAME packet must rebind peer_addr to new cellular SocketAddr"
+        );
+        assert!(
+            tx_5g
+                .iter()
+                .any(|(dst, pkt)| *dst == cellular_addr
+                    && pkt.len() >= 20
+                    && u16::from_be_bytes([pkt[0], pkt[1]]) == STUN_BINDING_RESPONSE),
+            "expected STUN Binding Success Response to roaming cellular addr"
+        );
+    }
+
+    #[tokio::test]
+    async fn ice_lite_nethernet_test_client_connects_and_exchanges_payloads() {
+        let mut cfg = GeyserConfig::default();
+        cfg.bind = "127.0.0.1:0".to_string();
+        cfg.transport = TransportMode::NetherNet;
+        cfg.signaling.advertise_addresses = vec!["127.0.0.1".to_string()];
+        let cfg = Arc::new(cfg);
+
+        let online = Arc::new(AtomicU32::new(0));
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let (udp_addr, media_hub, udp_task) = spawn_udp_transport(
+            Arc::clone(&cfg),
+            "127.0.0.1:0".parse().unwrap(),
+            12345,
+            Arc::clone(&online),
+            conn_tx,
+            shutdown_rx.clone(),
+        )
+        .await
+        .expect("spawn udp");
+
+        let sig_state = Arc::new(SignalingState::new(
+            Arc::clone(&cfg),
+            12345,
+            udp_addr.port(),
+            Arc::clone(&online),
+            media_hub,
+        ));
+        let (sig_addr, sig_task) = spawn_nethernet_signaling(
+            sig_state,
+            "127.0.0.1:0".parse().unwrap(),
+            shutdown_rx.clone(),
+        )
+        .await
+        .expect("spawn signaling");
+
+        let mut client = NetherNetTestClient::connect(sig_addr, 9001)
+            .await
+            .expect("NetherNetTestClient must establish ICE-lite + DTLS + SCTP DataChannel");
+        let mut server_conn = tokio::time::timeout(Duration::from_secs(3), conn_rx.recv())
+            .await
+            .expect("server conn timeout")
+            .expect("server conn closed");
+        assert_eq!(server_conn.transport_name, "nethernet");
+
+        // Bidirectional 0xFE payload exchange
+        client
+            .send_bedrock(b"\xFEhello-ice-lite")
+            .await
+            .expect("client send");
+        let got = tokio::time::timeout(Duration::from_secs(2), server_conn.rx.recv())
+            .await
+            .expect("server recv timeout")
+            .expect("server rx closed");
+        assert_eq!(got, b"\xFEhello-ice-lite");
+
+        server_conn
+            .tx
+            .send(b"\xFEpong-ice-lite".to_vec())
+            .expect("server send");
+        let reply = client
+            .recv_bedrock(Duration::from_secs(2))
+            .await
+            .expect("client recv");
+        assert_eq!(reply, b"\xFEpong-ice-lite");
+
+        let _ = shutdown_tx.send(true);
+        udp_task.abort();
+        sig_task.abort();
     }
 }

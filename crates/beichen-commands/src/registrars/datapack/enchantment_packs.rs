@@ -1,15 +1,10 @@
-//! Datapack enchantments: `data/<ns>/enchantment/**/*.json` from the packs
-//! `function_packs` resolves (the profile list plus the `/datapack`
-//! selection), merged over the vanilla synced set by
-//! `mc_rules::enchant::Enchantments::build`.
-//!
-//! `RegistryDataLoader` reads the `minecraft:enchantment` registry the same
-//! way (`Enchantment.DIRECT_CODEC` over each file); `Server::reload_functions`
-//! rebuilds the per-server registry with the rest of the pack content, so
-//! `/reload` and `/datapack enable|disable` pick a changed file up.
+//! Datapack registry collectors (`enchantment`, `dialog`, etc.) backed by
+//! [`mc_data::pack::PackStack`] so both unpacked directories and `.zip` packs
+//! work identically.
 
 use std::path::PathBuf;
 
+use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 use mc_nbt::Tag;
 use mc_protocol::Identifier;
 
@@ -18,40 +13,45 @@ pub fn collect_enchantments(packs: &[PathBuf]) -> Vec<(String, Tag)> {
     collect_registry_json(packs, "enchantment")
 }
 
-/// One datapack registry as `(id, NBT)`: every `data/<ns>/<dir>/**/*.json` across the packs, read the way
-/// `RegistryDataLoader.load` reads a registry (`dir` is the registry's directory, e.g. `enchantment`, `dialog`).
+/// Same, from an already-opened [`PackStack`].
+pub fn collect_enchantments_from_stack(stack: &PackStack) -> Vec<(String, Tag)> {
+    collect_registry_json_from_stack(stack, "enchantment")
+}
+
+/// One datapack registry as `(id, NBT)`: every `data/<ns>/<dir>/**/*.json` across
+/// the packs (directories or `.zip` archives).
 pub fn collect_registry_json(packs: &[PathBuf], dir: &str) -> Vec<(String, Tag)> {
-    let mut files = std::collections::HashMap::new();
-    for pack in packs {
-        let Ok(namespaces) = std::fs::read_dir(pack.join("data")) else { continue };
-        let mut ns_dirs: Vec<PathBuf> = namespaces.flatten().map(|e| e.path()).collect();
-        ns_dirs.sort();
-        for ns_path in ns_dirs {
-            let Some(ns) = ns_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            collect(&ns_path.join(dir), &ns, &mut files);
-        }
-    }
-    let mut ids: Vec<Identifier> = files.keys().cloned().collect();
-    ids.sort_by_key(|id| id.to_string());
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let Some(path) = files.remove(&id) else { continue };
-        let json = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => json,
-                Err(e) => {
-                    tracing::error!("Failed to parse {dir} {id} at {}: {e}", path.display());
-                    continue;
-                }
-            },
+    let stack = PackStack::open_lenient(packs);
+    collect_registry_json_from_stack(&stack, dir)
+}
+
+/// Same, from an already-opened [`PackStack`].
+pub fn collect_registry_json_from_stack(stack: &PackStack, dir: &str) -> Vec<(String, Tag)> {
+    let collected = stack.collect_latest_lenient(dir, "json", MAX_ENTRY_BYTES);
+    let mut keys: Vec<String> = collected.entries.keys().cloned().collect();
+    keys.sort();
+    let mut out = Vec::with_capacity(keys.len());
+    for raw_id in keys {
+        let Ok(id) = raw_id.parse::<Identifier>() else {
+            continue;
+        };
+        let Some(bytes) = collected.entries.get(&raw_id) else {
+            continue;
+        };
+        let text = match utf8_strip_bom(bytes.clone()) {
+            Ok(t) => t,
             Err(e) => {
-                tracing::error!("Failed to read {dir} {id} at {}: {e}", path.display());
+                tracing::error!("Failed to read {dir} {id}: invalid UTF-8: {e}");
                 continue;
             }
         };
-        // `Enchantment.CODEC` (and each registry codec) reads an NBT-shaped map; the pack file is JSON.
+        let json = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(json) => json,
+            Err(e) => {
+                tracing::error!("Failed to parse {dir} {id}: {e}");
+                continue;
+            }
+        };
         let tag = mc_nbt::json::json_to_nbt(&json);
         if let Tag::Compound(_) = tag {
             out.push((id.to_string(), tag));
@@ -60,26 +60,4 @@ pub fn collect_registry_json(packs: &[PathBuf], dir: &str) -> Vec<(String, Tag)>
         }
     }
     out
-}
-
-/// Every `*.json` under `dir`, id = `<ns>:<rel/path>` (`FileToIdConverter`).
-fn collect(dir: &std::path::Path, ns: &str, out: &mut std::collections::HashMap<Identifier, PathBuf>) {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(dir) else { continue };
-            let stem = rel.with_extension("").to_string_lossy().replace('\\', "/");
-            let Ok(id) = format!("{ns}:{stem}").parse::<Identifier>() else { continue };
-            out.insert(id, path);
-        }
-    }
 }

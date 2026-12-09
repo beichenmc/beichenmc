@@ -345,8 +345,19 @@ pub fn load_datapacks(packs: &[std::path::PathBuf]) -> Result<Option<DatapackRun
     if packs.is_empty() {
         return Ok(None);
     }
-    let set = Arc::new(mc_data::registry_set::RegistrySet::load(
-        packs,
+    let stack = mc_data::pack::PackStack::open_strict(packs)?;
+    load_datapacks_from_stack(&stack)
+}
+
+/// Build the runtime worldgen data from an already-opened [`mc_data::pack::PackStack`].
+pub fn load_datapacks_from_stack(
+    stack: &mc_data::pack::PackStack,
+) -> Result<Option<DatapackRuntime>, String> {
+    if stack.is_empty() {
+        return Ok(None);
+    }
+    let set = Arc::new(mc_data::registry_set::RegistrySet::load_from_stack(
+        stack,
         mc_worldgen::worldgen_data::embedded_layer,
     )?);
     mc_world::install_biome_names(set.biome_names().to_vec());
@@ -1344,7 +1355,7 @@ fn proto_to_chunk_with_references(
         let states = proto.sections.section(i);
         let blocks = PalettedContainer::from_yzx_slice(ContainerKind::Blocks, 0, states);
         let biome_src = proto.sections.biome_section(i);
-        let biomes = PalettedContainer::from_yzx_slice(ContainerKind::Biomes, biome_src[0], biome_src);
+        let biomes = PalettedContainer::from_quart_biomes(biome_src);
         // A `LevelChunkSection` always owns a biome container — an all-air
         // section still carries its biomes (spawn checks, the biome packet,
         // and the stored chunk need them). Skip only a *fully* empty section.
@@ -1663,9 +1674,23 @@ mod structure_save_tests {
             *section = if states.iter().all(|&value| value == 0) && biomes.iter().all(|&value| value == 0) {
                 None
             } else {
+                let mut expanded_biomes = [0u16; 4096];
+                for qy in 0..4usize {
+                    for qz in 0..4usize {
+                        for qx in 0..4usize {
+                            let b = biomes[(qy << 4) | (qz << 2) | qx];
+                            for dy in 0..4usize {
+                                for dz in 0..4usize {
+                                    let row = (((qy << 2) + dy) << 8) | (((qz << 2) + dz) << 4) | (qx << 2);
+                                    expanded_biomes[row..row + 4].fill(b);
+                                }
+                            }
+                        }
+                    }
+                }
                 Some(Arc::new(Section::new(
                     sequential(ContainerKind::Blocks, 0, states),
-                    sequential(ContainerKind::Biomes, biomes[0], biomes),
+                    sequential(ContainerKind::Biomes, biomes[0], &expanded_biomes),
                 )))
             };
         }

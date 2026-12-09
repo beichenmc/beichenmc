@@ -61,6 +61,7 @@ pub const PKT_SET_DIFFICULTY: u32 = 0x3C;
 pub const PKT_CHANGE_DIMENSION: u32 = 0x3D;
 pub const PKT_SET_PLAYER_GAME_TYPE: u32 = 0x3E;
 pub const PKT_PLAYER_LIST: u32 = 0x3F;
+pub const PKT_CLIENTBOUND_MAP_ITEM_DATA: u32 = 0x43;
 pub const PKT_REQUEST_CHUNK_RADIUS: u32 = 0x45;
 pub const PKT_CHUNK_RADIUS_UPDATED: u32 = 0x46;
 pub const PKT_BOSS_EVENT: u32 = 0x4A;
@@ -70,6 +71,7 @@ pub const PKT_UPDATE_TRADE: u32 = 0x50;
 pub const PKT_TRANSFER: u32 = 0x55;
 pub const PKT_PLAY_SOUND: u32 = 0x56;
 pub const PKT_SET_TITLE: u32 = 0x58;
+pub const PKT_PLAYER_SKIN: u32 = 0x5D;
 pub const PKT_MODAL_FORM_REQUEST: u32 = 0x64;
 pub const PKT_MODAL_FORM_RESPONSE: u32 = 0x65;
 pub const PKT_REMOVE_OBJECTIVE: u32 = 0x6A;
@@ -82,22 +84,34 @@ pub const PKT_AVAILABLE_ACTOR_IDENTIFIERS: u32 = 0x77;
 pub const PKT_NETWORK_CHUNK_PUBLISHER_UPDATE: u32 = 0x79;
 pub const PKT_BIOME_DEFINITION_LIST: u32 = 0x7A;
 pub const PKT_LEVEL_SOUND_EVENT: u32 = 0x7B;
+pub const PKT_LECTERN_UPDATE: u32 = 0x7D;
+pub const PKT_EMOTE: u32 = 0x8A;
 pub const PKT_NETWORK_SETTINGS: u32 = 0x8F;
 pub const PKT_PLAYER_AUTH_INPUT: u32 = 0x90;
 pub const PKT_CREATIVE_CONTENT: u32 = 0x91;
 pub const PKT_PLAYER_ENCHANT_OPTIONS: u32 = 0x92;
 pub const PKT_ITEM_STACK_REQUEST: u32 = 0x93;
 pub const PKT_ITEM_STACK_RESPONSE: u32 = 0x94;
+pub const PKT_UPDATE_PLAYER_GAME_TYPE: u32 = 0x97;
+pub const PKT_POSITION_TRACKING_DB_SERVER_BROADCAST: u32 = 0x99;
+pub const PKT_POSITION_TRACKING_DB_CLIENT_REQUEST: u32 = 0x9A;
 pub const PKT_PACKET_VIOLATION_WARNING: u32 = 0x9C;
 pub const PKT_CORRECT_PLAYER_MOVE_PREDICTION: u32 = 0xA1;
 pub const PKT_ITEM_REGISTRY: u32 = 0xA2;
 pub const PKT_UPDATE_SUB_CHUNK_BLOCKS: u32 = 0xAC;
 pub const PKT_SUB_CHUNK: u32 = 0xAE;
 pub const PKT_SUB_CHUNK_REQUEST: u32 = 0xAF;
+pub const PKT_CLIENT_START_ITEM_COOLDOWN: u32 = 0xB0;
 pub const PKT_UPDATE_ABILITIES: u32 = 0xBB;
 pub const PKT_REQUEST_NETWORK_SETTINGS: u32 = 0xC1;
+pub const PKT_TRIM_DATA: u32 = 0x12E;
+pub const PKT_CLIENTBOUND_CLOSE_FORM: u32 = 0x136;
 pub const PKT_JIGSAW_STRUCTURE_DATA: u32 = 0x139;
+pub const PKT_CLIENT_CAMERA_AIM_ASSIST: u32 = 0x141;
+pub const PKT_CLIENT_MOVEMENT_PREDICTION_SYNC: u32 = 0x142;
 pub const PKT_VOXEL_SHAPES: u32 = 0x151;
+/// Bedrock `1.26.70` (`2259+`) Managed Chat packet (`IDChat = 361`).
+pub const PKT_CHAT: u32 = 0x169;
 
 /// `PlayStatus` codes (`0x02`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +463,36 @@ pub fn encode_network_settings(
     RawBedrockPacket::new(PKT_NETWORK_SETTINGS, w.into_bytes())
 }
 
+/// Encode `NetworkSettings` (`0x8F`) for Bedrock `1.26.70+` (`2259+`), appending
+/// `sctp_recovery_profile` (`0 = Default`, `1 = Fast`, `2 = Balanced`).
+pub fn encode_network_settings_v2259(
+    compression_threshold: u16,
+    compression_algo: u16,
+    sctp_recovery_profile: u8,
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(17);
+    w.write_u16_le(compression_threshold);
+    w.write_u16_le(compression_algo);
+    w.write_bool(false); // client_throttle_enabled
+    w.write_u8(0); // client_throttle_threshold
+    w.write_f32_le(0.0); // client_throttle_scalar
+    w.write_u8(sctp_recovery_profile);
+    RawBedrockPacket::new(PKT_NETWORK_SETTINGS, w.into_bytes())
+}
+
+/// Decode Bedrock `1.26.70+` (`2259+`) `Chat` (`0x169`) packet, returning `(author_name, scan_text)`.
+pub fn decode_chat_v2259(body: &[u8]) -> IoResult<(String, String)> {
+    let mut r = BedrockReader::new(body);
+    let _key_id = r.read_string(256)?;
+    let _sender_id = r.read_string(256)?;
+    let _message_id = r.read_string(256)?;
+    let scan_text = r.read_string(4096)?;
+    let _redacted_text = r.read_string(4096)?;
+    let author_name = r.read_string(256)?;
+    let _signature = r.read_string(4096)?;
+    Ok((author_name, scan_text))
+}
+
 pub fn encode_play_status(status: PlayStatus) -> RawBedrockPacket {
     let mut w = BedrockWriter::with_capacity(4);
     w.write_i32_be(status as i32);
@@ -510,7 +554,7 @@ pub fn encode_start_game(p: &StartGameParams) -> RawBedrockPacket {
     w.write_var_i32(0); // editor_world_type
     w.write_bool(false); // created_in_editor
     w.write_bool(false); // exported_from_editor
-    w.write_var_i32(0); // day_cycle_stop_time
+    w.write_var_i32(-1); // day_cycle_stop_time (-1 = unlocked normal day/night cycle)
     w.write_var_i32(0); // edu_edition_offer
     w.write_bool(false); // edu_features_enabled
     w.write_string(""); // edu_product_uuid
@@ -567,7 +611,7 @@ pub fn encode_start_game(p: &StartGameParams) -> RawBedrockPacket {
     w.write_string(""); // template_content_identity
     w.write_bool(false); // is_trial
     // PlayerMovementSettings
-    w.write_var_i32(0); // rewind_history_size
+    w.write_var_i32(40); // rewind_history_size (40 ticks = 2.0 s rewind window)
     w.write_bool(true); // server_authoritative_block_breaking
     w.write_i64_le(0); // current_tick
     w.write_var_i32(0); // enchantment_seed
@@ -1511,4 +1555,84 @@ pub fn decode_container_close_full(body: &[u8]) -> IoResult<(u8, u8, bool)> {
     let ctype = if r.remaining() > 0 { r.read_u8()? } else { 0xFF };
     let server_side = if r.remaining() > 0 { r.read_bool()? } else { false };
     Ok((win, ctype, server_side))
+}
+
+/// Encode `UpdatePlayerGameType` (`0x97`, ID 151) stamped with `PlayerInputTick` for movement rewind.
+pub fn encode_update_player_game_type(
+    game_type: i32,
+    player_unique_id: i64,
+    tick: u64,
+) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(24);
+    w.write_var_i32(game_type);
+    w.write_var_i64(player_unique_id);
+    w.write_var_u64(tick);
+    RawBedrockPacket::new(PKT_UPDATE_PLAYER_GAME_TYPE, w.into_bytes())
+}
+
+/// Decoded `ClientMovementPredictionSync` (`0x142`, ID 322) diagnostic snapshot sent by retail
+/// Bedrock clients after movement corrections so server logs can pinpoint attribute/bbox/flag drift.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientMovementPredictionSyncData {
+    pub actor_flags_low: u64,
+    pub actor_flags_high: u64,
+    pub bounding_box_scale: f32,
+    pub bounding_box_width: f32,
+    pub bounding_box_height: f32,
+    pub movement_speed: f32,
+    pub underwater_movement_speed: f32,
+    pub lava_movement_speed: f32,
+    pub jump_strength: f32,
+    pub health: f32,
+    pub hunger: f32,
+    pub friction_modifier: f32,
+    pub bounciness: f32,
+    pub air_drag_modifier: f32,
+    pub entity_unique_id: i64,
+    pub flying: bool,
+}
+
+/// Decode `ClientMovementPredictionSync` (`0x142`, ID 322).
+pub fn decode_client_movement_prediction_sync(
+    body: &[u8],
+) -> IoResult<ClientMovementPredictionSyncData> {
+    let mut r = BedrockReader::new(body);
+    // Bitset wire encoding: unsigned LEB128 (7 bits/byte with 0x80 continuation), up to ~128+ bits.
+    let mut low = 0u64;
+    let mut high = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..24 {
+        let b = r.read_u8()?;
+        let chunk = u64::from(b & 0x7F);
+        if shift < 64 {
+            low |= chunk << shift;
+            if shift + 7 > 64 {
+                high |= chunk >> (64 - shift);
+            }
+        } else if shift < 128 {
+            high |= chunk << (shift - 64);
+        }
+        shift += 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+    }
+    Ok(ClientMovementPredictionSyncData {
+        actor_flags_low: low,
+        actor_flags_high: high,
+        bounding_box_scale: r.read_f32_le()?,
+        bounding_box_width: r.read_f32_le()?,
+        bounding_box_height: r.read_f32_le()?,
+        movement_speed: r.read_f32_le()?,
+        underwater_movement_speed: r.read_f32_le()?,
+        lava_movement_speed: r.read_f32_le()?,
+        jump_strength: r.read_f32_le()?,
+        health: r.read_f32_le()?,
+        hunger: r.read_f32_le()?,
+        friction_modifier: r.read_f32_le()?,
+        bounciness: r.read_f32_le()?,
+        air_drag_modifier: r.read_f32_le()?,
+        entity_unique_id: r.read_var_i64()?,
+        flying: r.read_bool()?,
+    })
 }

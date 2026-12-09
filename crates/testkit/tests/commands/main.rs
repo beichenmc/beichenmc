@@ -44,6 +44,8 @@ mod data_command;
 mod data_get_entity_format;
 #[path = "../datapack_command.rs"]
 mod datapack_command;
+#[path = "../datapack_zip_and_loot.rs"]
+mod datapack_zip_and_loot;
 #[path = "../dialog_command.rs"]
 mod dialog_command;
 #[path = "../enchant_command.rs"]

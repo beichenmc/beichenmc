@@ -258,8 +258,8 @@ pub fn install(server: &mut dyn HostOps) {
         plugins_dir: plugins_dir.display().to_string(),
         native_dir: native_dir.display().to_string(),
         world_dir: server.core().config.world_dir.display().to_string(),
-        minecraft_version: "26.3".to_string(),
-        protocol_version: 777,
+        minecraft_version: mc_data::GAME_VERSION.to_string(),
+        protocol_version: mc_data::PROTOCOL_VERSION,
         eula_accepted: true,
     };
     let init_bytes = serde_json::to_vec(&init_cfg).unwrap_or_default();

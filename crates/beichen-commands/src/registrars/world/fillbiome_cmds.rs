@@ -1,9 +1,8 @@
-//! `/fillbiome` — vanilla `FillBiomeCommand`.
+//! `/fillbiome` — vanilla `FillBiomeCommand` (MC 26.4 block-accurate biomes).
 //!
-//! `fillbiome <from> <to> <biome> [replace <filter>]` — the box is quantized
-//! to the 4×4×4 biome cells (`QuartPos`), every cell inside the
-//! quantized box whose current biome passes the filter becomes the target
-//! biome, and the touched chunks get one `ClientboundChunksBiomesPacket`
+//! `fillbiome <from> <to> <biome> [replace <filter>]` — every block inside the
+//! box whose current biome passes the filter becomes the target biome, and the
+//! touched chunks get one `ClientboundChunksBiomesPacket`
 //! (`ChunkMap.resendBiomesForChunks`).
 
 use beichen_player::conn::ConnExt;
@@ -13,12 +12,6 @@ use crate::{lang_msg, player_cmds, world_cmds, ArgumentKind, CommandCtx, Dispatc
 
 /// `Commands.LEVEL_GAMEMASTERS` (`FillBiomeCommand`).
 const OP: u8 = 2;
-
-/// `FillBiomeCommand.quantize(int)` (FillBiomeCommand): `QuartPos.toBlock(QuartPos.fromBlock(c))`,
-/// the floor to the 4-block biome grid. The `BlockPos` form is applied per axis by the caller.
-fn quantize(c: i32) -> i32 {
-    (c >> 2) << 2
-}
 
 fn arg(name: &str, arg: ArgumentKind) -> NodeKind {
     NodeKind::Argument { name: name.into(), arg }
@@ -88,10 +81,16 @@ fn fill(ctx: &mut CommandCtx, filtered: Option<()>) -> Result<(), String> {
         None => None,
     };
 
-    let from = BlockPos::new(quantize(from_raw.x), quantize(from_raw.y), quantize(from_raw.z));
-    let to = BlockPos::new(quantize(to_raw.x), quantize(to_raw.y), quantize(to_raw.z));
-    let min = BlockPos::new(from.x.min(to.x), from.y.min(to.y), from.z.min(to.z));
-    let max = BlockPos::new(from.x.max(to.x), from.y.max(to.y), from.z.max(to.z));
+    let min = BlockPos::new(
+        from_raw.x.min(to_raw.x),
+        from_raw.y.min(to_raw.y),
+        from_raw.z.min(to_raw.z),
+    );
+    let max = BlockPos::new(
+        from_raw.x.max(to_raw.x),
+        from_raw.y.max(to_raw.y),
+        from_raw.z.max(to_raw.z),
+    );
     let span = |lo: i32, hi: i32| (hi - lo + 1) as i64;
     let volume = span(min.x, max.x) * span(min.y, max.y) * span(min.z, max.z);
     // `commands.fillbiome.toobig` (`FillBiomeCommand`).
@@ -119,15 +118,13 @@ fn fill(ctx: &mut CommandCtx, filtered: Option<()>) -> Result<(), String> {
         }
     }
 
-    // `makeResolver` (`FillBiomeCommand`): only cells inside the quantized box whose current biome passes
-    // the filter are replaced, and a cell counts only when its biome differs from the target. A chunk
-    // joins the changed set on its first counted cell; `fillBiomesFromNoise` is then followed by `markUnsaved` for a
-    // changed chunk and `iterator.remove()` for an unchanged one.
+    // Only blocks inside the box whose current biome passes the filter are
+    // replaced, and a block counts only when its biome differs from the target.
     let mut changed = 0i64;
     let mut changed_chunks: std::collections::HashSet<ChunkPos> = std::collections::HashSet::new();
-    for y in (min.y..=max.y).step_by(4) {
-        for z in (min.z..=max.z).step_by(4) {
-            for x in (min.x..=max.x).step_by(4) {
+    for y in min.y..=max.y {
+        for z in min.z..=max.z {
+            for x in min.x..=max.x {
                 let pos = BlockPos::new(x, y, z);
                 let Some(current) = ctx.server.level(level).world.biome_at(pos) else { continue };
                 if let Some(allowed) = &allowed {

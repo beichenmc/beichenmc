@@ -59,7 +59,11 @@ pub(crate) static COMBAT_UPCALLS: CombatUpcalls = CombatUpcalls {
     mob_ai_players_changed: |s| Server::mob_ai_players_changed(Server::from_state_mut(s)),
     detach_player_from_level: |s, eid| Server::detach_player_from_level(Server::from_state_mut(s), eid),
     attach_player_to_level: |s, eid, level, center| {
-        Server::attach_player_to_level(Server::from_state_mut(s), eid, level, center);
+        let srv = Server::from_state_mut(s);
+        Server::attach_player_to_level(srv, eid, level, center);
+        if let Some((pos, on_ground)) = srv.0.players.players.get(&eid).map(|p| (p.pos, p.on_ground)) {
+            crate::anticheat_bridge::on_dimension_change(srv, eid, pos, on_ground);
+        }
     },
     send_level_info: |s, eid, level, yaw, pitch| {
         Server::send_level_info(Server::from_state_mut(s), eid, level, yaw, pitch);
@@ -241,7 +245,7 @@ pub(crate) static COMBAT_UPCALLS: CombatUpcalls = CombatUpcalls {
     handle_shoulder_entities: gameplay::shoulder::handle_shoulder_entities,
 
     // ------------------------------------------------------------------
-    // Anticheat / replay bridge hooks
+    // Anticheat / replay / bedrock hooks
     // ------------------------------------------------------------------
     ac_on_player_velocity: |s, eid, vel| {
         crate::anticheat_bridge::on_player_velocity(Server::from_state_mut(s), eid, vel);
@@ -249,8 +253,19 @@ pub(crate) static COMBAT_UPCALLS: CombatUpcalls = CombatUpcalls {
     ac_on_player_teleport: |s, eid, pos| {
         crate::anticheat_bridge::on_player_teleport(Server::from_state_mut(s), eid, pos);
     },
+    ac_on_riptide_launch: |s, eid| {
+        crate::anticheat_bridge::on_riptide_launch(Server::from_state_mut(s), eid);
+    },
     ac_viewer_gets_redacted: |s, viewer_eid, target_eid| {
         crate::anticheat_bridge::viewer_gets_redacted(Server::from_state(s), viewer_eid, target_eid)
+    },
+    bedrock_on_shield_disabled: |s, eid, ticks| {
+        crate::bedrock_play::on_shield_disabled(Server::from_state_mut(s), eid, ticks);
+    },
+    bedrock_on_player_death: |s, eid| {
+        let srv = Server::from_state_mut(s);
+        crate::bedrock_play::on_player_death(srv, eid);
+        gameplay::inventory::restore_bedrock_virtual_gui_blocks(&mut srv.0, eid);
     },
     replay_record_damage: |s, victim_eid, attacker_eid, dealt, is_crit, blocked| {
         crate::replay::record_damage(

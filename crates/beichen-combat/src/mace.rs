@@ -215,3 +215,23 @@ fn dist_sq(a: Vec3, b: Vec3) -> f64 {
     let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z);
     dx * dx + dy * dy + dz * dz
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mace_smash_gate_and_bonus_depend_on_authoritative_fall_distance() {
+        assert!(!can_smash_attack(0.0, false));
+        assert!(!can_smash_attack(1.5, false));
+        assert!(can_smash_attack(1.51, false));
+        assert!(!can_smash_attack(10.0, true));
+
+        let shallow = mc_rules::attack::mace_bonus_total(3.0, 0.0);
+        let medium = mc_rules::attack::mace_bonus_total(5.0, 0.0);
+        let heavy = mc_rules::attack::mace_bonus_total(10.0, 0.0);
+        assert!(shallow > 0.0);
+        assert!(medium > shallow);
+        assert!(heavy > medium);
+    }
+}

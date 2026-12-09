@@ -36,7 +36,8 @@ pub use antiesp::{
 };
 pub use combat::AttackMetrics;
 pub use config::{
-    AntiEspConfig, AnticheatConfig, CheckSettings, ClientPhysicsTier, ClientVersionProfile, Mode,
+    AntiEspConfig, AnticheatConfig, BedrockMovementConfig, BedrockPose, BedrockTimingConfig,
+    CheckSettings, ClientPhysicsTier, ClientVersionProfile, Mode,
 };
 pub use engine::{
     Action, AnticheatEngine, Evidence, PlayerPolicyOverride, ServerBridge, ViolationEvent,

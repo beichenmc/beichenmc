@@ -111,7 +111,14 @@ type gameplaySession struct {
 	craftingPackets  []*packet.CraftingData
 	corrects         []*packet.CorrectPlayerMovePrediction
 	disconnects      []*packet.Disconnect
-	updateBlocks     []*packet.UpdateBlock
+	updateBlocks           []*packet.UpdateBlock
+	updateBlocksLayer1     []*packet.UpdateBlock
+	updateSubChunkBlocks   []*packet.UpdateSubChunkBlocks
+	trimDataSeen           bool
+	setActorMotions        []*packet.SetActorMotion
+	updatePlayerGameTypes  []*packet.UpdatePlayerGameType
+	itemCooldowns          []*packet.ClientStartItemCooldown
+	startGameRewindHistory int32
 	levelEvents      []*packet.LevelEvent
 	levelSounds      []*packet.LevelSoundEvent
 	playSounds       []*packet.PlaySound
@@ -181,6 +188,9 @@ func newGameplaySession(cfg GameplaySuiteConfig) (*gameplaySession, error) {
 		PacketFunc: func(header packet.Header, _ []byte, _, _ net.Addr) {
 			s.mu.Lock()
 			s.rawPacketCounts[header.PacketID]++
+			if header.PacketID == packet.IDTrimData {
+				s.trimDataSeen = true
+			}
 			s.mu.Unlock()
 		},
 	}
@@ -223,6 +233,7 @@ func newGameplaySession(cfg GameplaySuiteConfig) (*gameplaySession, error) {
 	s.localUID = gd.EntityUniqueID
 	s.serverUsername = cfg.Username
 	s.pos = gd.PlayerPosition
+	s.startGameRewindHistory = gd.PlayerMovementSettings.RewindHistorySize
 	for _, it := range gd.Items {
 		s.itemNameByID[int32(it.RuntimeID)] = it.Name
 		s.itemIDByName[it.Name] = int32(it.RuntimeID)
@@ -352,8 +363,13 @@ func (s *gameplaySession) handlePacket(pk packet.Packet) {
 	case *packet.Disconnect:
 		s.disconnects = append(s.disconnects, p)
 	case *packet.UpdateBlock:
-		s.updateBlocks = append(s.updateBlocks, p)
+		if p.Layer == 0 {
+			s.updateBlocks = append(s.updateBlocks, p)
+		} else if p.Layer == 1 {
+			s.updateBlocksLayer1 = append(s.updateBlocksLayer1, p)
+		}
 	case *packet.UpdateSubChunkBlocks:
+		s.updateSubChunkBlocks = append(s.updateSubChunkBlocks, p)
 		for _, b := range p.Blocks {
 			s.updateBlocks = append(s.updateBlocks, &packet.UpdateBlock{
 				Position:          b.BlockPos,
@@ -362,6 +378,22 @@ func (s *gameplaySession) handlePacket(pk packet.Packet) {
 				Layer:             0,
 			})
 		}
+		for _, b := range p.Extra {
+			s.updateBlocksLayer1 = append(s.updateBlocksLayer1, &packet.UpdateBlock{
+				Position:          b.BlockPos,
+				NewBlockRuntimeID: b.BlockRuntimeID,
+				Flags:             b.Flags,
+				Layer:             1,
+			})
+		}
+	case *packet.TrimData:
+		s.trimDataSeen = true
+	case *packet.SetActorMotion:
+		s.setActorMotions = append(s.setActorMotions, p)
+	case *packet.UpdatePlayerGameType:
+		s.updatePlayerGameTypes = append(s.updatePlayerGameTypes, p)
+	case *packet.ClientStartItemCooldown:
+		s.itemCooldowns = append(s.itemCooldowns, p)
 	case *packet.LevelEvent:
 		s.levelEvents = append(s.levelEvents, p)
 	case *packet.LevelSoundEvent:
@@ -788,6 +820,9 @@ func RunGameplaySuite(cfg GameplaySuiteConfig) GameplaySuiteReport {
 	}
 
 	selected := parseGameplayTests(cfg.Tests, cfg.JavaCtrl != "")
+	if len(cfg.Tests) == 0 {
+		selected = append(selected, "T9", "T10", "T11")
+	}
 	sess, err := newGameplaySession(cfg)
 	if err != nil {
 		rep.AllPassed = false
@@ -818,6 +853,12 @@ func RunGameplaySuite(cfg GameplaySuiteConfig) GameplaySuiteReport {
 			res = sess.runT6CombatMobsExplosionRespawn()
 		case "T7":
 			res = sess.runT7DualJavaBedrockCrossplay()
+		case "T9":
+			res = sess.runT9MiningCracksAndLayer1Sync()
+		case "T10":
+			res = sess.runT10InventoryLatencyAndBundleAntidupe()
+		case "T11":
+			res = sess.runT11MovementRewindAndAnticheatSoak()
 		default:
 			res = ScenarioResult{
 				Name:   tname,
@@ -1098,7 +1139,7 @@ func (s *gameplaySession) runT2MovementPhysics() ScenarioResult {
 		vy = (vy - 0.08) * 0.98
 	}
 
-	// 5) Sneak forward +Z (6 ticks at crouchEyeHeight 1.27, then stand up)
+	// 5) Sneak forward +Z (6 ticks; real Bedrock always sends feet_y + 1.62 even while crouching)
 	for i := 0; i < 6 && writeErr == nil; i++ {
 		f := protocol.NewInputFlags(packet.InputFlagCount)
 		f.Set(packet.InputFlagUp)
@@ -1107,7 +1148,7 @@ func (s *gameplaySession) runT2MovementPhysics() ScenarioResult {
 			f.Set(packet.InputFlagStartSneaking)
 		}
 		f.Set(packet.InputFlagSneaking)
-		next := mgl32.Vec3{pos.X(), groundY + crouchEyeHeight, pos.Z() + 0.065}
+		next := mgl32.Vec3{pos.X(), groundY + standingEyeHeight, pos.Z() + 0.065}
 		step(next, mgl32.Vec3{0, -0.0784, 0.065}, mgl32.Vec2{0, 1}, f)
 	}
 	if writeErr == nil {
@@ -2389,6 +2430,7 @@ func (s *gameplaySession) runT5BlockContainers() ScenarioResult {
 			} else {
 				chestDepositOK = true
 				chestSi, _ := findResponseSlot(respDep, protocol.ContainerLevelEntity, 0)
+				hbSi, _ := findResponseSlot(respDep, protocol.ContainerHotBar, cSlot)
 				wtk := &protocol.TakeStackRequestAction{}
 				wtk.Count = 2
 				wtk.Source = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerLevelEntity}, Slot: 0, StackNetworkID: chestSi.StackNetworkID}
@@ -2396,7 +2438,7 @@ func (s *gameplaySession) runT5BlockContainers() ScenarioResult {
 				wpl := &protocol.PlaceStackRequestAction{}
 				wpl.Count = 2
 				wpl.Source = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerCursor}, Slot: 0}
-				wpl.Destination = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerHotBar}, Slot: cSlot}
+				wpl.Destination = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerHotBar}, Slot: cSlot, StackNetworkID: hbSi.StackNetworkID}
 				respWith, okWith, werr := s.sendStackRequestAndWait([]protocol.StackRequestAction{wtk, wpl}, 2*time.Second)
 				if werr != nil || !okWith || respWith.Status != protocol.ItemStackResponseStatusOK {
 					errs = append(errs, fmt.Sprintf("chest withdraw failed (err=%v ok=%v status=%d)", werr, okWith, respWith.Status))
@@ -2663,6 +2705,7 @@ func (s *gameplaySession) runT5BlockContainers() ScenarioResult {
 				errs = append(errs, fmt.Sprintf("barrel deposit (ContainerBarrel=58) failed (err=%v ok=%v status=%d)", eDep, okDep, rDep.Status))
 			} else {
 				bsi, _ := findResponseSlot(rDep, protocol.ContainerBarrel, 0)
+				bhbSi, _ := findResponseSlot(rDep, protocol.ContainerHotBar, bSlot)
 				wtk := &protocol.TakeStackRequestAction{}
 				wtk.Count = 2
 				wtk.Source = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerBarrel}, Slot: 0, StackNetworkID: bsi.StackNetworkID}
@@ -2670,7 +2713,7 @@ func (s *gameplaySession) runT5BlockContainers() ScenarioResult {
 				wpl := &protocol.PlaceStackRequestAction{}
 				wpl.Count = 2
 				wpl.Source = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerCursor}, Slot: 0}
-				wpl.Destination = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerHotBar}, Slot: bSlot}
+				wpl.Destination = protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: protocol.ContainerHotBar}, Slot: bSlot, StackNetworkID: bhbSi.StackNetworkID}
 				rWith, okWith, eWith := s.sendStackRequestAndWait([]protocol.StackRequestAction{wtk, wpl}, 2*time.Second)
 				if eWith != nil || !okWith || rWith.Status != protocol.ItemStackResponseStatusOK {
 					errs = append(errs, fmt.Sprintf("barrel withdraw failed (err=%v ok=%v status=%d)", eWith, okWith, rWith.Status))

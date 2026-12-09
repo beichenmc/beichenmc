@@ -6,9 +6,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use beichen_bedrock::auth::BedrockSkin;
+use beichen_bedrock::bridge::tables::{VANILLA_TRIM_MATERIALS, VANILLA_TRIM_PATTERNS};
 use beichen_bedrock::proto::batch::RawBedrockPacket;
 use beichen_bedrock::proto::codec::{BedrockCodec, PROTOCOL_2225};
 use beichen_bedrock::proto::io::{BedrockBlockPos, Vec2f, Vec3f};
+use beichen_bedrock::proto::world_ui::{
+    build_lodestone_tracking_nbt, BedrockEmote, BedrockMapDecoration, BedrockMapItemData,
+    BedrockMapTrackedObject, AIM_ASSIST_ACTION_CLEAR, MAP_OBJECT_TYPE_BLOCK,
+    POS_TRACK_BROADCAST_UPDATE,
+};
 use beichen_bedrock::proto::packets::{
     actor_data_key, actor_flags, actor_flags_ext, decode_command_request, decode_container_close,
     decode_item_stack_request, decode_modal_form_response, decode_network_stack_latency,
@@ -561,7 +567,7 @@ fn beichen_bedrock_v2225_entity_hud_text_and_extended_packets_parity() {
         "PlaySound",
         "s2c",
         codec.encode_play_sound("random.pop", Vec3f::new(1.0, 65.0, -2.0), 1.0, 1.0),
-        json!({"y": 65.0, "loop_count": -1}),
+        json!({"y": 65.0, "loop_count": 0}),
     );
     push_case(
         &mut cases,
@@ -873,6 +879,98 @@ fn beichen_bedrock_v2225_extended_gameplay_packets_parity() {
     push_case(&mut cases, "Disconnect", "s2c", encode_disconnect("bye"));
     push_case(&mut cases, "Respawn", "s2c", encode_respawn(pos, 1, 1));
     push_case(&mut cases, "UpdateTrade", "s2c", encode_update_trade(1, 15, 0, 1, 11, 1, "Villager", true, false, &Compound::new()));
+    // Phase 1B/1C & Phase 2 protocol 2225 wire parity packets
+    push_case(
+        &mut cases,
+        "TrimData",
+        "s2c",
+        codec.encode_trim_data(VANILLA_TRIM_PATTERNS, VANILLA_TRIM_MATERIALS),
+    );
+    push_case(
+        &mut cases,
+        "ClientStartItemCooldown",
+        "s2c",
+        codec.encode_client_start_item_cooldown("shield", 100),
+    );
+    push_case(
+        &mut cases,
+        "ClientCameraAimAssist",
+        "s2c",
+        codec.encode_client_camera_aim_assist("", AIM_ASSIST_ACTION_CLEAR, false),
+    );
+    push_case(
+        &mut cases,
+        "ClientBoundCloseForm",
+        "s2c",
+        beichen_bedrock::forms::encode_close_form(),
+    );
+    let map_ids = [42i64];
+    let tracked = [BedrockMapTrackedObject {
+        object_type: MAP_OBJECT_TYPE_BLOCK,
+        entity_unique_id: None,
+        block_pos: Some(bpos),
+    }];
+    let decos = [BedrockMapDecoration {
+        deco_type: 0,
+        rotation: 4,
+        x: 64,
+        y: 64,
+        label: "Spawn".to_string(),
+        rgba: [255, 255, 255, 255],
+    }];
+    let pixels = [[10, 20, 30, 255], [40, 50, 60, 255], [70, 80, 90, 255], [100, 110, 120, 255]];
+    push_case(
+        &mut cases,
+        "ClientBoundMapItemData",
+        "s2c",
+        codec.encode_map_item_data(&BedrockMapItemData {
+            map_id: 42,
+            dimension: 0,
+            locked: false,
+            origin: bpos,
+            maps_included_in: Some(&map_ids),
+            scale: Some(1),
+            tracked_objects: Some(&tracked),
+            decorations: Some(&decos),
+            width: Some(2),
+            height: Some(2),
+            x_offset: Some(0),
+            y_offset: Some(0),
+            pixels_rgba: Some(&pixels),
+        }),
+    );
+    let lodestone_nbt = build_lodestone_tracking_nbt(7, 0, Some([10, 65, -3]));
+    push_case(
+        &mut cases,
+        "PositionTrackingDBServerBroadcast",
+        "s2c",
+        codec.encode_position_tracking_db_broadcast(POS_TRACK_BROADCAST_UPDATE, 7, &lodestone_nbt),
+    );
+    push_case(
+        &mut cases,
+        "Emote",
+        "s2c",
+        codec.encode_emote(&BedrockEmote {
+            entity_runtime_id: 1,
+            emote_id: "4c8ae710-df2e-47cd-814d-cc7bf21a3d67".to_string(),
+            emote_length: 80,
+            xuid: "2535400000000001".to_string(),
+            platform_id: String::new(),
+            flags: 0,
+        }),
+    );
+    push_case(
+        &mut cases,
+        "UpdatePlayerGameType",
+        "s2c",
+        beichen_bedrock::proto::packets::encode_update_player_game_type(1, 1, 42),
+    );
+    push_case(
+        &mut cases,
+        "PlayerSkin",
+        "s2c",
+        codec.encode_player_skin(Uuid::from_u128(42), &BedrockSkin::default_steve()),
+    );
 
     let parsed = run_gophertunnel_verify(&cases);
     let failed = parsed["failed"].as_u64().unwrap_or(1);

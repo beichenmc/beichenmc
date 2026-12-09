@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use mc_data::math::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::CheckKind;
@@ -47,6 +48,131 @@ pub struct CheckSettings {
 impl Default for CheckSettings {
     fn default() -> Self {
         Self { enabled: true, mode: None, weight: 1.0, alert_vl: 5.0, mitigate_vl: 10.0, decay_per_sec: 0.1 }
+    }
+}
+
+/// Verified Bedrock Edition player pose dimensions (eye height & hitbox height).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BedrockPose {
+    Standing,
+    Sneaking,
+    Swimming,
+    Gliding,
+    Sleeping,
+}
+
+impl BedrockPose {
+    pub const STANDING_EYE_HEIGHT: f64 = 1.62;
+    pub const STANDING_HEIGHT: f64 = 1.80;
+    pub const SNEAKING_EYE_HEIGHT: f64 = 1.27;
+    pub const SNEAKING_HEIGHT: f64 = 1.50;
+    pub const SWIMMING_EYE_HEIGHT: f64 = 0.40;
+    pub const SWIMMING_HEIGHT: f64 = 0.60;
+    pub const SLEEPING_EYE_HEIGHT: f64 = 0.20;
+    pub const SLEEPING_HEIGHT: f64 = 0.20;
+
+    /// Eye height in blocks for this Bedrock pose.
+    #[inline]
+    pub const fn eye_height(self) -> f64 {
+        match self {
+            Self::Standing => Self::STANDING_EYE_HEIGHT,
+            Self::Sneaking => Self::SNEAKING_EYE_HEIGHT,
+            Self::Swimming | Self::Gliding => Self::SWIMMING_EYE_HEIGHT,
+            Self::Sleeping => Self::SLEEPING_EYE_HEIGHT,
+        }
+    }
+
+    /// Full hitbox height in blocks for this Bedrock pose.
+    #[inline]
+    pub const fn hitbox_height(self) -> f64 {
+        match self {
+            Self::Standing => Self::STANDING_HEIGHT,
+            Self::Sneaking => Self::SNEAKING_HEIGHT,
+            Self::Swimming | Self::Gliding => Self::SWIMMING_HEIGHT,
+            Self::Sleeping => Self::SLEEPING_HEIGHT,
+        }
+    }
+
+    /// Half extents `(half_x, half_y, half_z)` for this Bedrock pose.
+    #[inline]
+    pub const fn half_extents(self) -> Vec3 {
+        match self {
+            Self::Standing => Vec3::new(0.3, 0.9, 0.3),
+            Self::Sneaking => Vec3::new(0.3, 0.75, 0.3),
+            Self::Swimming | Self::Gliding => Vec3::new(0.3, 0.3, 0.3),
+            Self::Sleeping => Vec3::new(0.1, 0.1, 0.1),
+        }
+    }
+}
+
+/// Verified Bedrock Edition physical divergence envelope applied ONLY when
+/// `MovementConfig::physics_tier == ClientPhysicsTier::Bedrock`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BedrockMovementConfig {
+    /// Bedrock step-up height (`0.5625` = 9/16 blocks, vs Java `0.6`).
+    pub step_height: f32,
+    /// BDS server-authoritative movement acceptance / rewind slack threshold (blocks).
+    pub bds_pos_epsilon: f64,
+    /// Grace ticks granted across pose / hitbox height transitions (standing/sneak/swim/glide/sleep).
+    pub pose_transition_grace_ticks: u8,
+    /// Upward bubble column terminal vertical speed tolerance (blocks/tick).
+    pub bubble_up_max_speed: f64,
+    /// Downward bubble column terminal vertical speed tolerance (blocks/tick).
+    pub bubble_down_max_speed: f64,
+    /// Entry/exit grace ticks for bubble columns.
+    pub bubble_grace_ticks: u8,
+    /// Extra vertical jump delta tolerance when jumping on/off soul sand (blocks/tick).
+    pub soul_sand_jump_tolerance: f64,
+    /// Max slow-fall vertical speed allowed while side-clinging against a honey block wall.
+    pub honey_cling_min_y: f64,
+    /// Grace ticks granted on Bedrock Elytra jump-cancel / deploy / canceled-firework rollback.
+    pub elytra_transition_grace_ticks: u8,
+    /// Grace ticks granted after a Wind Charge / explosion impulse.
+    pub wind_charge_grace_ticks: u8,
+    /// Grace ticks granted during a Riptide trident spin-attack launch.
+    pub riptide_grace_ticks: u8,
+    /// Max 3D displacement per tick allowed during a Riptide spin-attack launch.
+    pub riptide_max_speed: f64,
+    /// Bedrock boat half-width along X/Z (`1.400 / 2 = 0.700`).
+    pub boat_half_xz: f64,
+    /// Bedrock boat half-height along Y (`0.455 / 2 = 0.2275`).
+    pub boat_half_y: f64,
+    /// Extra downward water-surface probe (blocks) for Bedrock boat buoyancy offset.
+    pub boat_water_probe: f64,
+    /// Automatic scoped transition abstention ticks on dimension/mount/gamemode/KB/TP transitions.
+    pub transition_abstention_ticks: u8,
+}
+
+impl Default for BedrockMovementConfig {
+    fn default() -> Self {
+        Self {
+            step_height: 0.5625,
+            bds_pos_epsilon: 0.5,
+            pose_transition_grace_ticks: 3,
+            bubble_up_max_speed: 0.85,
+            bubble_down_max_speed: 0.65,
+            bubble_grace_ticks: 3,
+            soul_sand_jump_tolerance: 0.15,
+            honey_cling_min_y: -0.25,
+            elytra_transition_grace_ticks: 6,
+            wind_charge_grace_ticks: 10,
+            riptide_grace_ticks: 20,
+            riptide_max_speed: 3.5,
+            boat_half_xz: 0.700,
+            boat_half_y: 0.2275,
+            boat_water_probe: 0.40,
+            transition_abstention_ticks: 5,
+        }
+    }
+}
+
+impl BedrockMovementConfig {
+    /// Bedrock boat half-extents (`1.400 x 0.455` -> `(0.700, 0.2275, 0.700)`).
+    #[inline]
+    pub const fn boat_half_extents(&self) -> Vec3 {
+        Vec3::new(self.boat_half_xz, self.boat_half_y, self.boat_half_xz)
     }
 }
 
@@ -94,6 +220,19 @@ pub struct MovementConfig {
     pub mount_max_speed: f64,
     /// Consecutive overspeed vehicle ticks before BoatFly/BoatSpeed fires.
     pub boat_speed_streak: u32,
+    /// Active physics tier for this config (defaults to `Native`; set to `Bedrock` by
+    /// [`ClientVersionProfile::effective_movement_config`]).
+    pub physics_tier: ClientPhysicsTier,
+    /// Bedrock-specific physical divergence parameters (ignored unless `is_bedrock()` is true).
+    pub bedrock: BedrockMovementConfig,
+}
+
+impl MovementConfig {
+    /// True when Bedrock physical divergence adjustments are active.
+    #[inline]
+    pub const fn is_bedrock(&self) -> bool {
+        matches!(self.physics_tier, ClientPhysicsTier::Bedrock)
+    }
 }
 
 impl Default for MovementConfig {
@@ -118,6 +257,8 @@ impl Default for MovementConfig {
             boat_max_speed_ice: 3.80,
             mount_max_speed: 1.10,
             boat_speed_streak: 3,
+            physics_tier: ClientPhysicsTier::Native,
+            bedrock: BedrockMovementConfig::default(),
         }
     }
 }
@@ -161,6 +302,10 @@ pub struct CombatConfig {
     pub killaura_snap_deg: f64,
     /// Consecutive rapid target-switch snaps within 2 s before KillAura flags (single >=135° in <=1 tick flags immediately).
     pub killaura_snap_streak: u32,
+    /// True ONLY for Bedrock Touch input players, relaxing hit-angle dot threshold to `touch_hit_angle_min_dot`.
+    pub is_touch_input: bool,
+    /// Minimum look-to-target dot product accepted for Bedrock Touch off-crosshair taps (`0.85`).
+    pub touch_hit_angle_min_dot: f64,
 }
 
 impl Default for CombatConfig {
@@ -183,6 +328,8 @@ impl Default for CombatConfig {
             click_kurtosis_max: 1.9,
             killaura_snap_deg: 85.0,
             killaura_snap_streak: 2,
+            is_touch_input: false,
+            touch_hit_angle_min_dot: 0.85,
         }
     }
 }
@@ -222,6 +369,37 @@ impl Default for BlockConfig {
     }
 }
 
+/// Bedrock `PlayerAuthInput` packet-rate & rolling surplus Timer tuning ([`crate::timing`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BedrockTimingConfig {
+    /// Per-session token bucket refill rate in packets/second (`24.0` absorbs mobile jitter).
+    pub token_refill_per_sec: f64,
+    /// Per-session token bucket burst capacity in packets (`6.0` tolerates 6-packet stall flushes).
+    pub token_burst_capacity: f64,
+    /// Minimum rolling window in wall-clock ticks before surplus Timer can flag (`500`).
+    pub surplus_min_ticks: u64,
+    /// Maximum rolling window in wall-clock ticks (`2_000`).
+    pub surplus_max_ticks: u64,
+    /// Sustained packet-rate multiplier threshold (`1.05` = 5% over 20 TPS).
+    pub surplus_max_ratio: f64,
+    /// Fixed packet margin over the rolling window for mobile jitter boundary alignment.
+    pub surplus_burst_margin_packets: f64,
+}
+
+impl Default for BedrockTimingConfig {
+    fn default() -> Self {
+        Self {
+            token_refill_per_sec: 24.0,
+            token_burst_capacity: 6.0,
+            surplus_min_ticks: 500,
+            surplus_max_ticks: 2_000,
+            surplus_max_ratio: 1.05,
+            surplus_burst_margin_packets: 5.0,
+        }
+    }
+}
+
 /// Network/timing tuning ([`crate::timing`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -246,6 +424,10 @@ pub struct TimingConfig {
     pub ping_spoof_window: usize,
     /// Suspicious samples needed in the window.
     pub ping_spoof_min: usize,
+    /// Enable Bedrock `PlayerAuthInput` token-bucket + rolling-surplus Timer mode.
+    pub is_bedrock: bool,
+    /// Bedrock-specific timing parameters (used only when `is_bedrock == true`).
+    pub bedrock: BedrockTimingConfig,
 }
 
 impl Default for TimingConfig {
@@ -263,6 +445,8 @@ impl Default for TimingConfig {
             ping_spoof_diff_us: 150_000,
             ping_spoof_window: 8,
             ping_spoof_min: 6,
+            is_bedrock: false,
+            bedrock: BedrockTimingConfig::default(),
         }
     }
 }
@@ -462,6 +646,9 @@ pub struct ClientVersionProfile {
     pub protocol_version: i32,
     pub is_bedrock: bool,
     pub tier: ClientPhysicsTier,
+    /// True when the player is using Bedrock Touch input (enables `0.85` hit-angle dot relaxation).
+    #[serde(default)]
+    pub is_touch_input: bool,
 }
 
 impl Default for ClientVersionProfile {
@@ -470,6 +657,7 @@ impl Default for ClientVersionProfile {
             protocol_version: 0,
             is_bedrock: false,
             tier: ClientPhysicsTier::Native,
+            is_touch_input: false,
         }
     }
 }
@@ -480,6 +668,17 @@ impl ClientVersionProfile {
     pub const FIRST_PLAYER_INPUT_PROTOCOL: i32 = 768;
 
     pub fn from_client(protocol_version: i32, native_protocol: i32, is_bedrock: bool) -> Self {
+        Self::from_client_with_input(protocol_version, native_protocol, is_bedrock, false)
+    }
+
+    /// Construct a client profile with an explicit Bedrock Touch input flag.
+    /// Non-Bedrock clients always force `is_touch_input = false`.
+    pub fn from_client_with_input(
+        protocol_version: i32,
+        native_protocol: i32,
+        is_bedrock: bool,
+        is_touch_input: bool,
+    ) -> Self {
         let tier = if is_bedrock {
             ClientPhysicsTier::Bedrock
         } else if protocol_version <= 0 || protocol_version == native_protocol {
@@ -491,7 +690,15 @@ impl ClientVersionProfile {
             protocol_version,
             is_bedrock,
             tier,
+            is_touch_input: is_bedrock && is_touch_input,
         }
+    }
+
+    /// Return a copy with `is_touch_input` updated (only effective for Bedrock clients).
+    #[inline]
+    pub const fn with_touch_input(mut self, is_touch_input: bool) -> Self {
+        self.is_touch_input = self.is_bedrock && is_touch_input;
+        self
     }
 
     /// Whether this client natively emits `ServerboundPlayerInput` packets.
@@ -504,6 +711,7 @@ impl ClientVersionProfile {
     /// Effective movement thresholds for this player's tier.
     pub fn effective_movement_config(self, base: &MovementConfig) -> MovementConfig {
         let mut cfg = base.clone();
+        cfg.physics_tier = self.tier;
         match self.tier {
             ClientPhysicsTier::Native => {}
             ClientPhysicsTier::TranslatedJava => {
@@ -517,8 +725,14 @@ impl ClientVersionProfile {
             ClientPhysicsTier::Bedrock => {
                 cfg.tolerance_h = cfg.tolerance_h.max(0.08);
                 cfg.tolerance_v = cfg.tolerance_v.max(0.08);
+                cfg.phase_tolerance = cfg.phase_tolerance.max(0.08);
+                cfg.ground_probe = cfg.ground_probe.max(0.10);
                 cfg.step_slack = cfg.step_slack.max(0.15);
                 cfg.buffer_threshold = cfg.buffer_threshold.max(5.0);
+                cfg.boat_hover_ticks = cfg.boat_hover_ticks.max(8);
+                cfg.boat_max_speed_land_water = cfg.boat_max_speed_land_water.max(0.95);
+                cfg.boat_max_speed_ice = cfg.boat_max_speed_ice.max(4.50);
+                cfg.boat_speed_streak = cfg.boat_speed_streak.max(5);
             }
         }
         cfg
@@ -528,17 +742,28 @@ impl ClientVersionProfile {
     pub fn effective_combat_config(self, base: &CombatConfig) -> CombatConfig {
         let mut cfg = base.clone();
         match self.tier {
-            ClientPhysicsTier::Native => {}
+            ClientPhysicsTier::Native => {
+                cfg.is_touch_input = false;
+            }
             ClientPhysicsTier::TranslatedJava => {
                 // Keep survival reach strict; allow +1 tick for proxy translation jitter.
                 cfg.ping_slack_ticks = cfg.ping_slack_ticks.saturating_add(1);
+                cfg.is_touch_input = false;
             }
             ClientPhysicsTier::Bedrock => {
                 cfg.reach_slack = cfg.reach_slack.max(0.35);
                 cfg.hitbox_expand = cfg.hitbox_expand.max(0.20);
                 cfg.ping_slack_ticks = cfg.ping_slack_ticks.saturating_add(2);
+                cfg.is_touch_input = self.is_touch_input;
             }
         }
+        cfg
+    }
+
+    /// Effective network/packet-timing thresholds for this player's tier.
+    pub fn effective_timing_config(self, base: &TimingConfig) -> TimingConfig {
+        let mut cfg = base.clone();
+        cfg.is_bedrock = matches!(self.tier, ClientPhysicsTier::Bedrock);
         cfg
     }
 
@@ -609,7 +834,7 @@ mod tests {
         assert_eq!(v1_21_1.tier, ClientPhysicsTier::TranslatedJava);
         assert!(!v1_21_1.has_native_player_input());
 
-        let bedrock = ClientVersionProfile::from_client(777, 777, true);
+        let bedrock = ClientVersionProfile::from_client(778, 778, true);
         assert_eq!(bedrock.tier, ClientPhysicsTier::Bedrock);
         assert!(!bedrock.has_native_player_input());
         assert!(bedrock.is_check_exempt(CheckKind::AimAssist));
@@ -617,5 +842,33 @@ mod tests {
         assert!(!bedrock.is_check_exempt(CheckKind::Fly));
         assert!(!bedrock.is_check_exempt(CheckKind::Reach));
         assert!(!bedrock.is_check_exempt(CheckKind::Phase));
+
+        let b_move = bedrock.effective_movement_config(&MovementConfig::default());
+        assert!(b_move.is_bedrock());
+        assert!((b_move.bedrock.step_height - 0.5625).abs() < 1e-6);
+        assert!((b_move.bedrock.bds_pos_epsilon - 0.5).abs() < 1e-6);
+        assert_eq!(b_move.bedrock.boat_half_extents(), Vec3::new(0.700, 0.2275, 0.700));
+        assert_eq!(BedrockPose::Standing.eye_height(), 1.62);
+        assert_eq!(BedrockPose::Standing.hitbox_height(), 1.80);
+        assert_eq!(BedrockPose::Sneaking.eye_height(), 1.27);
+        assert_eq!(BedrockPose::Sneaking.hitbox_height(), 1.50);
+        assert_eq!(BedrockPose::Swimming.eye_height(), 0.40);
+        assert_eq!(BedrockPose::Swimming.hitbox_height(), 0.60);
+        assert_eq!(BedrockPose::Sleeping.eye_height(), 0.20);
+
+        // Touch relaxation only enables on Bedrock, never on Java Native/Translated.
+        let java_touch = ClientVersionProfile::from_client_with_input(777, 777, false, true);
+        assert!(!java_touch.is_touch_input);
+        assert!(!java_touch.effective_combat_config(&CombatConfig::default()).is_touch_input);
+
+        let bedrock_touch = bedrock.with_touch_input(true);
+        assert!(bedrock_touch.is_touch_input);
+        let b_combat = bedrock_touch.effective_combat_config(&CombatConfig::default());
+        assert!(b_combat.is_touch_input);
+        assert!((b_combat.touch_hit_angle_min_dot - 0.85).abs() < 1e-6);
+        let b_timing = bedrock_touch.effective_timing_config(&TimingConfig::default());
+        assert!(b_timing.is_bedrock);
+        assert!((b_timing.bedrock.token_refill_per_sec - 24.0).abs() < 1e-6);
+        assert!((b_timing.bedrock.token_burst_capacity - 6.0).abs() < 1e-6);
     }
 }

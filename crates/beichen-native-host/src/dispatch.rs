@@ -642,8 +642,8 @@ fn dispatch_json(
             let core = server.core();
             HostResponse::ServerInfo {
                 info: ServerInfoDto {
-                    minecraft_version: "26.3".to_string(),
-                    protocol_version: 777,
+                    minecraft_version: mc_data::GAME_VERSION.to_string(),
+                    protocol_version: mc_data::PROTOCOL_VERSION,
                     brand: core.config.brand.clone(),
                     max_players: core.config.max_players,
                     tps: core.stats.tps,

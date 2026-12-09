@@ -231,10 +231,10 @@ async fn drive_session(
         .await?;
         return Ok(());
     }
-    if !ViaMappings::has_multi_version() && client_ver != ProtocolVersion::V26_3 {
+    if !ViaMappings::has_multi_version() && client_ver != ProtocolVersion::V26_4 {
         send_login_disconnect(
             client,
-            "This proxy is running in native Minecraft 26.3 mode (optional 1.20–26.2 translation tables not generated). Connect with Minecraft 26.3.",
+            "This proxy is running in native Minecraft 26.4 mode (optional 1.20–26.3 translation tables not generated). Connect with Minecraft 26.4.",
         )
         .await?;
         return Ok(());
@@ -1766,17 +1766,16 @@ async fn bridge_configuration(
                 ),
             };
             if Some(pkt.id) == client_cp_c2s {
-                let mut r = pkt.body.as_ref();
-                if let Ok(ch) = mc_protocol::read_utf8(&mut r, 32767)
-                    && is_proxy_reserved_c2s_channel(&ch, &tcp_info_channel)
-                {
-                    if ch.eq_ignore_ascii_case(&tcp_info_channel) {
+                match inspect_c2s_custom_payload(&pkt.body, &tcp_info_channel) {
+                    C2sCustomPayloadAction::DropSpoofedTcpInfo => {
                         state
                             .metrics
                             .spoofed_tcp_info_dropped
                             .fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
-                    continue;
+                    C2sCustomPayloadAction::Drop => continue,
+                    C2sCustomPayloadAction::Allow => {}
                 }
                 if crate::limbo::is_minecraft_brand_payload(&pkt.body) {
                     *cached_client_brand = Some(pkt.body.to_vec());
@@ -1847,14 +1846,16 @@ async fn bridge_configuration(
                     bail!("client closed during Configuration");
                 };
                 if Some(pkt.id) == client_cp_c2s {
-                    let mut r = pkt.body.as_ref();
-                    if let Ok(ch) = mc_protocol::read_utf8(&mut r, 32767) {
-                        if is_proxy_reserved_c2s_channel(&ch, &tcp_info_channel) {
-                            if ch.eq_ignore_ascii_case(&tcp_info_channel) {
-                                state.metrics.spoofed_tcp_info_dropped.fetch_add(1, Ordering::Relaxed);
-                            }
+                    match inspect_c2s_custom_payload(&pkt.body, &tcp_info_channel) {
+                        C2sCustomPayloadAction::DropSpoofedTcpInfo => {
+                            state
+                                .metrics
+                                .spoofed_tcp_info_dropped
+                                .fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        C2sCustomPayloadAction::Drop => continue,
+                        C2sCustomPayloadAction::Allow => {}
                     }
                     if crate::limbo::is_minecraft_brand_payload(&pkt.body) {
                         client_sent_brand = true;
@@ -1987,6 +1988,8 @@ async fn bridge_play(
     let mut last_client_rx = Instant::now();
 
     let mut backend = backend;
+    let mut seen_login = false;
+    let mut deferred_pre_login_chat: Vec<PlayerControl> = Vec::new();
 
     loop {
         tokio::select! {
@@ -1998,13 +2001,25 @@ async fn bridge_play(
                         return Ok(PlayLoopExit::SwitchTo(target));
                     }
                     PlayerControl::SendSystemChat(msg) => {
-                        let _ = send_system_chat(state, client, client_ver, &msg).await;
+                        if seen_login {
+                            let _ = send_system_chat(state, client, client_ver, &msg).await;
+                        } else if deferred_pre_login_chat.len() < 64 {
+                            deferred_pre_login_chat.push(PlayerControl::SendSystemChat(msg));
+                        }
                     }
                     PlayerControl::SendFormattedChat(msg) => {
-                        let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+                        if seen_login {
+                            let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+                        } else if deferred_pre_login_chat.len() < 64 {
+                            deferred_pre_login_chat.push(PlayerControl::SendFormattedChat(msg));
+                        }
                     }
                     PlayerControl::SendRawJsonChat(raw_json) => {
-                        let _ = send_raw_json_system_chat(client, client_ver, &raw_json).await;
+                        if seen_login {
+                            let _ = send_raw_json_system_chat(client, client_ver, &raw_json).await;
+                        } else if deferred_pre_login_chat.len() < 64 {
+                            deferred_pre_login_chat.push(PlayerControl::SendRawJsonChat(raw_json));
+                        }
                     }
                     PlayerControl::Kick(reason) => {
                         backend.shutdown().await;
@@ -2311,6 +2326,26 @@ async fn bridge_play(
                     }
                 }
 
+                // Flush any proxy chat notices queued during Configuration (e.g. displayOtherAccounts, /alert)
+                // ONLY AFTER `PlayClientbound::Login` has initialized the client's Play state.
+                if is_backend_login && !seen_login {
+                    seen_login = true;
+                    for pending_ctrl in deferred_pre_login_chat.drain(..) {
+                        match pending_ctrl {
+                            PlayerControl::SendSystemChat(msg) => {
+                                let _ = send_system_chat(state, client, client_ver, &msg).await;
+                            }
+                            PlayerControl::SendFormattedChat(msg) => {
+                                let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+                            }
+                            PlayerControl::SendRawJsonChat(raw_json) => {
+                                let _ = send_raw_json_system_chat(client, client_ver, &raw_json).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
                 // AuthMe-style `welcome-messages` / `welcome.txt` delivered once on initial backend join!
                 if is_backend_login && !*welcome_sent {
                     *welcome_sent = true;
@@ -2328,16 +2363,19 @@ async fn bridge_play(
                 last_client_rx = Instant::now();
 
                 // Security: strip client-forged proxy-reserved channels (`beichen:tcp_info`, `bungeecord:main`,
-                // `BungeeCord`, `sr:messagechannel`, `velocity:player_info`, `beichen:restart_limbo`)!
+                // `BungeeCord`, `sr:messagechannel`, `velocity:player_info`, `beichen:restart_limbo`),
+                // malformed channel names, and oversized C2S plugin messages (> 32767 B)!
                 if Some(pkt.id) == c_custom_payload {
-                    let mut r = pkt.body.as_ref();
-                    if let Ok(ch) = mc_protocol::read_utf8(&mut r, 32767)
-                        && is_proxy_reserved_c2s_channel(&ch, &tcp_info_channel)
-                    {
-                        if ch.eq_ignore_ascii_case(&tcp_info_channel) {
-                            state.metrics.spoofed_tcp_info_dropped.fetch_add(1, Ordering::Relaxed);
+                    match inspect_c2s_custom_payload(&pkt.body, &tcp_info_channel) {
+                        C2sCustomPayloadAction::DropSpoofedTcpInfo => {
+                            state
+                                .metrics
+                                .spoofed_tcp_info_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
                         }
-                        continue;
+                        C2sCustomPayloadAction::Drop => continue,
+                        C2sCustomPayloadAction::Allow => {}
                     }
                 }
 
@@ -2904,6 +2942,58 @@ mod tests {
     }
 
     #[test]
+    fn c2s_custom_payload_inspector_drops_oversized_malformed_and_reserved() {
+        let mut valid_brand = Vec::new();
+        mc_protocol::write_utf8(&mut valid_brand, "minecraft:brand", 32767);
+        mc_protocol::write_utf8(&mut valid_brand, "vanilla", 32767);
+        assert_eq!(
+            inspect_c2s_custom_payload(&valid_brand, "beichen:tcp_info"),
+            C2sCustomPayloadAction::Allow
+        );
+
+        let mut spoofed_tcp = Vec::new();
+        mc_protocol::write_utf8(&mut spoofed_tcp, "beichen:tcp_info", 32767);
+        spoofed_tcp.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            inspect_c2s_custom_payload(&spoofed_tcp, "beichen:tcp_info"),
+            C2sCustomPayloadAction::DropSpoofedTcpInfo
+        );
+
+        let mut spoofed_bungee = Vec::new();
+        mc_protocol::write_utf8(&mut spoofed_bungee, "BungeeCord", 32767);
+        assert_eq!(
+            inspect_c2s_custom_payload(&spoofed_bungee, "beichen:tcp_info"),
+            C2sCustomPayloadAction::Drop
+        );
+
+        // Empty or malformed channel string must fail closed (Drop)
+        assert_eq!(
+            inspect_c2s_custom_payload(&[], "beichen:tcp_info"),
+            C2sCustomPayloadAction::Drop
+        );
+        let mut empty_ch = Vec::new();
+        mc_protocol::write_utf8(&mut empty_ch, "", 32767);
+        assert_eq!(
+            inspect_c2s_custom_payload(&empty_ch, "beichen:tcp_info"),
+            C2sCustomPayloadAction::Drop
+        );
+        // Invalid UTF-8 channel bytes
+        assert_eq!(
+            inspect_c2s_custom_payload(&[2, 0xFF, 0xFE], "beichen:tcp_info"),
+            C2sCustomPayloadAction::Drop
+        );
+
+        // Oversized C2S plugin message (> 32767 bytes) must be dropped
+        let mut oversized = Vec::with_capacity(MAX_C2S_CUSTOM_PAYLOAD_BYTES + 16);
+        mc_protocol::write_utf8(&mut oversized, "custom:mod", 32767);
+        oversized.resize(MAX_C2S_CUSTOM_PAYLOAD_BYTES + 1, 0xAA);
+        assert_eq!(
+            inspect_c2s_custom_payload(&oversized, "beichen:tcp_info"),
+            C2sCustomPayloadAction::Drop
+        );
+    }
+
+    #[test]
     fn redacts_sensitive_auth_commands_before_logging() {
         assert_eq!(redact_sensitive_command_for_log("login MySecret123"), "login <redacted>");
         assert_eq!(redact_sensitive_command_for_log("/register pw1 pw1"), "/register <redacted>");
@@ -2914,6 +3004,42 @@ mod tests {
         assert_eq!(redact_sensitive_command_for_log("server uhc"), "server uhc");
         assert_eq!(redact_sensitive_command_for_log("glist"), "glist");
     }
+}
+
+/// Vanilla Minecraft C2S `CustomPayload` maximum payload size (32 KiB - 1).
+pub(crate) const MAX_C2S_CUSTOM_PAYLOAD_BYTES: usize = 32_767;
+
+/// Classification for a client-sent `CustomPayload` packet in Configuration or Play phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum C2sCustomPayloadAction {
+    Allow,
+    Drop,
+    DropSpoofedTcpInfo,
+}
+
+/// Inspect a client-sent `CustomPayload` body: fail closed (drop) on oversized payloads,
+/// malformed/empty channel identifiers, or proxy-reserved channels.
+pub(crate) fn inspect_c2s_custom_payload(
+    body: &[u8],
+    tcp_info_channel: &str,
+) -> C2sCustomPayloadAction {
+    if body.len() > MAX_C2S_CUSTOM_PAYLOAD_BYTES {
+        return C2sCustomPayloadAction::Drop;
+    }
+    let mut r = body;
+    let Ok(ch) = mc_protocol::read_utf8(&mut r, 32767) else {
+        return C2sCustomPayloadAction::Drop;
+    };
+    if ch.is_empty() {
+        return C2sCustomPayloadAction::Drop;
+    }
+    if is_proxy_reserved_c2s_channel(&ch, tcp_info_channel) {
+        if ch.eq_ignore_ascii_case(tcp_info_channel) {
+            return C2sCustomPayloadAction::DropSpoofedTcpInfo;
+        }
+        return C2sCustomPayloadAction::Drop;
+    }
+    C2sCustomPayloadAction::Allow
 }
 
 /// Returns `true` if `channel` is a proxy-reserved plugin-message channel that clients MUST NOT

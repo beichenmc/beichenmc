@@ -886,16 +886,31 @@ pub(super) fn explosion_block_hit(
         let by_player = indirect.is_some_and(|eid| server.players().players.contains_key(&eid));
         server.level_ctx(level).spawn_after_break(pos, state, None, None, by_player);
         let this_entity = explosion_source_info(server, source);
-        let sequence = mc_loot::block_table_random_sequence(state);
+        let tables = server.core().loot_tables.clone();
+        let enchantments = server.core().enchantments.clone();
+        let modifiers = server.core().item_modifiers.clone();
+        let predicates = server.core().predicates.clone();
+        let raining = server.core().weather_rain;
+        let thundering = server.core().weather_thunder;
+        let day_time = server.level(level).world.level_dat.time_of_day;
+        let sequence = tables.block_random_sequence(state);
         let mut stream = server.take_loot_stream(level, sequence.as_deref());
-        let drops = mc_loot::block_drops_with_components(
+        let drops = tables.block_drops_full(
             state,
             None,
             if decay { Some(radius) } else { None },
             this_entity.as_ref(),
             components,
             dynamic_drop,
+            Some(&enchantments),
+            Some(&modifiers),
+            Some(&predicates),
+            Some(raining),
+            Some(thundering),
+            Some(day_time),
             &mut stream.rng(),
+            false,
+            true,
         );
         server.put_loot_stream(level, stream);
         for d in drops {
@@ -1247,14 +1262,31 @@ pub(super) fn spawn_item_at_block(
     pos: BlockPos,
     state: mc_data::block::BlockState,
 ) {
-    let sequence = mc_loot::block_table_random_sequence(state);
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
+    let sequence = tables.block_random_sequence(state);
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
-    let drops = mc_loot::block_drops(
+    let drops = tables.block_drops_full(
         state,
         None,
         None,
         Some(&mc_loot::PRESENT_ENTITY),
+        None,
+        None,
+        Some(&enchantments),
+        Some(&modifiers),
+        Some(&predicates),
+        Some(raining),
+        Some(thundering),
+        Some(day_time),
         &mut stream.rng(),
+        false,
+        true,
     );
     server.put_loot_stream(level, stream);
     for stack in drops {

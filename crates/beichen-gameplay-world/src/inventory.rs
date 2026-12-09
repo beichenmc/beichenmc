@@ -1590,6 +1590,7 @@ pub fn handle_container_close(server: &mut beichen_state::ServerState, player_id
                 drop_or_place_in_inventory(server, player_id, stack);
             }
         }
+        restore_bedrock_virtual_gui_blocks(server, player_id);
         broadcast_inventory(server, player_id);
         return;
     }
@@ -1853,6 +1854,7 @@ pub fn remove_player_menus(server: &mut beichen_state::ServerState, player_id: i
     if let Some(id) = server.players().players.get(&player_id).and_then(|p| p.open_menu.as_ref()).map(|m| m.id) {
         handle_container_close(server, player_id, id);
     }
+    restore_bedrock_virtual_gui_blocks(server, player_id);
 }
 
 /// `AnvilMenu.onTake` anvil-damage tail (AnvilMenu): 12% roll
@@ -3259,6 +3261,18 @@ pub fn bedrock_container_type_for_menu(
     }
 }
 
+/// Compute `(west_left, east_right)` coordinates for a virtual 54-slot Bedrock double chest
+/// strictly inside the same 16×16 chunk (`x >> 4`) as `bx`.
+///
+/// Guarantees `west.x + 1 == east.x` and `(west.x >> 4) == (east.x >> 4) == (bx >> 4)` so the
+/// pair never straddles a chunk boundary while keeping `facing=north` `left` (west) / `right` (east)
+/// pairing valid.
+#[inline]
+pub fn virtual_double_chest_positions(bx: i32, by: i32, bz: i32) -> (BlockPos, BlockPos) {
+    let west_x = if (bx & 15) == 15 { bx - 1 } else { bx };
+    (BlockPos::new(west_x, by, bz), BlockPos::new(west_x + 1, by, bz))
+}
+
 /// Emit `BedrockOutboundEvent::OpenContainer` (plus double-chest pair BEs or temporary
 /// virtual-GUI chest blocks) immediately before Java `OpenScreen` / `MountScreenOpen`.
 ///
@@ -3274,12 +3288,36 @@ pub fn send_bedrock_open_container(
     use beichen_player::conn::ConnExt;
     use mc_protocol::packets::play_clientbound_world as wp;
 
-    let (is_bedrock, level, player_pos) = match server.players().players.get(&player_id) {
-        Some(p) => (p.conn.is_bedrock(), p.level, p.pos),
+    let (is_bedrock, level, player_pos, active_use_hand) = match server.players().players.get(&player_id) {
+        Some(p) => (
+            p.conn.is_bedrock(),
+            p.level,
+            p.pos,
+            p.use_item_stack.is_some().then_some(p.use_item_hand),
+        ),
         None => return,
     };
     if !is_bedrock {
         return;
+    }
+
+    // Cancel any active item use before opening a container so Bedrock never keeps a stuck
+    // eating/bow/shield animation behind the container screen.
+    if let Some(hand) = active_use_hand {
+        beichen_combat::health::stop_using_item(server, player_id);
+        if let Some(p) = server.players().players.get(&player_id) {
+            let (window_id, slot, flat) = if hand == 1 {
+                (119u8, 0u32, 45usize)
+            } else {
+                let sel = (p.inventory.selected as usize).min(8);
+                (0u8, sel as u32, 36 + sel)
+            };
+            p.conn.send_bedrock(beichen_net::BedrockOutboundEvent::SyncSlot {
+                window_id,
+                slot,
+                item: p.inventory.slots[flat].clone(),
+            });
+        }
     }
 
     restore_bedrock_virtual_gui_blocks(server, player_id);
@@ -3351,15 +3389,12 @@ pub fn send_bedrock_open_container(
             let bx = player_pos.x.floor() as i32;
             let by = (player_pos.y.floor() as i32 + 3).clamp(-60, 315);
             let bz = player_pos.z.floor() as i32;
-            let p1 = mc_data::math::BlockPos::new(bx, by, bz);
             let chest_base = mc_data::block::Block::from_name("minecraft:chest")
                 .map(|b| b.default_state())
                 .unwrap_or(mc_data::block::BlockState(0));
-            let mut fake_positions = vec![[p1.x, p1.y, p1.z]];
-            if let Some(p) = server.players().players.get(&player_id) {
-                if rows_u8 > 3 {
-                    let p2 = mc_data::math::BlockPos::new(bx + 1, by, bz);
-                    fake_positions.push([p2.x, p2.y, p2.z]);
+            let (p1, fake_positions) = if rows_u8 > 3 {
+                let (west, east) = virtual_double_chest_positions(bx, by, bz);
+                if let Some(p) = server.players().players.get(&player_id) {
                     let st1 = chest_base
                         .with_property("facing", "north")
                         .and_then(|s| s.with_property("type", "left"))
@@ -3368,19 +3403,19 @@ pub fn send_bedrock_open_container(
                         .with_property("facing", "north")
                         .and_then(|s| s.with_property("type", "right"))
                         .unwrap_or(chest_base);
-                    p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: p1, state: st1 });
-                    p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: p2, state: st2 });
+                    p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: west, state: st1 });
+                    p.conn.send(wp::BlockUpdate::ID, &wp::BlockUpdate { pos: east, state: st2 });
 
                     let mut t1 = mc_nbt::Compound::new();
-                    t1.insert("pairx", mc_nbt::Tag::Int(p2.x));
-                    t1.insert("pairz", mc_nbt::Tag::Int(p2.z));
+                    t1.insert("pairx", mc_nbt::Tag::Int(east.x));
+                    t1.insert("pairz", mc_nbt::Tag::Int(east.z));
                     t1.insert("pairlead", mc_nbt::Tag::Byte(0));
                     if !title.is_empty() {
                         t1.insert("CustomName", mc_nbt::Tag::String(title.to_string()));
                     }
                     let mut t2 = mc_nbt::Compound::new();
-                    t2.insert("pairx", mc_nbt::Tag::Int(p1.x));
-                    t2.insert("pairz", mc_nbt::Tag::Int(p1.z));
+                    t2.insert("pairx", mc_nbt::Tag::Int(west.x));
+                    t2.insert("pairz", mc_nbt::Tag::Int(west.z));
                     t2.insert("pairlead", mc_nbt::Tag::Byte(1));
                     if !title.is_empty() {
                         t2.insert("CustomName", mc_nbt::Tag::String(title.to_string()));
@@ -3388,7 +3423,7 @@ pub fn send_bedrock_open_container(
                     p.conn.send(
                         wp::BlockEntityData::ID,
                         &wp::BlockEntityData {
-                            pos: p1,
+                            pos: west,
                             entity_type: chest_be_type,
                             tag: t1,
                         },
@@ -3396,12 +3431,16 @@ pub fn send_bedrock_open_container(
                     p.conn.send(
                         wp::BlockEntityData::ID,
                         &wp::BlockEntityData {
-                            pos: p2,
+                            pos: east,
                             entity_type: chest_be_type,
                             tag: t2,
                         },
                     );
-                } else {
+                }
+                (west, vec![[west.x, west.y, west.z], [east.x, east.y, east.z]])
+            } else {
+                let p1 = mc_data::math::BlockPos::new(bx, by, bz);
+                if let Some(p) = server.players().players.get(&player_id) {
                     let st1 = chest_base
                         .with_property("facing", "north")
                         .and_then(|s| s.with_property("type", "single"))
@@ -3420,7 +3459,8 @@ pub fn send_bedrock_open_container(
                         );
                     }
                 }
-            }
+                (p1, vec![[p1.x, p1.y, p1.z]])
+            };
             beichen_net::bedrock::record_virtual_gui_blocks(player_id, level.0, fake_positions);
             ([p1.x, p1.y, p1.z], -1i64, Some(rows_u8))
         }
@@ -3585,15 +3625,25 @@ pub fn send_bedrock_enchant_options(server: &beichen_state::ServerState, player_
 /// end-of-tick `broadcast_open_menu` / `broadcast_inventory` does not re-send slots and
 /// clobber Bedrock's fresh `stack_network_id`s.
 pub fn sync_bedrock_remote_after_stack_request(p: &mut beichen_player::Player) {
-    for (i, slot) in p.inventory.slots.iter().enumerate() {
+    for i in 0..p.inventory.slots.len() {
+        let stack = match i {
+            0 => &p.craft_result,
+            1..=4 => &p.craft_grid[i - 1],
+            _ => &p.inventory.slots[i],
+        };
         if let Some(rem) = p.inventory.remote_slots.get_mut(i) {
-            force_remote(rem, slot);
+            force_remote(rem, stack);
         }
     }
     force_remote(&mut p.inventory.remote_carried, &p.inventory.carried);
     p.inventory.dirty.clear();
     if let Some(menu) = p.open_menu.as_mut() {
         for (i, desc) in menu.slots.iter().enumerate() {
+            // Keep Crafter preview result slot unmasked so `broadcast_open_menu` pushes
+            // newly computed preview outputs after Bedrock grid edits.
+            if desc.kind == beichen_menu::SlotKind::CrafterResult {
+                continue;
+            }
             let stack = match desc.backing {
                 beichen_menu::Backing::Inv(flat) => &p.inventory.slots[flat],
                 beichen_menu::Backing::Local(local) => &menu.locals[local],
@@ -3603,6 +3653,63 @@ pub fn sync_bedrock_remote_after_stack_request(p: &mut beichen_player::Player) {
             }
         }
         force_remote(&mut menu.remote_carried, &menu.carried);
+    }
+}
+
+/// Handle a Bedrock `LecternUpdate` when the client interacts with a lectern block
+/// before or without an open server-side `LecternMenu` (validating reach & loaded lectern state).
+pub fn handle_bedrock_lectern_direct(
+    server: &mut beichen_state::ServerState,
+    player_id: i32,
+    pos: BlockPos,
+    button: i32,
+) {
+    let Some(reach) = beichen_combat::interaction_range::reach(server, player_id) else {
+        return;
+    };
+    if !reach.within_block(
+        pos,
+        beichen_combat::interaction_range::BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER,
+    ) {
+        return;
+    }
+    let level = server.player_level(player_id);
+    let state = server.level(level).world.block_state(pos);
+    if state.block().name() != "minecraft:lectern" || state.property("has_book") != Some("true") {
+        return;
+    }
+    let has_other_menu = server
+        .players()
+        .players
+        .get(&player_id)
+        .is_some_and(|p| p.open_menu.is_some());
+    if has_other_menu {
+        return;
+    }
+    let (book, page) = server
+        .level(level)
+        .world
+        .lectern(pos)
+        .map(|l| (l.book.clone().unwrap_or_else(beichen_menu::empty_stack), l.page))
+        .unwrap_or_else(|| (beichen_menu::empty_stack(), 0));
+    if book.is_empty() {
+        return;
+    }
+    let transient = beichen_menu::lectern::lectern_menu(pos, 0, &book, page);
+    if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+        p.open_menu = Some(transient);
+    }
+    crate::lectern::click_button(server, player_id, button);
+    if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+        if p.open_menu
+            .as_ref()
+            .is_some_and(|m| m.id == 0 && matches!(m.kind, beichen_menu::MenuKind::Lectern { pos: mp } if mp == pos))
+        {
+            p.open_menu = None;
+        }
+    }
+    if button == beichen_menu::lectern::BUTTON_TAKE_BOOK {
+        broadcast_inventory(server, player_id);
     }
 }
 

@@ -120,6 +120,7 @@ func extractDecodedFields(pk packet.Packet) map[string]any {
 			"player_game_mode":            p.PlayerGameMode,
 			"base_game_version":           p.BaseGameVersion,
 			"use_block_network_id_hashes": p.UseBlockNetworkIDHashes,
+			"rewind_history_size":         p.PlayerMovementSettings.RewindHistorySize,
 		}
 	case *packet.BlockActorData:
 		m := map[string]any{
@@ -268,6 +269,123 @@ func extractDecodedFields(pk packet.Packet) map[string]any {
 			"text_type":   p.TextType,
 			"source_name": p.SourceName,
 			"message":     p.Message,
+		}
+	case *packet.TrimData:
+		m := map[string]any{
+			"patterns_count":  len(p.Patterns),
+			"materials_count": len(p.Materials),
+		}
+		if len(p.Patterns) > 0 {
+			m["first_pattern_id"] = p.Patterns[0].PatternID
+		}
+		if len(p.Materials) > 0 {
+			m["first_material_id"] = p.Materials[0].MaterialID
+		}
+		return m
+	case *packet.ClientBoundMapItemData:
+		m := map[string]any{
+			"map_id":    p.MapID,
+			"dimension": p.Dimension,
+			"locked":    p.LockedMap,
+			"origin":    []int32{p.Origin.X(), p.Origin.Y(), p.Origin.Z()},
+			"origin_y":  p.Origin.Y(),
+		}
+		if sc, ok := p.Scale.Value(); ok {
+			m["scale"] = sc
+		}
+		if w, ok := p.Width.Value(); ok {
+			m["width"] = w
+		}
+		if h, ok := p.Height.Value(); ok {
+			m["height"] = h
+		}
+		if xo, ok := p.XOffset.Value(); ok {
+			m["x_offset"] = xo
+		}
+		if yo, ok := p.YOffset.Value(); ok {
+			m["y_offset"] = yo
+		}
+		if px, ok := p.Pixels.Value(); ok {
+			m["pixels_count"] = len(px)
+		}
+		if dec, ok := p.Decorations.Value(); ok {
+			m["decorations_count"] = len(dec)
+		}
+		if trk, ok := p.TrackedObjects.Value(); ok {
+			m["tracked_objects_count"] = len(trk)
+		}
+		if inc, ok := p.MapsIncludedIn.Value(); ok {
+			m["maps_included_count"] = len(inc)
+		}
+		return m
+	case *packet.PositionTrackingDBServerBroadcast:
+		m := map[string]any{
+			"broadcast_action": p.BroadcastAction,
+			"tracking_id":      p.TrackingID,
+		}
+		if len(p.Payload) > 0 {
+			keys := make([]string, 0, len(p.Payload))
+			for k := range p.Payload {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			m["nbt_keys"] = keys
+			if dim, ok := p.Payload["dim"]; ok {
+				m["dim"] = dim
+			}
+			if st, ok := p.Payload["status"]; ok {
+				m["status"] = st
+			}
+		}
+		return m
+	case *packet.ClientCameraAimAssist:
+		return map[string]any{
+			"preset_id":        p.PresetID,
+			"action":           p.Action,
+			"allow_aim_assist": p.AllowAimAssist,
+		}
+	case *packet.ClientStartItemCooldown:
+		return map[string]any{
+			"category": p.Category,
+			"duration": p.Duration,
+		}
+	case *packet.UpdatePlayerGameType:
+		return map[string]any{
+			"game_type":        p.GameType,
+			"player_unique_id": p.PlayerUniqueID,
+			"tick":             p.Tick,
+		}
+	case *packet.Emote:
+		return map[string]any{
+			"entity_runtime_id": p.EntityRuntimeID,
+			"emote_id":          p.EmoteID,
+			"emote_length":      p.EmoteLength,
+			"xuid":              p.XUID,
+			"platform_id":       p.PlatformID,
+			"flags":             p.Flags,
+		}
+	case *packet.ClientBoundCloseForm:
+		return map[string]any{
+			"closed": true,
+		}
+	case *packet.UpdateTrade:
+		return map[string]any{
+			"window_id":           p.WindowID,
+			"window_type":         p.WindowType,
+			"size":                p.Size,
+			"trade_tier":          p.TradeTier,
+			"villager_unique_id":  p.VillagerUniqueID,
+			"entity_unique_id":    p.EntityUniqueID,
+			"display_name":        p.DisplayName,
+			"new_trade_ui":        p.NewTradeUI,
+			"demand_based_prices": p.DemandBasedPrices,
+		}
+	case *packet.LecternUpdate:
+		return map[string]any{
+			"page":       p.Page,
+			"page_count": p.PageCount,
+			"position":   []int32{p.Position.X(), p.Position.Y(), p.Position.Z()},
+			"y":          p.Position.Y(),
 		}
 	default:
 		return nil

@@ -1781,18 +1781,30 @@ pub fn stop_holding_off_hand(server: &mut beichen_state::ServerState, eid: i32, 
 
 /// `PiglinAi.getBarterResponseItems` (`PiglinAi`).
 fn get_barter_response_items(server: &mut beichen_state::ServerState, eid: i32) -> Vec<mc_protocol::item::ItemStack> {
-    // `PiglinAi.barter` rolls `piglin_bartering` through `LootTable.getRandomItems` (`PiglinAi`): the table's named
-    // sequence, else the level random (`LootContext.Builder.create`).
     let loot_level = server.entity_level(eid);
-    let sequence = mc_loot::named_table_random_sequence("minecraft:gameplay/piglin_bartering");
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence("minecraft:gameplay/piglin_bartering");
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(loot_level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(loot_level, sequence.as_deref());
     let info = crate::mobs::mob_entity_info(server, eid);
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         this_entity: info.as_ref(),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::named_table_drops("minecraft:gameplay/piglin_bartering", &ctx, &mut stream.rng());
+    let drops = tables.named_table_drops_with_enchantments(
+        "minecraft:gameplay/piglin_bartering",
+        &ctx,
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(loot_level, stream);
     drops
 }

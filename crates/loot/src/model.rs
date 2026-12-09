@@ -194,10 +194,17 @@ pub enum LootCondition {
     IntValueCheck { value: NumberProvider, range: RangePredicate },
     /// `minecraft:float_value_check`: the float `value` against `range`.
     FloatValueCheck { value: NumberProvider, range: RangePredicate },
-    /// A condition the loot context here can never satisfy (`entity_scores`,
-    /// `weather_check`, `time_check`: they read the scoreboard / level clock,
-    /// neither of which block and entity drops carry). Vanilla answers false in
-    /// that situation too.
+    /// `minecraft:reference` or bare 26.x holder-id reference into the
+    /// `minecraft:predicate` registry (resolved at eval time so datapack
+    /// predicates and vanilla overrides work without reparsing vanilla tables).
+    Reference(String),
+    /// `minecraft:weather_check`: optional raining/thundering checks against the level.
+    WeatherCheck { raining: Option<bool>, thundering: Option<bool> },
+    /// `minecraft:time_check`: level day time (optionally modulo `period`) in `value`.
+    TimeCheck { value: RangePredicate, period: Option<i64> },
+    /// `minecraft:entity_scores`: every `(objective, range)` matches `entity`'s score.
+    EntityScores { entity: EntityTarget, scores: Vec<(String, RangePredicate)> },
+    /// Always-false placeholder condition.
     Never,
     /// `minecraft:killed_by_player` (LootItemKilledByPlayerCondition) —
     /// `context.hasParameter(LAST_DAMAGE_PLAYER)`.
@@ -1265,12 +1272,11 @@ fn parse_range_predicate(v: &Value) -> P<RangePredicate> {
 /// `LootItemCondition.DIRECT_CODEC` — dispatch on `condition`.
 /// `LootItemCondition.CODEC`.
 pub fn parse_condition(v: &Value) -> P<LootCondition> {
-    // 26.3 `LootItemCondition.CODEC` is a registry holder codec: a bare id
-    // ("minecraft:tool/can_silk_touch") names an entry of the `minecraft:predicate`
-    // registry, otherwise the object dispatches on `type`
-    // (`BuiltInRegistries.LOOT_CONDITION_TYPE`).
+    // 26.3+ `LootItemCondition.CODEC` is a registry holder codec: a bare id
+    // ("minecraft:tool/can_silk_touch" or a datapack predicate "mypack:foo")
+    // references the `minecraft:predicate` registry at evaluation time.
     if let Some(id) = v.as_str() {
-        return predicate_ref(id);
+        return Ok(LootCondition::Reference(ns(id)));
     }
     let c = cond_type(v)?;
     match c {
@@ -1323,17 +1329,37 @@ pub fn parse_condition(v: &Value) -> P<LootCondition> {
             value: parse_number_provider(req(v, "value")?)?,
             range: parse_range_predicate(req(v, "test")?)?,
         }),
+        "minecraft:value_check" | "value_check" => Ok(LootCondition::IntValueCheck {
+            value: parse_number_provider(req(v, "value")?)?,
+            range: parse_range_predicate(
+                v.get("range").or_else(|| v.get("test")).ok_or_else(|| ParseError("value_check missing `range`".into()))?,
+            )?,
+        }),
         "minecraft:float_value_check" | "float_value_check" => Ok(LootCondition::FloatValueCheck {
             value: parse_number_provider(req(v, "value")?)?,
             range: parse_range_predicate(req(v, "test")?)?,
         }),
-        // `EntityHasScoreCondition` needs a scoreboard, which the block/entity
-        // loot paths do not have; vanilla evaluates it false without one.
-        "minecraft:entity_scores" | "entity_scores" => Ok(LootCondition::Never),
-        // `WeatherCheck`/`TimeCheck` need
-        // the level clock, which the loot context does not carry here.
-        "minecraft:weather_check" | "weather_check" | "minecraft:time_check" | "time_check" => {
-            Ok(LootCondition::Never)
+        "minecraft:reference" | "reference" => {
+            Ok(LootCondition::Reference(ns(req_str(v, "name")?)))
+        }
+        "minecraft:weather_check" | "weather_check" => Ok(LootCondition::WeatherCheck {
+            raining: v.get("raining").and_then(Value::as_bool),
+            thundering: v.get("thundering").and_then(Value::as_bool),
+        }),
+        "minecraft:time_check" | "time_check" => Ok(LootCondition::TimeCheck {
+            value: parse_range_predicate(req(v, "value")?)?,
+            period: v.get("period").and_then(Value::as_i64),
+        }),
+        "minecraft:entity_scores" | "entity_scores" => {
+            let entity = parse_entity_target(req_str(v, "entity")?)?;
+            let map = req(v, "scores")?
+                .as_object()
+                .ok_or_else(|| ParseError("entity_scores `scores` not an object".into()))?;
+            let mut scores = Vec::with_capacity(map.len());
+            for (obj, range_val) in map {
+                scores.push((obj.clone(), parse_range_predicate(range_val)?));
+            }
+            Ok(LootCondition::EntityScores { entity, scores })
         }
         "minecraft:inverted" | "inverted" => Ok(LootCondition::Inverted(Box::new(
             parse_condition(req(v, "term")?)?,
@@ -1359,16 +1385,7 @@ pub fn parse_condition(v: &Value) -> P<LootCondition> {
             Ok(LootCondition::DamageSourceProperties { predicate })
         }
         "minecraft:entity_properties" | "entity_properties" => {
-            // EntityTarget: this/attacker/direct_attacker/attacking_player/target_entity/interacting_entity
-            let target = match req_str(v, "entity")? {
-                "this" => EntityTarget::This,
-                "attacker" => EntityTarget::Attacker,
-                "direct_attacker" => EntityTarget::DirectAttacker,
-                "attacking_player" => EntityTarget::AttackingPlayer,
-                "target_entity" => EntityTarget::TargetEntity,
-                "interacting_entity" => EntityTarget::InteractingEntity,
-                other => return err(format!("unsupported entity target `{other}`")),
-            };
+            let target = parse_entity_target(req_str(v, "entity")?)?;
             let predicate = match v.get("predicate") {
                 None | Some(Value::Null) => None,
                 Some(p) => Some(parse_entity_predicate(p)?),
@@ -1396,58 +1413,70 @@ pub fn parse_condition(v: &Value) -> P<LootCondition> {
     }
 }
 
-/// `minecraft:predicate` registry entries (`data/minecraft/predicate/**`),
-/// keyed by full resource name.
-pub(crate) fn predicate_json(id: &str) -> Option<serde_json::Value> {
-    static MAP: std::sync::LazyLock<std::collections::HashMap<&'static str, serde_json::Value>> =
-        std::sync::LazyLock::new(|| {
-            crate::tables_data::assets()
-                .predicates
-                .iter()
-                .filter_map(|(name, json)| serde_json::from_str(json).ok().map(|v| (*name, v)))
-                .collect()
-        });
-    MAP.get(id).cloned()
+fn parse_entity_target(raw: &str) -> P<EntityTarget> {
+    match raw {
+        "this" => Ok(EntityTarget::This),
+        "attacker" => Ok(EntityTarget::Attacker),
+        "direct_attacker" => Ok(EntityTarget::DirectAttacker),
+        "attacking_player" => Ok(EntityTarget::AttackingPlayer),
+        "target_entity" => Ok(EntityTarget::TargetEntity),
+        "interacting_entity" => Ok(EntityTarget::InteractingEntity),
+        other => err(format!("unsupported entity target `{other}`")),
+    }
 }
 
 thread_local! {
-    /// Ids currently being resolved, so a self-referential predicate errors instead of
-    /// recursing forever.
-    static RESOLVING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Datapack-supplied `context_int_provider` / `context_float_provider`
+    /// overrides active during `parse_table_with_providers`.
+    static EXTRA_PROVIDERS: std::cell::RefCell<Option<rustc_hash::FxHashMap<String, Value>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Cycle guard while recursively resolving referenced number providers.
+    static RESOLVING_PROVIDERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A `minecraft:predicate` reference: `LootItemCondition.CODEC` is
-/// `RegistryCodecs.holder(Registries.PREDICATE, DIRECT_CODEC)`, i.e. a plain id
-/// The referenced
-/// entry is parsed in place, which is what vanilla's holder lookup yields.
-pub(crate) fn predicate_ref(id: &str) -> P<LootCondition> {
-    let full = ns(id);
-    let json = predicate_json(&full)
-        .ok_or_else(|| ParseError(format!("unknown loot predicate reference `{full}`")))?;
-    let depth = RESOLVING.with(|r| {
-        let mut stack = r.borrow_mut();
-        if stack.iter().any(|s| *s == full) {
-            return Err(ParseError(format!("recursive loot predicate reference `{full}`")));
+/// Parse a loot table with additional pack-defined `context_int_provider` /
+/// `context_float_provider` documents overlaid over vanilla's embedded providers.
+pub fn parse_table_with_providers(
+    v: &Value,
+    extra_providers: &rustc_hash::FxHashMap<String, Value>,
+) -> P<LootTable> {
+    if extra_providers.is_empty() {
+        return parse_table(v);
+    }
+    struct Guard(Option<rustc_hash::FxHashMap<String, Value>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EXTRA_PROVIDERS.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
         }
-        stack.push(full.clone());
-        Ok(stack.len())
-    });
-    let depth = depth?;
-    let out = parse_condition(&json);
-    RESOLVING.with(|r| {
-        let mut stack = r.borrow_mut();
-        stack.truncate(depth - 1);
-    });
-    out
+    }
+    let prev = EXTRA_PROVIDERS.with(|cell| cell.borrow_mut().replace(extra_providers.clone()));
+    let _guard = Guard(prev);
+    parse_table(v)
 }
 
 /// A `minecraft:context_int_provider`/`context_float_provider` reference: the entry is parsed
-/// in place, exactly what vanilla's holder lookup yields.
+/// in place, consulting pack-overlaid providers first and falling back to vanilla's embedded set.
 fn provider_ref(id: &str) -> P<NumberProvider> {
     let full = ns(id);
-    let json = provider_json(&full)
+    let json = EXTRA_PROVIDERS
+        .with(|cell| cell.borrow().as_ref().and_then(|m| m.get(&full).cloned()))
+        .or_else(|| provider_json(&full))
         .ok_or_else(|| ParseError(format!("unknown number provider reference `{full}`")))?;
-    parse_number_provider(&json)
+    let depth = RESOLVING_PROVIDERS.with(|r| {
+        let mut stack = r.borrow_mut();
+        if stack.iter().any(|s| *s == full) {
+            return Err(ParseError(format!("recursive number provider reference `{full}`")));
+        }
+        stack.push(full.clone());
+        Ok(stack.len())
+    })?;
+    let out = parse_number_provider(&json);
+    RESOLVING_PROVIDERS.with(|r| {
+        r.borrow_mut().truncate(depth - 1);
+    });
+    out
 }
 
 /// The embedded `context_int_provider`/`context_float_provider` registries, keyed by full
@@ -1490,14 +1519,13 @@ pub fn context_provider_ids(float: bool) -> Vec<&'static str> {
     table.iter().map(|(name, _)| *name).collect()
 }
 
-/// A `minecraft:item_modifier` reference (`LootItemFunctions.CODEC` is a
-/// `Registries.ITEM_MODIFIER` holder codec). 26.3 ships no `item_modifier` entries, so
-/// this is only reachable from a datapack.
+/// A `minecraft:item_modifier` reference (`LootItemFunctions.CODEC` holder id):
+/// resolved at evaluation time via `LootContext.item_modifiers`.
 pub(crate) fn modifier_ref(id: &str) -> P<LootFunction> {
-    err(format!(
-        "loot item-modifier reference `{}` is not embedded (26.3 ships none)",
-        ns(id)
-    ))
+    Ok(LootFunction::Reference {
+        conditions: Vec::new(),
+        name: ns(id),
+    })
 }
 
 /// The dispatch key of a 26.3 condition/function/entry: `type` (26.3) or the

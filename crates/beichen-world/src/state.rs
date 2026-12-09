@@ -1859,6 +1859,20 @@ impl World {
         stored
     }
 
+    /// Queued chunk saves (`Save` / `SaveOwned`) not yet written by storage workers.
+    pub fn pending_chunk_saves(&self) -> usize {
+        self.io.pending_saves()
+    }
+
+    /// Upper-bound count of chunks currently pinned against eviction by force-loads,
+    /// join spawn holds, or dragon tickets (O(1) lookup for pregen backpressure).
+    pub fn pinned_chunks_approx(&self) -> usize {
+        self.force_loaded.len()
+            + self.force_loaded_mode.len()
+            + self.spawn_hold.len()
+            + self.dragon_ticket.len()
+    }
+
     /// Queue the save of resident chunk `pos`, clean or not, and mark it clean (`queue_save`). Pregeneration uses
     /// this to write every chunk it generated: a chunk that was never modified after generation is not dirty, so
     /// the unload sweep would not write it. Returns `false` when the chunk is not resident.
@@ -1870,59 +1884,102 @@ impl World {
     }
 
     /// `ServerLevel.getBiome(pos)` (`LocationPredicate` reads it):
-    /// the `minecraft:worldgen/biome` synced id from the loaded chunk's biome
-    /// palette (4×4×4 cells). `None` = no chunk at the position, vanilla's
-    /// `!level.isLoaded(pos)` answer for the location predicates.
+    /// the `minecraft:worldgen/biome` synced id from the loaded chunk's 16×16×16
+    /// biome palette (MC 26.4 block-resolution biomes). `None` when the chunk is
+    /// unloaded or `pos.y` is outside the level's vertical bounds.
     pub fn biome_at(&self, pos: BlockPos) -> Option<u16> {
         let loaded = self.chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4))?;
         let chunk = &loaded.chunk;
-        let section = chunk.sections.get(chunk.section_index(pos.y)?)?.as_ref()?;
+        let idx = chunk.section_index(pos.y)?;
+        let Some(section) = chunk.sections.get(idx)?.as_ref() else {
+            return Some(mc_world::biome_plains());
+        };
         Some(section.biomes.get(
-            ((pos.x & 15) >> 2) as usize,
-            ((pos.y & 15) >> 2) as usize,
-            ((pos.z & 15) >> 2) as usize,
+            (pos.x & 15) as usize,
+            (pos.y & 15) as usize,
+            (pos.z & 15) as usize,
         ))
     }
 
-    /// `ChunkAccess.fillBiomesFromNoise`'s cell write
-    /// (`ChunkAccess:fillBiomesFromNoise` → `LevelChunkSection.
-    /// setBiome(quartX, quartY, quartZ, biome)`): one 4×4×4 cell of the
-    /// position's section. `false` when the chunk/section/position is outside
-    /// the loaded level.
+    /// Set the biome at one block position inside a loaded chunk (MC 26.4
+    /// block-accurate 16×16×16 biome storage). Returns `false` when the chunk or
+    /// Y coordinate is outside the loaded level.
     pub fn set_biome(&mut self, pos: BlockPos, biome: u16) -> bool {
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
         let Some(lc) = self.chunks.get_mut(&cp) else { return false };
         let chunk = &mut lc.chunk;
         let Some(idx) = chunk.section_index(pos.y) else { return false };
-        let (qx, qy, qz) = (
-            ((pos.x & 15) >> 2) as usize,
-            ((pos.y & 15) >> 2) as usize,
-            ((pos.z & 15) >> 2) as usize,
+        let (bx, by, bz) = (
+            (pos.x & 15) as usize,
+            (pos.y & 15) as usize,
+            (pos.z & 15) as usize,
         );
         if chunk
             .section(idx)
-            .is_some_and(|s| s.biomes.get(qx, qy, qz) == biome)
+            .is_some_and(|s| s.biomes.get(bx, by, bz) == biome)
         {
             return true;
         }
         let section = chunk.ensure_section_mut(idx);
-        section.biomes.set(qx, qy, qz, biome);
+        section.biomes.set(bx, by, bz, biome);
         // `chunk.markUnsaved()` (`FillBiomeCommand`).
         chunk.set_dirty(true);
         chunk.invalidate_cache();
         true
     }
 
+    /// Set an entire 4×4×4 quart biome cell (`qx, qy, qz` in quart coordinates,
+    /// covering block coordinates `(qx<<2..+4, qy<<2..+4, qz<<2..+4)`). Preserves
+    /// quart-granular callers such as the frozen WIT `set_biomes` host API.
+    pub fn set_biome_quart(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) -> bool {
+        let cp = ChunkPos::new(qx >> 2, qz >> 2);
+        let Some(lc) = self.chunks.get_mut(&cp) else { return false };
+        let chunk = &mut lc.chunk;
+        let Some(idx) = chunk.section_index(qy << 2) else { return false };
+        let x0 = ((qx & 3) * 4) as usize;
+        let y0 = ((qy & 3) * 4) as usize;
+        let z0 = ((qz & 3) * 4) as usize;
+        if let Some(sec) = chunk.section(idx) {
+            if sec.biomes.single_value() == Some(biome) {
+                return true;
+            }
+        }
+        let section = chunk.ensure_section_mut(idx);
+        let mut changed = false;
+        for dy in 0..4usize {
+            for dz in 0..4usize {
+                for dx in 0..4usize {
+                    if section.biomes.get(x0 + dx, y0 + dy, z0 + dz) != biome {
+                        section.biomes.set(x0 + dx, y0 + dy, z0 + dz, biome);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            chunk.set_dirty(true);
+            chunk.invalidate_cache();
+        }
+        true
+    }
+
     /// The biome container payload of one chunk for
     /// `ClientboundChunksBiomesPacket` (`ClientboundChunksBiomesPacket.
     /// ChunkBiomeData.extractChunkData`): every section's biome palette in
-    /// order, already network-encoded.
+    /// order, already network-encoded. Absent sections serialize as single-value
+    /// plains so the client always receives one container per dimension section.
     pub fn biome_payload(&self, pos: ChunkPos) -> Option<Vec<u8>> {
         let lc = self.chunks.get(&pos)?;
+        let empty = mc_world::PalettedContainer::new(
+            mc_world::ContainerKind::Biomes,
+            mc_world::biome_plains(),
+        );
         let mut out = Vec::new();
         for section in lc.chunk.sections.iter() {
-            let Some(section) = section else { continue };
-            section.biomes.write_network(&mut out, |v| v as i32);
+            match section {
+                Some(section) => section.biomes.write_network(&mut out, |v| v as i32),
+                None => empty.write_network(&mut out, |v| v as i32),
+            }
         }
         Some(out)
     }
@@ -4137,14 +4194,20 @@ impl World {
     /// 200-tick unload grace. Otherwise `tick_fast` (countdown only) is
     /// equivalent and skips the caller's viewed-set build.
     pub fn wants_housekeeping(&self) -> bool {
+        self.wants_housekeeping_with_grace(200)
+    }
+
+    /// [`Self::wants_housekeeping`] with a custom unviewed unload grace threshold.
+    pub fn wants_housekeeping_with_grace(&self, unload_grace_ticks: u32) -> bool {
         if self.autosave_ticks <= 1 {
             return true;
         }
+        let trigger = unload_grace_ticks.saturating_sub(1);
         // Pinned (`force_loaded`) chunks never unload — they must not pin
         // the server to the full pass once aged (Meetups pins round cells).
         // The same applies while a spawn prepare holds its area.
         self.chunks.iter().any(|(pos, lc)| {
-            lc.unviewed_ticks >= 199
+            lc.unviewed_ticks >= trigger
                 && !self.force_loaded_mode.contains(pos)
                 && !self.force_loaded.contains(pos)
                 && !self.spawn_hold.contains(pos)
@@ -4195,6 +4258,28 @@ impl World {
     /// (`PersistentEntitySectionManager.processChunkUnload` → store, then
     /// drop the entities) and forget the entity IO state.
     pub fn tick(&mut self, viewed: &FxHashSet<ChunkPos>, ticks: &WorldTicks) -> Vec<UnloadedChunk> {
+        self.tick_with_unload_limits(
+            viewed,
+            ticks,
+            UNLOAD_DIRTY_CHUNKS_PER_TICK,
+            UNLOAD_CLEAN_CHUNKS_PER_TICK,
+            200,
+        )
+    }
+
+    /// [`Self::tick`] with explicit per-tick unload budgets (`dirty_limit`, `clean_limit`)
+    /// and unviewed grace threshold (`unload_grace_ticks`, normally 200 = 10 s).
+    /// Empty-server `/pregen` fast mode installs up to 256 chunks/tick; passing matching
+    /// unload budgets and a shorter halo grace here prevents pregen chunks from piling up
+    /// behind the live-player cap or stalling on 10 s halo retention.
+    pub fn tick_with_unload_limits(
+        &mut self,
+        viewed: &FxHashSet<ChunkPos>,
+        ticks: &WorldTicks,
+        dirty_limit: usize,
+        clean_limit: usize,
+        unload_grace_ticks: u32,
+    ) -> Vec<UnloadedChunk> {
         self.autosave_ticks = self.autosave_ticks.saturating_sub(1);
         if self.autosave_ticks == 0 {
             self.autosave_ticks = autosave_period();
@@ -4243,7 +4328,7 @@ impl World {
                 lc.unviewed_ticks = 0;
             } else {
                 lc.unviewed_ticks += 1;
-                if lc.unviewed_ticks > 200 {
+                if lc.unviewed_ticks > unload_grace_ticks {
                     unload.push(*pos);
                 }
             }
@@ -4253,8 +4338,8 @@ impl World {
         // count: a whole arena (hundreds of chunks aged in lockstep) evicting in
         // one tick put its `chunk_to_nbt` saves on a single 60-140 ms tick. The
         // rest keep `unviewed_ticks > 200` and go on the following ticks.
-        let mut dirty_left = UNLOAD_DIRTY_CHUNKS_PER_TICK;
-        let mut clean_left = UNLOAD_CLEAN_CHUNKS_PER_TICK;
+        let mut dirty_left = dirty_limit;
+        let mut clean_left = clean_limit;
         unload.retain(|pos| {
             let dirty = self.chunks.get(pos).is_some_and(|lc| lc.chunk.is_dirty());
             let left = if dirty { &mut dirty_left } else { &mut clean_left };
@@ -6967,6 +7052,25 @@ mod spike_budgets {
         );
         assert!(w.chunks.is_empty());
         assert!(w.tick(&viewed, &no_ticks()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unload_sweep_with_custom_limits_drains_fast_pregen_dirty_chunks() {
+        let (mut w, dir) = open("fast_pregen_unload");
+        let total = 48usize;
+        for x in 0..total as i32 {
+            let pos = ChunkPos::new(x, 0);
+            let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+            chunk.set_dirty(true);
+            w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 201, status: ChunkStatus::Full, in_halo: false });
+        }
+        let viewed = FxHashSet::default();
+        let dropped = w.tick_with_unload_limits(&viewed, &no_ticks(), 256, 256, 40);
+        assert_eq!(dropped.len(), total, "fast pregen unload must not throttle at 4 dirty/tick");
+        assert!(w.chunks.is_empty());
+        let _ = w.io.flush_and_wait();
+        assert_eq!(w.pending_chunk_saves(), 0, "pending save counter must return to 0 after flush");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

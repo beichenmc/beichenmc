@@ -29,11 +29,11 @@ pub mod velocity;
 
 pub use bedrock::{
     BedrockAuthInputEvent, BedrockBlockAction, BedrockBlockActionKind, BedrockContainerCloseSpec,
-    BedrockContainerId, BedrockContainerOpenSpec, BedrockEnchantOptionData,
-    BedrockHotbarDropEvent, BedrockInputFlags, BedrockItemUseAction, BedrockOutboundEvent,
-    BedrockSessionMeta, BedrockSignUpdateEvent, BedrockStackAction, BedrockStackRequest,
-    BedrockStackResponse, BedrockStackResponseContainer, BedrockStackResponseSlot,
-    BedrockStackResponseStatus, BedrockStackSlotInfo, ClientProtocol,
+    BedrockContainerId, BedrockContainerOpenSpec, BedrockEmoteEvent, BedrockEnchantOptionData,
+    BedrockHotbarDropEvent, BedrockInputFlags, BedrockItemUseAction, BedrockLecternUpdateEvent,
+    BedrockOutboundEvent, BedrockSessionMeta, BedrockSignUpdateEvent, BedrockStackAction,
+    BedrockStackRequest, BedrockStackResponse, BedrockStackResponseContainer,
+    BedrockStackResponseSlot, BedrockStackResponseStatus, BedrockStackSlotInfo, ClientProtocol,
 };
 pub use beichen_online_auth::install_default_crypto_provider;
 pub use tcp_info::{
@@ -318,6 +318,16 @@ pub enum NetEvent {
     /// Native Bedrock vehicle dismount (`Interact` action `3` `LeaveVehicle`).
     BedrockLeaveVehicle {
         conn: ConnId,
+    },
+    /// Native Bedrock `Emote` (`0x8A`) — touch/gamepad offhand swap trigger.
+    BedrockEmote {
+        conn: ConnId,
+        event: BedrockEmoteEvent,
+    },
+    /// Native Bedrock `LecternUpdate` (`0x7D`) — lectern page turn / take-book.
+    BedrockLecternUpdate {
+        conn: ConnId,
+        event: BedrockLecternUpdateEvent,
     },
 }
 

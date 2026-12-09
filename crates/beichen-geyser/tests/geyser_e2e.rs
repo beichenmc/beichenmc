@@ -501,6 +501,7 @@ async fn full_raknet_bedrock_and_nethernet_signaling_e2e() {
             mode: "builtin".to_string(),
             advertise_addresses: vec!["127.0.0.1".to_string()],
             http_bind: Some("127.0.0.1:0".to_string()),
+            ..SignalingConfig::default()
         },
         java_backend: java_addr.to_string(),
         forwarding_mode: JavaForwardingMode::Modern,
@@ -861,6 +862,7 @@ async fn full_nethernet_webrtc_to_java_26_3_e2e() {
             mode: "builtin".to_string(),
             advertise_addresses: vec!["127.0.0.1".to_string()],
             http_bind: Some("127.0.0.1:0".to_string()),
+            ..SignalingConfig::default()
         },
         java_backend: java_addr.to_string(),
         forwarding_mode: JavaForwardingMode::None,

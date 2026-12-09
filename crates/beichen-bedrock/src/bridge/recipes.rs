@@ -415,7 +415,8 @@ fn resolve_java_output_stack(
     count: u16,
 ) -> Option<BedrockItemStack> {
     let entry = maps.java_item_entry(i32::from(java_item.0))?;
-    if entry.network_id == 0 {
+    let (reg_nid, _) = maps.bedrock_item_by_name(&entry.name)?;
+    if entry.network_id == 0 || reg_nid != entry.network_id {
         return None;
     }
     let metadata = bedrock_item_color_meta(java_item.name()).unwrap_or(0);
@@ -622,7 +623,11 @@ fn project_concrete_items(
         let Some(entry) = maps.java_item_entry(i32::from(item.0)) else {
             continue;
         };
-        if entry.network_id == 0 {
+        if entry.network_id == 0
+            || maps
+                .bedrock_item_by_name(&entry.name)
+                .is_none_or(|(reg_nid, _)| reg_nid != entry.network_id)
+        {
             continue;
         }
         let meta = bedrock_item_color_meta(item.name())
@@ -2055,5 +2060,86 @@ mod tests {
         assert_eq!(rd.read_var_u32().unwrap(), 0); // MaterialReducers
         assert!(rd.read_bool().unwrap()); // ClearRecipes
         assert_eq!(rd.remaining(), 0, "expected exact EOF after CraftingData");
+    }
+
+    #[test]
+    fn vanilla_recipes_have_no_unregistered_ingredients_or_outputs() {
+        let maps = BedrockMappings::global();
+        let book = build_vanilla_recipe_book(maps);
+        let reg_names: FxHashSet<&str> = maps
+            .item_registry
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        let check_ing = |rid: &str, ing: &RecipeIngredient| {
+            if let RecipeIngredientKind::Item { item_name, .. } = &ing.kind {
+                assert!(
+                    maps.bedrock_item_by_name(item_name).is_some(),
+                    "recipe {rid} references unregistered Bedrock item ingredient {item_name}"
+                );
+                if !reg_names.is_empty() {
+                    assert!(
+                        reg_names.contains(item_name.as_str()),
+                        "recipe {rid} references ingredient {item_name} absent from BDS ItemRegistry"
+                    );
+                }
+            }
+        };
+        for r in &book.shaped {
+            assert!(
+                r.inputs
+                    .iter()
+                    .any(|i| !matches!(i.kind, RecipeIngredientKind::Empty)),
+                "shaped recipe {} has no non-empty ingredients",
+                r.recipe_id
+            );
+            for inp in &r.inputs {
+                check_ing(&r.recipe_id, inp);
+            }
+            for out in &r.outputs {
+                assert_ne!(out.network_id, 0, "shaped recipe {} has air output", r.recipe_id);
+                if r.block == "crafting_table" && maps.loaded_from_archive {
+                    assert_ne!(
+                        out.network_id, 1,
+                        "crafting_table shaped recipe {} must not fall back to stone (nid=1)",
+                        r.recipe_id
+                    );
+                }
+            }
+        }
+        for r in book.shapeless.iter().chain(book.user_data_shapeless.iter()) {
+            assert!(
+                !r.inputs.is_empty(),
+                "shapeless recipe {} has empty inputs",
+                r.recipe_id
+            );
+            for inp in &r.inputs {
+                assert!(
+                    !matches!(inp.kind, RecipeIngredientKind::Empty),
+                    "shapeless recipe {} contains empty ingredient",
+                    r.recipe_id
+                );
+                check_ing(&r.recipe_id, inp);
+            }
+            if r.block == "crafting_table" && maps.loaded_from_archive {
+                for out in &r.outputs {
+                    assert_ne!(
+                        out.network_id, 1,
+                        "crafting_table shapeless recipe {} must not fall back to stone (nid=1)",
+                        r.recipe_id
+                    );
+                }
+            }
+        }
+        for r in &book.smithing_transform {
+            check_ing(&r.recipe_id, &r.template);
+            check_ing(&r.recipe_id, &r.base);
+            check_ing(&r.recipe_id, &r.addition);
+        }
+        for r in &book.smithing_trim {
+            check_ing(&r.recipe_id, &r.template);
+            check_ing(&r.recipe_id, &r.base);
+            check_ing(&r.recipe_id, &r.addition);
+        }
     }
 }

@@ -1436,26 +1436,35 @@ fn shear_drops(server: &mut beichen_state::ServerState, eid: i32, color: &u8, to
 /// `LivingEntity.dropFromShearingLootTable`: the loot of `table_name` for the
 /// sheared entity described by `info`.
 pub fn shearing_drops(server: &mut beichen_state::ServerState, eid: i32, table_name: &str, info: &mc_loot::EntityInfo, tool: &ItemStack) -> Vec<ItemStack> {
-    let Ok(tables) = mc_loot::LootTables::vanilla() else { return Vec::new() };
+    let tables = server.core().loot_tables.clone();
     let Some(table) = tables.get(table_name) else { return Vec::new() };
-    // Both registries are cheap clones, taken before the context borrows them.
     let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
     let enchantments = server.core().enchantments.clone();
+    let level = server.entity_level(eid);
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&modifiers),
+        predicates: Some(&predicates),
         this_entity: Some(info),
         origin: feet_pos(server, eid).map(|p| [p.x, p.y, p.z]),
         tool: Some(tool),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let level = server.entity_level(eid);
-    // `LootTable.getRandomItems(params)` (LivingEntity): the table's named sequence, else the level random.
-    // `minecraft:shearing/sheep` is an `alternatives` over nested
-    // `minecraft:shearing/sheep/<color>` table refs — resolve them through
-    // the table set (`eval_table` alone has no registry).
-    let sequence = mc_loot::named_table_random_sequence(table_name);
+    let sequence = tables.named_random_sequence(table_name);
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
-    let drops = mc_loot::eval_table_with_tables_and_enchantments(table, &ctx, Some(tables), &enchantments, &mut stream.rng());
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        table,
+        &ctx,
+        Some(&tables),
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     drops
 }

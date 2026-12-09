@@ -52,6 +52,78 @@ fn read_v264_suggestion(r: &mut &[u8], out_verbatim: Option<&mut Vec<u8>>) -> Wi
     Ok(id)
 }
 
+/// Check whether `reg_name` exists in `dst`'s client-side `HolderLookup.Provider`
+/// (`RegistryAccess.Frozen` = built-in client registries + synced dynamic registries).
+///
+/// In `<= 26.3`, `ResourceArgument`, `ResourceOrTagArgument`, and `ResourceSelectorArgument`
+/// call `registries.lookupOrThrow(registryKey)` when decoding `ClientboundCommandsPacket`,
+/// disconnecting the client with `IllegalStateException: Registry <X> not found` if a
+/// server-only or newer-version registry (e.g. `minecraft:worldgen/structure`,
+/// `minecraft:worldgen/template_pool`, `minecraft:advancement`, `minecraft:recipe`, or
+/// `minecraft:world_clock` on `<= 1.21.11`) is sent.
+///
+/// Minecraft 26.4 merged `resource_key` / `resource_or_tag_key` into `resource` /
+/// `resource_or_tag`, so downgrading to `<= 26.3` must emit `minecraft:resource_key` /
+/// `minecraft:resource_or_tag_key` whenever the target registry is not client-known in `dst`.
+fn is_client_known_registry(maps: &ViaMappings, dst: ProtocolVersion, reg_name: &str) -> bool {
+    let canon = if reg_name.contains(':') {
+        std::borrow::Cow::Borrowed(reg_name)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{reg_name}"))
+    };
+    if maps.synced_registry(dst, &canon).is_some() {
+        return true;
+    }
+    if let Some(kind) = RegistryKind::from_name(&canon) {
+        return match kind {
+            RegistryKind::DataComponentType | RegistryKind::MapDecorationType => {
+                dst >= ProtocolVersion::V1_20_5
+            }
+            RegistryKind::SlotDisplay
+            | RegistryKind::RecipeDisplay
+            | RegistryKind::ConsumeEffectType => dst >= ProtocolVersion::V1_21_2,
+            RegistryKind::Enchantment => dst <= ProtocolVersion::V1_20_5,
+            _ => true,
+        };
+    }
+    match canon.as_ref() {
+        "minecraft:point_of_interest_type"
+        | "minecraft:fluid"
+        | "minecraft:game_event"
+        | "minecraft:villager_type"
+        | "minecraft:villager_profession"
+        | "minecraft:stat_type"
+        | "minecraft:position_source_type" => true,
+        "minecraft:environment_attribute" => dst >= ProtocolVersion::V26_1,
+        _ => false,
+    }
+}
+
+/// Resolve cross-26.4 renamed command argument parser names directly in `dst`.
+fn renamed_parser_in_dst(parser_name: &str, dst_264: bool) -> Option<&'static str> {
+    if dst_264 {
+        match parser_name {
+            "brigadier:bool" => Some("minecraft:bool"),
+            "brigadier:float" => Some("minecraft:float"),
+            "brigadier:double" => Some("minecraft:double"),
+            "brigadier:integer" => Some("minecraft:integer"),
+            "brigadier:long" => Some("minecraft:long"),
+            "minecraft:resource_key" => Some("minecraft:resource"),
+            "minecraft:resource_or_tag_key" => Some("minecraft:resource_or_tag"),
+            _ => None,
+        }
+    } else {
+        match parser_name {
+            "minecraft:bool" => Some("brigadier:bool"),
+            "minecraft:float" => Some("brigadier:float"),
+            "minecraft:double" => Some("brigadier:double"),
+            "minecraft:integer" => Some("brigadier:integer"),
+            "minecraft:long" => Some("brigadier:long"),
+            _ => None,
+        }
+    }
+}
+
 /// Translate `ClientboundCommandsPacket` body (`Vec<CommandNode> | root_index: VarInt`).
 pub fn translate_commands(
     r: &mut &[u8],
@@ -156,14 +228,45 @@ pub fn translate_commands(
                     write_varint(out, brig_string_dst);
                     write_varint(out, 0);
                 }
+            } else if !dst_264
+                && matches!(
+                    parser_name,
+                    "minecraft:resource" | "minecraft:resource_or_tag" | "minecraft:resource_selector"
+                )
+            {
+                let reg_name = read_str(r)?;
+                let target_parser = if is_client_known_registry(maps, dst, &reg_name) {
+                    Some(parser_name)
+                } else {
+                    match parser_name {
+                        "minecraft:resource" => Some("minecraft:resource_key"),
+                        "minecraft:resource_or_tag" => Some("minecraft:resource_or_tag_key"),
+                        // `resource_selector` has no `_key` counterpart in `<= 26.3`; degrade safely.
+                        _ => None,
+                    }
+                };
+                if let Some(dst_pid) = target_parser.and_then(|name| {
+                    maps.registry_id_by_name(RegistryKind::CommandArgumentType, dst, name)
+                }) {
+                    write_varint(out, dst_pid);
+                    write_str(out, &reg_name);
+                } else {
+                    write_varint(out, brig_string_dst);
+                    write_varint(out, 0);
+                }
             } else {
                 // Read source parser properties into `prop_buf`
                 let mut prop_buf = Vec::new();
                 copy_parser_properties(parser_name, src_264, r, &mut prop_buf)?;
 
                 // Check if exact/equivalent parser exists in `dst`
-                let mapped_id =
-                    maps.map_registry(RegistryKind::CommandArgumentType, src, dst, parser_id);
+                let mapped_id = maps
+                    .map_registry(RegistryKind::CommandArgumentType, src, dst, parser_id)
+                    .or_else(|| {
+                        renamed_parser_in_dst(parser_name, dst_264).and_then(|name| {
+                            maps.registry_id_by_name(RegistryKind::CommandArgumentType, dst, name)
+                        })
+                    });
                 let mapped_name = mapped_id
                     .and_then(|id| maps.registry_name(RegistryKind::CommandArgumentType, dst, id))
                     .unwrap_or("");

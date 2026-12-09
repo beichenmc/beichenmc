@@ -1,12 +1,13 @@
-//! Chunk, light, biome, and block packet translators for protocols 763..=777.
+//! Chunk, light, biome, and block packet translators for protocols 763..=778.
 //!
-//! Handles every wire difference across `1.20.1..=26.3`:
+//! Handles every wire difference across `1.20.1..=26.4`:
 //! - Heightmaps: `1.20.1` named NBT <-> `1.20.2..=1.21.4` anonymous NBT <-> `1.21.5+` structured list
 //! - `PalettedContainer`: `1.20.1..=1.21.4` `VarInt long_count` prefix <-> `1.21.5+` omitted count
-//! - Block states (SingleValued, Indirect palette, and Direct 15-bit packed u64s)
-//! - Biomes (SingleValued, Indirect palette, and Direct 6-bit packed u64s) with dynamic ID map
+//! - Block states (SingleValued, Indirect palette, and Direct 15/16-bit packed u64s)
+//! - Biomes: `1.20.1..=26.3` 4×4×4 (64 entries, indirect up to 3 bits) <-> `26.4+` 16×16×16
+//!   (4096 entries, indirect up to 8 bits) with dynamic ID map
 //! - Block entities (`block_entity_type` ID remap + named/nameless NBT framing)
-//! - Light masks: `1.20.1..=26.2` `BitSet` long-array <-> `26.3` `BitSet` byte-array
+//! - Light masks: `1.20.1..=26.2` `BitSet` long-array <-> `26.3+` `BitSet` byte-array
 
 use mc_nbt::{Compound, List, Tag};
 use mc_protocol::{DecodeError, Encode};
@@ -245,14 +246,14 @@ fn translate_chunk_sections(
             dst_has_len,
             |id| maps.map_block_state(src, dst, id),
         )?;
-        // Biomes PalettedContainer (64 entries, indirect max_bits = 3, direct = 6)
-        translate_paletted_container(
+        // Biomes PalettedContainer:
+        // - <=26.3: 4×4×4 (64 entries, indirect max_bits = 3, direct = 6 in <=26.2 / 7 in 26.3)
+        // - 26.4+: 16×16×16 (4096 entries, indirect max_bits = 8, direct = 7+)
+        translate_biome_container(
             &mut r,
             out,
-            64,
-            3,
-            6,
-            6,
+            src,
+            dst,
             src_has_len,
             dst_has_len,
             |id| map_biome(biome_map, id),
@@ -443,6 +444,298 @@ fn translate_paletted_container<F: Fn(i32) -> i32>(
     Ok(())
 }
 
+/// Minimum bit count needed to represent `n` distinct values (`ceil(log2(n))`).
+#[inline]
+fn ceil_log2(n: usize) -> u8 {
+    if n <= 1 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as u8
+    }
+}
+
+#[inline]
+fn biome_direct_bits(ver: ProtocolVersion) -> u8 {
+    if ver >= ProtocolVersion::V26_3 { 7 } else { 6 }
+}
+
+/// Translate one biome `PalettedContainer`, handling MC 26.4's transition from
+/// 4×4×4 (64 entries, indirect up to 3 bits) to 16×16×16 (4096 entries, indirect
+/// up to 8 bits).
+fn translate_biome_container<F: Fn(i32) -> i32>(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    src_has_len: bool,
+    dst_has_len: bool,
+    remap: F,
+) -> WireResult<()> {
+    let src_is_264 = src >= ProtocolVersion::V26_4;
+    let dst_is_264 = dst >= ProtocolVersion::V26_4;
+    let src_direct = biome_direct_bits(src);
+    let dst_direct = biome_direct_bits(dst);
+
+    if src_is_264 == dst_is_264 {
+        let (entries, max_indirect) = if src_is_264 { (4096, 8) } else { (64, 3) };
+        return translate_paletted_container(
+            r,
+            out,
+            entries,
+            max_indirect,
+            src_direct,
+            dst_direct,
+            src_has_len,
+            dst_has_len,
+            remap,
+        );
+    }
+
+    // Cross-grid translation (26.4 4096-entry <-> <=26.3 64-entry).
+    let bpe = read_u8(r)?;
+    if bpe == 0 {
+        // SingleValued fast path: uniform across every cell regardless of 64 vs 4096.
+        out.push(0);
+        let val = read_varint(r)?;
+        write_varint(out, remap(val));
+        if src_has_len {
+            let n = read_count(r, 4096)?;
+            if n > 0 {
+                let byte_len = n
+                    .checked_mul(8)
+                    .ok_or(DecodeError::InvalidLength { len: n as i32, max: 4096 })?;
+                let _ = read_bytes(r, byte_len)?;
+            }
+        }
+        if dst_has_len {
+            write_varint(out, 0);
+        }
+        return Ok(());
+    }
+
+    let (src_entries, src_max_indirect) = if src_is_264 { (4096, 8) } else { (64, 3) };
+    let src_vals = read_remapped_paletted_values(
+        r,
+        bpe,
+        src_entries,
+        src_max_indirect,
+        src_direct,
+        src_has_len,
+        remap,
+    )?;
+
+    if src_is_264 {
+        // 26.4 (16×16×16, 4096) -> <=26.3 (4×4×4, 64): sample each quart origin (qx*4, qy*4, qz*4).
+        let mut quarts = [0i32; 64];
+        for qy in 0..4usize {
+            let y_off = (qy << 2) << 8;
+            for qz in 0..4usize {
+                let yz_off = y_off | ((qz << 2) << 4);
+                for qx in 0..4usize {
+                    quarts[(qy << 4) | (qz << 2) | qx] = src_vals[yz_off | (qx << 2)];
+                }
+            }
+        }
+        write_compact_biome_container(out, &quarts, 3, dst_direct, dst_has_len)
+    } else {
+        // <=26.3 (4×4×4, 64) -> 26.4 (16×16×16, 4096): expand each quart into its 4×4×4 cube.
+        let mut expanded = [0i32; 4096];
+        for qy in 0..4usize {
+            let y_base = qy << 2;
+            for qz in 0..4usize {
+                let z_base = qz << 2;
+                for qx in 0..4usize {
+                    let biome = src_vals[(qy << 4) | (qz << 2) | qx];
+                    let x_base = qx << 2;
+                    for dy in 0..4usize {
+                        let y_off = (y_base + dy) << 8;
+                        for dz in 0..4usize {
+                            let row = y_off | ((z_base + dz) << 4) | x_base;
+                            expanded[row..row + 4].fill(biome);
+                        }
+                    }
+                }
+            }
+        }
+        write_compact_biome_container(out, &expanded, 8, dst_direct, dst_has_len)
+    }
+}
+
+fn read_remapped_paletted_values<F: Fn(i32) -> i32>(
+    r: &mut &[u8],
+    bpe: u8,
+    entries: usize,
+    max_indirect_bits: u8,
+    src_direct_bits: u8,
+    src_has_len: bool,
+    remap: F,
+) -> WireResult<Vec<i32>> {
+    let mut vals = vec![0i32; entries];
+    if bpe <= max_indirect_bits {
+        let per_long = paletted_entries_per_long(bpe)?;
+        let pal_len = read_count(r, 65536)?;
+        let mut palette = Vec::with_capacity(bounded_cap(pal_len, r.len(), 1));
+        for _ in 0..pal_len {
+            palette.push(remap(read_varint(r)?));
+        }
+        let longs_len = if src_has_len {
+            read_count(r, 65536)?
+        } else {
+            entries.div_ceil(per_long)
+        };
+        let byte_len = longs_len
+            .checked_mul(8)
+            .ok_or(DecodeError::InvalidLength { len: longs_len as i32, max: 65536 })?;
+        if byte_len > r.len() {
+            return Err(DecodeError::UnexpectedEof {
+                needed: byte_len,
+                remaining: r.len(),
+            });
+        }
+        let mask = (1u64 << bpe) - 1;
+        let mut out_idx = 0usize;
+        for _ in 0..longs_len {
+            let mut word = read_i64(r)? as u64;
+            let count = (entries - out_idx).min(per_long);
+            for _ in 0..count {
+                let id = (word & mask) as usize;
+                word >>= bpe;
+                vals[out_idx] = palette.get(id).copied().unwrap_or(0);
+                out_idx += 1;
+            }
+        }
+    } else {
+        let src_bits = bpe.max(src_direct_bits);
+        let per_long = paletted_entries_per_long(src_bits)?;
+        let mask: u64 = 1u64
+            .checked_shl(src_bits as u32)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| {
+                DecodeError::Other(format!(
+                    "beichen-via: invalid direct bits_per_entry {src_bits}"
+                ))
+            })?;
+        let longs_len = if src_has_len {
+            read_count(r, 65536)?
+        } else {
+            entries.div_ceil(per_long)
+        };
+        let byte_len = longs_len
+            .checked_mul(8)
+            .ok_or(DecodeError::InvalidLength { len: longs_len as i32, max: 65536 })?;
+        if byte_len > r.len() {
+            return Err(DecodeError::UnexpectedEof {
+                needed: byte_len,
+                remaining: r.len(),
+            });
+        }
+        let mut out_idx = 0usize;
+        for _ in 0..longs_len {
+            let mut word = read_i64(r)? as u64;
+            let count = (entries - out_idx).min(per_long);
+            for _ in 0..count {
+                let id = (word & mask) as i32;
+                word >>= src_bits;
+                vals[out_idx] = remap(id);
+                out_idx += 1;
+            }
+        }
+    }
+    Ok(vals)
+}
+
+fn write_compact_biome_container(
+    out: &mut Vec<u8>,
+    values: &[i32],
+    max_indirect_bits: u8,
+    direct_bits: u8,
+    has_len: bool,
+) -> WireResult<()> {
+    let first = values.first().copied().unwrap_or(0);
+    if values.iter().all(|&v| v == first) {
+        out.push(0);
+        write_varint(out, first);
+        if has_len {
+            write_varint(out, 0);
+        }
+        return Ok(());
+    }
+
+    let max_indirect_entries = 1usize << max_indirect_bits;
+    let mut palette: Vec<i32> = Vec::with_capacity(max_indirect_entries.min(16));
+    let mut indices: Vec<u32> = Vec::with_capacity(values.len());
+    let mut overflowed = false;
+    let mut last_val = i32::MIN;
+    let mut last_idx = 0u32;
+
+    for &v in values {
+        if v == last_val {
+            indices.push(last_idx);
+            continue;
+        }
+        if let Some(pos) = palette.iter().position(|&p| p == v) {
+            last_val = v;
+            last_idx = pos as u32;
+            indices.push(last_idx);
+        } else if palette.len() < max_indirect_entries {
+            last_val = v;
+            last_idx = palette.len() as u32;
+            palette.push(v);
+            indices.push(last_idx);
+        } else {
+            overflowed = true;
+            break;
+        }
+    }
+
+    if !overflowed {
+        let bpe = ceil_log2(palette.len()).max(1);
+        out.push(bpe);
+        write_varint(out, palette.len() as i32);
+        for &entry in &palette {
+            write_varint(out, entry);
+        }
+        write_packed_u32_longs(out, &indices, bpe, has_len)
+    } else {
+        let max_id = values.iter().copied().max().unwrap_or(0).max(0) as usize;
+        let bpe = ceil_log2(max_id + 1)
+            .max(direct_bits)
+            .max(max_indirect_bits + 1);
+        out.push(bpe);
+        let raw_ids: Vec<u32> = values.iter().map(|&v| v.max(0) as u32).collect();
+        write_packed_u32_longs(out, &raw_ids, bpe, has_len)
+    }
+}
+
+fn write_packed_u32_longs(
+    out: &mut Vec<u8>,
+    values: &[u32],
+    bpe: u8,
+    has_len: bool,
+) -> WireResult<()> {
+    let per_long = paletted_entries_per_long(bpe)?;
+    let mask = (1u64 << bpe) - 1;
+    let longs_len = values.len().div_ceil(per_long);
+    if has_len {
+        write_varint(out, longs_len as i32);
+    }
+    let mut word = 0u64;
+    let mut slot = 0usize;
+    for &v in values {
+        word |= ((v as u64) & mask) << (slot * bpe as usize);
+        slot += 1;
+        if slot == per_long {
+            (word as i64).encode(out);
+            word = 0;
+            slot = 0;
+        }
+    }
+    if slot > 0 {
+        (word as i64).encode(out);
+    }
+    Ok(())
+}
+
 /// Translate `ClientboundChunksBiomesPacket`.
 pub fn translate_chunks_biomes(
     r: &mut &[u8],
@@ -461,13 +754,11 @@ pub fn translate_chunks_biomes(
         let mut cur = raw;
         let mut buf = Vec::with_capacity(raw.len() + 32);
         while !cur.is_empty() {
-            translate_paletted_container(
+            translate_biome_container(
                 &mut cur,
                 &mut buf,
-                64,
-                3,
-                6,
-                6,
+                src,
+                dst,
                 src_has_len,
                 dst_has_len,
                 |id| map_biome(biome_map, id),

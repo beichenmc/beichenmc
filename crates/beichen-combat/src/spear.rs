@@ -48,6 +48,13 @@ fn distance_sqr(a: Vec3, b: Vec3) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
+/// Clamp spear durability wear per landed living-entity hit so custom or malformed
+/// `weapon.item_damage_per_attack` values never underflow or heal durability (`>= 1`).
+#[inline]
+pub fn clamp_spear_wear(item_damage_per_attack: i32) -> i32 {
+    item_damage_per_attack.max(1)
+}
+
 /// `Entity.calculateViewVector(xRot, yRot)` (`Entity`).
 pub fn view_vector(x_rot: f32, y_rot: f32) -> Vec3 {
     mc_rules::projectile::calculate_view_vector(x_rot, y_rot)
@@ -576,13 +583,16 @@ fn stab_attack(
     // the `weapon` component's `item_damage_per_attack`, worn on the used slot
     // only for a LivingEntity and only from the player path
     // (`Player`; `LivingEntity.stabAttack` has no postHurtEnemy).
-    if att.is_player && target_is_living
-        && let Some(w) = att
+    if att.is_player && target_is_living {
+        let wear = att
             .stack_components
             .get("minecraft:weapon")
             .and_then(mc_rules::damage::parse_weapon)
-    {
-        server.hurt_hand(att.id, hand, w.item_damage_per_attack);
+            .map(|w| clamp_spear_wear(w.item_damage_per_attack))
+            .or_else(|| att.using_this_hand.then_some(1));
+        if let Some(wear) = wear {
+            server.hurt_hand(att.id, hand, wear);
+        }
     }
     true
 }
@@ -851,6 +861,9 @@ fn charge(server: &mut ServerState, att: SpearAttacker, hand: u8, ticks_remainin
     if affected {
         // `level().broadcastEntityEvent(livingEntity, (byte)2)`.
         server.broadcast_entity_event(att.id, 2);
+        if let Some(name) = &kinetic.hit_sound {
+            server.broadcast_sound(att.level, name, att.pos, SoundSource::Players, 1.0, 1.0);
+        }
         // `CriteriaTriggers.SPEAR_MOBS_TRIGGER` for a player.
         if att.is_player {
             let stabbed = living_stabbed_count(server, att.id);
@@ -947,5 +960,19 @@ fn target_known_speed(server: &ServerState, eid: i32) -> [f64; 3] {
     match server.entity_of(eid) {
         Some(e) => [e.last_known_speed.x, e.last_known_speed.y, e.last_known_speed.z],
         None => [0.0; 3],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spear_wear_clamps_to_at_least_one_and_never_underflows() {
+        assert_eq!(clamp_spear_wear(i32::MIN), 1);
+        assert_eq!(clamp_spear_wear(-5), 1);
+        assert_eq!(clamp_spear_wear(0), 1);
+        assert_eq!(clamp_spear_wear(1), 1);
+        assert_eq!(clamp_spear_wear(4), 4);
     }
 }

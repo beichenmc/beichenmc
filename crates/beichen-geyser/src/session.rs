@@ -23,7 +23,10 @@ use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::auth::{parse_login_identity, BedrockIdentity};
+use crate::auth::{
+    parse_login_identity, verify_transport_identity_binding, AccountLinkStore, BedrockIdentity,
+    SqliteAccountLinkStore,
+};
 use crate::config::{GeyserConfig, JavaForwardingMode};
 use crate::crypto::{server_initiate_handshake, BedrockCipher};
 use crate::proto::batch::{decode_batch_with_cipher, encode_batch_with_cipher, RawBedrockPacket};
@@ -316,7 +319,27 @@ pub async fn run_bedrock_session(
                     {
                         codec = negotiated;
                     }
-                    let id = parse_login_identity(&login_data, &cfg)?;
+                    let mut id = parse_login_identity(&login_data, &cfg)?;
+                    if let Some(ref transport_id) = conn.transport_identity
+                        && let Err(err) = verify_transport_identity_binding(&id, transport_id)
+                    {
+                        let _ = send_bedrock(
+                            &conn.tx,
+                            &[codec.encode_disconnect("Transport identity mismatch")],
+                            compression_enabled,
+                            &cfg,
+                            cipher.as_mut(),
+                        );
+                        bail!("Bedrock transport-to-login identity mismatch: {err}");
+                    }
+                    if let Some(ref db_path) = cfg.signaling.account_link_db
+                        && !id.xuid.is_empty()
+                        && let Ok(store) = SqliteAccountLinkStore::open(db_path)
+                        && let Ok(Some(linked)) = store.lookup_by_xuid(&id.xuid)
+                    {
+                        id.java_uuid = linked.java_uuid;
+                        id.java_username = linked.java_username;
+                    }
                     tracing::info!(
                         peer = %conn.peer,
                         transport = conn.transport_name,

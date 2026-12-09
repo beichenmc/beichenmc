@@ -198,10 +198,13 @@ pub struct CombatUpcalls {
     pub raids_raid_omen_expired: fn(&mut ServerState, i32),
     pub handle_shoulder_entities: fn(&mut ServerState, i32),
 
-    // Anticheat / replay
+    // Anticheat / replay / bedrock hooks
     pub ac_on_player_velocity: fn(&mut ServerState, i32, Vec3),
     pub ac_on_player_teleport: fn(&mut ServerState, i32, Vec3),
+    pub ac_on_riptide_launch: fn(&mut ServerState, i32),
     pub ac_viewer_gets_redacted: fn(&ServerState, i32, i32) -> (bool, bool),
+    pub bedrock_on_shield_disabled: fn(&mut ServerState, i32, i32),
+    pub bedrock_on_player_death: fn(&mut ServerState, i32),
     pub replay_record_damage: fn(&mut ServerState, i32, Option<i32>, f32, bool, bool),
     pub replay_record_death: fn(&mut ServerState, i32),
 }
@@ -433,7 +436,10 @@ pub trait CombatOps {
 
     fn ac_on_player_velocity(&mut self, eid: i32, vel: Vec3);
     fn ac_on_player_teleport(&mut self, eid: i32, pos: Vec3);
+    fn ac_on_riptide_launch(&mut self, eid: i32);
     fn ac_viewer_gets_redacted(&self, viewer_eid: i32, target_eid: i32) -> (bool, bool);
+    fn bedrock_on_shield_disabled(&mut self, eid: i32, ticks: i32);
+    fn bedrock_on_player_death(&mut self, eid: i32);
     fn replay_record_damage(&mut self, victim_eid: i32, attacker_eid: Option<i32>, dealt: f32, is_crit: bool, blocked: bool);
     fn replay_record_death(&mut self, victim_eid: i32);
 }
@@ -931,8 +937,20 @@ impl CombatOps for ServerState {
         (upcalls().ac_on_player_teleport)(self, eid, pos);
     }
     #[inline]
+    fn ac_on_riptide_launch(&mut self, eid: i32) {
+        (upcalls().ac_on_riptide_launch)(self, eid);
+    }
+    #[inline]
     fn ac_viewer_gets_redacted(&self, viewer_eid: i32, target_eid: i32) -> (bool, bool) {
         (upcalls().ac_viewer_gets_redacted)(self, viewer_eid, target_eid)
+    }
+    #[inline]
+    fn bedrock_on_shield_disabled(&mut self, eid: i32, ticks: i32) {
+        (upcalls().bedrock_on_shield_disabled)(self, eid, ticks);
+    }
+    #[inline]
+    fn bedrock_on_player_death(&mut self, eid: i32) {
+        (upcalls().bedrock_on_player_death)(self, eid);
     }
     #[inline]
     fn replay_record_damage(&mut self, victim_eid: i32, attacker_eid: Option<i32>, dealt: f32, is_crit: bool, blocked: bool) {

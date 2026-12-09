@@ -649,19 +649,33 @@ fn drop_seeds(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     };
     let level = server.entity_level(eid);
-    let sequence = mc_loot::named_table_random_sequence("minecraft:gameplay/sniffer_digging");
+    let tables = server.core().loot_tables.clone();
+    let enchantments = server.core().enchantments.clone();
+    let sequence = tables.named_random_sequence("minecraft:gameplay/sniffer_digging");
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
     let mut stream = server.take_loot_stream(level, sequence.as_deref());
     let info = crate::mobs::mob_entity_info(server, eid);
     let ctx = mc_loot::LootContext {
         item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         this_entity: info.as_ref(),
         origin: server.entity_of(eid).map(|e| {
             let p = e.feet_pos();
             [p.x, p.y, p.z]
         }),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::named_table_drops("minecraft:gameplay/sniffer_digging", &ctx, &mut stream.rng());
+    let drops = tables.named_table_drops_with_enchantments(
+        "minecraft:gameplay/sniffer_digging",
+        &ctx,
+        &enchantments,
+        &mut stream.rng(),
+    );
     server.put_loot_stream(level, stream);
     // `Sniffer.dropSeed` (`Sniffer`): `new ItemEntity(level, head.getX(), head.getY(),
     // head.getZ(), stack)` at the head BLOCK's coordinates (a bare constructor), then

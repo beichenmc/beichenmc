@@ -733,6 +733,8 @@ pub struct ParseRegistries {
     pub(crate) item_modifiers: std::collections::HashSet<String>,
     /// `minecraft:predicate`: the vanilla ids (`datapack_ids`) and the datapack entries.
     pub(crate) predicates: std::collections::HashSet<String>,
+    /// `minecraft:loot_table`: the active merged loot table ids (vanilla + datapack overrides minus filtered entries).
+    pub(crate) loot_tables: std::collections::HashSet<String>,
 }
 
 impl ParseRegistries {
@@ -745,15 +747,31 @@ impl ParseRegistries {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            loot_tables: mc_data::datapack_ids::vanilla("minecraft:loot_table")
+                .expect("minecraft:loot_table is a datapack_ids registry")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         }
     }
 
-    /// `vanilla()` plus the entries `RegistryDataLoader` read from the packs, which the reload loaded into `item_modifiers`
-    /// and `predicates`.
-    pub fn load(item_modifiers: &item_modifier_library::ItemModifierLibrary, predicates: &predicate_library::PredicateLibrary) -> Self {
+    /// Rebuild from the active reloaded registries (`item_modifiers`, `predicates`, `loot_tables`).
+    pub fn load(
+        item_modifiers: &item_modifier_library::ItemModifierLibrary,
+        predicates: &predicate_library::PredicateLibrary,
+        loot_tables: &mc_loot::LootTables,
+    ) -> Self {
         let mut registries = Self::vanilla();
-        registries.item_modifiers.extend(item_modifiers.ids().map(|id| id.to_string()));
-        registries.predicates.extend(predicates.ids().map(|id| id.to_string()));
+        registries
+            .item_modifiers
+            .extend(item_modifiers.ids().map(|id| id.to_string()));
+        registries
+            .predicates
+            .retain(|id| !predicates.is_vanilla_masked(id));
+        registries
+            .predicates
+            .extend(predicates.ids().map(|id| id.to_string()));
+        registries.loot_tables = loot_tables.ids().map(str::to_string).collect();
         registries
     }
 }

@@ -69,13 +69,7 @@ fn set_biome_at(srv: &mut TestServer, biome: &str, y: i32) {
         .expect("spawn chunk loaded");
     let idx = lc.chunk.section_index(y).expect("section holding y");
     let section = lc.chunk.section_mut(idx).expect("section present");
-    for qx in 0..4 {
-        for qy in 0..4 {
-            for qz in 0..4 {
-                section.biomes.set(qx, qy, qz, id);
-            }
-        }
-    }
+    section.biomes = mc_world::PalettedContainer::new(mc_world::ContainerKind::Biomes, id);
 }
 
 /// A sealed 5x5 stone box on column (`cx`, `cz`) whose 3x3 interior spans `y0..=y1` and is

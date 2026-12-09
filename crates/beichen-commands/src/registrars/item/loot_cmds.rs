@@ -205,9 +205,11 @@ fn run(ctx: &mut CommandCtx, shape: Shape) -> Result<(), String> {
 /// Returns the drops and the loot table id quoted by the callback
 /// (`kill`/`mine` only, LootCommand).
 fn roll(ctx: &mut CommandCtx, shape: Shape, t: usize, a: &[String], level: LevelId) -> Result<(Vec<ItemStack>, Option<String>), String> {
-    let tables = LootTables::vanilla().map_err(|e| e.to_string())?;
+    let tables = ctx.server.core().loot_tables.clone();
+    let enchantments = ctx.server.core().enchantments.clone();
     let origin_src = ctx.source_position();
     let this_entity_info = ctx.player.and_then(|eid| ctx.server.player_entity_info(eid));
+    let source_eid = ctx.source_entity();
 
     // The tool/hand stack (`ItemArgument.createItemStack(1)` or
     // `getSourceHandItem`, LootCommand).
@@ -222,56 +224,100 @@ fn roll(ctx: &mut CommandCtx, shape: Shape, t: usize, a: &[String], level: Level
         // `drop` (`LootCommand`) on the chest parameter set
         // (`dropChestLoot`): `LootTable.getRandomItems` with the table's named sequence.
         Source::Chest => {
-            let table_name = a[0].clone();
-            let table = resolve_table(&tables, &table_name)?;
+            let table_raw = a[0].clone();
+            let resolved = resolve_table_or_inline(&tables, &table_raw)?;
             let info = this_entity_info.as_ref();
-            // `dropChestLoot` → `LootTable.getRandomItems(params)` (LootCommand): the table's named
-            // sequence, else the level random.
-            let sequence = mc_loot::named_table_random_sequence(&table_name);
+            let sequence = resolved.random_sequence();
             let bundle_fn = ctx.server.loot_bundle_set_contents_fn();
+            let raining = ctx.server.core().weather_rain;
+            let thundering = ctx.server.core().weather_thunder;
+            let day_time = ctx.server.level(level).world.level_dat.time_of_day;
             let mut stream = ctx.server.take_loot_stream(level, sequence.as_deref());
+            let score_holder = source_eid.and_then(|e| score_holder_name(ctx.server, e));
+            let score_fn = |target: mc_loot::EntityTarget, obj: &str| {
+                match target {
+                    mc_loot::EntityTarget::This => score_holder
+                        .as_deref()
+                        .and_then(|h| ctx.server.players().scoreboard.score(h, obj))
+                        .map(|s| s.value),
+                    _ => None,
+                }
+            };
             let lc = LootContext {
                 item_modifiers: Some(&ctx.server.core().item_modifiers),
+                predicates: Some(&ctx.server.core().predicates),
                 bundle_set_contents: Some(&bundle_fn),
                 this_entity: info,
                 origin: Some(origin_src_array(origin_src)),
+                raining: Some(raining),
+                thundering: Some(thundering),
+                day_time: Some(day_time),
+                entity_score: Some(&score_fn),
                 ..Default::default()
             };
-            let drops = mc_loot::eval_table_with_tables(table, &lc, Some(tables), &mut stream.rng());
+            let drops = mc_loot::eval_table_with_tables_and_enchantments(
+                resolved.table(),
+                &lc,
+                Some(&tables),
+                &enchantments,
+                &mut stream.rng(),
+            );
             ctx.server.put_loot_stream(level, stream);
             Ok((drops, None))
         }
         // `dropFishingLoot` (`LootCommand`): the fishing parameter set (`ORIGIN`
         // at the centre of the position, the tool, the optional `this` entity), then `drop` below.
         Source::Fish => {
-            let table_name = a[0].clone();
-            let table = resolve_table(&tables, &table_name)?;
+            let table_raw = a[0].clone();
+            let resolved = resolve_table_or_inline(&tables, &table_raw)?;
             let pos = fish_pos(ctx, a, level)?;
             let info = this_entity_info.as_ref();
-            // `dropFishingLoot` → `LootTable.getRandomItems(params)` (LootCommand): the table's named
-            // sequence, else the level random.
-            let sequence = mc_loot::named_table_random_sequence(&table_name);
+            let sequence = resolved.random_sequence();
             let bundle_fn = ctx.server.loot_bundle_set_contents_fn();
+            let raining = ctx.server.core().weather_rain;
+            let thundering = ctx.server.core().weather_thunder;
+            let day_time = ctx.server.level(level).world.level_dat.time_of_day;
             let mut stream = ctx.server.take_loot_stream(level, sequence.as_deref());
+            let score_holder = source_eid.and_then(|e| score_holder_name(ctx.server, e));
+            let score_fn = |target: mc_loot::EntityTarget, obj: &str| {
+                match target {
+                    mc_loot::EntityTarget::This => score_holder
+                        .as_deref()
+                        .and_then(|h| ctx.server.players().scoreboard.score(h, obj))
+                        .map(|s| s.value),
+                    _ => None,
+                }
+            };
             let lc = LootContext {
                 item_modifiers: Some(&ctx.server.core().item_modifiers),
+                predicates: Some(&ctx.server.core().predicates),
                 bundle_set_contents: Some(&bundle_fn),
                 origin: Some(center_array(pos)),
                 tool: Some(&tool_stack),
                 this_entity: info,
+                raining: Some(raining),
+                thundering: Some(thundering),
+                day_time: Some(day_time),
+                entity_score: Some(&score_fn),
                 ..Default::default()
             };
-            let drops = mc_loot::eval_table_with_tables(table, &lc, Some(tables), &mut stream.rng());
+            let drops = mc_loot::eval_table_with_tables_and_enchantments(
+                resolved.table(),
+                &lc,
+                Some(&tables),
+                &enchantments,
+                &mut stream.rng(),
+            );
             ctx.server.put_loot_stream(level, stream);
             Ok((drops, None))
         }
         Source::Kill => {
             let victim = crate::resolve_entity(ctx, &a[0])?;
-            roll_kill(ctx, victim, this_entity_info, origin_src, tables)
+            roll_kill(ctx, victim, this_entity_info, origin_src, &tables, &enchantments)
         }
         Source::Mine => {
             let pos = mine_pos(ctx, a, level)?;
-            roll_mine(ctx, pos, level, this_entity_info, &tool_stack, tables)
+            roll_mine(ctx, pos, level, this_entity_info, &tool_stack, &tables, &enchantments)
         }
     }
 }
@@ -284,7 +330,8 @@ fn roll_kill(
     victim: i32,
     killer_info: Option<EntityInfo<'static>>,
     origin: (f64, f64, f64),
-    tables: &'static LootTables,
+    tables: &LootTables,
+    enchantments: &mc_rules::enchant::Enchantments,
 ) -> Result<(Vec<ItemStack>, Option<String>), String> {
     let type_name = entity_type_name(ctx.server, victim);
     let table_name = mc_data::entity::EntityType::from_name(&type_name)
@@ -315,12 +362,14 @@ fn roll_kill(
         is_direct: true,
     };
     let killer = killer_info.as_ref();
-    // Context entities for `copy_name`/`copy_custom_data` (`LootCommand.dropKillLoot`): the victim is
-    // `this`, the command source the killer. The RNG is taken before the context borrows the server.
     let killer_eid = ctx.source_entity();
     let level = ctx.source_level();
-    // `LootTable.getRandomItems(params)` (LootCommand): the table's named sequence, else the level random.
-    let sequence = mc_loot::named_table_random_sequence(&table_name);
+    let sequence = tables.named_random_sequence(&table_name);
+    let raining = ctx.server.core().weather_rain;
+    let thundering = ctx.server.core().weather_thunder;
+    let day_time = ctx.server.level(level).world.level_dat.time_of_day;
+    let victim_holder = score_holder_name(ctx.server, victim);
+    let killer_holder = killer_eid.and_then(|k| score_holder_name(ctx.server, k));
     let mut stream = ctx.server.take_loot_stream(level, sequence.as_deref());
     let server = &*ctx.server;
     let loot_parts = move |role: mc_loot::EntityRole, name: &str| -> Option<mc_protocol::item::DataComponent> {
@@ -330,8 +379,19 @@ fn roll_kill(
             mc_loot::EntityRole::KillerPlayer | mc_loot::EntityRole::DirectKiller => None,
         }
     };
+    let score_fn = |target: mc_loot::EntityTarget, obj: &str| {
+        let holder = match target {
+            mc_loot::EntityTarget::This => victim_holder.as_deref(),
+            mc_loot::EntityTarget::Attacker
+            | mc_loot::EntityTarget::DirectAttacker
+            | mc_loot::EntityTarget::AttackingPlayer => killer_holder.as_deref(),
+            _ => None,
+        };
+        holder.and_then(|h| server.players().scoreboard.score(h, obj)).map(|s| s.value)
+    };
     let lc = LootContext {
-        item_modifiers: Some(&ctx.server.core().item_modifiers),
+        item_modifiers: Some(&server.core().item_modifiers),
+        predicates: Some(&server.core().predicates),
         entity_components: Some(&loot_parts),
         this_entity: victim_info.as_ref(),
         attacker: killer,
@@ -339,9 +399,19 @@ fn roll_kill(
         attacking_player: killer.filter(|k| k.type_name == Some("minecraft:player")),
         damage_source: Some(&damage),
         origin: Some([origin.0, origin.1, origin.2]),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
+        entity_score: Some(&score_fn),
         ..Default::default()
     };
-    let drops = mc_loot::eval_table_with_tables(table, &lc, Some(tables), &mut stream.rng());
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        table,
+        &lc,
+        Some(tables),
+        enchantments,
+        &mut stream.rng(),
+    );
     ctx.server.put_loot_stream(level, stream);
     Ok((drops, Some(table_name)))
 }
@@ -355,24 +425,21 @@ fn roll_mine(
     level: LevelId,
     this_info: Option<EntityInfo<'static>>,
     tool: &ItemStack,
-    tables: &'static LootTables,
+    tables: &LootTables,
+    enchantments: &mc_rules::enchant::Enchantments,
 ) -> Result<(Vec<ItemStack>, Option<String>), String> {
     let state = ctx.server.get_block(level, pos);
-    let path = state.block().name().rsplit(':').next().unwrap_or("").to_string();
+    let path = mc_loot::block_path(state);
     let table_name = format!("minecraft:blocks/{path}");
     let table = tables.get(&table_name).ok_or_else(|| {
-        // `ERROR_NO_BLOCK_LOOT_TABLE` (LootCommand).
         let name = block_display_name(state.block().name());
         lang_msg("commands.drop.no_loot_table.block", &[&name])
     })?;
 
-    // `BLOCK_ENTITY`: the block's component source and dynamic drops
-    // (decorated-pot sherds, shulker `container`), as `Block.getDrops` reads them.
     let comps = beichen_world::update::block_entity_components(&ctx.server.level(level).world, pos, state);
     let save_be = ctx.server.level(level).world.live_block_entity(pos).map(|be| be.into_owned());
     let getter = move |name: &str| -> Option<mc_protocol::item::DataComponent> {
         if name == mc_loot::ENTITY_SAVE_NBT {
-            // `copy_custom_data` from the block entity: its stored compound.
             return save_be.clone().map(|be| mc_protocol::item::DataComponent::Nbt(mc_nbt::Tag::Compound(be)));
         }
         comps.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
@@ -383,33 +450,100 @@ fn roll_mine(
             out.extend(sherds.iter().cloned());
         }
     };
-    // `Block.getDrops` → `LootTable.getRandomItems(params)` (LootCommand): the table's named sequence,
-    // else the level random.
-    let sequence = mc_loot::named_table_random_sequence(&table_name);
+    let sequence = tables.named_random_sequence(&table_name);
+    let raining = ctx.server.core().weather_rain;
+    let thundering = ctx.server.core().weather_thunder;
+    let day_time = ctx.server.level(level).world.level_dat.time_of_day;
+    let source_holder = ctx.source_entity().and_then(|e| score_holder_name(ctx.server, e));
     let mut stream = ctx.server.take_loot_stream(level, sequence.as_deref());
+    let score_fn = |target: mc_loot::EntityTarget, obj: &str| match target {
+        mc_loot::EntityTarget::This => source_holder
+            .as_deref()
+            .and_then(|h| ctx.server.players().scoreboard.score(h, obj))
+            .map(|s| s.value),
+        _ => None,
+    };
     let lc = LootContext {
         item_modifiers: Some(&ctx.server.core().item_modifiers),
+        predicates: Some(&ctx.server.core().predicates),
         block_state: Some(state),
         tool: Some(tool),
         this_entity: this_info.as_ref(),
         origin: Some(center_array(pos)),
         block_entity_components: Some(&getter),
         dynamic_drop: Some(&dynamic),
+        raining: Some(raining),
+        thundering: Some(thundering),
+        day_time: Some(day_time),
+        entity_score: Some(&score_fn),
         ..Default::default()
     };
-    let drops = mc_loot::eval_table_with_tables(table, &lc, Some(tables), &mut stream.rng());
+    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+        table,
+        &lc,
+        Some(tables),
+        enchantments,
+        &mut stream.rng(),
+    );
     ctx.server.put_loot_stream(level, stream);
     Ok((drops, Some(table_name)))
 }
 
-/// Resolve a `loot_table` argument: the identifier as typed (a bare path is
-/// `minecraft:<path>`, `Identifier.parse`), looked up exactly
-/// (`ResourceOrIdArgument.ReferenceResult.parse`, ResourceOrIdArgument).
-fn resolve_table<'a>(tables: &'a LootTables, raw: &str) -> Result<&'a mc_loot::LootTable, String> {
-    let id = if raw.contains(':') { raw.to_string() } else { format!("minecraft:{raw}") };
+enum ResolvedTable<'a> {
+    Ref(&'a mc_loot::LootTable),
+    Inline(mc_loot::LootTable),
+}
+
+impl<'a> ResolvedTable<'a> {
+    fn table(&self) -> &mc_loot::LootTable {
+        match self {
+            Self::Ref(t) => t,
+            Self::Inline(t) => t,
+        }
+    }
+
+    fn random_sequence(&self) -> Option<String> {
+        self.table().random_sequence.clone()
+    }
+}
+
+/// Resolve a `minecraft:loot_table` argument: either a registry identifier
+/// (defaulting bare paths to `minecraft:<path>`) or an inline JSON/SNBT table
+/// `{pools: [...]}` (`ResourceOrIdArgument.LootTableArgument`).
+fn resolve_table_or_inline<'a>(
+    tables: &'a LootTables,
+    raw: &str,
+) -> Result<ResolvedTable<'a>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let json = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                let compound = mc_nbt::snbt::parse_compound(trimmed)
+                    .map_err(|e| lang_msg("argument.resource_or_id.failed_to_parse", &[&e.to_string()]))?;
+                mc_nbt::json::nbt_to_json(&mc_nbt::Tag::Compound(compound))
+            }
+        };
+        let parsed = mc_loot::parse_table(&json)
+            .map_err(|e| lang_msg("argument.resource_or_id.failed_to_parse", &[&e.to_string()]))?;
+        return Ok(ResolvedTable::Inline(parsed));
+    }
+    let id = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("minecraft:{trimmed}")
+    };
     tables
         .get(&id)
+        .map(ResolvedTable::Ref)
         .ok_or_else(|| lang_msg("argument.resource_or_id.no_such_element", &[&id, "minecraft:loot_table"]))
+}
+
+fn score_holder_name(server: &dyn CommandHost, eid: i32) -> Option<String> {
+    if let Some(p) = server.players().players.get(&eid) {
+        return Some(p.identity.name.clone());
+    }
+    server.entity_of(eid).map(|e| e.uuid.to_string())
 }
 
 /// `BlockPosArgument.getLoadedBlockPos` for the fish position (`a[1..4]`).

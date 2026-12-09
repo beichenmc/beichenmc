@@ -1,13 +1,11 @@
-//! The datapack `item_modifier` registry: `data/<ns>/item_modifier/**/*.json`, one loot
-//! function per file (`Registries.ITEM_MODIFIER`, read as `LootItemFunctions.ROOT_CODEC`).
-//! `/item modify` and its `from … <modifier>` tails resolve their id here
-//! (`ResourceOrIdArgument.lootModifier`), and `/reload` rebuilds the registry with the
-//! functions. Vanilla ships no item modifiers, so every entry comes from a pack.
+//! The datapack `item_modifier` registry: `data/<ns>/item_modifier/**/*.json`,
+//! loaded from unpacked directories and `.zip` packs via [`PackStack`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 use mc_loot::LootFunction;
 use mc_protocol::Identifier;
 
@@ -19,12 +17,12 @@ pub struct ItemModifierLibrary {
 }
 
 impl ItemModifierLibrary {
-    /// `ResourceOrIdArgument.ReferenceResult.resolve`: the registry entry for `id`.
+    /// Look up a loaded item modifier by [`Identifier`].
     pub fn get(&self, id: &Identifier) -> Option<Arc<LootFunction>> {
         self.modifiers.get(id).cloned()
     }
 
-    /// Every loaded modifier id (the parser's registry check, `ParseRegistries::load`).
+    /// Every loaded modifier id (used by `ParseRegistries::load` and tab completion).
     pub fn ids(&self) -> impl Iterator<Item = &Identifier> {
         self.modifiers.keys()
     }
@@ -37,37 +35,37 @@ impl ItemModifierLibrary {
         self.modifiers.is_empty()
     }
 
-    /// `RegistryDataLoader.load`: every `data/<ns>/item_modifier/**/*.json` across `packs`,
-    /// later packs winning per id. A file the function parser rejects (a function the loot
-    /// model does not implement, say) is logged and left out, as the predicate registry does.
+    /// Load every `data/<ns>/item_modifier/**/*.json` across `packs` (directories
+    /// or `.zip` archives), later packs winning per id.
     pub fn load(packs: &[PathBuf]) -> Self {
-        let mut files: HashMap<Identifier, PathBuf> = HashMap::new();
-        for pack in packs {
-            let Ok(namespaces) = std::fs::read_dir(pack.join("data")) else { continue };
-            let mut ns_dirs: Vec<PathBuf> = namespaces.flatten().map(|e| e.path()).collect();
-            ns_dirs.sort();
-            for ns_path in ns_dirs {
-                let Some(ns) = ns_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                crate::predicate_library::collect(&ns_path.join("item_modifier"), &ns, &mut files);
-            }
-        }
-        let mut ids: Vec<Identifier> = files.keys().cloned().collect();
-        ids.sort_by_key(|id| id.to_string());
-        let mut modifiers = HashMap::with_capacity(ids.len());
-        for id in ids {
-            let Some(path) = files.remove(&id) else { continue };
-            let json = match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => json,
-                    Err(e) => {
-                        tracing::error!("Failed to parse item modifier {id} at {}: {e}", path.display());
-                        continue;
-                    }
-                },
+        let stack = PackStack::open_lenient(packs);
+        Self::load_from_stack(&stack)
+    }
+
+    /// Load item modifiers from an already-opened [`PackStack`].
+    pub fn load_from_stack(stack: &PackStack) -> Self {
+        let collected = stack.collect_latest_lenient("item_modifier", "json", MAX_ENTRY_BYTES);
+        let mut keys: Vec<String> = collected.entries.keys().cloned().collect();
+        keys.sort();
+        let mut modifiers = HashMap::with_capacity(keys.len());
+        for raw_id in keys {
+            let Ok(id) = raw_id.parse::<Identifier>() else {
+                continue;
+            };
+            let Some(bytes) = collected.entries.get(&raw_id) else {
+                continue;
+            };
+            let text = match utf8_strip_bom(bytes.clone()) {
+                Ok(t) => t,
                 Err(e) => {
-                    tracing::error!("Failed to read item modifier {id} at {}: {e}", path.display());
+                    tracing::error!("Failed to read item modifier {id}: invalid UTF-8: {e}");
+                    continue;
+                }
+            };
+            let json = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(json) => json,
+                Err(e) => {
+                    tracing::error!("Failed to parse item modifier {id}: {e}");
                     continue;
                 }
             };

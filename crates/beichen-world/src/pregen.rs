@@ -490,26 +490,14 @@ fn export_generate_spec(
     )
 }
 
-/// The pack directories a `--datapack` argument resolves to: the directory
-/// itself when it is a pack (`pack.mcmeta`), else its immediate
-/// subdirectories that are packs (name-sorted — datapack priority order).
+/// The pack paths a `--datapack` argument resolves to: the path itself when it
+/// is a pack (directory with `pack.mcmeta` or `.zip` archive with root
+/// `pack.mcmeta`), else its immediate children that are packs (name-sorted —
+/// datapack priority order).
 fn discover_packs(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in dirs {
-        if dir.join("pack.mcmeta").is_file() {
-            out.push(dir.clone());
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join("pack.mcmeta").is_file())
-            .collect();
-        found.sort();
-        out.extend(found);
+        out.extend(mc_data::pack::expand_pack_arg(dir));
     }
     out
 }

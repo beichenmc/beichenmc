@@ -178,8 +178,12 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn converts_signed_player_chat_to_disguised_chat_for_1_21_4_and_26_3() {
-        for ver in [ProtocolVersion::V1_21_4, ProtocolVersion::V26_3] {
+    fn converts_signed_player_chat_to_disguised_chat_for_1_21_4_26_3_and_26_4() {
+        for ver in [
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+        ] {
             let mut pkt = Vec::new();
             if ver >= ProtocolVersion::V1_21_5 {
                 write_varint(&mut pkt, 42); // global_index
@@ -224,14 +228,16 @@ mod tests {
         c2s.extend_from_slice(&[0x01, 0x02, 0x03]);
         c2s.push(0x7F); // checksum
 
-        let stripped = strip_serverbound_chat(&c2s, ProtocolVersion::V26_3).unwrap();
-        let mut r = stripped.as_slice();
-        assert_eq!(read_str(&mut r).unwrap(), "gg!");
-        assert_eq!(read_i64(&mut r).unwrap(), 123456789);
-        assert_eq!(read_i64(&mut r).unwrap(), 0); // salt zeroed
-        assert!(!read_bool(&mut r).unwrap()); // signature stripped
-        assert_eq!(read_varint(&mut r).unwrap(), 0); // offset zeroed
-        assert_eq!(r, &[0, 0, 0, 0]); // acknowledged zeroed + checksum 0
+        for ver in [ProtocolVersion::V26_3, ProtocolVersion::V26_4] {
+            let stripped = strip_serverbound_chat(&c2s, ver).unwrap();
+            let mut r = stripped.as_slice();
+            assert_eq!(read_str(&mut r).unwrap(), "gg!");
+            assert_eq!(read_i64(&mut r).unwrap(), 123456789);
+            assert_eq!(read_i64(&mut r).unwrap(), 0); // salt zeroed
+            assert!(!read_bool(&mut r).unwrap()); // signature stripped
+            assert_eq!(read_varint(&mut r).unwrap(), 0); // offset zeroed
+            assert_eq!(r, &[0, 0, 0, 0]); // acknowledged zeroed + checksum 0
+        }
 
         // Signed C2S Command -> unsigned command body
         let mut scmd = Vec::new();

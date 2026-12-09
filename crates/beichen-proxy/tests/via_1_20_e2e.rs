@@ -908,3 +908,138 @@ async fn e2e_auth_limbo_register_and_switch_to_backend_for_1_20_1_and_1_20_2_cli
     backend_task.await.unwrap();
     proxy.shutdown().await;
 }
+
+/// Regression test: proxy `PlayerControl::SendFormattedChat` (e.g. `displayOtherAccounts`, `/alert`)
+/// queued during Configuration MUST be deferred until AFTER `PlayClientbound::Login` is sent to the
+/// client, never emitted ahead of `Login` in Play state!
+#[tokio::test]
+async fn e2e_proxy_defers_ctrl_chat_until_after_play_login() {
+    let maps = require_via_mappings!();
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+
+    let (cfg_reached_tx, cfg_reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let (allow_login_tx, allow_login_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let backend_task = tokio::spawn(async move {
+        let (stream, _) = backend_listener.accept().await.unwrap();
+        let mut conn = McConn::new(stream, Duration::from_secs(10), PacketLimiter::unlimited());
+        let bver = ProtocolVersion::V26_3;
+
+        let _hs = conn.read_packet().await.unwrap().unwrap();
+        let _hello = conn.read_packet().await.unwrap().unwrap();
+        let fin_id = maps.login_s2c(bver, LoginClientbound::LoginFinished).unwrap();
+        let mut fb = Vec::new();
+        Uuid::new_v4().encode(&mut fb);
+        write_str(&mut fb, "DeferredChat");
+        write_varint(&mut fb, 0);
+        Uuid::new_v4().encode(&mut fb);
+        conn.write_packet(fin_id, &fb).await.unwrap();
+        let _ack = conn.read_packet().await.unwrap().unwrap();
+
+        let _ = cfg_reached_tx.send(());
+        let _ = allow_login_rx.await;
+
+        let cfin_s2c = maps.config_s2c(bver, ConfigClientbound::FinishConfiguration).unwrap();
+        conn.write_packet(cfin_s2c, &[]).await.unwrap();
+        let cfin_c2s = maps.config_c2s(bver, ConfigServerbound::FinishConfiguration).unwrap();
+        loop {
+            let p = conn.read_packet().await.unwrap().unwrap();
+            if p.id == cfin_c2s {
+                break;
+            }
+        }
+
+        // Delay backend Play::Login slightly so ctrl_rx is guaranteed ready before backend.read_packet()
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let login_s2c = maps.play_s2c(bver, PlayClientbound::Login).unwrap();
+        conn.write_packet(login_s2c, &build_263_play_login()).await.unwrap();
+
+        let disc_s2c = maps.play_s2c(bver, PlayClientbound::Disconnect).unwrap();
+        let mut db = Vec::new();
+        write_nbt(&mut db, &Tag::String("done".into()));
+        let _ = conn.write_packet(disc_s2c, &db).await;
+    });
+
+    let mut cfg = ProxyConfig {
+        bind: "127.0.0.1:0".into(),
+        player_info_forwarding_mode: ForwardingMode::None,
+        ..Default::default()
+    };
+    cfg.servers.backends.insert("main".into(), backend_addr.to_string());
+    cfg.servers.try_order = vec!["main".into()];
+    cfg.via.backend_protocols.insert("main".into(), 777);
+    cfg.auth.mode = AuthMode::Disabled;
+    cfg.skins.enabled = false;
+    cfg.antibot.enabled = false;
+    cfg.advanced.login_ratelimit = 0;
+    cfg.limbo.enabled = false;
+
+    let proxy = RunningProxy::start(cfg, None).await.unwrap();
+    let stream = TcpStream::connect(proxy.local_addr).await.unwrap();
+    let mut client = McConn::new(stream, Duration::from_secs(10), PacketLimiter::unlimited());
+    let cver = ProtocolVersion::V26_3;
+
+    let mut hs = Vec::new();
+    write_varint(&mut hs, cver.protocol());
+    write_str(&mut hs, "localhost");
+    25565u16.encode(&mut hs);
+    write_varint(&mut hs, 2);
+    client.write_packet(0, &hs).await.unwrap();
+
+    let mut hello = Vec::new();
+    write_str(&mut hello, "DeferredChat");
+    Uuid::new_v4().encode(&mut hello);
+    client
+        .write_packet(maps.login_c2s(cver, LoginServerbound::Hello).unwrap(), &hello)
+        .await
+        .unwrap();
+
+    let id_comp = maps.login_s2c(cver, LoginClientbound::LoginCompression).unwrap();
+    let id_fin = maps.login_s2c(cver, LoginClientbound::LoginFinished).unwrap();
+    loop {
+        let p = client.read_packet().await.unwrap().unwrap();
+        if p.id == id_comp {
+            let mut r = p.body.as_ref();
+            let t = read_varint(&mut r).unwrap();
+            client.set_compression((t >= 0).then_some(t as usize));
+        } else if p.id == id_fin {
+            break;
+        }
+    }
+    client
+        .write_packet(maps.login_c2s(cver, LoginServerbound::LoginAcknowledged).unwrap(), &[])
+        .await
+        .unwrap();
+
+    // Wait until backend is in Configuration, then queue a formatted chat via proxy control channel!
+    cfg_reached_rx.await.unwrap();
+    proxy.state.broadcast_formatted_chat("&e[Test] Pre-login notice");
+    let _ = allow_login_tx.send(());
+
+    let cfin_s2c = maps.config_s2c(cver, ConfigClientbound::FinishConfiguration).unwrap();
+    let cfin_c2s = maps.config_c2s(cver, ConfigServerbound::FinishConfiguration).unwrap();
+    loop {
+        let p = client.read_packet().await.unwrap().unwrap();
+        if p.id == cfin_s2c {
+            client.write_packet(cfin_c2s, &[]).await.unwrap();
+            break;
+        }
+    }
+
+    let login_s2c = maps.play_s2c(cver, PlayClientbound::Login).unwrap();
+    let chat_s2c = maps.play_s2c(cver, PlayClientbound::SystemChat).unwrap();
+    let first_pkt = client.read_packet().await.unwrap().unwrap();
+    assert_eq!(
+        first_pkt.id, login_s2c,
+        "PlayClientbound::Login MUST arrive before any queued PlayerControl SystemChat!"
+    );
+    let second_pkt = client.read_packet().await.unwrap().unwrap();
+    assert_eq!(
+        second_pkt.id, chat_s2c,
+        "Deferred pre-login SystemChat must flush immediately after PlayClientbound::Login!"
+    );
+
+    backend_task.await.unwrap();
+    proxy.shutdown().await;
+}

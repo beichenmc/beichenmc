@@ -9,14 +9,18 @@ use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
 use mc_data::packets::play::{clientbound as jc, serverbound as js};
 use mc_nbt::{Compound, List, Tag};
-use mc_protocol::item::{comp as item_comp, DataComponent, EquipmentSlot, Slot, SoundEvent};
+use mc_protocol::item::{
+    comp as item_comp, ArmorTrim, DataComponent, DataComponentPatch, EquipmentSlot,
+    FireworkExplosion, ItemStack, Slot, SoundEvent, DYE_FIREWORK_COLOR,
+};
 use mc_protocol::metadata::{decode_packed as decode_entity_metadata, EntityDataValue};
+use mc_protocol::packets::map_item::MapItemData;
 use mc_protocol::packets::play_clientbound_ui as jui;
 use mc_protocol::packets::play_clientbound_world as jw;
 use mc_protocol::packets::play_serverbound as jsb;
-use mc_protocol::text::Text;
+use mc_protocol::text::{Text, TextContent};
 use mc_protocol::{Angle, Decode, Encode, LpVec3, VarInt, VarLong};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uuid::Uuid;
 
 use crate::auth::{BedrockIdentity, BedrockSkin};
@@ -27,23 +31,25 @@ use crate::mapping::{
 use crate::proto::batch::RawBedrockPacket;
 use crate::proto::codec::{BedrockCodec, BedrockProtocolVersion, PROTOCOL_2225};
 use crate::proto::io::{BedrockBlockPos, BedrockWriter, Vec2f, Vec3f};
-use crate::proto::nbt::write_disk_nbt_compound;
+use crate::proto::nbt::{bedrock_block_state_hash, write_disk_nbt_compound};
 use crate::proto::packets::{
-    actor_data_key, actor_flags, actor_flags_ext, encode_available_actor_identifiers,
-    encode_change_dimension, encode_chunk_radius_updated, encode_container_close,
-    encode_container_set_data, encode_correct_player_move_prediction,
+    actor_data_key, actor_flags, actor_flags_ext, build_lodestone_tracking_nbt,
+    encode_available_actor_identifiers, encode_change_dimension, encode_chunk_radius_updated,
+    encode_container_close, encode_container_set_data, encode_correct_player_move_prediction,
     encode_jigsaw_structure_data_empty, encode_level_event, encode_mob_effect,
     encode_modal_form_request, encode_move_actor_absolute,
     encode_network_chunk_publisher_update, encode_play_status, encode_player_hotbar,
     encode_remove_actor, encode_remove_objective, encode_respawn, encode_set_actor_motion,
     encode_set_difficulty, encode_set_display_objective, encode_set_entity_link,
     encode_set_player_game_type, encode_set_time, encode_set_title, encode_take_item_actor,
-    encode_update_abilities, encode_update_attributes, encode_update_trade,
-    encode_voxel_shapes_empty, AbilityLayer, ActorDataValue, AvailableCommandEntry,
-    BedrockAttribute, BedrockItemStack, BedrockTextType, CorrectPlayerMovePredictionPacket,
-    ItemStackResponseEntry, MoveMode, PlayStatus, PlayerListAddEntry, ScoreEntry,
-    SetActorDataPacket, StartGameParams, SubChunkBlockEntry, PKT_BOSS_EVENT, PKT_LEVEL_CHUNK,
-    PKT_SUB_CHUNK,
+    encode_update_abilities, encode_update_attributes, encode_update_player_game_type,
+    encode_update_trade, encode_voxel_shapes_empty, AbilityLayer, ActorDataValue,
+    AvailableCommandEntry, BedrockAttribute, BedrockItemStack, BedrockMapDecoration,
+    BedrockMapItemData, BedrockMapTrackedObject, BedrockTextType,
+    CorrectPlayerMovePredictionPacket, ItemStackResponseEntry, MoveMode, PlayStatus,
+    PlayerListAddEntry, ScoreEntry, SetActorDataPacket, StartGameParams, SubChunkBlockEntry,
+    MAP_OBJECT_TYPE_BLOCK, PKT_BOSS_EVENT, PKT_LEVEL_CHUNK, PKT_SUB_CHUNK,
+    POS_TRACK_BROADCAST_NOT_FOUND, POS_TRACK_BROADCAST_UPDATE,
 };
 
 /// Bedrock `BlockEvent` packet ID (`0x1A`).
@@ -92,18 +98,34 @@ pub enum BedrockNativeOut {
     },
     LevelChunkRaw(Vec<u8>),
     SubChunkRaw(Vec<u8>),
+    LevelEvent {
+        event_id: i32,
+        pos: [f32; 3],
+        data: i32,
+    },
+    InventorySlotRaw {
+        window_id: u8,
+        slot: u32,
+        item: BedrockItemStack,
+    },
     Disconnect {
         reason: String,
     },
 }
 
-/// Output of translating a single Java 26.3 clientbound packet.
+/// Output of translating a single Java 26.4 clientbound packet.
 #[derive(Debug, Default)]
 pub struct JavaToBedrockOut {
     pub to_bedrock: Vec<RawBedrockPacket>,
     /// Optional Java serverbound ack packets `(packet_id, body)` (e.g. `AcceptTeleportation`,
     /// `KeepAlive`, `Pong`, `ChunkBatchReceived`) used by proxy sessions.
     pub java_acks: Vec<(i32, Vec<u8>)>,
+    /// Off-tick Mojang skin URLs `(player_uuid, skin_url, slim, cape_url)` to fetch asynchronously
+    /// and deliver back via [`JavaToBedrockEncoder::encode_skin_refresh`].
+    pub pending_skin_fetches: Vec<(Uuid, String, bool, Option<String>)>,
+    /// Emitted `(window_id, slot, stack_network_id)` tuples from `InventoryContent` / `InventorySlot`
+    /// so the tick-thread `ItemStackRequest` latency grace ring tracks exact ID rotations.
+    pub emitted_slot_ids: Vec<(u32, u32, i32)>,
     pub disconnect_reason: Option<String>,
 }
 
@@ -122,10 +144,23 @@ struct TrackedEntity {
     is_player: bool,
     is_item: bool,
     is_creeper: bool,
+    is_text_display: bool,
+    creeper_primed: bool,
     item_spawned: bool,
     main_hand_is_shield: bool,
     off_hand_is_shield: bool,
     armor: [BedrockItemStack; 5], // head, chest, legs, feet, body
+}
+
+#[derive(Debug, Clone)]
+struct CachedItemFrame {
+    pos: BedrockBlockPos,
+    facing: u8, // Java AddEntity.data (0=Down,1=Up,2=North,3=South,4=West,5=East)
+    glow: bool,
+    item: Option<BedrockItemStack>,
+    item_nbt: Option<Compound>,
+    has_map: bool,
+    rotation: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +227,9 @@ pub struct JavaToBedrockEncoder {
     item_entity_type_id: i32,
     creeper_entity_type_id: i32,
     sheep_entity_type_id: i32,
+    item_frame_entity_type_id: i32,
+    glow_item_frame_entity_type_id: i32,
+    text_display_entity_type_id: i32,
     current_health: f32,
     max_health: f32,
     absorption: f32,
@@ -199,6 +237,8 @@ pub struct JavaToBedrockEncoder {
     local_selected_slot: u8,
     local_hotbar_is_shield: [bool; 9],
     local_off_hand_is_shield: bool,
+    local_crossbow_charged: [bool; 9],
+    local_offhand_crossbow_charged: bool,
     entities: FxHashMap<i32, TrackedEntity>,
     players: FxHashMap<Uuid, TrackedPlayerInfo>,
     objectives: FxHashMap<String, TrackedObjective>,
@@ -213,6 +253,10 @@ pub struct JavaToBedrockEncoder {
     open_container_menu_type: i32,
     open_container_entity_id: i64,
     override_opened_window: Option<u8>,
+    beacon_levels: i32,
+    beacon_primary: i32,
+    beacon_secondary: i32,
+    crafter_disabled_mask: u16,
     /// Tracks active passengers per vehicle for clean unlink on empty `SetPassengers`.
     vehicle_passengers: FxHashMap<i32, Vec<i32>>,
     /// Tracks persisted Bedrock entity flag bits (key 0) per entity ID so partial Java
@@ -222,6 +266,28 @@ pub struct JavaToBedrockEncoder {
     entity_flags_ext: FxHashMap<i32, u64>,
     /// Last tick a hurt flash was emitted per entity ID (deduplicates `DamageEvent` + `HurtAnimation`).
     last_hurt_tick: FxHashMap<i32, u64>,
+    /// Block coordinates currently waterlogged on Layer 1 so dry placements avoid redundant Layer-1
+    /// traffic while breaking or un-waterlogging always clears phantom Layer-1 water.
+    waterlogged_blocks: FxHashSet<BedrockBlockPos>,
+    /// Lodestone compass tracking database keyed by `(bedrock_dim, [x, y, z]) -> tracking_id`.
+    lodestone_tracks: FxHashMap<(i32, [i32; 3]), i32>,
+    /// Reverse lookup `tracking_id -> (bedrock_dim, Option<[x, y, z]>)` for `PositionTrackingDBClientRequest`.
+    lodestone_by_id: FxHashMap<i32, (i32, Option<[i32; 3]>)>,
+    next_lodestone_id: i32,
+    /// Java `ItemFrame` / `GlowItemFrame` entities projected as Bedrock frame blocks + block entities.
+    item_frame_cache: FxHashMap<i32, CachedItemFrame>,
+    /// Reverse spatial index `frame block pos -> Java entity ID` for Bedrock click/punch interception.
+    item_frame_by_pos: FxHashMap<BedrockBlockPos, i32>,
+    /// Cross-chunk double-chest pairing backlog: `expected_neighbor_pos -> (waiting_half_pos, waiting_is_left)`.
+    pending_half_chests: FxHashMap<BedrockBlockPos, (BedrockBlockPos, bool)>,
+    /// Chest block positions already observed on the client (for deterministic double-chest linking).
+    known_chests: FxHashSet<BedrockBlockPos>,
+    /// Synced overworld day-cycle clock state so periodic empty-clock `SetTime` keepalives
+    /// advance smoothly from `last_clock_ticks` instead of overwriting Bedrock's sky with `game_time`.
+    has_clock_sync: bool,
+    last_clock_ticks: i64,
+    last_clock_game_time: i64,
+    clock_rate: f32,
 }
 
 impl JavaToBedrockEncoder {
@@ -245,6 +311,15 @@ impl JavaToBedrockEncoder {
         let sheep_entity_type_id =
             mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:sheep")
                 .unwrap_or(106);
+        let item_frame_entity_type_id =
+            mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:item_frame")
+                .unwrap_or(-1);
+        let glow_item_frame_entity_type_id =
+            mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:glow_item_frame")
+                .unwrap_or(-1);
+        let text_display_entity_type_id =
+            mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:text_display")
+                .unwrap_or(-1);
         Self {
             identity,
             codec,
@@ -273,6 +348,9 @@ impl JavaToBedrockEncoder {
             item_entity_type_id,
             creeper_entity_type_id,
             sheep_entity_type_id,
+            item_frame_entity_type_id,
+            glow_item_frame_entity_type_id,
+            text_display_entity_type_id,
             current_health: 20.0,
             max_health: 20.0,
             absorption: 0.0,
@@ -280,6 +358,8 @@ impl JavaToBedrockEncoder {
             local_selected_slot: 0,
             local_hotbar_is_shield: [false; 9],
             local_off_hand_is_shield: false,
+            local_crossbow_charged: [false; 9],
+            local_offhand_crossbow_charged: false,
             entities: FxHashMap::default(),
             players: FxHashMap::default(),
             objectives: FxHashMap::default(),
@@ -294,11 +374,87 @@ impl JavaToBedrockEncoder {
             open_container_menu_type: -1,
             open_container_entity_id: -1,
             override_opened_window: None,
+            beacon_levels: 0,
+            beacon_primary: 0,
+            beacon_secondary: 0,
+            crafter_disabled_mask: 0,
             vehicle_passengers: FxHashMap::default(),
             entity_flags: FxHashMap::default(),
             entity_flags_ext: FxHashMap::default(),
             last_hurt_tick: FxHashMap::default(),
+            waterlogged_blocks: FxHashSet::default(),
+            lodestone_tracks: FxHashMap::default(),
+            lodestone_by_id: FxHashMap::default(),
+            next_lodestone_id: 1,
+            item_frame_cache: FxHashMap::default(),
+            item_frame_by_pos: FxHashMap::default(),
+            pending_half_chests: FxHashMap::default(),
+            known_chests: FxHashSet::default(),
+            has_clock_sync: false,
+            last_clock_ticks: 0,
+            last_clock_game_time: 0,
+            clock_rate: 1.0,
         }
+    }
+
+    /// Convert a Java [`Slot`] into a Bedrock [`BedrockItemStack`], allocating or reusing
+    /// real lodestone compass tracking handles in this encoder's position-tracking table.
+    pub fn java_slot_to_bedrock_with_encoder(
+        &mut self,
+        slot: &Slot,
+        maps: &BedrockMappings,
+    ) -> BedrockItemStack {
+        let mut alloc = LodestoneTrackAlloc {
+            tracks: &mut self.lodestone_tracks,
+            by_id: &mut self.lodestone_by_id,
+            next_id: &mut self.next_lodestone_id,
+        };
+        java_slot_to_bedrock_inner(slot, maps, Some(&mut alloc))
+    }
+
+    /// Respond to a Bedrock `PositionTrackingDBClientRequest` (`154`) with a
+    /// `PositionTrackingDBServerBroadcast` (`153`) (`Update` if tracked with a valid
+    /// coordinate, else `NotFound`).
+    pub fn handle_position_tracking_request(&self, tracking_id: i32) -> RawBedrockPacket {
+        match self.lodestone_by_id.get(&tracking_id) {
+            Some(&(dim, Some(pos))) => {
+                let nbt = build_lodestone_tracking_nbt(tracking_id, dim, Some(pos));
+                self.codec.encode_position_tracking_db_broadcast(
+                    POS_TRACK_BROADCAST_UPDATE,
+                    tracking_id,
+                    &nbt,
+                )
+            }
+            Some(&(dim, None)) => {
+                let nbt = build_lodestone_tracking_nbt(tracking_id, dim, None);
+                self.codec.encode_position_tracking_db_broadcast(
+                    POS_TRACK_BROADCAST_NOT_FOUND,
+                    tracking_id,
+                    &nbt,
+                )
+            }
+            None => {
+                let nbt = build_lodestone_tracking_nbt(tracking_id, self.dimension, None);
+                self.codec.encode_position_tracking_db_broadcast(
+                    POS_TRACK_BROADCAST_NOT_FOUND,
+                    tracking_id,
+                    &nbt,
+                )
+            }
+        }
+    }
+
+    /// Look up the Java entity ID of a cached `ItemFrame` / `GlowItemFrame` projected onto
+    /// `pos`, so Bedrock right-click/punch interactions on the frame block can be routed back
+    /// into Java `INTERACT` / `ATTACK`.
+    pub fn item_frame_at(&self, pos: BedrockBlockPos) -> Option<i32> {
+        self.item_frame_by_pos.get(&pos).copied()
+    }
+
+    /// Encode the PS5-safe vanilla `TrimData` (`302`) packet to send during client join.
+    pub fn encode_join_trim_data(&self) -> RawBedrockPacket {
+        self.codec
+            .encode_trim_data(tables::VANILLA_TRIM_PATTERNS, tables::VANILLA_TRIM_MATERIALS)
     }
 
     /// Synchronize the local player's latest pose & client tick from inbound `PlayerAuthInput`.
@@ -321,6 +477,36 @@ impl JavaToBedrockEncoder {
         self.pitch = pitch;
         self.on_ground = on_ground;
         self.tick = tick;
+    }
+
+    /// Update a tracked player's skin once an async off-tick Mojang PNG fetch completes.
+    /// Emits `PlayerList::Add` (for retail `1.26.5x+` where `PlayerSkin` alone can silently fail)
+    /// followed by `PlayerSkin` (`0x5D`).
+    pub fn encode_skin_refresh(&mut self, uuid: Uuid, mut skin: BedrockSkin) -> Vec<RawBedrockPacket> {
+        crate::skin::sanitize_bedrock_skin(&mut skin, uuid);
+        let Some(info) = self.players.get_mut(&uuid) else {
+            return Vec::new();
+        };
+        info.skin = skin.clone();
+        info.list_sent = true;
+        let entity_unique_id = (uuid.as_u128() as i64).abs().max(1);
+        let entry = PlayerListAddEntry {
+            uuid,
+            entity_unique_id,
+            username: info.name.clone(),
+            xuid: String::new(),
+            platform_chat_id: String::new(),
+            build_platform: 8,
+            skin: skin.clone(),
+            is_teacher: false,
+            is_host: false,
+            is_sub_client: false,
+            color: 0xFFFF_FFFF,
+        };
+        vec![
+            self.codec.encode_player_list_add(&[entry]),
+            self.codec.encode_player_skin(uuid, &skin),
+        ]
     }
 
     /// Record the last block position interacted with by the Bedrock client (used as a
@@ -384,6 +570,13 @@ impl JavaToBedrockEncoder {
         self.open_container_menu_type = java_menu_type;
         self.open_container_entity_id = entity_unique_id;
         self.override_opened_window = Some(window_id);
+        self.beacon_levels = 0;
+        self.beacon_primary = 0;
+        self.beacon_secondary = 0;
+        self.crafter_disabled_mask = 0;
+        if entity_unique_id == -1 {
+            self.last_interacted_block = Some(pos);
+        }
         self.codec
             .encode_container_open(window_id, container_type, pos, entity_unique_id)
     }
@@ -401,6 +594,13 @@ impl JavaToBedrockEncoder {
         encode_container_close(window_id, container_type, server_initiated)
     }
 
+    /// Clear tracked open-container state when the Bedrock client closes `window_id`.
+    pub fn note_client_container_close(&mut self, window_id: u8) {
+        if self.open_container_id == Some(window_id) {
+            self.clear_open_container();
+        }
+    }
+
     fn clear_open_container(&mut self) {
         self.open_container_id = None;
         self.open_container_type = 0;
@@ -408,6 +608,58 @@ impl JavaToBedrockEncoder {
         self.open_container_menu_type = -1;
         self.open_container_entity_id = -1;
         self.override_opened_window = None;
+        self.beacon_levels = 0;
+        self.beacon_primary = 0;
+        self.beacon_secondary = 0;
+        self.crafter_disabled_mask = 0;
+    }
+
+    fn clear_local_blocking_and_emit(&mut self, out: &mut Vec<RawBedrockPacket>) {
+        let ext = self.entity_flags_ext.entry(self.player_entity_id).or_insert(0);
+        *ext &= !actor_flags_ext::BLOCKING;
+        let ext_val = *ext;
+        let flags_val = self
+            .entity_flags
+            .get(&self.player_entity_id)
+            .copied()
+            .unwrap_or(DEFAULT_LIVING_FLAGS);
+        out.push(self.codec.encode_set_actor_data(&SetActorDataPacket {
+            runtime_id: self.player_entity_id as u64,
+            metadata: vec![
+                (actor_data_key::FLAGS, ActorDataValue::Long(flags_val as i64)),
+                (
+                    actor_data_key::FLAGS_EXTENDED,
+                    ActorDataValue::Long(ext_val as i64),
+                ),
+            ],
+            int_properties: Vec::new(),
+            float_properties: Vec::new(),
+            tick: self.tick,
+        }));
+    }
+
+    fn emit_beacon_block_entity(&self, pos: BedrockBlockPos) -> RawBedrockPacket {
+        let mut nbt = Compound::new();
+        nbt.insert("id", Tag::String("Beacon".to_string()));
+        nbt.insert("x", Tag::Int(pos.x));
+        nbt.insert("y", Tag::Int(pos.y));
+        nbt.insert("z", Tag::Int(pos.z));
+        nbt.insert("isMovable", Tag::Byte(1));
+        nbt.insert("Levels", Tag::Int(self.beacon_levels));
+        nbt.insert("primary", Tag::Int(self.beacon_primary));
+        nbt.insert("secondary", Tag::Int(self.beacon_secondary));
+        self.codec.encode_block_entity_data(pos, &nbt)
+    }
+
+    fn emit_crafter_block_entity(&self, pos: BedrockBlockPos) -> RawBedrockPacket {
+        let mut nbt = Compound::new();
+        nbt.insert("id", Tag::String("Crafter".to_string()));
+        nbt.insert("x", Tag::Int(pos.x));
+        nbt.insert("y", Tag::Int(pos.y));
+        nbt.insert("z", Tag::Int(pos.z));
+        nbt.insert("isMovable", Tag::Byte(1));
+        nbt.insert("disabled_slots", Tag::Short(self.crafter_disabled_mask as i16));
+        self.codec.encode_block_entity_data(pos, &nbt)
     }
 
     fn encode_local_player_actor_data(&self) -> RawBedrockPacket {
@@ -436,7 +688,9 @@ impl JavaToBedrockEncoder {
         let mut w = BedrockWriter::with_capacity(24);
         match self.codec.version() {
             BedrockProtocolVersion::V944(_) => w.write_u_block_pos(pos),
-            BedrockProtocolVersion::V2225(_) => w.write_s_block_pos(pos),
+            BedrockProtocolVersion::V2225(_) | BedrockProtocolVersion::V2259(_) => {
+                w.write_s_block_pos(pos)
+            }
         }
         w.write_var_i32(event_type);
         w.write_var_i32(event_data);
@@ -447,7 +701,9 @@ impl JavaToBedrockEncoder {
         let mut w = BedrockWriter::with_capacity(16);
         match self.codec.version() {
             BedrockProtocolVersion::V944(_) => w.write_u_block_pos(pos),
-            BedrockProtocolVersion::V2225(_) => w.write_s_block_pos(pos),
+            BedrockProtocolVersion::V2225(_) | BedrockProtocolVersion::V2259(_) => {
+                w.write_s_block_pos(pos)
+            }
         }
         w.write_bool(front_side);
         RawBedrockPacket::new(PKT_OPEN_SIGN, w.into_bytes())
@@ -467,7 +723,7 @@ impl JavaToBedrockEncoder {
                     )
                 }
             }
-            BedrockProtocolVersion::V2225(_) => {
+            BedrockProtocolVersion::V2225(_) | BedrockProtocolVersion::V2259(_) => {
                 let mut w = BedrockWriter::with_capacity(bar.title.len() * 2 + 24);
                 w.write_var_i64(bar.bid);
                 w.write_u8(event_type);
@@ -481,38 +737,94 @@ impl JavaToBedrockEncoder {
         }
     }
 
-    fn maybe_chest_block_entity_packet(
-        &self,
+    fn on_chest_block_state_update(
+        &mut self,
         pos: BedrockBlockPos,
         state: BlockState,
-    ) -> Option<RawBedrockPacket> {
+        out: &mut Vec<RawBedrockPacket>,
+    ) {
         let name = state.block().name();
         if name == "minecraft:ender_chest" || !name.ends_with("chest") {
-            return None;
+            if self.known_chests.remove(&pos) {
+                self.pending_half_chests.retain(|_, (origin, _)| *origin != pos);
+            }
+            return;
         }
-        let chest_type = state.property("type")?;
-        let mut nbt = Compound::new();
-        nbt.insert("id", Tag::String("Chest".to_string()));
-        nbt.insert("x", Tag::Int(pos.x));
-        nbt.insert("y", Tag::Int(pos.y));
-        nbt.insert("z", Tag::Int(pos.z));
-        nbt.insert("isMovable", Tag::Byte(1));
-        nbt.insert("Findable", Tag::Byte(0));
+        let Some(chest_type) = state.property("type") else {
+            return;
+        };
+        if self.known_chests.len() > 65_536 {
+            self.known_chests.clear();
+            self.pending_half_chests.clear();
+        }
+        self.known_chests.insert(pos);
+
         if chest_type == "left" || chest_type == "right" {
-            let facing = state.property("facing")?;
+            let Some(facing) = state.property("facing") else {
+                return;
+            };
             let is_left = chest_type == "left";
             let (dx, dz) = match (facing, is_left) {
                 ("north", true) | ("south", false) => (1, 0),
                 ("north", false) | ("south", true) => (-1, 0),
                 ("east", true) | ("west", false) => (0, 1),
                 ("east", false) | ("west", true) => (0, -1),
-                _ => return None,
+                _ => return,
             };
-            nbt.insert("pairx", Tag::Int(pos.x + dx));
-            nbt.insert("pairz", Tag::Int(pos.z + dz));
-            nbt.insert("pairlead", Tag::Byte(i8::from(!is_left)));
+            let neighbor = BedrockBlockPos::new(pos.x + dx, pos.y, pos.z + dz);
+            let this_nbt = build_chest_pair_nbt(pos, Some((neighbor, is_left)));
+            out.push(self.codec.encode_block_entity_data(pos, &this_nbt));
+
+            if let Some((waiting_pos, waiting_is_left)) = self.pending_half_chests.remove(&pos) {
+                let partner_nbt = build_chest_pair_nbt(waiting_pos, Some((pos, waiting_is_left)));
+                out.push(self.codec.encode_block_entity_data(waiting_pos, &partner_nbt));
+            } else if self.known_chests.contains(&neighbor) {
+                let partner_nbt = build_chest_pair_nbt(neighbor, Some((pos, !is_left)));
+                out.push(self.codec.encode_block_entity_data(neighbor, &partner_nbt));
+            } else {
+                self.pending_half_chests.insert(neighbor, (pos, is_left));
+            }
+        } else {
+            self.pending_half_chests.retain(|_, (origin, _)| *origin != pos);
+            let single_nbt = build_chest_pair_nbt(pos, None);
+            out.push(self.codec.encode_block_entity_data(pos, &single_nbt));
         }
-        Some(self.codec.encode_block_entity_data(pos, &nbt))
+    }
+
+    fn update_local_hotbar_crossbow(
+        &mut self,
+        hb: usize,
+        is_charged: bool,
+        out: &mut Vec<RawBedrockPacket>,
+    ) {
+        if hb >= 9 {
+            return;
+        }
+        let prev = self.local_crossbow_charged[hb];
+        self.local_crossbow_charged[hb] = is_charged;
+        if !prev && is_charged && hb == usize::from(self.local_selected_slot.min(8)) {
+            out.push(self.codec.encode_actor_event(
+                self.player_entity_id as u64,
+                tables::actor_event::FINISHED_CHARGING_ITEM,
+                0,
+            ));
+        }
+    }
+
+    fn update_local_offhand_crossbow(
+        &mut self,
+        is_charged: bool,
+        out: &mut Vec<RawBedrockPacket>,
+    ) {
+        let prev = self.local_offhand_crossbow_charged;
+        self.local_offhand_crossbow_charged = is_charged;
+        if !prev && is_charged {
+            out.push(self.codec.encode_actor_event(
+                self.player_entity_id as u64,
+                tables::actor_event::FINISHED_CHARGING_ITEM,
+                0,
+            ));
+        }
     }
 
     fn set_dimension(&mut self, dim_name: &str) {
@@ -599,6 +911,27 @@ impl JavaToBedrockEncoder {
             BedrockNativeOut::SubChunkRaw(body) => {
                 out.push(RawBedrockPacket::new(PKT_SUB_CHUNK, body.clone()));
             }
+            BedrockNativeOut::LevelEvent {
+                event_id,
+                pos,
+                data,
+            } => {
+                out.push(encode_level_event(
+                    *event_id,
+                    Vec3f::new(pos[0], pos[1], pos[2]),
+                    *data,
+                ));
+            }
+            BedrockNativeOut::InventorySlotRaw {
+                window_id,
+                slot,
+                item,
+            } => {
+                out.push(
+                    self.codec
+                        .encode_inventory_slot(u32::from(*window_id), *slot, item),
+                );
+            }
             BedrockNativeOut::Disconnect { reason } => {
                 out.push(self.codec.encode_disconnect(reason));
             }
@@ -627,7 +960,10 @@ impl JavaToBedrockEncoder {
                     // Bedrock 1.26.60+/2225+ requires JigsawStructureData (0x139) and VoxelShapes (0x151)
                     // BEFORE StartGame; omitting JigsawStructureData triggers DisconnectReason 148
                     // (MissingStructureData / "Boat").
-                    if matches!(self.codec.version(), BedrockProtocolVersion::V2225(_)) {
+                    if matches!(
+                        self.codec.version(),
+                        BedrockProtocolVersion::V2225(_) | BedrockProtocolVersion::V2259(_)
+                    ) {
                         out.to_bedrock.push(encode_jigsaw_structure_data_empty());
                         out.to_bedrock.push(encode_voxel_shapes_empty());
                     }
@@ -668,7 +1004,7 @@ impl JavaToBedrockEncoder {
                     out.to_bedrock
                         .push(self.codec.encode_creative_content(&maps.creative_content_blob));
                     let crafting_pkt = match self.codec.version() {
-                        BedrockProtocolVersion::V2225(_) => {
+                        BedrockProtocolVersion::V2225(_) | BedrockProtocolVersion::V2259(_) => {
                             recipes::global_crafting_data_v2225().clone()
                         }
                         BedrockProtocolVersion::V944(_) => {
@@ -676,6 +1012,7 @@ impl JavaToBedrockEncoder {
                         }
                     };
                     out.to_bedrock.push(crafting_pkt);
+                    out.to_bedrock.push(self.encode_join_trim_data());
                     out.to_bedrock
                         .push(encode_chunk_radius_updated(self.chunk_radius));
                     out.to_bedrock.push(encode_network_chunk_publisher_update(
@@ -724,12 +1061,21 @@ impl JavaToBedrockEncoder {
                 self.entities.clear();
                 self.vehicle_passengers.clear();
                 self.last_hurt_tick.clear();
+                self.waterlogged_blocks.clear();
+                self.item_frame_cache.clear();
+                self.item_frame_by_pos.clear();
+                self.pending_half_chests.clear();
+                self.known_chests.clear();
                 self.entity_flags.retain(|&id, _| id == self.player_entity_id);
                 self.entity_flags_ext
                     .retain(|&id, _| id == self.player_entity_id);
                 let is_death_respawn = pkt.data_to_keep == 0;
-                out.to_bedrock.push(encode_set_player_game_type(
-                    tables::java_gamemode_to_bedrock(pkt.common.game_type.0),
+                let bgm = tables::java_gamemode_to_bedrock(pkt.common.game_type.0);
+                out.to_bedrock.push(encode_set_player_game_type(bgm));
+                out.to_bedrock.push(encode_update_player_game_type(
+                    bgm,
+                    i64::from(self.player_entity_id),
+                    self.tick,
                 ));
                 if self.dimension != prev_dim {
                     // Defer ChangeDimension until PLAYER_POSITION delivers the real destination
@@ -879,19 +1225,21 @@ impl JavaToBedrockEncoder {
                 out.to_bedrock
                     .push(self.codec.encode_update_block(pos, rid, 3, 0));
                 if is_waterlogged {
+                    if self.waterlogged_blocks.len() > 65_536 {
+                        self.waterlogged_blocks.clear();
+                    }
+                    self.waterlogged_blocks.insert(pos);
                     out.to_bedrock.push(
                         self.codec
                             .encode_update_block(pos, maps.water_runtime_id, 3, 1),
                     );
-                } else {
+                } else if self.waterlogged_blocks.remove(&pos) || pkt.state.is_air() {
                     out.to_bedrock.push(
                         self.codec
                             .encode_update_block(pos, maps.air_runtime_id, 3, 1),
                     );
                 }
-                if let Some(chest_be) = self.maybe_chest_block_entity_packet(pos, pkt.state) {
-                    out.to_bedrock.push(chest_be);
-                }
+                self.on_chest_block_state_update(pos, pkt.state, &mut out.to_bedrock);
             }
             id if id == jc::SECTION_BLOCKS_UPDATE => {
                 if let (Ok(sec_packed), Ok(count)) = (i64::decode(&mut r), VarInt::decode(&mut r)) {
@@ -921,6 +1269,10 @@ impl JavaToBedrockEncoder {
                             synced_update_type: 0,
                         });
                         if wl {
+                            if self.waterlogged_blocks.len() > 65_536 {
+                                self.waterlogged_blocks.clear();
+                            }
+                            self.waterlogged_blocks.insert(pos);
                             layer1.push(SubChunkBlockEntry {
                                 pos,
                                 runtime_id: maps.water_runtime_id,
@@ -928,13 +1280,23 @@ impl JavaToBedrockEncoder {
                                 synced_update_entity_unique_id: 0,
                                 synced_update_type: 0,
                             });
+                        } else if self.waterlogged_blocks.remove(&pos) || state_id == 0 {
+                            layer1.push(SubChunkBlockEntry {
+                                pos,
+                                runtime_id: maps.air_runtime_id,
+                                flags: 3,
+                                synced_update_entity_unique_id: 0,
+                                synced_update_type: 0,
+                            });
                         }
                         if let Ok(raw_state) = u16::try_from(state_id)
                             && usize::from(raw_state) < BlockState::count()
-                            && let Some(chest_be) =
-                                self.maybe_chest_block_entity_packet(pos, BlockState(raw_state))
                         {
-                            chest_bes.push(chest_be);
+                            self.on_chest_block_state_update(
+                                pos,
+                                BlockState(raw_state),
+                                &mut chest_bes,
+                            );
                         }
                     }
                     if !layer0.is_empty() {
@@ -949,10 +1311,48 @@ impl JavaToBedrockEncoder {
             id if id == jc::BLOCK_ENTITY_DATA => {
                 if let Ok(pkt) = jw::BlockEntityData::decode(&mut r) {
                     let pos = BedrockBlockPos::new(pkt.pos.x, pkt.pos.y, pkt.pos.z);
-                    let bedrock_nbt =
+                    let mut bedrock_nbt =
                         convert_java_block_entity_nbt(pos, pkt.entity_type, &pkt.tag, maps);
+                    let mut extra_partner = None;
+                    if bedrock_nbt.get_str("id") == Some("Chest") {
+                        if self.known_chests.len() > 65_536 {
+                            self.known_chests.clear();
+                            self.pending_half_chests.clear();
+                        }
+                        self.known_chests.insert(pos);
+                        if let Some((waiting_pos, waiting_is_left)) =
+                            self.pending_half_chests.remove(&pos)
+                        {
+                            bedrock_nbt.insert("pairx", Tag::Int(waiting_pos.x));
+                            bedrock_nbt.insert("pairz", Tag::Int(waiting_pos.z));
+                            bedrock_nbt
+                                .insert("pairlead", Tag::Byte(i8::from(waiting_is_left)));
+                            let partner_nbt =
+                                build_chest_pair_nbt(waiting_pos, Some((pos, waiting_is_left)));
+                            extra_partner = Some((waiting_pos, partner_nbt));
+                        } else if let (Some(Tag::Int(px)), Some(Tag::Int(pz))) =
+                            (bedrock_nbt.get("pairx"), bedrock_nbt.get("pairz"))
+                        {
+                            let neighbor = BedrockBlockPos::new(*px, pos.y, *pz);
+                            let this_is_left = !matches!(
+                                bedrock_nbt.get("pairlead"),
+                                Some(Tag::Byte(b)) if *b != 0
+                            );
+                            if self.known_chests.contains(&neighbor) {
+                                let partner_nbt =
+                                    build_chest_pair_nbt(neighbor, Some((pos, !this_is_left)));
+                                extra_partner = Some((neighbor, partner_nbt));
+                            } else {
+                                self.pending_half_chests.insert(neighbor, (pos, this_is_left));
+                            }
+                        }
+                    }
                     out.to_bedrock
                         .push(self.codec.encode_block_entity_data(pos, &bedrock_nbt));
+                    if let Some((partner_pos, partner_nbt)) = extra_partner {
+                        out.to_bedrock
+                            .push(self.codec.encode_block_entity_data(partner_pos, &partner_nbt));
+                    }
                 }
             }
             id if id == jc::BLOCK_EVENT => {
@@ -987,8 +1387,16 @@ impl JavaToBedrockEncoder {
                                 .iter()
                                 .find(|p| p.name == "textures")
                                 .map(|p| p.value.as_str());
-                            let (skin, _pending_fetch) = crate::skin::JavaSkinCache::global()
-                                .resolve_from_textures_property(entry.profile_id, textures_b64);
+                            let (mut skin, pending_fetch) = crate::skin::JavaSkinCache::global()
+                                .resolve_from_textures_property_full(
+                                    entry.profile_id,
+                                    textures_b64,
+                                );
+                            crate::skin::sanitize_bedrock_skin(&mut skin, entry.profile_id);
+                            if let Some((url, slim, cape_url)) = pending_fetch {
+                                out.pending_skin_fetches
+                                    .push((entry.profile_id, url, slim, cape_url));
+                            }
                             self.players.insert(
                                 entry.profile_id,
                                 TrackedPlayerInfo {
@@ -1037,12 +1445,44 @@ impl JavaToBedrockEncoder {
                 let Ok(pkt) = jw::AddEntity::decode(&mut r) else {
                     return out;
                 };
+                let is_item_frame = pkt.entity_type == self.item_frame_entity_type_id
+                    || pkt.entity_type == self.glow_item_frame_entity_type_id;
+                if is_item_frame {
+                    // Bedrock item frames are blocks + block entities, never actors.
+                    let pos = BedrockBlockPos::new(
+                        pkt.x.floor() as i32,
+                        pkt.y.floor() as i32,
+                        pkt.z.floor() as i32,
+                    );
+                    let facing = pkt.data.clamp(0, 5) as u8;
+                    let glow = pkt.entity_type == self.glow_item_frame_entity_type_id;
+                    let frame = CachedItemFrame {
+                        pos,
+                        facing,
+                        glow,
+                        item: None,
+                        item_nbt: None,
+                        has_map: false,
+                        rotation: 0,
+                    };
+                    let rid = bedrock_item_frame_runtime_id(glow, facing, false);
+                    let nbt = build_item_frame_block_entity_nbt(&frame);
+                    self.item_frame_cache.insert(pkt.id, frame);
+                    self.item_frame_by_pos.insert(pos, pkt.id);
+                    out.to_bedrock
+                        .push(self.codec.encode_update_block(pos, rid, 3, 0));
+                    out.to_bedrock
+                        .push(self.codec.encode_block_entity_data(pos, &nbt));
+                    return out;
+                }
+
                 let yaw = (pkt.y_rot.0 as f32) * (360.0 / 256.0);
                 let pitch = (pkt.x_rot.0 as f32) * (360.0 / 256.0);
                 let head_yaw = (pkt.y_head_rot.0 as f32) * (360.0 / 256.0);
                 let is_player = pkt.entity_type == self.player_entity_type_id;
                 let is_item = pkt.entity_type == self.item_entity_type_id;
                 let is_creeper = pkt.entity_type == self.creeper_entity_type_id;
+                let is_text_display = pkt.entity_type == self.text_display_entity_type_id;
                 let pos = Vec3f::new(pkt.x as f32, pkt.y as f32, pkt.z as f32);
                 let vel = Vec3f::new(
                     pkt.movement.x as f32,
@@ -1065,6 +1505,8 @@ impl JavaToBedrockEncoder {
                         is_player,
                         is_item,
                         is_creeper,
+                        is_text_display,
+                        creeper_primed: false,
                         item_spawned: false,
                         main_hand_is_shield: false,
                         off_hand_is_shield: false,
@@ -1115,6 +1557,38 @@ impl JavaToBedrockEncoder {
                     // Defer AddItemActor until SET_ENTITY_DATA(8, ItemStack) delivers the real
                     // dropped item stack (preserving `pos` and `vel` above without spawning a
                     // dummy stone item or duplicating the runtime ID).
+                } else if is_text_display {
+                    out.to_bedrock.push(self.codec.encode_add_actor(
+                        i64::from(pkt.id),
+                        pkt.id as u64,
+                        "minecraft:armor_stand",
+                        pos,
+                        vel,
+                        pitch,
+                        yaw,
+                        head_yaw,
+                    ));
+                    let holo_flags = actor_flags::INVISIBLE
+                        | actor_flags::CAN_SHOW_NAMETAG
+                        | actor_flags::ALWAYS_SHOW_NAMETAG;
+                    self.entity_flags.insert(pkt.id, holo_flags);
+                    out.to_bedrock.push(self.codec.encode_set_actor_data(
+                        &SetActorDataPacket {
+                            runtime_id: pkt.id as u64,
+                            metadata: vec![
+                                (actor_data_key::FLAGS, ActorDataValue::Long(holo_flags as i64)),
+                                (tables::DATA_KEY_WIDTH, ActorDataValue::Float(0.0)),
+                                (tables::DATA_KEY_HEIGHT, ActorDataValue::Float(0.0)),
+                                (
+                                    tables::DATA_KEY_ALWAYS_SHOW_NAMETAG,
+                                    ActorDataValue::Byte(1),
+                                ),
+                            ],
+                            int_properties: Vec::new(),
+                            float_properties: Vec::new(),
+                            tick: self.tick,
+                        },
+                    ));
                 } else {
                     let bedrock_type = maps.java_entity_to_bedrock(pkt.entity_type);
                     out.to_bedrock.push(self.codec.encode_add_actor(
@@ -1403,10 +1877,89 @@ impl JavaToBedrockEncoder {
                 if let (Ok(eid), Ok(items)) =
                     (VarInt::decode(&mut r), decode_entity_metadata(&mut r))
                 {
+                    if self.item_frame_cache.contains_key(&eid.0) {
+                        let mut dirty = false;
+                        let mut block_dirty = false;
+                        for item in items {
+                            match (item.index, item.value) {
+                                (8, EntityDataValue::Direction(dir)) => {
+                                    if let Some(frame) = self.item_frame_cache.get_mut(&eid.0) {
+                                        let next_facing = dir.0.min(5);
+                                        if frame.facing != next_facing {
+                                            frame.facing = next_facing;
+                                            block_dirty = true;
+                                        }
+                                    }
+                                }
+                                (8 | 9, EntityDataValue::ItemStack(slot)) => {
+                                    let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
+                                    let mut alloc = LodestoneTrackAlloc {
+                                        tracks: &mut self.lodestone_tracks,
+                                        by_id: &mut self.lodestone_by_id,
+                                        next_id: &mut self.next_lodestone_id,
+                                    };
+                                    let item_nbt =
+                                        slot_to_bedrock_item_compound(&slot, maps, Some(&mut alloc));
+                                    let is_map = slot.0.as_ref().is_some_and(|s| {
+                                        !s.is_empty() && s.item.name() == "minecraft:filled_map"
+                                    });
+                                    if let Some(frame) = self.item_frame_cache.get_mut(&eid.0) {
+                                        frame.item = if bstack.network_id != 0 {
+                                            Some(bstack)
+                                        } else {
+                                            None
+                                        };
+                                        frame.item_nbt = item_nbt;
+                                        if frame.has_map != is_map {
+                                            frame.has_map = is_map;
+                                            block_dirty = true;
+                                        }
+                                        dirty = true;
+                                    }
+                                }
+                                (9 | 10, EntityDataValue::Int(rot)) => {
+                                    if let Some(frame) = self.item_frame_cache.get_mut(&eid.0) {
+                                        frame.rotation = rot;
+                                        dirty = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if (dirty || block_dirty)
+                            && let Some(frame) = self.item_frame_cache.get(&eid.0)
+                        {
+                            if block_dirty {
+                                let rid = bedrock_item_frame_runtime_id(
+                                    frame.glow,
+                                    frame.facing,
+                                    frame.has_map,
+                                );
+                                out.to_bedrock
+                                    .push(self.codec.encode_update_block(frame.pos, rid, 3, 0));
+                            }
+                            let nbt = build_item_frame_block_entity_nbt(frame);
+                            out.to_bedrock
+                                .push(self.codec.encode_block_entity_data(frame.pos, &nbt));
+                        }
+                        return out;
+                    }
+
+                    let is_text_display = self
+                        .entities
+                        .get(&eid.0)
+                        .is_some_and(|e| e.is_text_display);
+                    let default_flags = if is_text_display {
+                        actor_flags::INVISIBLE
+                            | actor_flags::CAN_SHOW_NAMETAG
+                            | actor_flags::ALWAYS_SHOW_NAMETAG
+                    } else {
+                        DEFAULT_LIVING_FLAGS
+                    };
                     let mut flags = *self
                         .entity_flags
                         .entry(eid.0)
-                        .or_insert(DEFAULT_LIVING_FLAGS);
+                        .or_insert(default_flags);
                     let mut flags_ext = *self.entity_flags_ext.entry(eid.0).or_insert(0);
                     let mut has_flags = false;
                     let mut has_flags_ext = false;
@@ -1438,6 +1991,13 @@ impl JavaToBedrockEncoder {
                                 }
                                 if ((b as u8) & 0x80) != 0 {
                                     flags |= actor_flags::GLIDING;
+                                }
+                                if is_text_display {
+                                    flags |= actor_flags::INVISIBLE
+                                        | actor_flags::CAN_SHOW_NAMETAG
+                                        | actor_flags::ALWAYS_SHOW_NAMETAG;
+                                    flags &= !(actor_flags::HAS_GRAVITY
+                                        | actor_flags::HAS_COLLISION);
                                 }
                             }
                             (1, EntityDataValue::Int(air)) => {
@@ -1487,7 +2047,7 @@ impl JavaToBedrockEncoder {
                             }
                             (5, EntityDataValue::Boolean(no_gravity)) => {
                                 has_flags = true;
-                                if no_gravity {
+                                if no_gravity || is_text_display {
                                     flags &= !actor_flags::HAS_GRAVITY;
                                 } else {
                                     flags |= actor_flags::HAS_GRAVITY;
@@ -1511,8 +2071,8 @@ impl JavaToBedrockEncoder {
                             {
                                 // Spawn item actor with real ItemStack & cached throw velocity.
                                 // Remove prior actor if stack metadata updates after initial spawn.
+                                let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
                                 if let Some(ent) = self.entities.get_mut(&eid.0) {
-                                    let bstack = java_slot_to_bedrock(&slot, maps);
                                     if ent.item_spawned {
                                         out.to_bedrock.push(encode_remove_actor(i64::from(eid.0)));
                                     }
@@ -1541,6 +2101,10 @@ impl JavaToBedrockEncoder {
                                 } else {
                                     flags &= !actor_flags::USING_ITEM;
                                 }
+                                meta.push((
+                                    actor_data_key::USING_ITEM,
+                                    ActorDataValue::Byte(i8::from(using_item)),
+                                ));
                                 if spin_attack {
                                     flags |= ACTOR_FLAG_SPIN_ATTACK;
                                 } else {
@@ -1597,7 +2161,19 @@ impl JavaToBedrockEncoder {
                                     actor_data_key::SWELL_DIRECTION,
                                     ActorDataValue::Int(swell_dir),
                                 ));
+                                let was_primed =
+                                    self.entities.get(&eid.0).is_some_and(|e| e.creeper_primed);
                                 if swell_dir > 0 {
+                                    if let Some(ent) = self.entities.get_mut(&eid.0) {
+                                        ent.creeper_primed = true;
+                                    }
+                                    if !was_primed {
+                                        out.to_bedrock.push(self.codec.encode_actor_event(
+                                            eid.0 as u64,
+                                            tables::actor_event::PRIME_CREEPER,
+                                            0,
+                                        ));
+                                    }
                                     flags |= actor_flags::IGNITED;
                                     meta.push((
                                         actor_data_key::FUSE_TIME,
@@ -1605,6 +2181,9 @@ impl JavaToBedrockEncoder {
                                     ));
                                     meta.push((actor_data_key::SWELL, ActorDataValue::Int(1)));
                                 } else {
+                                    if let Some(ent) = self.entities.get_mut(&eid.0) {
+                                        ent.creeper_primed = false;
+                                    }
                                     flags &= !actor_flags::IGNITED;
                                     meta.push((actor_data_key::SWELL, ActorDataValue::Int(0)));
                                 }
@@ -1656,6 +2235,21 @@ impl JavaToBedrockEncoder {
                                     flags &= !ACTOR_FLAG_SHEARED;
                                 }
                             }
+                            (23, EntityDataValue::Component(txt)) if is_text_display => {
+                                has_flags = true;
+                                flags |= actor_flags::INVISIBLE
+                                    | actor_flags::CAN_SHOW_NAMETAG
+                                    | actor_flags::ALWAYS_SHOW_NAMETAG;
+                                flags &= !(actor_flags::HAS_GRAVITY | actor_flags::HAS_COLLISION);
+                                meta.push((
+                                    actor_data_key::NAMETAG,
+                                    ActorDataValue::String(java_text_to_bedrock_legacy(&txt)),
+                                ));
+                                meta.push((
+                                    tables::DATA_KEY_ALWAYS_SHOW_NAMETAG,
+                                    ActorDataValue::Byte(1),
+                                ));
+                            }
                             _ => {}
                         }
                     }
@@ -1691,7 +2285,7 @@ impl JavaToBedrockEncoder {
                         .map(|e| e.armor.clone())
                         .unwrap_or_else(|| std::array::from_fn(|_| BedrockItemStack::air()));
                     for e in pkt.slots {
-                        let bstack = java_slot_to_bedrock(&e.stack, maps);
+                        let bstack = self.java_slot_to_bedrock_with_encoder(&e.stack, maps);
                         let is_shield = shield_nid != 0 && bstack.network_id == shield_nid;
                         match e.slot {
                             EquipmentSlot::MainHand => {
@@ -1760,6 +2354,18 @@ impl JavaToBedrockEncoder {
             id if id == jc::REMOVE_ENTITIES => {
                 if let Ok(pkt) = jw::RemoveEntities::decode(&mut r) {
                     for eid in pkt.entity_ids {
+                        if let Some(frame) = self.item_frame_cache.remove(&eid) {
+                            if self.item_frame_by_pos.get(&frame.pos) == Some(&eid) {
+                                self.item_frame_by_pos.remove(&frame.pos);
+                            }
+                            out.to_bedrock.push(self.codec.encode_update_block(
+                                frame.pos,
+                                maps.air_runtime_id,
+                                3,
+                                0,
+                            ));
+                            continue;
+                        }
                         self.entities.remove(&eid);
                         self.vehicle_passengers.remove(&eid);
                         self.entity_flags.remove(&eid);
@@ -1774,8 +2380,11 @@ impl JavaToBedrockEncoder {
                     // Deduplicate against same-tick DamageEvent so the victim does not flash twice.
                     if self.last_hurt_tick.get(&eid.0).copied() != Some(self.tick) {
                         self.last_hurt_tick.insert(eid.0, self.tick);
-                        out.to_bedrock
-                            .push(self.codec.encode_actor_event(eid.0 as u64, 2, 0));
+                        out.to_bedrock.push(self.codec.encode_actor_event(
+                            eid.0 as u64,
+                            tables::actor_event::HURT,
+                            0,
+                        ));
                     }
                 }
             }
@@ -1783,8 +2392,11 @@ impl JavaToBedrockEncoder {
                 if let Ok(pkt) = jw::DamageEvent::decode(&mut r) {
                     if self.last_hurt_tick.get(&pkt.entity_id).copied() != Some(self.tick) {
                         self.last_hurt_tick.insert(pkt.entity_id, self.tick);
-                        out.to_bedrock
-                            .push(self.codec.encode_actor_event(pkt.entity_id as u64, 2, 0));
+                        out.to_bedrock.push(self.codec.encode_actor_event(
+                            pkt.entity_id as u64,
+                            tables::actor_event::HURT,
+                            0,
+                        ));
                     }
                 }
             }
@@ -1798,68 +2410,97 @@ impl JavaToBedrockEncoder {
                             Vec3f::new(self.pos_x as f32, self.pos_y as f32, self.pos_z as f32)
                         });
                     match event_id {
-                        3 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 3, 0)), // Death
-                        4 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 4, 0)), // StartAttacking
-                        6 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 6, 0)), // TamingFailed
-                        7 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 7, 0)), // TamingSucceeded
-                        9 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 57, 0)), // Feed / eat burst
-                        10 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 10, 0)), // EatGrass
-                        17 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 25, 0)), // FireworksExplode
-                        18 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 21, 0)), // LoveHearts
+                        9 => out.to_bedrock.push(self.codec.encode_actor_event(
+                            entity_id as u64,
+                            tables::actor_event::FEED,
+                            0,
+                        )),
+                        18 => out.to_bedrock.push(self.codec.encode_actor_event(
+                            entity_id as u64,
+                            tables::actor_event::LOVE_HEARTS,
+                            0,
+                        )),
                         29 => out.to_bedrock.push(self.codec.encode_play_sound(
                             "item.shield.block",
                             pos,
                             1.0,
                             1.0,
                         )),
-                        30 | 47..=52 => out.to_bedrock.push(self.codec.encode_play_sound(
+                        30 => {
+                            out.to_bedrock.push(self.codec.encode_play_sound(
+                                "random.break",
+                                pos,
+                                1.0,
+                                1.0,
+                            ));
+                            if entity_id == self.player_entity_id {
+                                self.clear_local_blocking_and_emit(&mut out.to_bedrock);
+                            }
+                        }
+                        47..=52 | 65 | 68 => out.to_bedrock.push(self.codec.encode_play_sound(
                             "random.break",
                             pos,
                             1.0,
                             1.0,
                         )),
-                        35 => out
-                            .to_bedrock
-                            .push(self.codec.encode_actor_event(entity_id as u64, 65, 0)), // TalismanActivate (Totem)
-                        _ => {}
+                        other => {
+                            if let Some(bedrock_ev) =
+                                tables::java_entity_event_to_bedrock_actor_event(other)
+                            {
+                                out.to_bedrock.push(self.codec.encode_actor_event(
+                                    entity_id as u64,
+                                    bedrock_ev,
+                                    0,
+                                ));
+                            }
+                        }
                     }
                 }
             }
             id if id == jc::ANIMATE => {
                 if let Ok(pkt) = jw::Animate::decode(&mut r) {
-                    let bedrock_action = match pkt.action {
-                        0 | 3 => Some(1), // SwingArm
-                        2 => Some(3),     // StopSleep
-                        4 => Some(4),     // CriticalHit
-                        5 => Some(5),     // MagicCriticalHit
-                        _ => None,
-                    };
-                    if let Some(act) = bedrock_action {
-                        out.to_bedrock
-                            .push(self.codec.encode_animate(act, pkt.id as u64));
+                    let is_non_player_mob = pkt.id != self.player_entity_id
+                        && self.entities.get(&pkt.id).is_some_and(|e| !e.is_player);
+                    if matches!(pkt.action, 0 | 3) && is_non_player_mob {
+                        // Bedrock plays melee arm-swing animations on non-player mobs via
+                        // `ActorEvent::START_ATTACKING` (4); `Animate(1)` only animates players.
+                        out.to_bedrock.push(self.codec.encode_actor_event(
+                            pkt.id as u64,
+                            tables::actor_event::START_ATTACKING,
+                            0,
+                        ));
+                    } else {
+                        let bedrock_action = match pkt.action {
+                            0 | 3 => Some(1), // SwingArm
+                            2 => Some(3),     // StopSleep
+                            4 => Some(4),     // CriticalHit
+                            5 => Some(5),     // MagicCriticalHit
+                            _ => None,
+                        };
+                        if let Some(act) = bedrock_action {
+                            out.to_bedrock
+                                .push(self.codec.encode_animate(act, pkt.id as u64));
+                        }
                     }
                 }
             }
             id if id == jc::SWING_ANIMATION => {
                 if let Ok(pkt) = jw::SwingAnimation::decode(&mut r) {
-                    out.to_bedrock
-                        .push(self.codec.encode_animate(1, pkt.entity_id as u64));
+                    let is_non_player_mob = pkt.entity_id != self.player_entity_id
+                        && self
+                            .entities
+                            .get(&pkt.entity_id)
+                            .is_some_and(|e| !e.is_player);
+                    if is_non_player_mob {
+                        out.to_bedrock.push(self.codec.encode_actor_event(
+                            pkt.entity_id as u64,
+                            tables::actor_event::START_ATTACKING,
+                            0,
+                        ));
+                    } else {
+                        out.to_bedrock
+                            .push(self.codec.encode_animate(1, pkt.entity_id as u64));
+                    }
                 }
             }
             id if id == jc::UPDATE_MOB_EFFECT => {
@@ -1870,7 +2511,7 @@ impl JavaToBedrockEncoder {
                     VarInt::decode(&mut r),
                     u8::decode(&mut r),
                 ) {
-                    let bedrock_eff = maps.java_effect_to_bedrock(effect.0);
+                    let bedrock_eff = java_mob_effect_id_to_bedrock(effect.0, maps);
                     out.to_bedrock.push(encode_mob_effect(
                         eid.0 as u64,
                         1, // Add
@@ -1885,7 +2526,7 @@ impl JavaToBedrockEncoder {
             }
             id if id == jc::REMOVE_MOB_EFFECT => {
                 if let (Ok(eid), Ok(effect)) = (VarInt::decode(&mut r), VarInt::decode(&mut r)) {
-                    let bedrock_eff = maps.java_effect_to_bedrock(effect.0);
+                    let bedrock_eff = java_mob_effect_id_to_bedrock(effect.0, maps);
                     out.to_bedrock.push(encode_mob_effect(
                         eid.0 as u64,
                         3, // Remove
@@ -1900,10 +2541,40 @@ impl JavaToBedrockEncoder {
             }
             id if id == jc::SET_PASSENGERS => {
                 if let Ok(pkt) = jw::SetPassengers::decode(&mut r) {
-                    // Unlink previous passengers no longer riding
-                    if let Some(prev) = self.vehicle_passengers.get(&pkt.vehicle) {
-                        for &old_p in prev {
+                    // Unlink previous passengers no longer riding and reset their seat metadata.
+                    if let Some(prev) = self.vehicle_passengers.get(&pkt.vehicle).cloned() {
+                        for old_p in prev {
                             if !pkt.passengers.contains(&old_p) {
+                                out.to_bedrock.push(self.codec.encode_set_actor_data(
+                                    &SetActorDataPacket {
+                                        runtime_id: old_p as u64,
+                                        metadata: vec![
+                                            (
+                                                tables::DATA_KEY_SEAT_OFFSET,
+                                                ActorDataValue::Vec3f(Vec3f::ZERO),
+                                            ),
+                                            (
+                                                tables::DATA_KEY_SEAT_LOCK_PASSENGER_ROTATION,
+                                                ActorDataValue::Byte(0),
+                                            ),
+                                            (
+                                                tables::DATA_KEY_SEAT_LOCK_PASSENGER_ROTATION_DEGREES,
+                                                ActorDataValue::Float(0.0),
+                                            ),
+                                            (
+                                                tables::DATA_KEY_SEAT_ROTATION_OFFSET,
+                                                ActorDataValue::Byte(0),
+                                            ),
+                                            (
+                                                tables::DATA_KEY_SEAT_ROTATION_OFFSET_DEGREES,
+                                                ActorDataValue::Float(0.0),
+                                            ),
+                                        ],
+                                        int_properties: Vec::new(),
+                                        float_properties: Vec::new(),
+                                        tick: self.tick,
+                                    },
+                                ));
                                 out.to_bedrock.push(encode_set_entity_link(
                                     i64::from(pkt.vehicle),
                                     i64::from(old_p),
@@ -1915,7 +2586,50 @@ impl JavaToBedrockEncoder {
                             }
                         }
                     }
+                    let veh_name = self
+                        .entities
+                        .get(&pkt.vehicle)
+                        .and_then(|veh| {
+                            mc_data::registry::entry_name("minecraft:entity_type", veh.entity_type)
+                        })
+                        .unwrap_or("");
+                    let passenger_count = pkt.passengers.len();
                     for (idx, &p) in pkt.passengers.iter().enumerate() {
+                        let seat = tables::vehicle_seat_config(veh_name, idx, passenger_count);
+                        out.to_bedrock.push(self.codec.encode_set_actor_data(
+                            &SetActorDataPacket {
+                                runtime_id: p as u64,
+                                metadata: vec![
+                                    (
+                                        tables::DATA_KEY_SEAT_OFFSET,
+                                        ActorDataValue::Vec3f(Vec3f::new(
+                                            seat.offset[0],
+                                            seat.offset[1],
+                                            seat.offset[2],
+                                        )),
+                                    ),
+                                    (
+                                        tables::DATA_KEY_SEAT_LOCK_PASSENGER_ROTATION,
+                                        ActorDataValue::Byte(i8::from(seat.lock_rotation)),
+                                    ),
+                                    (
+                                        tables::DATA_KEY_SEAT_LOCK_PASSENGER_ROTATION_DEGREES,
+                                        ActorDataValue::Float(seat.lock_rotation_degrees),
+                                    ),
+                                    (
+                                        tables::DATA_KEY_SEAT_ROTATION_OFFSET,
+                                        ActorDataValue::Byte(i8::from(seat.rotation_offset)),
+                                    ),
+                                    (
+                                        tables::DATA_KEY_SEAT_ROTATION_OFFSET_DEGREES,
+                                        ActorDataValue::Float(seat.rotation_offset_degrees),
+                                    ),
+                                ],
+                                int_properties: Vec::new(),
+                                float_properties: Vec::new(),
+                                tick: self.tick,
+                            },
+                        ));
                         let link_type = if idx == 0 { 1 } else { 2 };
                         out.to_bedrock.push(encode_set_entity_link(
                             i64::from(pkt.vehicle),
@@ -2007,41 +2721,60 @@ impl JavaToBedrockEncoder {
                     let shield_nid = maps.shield_network_id();
                     let n_items = count.0.clamp(0, 128) as usize;
                     let mut items = Vec::with_capacity(n_items);
+                    let mut charged_flags = Vec::with_capacity(n_items);
                     for _ in 0..n_items {
                         match Slot::decode(&mut r) {
-                            Ok(s) => items.push(java_slot_to_bedrock(&s, maps)),
+                            Ok(s) => {
+                                charged_flags.push(slot_is_charged_crossbow(&s));
+                                items.push(self.java_slot_to_bedrock_with_encoder(&s, maps));
+                            }
                             Err(_) => break,
                         }
                     }
                     let carried = Slot::decode(&mut r)
                         .ok()
-                        .map(|s| java_slot_to_bedrock(&s, maps));
+                        .map(|s| self.java_slot_to_bedrock_with_encoder(&s, maps));
 
                     if cid.0 == 0 && items.len() >= 45 {
                         // Java InventoryMenu (cid 0): 5..=8 armor, 9..=35 main inv, 36..=44 hotbar, 45 offhand.
                         // Bedrock WindowIDInventory (0): 0..=8 hotbar, 9..=35 main inv;
                         // WindowIDArmour (120): 0..=3 head/chest/legs/feet; WindowIDOffHand (119): 0.
                         let mut inv36 = Vec::with_capacity(36);
+                        let mut crossbow_events = Vec::new();
                         for (hb, slot) in items[36..45].iter().enumerate() {
                             self.local_hotbar_is_shield[hb] =
                                 shield_nid != 0 && slot.network_id == shield_nid;
+                            let is_cb = charged_flags.get(36 + hb).copied().unwrap_or(false);
+                            self.update_local_hotbar_crossbow(hb, is_cb, &mut crossbow_events);
                             inv36.push(slot.clone());
                         }
                         for slot in &items[9..36] {
                             inv36.push(slot.clone());
                         }
-                        out.to_bedrock
-                            .push(self.codec.encode_inventory_content(0, &inv36));
-                        out.to_bedrock
-                            .push(self.codec.encode_inventory_content(120, &items[5..9]));
+                        out.to_bedrock.push(self.codec.encode_inventory_content_tracked(
+                            0,
+                            &inv36,
+                            &mut out.emitted_slot_ids,
+                        ));
+                        out.to_bedrock.push(self.codec.encode_inventory_content_tracked(
+                            120,
+                            &items[5..9],
+                            &mut out.emitted_slot_ids,
+                        ));
                         if let Some(offhand) = items.get(45) {
                             self.local_off_hand_is_shield =
                                 shield_nid != 0 && offhand.network_id == shield_nid;
+                            let is_cb = charged_flags.get(45).copied().unwrap_or(false);
+                            self.update_local_offhand_crossbow(is_cb, &mut crossbow_events);
                             out.to_bedrock.push(
-                                self.codec
-                                    .encode_inventory_content(119, std::slice::from_ref(offhand)),
+                                self.codec.encode_inventory_content_tracked(
+                                    119,
+                                    std::slice::from_ref(offhand),
+                                    &mut out.emitted_slot_ids,
+                                ),
                             );
                         }
+                        out.to_bedrock.extend(crossbow_events);
                     } else if cid.0 > 0 {
                         let wid = cid.0 as u8;
                         let is_open_win = self.open_container_id == Some(wid);
@@ -2057,9 +2790,12 @@ impl JavaToBedrockEncoder {
                             // and must never receive InventoryContent(window_id = cid).
                             for (idx, item) in items[..local_count].iter().enumerate() {
                                 if let Some(ui_slot) = map_workstation_java_slot_to_ui(ctype, idx) {
-                                    out.to_bedrock.push(
-                                        self.codec.encode_inventory_slot(124, ui_slot, item),
-                                    );
+                                    out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                                        124,
+                                        ui_slot,
+                                        item,
+                                        &mut out.emitted_slot_ids,
+                                    ));
                                 }
                             }
                         } else if local_count > 0 {
@@ -2085,30 +2821,47 @@ impl JavaToBedrockEncoder {
                             } else {
                                 items[..local_count].to_vec()
                             };
-                            out.to_bedrock
-                                .push(self.codec.encode_inventory_content(cid.0 as u32, &locals));
+                            out.to_bedrock.push(self.codec.encode_inventory_content_tracked(
+                                cid.0 as u32,
+                                &locals,
+                                &mut out.emitted_slot_ids,
+                            ));
                         }
 
                         // Sync trailing 36 player inventory slots (main 27 + hotbar 9) to Window 0.
                         if items.len() >= local_count + 36 {
                             let player_slice = &items[local_count..local_count + 36];
                             let mut inv36 = Vec::with_capacity(36);
+                            let mut crossbow_events = Vec::new();
                             for (hb, slot) in player_slice[27..36].iter().enumerate() {
                                 self.local_hotbar_is_shield[hb] =
                                     shield_nid != 0 && slot.network_id == shield_nid;
+                                let is_cb = charged_flags
+                                    .get(local_count + 27 + hb)
+                                    .copied()
+                                    .unwrap_or(false);
+                                self.update_local_hotbar_crossbow(hb, is_cb, &mut crossbow_events);
                                 inv36.push(slot.clone());
                             }
                             for slot in &player_slice[0..27] {
                                 inv36.push(slot.clone());
                             }
-                            out.to_bedrock
-                                .push(self.codec.encode_inventory_content(0, &inv36));
+                            out.to_bedrock.push(self.codec.encode_inventory_content_tracked(
+                                0,
+                                &inv36,
+                                &mut out.emitted_slot_ids,
+                            ));
+                            out.to_bedrock.extend(crossbow_events);
                         }
                     }
 
                     if let Some(cursor) = carried {
-                        out.to_bedrock
-                            .push(self.codec.encode_inventory_slot(124, 0, &cursor));
+                        out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                            124,
+                            0,
+                            &cursor,
+                            &mut out.emitted_slot_ids,
+                        ));
                     }
                 }
             }
@@ -2119,53 +2872,75 @@ impl JavaToBedrockEncoder {
                     i16::decode(&mut r),
                     Slot::decode(&mut r),
                 ) {
-                    let bstack = java_slot_to_bedrock(&slot, maps);
+                    let is_charged_cb = slot_is_charged_crossbow(&slot);
+                    let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
                     let shield_nid = maps.shield_network_id();
                     let is_shield = shield_nid != 0 && bstack.network_id == shield_nid;
                     if cid.0 == 0 {
                         match slot_idx {
                             1..=4 => {
                                 // 2x2 player crafting grid -> WindowIDUI (124) slots 28..=31
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     124,
                                     (27 + slot_idx) as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
                             }
                             36..=44 => {
                                 let hb = (slot_idx - 36) as usize;
                                 self.local_hotbar_is_shield[hb] = is_shield;
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     0,
                                     hb as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
+                                self.update_local_hotbar_crossbow(
+                                    hb,
+                                    is_charged_cb,
+                                    &mut out.to_bedrock,
+                                );
                             }
                             9..=35 => {
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     0,
                                     slot_idx as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
                             }
                             5..=8 => {
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     120,
                                     (slot_idx - 5) as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
                             }
                             45 => {
                                 self.local_off_hand_is_shield = is_shield;
-                                out.to_bedrock
-                                    .push(self.codec.encode_inventory_slot(119, 0, &bstack));
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                                    119,
+                                    0,
+                                    &bstack,
+                                    &mut out.emitted_slot_ids,
+                                ));
+                                self.update_local_offhand_crossbow(
+                                    is_charged_cb,
+                                    &mut out.to_bedrock,
+                                );
                             }
                             _ => {}
                         }
                     } else if cid.0 == -1 {
                         // Cursor item -> WindowIDUI (124) slot 0
-                        out.to_bedrock
-                            .push(self.codec.encode_inventory_slot(124, 0, &bstack));
+                        out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                            124,
+                            0,
+                            &bstack,
+                            &mut out.emitted_slot_ids,
+                        ));
                     } else if slot_idx >= 0 {
                         let wid = cid.0 as u8;
                         let s = slot_idx as usize;
@@ -2178,24 +2953,37 @@ impl JavaToBedrockEncoder {
                         };
                         if s >= local_count && s < local_count.saturating_add(36) {
                             let rel = s - local_count;
+                            let mut hb_updated = None;
                             let inv_slot = if rel < 27 {
                                 9 + rel
                             } else {
                                 let hb = rel - 27;
                                 self.local_hotbar_is_shield[hb] = is_shield;
+                                hb_updated = Some(hb);
                                 hb
                             };
-                            out.to_bedrock.push(self.codec.encode_inventory_slot(
+                            out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                 0,
                                 inv_slot as u32,
                                 &bstack,
+                                &mut out.emitted_slot_ids,
                             ));
+                            if let Some(hb) = hb_updated {
+                                self.update_local_hotbar_crossbow(
+                                    hb,
+                                    is_charged_cb,
+                                    &mut out.to_bedrock,
+                                );
+                            }
                         } else if s < local_count {
                             if is_ui_workstation_container(ctype) {
                                 if let Some(ui_slot) = map_workstation_java_slot_to_ui(ctype, s) {
-                                    out.to_bedrock.push(
-                                        self.codec.encode_inventory_slot(124, ui_slot, &bstack),
-                                    );
+                                    out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                                        124,
+                                        ui_slot,
+                                        &bstack,
+                                        &mut out.emitted_slot_ids,
+                                    ));
                                 }
                             } else if ctype == 4 {
                                 // BrewingStand slot remap: Java 0..2->1..3, 3->0, 4->4
@@ -2206,16 +2994,18 @@ impl JavaToBedrockEncoder {
                                     3 => 0,
                                     other => other,
                                 };
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     cid.0 as u32,
                                     remapped as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
                             } else {
-                                out.to_bedrock.push(self.codec.encode_inventory_slot(
+                                out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                     cid.0 as u32,
                                     s as u32,
                                     &bstack,
+                                    &mut out.emitted_slot_ids,
                                 ));
                             }
                         }
@@ -2224,7 +3014,8 @@ impl JavaToBedrockEncoder {
             }
             id if id == jc::SET_PLAYER_INVENTORY => {
                 if let (Ok(slot_idx), Ok(slot)) = (VarInt::decode(&mut r), Slot::decode(&mut r)) {
-                    let bstack = java_slot_to_bedrock(&slot, maps);
+                    let is_charged_cb = slot_is_charged_crossbow(&slot);
+                    let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
                     let shield_nid = maps.shield_network_id();
                     let is_shield = shield_nid != 0 && bstack.network_id == shield_nid;
                     match slot_idx.0 {
@@ -2232,25 +3023,42 @@ impl JavaToBedrockEncoder {
                             if slot_idx.0 < 9 {
                                 self.local_hotbar_is_shield[slot_idx.0 as usize] = is_shield;
                             }
-                            out.to_bedrock.push(self.codec.encode_inventory_slot(
+                            out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                 0,
                                 slot_idx.0 as u32,
                                 &bstack,
+                                &mut out.emitted_slot_ids,
                             ));
+                            if slot_idx.0 < 9 {
+                                self.update_local_hotbar_crossbow(
+                                    slot_idx.0 as usize,
+                                    is_charged_cb,
+                                    &mut out.to_bedrock,
+                                );
+                            }
                         }
                         36..=39 => {
                             // Java Inventory armor order is 36=feet, 37=legs, 38=chest, 39=head;
                             // Bedrock WindowIDArmour (120) is 0=head, 1=chest, 2=legs, 3=feet.
-                            out.to_bedrock.push(self.codec.encode_inventory_slot(
+                            out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
                                 120,
                                 (39 - slot_idx.0) as u32,
                                 &bstack,
+                                &mut out.emitted_slot_ids,
                             ));
                         }
                         40 => {
                             self.local_off_hand_is_shield = is_shield;
-                            out.to_bedrock
-                                .push(self.codec.encode_inventory_slot(119, 0, &bstack));
+                            out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                                119,
+                                0,
+                                &bstack,
+                                &mut out.emitted_slot_ids,
+                            ));
+                            self.update_local_offhand_crossbow(
+                                is_charged_cb,
+                                &mut out.to_bedrock,
+                            );
                         }
                         _ => {}
                     }
@@ -2258,9 +3066,13 @@ impl JavaToBedrockEncoder {
             }
             id if id == jc::SET_CURSOR_ITEM => {
                 if let Ok(slot) = Slot::decode(&mut r) {
-                    let bstack = java_slot_to_bedrock(&slot, maps);
-                    out.to_bedrock
-                        .push(self.codec.encode_inventory_slot(124, 0, &bstack));
+                    let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
+                    out.to_bedrock.push(self.codec.encode_inventory_slot_tracked(
+                        124,
+                        0,
+                        &bstack,
+                        &mut out.emitted_slot_ids,
+                    ));
                 }
             }
             id if id == jc::CONTAINER_SET_DATA => {
@@ -2312,9 +3124,53 @@ impl JavaToBedrockEncoder {
                             }
                             _ => {}
                         },
+                        // Beacon (13): Java 0=levels, 1=primary(mob_effect+1, 0=none), 2=secondary(mob_effect+1, 0=none)
+                        13 => {
+                            match prop {
+                                0 => self.beacon_levels = i32::from(val).max(0),
+                                1 => {
+                                    self.beacon_primary = if val > 0 {
+                                        java_mob_effect_id_to_bedrock(i32::from(val) - 1, maps)
+                                    } else {
+                                        0
+                                    };
+                                }
+                                2 => {
+                                    self.beacon_secondary = if val > 0 {
+                                        java_mob_effect_id_to_bedrock(i32::from(val) - 1, maps)
+                                    } else {
+                                        0
+                                    };
+                                }
+                                _ => {}
+                            }
+                            if let Some(pos) = self.last_interacted_block {
+                                out.to_bedrock.push(self.emit_beacon_block_entity(pos));
+                            }
+                        }
+                        // Crafter (36): Java properties 0..=8 toggle slot disabled bitmask; emit
+                        // updated Crafter BlockActorData + ContainerSetData.
+                        36 => {
+                            if (0..=8).contains(&prop) {
+                                let bit = 1u16 << (prop as u16);
+                                if val != 0 {
+                                    self.crafter_disabled_mask |= bit;
+                                } else {
+                                    self.crafter_disabled_mask &= !bit;
+                                }
+                                if let Some(pos) = self.last_interacted_block {
+                                    out.to_bedrock.push(self.emit_crafter_block_entity(pos));
+                                }
+                            }
+                            out.to_bedrock.push(encode_container_set_data(
+                                wid,
+                                i32::from(prop),
+                                i32::from(val),
+                            ));
+                        }
                         // Suppress raw Java property IDs on UI workstations where Bedrock uses
                         // separate packets (e.g. PlayerEnchantOptions for Enchantment).
-                        3 | 5 | 13 | 24 | 25 | 29 => {}
+                        3 | 5 | 24 | 25 | 29 => {}
                         _ => {
                             out.to_bedrock.push(encode_container_set_data(
                                 wid,
@@ -2330,19 +3186,17 @@ impl JavaToBedrockEncoder {
                     let mut recipe_tags = Vec::with_capacity(pkt.offers.0.len());
                     for (idx, offer) in pkt.offers.0.iter().enumerate() {
                         let mut rec = Compound::new();
+                        let cost_a_stack = offer.base_cost_a.item_stack();
                         rec.insert(
                             "buyA",
-                            Tag::Compound(java_item_to_trade_nbt(
-                                offer.base_cost_a.item,
-                                offer.base_cost_a.count,
-                                maps,
-                            )),
+                            Tag::Compound(java_item_to_trade_nbt(&cost_a_stack, maps)),
                         );
                         rec.insert("buyCountA", Tag::Int(offer.base_cost_a.count));
                         if let Some(ref b) = offer.cost_b {
+                            let cost_b_stack = b.item_stack();
                             rec.insert(
                                 "buyB",
-                                Tag::Compound(java_item_to_trade_nbt(b.item, b.count, maps)),
+                                Tag::Compound(java_item_to_trade_nbt(&cost_b_stack, maps)),
                             );
                             rec.insert("buyCountB", Tag::Int(b.count));
                         } else {
@@ -2350,11 +3204,7 @@ impl JavaToBedrockEncoder {
                         }
                         rec.insert(
                             "sell",
-                            Tag::Compound(java_item_to_trade_nbt(
-                                offer.result.item,
-                                offer.result.count,
-                                maps,
-                            )),
+                            Tag::Compound(java_item_to_trade_nbt(&offer.result, maps)),
                         );
                         rec.insert("uses", Tag::Int(offer.uses));
                         rec.insert("maxUses", Tag::Int(offer.max_uses));
@@ -2378,9 +3228,86 @@ impl JavaToBedrockEncoder {
                         i64::from(self.player_entity_id),
                         "Villager",
                         true,
-                        false,
+                        true, // demandBasedPrices
                         &offers_nbt,
                     ));
+                }
+            }
+            id if id == jc::MAP_ITEM_DATA => {
+                if let Ok(pkt) = MapItemData::decode(&mut r) {
+                    let map_id = i64::from(pkt.map_id);
+                    let included = [map_id];
+                    let decos: Option<Vec<BedrockMapDecoration>> =
+                        pkt.decorations.as_ref().map(|list| {
+                            list.iter()
+                                .map(|d| BedrockMapDecoration {
+                                    deco_type: tables::java_map_decoration_to_bedrock(d.type_id),
+                                    rotation: (d.rot & 0x0F) as u8,
+                                    x: (i16::from(d.x) + 128).clamp(0, 255) as u8,
+                                    y: (i16::from(d.y) + 128).clamp(0, 255) as u8,
+                                    label: d.name.clone().unwrap_or_default(),
+                                    rgba: map_decoration_rgba(d.type_id),
+                                })
+                                .collect()
+                        });
+                    let tracked: Option<Vec<BedrockMapTrackedObject>> = decos.as_ref().map(|ds| {
+                        ds.iter()
+                            .map(|_| BedrockMapTrackedObject {
+                                object_type: MAP_OBJECT_TYPE_BLOCK,
+                                entity_unique_id: None,
+                                block_pos: Some(BedrockBlockPos::default()),
+                            })
+                            .collect()
+                    });
+                    let pixels: Option<Vec<[u8; 4]>> = pkt.color_patch.as_ref().map(|patch| {
+                        patch
+                            .colors
+                            .iter()
+                            .map(|&b| tables::java_map_color_to_rgba(b))
+                            .collect()
+                    });
+                    let (width, height, x_offset, y_offset) = match pkt.color_patch {
+                        Some(ref patch) => (
+                            Some(i32::from(patch.width)),
+                            Some(i32::from(patch.height)),
+                            Some(i32::from(patch.start_x)),
+                            Some(i32::from(patch.start_y)),
+                        ),
+                        None => (None, None, None, None),
+                    };
+                    out.to_bedrock
+                        .push(self.codec.encode_map_item_data(&BedrockMapItemData {
+                            map_id,
+                            dimension: self.dimension.clamp(0, 2) as u8,
+                            locked: pkt.locked,
+                            origin: BedrockBlockPos::default(),
+                            maps_included_in: Some(&included),
+                            scale: Some(pkt.scale.max(0) as u8),
+                            tracked_objects: tracked.as_deref(),
+                            decorations: decos.as_deref(),
+                            width,
+                            height,
+                            x_offset,
+                            y_offset,
+                            pixels_rgba: pixels.as_deref(),
+                        }));
+                }
+            }
+            id if id == jc::COOLDOWN => {
+                if let Ok(pkt) = jw::Cooldown::decode(&mut r) {
+                    let group_full = pkt.group.to_string();
+                    let bare = group_full
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(&group_full);
+                    out.to_bedrock.push(
+                        self.codec
+                            .encode_client_start_item_cooldown(bare, pkt.duration_ticks),
+                    );
+                    if (group_full == "minecraft:shield" || bare.ends_with("shield"))
+                        && pkt.duration_ticks > 0
+                    {
+                        self.clear_local_blocking_and_emit(&mut out.to_bedrock);
+                    }
                 }
             }
             id if id == jc::SET_OBJECTIVE => {
@@ -2776,18 +3703,32 @@ impl JavaToBedrockEncoder {
             }
             id if id == jc::SET_TIME => {
                 if let Ok(pkt) = jw::SetTime::decode(&mut r) {
-                    // Use the day-cycle clock (preferring `minecraft:overworld`, else first clock,
-                    // else fallback to `game_time`) so `/time set` and sleeping update Bedrock sky.
-                    let day_ticks = pkt
+                    // Use the day-cycle clock (preferring `minecraft:overworld`, else first clock)
+                    // when present. Periodic Java `SetTime` keepalives send an empty `clocks` slice
+                    // with `game_time` (which starts at 0 on server restart and can be out of phase
+                    // with `time_of_day`); extrapolate from the synced clock rather than snapping
+                    // Bedrock's sky back to `game_time`!
+                    let clock = pkt
                         .clocks
                         .iter()
                         .find(|c| {
                             mc_data::registry::entry_name("minecraft:world_clock", c.clock)
                                 == Some("minecraft:overworld")
                         })
-                        .or_else(|| pkt.clocks.first())
-                        .map(|c| c.total_ticks)
-                        .unwrap_or(pkt.game_time);
+                        .or_else(|| pkt.clocks.first());
+                    let day_ticks = if let Some(c) = clock {
+                        self.has_clock_sync = true;
+                        self.last_clock_ticks = c.total_ticks;
+                        self.last_clock_game_time = pkt.game_time;
+                        self.clock_rate = c.rate;
+                        c.total_ticks
+                    } else if self.has_clock_sync {
+                        let elapsed = (pkt.game_time - self.last_clock_game_time).max(0);
+                        let adv = ((elapsed as f64) * f64::from(self.clock_rate)).round() as i64;
+                        self.last_clock_ticks.saturating_add(adv)
+                    } else {
+                        pkt.game_time
+                    };
                     out.to_bedrock.push(encode_set_time(day_ticks as i32));
                 }
             }
@@ -2807,9 +3748,15 @@ impl JavaToBedrockEncoder {
                         2 => out
                             .to_bedrock
                             .push(encode_level_event(3003, Vec3f::ZERO, 0)),
-                        3 => out.to_bedrock.push(encode_set_player_game_type(
-                            tables::java_gamemode_to_bedrock(pkt.param as i32),
-                        )),
+                        3 => {
+                            let bgm = tables::java_gamemode_to_bedrock(pkt.param as i32);
+                            out.to_bedrock.push(encode_set_player_game_type(bgm));
+                            out.to_bedrock.push(encode_update_player_game_type(
+                                bgm,
+                                i64::from(self.player_entity_id),
+                                self.tick,
+                            ));
+                        }
                         7 => {
                             let ev = if pkt.param > 0.0 { 3001 } else { 3003 };
                             out.to_bedrock.push(encode_level_event(
@@ -3093,29 +4040,229 @@ impl JavaToBedrockEncoder {
     }
 }
 
-/// Convert a Java 26.3 [`Slot`] (including `custom_name`, `lore`, `damage`, `enchantments`,
-/// `dyed_color`, `potion_contents`) into a Bedrock [`BedrockItemStack`].
-pub fn java_slot_to_bedrock(slot: &Slot, maps: &BedrockMappings) -> BedrockItemStack {
-    let Some(ref stack) = slot.0 else {
-        return BedrockItemStack::air();
-    };
-    if stack.is_empty() {
-        return BedrockItemStack::air();
-    }
-    let mapping = maps.java_item_entry(i32::from(stack.item.0));
-    let network_id = mapping.map_or(i32::from(stack.item.0), |m| i32::from(m.network_id));
-    let block_runtime_id = mapping.map_or(0, |m| m.block_runtime_id);
+struct LodestoneTrackAlloc<'a> {
+    tracks: &'a mut FxHashMap<(i32, [i32; 3]), i32>,
+    by_id: &'a mut FxHashMap<i32, (i32, Option<[i32; 3]>)>,
+    next_id: &'a mut i32,
+}
 
+impl LodestoneTrackAlloc<'_> {
+    fn alloc(&mut self, dim: i32, pos: [i32; 3]) -> i32 {
+        if let Some(&existing) = self.tracks.get(&(dim, pos)) {
+            self.by_id.insert(existing, (dim, Some(pos)));
+            return existing;
+        }
+        if self.tracks.len() > 16_384 {
+            self.tracks.clear();
+            self.by_id.clear();
+        }
+        let id = (*self.next_id).max(1);
+        *self.next_id = id.wrapping_add(1).max(1);
+        self.tracks.insert((dim, pos), id);
+        self.by_id.insert(id, (dim, Some(pos)));
+        id
+    }
+}
+
+fn synced_or_static_entry_name(registry: &str, entry_id: i32) -> Option<&'static str> {
+    if entry_id < 0 {
+        return None;
+    }
+    if let Some(name) = mc_data::registry::entry_name(registry, entry_id) {
+        return Some(name);
+    }
+    mc_data::synced::ALL
+        .iter()
+        .find(|r| r.name == registry)
+        .and_then(|r| r.entries.get(entry_id as usize).copied())
+}
+
+fn is_vanilla_armor_item(java_name: &str) -> bool {
+    let bare = java_name.strip_prefix("minecraft:").unwrap_or(java_name);
+    matches!(
+        bare,
+        "leather_helmet"
+            | "leather_chestplate"
+            | "leather_leggings"
+            | "leather_boots"
+            | "chainmail_helmet"
+            | "chainmail_chestplate"
+            | "chainmail_leggings"
+            | "chainmail_boots"
+            | "iron_helmet"
+            | "iron_chestplate"
+            | "iron_leggings"
+            | "iron_boots"
+            | "copper_helmet"
+            | "copper_chestplate"
+            | "copper_leggings"
+            | "copper_boots"
+            | "golden_helmet"
+            | "golden_chestplate"
+            | "golden_leggings"
+            | "golden_boots"
+            | "diamond_helmet"
+            | "diamond_chestplate"
+            | "diamond_leggings"
+            | "diamond_boots"
+            | "netherite_helmet"
+            | "netherite_chestplate"
+            | "netherite_leggings"
+            | "netherite_boots"
+            | "turtle_helmet"
+    )
+}
+
+fn resolve_vanilla_armor_trim(trim: &ArmorTrim) -> Option<(&'static str, &'static str)> {
+    let pat_owned: String = if trim.pattern.holder_id > 0 {
+        synced_or_static_entry_name("minecraft:trim_pattern", trim.pattern.entry_id())?.to_owned()
+    } else {
+        trim.inline
+            .as_deref()
+            .and_then(|i| i.pattern.as_ref())
+            .map(|p| p.asset_id.to_string())?
+    };
+    let mat_owned: String = if trim.material.holder_id > 0 {
+        synced_or_static_entry_name("minecraft:trim_material", trim.material.entry_id())?
+            .to_owned()
+    } else {
+        trim.inline
+            .as_deref()
+            .and_then(|i| i.material.as_ref())
+            .map(|m| m.palette_id.to_string())?
+    };
+    if !tables::is_vanilla_trim_pattern(&pat_owned) || !tables::is_vanilla_trim_material(&mat_owned)
+    {
+        return None;
+    }
+    let pat_bare = pat_owned.strip_prefix("minecraft:").unwrap_or(&pat_owned);
+    let mat_bare = mat_owned.strip_prefix("minecraft:").unwrap_or(&mat_owned);
+    let pat_static = tables::VANILLA_TRIM_PATTERNS
+        .iter()
+        .find(|p| p.pattern_id == pat_bare)
+        .map(|p| p.pattern_id)?;
+    let mat_static = tables::VANILLA_TRIM_MATERIALS
+        .iter()
+        .find(|m| m.material_id == mat_bare)
+        .map(|m| m.material_id)?;
+    Some((pat_static, mat_static))
+}
+
+fn text_is_ominous_banner(txt: &Text) -> bool {
+    match &txt.content {
+        TextContent::Translatable { key, .. } => key == "block.minecraft.ominous_banner",
+        TextContent::Text(s) => s.eq_ignore_ascii_case("Ominous Banner"),
+        _ => false,
+    }
+}
+
+fn layers_match_ominous_banner(layers: &[(i32, i32)]) -> bool {
+    if layers.len() < 6 {
+        return false;
+    }
+    let first = layers.first().and_then(|&(pid, col)| {
+        let code = synced_or_static_entry_name("minecraft:banner_pattern", pid)
+            .and_then(tables::java_banner_pattern_to_bedrock_code)?;
+        Some((code, col))
+    });
+    let last = layers.last().and_then(|&(pid, col)| {
+        let code = synced_or_static_entry_name("minecraft:banner_pattern", pid)
+            .and_then(tables::java_banner_pattern_to_bedrock_code)?;
+        Some((code, col))
+    });
+    // Canonical Pillager Ominous Banner: cyan rhombus ("mr", 9) first, black border ("bo", 15) last.
+    first == Some(("mr", 9)) && last == Some(("bo", 15))
+}
+
+fn firework_rgb_to_bedrock_dye(rgb: i32) -> i8 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    let mut best_java_idx = 0usize;
+    let mut best_dist = i64::MAX;
+    for (idx, &palette_rgb) in DYE_FIREWORK_COLOR.iter().enumerate() {
+        let pr = (palette_rgb >> 16) & 0xFF;
+        let pg = (palette_rgb >> 8) & 0xFF;
+        let pb = palette_rgb & 0xFF;
+        let dr = i64::from(r - pr);
+        let dg = i64::from(g - pg);
+        let db = i64::from(b - pb);
+        let dist = dr * dr + dg * dg + db * db;
+        if dist < best_dist {
+            best_dist = dist;
+            best_java_idx = idx;
+        }
+    }
+    tables::java_dye_to_bedrock_banner_color(best_java_idx as i32) as i8
+}
+
+fn convert_firework_explosion(exp: &FireworkExplosion) -> Compound {
+    let mut c = Compound::new();
+    c.insert("FireworkType", Tag::Byte(exp.shape.clamp(0, 4) as i8));
+    c.insert(
+        "FireworkColor",
+        Tag::ByteArray(
+            exp.colors
+                .iter()
+                .map(|&rgb| firework_rgb_to_bedrock_dye(rgb))
+                .collect(),
+        ),
+    );
+    c.insert(
+        "FireworkFade",
+        Tag::ByteArray(
+            exp.fade_colors
+                .iter()
+                .map(|&rgb| firework_rgb_to_bedrock_dye(rgb))
+                .collect(),
+        ),
+    );
+    c.insert("FireworkTrail", Tag::Byte(i8::from(exp.has_trail)));
+    c.insert("FireworkFlicker", Tag::Byte(i8::from(exp.has_twinkle)));
+    c
+}
+
+fn slot_is_charged_crossbow(slot: &Slot) -> bool {
+    slot.0.as_ref().is_some_and(|st| {
+        !st.is_empty()
+            && st.item.name() == "minecraft:crossbow"
+            && matches!(
+                st.patch.get(item_comp::CHARGED_PROJECTILES),
+                Some(DataComponent::ItemStackTemplates(list)) if !list.is_empty()
+            )
+    })
+}
+
+fn build_bedrock_item_nbt(
+    item: mc_data::item::Item,
+    patch: &DataComponentPatch,
+    maps: &BedrockMappings,
+    mut lodestone_alloc: Option<&mut LodestoneTrackAlloc<'_>>,
+    depth: u8,
+) -> (u32, Compound) {
+    let item_name = item.name();
     let mut nbt = Compound::new();
     let mut display = Compound::new();
-    let mut damage = bedrock_item_color_meta(stack.item.name()).unwrap_or(0);
+    let mut damage = bedrock_item_color_meta(item_name).unwrap_or(0);
+    let mut has_custom_name = false;
+    let mut is_ominous_banner = false;
 
-    for (comp_id, val) in stack.patch.added() {
+    for (comp_id, val) in patch.added() {
         match (*comp_id, val) {
-            (id, DataComponent::Component(txt))
-                if id == item_comp::CUSTOM_NAME || id == item_comp::ITEM_NAME =>
-            {
+            (id, DataComponent::Component(txt)) if id == item_comp::CUSTOM_NAME => {
+                has_custom_name = true;
+                if text_is_ominous_banner(txt) {
+                    is_ominous_banner = true;
+                }
                 display.insert("Name", Tag::String(java_text_to_bedrock_legacy(txt)));
+            }
+            (id, DataComponent::Component(txt)) if id == item_comp::ITEM_NAME => {
+                if text_is_ominous_banner(txt) {
+                    is_ominous_banner = true;
+                }
+                if !has_custom_name {
+                    display.insert("Name", Tag::String(java_text_to_bedrock_legacy(txt)));
+                }
             }
             (id, DataComponent::Lore(lines)) if id == item_comp::LORE => {
                 let lore_tags: Vec<Tag> = lines
@@ -3128,13 +4275,22 @@ pub fn java_slot_to_bedrock(slot: &Slot, maps: &BedrockMappings) -> BedrockItemS
                 damage = (*dmg).max(0) as u32;
                 nbt.insert("Damage", Tag::Int(*dmg));
             }
+            (id, DataComponent::Int(cost)) if id == item_comp::REPAIR_COST => {
+                nbt.insert("RepairCost", Tag::Int(*cost));
+            }
+            (id, DataComponent::Int(_)) if id == item_comp::OMINOUS_BOTTLE_AMPLIFIER => {
+                is_ominous_banner = true;
+            }
             (id, DataComponent::Enchantments(enchs))
                 if id == item_comp::ENCHANTMENTS || id == item_comp::STORED_ENCHANTMENTS =>
             {
                 let mut list = Vec::with_capacity(enchs.len());
                 for &(eid, lvl) in enchs {
                     let mut c = Compound::new();
-                    c.insert("id", Tag::Short(tables::java_enchantment_id_to_bedrock_id(eid)));
+                    c.insert(
+                        "id",
+                        Tag::Short(tables::java_enchantment_id_to_bedrock_id(eid)),
+                    );
                     c.insert("lvl", Tag::Short(lvl as i16));
                     list.push(Tag::Compound(c));
                 }
@@ -3147,19 +4303,181 @@ pub fn java_slot_to_bedrock(slot: &Slot, maps: &BedrockMappings) -> BedrockItemS
                 if let Some(pid) = pc.potion {
                     let mut aux = tables::java_potion_id_to_bedrock_aux(pid);
                     // Tipped arrows in Bedrock offset potion aux by +1
-                    if stack.item.name() == "minecraft:tipped_arrow" {
+                    if item_name == "minecraft:tipped_arrow" {
                         aux = aux.saturating_add(1);
                     }
                     damage = aux;
+                }
+            }
+            (id, DataComponent::ArmorTrim(trim)) if id == item_comp::TRIM => {
+                // PS5-safe whitelist: only emit Bedrock Trim NBT for vanilla armor pieces
+                // with both pattern and material in the vanilla whitelist.
+                if is_vanilla_armor_item(item_name)
+                    && let Some((pat, mat)) = resolve_vanilla_armor_trim(trim)
+                {
+                    let mut trim_c = Compound::new();
+                    trim_c.insert("Pattern", Tag::String(pat.to_string()));
+                    trim_c.insert("Material", Tag::String(mat.to_string()));
+                    nbt.insert("Trim", Tag::Compound(trim_c));
+                }
+            }
+            (id, DataComponent::BaseColor(java_color)) if id == item_comp::BASE_COLOR => {
+                nbt.insert(
+                    "Base",
+                    Tag::Int(tables::java_dye_to_bedrock_banner_color(*java_color)),
+                );
+            }
+            (id, DataComponent::BannerPatterns(layers)) if id == item_comp::BANNER_PATTERNS => {
+                if layers_match_ominous_banner(layers) {
+                    is_ominous_banner = true;
+                }
+                let mut patterns = Vec::with_capacity(layers.len().min(6));
+                for &(pat_id, layer_color) in layers {
+                    if patterns.len() >= 6 {
+                        break;
+                    }
+                    let Some(pat_name) =
+                        synced_or_static_entry_name("minecraft:banner_pattern", pat_id)
+                    else {
+                        continue;
+                    };
+                    let Some(code) = tables::java_banner_pattern_to_bedrock_code(pat_name) else {
+                        continue;
+                    };
+                    let mut layer_c = Compound::new();
+                    layer_c.insert(
+                        "Color",
+                        Tag::Int(tables::java_dye_to_bedrock_banner_color(layer_color)),
+                    );
+                    layer_c.insert("Pattern", Tag::String(code.to_string()));
+                    patterns.push(Tag::Compound(layer_c));
+                }
+                if !patterns.is_empty() {
+                    nbt.insert("Patterns", Tag::List(List(patterns)));
+                }
+            }
+            (id, DataComponent::MapId(map_id))
+                if id == item_comp::MAP_ID && item_name == "minecraft:filled_map" =>
+            {
+                nbt.insert("map_uuid", Tag::Long(i64::from(*map_id)));
+                nbt.insert("map_display_players", Tag::Byte(1));
+            }
+            (id, DataComponent::LodestoneTracker(lt)) if id == item_comp::LODESTONE_TRACKER => {
+                if let Some(ref target) = lt.target
+                    && let Some(alloc) = lodestone_alloc.as_deref_mut()
+                {
+                    let dim = java_dimension_to_bedrock(&target.dimension.to_string());
+                    let tid = alloc.alloc(dim, [target.pos.x, target.pos.y, target.pos.z]);
+                    nbt.insert("trackingHandle", Tag::Int(tid));
+                }
+            }
+            (id, DataComponent::WrittenBookContent(book))
+                if id == item_comp::WRITTEN_BOOK_CONTENT =>
+            {
+                nbt.insert("title", Tag::String(book.title.raw.clone()));
+                nbt.insert("author", Tag::String(book.author.clone()));
+                nbt.insert("generation", Tag::Int(book.generation));
+                let pages: Vec<Tag> = book
+                    .pages
+                    .iter()
+                    .map(|p| {
+                        let mut pc = Compound::new();
+                        pc.insert("text", Tag::String(java_text_to_bedrock_legacy(&p.raw)));
+                        pc.insert("photoname", Tag::String(String::new()));
+                        Tag::Compound(pc)
+                    })
+                    .collect();
+                nbt.insert("pages", Tag::List(List(pages)));
+            }
+            (id, DataComponent::WritableBookContent(book))
+                if id == item_comp::WRITABLE_BOOK_CONTENT =>
+            {
+                let pages: Vec<Tag> = book
+                    .pages
+                    .iter()
+                    .map(|p| {
+                        let mut pc = Compound::new();
+                        pc.insert("text", Tag::String(p.raw.clone()));
+                        pc.insert("photoname", Tag::String(String::new()));
+                        Tag::Compound(pc)
+                    })
+                    .collect();
+                nbt.insert("pages", Tag::List(List(pages)));
+            }
+            (id, DataComponent::Fireworks(fw)) if id == item_comp::FIREWORKS => {
+                let mut fw_c = Compound::new();
+                fw_c.insert("Flight", Tag::Byte(fw.flight_duration.clamp(0, 127) as i8));
+                let explosions: Vec<Tag> = fw
+                    .explosions
+                    .iter()
+                    .map(|e| Tag::Compound(convert_firework_explosion(e)))
+                    .collect();
+                fw_c.insert("Explosions", Tag::List(List(explosions)));
+                nbt.insert("Fireworks", Tag::Compound(fw_c));
+            }
+            (id, DataComponent::FireworkExplosion(exp)) if id == item_comp::FIREWORK_EXPLOSION => {
+                nbt.insert("FireworksItem", Tag::Compound(convert_firework_explosion(exp)));
+            }
+            (id, DataComponent::ItemStackTemplates(projs))
+                if id == item_comp::CHARGED_PROJECTILES && depth < 4 =>
+            {
+                if let Some(proj) = projs.first()
+                    && proj.count > 0
+                    && let Ok(raw_id) = u16::try_from(proj.item)
+                    && usize::from(raw_id) < mc_data::item::Item::count()
+                {
+                    let proj_item = mc_data::item::Item(raw_id);
+                    let bname = maps
+                        .java_item_entry(proj.item)
+                        .map(|m| m.name.as_str())
+                        .unwrap_or_else(|| proj_item.name());
+                    let (proj_meta, proj_nbt) =
+                        build_bedrock_item_nbt(proj_item, &proj.patch, maps, None, depth + 1);
+                    let mut charged = Compound::new();
+                    charged.insert("Name", Tag::String(bname.to_owned()));
+                    charged.insert("Count", Tag::Byte(proj.count.clamp(1, 64) as i8));
+                    charged.insert("Damage", Tag::Short(proj_meta as i16));
+                    if !proj_nbt.is_empty() {
+                        charged.insert("tag", Tag::Compound(proj_nbt));
+                    }
+                    nbt.insert("chargedItem", Tag::Compound(charged));
                 }
             }
             _ => {}
         }
     }
 
+    if is_ominous_banner
+        && (item_name.ends_with("_banner")
+            || item_name == "minecraft:banner"
+            || item_name == "minecraft:shield")
+    {
+        nbt.insert("Type", Tag::Int(1));
+    }
+
     if !display.is_empty() {
         nbt.insert("display", Tag::Compound(display));
     }
+
+    (damage, nbt)
+}
+
+fn java_slot_to_bedrock_inner(
+    slot: &Slot,
+    maps: &BedrockMappings,
+    lodestone_alloc: Option<&mut LodestoneTrackAlloc<'_>>,
+) -> BedrockItemStack {
+    let Some(ref stack) = slot.0 else {
+        return BedrockItemStack::air();
+    };
+    if stack.is_empty() {
+        return BedrockItemStack::air();
+    }
+    let mapping = maps.java_item_entry(i32::from(stack.item.0));
+    let network_id = mapping.map_or(i32::from(stack.item.0), |m| i32::from(m.network_id));
+    let block_runtime_id = mapping.map_or(0, |m| m.block_runtime_id);
+
+    let (damage, nbt) = build_bedrock_item_nbt(stack.item, &stack.patch, maps, lodestone_alloc, 0);
 
     let is_shield = network_id != 0 && network_id == maps.shield_network_id();
     let extra_data = if nbt.is_empty() {
@@ -3187,17 +4505,223 @@ pub fn java_slot_to_bedrock(slot: &Slot, maps: &BedrockMappings) -> BedrockItemS
     }
 }
 
-fn java_item_to_trade_nbt(item: mc_data::item::Item, count: i32, maps: &BedrockMappings) -> Compound {
+/// Convert a Java 26.4 [`Slot`] (including armor trims, banners/shields, filled maps,
+/// books, fireworks, crossbows, repair cost, custom name, lore, damage, enchantments,
+/// dyed color, and potion contents) into a Bedrock [`BedrockItemStack`].
+pub fn java_slot_to_bedrock(slot: &Slot, maps: &BedrockMappings) -> BedrockItemStack {
+    java_slot_to_bedrock_inner(slot, maps, None)
+}
+
+fn slot_to_bedrock_item_compound(
+    slot: &Slot,
+    maps: &BedrockMappings,
+    lodestone_alloc: Option<&mut LodestoneTrackAlloc<'_>>,
+) -> Option<Compound> {
+    let stack = slot.0.as_ref()?;
+    if stack.is_empty() {
+        return None;
+    }
+    Some(item_stack_to_bedrock_compound(stack, maps, lodestone_alloc))
+}
+
+fn item_stack_to_bedrock_compound(
+    stack: &ItemStack,
+    maps: &BedrockMappings,
+    lodestone_alloc: Option<&mut LodestoneTrackAlloc<'_>>,
+) -> Compound {
     let mut c = Compound::new();
     let bname = maps
-        .java_item_entry(i32::from(item.0))
+        .java_item_entry(i32::from(stack.item.0))
         .map(|m| m.name.as_str())
-        .unwrap_or_else(|| item.name());
-    let aux = bedrock_item_color_meta(item.name()).unwrap_or(0) as i16;
+        .unwrap_or_else(|| stack.item.name());
+    let (aux, tag) = build_bedrock_item_nbt(stack.item, &stack.patch, maps, lodestone_alloc, 0);
     c.insert("Name", Tag::String(bname.to_owned()));
-    c.insert("Count", Tag::Byte(count.clamp(1, 64) as i8));
-    c.insert("Damage", Tag::Short(aux));
+    c.insert("Count", Tag::Byte(stack.count.clamp(1, 64) as i8));
+    c.insert("Damage", Tag::Short(aux as i16));
+    if !tag.is_empty() {
+        c.insert("tag", Tag::Compound(tag));
+    }
     c
+}
+
+fn java_item_to_trade_nbt(stack: &ItemStack, maps: &BedrockMappings) -> Compound {
+    item_stack_to_bedrock_compound(stack, maps, None)
+}
+
+fn build_chest_pair_nbt(pos: BedrockBlockPos, pair: Option<(BedrockBlockPos, bool)>) -> Compound {
+    let mut nbt = Compound::new();
+    nbt.insert("id", Tag::String("Chest".to_string()));
+    nbt.insert("x", Tag::Int(pos.x));
+    nbt.insert("y", Tag::Int(pos.y));
+    nbt.insert("z", Tag::Int(pos.z));
+    nbt.insert("isMovable", Tag::Byte(1));
+    nbt.insert("Findable", Tag::Byte(0));
+    if let Some((other_pos, is_left)) = pair {
+        nbt.insert("pairx", Tag::Int(other_pos.x));
+        nbt.insert("pairz", Tag::Int(other_pos.z));
+        nbt.insert("pairlead", Tag::Byte(i8::from(!is_left)));
+    }
+    nbt
+}
+
+fn bedrock_item_frame_runtime_id(glow: bool, facing: u8, has_map: bool) -> u32 {
+    let name = if glow {
+        "minecraft:glow_frame"
+    } else {
+        "minecraft:frame"
+    };
+    bedrock_block_state_hash(
+        name,
+        &[
+            ("facing_direction", Tag::Int(i32::from(facing.min(5)))),
+            ("item_frame_map_bit", Tag::Byte(i8::from(has_map))),
+            ("item_frame_photo_bit", Tag::Byte(0)),
+        ],
+    ) as u32
+}
+
+fn build_item_frame_block_entity_nbt(frame: &CachedItemFrame) -> Compound {
+    let mut nbt = Compound::new();
+    nbt.insert(
+        "id",
+        Tag::String(if frame.glow {
+            "GlowItemFrame".to_string()
+        } else {
+            "ItemFrame".to_string()
+        }),
+    );
+    nbt.insert("x", Tag::Int(frame.pos.x));
+    nbt.insert("y", Tag::Int(frame.pos.y));
+    nbt.insert("z", Tag::Int(frame.pos.z));
+    nbt.insert("isMovable", Tag::Byte(1));
+    nbt.insert("ItemDropChance", Tag::Float(1.0));
+    nbt.insert(
+        "ItemRotation",
+        Tag::Float((frame.rotation.rem_euclid(8)) as f32 * 45.0),
+    );
+    if let Some(ref item_c) = frame.item_nbt {
+        nbt.insert("Item", Tag::Compound(item_c.clone()));
+    }
+    nbt
+}
+
+fn map_decoration_rgba(type_id: i32) -> [u8; 4] {
+    let Some(name) = mc_data::registry::entry_name("minecraft:map_decoration_type", type_id) else {
+        return [255, 255, 255, 255];
+    };
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let Some(color) = bare.strip_prefix("banner_") else {
+        return [255, 255, 255, 255];
+    };
+    let rgb = sign_color_name_to_argb(color) as u32;
+    [
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        255,
+    ]
+}
+
+fn java_mob_effect_id_to_bedrock(java_effect_id: i32, maps: &BedrockMappings) -> i32 {
+    if let Some(name) = mc_data::registry::entry_name("minecraft:mob_effect", java_effect_id)
+        && let Some(bid) = maps.java_effect_name_to_bedrock(name)
+    {
+        return bid as i32;
+    }
+    maps.java_effect_to_bedrock(java_effect_id)
+}
+
+fn resolve_java_effect_tag_to_bedrock(tag: &Tag, maps: &BedrockMappings) -> Option<i32> {
+    match tag {
+        Tag::String(name) => maps
+            .java_effect_name_to_bedrock(name)
+            .map(|id| id as i32)
+            .or_else(|| {
+                let full = if name.contains(':') {
+                    name.clone()
+                } else {
+                    format!("minecraft:{name}")
+                };
+                mc_data::registry::protocol_id("minecraft:mob_effect", &full)
+                    .map(|jid| java_mob_effect_id_to_bedrock(jid, maps))
+            }),
+        Tag::Int(jid) if *jid >= 0 => Some(java_mob_effect_id_to_bedrock(*jid, maps)),
+        _ => None,
+    }
+}
+
+fn convert_lectern_book_nbt(book_java: &Compound) -> (Compound, i32) {
+    let java_id = match book_java.get("id") {
+        Some(Tag::String(s)) => s.as_str(),
+        _ => "minecraft:written_book",
+    };
+    let bedrock_name = if java_id.ends_with("writable_book") {
+        "minecraft:writable_book"
+    } else {
+        "minecraft:written_book"
+    };
+
+    let mut book_tag = Compound::new();
+    let mut pages_out = Vec::new();
+
+    let extract_filterable_text = |tag: &Tag| -> String {
+        match tag {
+            Tag::Compound(c) => {
+                if let Some(raw) = c.get("raw") {
+                    extract_nbt_text_string(raw).unwrap_or_default()
+                } else {
+                    extract_nbt_text_string(tag).unwrap_or_default()
+                }
+            }
+            _ => extract_nbt_text_string(tag).unwrap_or_default(),
+        }
+    };
+
+    let mut fill_from_content = |content: &Compound| {
+        if let Some(title_tag) = content.get("title") {
+            book_tag.insert("title", Tag::String(extract_filterable_text(title_tag)));
+        }
+        if let Some(Tag::String(author)) = content.get("author") {
+            book_tag.insert("author", Tag::String(author.clone()));
+        }
+        if let Some(Tag::Int(generation)) = content.get("generation") {
+            book_tag.insert("generation", Tag::Int(*generation));
+        }
+        if let Some(Tag::List(pages)) = content.get("pages") {
+            for p in &pages.0 {
+                let mut pc = Compound::new();
+                pc.insert("text", Tag::String(extract_filterable_text(p)));
+                pc.insert("photoname", Tag::String(String::new()));
+                pages_out.push(Tag::Compound(pc));
+            }
+        }
+    };
+
+    if let Some(Tag::Compound(comps)) = book_java.get("components") {
+        if let Some(Tag::Compound(wc)) = comps
+            .get("minecraft:written_book_content")
+            .or_else(|| comps.get("written_book_content"))
+        {
+            fill_from_content(wc);
+        } else if let Some(Tag::Compound(wc)) = comps
+            .get("minecraft:writable_book_content")
+            .or_else(|| comps.get("writable_book_content"))
+        {
+            fill_from_content(wc);
+        }
+    } else if let Some(Tag::Compound(legacy)) = book_java.get("tag") {
+        fill_from_content(legacy);
+    }
+
+    let total_pages = pages_out.len() as i32;
+    book_tag.insert("pages", Tag::List(List(pages_out)));
+
+    let mut bedrock_book = Compound::new();
+    bedrock_book.insert("Name", Tag::String(bedrock_name.to_string()));
+    bedrock_book.insert("Count", Tag::Byte(1));
+    bedrock_book.insert("Damage", Tag::Short(0));
+    bedrock_book.insert("tag", Tag::Compound(book_tag));
+    (bedrock_book, total_pages)
 }
 
 /// Convert a Java block-entity update compound into Bedrock LE-NBT, resolving the real
@@ -3271,12 +4795,66 @@ fn convert_java_block_entity_nbt(
                 out.insert("facing", Tag::Byte(*f));
             }
         }
+        "Beacon" => {
+            let levels = match java.get("Levels").or_else(|| java.get("levels")) {
+                Some(Tag::Int(l)) => *l,
+                _ => 0,
+            };
+            let primary = java
+                .get("primary_effect")
+                .or_else(|| java.get("Primary"))
+                .or_else(|| java.get("primary"))
+                .and_then(|t| resolve_java_effect_tag_to_bedrock(t, maps))
+                .unwrap_or(0);
+            let secondary = java
+                .get("secondary_effect")
+                .or_else(|| java.get("Secondary"))
+                .or_else(|| java.get("secondary"))
+                .and_then(|t| resolve_java_effect_tag_to_bedrock(t, maps))
+                .unwrap_or(0);
+            out.insert("Levels", Tag::Int(levels));
+            out.insert("primary", Tag::Int(primary));
+            out.insert("secondary", Tag::Int(secondary));
+        }
+        "Crafter" => {
+            let mut mask: u16 = 0;
+            match java.get("disabled_slots") {
+                Some(Tag::IntArray(arr)) => {
+                    for &idx in arr {
+                        if (0..9).contains(&idx) {
+                            mask |= 1u16 << (idx as u16);
+                        }
+                    }
+                }
+                Some(Tag::List(list)) => {
+                    for item in &list.0 {
+                        if let Tag::Int(idx) = item
+                            && (0..9).contains(idx)
+                        {
+                            mask |= 1u16 << (*idx as u16);
+                        }
+                    }
+                }
+                Some(Tag::Short(s)) => {
+                    mask = *s as u16;
+                }
+                _ => {}
+            }
+            out.insert("disabled_slots", Tag::Short(mask as i16));
+        }
         "Lectern" => {
-            let has_book = java.get("Book").is_some();
-            out.insert("hasBook", Tag::Byte(i8::from(has_book)));
-            if let Some(Tag::Int(page)) = java.get("Page") {
-                out.insert("page", Tag::Int(*page));
-                out.insert("totalPages", Tag::Int((*page + 1).max(1)));
+            let page = match java.get("Page") {
+                Some(Tag::Int(p)) => *p,
+                _ => 0,
+            };
+            if let Some(Tag::Compound(book_java)) = java.get("Book") {
+                let (bedrock_book, page_cnt) = convert_lectern_book_nbt(book_java);
+                out.insert("hasBook", Tag::Byte(1));
+                out.insert("book", Tag::Compound(bedrock_book));
+                out.insert("page", Tag::Int(page));
+                out.insert("totalPages", Tag::Int(page_cnt.max(page + 1).max(1)));
+            } else {
+                out.insert("hasBook", Tag::Byte(0));
             }
         }
         "MobSpawner" => {
@@ -3820,7 +5398,7 @@ mod tests {
             PKT_MOB_EFFECT
         );
 
-        // BlockUpdate -> Layer 0 + Layer 1 UpdateBlock pair
+        // BlockUpdate for dry stone -> single Layer 0 UpdateBlock (Phase 1 waterlogged_blocks optimization)
         buf.clear();
         jw::BlockUpdate {
             pos: BlockPos::new(1, 64, 2),
@@ -3828,9 +5406,8 @@ mod tests {
         }
         .encode(&mut buf);
         let b_out = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
-        assert_eq!(b_out.to_bedrock.len(), 2);
+        assert_eq!(b_out.to_bedrock.len(), 1);
         assert_eq!(b_out.to_bedrock[0].id, PKT_UPDATE_BLOCK);
-        assert_eq!(b_out.to_bedrock[1].id, PKT_UPDATE_BLOCK);
 
         // OpenScreen + ContainerClose
         buf.clear();
@@ -4242,5 +5819,1331 @@ mod tests {
                 .all(|(id, _)| *id != js::PLAYER_LOADED),
             "non-respawn PLAYER_POSITION must not emit PLAYER_LOADED"
         );
+    }
+
+    /// Minimal Bedrock Disk LE-NBT compound decoder for unit-testing `BedrockItemStack.extra_data`.
+    fn decode_item_extra_nbt(extra: &[u8]) -> Option<Compound> {
+        use crate::proto::io::BedrockReader;
+        if extra.len() < 6 {
+            return None;
+        }
+        let mut r = BedrockReader::new(extra);
+        let marker = r.read_i16_le().ok()?;
+        if marker != -1 {
+            return None;
+        }
+        let _ver = r.read_u8().ok()?;
+        let root_ty = r.read_u8().ok()?;
+        assert_eq!(root_ty, 10);
+        let _root_name = read_disk_str(&mut r);
+        Some(read_disk_compound(&mut r))
+    }
+
+    fn read_disk_str(r: &mut crate::proto::io::BedrockReader<'_>) -> String {
+        let len = r.read_u16_le().unwrap() as usize;
+        let bytes = r.read_exact(len).unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn read_disk_compound(r: &mut crate::proto::io::BedrockReader<'_>) -> Compound {
+        let mut c = Compound::new();
+        loop {
+            let tid = r.read_u8().unwrap();
+            if tid == 0 {
+                break;
+            }
+            let key = read_disk_str(r);
+            let val = read_disk_payload(r, tid);
+            c.insert(key, val);
+        }
+        c
+    }
+
+    fn read_disk_payload(r: &mut crate::proto::io::BedrockReader<'_>, tid: u8) -> Tag {
+        match tid {
+            1 => Tag::Byte(r.read_i8().unwrap()),
+            2 => Tag::Short(r.read_i16_le().unwrap()),
+            3 => Tag::Int(r.read_i32_le().unwrap()),
+            4 => Tag::Long(r.read_i64_le().unwrap()),
+            5 => Tag::Float(r.read_f32_le().unwrap()),
+            6 => Tag::Double(r.read_f64_le().unwrap()),
+            7 => {
+                let len = r.read_i32_le().unwrap() as usize;
+                let raw = r.read_exact(len).unwrap();
+                Tag::ByteArray(raw.iter().map(|&b| b as i8).collect())
+            }
+            8 => Tag::String(read_disk_str(r)),
+            9 => {
+                let elem = r.read_u8().unwrap();
+                let len = r.read_i32_le().unwrap() as usize;
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(read_disk_payload(r, elem));
+                }
+                Tag::List(List(items))
+            }
+            10 => Tag::Compound(read_disk_compound(r)),
+            11 => {
+                let len = r.read_i32_le().unwrap() as usize;
+                let mut arr = Vec::with_capacity(len);
+                for _ in 0..len {
+                    arr.push(r.read_i32_le().unwrap());
+                }
+                Tag::IntArray(arr)
+            }
+            12 => {
+                let len = r.read_i32_le().unwrap() as usize;
+                let mut arr = Vec::with_capacity(len);
+                for _ in 0..len {
+                    arr.push(r.read_i64_le().unwrap());
+                }
+                Tag::LongArray(arr)
+            }
+            other => panic!("unexpected disk NBT tag id {other}"),
+        }
+    }
+
+    #[test]
+    fn waterlogged_block_transition_to_dry_clears_layer1_air() {
+        use crate::proto::io::BedrockReader;
+
+        let mut enc = test_encoder();
+        let maps = BedrockMappings::global();
+        let pos = BlockPos::new(5, 64, 5);
+        let bpos = BedrockBlockPos::new(5, 64, 5);
+
+        let wl_state_id = (0..BlockState::count() as i32)
+            .find(|&id| maps.java_block_state_to_bedrock_full(id).1);
+
+        let mut buf = Vec::new();
+        if let Some(wl_id) = wl_state_id {
+            jw::BlockUpdate {
+                pos,
+                state: BlockState(wl_id as u16),
+            }
+            .encode(&mut buf);
+            let wl_out = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
+            assert_eq!(wl_out.to_bedrock.len(), 2);
+            let mut r1 = BedrockReader::new(&wl_out.to_bedrock[1].body);
+            assert_eq!(r1.read_s_block_pos().unwrap(), bpos);
+            assert_eq!(r1.read_var_u32().unwrap(), maps.water_runtime_id);
+            let _flags = r1.read_var_u32().unwrap();
+            assert_eq!(r1.read_var_u32().unwrap(), 1);
+        } else {
+            enc.waterlogged_blocks.insert(bpos);
+        }
+
+        // Replacing waterlogged block with dry stone must emit BOTH Layer 0 (stone) and Layer 1 (air).
+        buf.clear();
+        jw::BlockUpdate {
+            pos,
+            state: BlockState(1),
+        }
+        .encode(&mut buf);
+        let dry_out = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
+        assert_eq!(dry_out.to_bedrock.len(), 2);
+        assert_eq!(dry_out.to_bedrock[0].id, PKT_UPDATE_BLOCK);
+        assert_eq!(dry_out.to_bedrock[1].id, PKT_UPDATE_BLOCK);
+        let mut r_air = BedrockReader::new(&dry_out.to_bedrock[1].body);
+        assert_eq!(r_air.read_s_block_pos().unwrap(), bpos);
+        assert_eq!(r_air.read_var_u32().unwrap(), maps.air_runtime_id);
+        let _flags = r_air.read_var_u32().unwrap();
+        assert_eq!(r_air.read_var_u32().unwrap(), 1);
+
+        // Subsequent dry update at the same coordinate emits only Layer 0.
+        let dry_again = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
+        assert_eq!(dry_again.to_bedrock.len(), 1);
+    }
+
+    #[test]
+    fn ps5_safe_armor_trims_allow_vanilla_and_strip_custom() {
+        use crate::proto::packets::PKT_TRIM_DATA;
+        use mc_protocol::item::{InlineTrim, RegistryHolder, TrimMaterialValue, TrimPatternValue};
+
+        let enc = test_encoder();
+        let maps = BedrockMappings::global();
+        assert_eq!(enc.encode_join_trim_data().id, PKT_TRIM_DATA);
+
+        let pat_id = mc_data::synced::entry_id("minecraft:trim_pattern", "minecraft:wayfinder")
+            .expect("wayfinder trim pattern") as i32;
+        let mat_id = mc_data::synced::entry_id("minecraft:trim_material", "minecraft:netherite")
+            .expect("netherite trim material") as i32;
+
+        // 1. Vanilla armor + vanilla trim -> Trim compound emitted.
+        let mut patch = DataComponentPatch::EMPTY;
+        patch.set(
+            item_comp::TRIM,
+            DataComponent::ArmorTrim(ArmorTrim::reference(mat_id, pat_id)),
+        );
+        let chestplate = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:diamond_chestplate").unwrap(),
+                count: 1,
+                patch: patch.clone(),
+            })),
+            maps,
+        );
+        let nbt = decode_item_extra_nbt(&chestplate.extra_data).expect("trim nbt");
+        let trim_c = nbt.get_compound("Trim").expect("Trim compound");
+        assert_eq!(trim_c.get_str("Pattern"), Some("wayfinder"));
+        assert_eq!(trim_c.get_str("Material"), Some("netherite"));
+
+        // 2. Non-armor item with vanilla trim -> stripped.
+        let sword = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:diamond_sword").unwrap(),
+                count: 1,
+                patch,
+            })),
+            maps,
+        );
+        assert!(sword.extra_data.is_empty(), "non-armor item must strip Trim");
+
+        // 3. Custom / unknown inline trim on vanilla armor -> stripped (PS5 safety).
+        let mut custom_patch = DataComponentPatch::EMPTY;
+        custom_patch.set(
+            item_comp::TRIM,
+            DataComponent::ArmorTrim(ArmorTrim {
+                material: RegistryHolder { holder_id: 0 },
+                pattern: RegistryHolder { holder_id: 0 },
+                inline: Some(Box::new(InlineTrim {
+                    material: Some(TrimMaterialValue {
+                        palette_id: Identifier::new("custom", "unobtanium"),
+                        description: Text::literal("Unobtanium"),
+                    }),
+                    pattern: Some(TrimPatternValue {
+                        asset_id: Identifier::new("custom", "fake_pattern"),
+                        description: Text::literal("Fake"),
+                        decal: false,
+                    }),
+                })),
+            }),
+        );
+        let stripped = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:netherite_helmet").unwrap(),
+                count: 1,
+                patch: custom_patch,
+            })),
+            maps,
+        );
+        assert!(
+            stripped.extra_data.is_empty(),
+            "custom trim must be stripped for PS5 safety"
+        );
+    }
+
+    #[test]
+    fn banner_and_shield_inverted_colors_6_layer_cap_and_ominous_banner() {
+        let maps = BedrockMappings::global();
+        let stripe_bottom =
+            mc_data::synced::entry_id("minecraft:banner_pattern", "minecraft:stripe_bottom")
+                .expect("stripe_bottom") as i32;
+        let flower =
+            mc_data::synced::entry_id("minecraft:banner_pattern", "minecraft:flower")
+                .expect("flower") as i32;
+
+        // 1. Shield with white base (0 -> Bedrock 15) and 8 layers -> capped at 6 layers.
+        let mut shield_patch = DataComponentPatch::EMPTY;
+        shield_patch.set(item_comp::BASE_COLOR, DataComponent::BaseColor(0));
+        let layers = vec![
+            (stripe_bottom, 14), // red -> 1
+            (flower, 11),        // blue -> 4
+            (stripe_bottom, 15), // black -> 0
+            (flower, 0),         // white -> 15
+            (stripe_bottom, 4),  // yellow -> 11
+            (flower, 5),         // lime -> 10
+            (stripe_bottom, 1),  // layer 7 (must be dropped)
+            (flower, 2),         // layer 8 (must be dropped)
+        ];
+        shield_patch.set(
+            item_comp::BANNER_PATTERNS,
+            DataComponent::BannerPatterns(layers),
+        );
+        let shield = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:shield").unwrap(),
+                count: 1,
+                patch: shield_patch,
+            })),
+            maps,
+        );
+        let nbt = decode_item_extra_nbt(&shield.extra_data).expect("shield nbt");
+        assert_eq!(nbt.get("Base"), Some(&Tag::Int(15)));
+        let Some(Tag::List(pats)) = nbt.get("Patterns") else {
+            panic!("missing Patterns list");
+        };
+        assert_eq!(pats.0.len(), 6, "Bedrock caps banner/shield layers at 6");
+        let Tag::Compound(first) = &pats.0[0] else {
+            panic!("layer 0 must be compound");
+        };
+        assert_eq!(first.get("Color"), Some(&Tag::Int(1)));
+        assert_eq!(first.get_str("Pattern"), Some("bs"));
+
+        // 2. Ominous Banner -> Type = Int(1)
+        let mut om_patch = DataComponentPatch::EMPTY;
+        om_patch.item_name(Text::translatable("block.minecraft.ominous_banner"));
+        let ominous = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:white_banner").unwrap(),
+                count: 1,
+                patch: om_patch,
+            })),
+            maps,
+        );
+        let om_nbt = decode_item_extra_nbt(&ominous.extra_data).expect("ominous nbt");
+        assert_eq!(om_nbt.get("Type"), Some(&Tag::Int(1)));
+    }
+
+    #[test]
+    fn books_fireworks_crossbow_and_anvil_repair_cost() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::packets::PKT_ACTOR_EVENT;
+        use mc_protocol::item::{
+            Filterable, Fireworks, ItemStackTemplate, WritableBookContent, WrittenBookContent,
+        };
+
+        let mut enc = test_encoder();
+        let maps = BedrockMappings::global();
+
+        // 1. Written book with mandatory "photoname": ""
+        let mut book_patch = DataComponentPatch::EMPTY;
+        book_patch.set(
+            item_comp::WRITTEN_BOOK_CONTENT,
+            DataComponent::WrittenBookContent(WrittenBookContent {
+                title: Filterable::raw("Guide".into()),
+                author: "Steve".into(),
+                generation: 1,
+                pages: vec![
+                    Filterable::raw(Text::literal("Page One")),
+                    Filterable::raw(Text::literal("Page Two")),
+                ],
+                resolved: true,
+            }),
+        );
+        let wbook = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:written_book").unwrap(),
+                count: 1,
+                patch: book_patch,
+            })),
+            maps,
+        );
+        let bnbt = decode_item_extra_nbt(&wbook.extra_data).expect("book nbt");
+        assert_eq!(bnbt.get_str("title"), Some("Guide"));
+        assert_eq!(bnbt.get_str("author"), Some("Steve"));
+        assert_eq!(bnbt.get("generation"), Some(&Tag::Int(1)));
+        let Some(Tag::List(pages)) = bnbt.get("pages") else {
+            panic!("missing pages");
+        };
+        assert_eq!(pages.0.len(), 2);
+        for (idx, expected) in ["Page One", "Page Two"].iter().enumerate() {
+            let Tag::Compound(pc) = &pages.0[idx] else {
+                panic!("page must be compound");
+            };
+            assert_eq!(pc.get_str("text"), Some(*expected));
+            assert_eq!(pc.get_str("photoname"), Some(""));
+        }
+
+        // 2. Writable book with mandatory "photoname": ""
+        let mut wb_patch = DataComponentPatch::EMPTY;
+        wb_patch.set(
+            item_comp::WRITABLE_BOOK_CONTENT,
+            DataComponent::WritableBookContent(WritableBookContent {
+                pages: vec![Filterable::raw("Draft".into())],
+            }),
+        );
+        let qbook = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:writable_book").unwrap(),
+                count: 1,
+                patch: wb_patch,
+            })),
+            maps,
+        );
+        let qnbt = decode_item_extra_nbt(&qbook.extra_data).expect("writable book nbt");
+        let Some(Tag::List(qpages)) = qnbt.get("pages") else {
+            panic!("missing writable pages");
+        };
+        let Tag::Compound(q0) = &qpages.0[0] else {
+            panic!("writable page compound");
+        };
+        assert_eq!(q0.get_str("text"), Some("Draft"));
+        assert_eq!(q0.get_str("photoname"), Some(""));
+
+        // 3. Firework rocket
+        let mut fw_patch = DataComponentPatch::EMPTY;
+        fw_patch.set(
+            item_comp::FIREWORKS,
+            DataComponent::Fireworks(Fireworks {
+                flight_duration: 2,
+                explosions: vec![FireworkExplosion {
+                    shape: 2, // star
+                    colors: vec![DYE_FIREWORK_COLOR[14]], // red -> Bedrock 1
+                    fade_colors: vec![DYE_FIREWORK_COLOR[0]], // white -> Bedrock 15
+                    has_trail: true,
+                    has_twinkle: true,
+                }],
+            }),
+        );
+        let rocket = java_slot_to_bedrock(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:firework_rocket").unwrap(),
+                count: 3,
+                patch: fw_patch,
+            })),
+            maps,
+        );
+        let fnbt = decode_item_extra_nbt(&rocket.extra_data).expect("firework nbt");
+        let fwc = fnbt.get_compound("Fireworks").expect("Fireworks compound");
+        assert_eq!(fwc.get("Flight"), Some(&Tag::Byte(2)));
+        let Some(Tag::List(exps)) = fwc.get("Explosions") else {
+            panic!("missing Explosions");
+        };
+        let Tag::Compound(e0) = &exps.0[0] else {
+            panic!("explosion compound");
+        };
+        assert_eq!(e0.get("FireworkType"), Some(&Tag::Byte(2)));
+        assert_eq!(e0.get("FireworkColor"), Some(&Tag::ByteArray(vec![1])));
+        assert_eq!(e0.get("FireworkFade"), Some(&Tag::ByteArray(vec![15])));
+        assert_eq!(e0.get("FireworkTrail"), Some(&Tag::Byte(1)));
+        assert_eq!(e0.get("FireworkFlicker"), Some(&Tag::Byte(1)));
+
+        // 4. Crossbow chargedItem + Anvil RepairCost + FINISHED_CHARGING_ITEM transition
+        let arrow = Item::from_name("minecraft:arrow").unwrap();
+        let mut cb_patch = DataComponentPatch::EMPTY;
+        cb_patch.set(
+            item_comp::CHARGED_PROJECTILES,
+            DataComponent::ItemStackTemplates(vec![ItemStackTemplate {
+                item: i32::from(arrow.0),
+                count: 1,
+                patch: DataComponentPatch::EMPTY,
+            }]),
+        );
+        cb_patch.set(item_comp::REPAIR_COST, DataComponent::Int(7));
+        let charged_slot = Slot(Some(ItemStack {
+            item: Item::from_name("minecraft:crossbow").unwrap(),
+            count: 1,
+            patch: cb_patch,
+        }));
+        let cb = java_slot_to_bedrock(&charged_slot, maps);
+        let cbnbt = decode_item_extra_nbt(&cb.extra_data).expect("crossbow nbt");
+        assert_eq!(cbnbt.get("RepairCost"), Some(&Tag::Int(7)));
+        let charged = cbnbt.get_compound("chargedItem").expect("chargedItem");
+        assert_eq!(charged.get_str("Name"), Some("minecraft:arrow"));
+        assert_eq!(charged.get("Count"), Some(&Tag::Byte(1)));
+        assert_eq!(charged.get("Damage"), Some(&Tag::Short(0)));
+
+        // Loading crossbow in active hotbar slot 0 emits ActorEvent::FINISHED_CHARGING_ITEM (74)
+        let mut slot_buf = Vec::new();
+        VarInt(0).encode(&mut slot_buf); // cid 0
+        VarInt(1).encode(&mut slot_buf); // state_id
+        36i16.encode(&mut slot_buf); // hotbar slot 0
+        charged_slot.encode(&mut slot_buf);
+        let slot_out = enc.on_java_packet(jc::CONTAINER_SET_SLOT, &slot_buf);
+        let actor_ev = slot_out
+            .to_bedrock
+            .iter()
+            .find(|p| p.id == PKT_ACTOR_EVENT)
+            .expect("FINISHED_CHARGING_ITEM ActorEvent");
+        let mut rd = BedrockReader::new(&actor_ev.body);
+        assert_eq!(rd.read_var_u64().unwrap(), enc.player_entity_id as u64);
+        assert_eq!(
+            rd.read_u8().unwrap(),
+            tables::actor_event::FINISHED_CHARGING_ITEM
+        );
+    }
+
+    #[test]
+    fn filled_map_item_and_map_item_data_and_lodestone_compass_tracking() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::nbt::read_network_nbt_compound;
+        use crate::proto::packets::{
+            PKT_CLIENTBOUND_MAP_ITEM_DATA, PKT_POSITION_TRACKING_DB_SERVER_BROADCAST,
+        };
+        use mc_protocol::item::{GlobalPos, LodestoneTracker};
+        use mc_protocol::packets::map_item::{MapDecoration, MapPatch};
+
+        let mut enc = test_encoder();
+        let maps = BedrockMappings::global();
+
+        // 1. Filled map item NBT carries map_uuid + map_display_players
+        let mut map_patch = DataComponentPatch::EMPTY;
+        map_patch.set(item_comp::MAP_ID, DataComponent::MapId(42));
+        let map_item = enc.java_slot_to_bedrock_with_encoder(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:filled_map").unwrap(),
+                count: 1,
+                patch: map_patch,
+            })),
+            maps,
+        );
+        let mnbt = decode_item_extra_nbt(&map_item.extra_data).expect("map item nbt");
+        assert_eq!(mnbt.get("map_uuid"), Some(&Tag::Long(42)));
+        assert_eq!(mnbt.get("map_display_players"), Some(&Tag::Byte(1)));
+
+        // 2. jc::MAP_ITEM_DATA -> ClientBoundMapItemData (67)
+        let mansion_id =
+            mc_data::registry::protocol_id("minecraft:map_decoration_type", "minecraft:mansion")
+                .unwrap_or(0);
+        let map_pkt = MapItemData {
+            map_id: 42,
+            scale: 1,
+            locked: true,
+            decorations: Some(vec![MapDecoration {
+                type_id: mansion_id,
+                x: -16,
+                y: 24,
+                rot: 4,
+                name: Some("Mansion".into()),
+            }]),
+            color_patch: Some(MapPatch {
+                start_x: 2,
+                start_y: 3,
+                width: 2,
+                height: 1,
+                colors: vec![(8 << 2) | 2, (1 << 2) | 2], // Snow + Grass at full shade
+            }),
+        };
+        let mut buf = Vec::new();
+        map_pkt.encode(&mut buf);
+        let map_out = enc.on_java_packet(jc::MAP_ITEM_DATA, &buf);
+        assert_eq!(map_out.to_bedrock.len(), 1);
+        assert_eq!(map_out.to_bedrock[0].id, PKT_CLIENTBOUND_MAP_ITEM_DATA);
+        let mut mr = BedrockReader::new(&map_out.to_bedrock[0].body);
+        assert_eq!(mr.read_var_i64().unwrap(), 42);
+        assert_eq!(mr.read_u8().unwrap(), 0);
+        assert!(mr.read_bool().unwrap());
+
+        // 3. Lodestone compass allocates trackingHandle and answers PositionTrackingDBClientRequest
+        let mut lpatch = DataComponentPatch::EMPTY;
+        lpatch.set(
+            item_comp::LODESTONE_TRACKER,
+            DataComponent::LodestoneTracker(LodestoneTracker {
+                target: Some(GlobalPos {
+                    dimension: Identifier::new("minecraft", "the_nether"),
+                    pos: BlockPos::new(10, 64, -20),
+                }),
+                tracked: true,
+            }),
+        );
+        let compass = enc.java_slot_to_bedrock_with_encoder(
+            &Slot(Some(ItemStack {
+                item: Item::from_name("minecraft:compass").unwrap(),
+                count: 1,
+                patch: lpatch,
+            })),
+            maps,
+        );
+        let cnbt = decode_item_extra_nbt(&compass.extra_data).expect("compass nbt");
+        let Some(&Tag::Int(tid)) = cnbt.get("trackingHandle") else {
+            panic!("missing trackingHandle");
+        };
+        assert!(tid > 0);
+
+        let bcast = enc.handle_position_tracking_request(tid);
+        assert_eq!(bcast.id, PKT_POSITION_TRACKING_DB_SERVER_BROADCAST);
+        let mut tr = BedrockReader::new(&bcast.body);
+        assert_eq!(tr.read_u8().unwrap(), POS_TRACK_BROADCAST_UPDATE);
+        assert_eq!(tr.read_var_i32().unwrap(), tid);
+        let (_, payload) = read_network_nbt_compound(&mut tr).unwrap();
+        assert_eq!(payload.get("dim"), Some(&Tag::Int(1)));
+        assert_eq!(
+            payload.get("pos"),
+            Some(&Tag::List(List(vec![
+                Tag::Int(10),
+                Tag::Int(64),
+                Tag::Int(-20),
+            ])))
+        );
+
+        let missing = enc.handle_position_tracking_request(9999);
+        assert_eq!(missing.id, PKT_POSITION_TRACKING_DB_SERVER_BROADCAST);
+        let mut tr2 = BedrockReader::new(&missing.body);
+        assert_eq!(tr2.read_u8().unwrap(), POS_TRACK_BROADCAST_NOT_FOUND);
+    }
+
+    #[test]
+    fn shield_cooldown_clears_blocking_and_actor_events_match_2225() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::packets::{
+            PKT_ACTOR_EVENT, PKT_CLIENT_START_ITEM_COOLDOWN, PKT_PLAY_SOUND,
+        };
+
+        let mut enc = test_encoder();
+        enc.entity_flags_ext
+            .insert(enc.player_entity_id, actor_flags_ext::BLOCKING);
+
+        // 1. COOLDOWN("minecraft:shield", 100) -> ClientStartItemCooldown + SetActorData clearing BLOCKING
+        let mut buf = Vec::new();
+        jw::Cooldown {
+            group: Identifier::new("minecraft", "shield"),
+            duration_ticks: 100,
+        }
+        .encode(&mut buf);
+        let cd_out = enc.on_java_packet(jc::COOLDOWN, &buf);
+        assert_eq!(cd_out.to_bedrock.len(), 2);
+        assert_eq!(cd_out.to_bedrock[0].id, PKT_CLIENT_START_ITEM_COOLDOWN);
+        let mut cr = BedrockReader::new(&cd_out.to_bedrock[0].body);
+        assert_eq!(cr.read_string(64).unwrap(), "shield");
+        assert_eq!(cr.read_var_i32().unwrap(), 100);
+
+        assert_eq!(cd_out.to_bedrock[1].id, PKT_SET_ACTOR_DATA);
+        let meta = crate::proto::entities::decode_set_actor_data_v2225(&cd_out.to_bedrock[1].body)
+            .unwrap();
+        let ext_val = meta
+            .metadata
+            .iter()
+            .find(|(k, _)| *k == actor_data_key::FLAGS_EXTENDED)
+            .map(|(_, v)| v.clone());
+        assert_eq!(ext_val, Some(ActorDataValue::Long(0)));
+        assert_eq!(
+            enc.entity_flags_ext.get(&enc.player_entity_id).copied(),
+            Some(0)
+        );
+
+        // 2. ENTITY_EVENT 30 (shield break) plays random.break & clears BLOCKING on local player
+        enc.entity_flags_ext
+            .insert(enc.player_entity_id, actor_flags_ext::BLOCKING);
+        buf.clear();
+        enc.player_entity_id.encode(&mut buf);
+        30u8.encode(&mut buf);
+        let ev30 = enc.on_java_packet(jc::ENTITY_EVENT, &buf);
+        assert_eq!(ev30.to_bedrock[0].id, PKT_PLAY_SOUND);
+        assert_eq!(ev30.to_bedrock[1].id, PKT_SET_ACTOR_DATA);
+        assert_eq!(
+            enc.entity_flags_ext.get(&enc.player_entity_id).copied(),
+            Some(0)
+        );
+
+        // 3. Complete 2225 ActorEvent mappings
+        for (java_ev, expected_bedrock_ev) in [
+            (2u8, tables::actor_event::KINETIC_DAMAGE_DEALT),
+            (9, tables::actor_event::FEED),
+            (17, tables::actor_event::FIREWORKS_EXPLODE),
+            (18, tables::actor_event::LOVE_HEARTS),
+            (35, tables::actor_event::TALISMAN_ACTIVATE),
+            (56, tables::actor_event::WETNESS_STOP),
+        ] {
+            buf.clear();
+            77i32.encode(&mut buf);
+            java_ev.encode(&mut buf);
+            let out = enc.on_java_packet(jc::ENTITY_EVENT, &buf);
+            assert_eq!(out.to_bedrock.len(), 1, "event {java_ev}");
+            assert_eq!(out.to_bedrock[0].id, PKT_ACTOR_EVENT);
+            let mut r = BedrockReader::new(&out.to_bedrock[0].body);
+            assert_eq!(r.read_var_u64().unwrap(), 77);
+            assert_eq!(r.read_u8().unwrap(), expected_bedrock_ev, "event {java_ev}");
+        }
+
+        // 4. Creeper swell transition emits PRIME_CREEPER (32) once
+        buf.clear();
+        jw::AddEntity {
+            id: 88,
+            uuid: Uuid::new_v4(),
+            entity_type: enc.creeper_entity_type_id,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            movement: Vec3::new(0.0, 0.0, 0.0),
+            x_rot: Angle(0),
+            y_rot: Angle(0),
+            y_head_rot: Angle(0),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+
+        buf.clear();
+        jw::SetEntityData {
+            id: 88,
+            items: vec![mc_protocol::metadata::EntityDataItem::new(
+                16,
+                EntityDataValue::Int(1),
+            )],
+        }
+        .encode(&mut buf);
+        let prime_out = enc.on_java_packet(jc::SET_ENTITY_DATA, &buf);
+        let prime_pkt = prime_out
+            .to_bedrock
+            .iter()
+            .find(|p| p.id == PKT_ACTOR_EVENT)
+            .expect("PRIME_CREEPER ActorEvent");
+        let mut pr = BedrockReader::new(&prime_pkt.body);
+        assert_eq!(pr.read_var_u64().unwrap(), 88);
+        assert_eq!(pr.read_u8().unwrap(), tables::actor_event::PRIME_CREEPER);
+    }
+
+    #[test]
+    fn item_frame_cache_spawn_update_lookup_and_remove() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::packets::{PKT_ADD_ACTOR, PKT_BLOCK_ENTITY_DATA, PKT_REMOVE_ACTOR};
+
+        let mut enc = test_encoder();
+        let maps = BedrockMappings::global();
+        let expected_pos = BedrockBlockPos::new(10, 65, -4);
+
+        // 1. ADD_ENTITY for glow_item_frame -> UpdateBlock + BlockActorData (never AddActor)
+        let mut buf = Vec::new();
+        jw::AddEntity {
+            id: 301,
+            uuid: Uuid::new_v4(),
+            entity_type: enc.glow_item_frame_entity_type_id,
+            x: 10.5,
+            y: 65.5,
+            z: -3.5,
+            movement: Vec3::new(0.0, 0.0, 0.0),
+            x_rot: Angle(0),
+            y_rot: Angle(0),
+            y_head_rot: Angle(0),
+            data: 3, // South
+        }
+        .encode(&mut buf);
+        let add_out = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+        assert!(add_out.to_bedrock.iter().all(|p| p.id != PKT_ADD_ACTOR));
+        assert_eq!(add_out.to_bedrock.len(), 2);
+        assert_eq!(add_out.to_bedrock[0].id, PKT_UPDATE_BLOCK);
+        assert_eq!(add_out.to_bedrock[1].id, PKT_BLOCK_ENTITY_DATA);
+        assert_eq!(enc.item_frame_at(expected_pos), Some(301));
+
+        let (be_pos, be_nbt) = enc
+            .codec
+            .decode_block_entity_data(&add_out.to_bedrock[1].body)
+            .unwrap();
+        assert_eq!(be_pos, expected_pos);
+        assert_eq!(be_nbt.get_str("id"), Some("GlowItemFrame"));
+        assert_eq!(be_nbt.get("ItemRotation"), Some(&Tag::Float(0.0)));
+
+        // 2. SET_ENTITY_DATA updating item & rotation -> re-emits BlockActorData
+        buf.clear();
+        jw::SetEntityData {
+            id: 301,
+            items: vec![
+                mc_protocol::metadata::EntityDataItem::new(
+                    9,
+                    EntityDataValue::ItemStack(Slot(Some(ItemStack {
+                        item: Item::from_name("minecraft:diamond").unwrap(),
+                        count: 1,
+                        patch: DataComponentPatch::EMPTY,
+                    }))),
+                ),
+                mc_protocol::metadata::EntityDataItem::new(10, EntityDataValue::Int(2)),
+            ],
+        }
+        .encode(&mut buf);
+        let upd_out = enc.on_java_packet(jc::SET_ENTITY_DATA, &buf);
+        assert_eq!(upd_out.to_bedrock.len(), 1);
+        assert_eq!(upd_out.to_bedrock[0].id, PKT_BLOCK_ENTITY_DATA);
+        let (_, upd_nbt) = enc
+            .codec
+            .decode_block_entity_data(&upd_out.to_bedrock[0].body)
+            .unwrap();
+        assert_eq!(upd_nbt.get("ItemRotation"), Some(&Tag::Float(90.0)));
+        let item_c = upd_nbt.get_compound("Item").expect("framed Item compound");
+        assert_eq!(item_c.get_str("Name"), Some("minecraft:diamond"));
+
+        // 3. REMOVE_ENTITIES clears frame cache & emits UpdateBlock(air)
+        buf.clear();
+        jw::RemoveEntities {
+            entity_ids: vec![301],
+        }
+        .encode(&mut buf);
+        let rem_out = enc.on_java_packet(jc::REMOVE_ENTITIES, &buf);
+        assert!(rem_out.to_bedrock.iter().all(|p| p.id != PKT_REMOVE_ACTOR));
+        assert_eq!(rem_out.to_bedrock.len(), 1);
+        assert_eq!(rem_out.to_bedrock[0].id, PKT_UPDATE_BLOCK);
+        let mut ur = BedrockReader::new(&rem_out.to_bedrock[0].body);
+        assert_eq!(ur.read_s_block_pos().unwrap(), expected_pos);
+        assert_eq!(ur.read_var_u32().unwrap(), maps.air_runtime_id);
+        assert_eq!(enc.item_frame_at(expected_pos), None);
+    }
+
+    #[test]
+    fn text_display_projects_to_invisible_zero_hitbox_hologram() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::packets::PKT_ADD_ACTOR;
+
+        let mut enc = test_encoder();
+        let mut buf = Vec::new();
+        jw::AddEntity {
+            id: 401,
+            uuid: Uuid::new_v4(),
+            entity_type: enc.text_display_entity_type_id,
+            x: 0.0,
+            y: 70.0,
+            z: 0.0,
+            movement: Vec3::new(0.0, 0.0, 0.0),
+            x_rot: Angle(0),
+            y_rot: Angle(0),
+            y_head_rot: Angle(0),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let add_out = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+        assert_eq!(add_out.to_bedrock.len(), 2);
+        assert_eq!(add_out.to_bedrock[0].id, PKT_ADD_ACTOR);
+        let mut ar = BedrockReader::new(&add_out.to_bedrock[0].body);
+        let _uid = ar.read_var_i64().unwrap();
+        let _rid = ar.read_var_u64().unwrap();
+        assert_eq!(ar.read_string(128).unwrap(), "minecraft:armor_stand");
+
+        assert_eq!(add_out.to_bedrock[1].id, PKT_SET_ACTOR_DATA);
+        let init_meta =
+            crate::proto::entities::decode_set_actor_data_v2225(&add_out.to_bedrock[1].body)
+                .unwrap();
+        let find_key = |m: &SetActorDataPacket, key: u32| {
+            m.metadata.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        };
+        let Some(ActorDataValue::Long(f)) = find_key(&init_meta, actor_data_key::FLAGS) else {
+            panic!("missing FLAGS");
+        };
+        assert_ne!((f as u64) & actor_flags::INVISIBLE, 0);
+        assert_eq!((f as u64) & actor_flags::HAS_GRAVITY, 0);
+        assert_eq!((f as u64) & actor_flags::HAS_COLLISION, 0);
+        assert_eq!(
+            find_key(&init_meta, tables::DATA_KEY_WIDTH),
+            Some(ActorDataValue::Float(0.0))
+        );
+        assert_eq!(
+            find_key(&init_meta, tables::DATA_KEY_HEIGHT),
+            Some(ActorDataValue::Float(0.0))
+        );
+        assert_eq!(
+            find_key(&init_meta, tables::DATA_KEY_ALWAYS_SHOW_NAMETAG),
+            Some(ActorDataValue::Byte(1))
+        );
+
+        // Update TextDisplay text (index 23) -> updates NAMETAG while keeping invisible
+        buf.clear();
+        jw::SetEntityData {
+            id: 401,
+            items: vec![
+                mc_protocol::metadata::EntityDataItem::new(0, EntityDataValue::Byte(0)),
+                mc_protocol::metadata::EntityDataItem::new(
+                    23,
+                    EntityDataValue::Component(Box::new(Text::literal("Spawn Hub"))),
+                ),
+            ],
+        }
+        .encode(&mut buf);
+        let txt_out = enc.on_java_packet(jc::SET_ENTITY_DATA, &buf);
+        assert_eq!(txt_out.to_bedrock[0].id, PKT_SET_ACTOR_DATA);
+        let txt_meta =
+            crate::proto::entities::decode_set_actor_data_v2225(&txt_out.to_bedrock[0].body)
+                .unwrap();
+        assert_eq!(
+            find_key(&txt_meta, actor_data_key::NAMETAG),
+            Some(ActorDataValue::String("Spawn Hub".to_string()))
+        );
+        assert_eq!(
+            find_key(&txt_meta, tables::DATA_KEY_ALWAYS_SHOW_NAMETAG),
+            Some(ActorDataValue::Byte(1))
+        );
+        let Some(ActorDataValue::Long(f2)) = find_key(&txt_meta, actor_data_key::FLAGS) else {
+            panic!("missing FLAGS on text update");
+        };
+        assert_ne!((f2 as u64) & actor_flags::INVISIBLE, 0);
+    }
+
+    #[test]
+    fn multi_seat_happy_ghast_passengers_emit_and_reset_seat_metadata() {
+        use crate::proto::packets::PKT_SET_ENTITY_LINK;
+
+        let mut enc = test_encoder();
+        let ghast_type =
+            mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:happy_ghast")
+                .expect("happy_ghast entity_type");
+
+        let mut buf = Vec::new();
+        jw::AddEntity {
+            id: 500,
+            uuid: Uuid::new_v4(),
+            entity_type: ghast_type,
+            x: 0.0,
+            y: 80.0,
+            z: 0.0,
+            movement: Vec3::new(0.0, 0.0, 0.0),
+            x_rot: Angle(0),
+            y_rot: Angle(0),
+            y_head_rot: Angle(0),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+
+        buf.clear();
+        jw::SetPassengers {
+            vehicle: 500,
+            passengers: vec![10, 11, 12, 13],
+        }
+        .encode(&mut buf);
+        let mount_out = enc.on_java_packet(jc::SET_PASSENGERS, &buf);
+        // 4 passengers * (SetActorData + SetEntityLink) = 8 packets
+        assert_eq!(mount_out.to_bedrock.len(), 8);
+        let expected_offsets = [
+            Vec3f::new(0.0, 3.8, 1.7),
+            Vec3f::new(-1.7, 3.8, 0.0),
+            Vec3f::new(0.0, 3.8, -1.7),
+            Vec3f::new(1.7, 3.8, 0.0),
+        ];
+        for (idx, expected_off) in expected_offsets.iter().enumerate() {
+            let meta_pkt = &mount_out.to_bedrock[idx * 2];
+            let link_pkt = &mount_out.to_bedrock[idx * 2 + 1];
+            assert_eq!(meta_pkt.id, PKT_SET_ACTOR_DATA);
+            assert_eq!(link_pkt.id, PKT_SET_ENTITY_LINK);
+            let decoded =
+                crate::proto::entities::decode_set_actor_data_v2225(&meta_pkt.body).unwrap();
+            assert_eq!(decoded.runtime_id, (10 + idx) as u64);
+            let seat_off = decoded
+                .metadata
+                .iter()
+                .find(|(k, _)| *k == tables::DATA_KEY_SEAT_OFFSET)
+                .map(|(_, v)| v.clone());
+            assert_eq!(seat_off, Some(ActorDataValue::Vec3f(*expected_off)));
+        }
+
+        // Dismount all -> resets seat offset to ZERO and unlinks
+        buf.clear();
+        jw::SetPassengers {
+            vehicle: 500,
+            passengers: Vec::new(),
+        }
+        .encode(&mut buf);
+        let dismount_out = enc.on_java_packet(jc::SET_PASSENGERS, &buf);
+        assert_eq!(dismount_out.to_bedrock.len(), 8);
+        let first_reset =
+            crate::proto::entities::decode_set_actor_data_v2225(&dismount_out.to_bedrock[0].body)
+                .unwrap();
+        let reset_off = first_reset
+            .metadata
+            .iter()
+            .find(|(k, _)| *k == tables::DATA_KEY_SEAT_OFFSET)
+            .map(|(_, v)| v.clone());
+        assert_eq!(reset_off, Some(ActorDataValue::Vec3f(Vec3f::ZERO)));
+    }
+
+    #[test]
+    fn cross_chunk_double_chest_workstation_nbt_and_merchant_offers() {
+        use crate::proto::packets::{
+            decode_update_trade_display_and_nbt, PKT_BLOCK_ENTITY_DATA, PKT_CONTAINER_SET_DATA,
+            PKT_UPDATE_TRADE,
+        };
+        use mc_data::block::Block;
+        use mc_protocol::item::{ItemCost, MerchantOffer, MerchantOffers as ProtoMerchantOffers};
+
+        let mut enc = test_encoder();
+        let maps = BedrockMappings::global();
+
+        // 1. Cross-chunk double chest: half A at (15, 64, 0) [chunk 0], half B at (16, 64, 0) [chunk 1]
+        let chest_block = Block::from_name("minecraft:chest").expect("chest block");
+        let left_north = (0..BlockState::count() as u16)
+            .map(BlockState)
+            .find(|s| {
+                s.block() == chest_block
+                    && s.property("facing") == Some("north")
+                    && s.property("type") == Some("left")
+            })
+            .expect("chest[facing=north,type=left]");
+        let right_north = (0..BlockState::count() as u16)
+            .map(BlockState)
+            .find(|s| {
+                s.block() == chest_block
+                    && s.property("facing") == Some("north")
+                    && s.property("type") == Some("right")
+            })
+            .expect("chest[facing=north,type=right]");
+
+        let mut buf = Vec::new();
+        jw::BlockUpdate {
+            pos: BlockPos::new(15, 64, 0),
+            state: left_north,
+        }
+        .encode(&mut buf);
+        let out_a = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
+        let bes_a: Vec<_> = out_a
+            .to_bedrock
+            .iter()
+            .filter(|p| p.id == PKT_BLOCK_ENTITY_DATA)
+            .collect();
+        assert_eq!(bes_a.len(), 1);
+        assert!(enc
+            .pending_half_chests
+            .contains_key(&BedrockBlockPos::new(16, 64, 0)));
+
+        buf.clear();
+        jw::BlockUpdate {
+            pos: BlockPos::new(16, 64, 0),
+            state: right_north,
+        }
+        .encode(&mut buf);
+        let out_b = enc.on_java_packet(jc::BLOCK_UPDATE, &buf);
+        let bes_b: Vec<_> = out_b
+            .to_bedrock
+            .iter()
+            .filter(|p| p.id == PKT_BLOCK_ENTITY_DATA)
+            .collect();
+        assert_eq!(
+            bes_b.len(),
+            2,
+            "second cross-chunk half must emit BlockActorData for BOTH halves"
+        );
+        let (p0, n0) = enc.codec.decode_block_entity_data(&bes_b[0].body).unwrap();
+        let (p1, n1) = enc.codec.decode_block_entity_data(&bes_b[1].body).unwrap();
+        assert_eq!(p0, BedrockBlockPos::new(16, 64, 0));
+        assert_eq!(n0.get("pairx"), Some(&Tag::Int(15)));
+        assert_eq!(n0.get("pairlead"), Some(&Tag::Byte(1)));
+        assert_eq!(p1, BedrockBlockPos::new(15, 64, 0));
+        assert_eq!(n1.get("pairx"), Some(&Tag::Int(16)));
+        assert_eq!(n1.get("pairlead"), Some(&Tag::Byte(0)));
+
+        // 2. Beacon BlockEntityData + ContainerSetData
+        let beacon_be_id =
+            mc_data::registry::protocol_id("minecraft:block_entity_type", "minecraft:beacon")
+                .unwrap_or(14);
+        let mut beacon_java = Compound::new();
+        beacon_java.insert("Levels", Tag::Int(4));
+        beacon_java.insert(
+            "primary_effect",
+            Tag::String("minecraft:speed".to_string()),
+        );
+        beacon_java.insert(
+            "secondary_effect",
+            Tag::String("minecraft:regeneration".to_string()),
+        );
+        let beacon_nbt = convert_java_block_entity_nbt(
+            BedrockBlockPos::new(0, 64, 0),
+            beacon_be_id,
+            &beacon_java,
+            maps,
+        );
+        let speed_jid = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:speed")
+            .unwrap_or(0);
+        let regen_jid =
+            mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:regeneration")
+                .unwrap_or(9);
+        let expected_speed = java_mob_effect_id_to_bedrock(speed_jid, maps);
+        let expected_regen = java_mob_effect_id_to_bedrock(regen_jid, maps);
+        assert_eq!(beacon_nbt.get_str("id"), Some("Beacon"));
+        assert_eq!(beacon_nbt.get("Levels"), Some(&Tag::Int(4)));
+        assert_eq!(beacon_nbt.get("primary"), Some(&Tag::Int(expected_speed)));
+        assert_eq!(beacon_nbt.get("secondary"), Some(&Tag::Int(expected_regen)));
+        if maps.loaded_from_archive {
+            assert_eq!(expected_speed, 1);
+            assert_eq!(expected_regen, 10);
+        }
+
+        let beacon_pos = BedrockBlockPos::new(2, 65, 2);
+        let _ = enc.encode_open_container_override(5, 13, beacon_pos, -1, 1, 10);
+        for (prop, val) in [(0i16, 4i16), (1, (speed_jid + 1) as i16)] {
+            buf.clear();
+            VarInt(5).encode(&mut buf);
+            prop.encode(&mut buf);
+            val.encode(&mut buf);
+            let out = enc.on_java_packet(jc::CONTAINER_SET_DATA, &buf);
+            assert_eq!(out.to_bedrock[0].id, PKT_BLOCK_ENTITY_DATA);
+            let (bp, bn) = enc
+                .codec
+                .decode_block_entity_data(&out.to_bedrock[0].body)
+                .unwrap();
+            assert_eq!(bp, beacon_pos);
+            assert_eq!(bn.get("Levels"), Some(&Tag::Int(4)));
+            if prop == 1 {
+                assert_eq!(bn.get("primary"), Some(&Tag::Int(expected_speed)));
+            }
+        }
+
+        // 3. Crafter BlockEntityData + ContainerSetData bitmask
+        let crafter_be_id =
+            mc_data::registry::protocol_id("minecraft:block_entity_type", "minecraft:crafter")
+                .unwrap_or(42);
+        let mut crafter_java = Compound::new();
+        crafter_java.insert("disabled_slots", Tag::IntArray(vec![0, 4, 8]));
+        let crafter_nbt = convert_java_block_entity_nbt(
+            BedrockBlockPos::new(3, 64, 3),
+            crafter_be_id,
+            &crafter_java,
+            maps,
+        );
+        assert_eq!(crafter_nbt.get_str("id"), Some("Crafter"));
+        assert_eq!(
+            crafter_nbt.get("disabled_slots"),
+            Some(&Tag::Short((1 << 0) | (1 << 4) | (1 << 8)))
+        );
+
+        let crafter_pos = BedrockBlockPos::new(3, 64, 3);
+        let _ = enc.encode_open_container_override(6, 36, crafter_pos, -1, 9, 7);
+        buf.clear();
+        VarInt(6).encode(&mut buf);
+        2i16.encode(&mut buf); // slot 2 disabled
+        1i16.encode(&mut buf);
+        let c_out = enc.on_java_packet(jc::CONTAINER_SET_DATA, &buf);
+        assert_eq!(c_out.to_bedrock.len(), 2);
+        assert_eq!(c_out.to_bedrock[0].id, PKT_BLOCK_ENTITY_DATA);
+        assert_eq!(c_out.to_bedrock[1].id, PKT_CONTAINER_SET_DATA);
+        let (_, cn) = enc
+            .codec
+            .decode_block_entity_data(&c_out.to_bedrock[0].body)
+            .unwrap();
+        assert_eq!(cn.get("disabled_slots"), Some(&Tag::Short(1 << 2)));
+
+        // 4. Lectern BlockEntityData with written book
+        let lectern_be_id =
+            mc_data::registry::protocol_id("minecraft:block_entity_type", "minecraft:lectern")
+                .unwrap_or(28);
+        let mut wc = Compound::new();
+        let mut title_c = Compound::new();
+        title_c.insert("raw", Tag::String("LoreBook".into()));
+        wc.insert("title", Tag::Compound(title_c));
+        wc.insert("author", Tag::String("Librarian".into()));
+        let mut p0 = Compound::new();
+        p0.insert("raw", Tag::String("Chapter 1".into()));
+        wc.insert("pages", Tag::List(List(vec![Tag::Compound(p0)])));
+        let mut comps = Compound::new();
+        comps.insert("minecraft:written_book_content", Tag::Compound(wc));
+        let mut book_c = Compound::new();
+        book_c.insert("id", Tag::String("minecraft:written_book".into()));
+        book_c.insert("count", Tag::Int(1));
+        book_c.insert("components", Tag::Compound(comps));
+        let mut lectern_java = Compound::new();
+        lectern_java.insert("Book", Tag::Compound(book_c));
+        lectern_java.insert("Page", Tag::Int(0));
+        let lnbt = convert_java_block_entity_nbt(
+            BedrockBlockPos::new(4, 64, 4),
+            lectern_be_id,
+            &lectern_java,
+            maps,
+        );
+        assert_eq!(lnbt.get_str("id"), Some("Lectern"));
+        assert_eq!(lnbt.get("hasBook"), Some(&Tag::Byte(1)));
+        assert_eq!(lnbt.get("page"), Some(&Tag::Int(0)));
+        assert_eq!(lnbt.get("totalPages"), Some(&Tag::Int(1)));
+        let bbook = lnbt.get_compound("book").expect("Lectern book compound");
+        assert_eq!(bbook.get_str("Name"), Some("minecraft:written_book"));
+        let btag = bbook.get_compound("tag").expect("Lectern book tag");
+        assert_eq!(btag.get_str("title"), Some("LoreBook"));
+        assert_eq!(btag.get_str("author"), Some("Librarian"));
+        let Some(Tag::List(bpages)) = btag.get("pages") else {
+            panic!("Lectern pages missing");
+        };
+        let Tag::Compound(bp0) = &bpages.0[0] else {
+            panic!("Lectern page 0 compound");
+        };
+        assert_eq!(bp0.get_str("text"), Some("Chapter 1"));
+        assert_eq!(bp0.get_str("photoname"), Some(""));
+
+        // 5. MerchantOffers preserves enchanted result metadata & demandBasedPrices = true
+        let mut sell_patch = DataComponentPatch::EMPTY;
+        let sharp_id =
+            mc_data::registry::protocol_id("minecraft:enchantment", "minecraft:sharpness")
+                .unwrap_or(0);
+        sell_patch.set(
+            item_comp::STORED_ENCHANTMENTS,
+            DataComponent::Enchantments(vec![(sharp_id, 5)]),
+        );
+        let offer = MerchantOffer {
+            base_cost_a: ItemCost::new(Item::from_name("minecraft:emerald").unwrap(), 18),
+            cost_b: Some(ItemCost::new(Item::from_name("minecraft:book").unwrap(), 1)),
+            result: ItemStack {
+                item: Item::from_name("minecraft:enchanted_book").unwrap(),
+                count: 1,
+                patch: sell_patch,
+            },
+            uses: 2,
+            max_uses: 12,
+            reward_exp: true,
+            special_price_diff: 0,
+            demand: 4,
+            price_multiplier: 0.2,
+            xp: 10,
+        };
+        buf.clear();
+        jw::MerchantOffers {
+            container_id: 7,
+            offers: ProtoMerchantOffers(vec![offer]),
+            villager_level: 3,
+            villager_xp: 120,
+            show_progress: true,
+            can_restock: true,
+        }
+        .encode(&mut buf);
+        let trade_out = enc.on_java_packet(jc::MERCHANT_OFFERS, &buf);
+        assert_eq!(trade_out.to_bedrock.len(), 1);
+        assert_eq!(trade_out.to_bedrock[0].id, PKT_UPDATE_TRADE);
+        let (_, _, offers_nbt) =
+            decode_update_trade_display_and_nbt(&trade_out.to_bedrock[0].body).unwrap();
+        let Some(Tag::List(recs)) = offers_nbt.get("Recipes") else {
+            panic!("missing Recipes");
+        };
+        let Tag::Compound(rec0) = &recs.0[0] else {
+            panic!("recipe 0 compound");
+        };
+        let sell_c = rec0.get_compound("sell").expect("sell compound");
+        let sell_tag = sell_c.get_compound("tag").expect("sell item tag");
+        assert!(
+            sell_tag.get("ench").is_some(),
+            "merchant trade sell item must preserve enchantments"
+        );
+        assert_eq!(rec0.get("maxUses"), Some(&Tag::Int(12)));
+        assert_eq!(rec0.get("uses"), Some(&Tag::Int(2)));
+        assert_eq!(rec0.get("demand"), Some(&Tag::Int(4)));
+    }
+
+    #[test]
+    fn mob_swing_emits_actor_event_start_attacking_and_player_emits_animate() {
+        use crate::proto::io::BedrockReader;
+        use crate::proto::packets::{PKT_ACTOR_EVENT, PKT_ANIMATE};
+        let mut enc = test_encoder();
+        enc.player_entity_id = 1;
+        // Spawn a zombie (entity_id = 42, non-player) and a remote player (entity_id = 77).
+        let zombie_type = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:zombie")
+            .unwrap_or(140);
+        let mut buf = Vec::new();
+        jw::AddEntity {
+            id: 42,
+            uuid: Uuid::from_u128(42),
+            entity_type: zombie_type,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            movement: Vec3::ZERO,
+            x_rot: mc_protocol::Angle(0),
+            y_rot: mc_protocol::Angle(0),
+            y_head_rot: mc_protocol::Angle(0),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+
+        buf.clear();
+        jw::AddEntity {
+            id: 77,
+            uuid: Uuid::from_u128(77),
+            entity_type: enc.player_entity_type_id,
+            x: 2.0,
+            y: 64.0,
+            z: 0.0,
+            movement: Vec3::ZERO,
+            x_rot: mc_protocol::Angle(0),
+            y_rot: mc_protocol::Angle(0),
+            y_head_rot: mc_protocol::Angle(0),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = enc.on_java_packet(jc::ADD_ENTITY, &buf);
+
+        // Zombie swing via SwingAnimation -> ActorEvent(START_ATTACKING = 4).
+        buf.clear();
+        jw::SwingAnimation {
+            entity_id: 42,
+            hand: 0,
+            animation: 1,
+            duration: 6,
+        }
+        .encode(&mut buf);
+        let z_swing = enc.on_java_packet(jc::SWING_ANIMATION, &buf);
+        assert_eq!(z_swing.to_bedrock.len(), 1);
+        assert_eq!(z_swing.to_bedrock[0].id, PKT_ACTOR_EVENT);
+        let mut rd = BedrockReader::new(&z_swing.to_bedrock[0].body);
+        assert_eq!(rd.read_var_u64().unwrap(), 42);
+        assert_eq!(rd.read_u8().unwrap(), tables::actor_event::START_ATTACKING);
+
+        // Zombie swing via Animate(0) -> ActorEvent(START_ATTACKING = 4).
+        buf.clear();
+        jw::Animate { id: 42, action: 0 }.encode(&mut buf);
+        let z_anim = enc.on_java_packet(jc::ANIMATE, &buf);
+        assert_eq!(z_anim.to_bedrock.len(), 1);
+        assert_eq!(z_anim.to_bedrock[0].id, PKT_ACTOR_EVENT);
+
+        // Remote player swing -> Animate(1).
+        buf.clear();
+        jw::SwingAnimation {
+            entity_id: 77,
+            hand: 0,
+            animation: 1,
+            duration: 6,
+        }
+        .encode(&mut buf);
+        let p_swing = enc.on_java_packet(jc::SWING_ANIMATION, &buf);
+        assert_eq!(p_swing.to_bedrock.len(), 1);
+        assert_eq!(p_swing.to_bedrock[0].id, PKT_ANIMATE);
+    }
+
+    #[test]
+    fn set_time_empty_keepalive_preserves_synced_overworld_day_clock() {
+        use crate::proto::io::BedrockReader;
+        let mut enc = test_encoder();
+        // Initial login SetTime: game_time=0 (fresh restart), overworld clock=18000 (midnight).
+        let mut buf = Vec::new();
+        jw::SetTime {
+            game_time: 0,
+            clocks: vec![jw::ClockUpdate {
+                clock: 0,
+                total_ticks: 18_000,
+                partial_tick: 0.0,
+                rate: 1.0,
+            }],
+        }
+        .encode(&mut buf);
+        let out1 = enc.on_java_packet(jc::SET_TIME, &buf);
+        assert_eq!(out1.to_bedrock.len(), 1);
+        assert_eq!(
+            BedrockReader::new(&out1.to_bedrock[0].body)
+                .read_var_i32()
+                .unwrap(),
+            18_000
+        );
+
+        // 20-tick periodic keepalive with empty clocks: must extrapolate to 18_020, NOT snap to 20!
+        buf.clear();
+        jw::SetTime {
+            game_time: 20,
+            clocks: Vec::new(),
+        }
+        .encode(&mut buf);
+        let out2 = enc.on_java_packet(jc::SET_TIME, &buf);
+        assert_eq!(out2.to_bedrock.len(), 1);
+        assert_eq!(
+            BedrockReader::new(&out2.to_bedrock[0].body)
+                .read_var_i32()
+                .unwrap(),
+            18_020
+        );
+    }
+
+    #[test]
+    fn living_flags_using_item_sets_both_flag_bit_and_metadata_key_25() {
+        use crate::proto::packets::decode_set_actor_data_v2225;
+        let mut enc = test_encoder();
+        enc.player_entity_id = 1;
+        let mut buf = Vec::new();
+        VarInt(1).encode(&mut buf);
+        mc_protocol::metadata::encode_packed(
+            &[mc_protocol::metadata::EntityDataItem::new(
+                8,
+                EntityDataValue::Byte(1),
+            )],
+            &mut buf,
+        );
+        let out = enc.on_java_packet(jc::SET_ENTITY_DATA, &buf);
+        assert_eq!(out.to_bedrock.len(), 1);
+        let decoded = decode_set_actor_data_v2225(&out.to_bedrock[0].body).unwrap();
+        let flags = decoded
+            .metadata
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                (actor_data_key::FLAGS, &ActorDataValue::Long(f)) => Some(f as u64),
+                _ => None,
+            })
+            .expect("FLAGS entry");
+        assert_ne!(flags & actor_flags::USING_ITEM, 0);
+        let using_byte = decoded
+            .metadata
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                (actor_data_key::USING_ITEM, &ActorDataValue::Byte(b)) => Some(b),
+                _ => None,
+            })
+            .expect("USING_ITEM metadata key 25");
+        assert_eq!(using_byte, 1);
     }
 }

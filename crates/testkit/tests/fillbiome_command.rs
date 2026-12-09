@@ -32,12 +32,14 @@ fn fillbiome_sets_the_quantized_box() {
     let plains = mc_data::synced::biome_id("minecraft:plains").expect("plains");
     let desert = mc_data::synced::biome_id("minecraft:desert").expect("desert");
     let pos = at(0, 200, 0);
+    let adjacent_before = biome(&srv, at(1, 200, 0));
 
-    // `fillbiome …` — the reply names the quantized box and the cell count
-    // (`commands.fillbiome.success.count`, `FillBiomeCommand`).
+    // `fillbiome …` — MC 26.4 fills block-accurately (`commands.fillbiome.success.count`).
     let out = srv.cmd("fillbiome 0 200 0 0 200 0 minecraft:desert");
-    assert!(out.contains("biome entry/entries set between"), "{out}");
+    assert!(out.contains("1 biome entry/entries set between"), "{out}");
     assert_eq!(biome(&srv, pos), desert);
+    // Adjacent block inside the same 4×4×4 cell stays untouched in 26.4.
+    assert_eq!(biome(&srv, at(1, 200, 0)), adjacent_before);
 
     // The clients tracking the chunk got the `ChunksBiomes` resend
     // (`ChunkMap.resendBiomesForChunks`, `FillBiomeCommand`).
@@ -75,8 +77,7 @@ fn the_gamerule_caps_the_volume_and_unknown_biomes_are_refused() {
 
     let out = srv.cmd("gamerule max_block_modifications 4");
     assert!(out.contains("max_block_modifications"), "{out}");
-    // The quantized box spans 5 blocks per axis from an 8-block input
-    // (`QuartPos.toBlock(QuartPos.fromBlock(c))` floors to the grid).
+    // Box 0..=8 along X spans 9 blocks, exceeding the 4-block cap.
     let out = srv.cmd("fillbiome 0 200 0 8 200 0 minecraft:desert");
     assert!(
         out.contains("Too many blocks in the specified volume"),

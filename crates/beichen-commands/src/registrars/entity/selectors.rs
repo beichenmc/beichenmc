@@ -1313,9 +1313,24 @@ fn predicate_matches(server: &dyn CommandHost, t: &Target<'_>, condition: &mc_lo
                 pos: Some([e.pos.x, e.pos.y, e.pos.z]),
                 ..Default::default()
             };
+            let holder = e.uuid.to_string();
+            let score_fn = |target: mc_loot::EntityTarget, obj: &str| match target {
+                mc_loot::EntityTarget::This => server
+                    .players()
+                    .scoreboard
+                    .score(&holder, obj)
+                    .map(|s| s.value),
+                _ => None,
+            };
+            let level = server.entity_level(e.eid);
             let ctx = mc_loot::LootContext {
                 this_entity: Some(&info),
                 origin: info.pos,
+                predicates: Some(&server.core().predicates),
+                raining: Some(server.core().weather_rain),
+                thundering: Some(server.core().weather_thunder),
+                day_time: Some(server.level(level).world.level_dat.time_of_day),
+                entity_score: Some(&score_fn),
                 ..Default::default()
             };
             let mut rng = server.game_rng();

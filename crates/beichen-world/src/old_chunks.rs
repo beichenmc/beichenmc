@@ -43,9 +43,11 @@ impl OldChunk for ChunkOldView {
         let section_y = quart_y.div_euclid(4);
         let index = (section_y - self.0.range.min_section()) as usize;
         match self.0.sections.get(index).and_then(|s| s.as_ref()) {
-            Some(section) => section
-                .biomes
-                .get((quart_x & 3) as usize, (quart_y & 3) as usize, (quart_z & 3) as usize),
+            Some(section) => section.biomes.get(
+                ((quart_x & 3) * 4) as usize,
+                ((quart_y & 3) * 4) as usize,
+                ((quart_z & 3) * 4) as usize,
+            ),
             None => mc_world::biome_plains(),
         }
     }

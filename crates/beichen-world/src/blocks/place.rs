@@ -83,6 +83,22 @@ pub fn can_be_replaced(
     {
         return true;
     }
+    // `SegmentableBlock.canBeReplaced` (`LeafLitterBlock`, `FlowerBedBlock`): the same
+    // item stacks onto an existing cell below 4 unless sneaking (`!secondary_use`).
+    if matches!(
+        name,
+        "minecraft:leaf_litter" | "minecraft:pink_petals" | "minecraft:wildflowers"
+    ) && !secondary_use
+        && state.block().item() == Some(item)
+    {
+        let amount = prop(state, "segment_amount")
+            .or_else(|| prop(state, "flower_amount"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        if amount < 4 {
+            return true;
+        }
+    }
     // `GrowingPlantBodyBlock.canBeReplaced` (`GrowingPlantBodyBlock
     // ): holding the head item never replaces the body — a kelp_plant
     // cell keeps its column when a kelp item is used on it.

@@ -19,7 +19,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 use flate2::read::ZlibDecoder;
@@ -104,16 +104,68 @@ pub struct BedrockMappings {
     shield_network_id: i32,
 }
 
-static GLOBAL_MAPPINGS: OnceLock<BedrockMappings> = OnceLock::new();
+static GLOBAL_MAPPINGS: OnceLock<Arc<BedrockMappings>> = OnceLock::new();
+static GLOBAL_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static PROTOCOL_MAPPINGS: OnceLock<Mutex<FxHashMap<i32, Arc<BedrockMappings>>>> = OnceLock::new();
+
+fn default_data_dir() -> PathBuf {
+    mc_data::resolve_data_dir()
+        .ok()
+        .or_else(|| std::env::var_os("BEICHEN_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./vanilla-data"))
+}
+
+fn resolve_versioned_archive_path_only(data_dir: &Path, protocol: i32) -> Option<PathBuf> {
+    let versioned_name = format!("mappings_{protocol}.bin.zlib");
+    let candidates = [
+        data_dir.join("bedrock").join(&versioned_name),
+        data_dir.join(&versioned_name),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Resolve the Bedrock mapping archive path for `protocol` under `data_dir`.
+///
+/// Search order:
+/// 1. `<data_dir>/bedrock/mappings_<protocol>.bin.zlib`
+/// 2. `<data_dir>/mappings_<protocol>.bin.zlib`
+/// 3. `<data_dir>/bedrock/mappings.bin.zlib`
+/// 4. `<data_dir>/mappings.bin.zlib`
+pub fn resolve_archive_path_for_protocol(data_dir: &Path, protocol: i32) -> Option<PathBuf> {
+    if let Some(versioned) = resolve_versioned_archive_path_only(data_dir, protocol) {
+        return Some(versioned);
+    }
+    let fallbacks = [
+        data_dir.join("bedrock").join("mappings.bin.zlib"),
+        data_dir.join("mappings.bin.zlib"),
+    ];
+    fallbacks.into_iter().find(|p| p.is_file())
+}
 
 impl BedrockMappings {
-    /// Initialize the global mappings table from a specific data directory
-    /// (`<data_dir>/bedrock/mappings.bin.zlib`). Safe to call before `global()`;
-    /// falls back cleanly if the file does not exist.
-    pub fn init_from_data_dir(data_dir: &Path) -> &'static Self {
-        let archive = data_dir.join("bedrock").join("mappings.bin.zlib");
+    /// Resolve a versioned mapping archive for `protocol` under `data_dir`, falling back to
+    /// unversioned `mappings.bin.zlib`.
+    pub fn resolve_archive_path_for_protocol(data_dir: &Path, protocol: i32) -> Option<PathBuf> {
+        resolve_archive_path_for_protocol(data_dir, protocol)
+    }
+
+    /// Load a `BedrockMappings` instance for `protocol` from `data_dir`, preferring
+    /// `mappings_<protocol>.bin.zlib` and falling back to `mappings.bin.zlib`.
+    pub fn load_for_protocol(data_dir: &Path, protocol: i32) -> Result<Self> {
+        let path = resolve_archive_path_for_protocol(data_dir, protocol).ok_or_else(|| {
+            anyhow!(
+                "no Bedrock mappings archive found for protocol {protocol} under {} (checked bedrock/mappings_{protocol}.bin.zlib, mappings_{protocol}.bin.zlib, bedrock/mappings.bin.zlib, mappings.bin.zlib)",
+                data_dir.display()
+            )
+        })?;
+        Self::load_from_archive(&path)
+    }
+
+    fn init_global_arc_from_data_dir(data_dir: &Path) -> &'static Arc<Self> {
+        let _ = GLOBAL_DATA_DIR.set(data_dir.to_path_buf());
         GLOBAL_MAPPINGS.get_or_init(|| {
-            if archive.is_file() {
+            let latest_proto = crate::proto::spec::ProtocolSpec::latest().protocol;
+            if let Some(archive) = resolve_archive_path_for_protocol(data_dir, latest_proto) {
                 match Self::load_from_archive(&archive) {
                     Ok(m) => {
                         tracing::info!(
@@ -124,7 +176,7 @@ impl BedrockMappings {
                             items = m.item_registry.len(),
                             "loaded Bedrock mappings archive"
                         );
-                        return m;
+                        return Arc::new(m);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -135,8 +187,23 @@ impl BedrockMappings {
                     }
                 }
             }
-            Self::build_fallback()
+            Arc::new(Self::build_fallback())
         })
+    }
+
+    fn global_arc() -> &'static Arc<Self> {
+        if let Some(existing) = GLOBAL_MAPPINGS.get() {
+            return existing;
+        }
+        let dir = default_data_dir();
+        Self::init_global_arc_from_data_dir(&dir)
+    }
+
+    /// Initialize the global mappings table from a specific data directory
+    /// (`<data_dir>/bedrock/mappings_<latest>.bin.zlib` or `<data_dir>/bedrock/mappings.bin.zlib`).
+    /// Safe to call before `global()`; falls back cleanly if no archive exists.
+    pub fn init_from_data_dir(data_dir: &Path) -> &'static Self {
+        Self::init_global_arc_from_data_dir(data_dir).as_ref()
     }
 
     /// Return the global `BedrockMappings` instance, auto-discovering via
@@ -144,11 +211,57 @@ impl BedrockMappings {
     /// or `./vanilla-data/bedrock/mappings.bin.zlib` on first access, or falling
     /// back to deterministic `mc-data` synthesis.
     pub fn global() -> &'static Self {
-        let default_dir = mc_data::resolve_data_dir()
-            .ok()
-            .or_else(|| std::env::var_os("BEICHEN_DATA_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("./vanilla-data"));
-        Self::init_from_data_dir(&default_dir)
+        Self::global_arc().as_ref()
+    }
+
+    /// Process-wide per-protocol cached [`BedrockMappings`] lookup.
+    ///
+    /// Loads `mappings_<protocol>.bin.zlib` next to the global data directory when present;
+    /// otherwise shares the cached `Arc` from [`Self::global`].
+    pub fn for_protocol(protocol: i32) -> Arc<Self> {
+        let cache = PROTOCOL_MAPPINGS.get_or_init(|| Mutex::new(FxHashMap::default()));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = guard.get(&protocol) {
+                return Arc::clone(found);
+            }
+        }
+
+        let global_arc = Self::global_arc();
+        let data_dir = GLOBAL_DATA_DIR
+            .get()
+            .cloned()
+            .unwrap_or_else(default_data_dir);
+
+        let loaded = if let Some(versioned) = resolve_versioned_archive_path_only(&data_dir, protocol)
+        {
+            match Self::load_from_archive(&versioned) {
+                Ok(m) => {
+                    tracing::info!(
+                        path = %versioned.display(),
+                        requested_protocol = protocol,
+                        archive_protocol = m.bedrock_protocol,
+                        version = %m.bedrock_version,
+                        "loaded protocol-versioned Bedrock mappings archive"
+                    );
+                    Arc::new(m)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        path = %versioned.display(),
+                        requested_protocol = protocol,
+                        err = %e,
+                        "failed to load protocol-versioned Bedrock mappings archive; falling back to global archive"
+                    );
+                    Arc::clone(global_arc)
+                }
+            }
+        } else {
+            Arc::clone(global_arc)
+        };
+
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(protocol).or_insert(loaded))
     }
 
     /// Load a `BedrockMappings` instance directly from a `mappings.bin.zlib` file.
@@ -187,6 +300,7 @@ impl BedrockMappings {
             let flags = read_u8(&mut cur)?;
             block_states.push((rid, (flags & 1) != 0));
         }
+        apply_canonical_bedrock_block_overrides(&mut block_states);
 
         // Section 3: JavaItems: count * (network_id: i16, block_runtime_id: i32, component_based: u8, name: String)
         let item_count = read_u32_le(&mut cur)? as usize;
@@ -431,10 +545,14 @@ impl BedrockMappings {
         let mut block_states = vec![(stone_runtime_id, false); total_states];
         for (id, slot) in block_states.iter_mut().enumerate() {
             let bs = BlockState(id as u16);
-            let java_name = bs.block().name();
-            let bedrock_name = map_java_block_name(java_name);
-            let rid = bedrock_block_state_hash(bedrock_name, &[]) as u32;
-            *slot = (rid, false);
+            if let Some((rid, wl)) = canonical_bedrock_block_override(bs) {
+                *slot = (rid, wl);
+            } else {
+                let java_name = bs.block().name();
+                let bedrock_name = map_java_block_name(java_name);
+                let rid = bedrock_block_state_hash(bedrock_name, &[]) as u32;
+                *slot = (rid, false);
+            }
         }
 
         let total_items = Item::count();
@@ -912,6 +1030,10 @@ fn build_item_indexes(
     }
     // Fill non-creative block items (barrier, command_block, structure_block, fallback mode)
     // from `java_items` when `creative_content` had no entry for them.
+    // Never insert unmapped Java items that are absent from a populated `item_registry`
+    // (otherwise Bedrock receives recipes referencing unknown item names, decoding their
+    // ingredients as empty and displaying a phantom `1x Stone` crafting output!).
+    let registry_populated = !item_registry.is_empty();
     for ji in java_items {
         if ji.network_id == 0 {
             continue;
@@ -920,7 +1042,7 @@ fn build_item_indexes(
             if slot.1 == 0 && ji.block_runtime_id != 0 && !creative_brid_by_nid.contains_key(&ji.network_id) {
                 slot.1 = ji.block_runtime_id;
             }
-        } else {
+        } else if !registry_populated {
             by_name.insert(ji.name.clone(), (ji.network_id, ji.block_runtime_id));
         }
     }
@@ -932,6 +1054,16 @@ fn build_item_indexes(
         let item_count = Item::count();
         for (idx, ji) in java_items.iter().enumerate().take(item_count) {
             if idx == 0 || ji.network_id == 0 {
+                continue;
+            }
+            // Skip fallback Java items that are not registered under `ji.name` in BDS `ItemRegistry`
+            // (e.g. newer Java items that defaulted to `network_id = 1` stone in an older archive)
+            // so they never hijack reverse lookups like `1 -> "minecraft:stone"`.
+            if registry_populated
+                && by_name
+                    .get(&ji.name)
+                    .is_none_or(|&(reg_nid, _)| reg_nid != ji.network_id)
+            {
                 continue;
             }
             let jname = Item(idx as u16).name();
@@ -1680,6 +1812,249 @@ mod tests {
         assert_eq!(map_java_entity_name("minecraft:text_display"), "minecraft:armor_stand");
         for name in ["minecraft:warden", "minecraft:breeze", "minecraft:allay", "minecraft:happy_ghast"] {
             assert_eq!(map_java_entity_name(name), name);
+        }
+    }
+
+    #[test]
+    fn resolve_and_load_archive_path_prefers_versioned_then_falls_back() {
+        let unique = format!(
+            "beichen-bedrock-ver-map-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let bedrock_dir = root.join("bedrock");
+        std::fs::create_dir_all(&bedrock_dir).expect("create temp bedrock dir");
+
+        // Empty directory resolves to None and load_for_protocol fails cleanly.
+        assert_eq!(resolve_archive_path_for_protocol(&root, 2225), None);
+        assert!(BedrockMappings::load_for_protocol(&root, 2225).is_err());
+
+        // Encode two distinct synthetic archives: unversioned (944) and versioned (2225).
+        let mut m_default = BedrockMappings::build_fallback();
+        m_default.bedrock_protocol = 944;
+        m_default.bedrock_version = "26.10".to_string();
+        let bytes_default = m_default.encode_archive().expect("encode default archive");
+
+        let mut m_v2225 = BedrockMappings::build_fallback();
+        m_v2225.bedrock_protocol = 2225;
+        m_v2225.bedrock_version = "1.26.66".to_string();
+        let bytes_v2225 = m_v2225.encode_archive().expect("encode v2225 archive");
+
+        // 1. Only root `mappings.bin.zlib` present -> resolves to it.
+        let root_unver = root.join("mappings.bin.zlib");
+        std::fs::write(&root_unver, &bytes_default).expect("write root fallback");
+        assert_eq!(
+            resolve_archive_path_for_protocol(&root, 2225),
+            Some(root_unver.clone())
+        );
+
+        // 2. `bedrock/mappings.bin.zlib` beats root `mappings.bin.zlib` when versioned is absent.
+        let sub_unver = bedrock_dir.join("mappings.bin.zlib");
+        std::fs::write(&sub_unver, &bytes_default).expect("write bedrock fallback");
+        assert_eq!(
+            resolve_archive_path_for_protocol(&root, 2225),
+            Some(sub_unver.clone())
+        );
+        let loaded_fallback =
+            BedrockMappings::load_for_protocol(&root, 2225).expect("load fallback");
+        assert_eq!(loaded_fallback.bedrock_protocol, 944);
+
+        // 3. Root `mappings_2225.bin.zlib` beats unversioned `bedrock/mappings.bin.zlib`.
+        let root_v2225 = root.join("mappings_2225.bin.zlib");
+        std::fs::write(&root_v2225, &bytes_v2225).expect("write root versioned");
+        assert_eq!(
+            resolve_archive_path_for_protocol(&root, 2225),
+            Some(root_v2225.clone())
+        );
+        // Other protocol (944) still falls back cleanly to `bedrock/mappings.bin.zlib`.
+        assert_eq!(
+            resolve_archive_path_for_protocol(&root, 944),
+            Some(sub_unver.clone())
+        );
+
+        // 4. `bedrock/mappings_2225.bin.zlib` has highest priority.
+        let sub_v2225 = bedrock_dir.join("mappings_2225.bin.zlib");
+        std::fs::write(&sub_v2225, &bytes_v2225).expect("write bedrock versioned");
+        assert_eq!(
+            BedrockMappings::resolve_archive_path_for_protocol(&root, 2225),
+            Some(sub_v2225.clone())
+        );
+        let loaded_v2225 =
+            BedrockMappings::load_for_protocol(&root, 2225).expect("load v2225");
+        assert_eq!(loaded_v2225.bedrock_protocol, 2225);
+        assert_eq!(loaded_v2225.bedrock_version, "1.26.66");
+
+        // 5. Process-wide cached `for_protocol` returns identical Arc on repeat queries.
+        let a = BedrockMappings::for_protocol(2225);
+        let b = BedrockMappings::for_protocol(2225);
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn implicitly_waterlogged_underwater_blocks_emit_layer1_water() {
+        if !mc_data::is_initialized() {
+            let _ = mc_data::init_from_env();
+        }
+        let maps = BedrockMappings::global();
+        let expected_seagrass = bedrock_block_state_hash(
+            "minecraft:seagrass",
+            &[("sea_grass_type", Tag::String("default".to_string()))],
+        ) as u32;
+        let expected_kelp = bedrock_block_state_hash(
+            "minecraft:kelp",
+            &[("kelp_age", Tag::Int(0))],
+        ) as u32;
+        for name in [
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+            "minecraft:bubble_column",
+        ] {
+            let blk = Block::from_name(name).unwrap_or_else(|| panic!("missing block {name}"));
+            let (rid, waterlogged) = maps.java_block_state_to_bedrock_full(i32::from(blk.default_state().0));
+            assert!(
+                waterlogged,
+                "expected {name} to be waterlogged for Bedrock Layer-1 water"
+            );
+            if name == "minecraft:seagrass" {
+                assert_eq!(rid, expected_seagrass, "seagrass must carry sea_grass_type=default");
+            } else if name == "minecraft:kelp_plant" {
+                assert_eq!(rid, expected_kelp, "kelp_plant must carry kelp_age=0");
+            }
+        }
+    }
+
+    #[test]
+    fn segmentable_floor_foliage_hashes_match_bds_states_and_stone_id_stays_canonical() {
+        if !mc_data::is_initialized() {
+            let _ = mc_data::init_from_env();
+        }
+        let maps = BedrockMappings::global();
+        assert_eq!(
+            maps.java_item_name_by_bedrock_id(1),
+            Some("minecraft:stone"),
+            "Bedrock network_id=1 must always reverse-map to minecraft:stone"
+        );
+        for (name, expected_default_south_rid) in [
+            ("minecraft:leaf_litter", -2092212228i32 as u32),
+            ("minecraft:pink_petals", 450783541i32 as u32),
+            ("minecraft:wildflowers", -390925247i32 as u32),
+        ] {
+            let blk = Block::from_name(name).unwrap_or_else(|| panic!("missing block {name}"));
+            let south_one = blk
+                .states()
+                .map(BlockState)
+                .find(|bs| {
+                    bs.property("facing") == Some("south")
+                        && bs
+                            .property("segment_amount")
+                            .or_else(|| bs.property("flower_amount"))
+                            == Some("1")
+                })
+                .unwrap_or_else(|| panic!("missing south/1 state for {name}"));
+            let (rid, waterlogged) = maps.java_block_state_to_bedrock_full(i32::from(south_one.0));
+            assert!(!waterlogged);
+            assert_eq!(
+                rid, expected_default_south_rid,
+                "{name} south/1 must match canonical BDS FNV1a hash"
+            );
+        }
+    }
+}
+
+/// Canonical runtime Bedrock blockstate overrides covering:
+/// 1. Java-only implicitly waterlogged underwater blocks (`seagrass`, `tall_seagrass`, `kelp`,
+///    `kelp_plant`, `bubble_column`) requiring explicit Bedrock Layer-1 water + state tags;
+/// 2. Segmentable floor foliage (`leaf_litter`, `pink_petals`, `wildflowers`) whose Bedrock
+///    palette requires `growth: Int(0..=3)` + `minecraft:cardinal_direction` (without which
+///    Bedrock rejects the hash and renders invisible air).
+fn canonical_bedrock_block_override(bs: BlockState) -> Option<(u32, bool)> {
+    match bs.block().name() {
+        "minecraft:seagrass" => {
+            let rid = bedrock_block_state_hash(
+                "minecraft:seagrass",
+                &[("sea_grass_type", Tag::String("default".to_string()))],
+            ) as u32;
+            Some((rid, true))
+        }
+        "minecraft:tall_seagrass" => {
+            let kind = if bs.property("half") == Some("upper") {
+                "double_top"
+            } else {
+                "double_bot"
+            };
+            let rid = bedrock_block_state_hash(
+                "minecraft:seagrass",
+                &[("sea_grass_type", Tag::String(kind.to_string()))],
+            ) as u32;
+            Some((rid, true))
+        }
+        "minecraft:kelp" => {
+            let age = bs
+                .property("age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 25);
+            let rid = bedrock_block_state_hash(
+                "minecraft:kelp",
+                &[("kelp_age", Tag::Int(age))],
+            ) as u32;
+            Some((rid, true))
+        }
+        "minecraft:kelp_plant" => {
+            let rid = bedrock_block_state_hash(
+                "minecraft:kelp",
+                &[("kelp_age", Tag::Int(0))],
+            ) as u32;
+            Some((rid, true))
+        }
+        "minecraft:bubble_column" => {
+            let drag = i8::from(bs.property("drag") == Some("true"));
+            let rid = bedrock_block_state_hash(
+                "minecraft:bubble_column",
+                &[("drag_down", Tag::Byte(drag))],
+            ) as u32;
+            Some((rid, true))
+        }
+        bname @ ("minecraft:leaf_litter" | "minecraft:pink_petals" | "minecraft:wildflowers") => {
+            let amount = bs
+                .property("segment_amount")
+                .or_else(|| bs.property("flower_amount"))
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            let facing = match bs.property("facing") {
+                Some(f @ ("north" | "south" | "east" | "west")) => f,
+                _ => "south",
+            };
+            let rid = bedrock_block_state_hash(
+                bname,
+                &[
+                    ("growth", Tag::Int(amount - 1)),
+                    ("minecraft:cardinal_direction", Tag::String(facing.to_string())),
+                ],
+            ) as u32;
+            Some((rid, false))
+        }
+        _ => None,
+    }
+}
+
+fn apply_canonical_bedrock_block_overrides(block_states: &mut [(u32, bool)]) {
+    if !mc_data::is_initialized() && mc_data::init_from_env().is_err() {
+        return;
+    }
+    let count = BlockState::count().min(block_states.len());
+    for (id, slot) in block_states.iter_mut().enumerate().take(count) {
+        if let Some(mapped) = canonical_bedrock_block_override(BlockState(id as u16)) {
+            *slot = mapped;
         }
     }
 }
