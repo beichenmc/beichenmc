@@ -54,7 +54,7 @@ fn target_players(ctx: &mut CommandCtx) -> Result<Vec<i32>, String> {
 fn recipe_at(ctx: &CommandCtx, at: usize) -> Result<String, String> {
     let raw = &ctx.parsed.args[at];
     let id = if raw.contains(':') { raw.clone() } else { format!("minecraft:{raw}") };
-    if !beichen_menu::recipebook::learnable_recipes().any(|m| m.id == id) {
+    if !beichen_menu::recipebook::learnable_recipe_ids().iter().any(|r| r == &id) {
         return Err(lang_msg("recipe.notFound", &[id.as_str()]));
     }
     Ok(id)
@@ -76,7 +76,7 @@ fn recipe_cmd(ctx: &mut CommandCtx, give: bool, all: bool) -> Result<(), String>
     let players = target_players(ctx)?;
     // `*` = every learnable recipe (`getLearnableRecipes()`, `RecipeCommand`).
     let recipe_ids: Vec<String> = if all {
-        beichen_menu::recipebook::learnable_recipes().map(|m| m.id.to_owned()).collect()
+        beichen_menu::recipebook::learnable_recipe_ids()
     } else {
         vec![recipe_at(ctx, 1)?]
     };

@@ -520,6 +520,15 @@ pub trait HostOps {
     fn run_command(&mut self, sender: Option<i32>, line: &str) -> String;
     fn run_command_as(&mut self, sender: Option<i32>, source_name: &str, line: &str, op_level: u8) -> String;
     fn request_stop(&mut self);
+    fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
+        (new_vd, 0)
+    }
+    fn mob_cap(&self, _category: &str) -> Option<i32> {
+        None
+    }
+    fn set_mob_cap(&mut self, category: &str, _limit: i32) -> Result<(i32, i32), String> {
+        Err(format!("mob cap adjustment unavailable for '{category}'"))
+    }
     fn has_command_root(&self, name: &str) -> bool;
     fn command_root_names(&self) -> Vec<String>;
     fn register_plugin_command(&mut self, spec: &PluginCommandSpec);
@@ -726,8 +735,8 @@ pub struct DeathInfo {
     pub deferred_line: bool,
 }
 
-/// What `on_death_ctx` asks the death path to suppress.
-#[derive(Debug, Clone, Copy, Default)]
+/// What `on_death_ctx` asks the death path to suppress or override.
+#[derive(Debug, Clone, Default)]
 pub struct DeathOutcome {
     /// Skip scattering `drops` as item entities: the mode consumed them (death chests, duel clears).
     pub suppress_drops: bool,
@@ -735,6 +744,10 @@ pub struct DeathOutcome {
     /// The `player_combat_kill` packet still goes out (it drives the
     /// death-screen message).
     pub suppress_message: bool,
+    /// Replacement drop list when a listener modified `PlayerDeathEvent#getDrops()`.
+    pub drops: Option<Vec<ItemStack>>,
+    /// Replacement XP reward when a listener called `PlayerDeathEvent#setDroppedExp(int)`.
+    pub dropped_xp: Option<i32>,
 }
 
 /// One `GameMode` hook — the mask bit a mode sets when it actually

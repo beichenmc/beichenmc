@@ -1942,7 +1942,7 @@ pub fn handle_item_stack_request(
             world,
             maps: None,
             creative,
-            enchantments: mc_rules::enchant::registry(),
+            enchantments: mc_rules::enchant::active_registry(),
             spectator,
             xp_level,
             xp_drain: 0,
@@ -2542,6 +2542,55 @@ pub fn handle_modal_form_response(
                     up::SystemChat::ID,
                     &up::SystemChat {
                         content: Text::literal(val),
+                        overlay: false,
+                    },
+                );
+            }
+        }
+        beichen_plugin_bridge::bedrock_forms::BedrockFormOutcome::ShowDialog(target) => {
+            match target {
+                beichen_plugin_bridge::bedrock_forms::BedrockDialogTarget::Inline(dialog) => {
+                    let spec =
+                        beichen_plugin_bridge::bedrock_forms::dialog_to_bedrock_form(&dialog);
+                    let next_form_id =
+                        beichen_plugin_bridge::bedrock_forms::register_pending_form(
+                            uuid,
+                            spec.pending,
+                        );
+                    if let Some(p) = server.0.players.players.get(&eid) {
+                        p.conn.send_bedrock(
+                            beichen_net::BedrockOutboundEvent::ModalFormRequest {
+                                form_id: next_form_id,
+                                form_json: spec.form_json,
+                            },
+                        );
+                    }
+                }
+                beichen_plugin_bridge::bedrock_forms::BedrockDialogTarget::Id(id) => {
+                    if server.listens(crate::gameplay::EventKind::CustomClick) {
+                        let mut g = server.0.services.game.take();
+                        if let Some(g) = g.as_mut() {
+                            g.on_custom_click(server, eid, &id, None);
+                        }
+                        server.0.services.game = g;
+                    } else if let Some(p) = server.0.players.players.get(&eid) {
+                        p.conn.send(
+                            up::SystemChat::ID,
+                            &up::SystemChat {
+                                content: Text::literal(format!("Dialog: {id}")),
+                                overlay: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        beichen_plugin_bridge::bedrock_forms::BedrockFormOutcome::ChangePage(page) => {
+            if let Some(p) = server.0.players.players.get(&eid) {
+                p.conn.send(
+                    up::SystemChat::ID,
+                    &up::SystemChat {
+                        content: Text::literal(format!("Page: {page}")),
                         overlay: false,
                     },
                 );

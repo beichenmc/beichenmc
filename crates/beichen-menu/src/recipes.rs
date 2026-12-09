@@ -791,6 +791,17 @@ pub fn remove_recipe(id: &str) {
 static DISABLED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// Datapack-loaded crafting/smithing recipes (`data/<ns>/recipe/**/*.json`).
+static HAS_DATAPACK_RECIPES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DATAPACK_RECIPES: RwLock<Vec<&'static Recipe>> = RwLock::new(Vec::new());
+
+/// Vanilla recipe ids overridden or `filter.block`-masked by active datapacks.
+static HAS_DATAPACK_MASKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DATAPACK_MASKED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
 /// `Bukkit.removeRecipe(key)` for a vanilla recipe — the id stops matching and
 /// leaves the recipe book. Disabling an unknown or already-disabled id is a
 /// no-op.
@@ -815,8 +826,16 @@ pub fn enable_vanilla(id: &str) {
     }
 }
 
-/// Whether a vanilla recipe id is currently hidden.
+/// Whether a vanilla recipe id is currently hidden by a plugin or overridden/masked by a datapack.
 pub fn is_vanilla_disabled(id: &str) -> bool {
+    if HAS_DATAPACK_MASKED.load(Ordering::Relaxed)
+        && DATAPACK_MASKED_VANILLA
+            .read()
+            .expect("datapack masked recipe lock poisoned")
+            .contains(id)
+    {
+        return true;
+    }
     DISABLED_VANILLA
         .read()
         .expect("disabled recipe lock poisoned")
@@ -827,10 +846,122 @@ pub fn is_vanilla_disabled(id: &str) -> bool {
 /// guard: with nothing hidden (the normal case) it never takes the read lock
 /// per recipe.
 pub fn has_disabled_vanilla() -> bool {
-    !DISABLED_VANILLA
+    HAS_DATAPACK_MASKED.load(Ordering::Relaxed)
+        || !DISABLED_VANILLA
+            .read()
+            .expect("disabled recipe lock poisoned")
+            .is_empty()
+}
+
+/// Snapshot of active datapack crafting/smithing recipes.
+pub fn datapack_recipes() -> Vec<&'static Recipe> {
+    if !HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    DATAPACK_RECIPES
         .read()
-        .expect("disabled recipe lock poisoned")
-        .is_empty()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Load datapack `data/<ns>/recipe/**/*.json` overlays and `filter.block` masks
+/// across crafting, smithing, cooking, stonecutting, and the recipe book (`P1-09`).
+pub fn load_datapack_recipes_from_stack(stack: &mc_data::pack::PackStack) {
+    let mut crafting_out: Vec<&'static Recipe> = Vec::new();
+    let mut cooking_out: Vec<&'static crate::cooking::CookingRecipe> = Vec::new();
+    let mut stonecutting_out: Vec<&'static crate::stonecutting::StonecuttingRecipe> = Vec::new();
+    let mut masked: HashSet<String> = HashSet::new();
+
+    if !stack.is_empty() {
+        let collected =
+            stack.collect_latest_lenient("recipe", "json", mc_data::pack::MAX_ENTRY_BYTES);
+        let mut keys: Vec<String> = collected.entries.keys().cloned().collect();
+        keys.sort();
+
+        for id in &keys {
+            // Any pack entry sharing a vanilla id masks the vanilla row (even if
+            // the replacement fails to parse or changes recipe family).
+            masked.insert(id.clone());
+            let Some(bytes) = collected.entries.get(id) else {
+                continue;
+            };
+            let text = match mc_data::pack::utf8_strip_bom(bytes.clone()) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("Failed to read recipe {id}: invalid UTF-8: {e}");
+                    continue;
+                }
+            };
+            let mut json: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!("Failed to parse recipe {id}: {e}");
+                    continue;
+                }
+            };
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert("_id".to_string(), serde_json::Value::String(id.clone()));
+            } else {
+                tracing::error!("Failed to parse recipe {id}: top-level value is not an object");
+                continue;
+            }
+            let ty = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            match ty {
+                "minecraft:smelting"
+                | "minecraft:blasting"
+                | "minecraft:smoking"
+                | "minecraft:campfire_cooking" => {
+                    if let Some(r) = crate::cooking::parse_cooking_recipe(&json) {
+                        cooking_out.push(Box::leak(Box::new(r)));
+                    } else {
+                        tracing::error!("Failed to parse cooking recipe {id}");
+                    }
+                }
+                "minecraft:stonecutting" => {
+                    if let Some(r) = crate::stonecutting::parse_stonecutting_recipe(&json) {
+                        stonecutting_out.push(Box::leak(Box::new(r)));
+                    } else {
+                        tracing::error!("Failed to parse stonecutting recipe {id}");
+                    }
+                }
+                _ => {
+                    if let Some(r) = parse_recipe(&json) {
+                        crafting_out.push(Box::leak(Box::new(r)));
+                    } else {
+                        tracing::error!("Failed to parse crafting/smithing recipe {id} (type={ty:?})");
+                    }
+                }
+            }
+        }
+
+        // Apply `pack.mcmeta` `filter.block` masks against vanilla recipes across all families.
+        for r in recipes() {
+            if !masked.contains(r.id()) && stack.is_vanilla_filtered("recipe", r.id(), "json") {
+                masked.insert(r.id().to_string());
+            }
+        }
+        for r in crate::cooking::recipes() {
+            if !masked.contains(r.id) && stack.is_vanilla_filtered("recipe", r.id, "json") {
+                masked.insert(r.id.to_string());
+            }
+        }
+        for r in crate::stonecutting::recipes() {
+            if !masked.contains(r.id) && stack.is_vanilla_filtered("recipe", r.id, "json") {
+                masked.insert(r.id.to_string());
+            }
+        }
+    }
+
+    let has_crafting = !crafting_out.is_empty();
+    let has_masked = !masked.is_empty();
+    *DATAPACK_RECIPES.write().unwrap_or_else(|e| e.into_inner()) = crafting_out;
+    HAS_DATAPACK_RECIPES.store(has_crafting, Ordering::Release);
+    *DATAPACK_MASKED_VANILLA.write().unwrap_or_else(|e| e.into_inner()) = masked;
+    HAS_DATAPACK_MASKED.store(has_masked, Ordering::Release);
+    crate::cooking::set_datapack_recipes(cooking_out);
+    crate::stonecutting::set_datapack_recipes(stonecutting_out);
+    crate::recipebook::rebuild_datapack_displays();
+    bump();
 }
 
 /// Every currently hidden vanilla id (snapshot; for tests and diagnostics).
@@ -1692,12 +1823,21 @@ fn find_crafting_in<M: MapSource + ?Sized>(input: &CraftInput, mut maps: Option<
     if input.ingredient_count == 0 {
         return None;
     }
-    // Custom recipes first (`Bukkit.addRecipe` recipes take
-    // precedence over the vanilla table).
+    // Custom plugin recipes first (`Bukkit.addRecipe` recipes take
+    // precedence over datapack and vanilla tables).
     let customs = custom_recipes();
     for r in customs.iter() {
         if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
             return Some((r.id().to_string(), stack));
+        }
+    }
+    // Datapack crafting recipes next.
+    if HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
+        let dp = datapack_recipes();
+        for r in dp {
+            if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
+                return Some((r.id().to_string(), stack));
+            }
         }
     }
     // Vanilla recipes a scenario removed at runtime (`Bukkit.removeRecipe`)
@@ -1972,7 +2112,7 @@ pub struct SmithingInput<'a> {
 
 /// `RecipeType.SMITHING` lookup (`RecipeManager.getRecipeFor(SMITHING)`).
 pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStack)> {
-    for r in recipes() {
+    let eval_smithing = |r: &'static Recipe| -> Option<(&'static Recipe, ItemStack)> {
         match r {
             Recipe::SmithingTransform { template, base, addition, result, .. } => {
                 let t_ok = match template {
@@ -1984,8 +2124,6 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
                     None => input.addition.is_empty(),
                 };
                 if t_ok && base.test(input.base) && a_ok {
-                    // `TransmuteRecipe.createWithOriginalComponents(result,
-                    // base)` — result item + count, BASE's components.
                     let stack = result.with_input_patch(result.count, input.base);
                     if !stack.is_empty() {
                         return Some((r, stack));
@@ -2003,6 +2141,23 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
                 }
             }
             _ => {}
+        }
+        None
+    };
+    if HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
+        for r in datapack_recipes() {
+            if let Some(hit) = eval_smithing(r) {
+                return Some(hit);
+            }
+        }
+    }
+    let any_disabled = has_disabled_vanilla();
+    for r in recipes() {
+        if any_disabled && is_vanilla_disabled(r.id()) {
+            continue;
+        }
+        if let Some(hit) = eval_smithing(r) {
+            return Some(hit);
         }
     }
     None

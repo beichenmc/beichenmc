@@ -8,7 +8,7 @@
 use rustc_hash::FxHashMap;
 use std::sync::LazyLock;
 
-use crate::biome_source::{biome_id_for, BiomeSource};
+use crate::biome_source::BiomeSource;
 use crate::feature::config::ConfiguredFeature;
 use crate::feature::placement::{parse_direct, PlacedFeature};
 use crate::feature::sorter::build_features_per_step;
@@ -413,56 +413,80 @@ impl FeatureRegistry {
                         .unwrap_or_else(|| panic!("overlay biome registry lacks {name}"))
                 })
                 .collect();
-            let biome_features = &registry.biome_features;
-            let steps = build_features_per_step(
-                &possible,
-                |biome| {
-                    let ids = &biome_features[biome as usize];
-                    ids.iter()
-                        .map(|step| {
-                            step.iter()
-                                .filter_map(|id| match registry.placed_ids.get(id) {
-                                    Some(index) => Some(*index),
-                                    None => {
-                                        dangling.borrow_mut().push(format!(
-                                            "worldgen/biome: unregistered placed feature {id}"
-                                        ));
-                                        None
-                                    }
-                                })
-                                .collect()
-                        })
-                        .collect()
-                },
-                true,
-            );
-            let step_data = steps
-                .into_iter()
-                .enumerate()
-                .map(|(step_idx, features)| {
-                    let index_mapping: FxHashMap<u32, u32> = features
-                        .iter()
-                        .enumerate()
-                        .map(|(index, feature)| (*feature, index as u32))
-                        .collect();
-                    let biome_positions = build_biome_step_positions(
-                        biome_features,
-                        &registry.placed_ids,
-                        &index_mapping,
-                        step_idx,
-                    );
-                    StepFeatureData {
-                        features,
-                        index_mapping,
-                        biome_positions,
-                    }
-                })
-                .collect();
-            registry.step_data.insert(preset, step_data);
-            registry.preset_biome_masks.insert(preset, biomes_to_mask(&possible));
+            registry.rebuild_steps_for_preset_inner(preset, possible, &dangling);
         }
         registry.skipped.extend(dangling.take());
         registry
+    }
+
+    /// Rebuild `step_data` and `preset_biome_masks` for `preset` from the
+    /// overlaid biome source's possible biomes (already in overlay biome id
+    /// space), so decoration features unique to pack-added biomes are placed.
+    pub(crate) fn rebuild_steps_for_preset(&mut self, preset: &'static str, possible: Vec<u16>) {
+        let dangling: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        self.rebuild_steps_for_preset_inner(preset, possible, &dangling);
+        for msg in dangling.into_inner() {
+            if !self.skipped.contains(&msg) {
+                self.skipped.push(msg);
+            }
+        }
+    }
+
+    fn rebuild_steps_for_preset_inner(
+        &mut self,
+        preset: &'static str,
+        possible: Vec<u16>,
+        dangling: &std::cell::RefCell<Vec<String>>,
+    ) {
+        let biome_features = &self.biome_features;
+        let placed_ids = &self.placed_ids;
+        let steps = build_features_per_step(
+            &possible,
+            |biome| {
+                let ids = &biome_features[biome as usize];
+                ids.iter()
+                    .map(|step| {
+                        step.iter()
+                            .filter_map(|id| match placed_ids.get(id) {
+                                Some(index) => Some(*index),
+                                None => {
+                                    dangling.borrow_mut().push(format!(
+                                        "worldgen/biome: unregistered placed feature {id}"
+                                    ));
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            },
+            true,
+        );
+        let step_data = steps
+            .into_iter()
+            .enumerate()
+            .map(|(step_idx, features)| {
+                let index_mapping: FxHashMap<u32, u32> = features
+                    .iter()
+                    .enumerate()
+                    .map(|(index, feature)| (*feature, index as u32))
+                    .collect();
+                let biome_positions = build_biome_step_positions(
+                    biome_features,
+                    placed_ids,
+                    &index_mapping,
+                    step_idx,
+                );
+                StepFeatureData {
+                    features,
+                    index_mapping,
+                    biome_positions,
+                }
+            })
+            .collect();
+        self.step_data.insert(preset, step_data);
+        self.preset_biome_masks
+            .insert(preset, biomes_to_mask(&possible));
     }
 
     /// `Registry.get(id)` for `feature`.
@@ -787,6 +811,16 @@ fn biomes_to_mask(biomes: &[u16]) -> Vec<u64> {
 }
 
 pub fn possible_biomes(source: &BiomeSource) -> Vec<u16> {
+    possible_biomes_with(&crate::worldgen_data::WorldgenData::Vanilla, source)
+}
+
+/// Same as [`possible_biomes`], resolving `TheEnd` biome names in `data`'s
+/// overlaid biome id space (whereas `MultiNoise` built via `from_data` already
+/// carries overlaid biome ids).
+pub fn possible_biomes_with(
+    data: &crate::worldgen_data::WorldgenData,
+    source: &BiomeSource,
+) -> Vec<u16> {
     match source {
         BiomeSource::MultiNoise(s) => {
             let mut seen = [0u64; 4];
@@ -808,12 +842,15 @@ pub fn possible_biomes(source: &BiomeSource) -> Vec<u16> {
             }
             out
         }
-        BiomeSource::TheEnd(_) => vec![
-            biome_id_for("minecraft:the_end"),
-            biome_id_for("minecraft:end_highlands"),
-            biome_id_for("minecraft:end_midlands"),
-            biome_id_for("minecraft:small_end_islands"),
-            biome_id_for("minecraft:end_barrens"),
-        ],
+        BiomeSource::TheEnd(_) => [
+            "minecraft:the_end",
+            "minecraft:end_highlands",
+            "minecraft:end_midlands",
+            "minecraft:small_end_islands",
+            "minecraft:end_barrens",
+        ]
+        .into_iter()
+        .filter_map(|name| data.biome_id_checked(name))
+        .collect(),
     }
 }

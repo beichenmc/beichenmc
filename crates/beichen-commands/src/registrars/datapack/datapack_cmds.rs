@@ -47,10 +47,16 @@ impl DatapackSelection {
         let arrays = ["Enabled", "enabled"];
         for key in arrays {
             if let Some(list) = json.get(key).and_then(|v| v.as_array()) {
-                let enabled = list
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
+                let mut seen = rustc_hash::FxHashSet::default();
+                let mut enabled = Vec::with_capacity(list.len());
+                for item in list {
+                    if let Some(s) = item.as_str() {
+                        let norm = s.strip_prefix("file/").unwrap_or(s).to_string();
+                        if seen.insert(norm.clone()) {
+                            enabled.push(norm);
+                        }
+                    }
+                }
                 return Self { enabled };
             }
         }
@@ -88,35 +94,59 @@ pub fn available_packs(world_dir: &Path) -> Vec<(String, PathBuf)> {
     mc_data::pack::discover_packs_in(&world_dir.join("datapacks"))
 }
 
-/// The pack paths (directories or `.zip` archives) the resource loaders read:
-/// the profile's `[world] datapacks` (always on, in list order; a folder of
-/// packs expands to its sorted child packs) followed by the enabled
-/// `<world>/datapacks/*` in selection order.
-pub fn resolve(world_dir: &Path, profile_packs: &[String], selection: &DatapackSelection) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
+/// Split-resolve datapacks into `(strict_profile_packs, lenient_world_packs)`,
+/// deduplicating canonical paths across both lists while preserving order.
+pub fn resolve_split(
+    world_dir: &Path,
+    profile_packs: &[String],
+    selection: &DatapackSelection,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut seen: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
+    let mut profile_out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |target: &mut Vec<PathBuf>, p: PathBuf| {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            target.push(p);
+        }
+    };
     for raw in profile_packs {
         let path = PathBuf::from(raw);
         let expanded = mc_data::pack::expand_pack_arg(&path);
         if expanded.is_empty() {
-            out.push(path);
+            push_unique(&mut profile_out, path);
         } else {
-            out.extend(expanded);
+            for p in expanded {
+                push_unique(&mut profile_out, p);
+            }
         }
     }
+    let mut world_out: Vec<PathBuf> = Vec::new();
+    let available = available_packs(world_dir);
     if DatapackSelection::exists(world_dir) {
-        let available = available_packs(world_dir);
         for id in &selection.enabled {
             let norm = id.strip_prefix("file/").unwrap_or(id.as_str());
             if let Some((_, path)) = available.iter().find(|(name, _)| name == norm) {
-                out.push(path.clone());
+                push_unique(&mut world_out, path.clone());
             }
         }
     } else {
         // No saved selection: every world pack stays on (the pre-`/datapack`
         // behaviour).
-        out.extend(available_packs(world_dir).into_iter().map(|(_, path)| path));
+        for (_, path) in available {
+            push_unique(&mut world_out, path);
+        }
     }
-    out
+    (profile_out, world_out)
+}
+
+/// The pack paths (directories or `.zip` archives) the resource loaders read:
+/// the profile's `[world] datapacks` (always on, in list order; a folder of
+/// packs expands to its sorted child packs) followed by the enabled
+/// `<world>/datapacks/*` in selection order, deduplicated.
+pub fn resolve(world_dir: &Path, profile_packs: &[String], selection: &DatapackSelection) -> Vec<PathBuf> {
+    let (mut profile_out, world_out) = resolve_split(world_dir, profile_packs, selection);
+    profile_out.extend(world_out);
+    profile_out
 }
 
 /// `/datapack` (`DataPackCommand`).
@@ -341,6 +371,15 @@ fn create_pack(ctx: &mut CommandCtx) -> Result<(), String> {
     if dir.exists() {
         return Err(lang_msg("commands.datapack.create.already_exists", &[&id]));
     }
+    // P2-06: if no selection file existed yet, persist the pre-existing
+    // enabled world packs first so the newly created pack starts disabled
+    // until explicitly enabled with `/datapack enable`.
+    if !DatapackSelection::exists(&world_dir) {
+        let existing = DatapackSelection {
+            enabled: available_packs(&world_dir).into_iter().map(|(k, _)| k).collect(),
+        };
+        existing.save(&world_dir);
+    }
     let meta = serde_json::json!({
         "pack": {
             "min_format": 1,
@@ -370,11 +409,19 @@ pub fn current_selection_for_world(world_dir: &Path) -> DatapackSelection {
     current_selection(world_dir, &[], &available)
 }
 
-/// The current selection: the saved file, or — before one is written — every
-/// world pack enabled (the pre-`/datapack` behaviour).
+/// The current selection: the saved file (pruned to currently available packs
+/// and deduplicated), or — before one is written — every world pack enabled
+/// (the pre-`/datapack` behaviour).
 fn current_selection(world_dir: &Path, _profile: &[String], available: &[(String, PathBuf)]) -> DatapackSelection {
     if DatapackSelection::exists(world_dir) {
-        DatapackSelection::load(world_dir)
+        let loaded = DatapackSelection::load(world_dir);
+        let mut seen = rustc_hash::FxHashSet::default();
+        let enabled = loaded
+            .enabled
+            .into_iter()
+            .filter(|id| available.iter().any(|(a, _)| a == id) && seen.insert(id.clone()))
+            .collect();
+        DatapackSelection { enabled }
     } else {
         DatapackSelection { enabled: available.iter().map(|(id, _)| id.clone()).collect() }
     }

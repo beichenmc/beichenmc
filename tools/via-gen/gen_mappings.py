@@ -515,16 +515,32 @@ BLOCK_FALLBACK_RULES: List[Tuple[str, str]] = [
     ("golden_dandelion", "dandelion"),
     ("test_block", "structure_block"),
     ("test_instance_block", "structure_block"),
-    # 26.4 ice/calcite/snow/soulshale blocks
-    ("brittle_ice", "packed_ice"),
-    ("chiseled_packed_ice", "packed_ice"),
-    ("packed_ice_brick", "packed_ice"),
-    ("chiseled_soulshale", "soul_sand"),
-    ("ice_crystal", "blue_ice"),
-    ("icicle", "pointed_dripstone"),
+    # 26.4 ice/calcite/snow/soulshale blocks (shape-preserving variants before full-cube fallbacks)
+    ("snow_brick_slab", "quartz_slab"),
+    ("snow_brick_stairs", "quartz_stairs"),
+    ("snow_brick_wall", "diorite_wall"),
     ("snow_brick", "snow_block"),
+    ("packed_ice_brick_slab", "prismarine_brick_slab"),
+    ("packed_ice_brick_stairs", "prismarine_brick_stairs"),
+    ("packed_ice_brick_wall", "prismarine_wall"),
+    ("packed_ice_brick", "packed_ice"),
+    ("chiseled_packed_ice", "packed_ice"),
+    ("brittle_ice", "frosted_ice"),
+    ("ice_crystal", "amethyst_cluster"),
+    ("icicle", "pointed_dripstone"),
+    ("calcite_pillar", "quartz_pillar"),
+    ("polished_calcite_brick_slab", "polished_diorite_slab"),
+    ("polished_calcite_brick_stairs", "polished_diorite_stairs"),
+    ("polished_calcite_brick_wall", "diorite_wall"),
+    ("polished_calcite_slab", "polished_diorite_slab"),
+    ("polished_calcite_stairs", "polished_diorite_stairs"),
+    ("polished_calcite_wall", "diorite_wall"),
     ("polished_calcite", "calcite"),
+    ("calcite_slab", "diorite_slab"),
+    ("calcite_stairs", "diorite_stairs"),
+    ("calcite_wall", "diorite_wall"),
     ("calcite_", "calcite"),
+    ("chiseled_soulshale", "soul_soil"),
 ]
 
 ENTITY_DOWNGRADE_FALLBACKS: Dict[str, str] = {
@@ -827,6 +843,9 @@ def resolve_registry_entry(
                 "resin_clump": "minecraft:honeycomb",
                 "blue_egg": "minecraft:egg",
                 "brown_egg": "minecraft:egg",
+                "brittle_ice": "minecraft:packed_ice",
+                "ice_ball": "minecraft:snowball",
+                "frostbite_spawn_egg": "minecraft:stray_spawn_egg",
             }
             if short in item_fallbacks and item_fallbacks[short] in dst_map:
                 return dst_map[item_fallbacks[short]]

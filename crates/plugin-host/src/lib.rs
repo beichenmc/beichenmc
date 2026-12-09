@@ -767,11 +767,23 @@ pub mod bedrock {
     });
 }
 
+/// Optional host import (`beichenmc:runtime-tuning@0.1.0`) exposing live
+/// view-distance / mob-cap tuning, container RAM limits, and zero-generation
+/// world pregen coverage queries without modifying the frozen `0.14.0` WIT surface.
+pub mod runtime_tuning {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-runtime-tuning",
+        imports: { default: trappable },
+    });
+}
+
 use arena::beichenmc::arena::arena as arena_wit;
 use bedrock::beichenmc::bedrock::host as bedrock_wit;
 use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
+use runtime_tuning::beichenmc::runtime_tuning::runtime_tuning as runtime_tuning_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
@@ -917,6 +929,7 @@ pub trait PluginCtx:
     + bedrock_wit::Host
     + bedrock_types_wit::Host
     + item_meta_wit::Host
+    + runtime_tuning_wit::Host
     + team_nametag_wit::Host
     + udp_wit::Host
     + world_nbt_wit::Host
@@ -952,6 +965,7 @@ impl<T> PluginCtx for T where
         + bedrock_wit::Host
         + bedrock_types_wit::Host
         + item_meta_wit::Host
+        + runtime_tuning_wit::Host
         + team_nametag_wit::Host
         + udp_wit::Host
         + world_nbt_wit::Host
@@ -1455,6 +1469,7 @@ impl<C: PluginCtx> PluginHost<C> {
         bedrock_types_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         bedrock_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         item_meta_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        runtime_tuning_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;

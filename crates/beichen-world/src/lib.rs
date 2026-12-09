@@ -108,7 +108,7 @@ pub use multi_arena::{
     MultiArenaResetReport, MultiArenaStats,
 };
 pub use poi::{Occupancy, PoiManager, PoiRecord, PoiSection, PoiTypeDef};
-pub use state::{LevelDat, LoadedChunk, World};
+pub use state::{LevelDat, LoadedChunk, PregenCoverage, World};
 
 /// Test-only allocation counter for the perf guards (AGENTS rule 11).
 /// Compiled under `cfg(test)` only, so it never reaches a production binary.

@@ -68,6 +68,8 @@ pub fn is_webrtc_udp(buf: &[u8]) -> bool {
 const MAX_WEBRTC_PEERS: usize = 256;
 const PENDING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const IDLE_PEER_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PENDING_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_SEGMENTS: usize = 512;
 
 fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
@@ -136,6 +138,7 @@ struct WebRtcPeer {
     /// FIFO queue of 10 KB NetherNet segments awaiting SCTP send-buffer space.
     /// Guarantees zero dropped segments when `str0m::Channel::write` returns `Ok(false)`.
     pending_segments: VecDeque<Vec<u8>>,
+    pending_segment_bytes: usize,
     outbound_closed: bool,
     /// Auto-detected per peer: retail Bedrock NetherNet omits the RakNet `0xFE` batch header
     /// on `ReliableDataChannel` (`None` until first inbound message).
@@ -147,14 +150,20 @@ struct WebRtcPeer {
 
 impl WebRtcPeer {
     /// Drain queued Bedrock batches into segmented NetherNet chunks and pump them into `str0m`
-    /// SCTP with lossless backpressure (leaving any unaccepted segment at the front of the queue).
+    /// SCTP with bounded backpressure (closing the peer on oversize payload or pending overflow).
     fn flush_outbound(&mut self) {
         let Some(cid) = self.reliable_ch else {
+            if self.outbound_closed {
+                self.rtc.disconnect();
+                self.closed = true;
+            }
             return;
         };
         let strip = self.strip_fe == Some(true);
         if let Some(rx) = self.outbound_rx.as_mut() {
-            loop {
+            while self.pending_segments.len() < MAX_PENDING_SEGMENTS
+                && self.pending_segment_bytes < MAX_PENDING_SEGMENT_BYTES
+            {
                 match rx.try_recv() {
                     Ok(payload) => {
                         let wire_slice: &[u8] =
@@ -163,8 +172,40 @@ impl WebRtcPeer {
                             } else {
                                 &payload[..]
                             };
-                        for seg in segment_nethernet_message(wire_slice) {
-                            self.pending_segments.push_back(seg);
+                        match crate::nethernet::framing::try_segment_nethernet_message(wire_slice) {
+                            Ok(segs) => {
+                                let add_bytes: usize = segs.iter().map(Vec::len).sum();
+                                if self.pending_segments.len().saturating_add(segs.len())
+                                    > MAX_PENDING_SEGMENTS
+                                    || self.pending_segment_bytes.saturating_add(add_bytes)
+                                        > MAX_PENDING_SEGMENT_BYTES
+                                {
+                                    tracing::warn!(
+                                        conn_id = self.connection_id,
+                                        pending_bytes = self.pending_segment_bytes,
+                                        add_bytes,
+                                        "NetherNet outbound pending queue cap exceeded; closing peer"
+                                    );
+                                    self.rtc.disconnect();
+                                    self.closed = true;
+                                    return;
+                                }
+                                for seg in segs {
+                                    self.pending_segment_bytes =
+                                        self.pending_segment_bytes.saturating_add(seg.len());
+                                    self.pending_segments.push_back(seg);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    conn_id = self.connection_id,
+                                    err = %e,
+                                    "oversize NetherNet outbound payload; closing peer"
+                                );
+                                self.rtc.disconnect();
+                                self.closed = true;
+                                return;
+                            }
                         }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -181,7 +222,10 @@ impl WebRtcPeer {
             };
             match ch.write(true, front) {
                 Ok(true) => {
-                    self.pending_segments.pop_front();
+                    if let Some(popped) = self.pending_segments.pop_front() {
+                        self.pending_segment_bytes =
+                            self.pending_segment_bytes.saturating_sub(popped.len());
+                    }
                 }
                 Ok(false) => {
                     // SCTP send window full; retry on next incoming SACK or poll tick.
@@ -431,8 +475,7 @@ impl NetherNetMediaHub {
                 anyhow::bail!("WebRTC peer limit ({MAX_WEBRTC_PEERS}) reached");
             }
         }
-        let allow_loopback =
-            self.local_udp_addr.ip().is_loopback() || self.local_udp_addr.ip().is_unspecified();
+        let allow_loopback = self.local_udp_addr.ip().is_loopback();
         // Strip embedded SDP remote candidate lines pointing to forbidden/internal IPs (ICE UDP SSRF)
         // and strip Bedrock's `a=identity:` attribute before handing the offer to str0m.
         let normalized = normalize_sdp_newlines(sdp_offer)
@@ -540,6 +583,7 @@ impl NetherNetMediaHub {
                 game_tx: None,
                 outbound_rx: None,
                 pending_segments: VecDeque::new(),
+                pending_segment_bytes: 0,
                 outbound_closed: false,
                 strip_fe: None,
                 created: now,
@@ -567,8 +611,7 @@ impl NetherNetMediaHub {
         let Ok(cand) = Candidate::from_sdp_string(stripped) else {
             return false;
         };
-        let allow_loopback =
-            self.local_udp_addr.ip().is_loopback() || self.local_udp_addr.ip().is_unspecified();
+        let allow_loopback = self.local_udp_addr.ip().is_loopback();
         if is_forbidden_ice_ip(cand.addr().ip(), allow_loopback, owner_ip) {
             return false;
         }

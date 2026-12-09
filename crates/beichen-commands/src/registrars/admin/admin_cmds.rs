@@ -1,7 +1,8 @@
 //! Server-level admin commands: `/save-all [flush]`, `/save-on`, `/save-off`
 //! (SaveAllCommand, SaveOnCommand, SaveOffCommand),
-//! `/defaultgamemode <gamemode>` (DefaultGameModeCommands), and
-//! `/viewdistance [chunks]` (runtime view-distance control).
+//! `/defaultgamemode <gamemode>` (DefaultGameModeCommands),
+//! `/viewdistance [chunks]` (runtime view-distance control), and
+//! `/mobcap [category [limit]]` (runtime mob-cap control).
 
 use mc_protocol::text::Text;
 
@@ -48,7 +49,37 @@ pub fn register(d: &mut Dispatcher) {
         GAMEMASTERS,
     );
     d.on(chunks, GAMEMASTERS, view_distance_set);
+
+    let mob_cap = d.literal("mobcap");
+    d.require(mob_cap, GAMEMASTERS);
+    d.permission(mob_cap, "beichen.mobcap");
+    d.on(mob_cap, GAMEMASTERS, mob_cap_query_all);
+    for &cat in MOB_CAP_CATEGORIES {
+        let cat_node = d.child(mob_cap, NodeKind::Literal(cat.into()), GAMEMASTERS);
+        d.permission(cat_node, "beichen.mobcap");
+        d.on(cat_node, GAMEMASTERS, move |ctx| mob_cap_query_one(ctx, cat));
+        let limit_node = d.child(
+            cat_node,
+            NodeKind::Argument {
+                name: "limit".into(),
+                arg: ArgumentKind::IntegerRange { min: Some(0), max: None },
+            },
+            GAMEMASTERS,
+        );
+        d.permission(limit_node, "beichen.mobcap");
+        d.on(limit_node, GAMEMASTERS, move |ctx| mob_cap_set(ctx, cat));
+    }
 }
+
+const MOB_CAP_CATEGORIES: &[&str] = &[
+    "monsters",
+    "animals",
+    "water_animals",
+    "water_ambient",
+    "underground_water",
+    "axolotls",
+    "ambient",
+];
 
 /// `SaveAllCommand.saveAll` (SaveAllCommand): "Saving the game (this may take a moment!)" as
 /// feedback to the source, `MinecraftServer.saveEverything`, then "Saved the game" to the admins. The command
@@ -133,5 +164,53 @@ fn view_distance_set(ctx: &mut CommandCtx) -> Result<(), String> {
     };
     player_cmds::send_success(ctx, Text::literal(line));
     ctx.result = Some((true, chunks));
+    Ok(())
+}
+
+/// `/mobcap`: report all live spawn-limit categories and the configured ceiling.
+fn mob_cap_query_all(ctx: &mut CommandCtx) -> Result<(), String> {
+    let max_cap = ctx.server.core().knobs.beichen.mob_cap.max.clamp(0, 512);
+    let summary: Vec<String> = MOB_CAP_CATEGORIES
+        .iter()
+        .map(|&cat| {
+            let v = ctx.server.mob_cap(cat).unwrap_or(0);
+            format!("{cat}={v}")
+        })
+        .collect();
+    player_cmds::send_feedback(
+        ctx,
+        Text::literal(format!("Mob caps (max: {max_cap}): {}", summary.join(", "))),
+    );
+    ctx.result = Some((true, ctx.server.mob_cap("monsters").unwrap_or(0)));
+    Ok(())
+}
+
+/// `/mobcap <category>`: report one live spawn-limit category.
+fn mob_cap_query_one(ctx: &mut CommandCtx, category: &str) -> Result<(), String> {
+    let max_cap = ctx.server.core().knobs.beichen.mob_cap.max.clamp(0, 512);
+    let current = ctx
+        .server
+        .mob_cap(category)
+        .ok_or_else(|| format!("Unknown mob cap category '{category}'."))?;
+    player_cmds::send_feedback(
+        ctx,
+        Text::literal(format!("Mob cap for {category} is {current} (max: {max_cap}).")),
+    );
+    ctx.result = Some((true, current));
+    Ok(())
+}
+
+/// `/mobcap <category> <limit>`: live runtime-only mob-cap update (takes effect
+/// on the next natural spawn tick without restarting or mutating YAML files).
+fn mob_cap_set(ctx: &mut CommandCtx, category: &str) -> Result<(), String> {
+    let limit = int_min_at(ctx, 0, 0)?;
+    let (old_limit, new_limit) = ctx.server.set_mob_cap(category, limit)?;
+    let line = if old_limit == new_limit {
+        format!("Mob cap for {category} is already {new_limit}.")
+    } else {
+        format!("Set mob cap for {category} from {old_limit} to {new_limit} (runtime only).")
+    };
+    player_cmds::send_success(ctx, Text::literal(line));
+    ctx.result = Some((true, new_limit));
     Ok(())
 }

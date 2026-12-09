@@ -2635,4 +2635,224 @@ mod security_tests {
         let cmd_back = dn.translate_clientbound(Phase::Play, id_cmd_264, &cmd264[0].1).unwrap();
         assert_eq!(cmd_back[0].1, cmd263);
     }
+
+    #[test]
+    fn f1_synced_registry_nbt_uses_vanilla_codec_types() {
+        let maps = require_via_mappings!();
+
+        // 1. dimension_type: height / min_y / logical_height must be TAG_Int, ambient_light TAG_Float, coordinate_scale TAG_Double
+        for dim in ["minecraft:overworld", "minecraft:overworld_caves", "minecraft:the_end", "minecraft:the_nether"] {
+            let tag = maps
+                .synced_entry_nbt(ProtocolVersion::V26_3, "minecraft:dimension_type", dim)
+                .unwrap_or_else(|| panic!("missing {dim}"));
+            let c = tag.as_compound().expect("dimension_type compound");
+            assert!(matches!(c.get("height"), Some(mc_nbt::Tag::Int(_))), "{dim}.height must be Int: {:?}", c.get("height"));
+            assert!(matches!(c.get("min_y"), Some(mc_nbt::Tag::Int(_))), "{dim}.min_y must be Int: {:?}", c.get("min_y"));
+            assert!(matches!(c.get("logical_height"), Some(mc_nbt::Tag::Int(_))), "{dim}.logical_height must be Int: {:?}", c.get("logical_height"));
+            assert!(matches!(c.get("monster_spawn_block_light_limit"), Some(mc_nbt::Tag::Int(_))), "{dim}.monster_spawn_block_light_limit must be Int");
+            assert!(matches!(c.get("ambient_light"), Some(mc_nbt::Tag::Float(_))), "{dim}.ambient_light must be Float: {:?}", c.get("ambient_light"));
+            assert!(matches!(c.get("coordinate_scale"), Some(mc_nbt::Tag::Double(_))), "{dim}.coordinate_scale must be Double: {:?}", c.get("coordinate_scale"));
+        }
+
+        // 2. enchantment: LevelBasedValue / FloatProvider numerics must be TAG_Float, costs/levels TAG_Int, Vec3 Double, Vec3i Int
+        let aqua = maps.synced_entry_nbt(ProtocolVersion::V26_3, "minecraft:enchantment", "minecraft:aqua_affinity").unwrap();
+        let ac = aqua.as_compound().unwrap();
+        assert!(matches!(ac.get("anvil_cost"), Some(mc_nbt::Tag::Int(4))));
+        assert!(matches!(ac.get("max_level"), Some(mc_nbt::Tag::Int(1))));
+        let attrs = ac.get("effects").unwrap().as_compound().unwrap().get("minecraft:attributes").unwrap();
+        let mc_nbt::Tag::List(attr_list) = attrs else { panic!("expected list") };
+        let amt = attr_list.0[0].as_compound().unwrap().get("amount").unwrap().as_compound().unwrap();
+        assert!(matches!(amt.get("base"), Some(mc_nbt::Tag::Float(v)) if (*v - 4.0).abs() < 1e-6), "got {:?}", amt.get("base"));
+
+        let bp = maps.synced_entry_nbt(ProtocolVersion::V26_3, "minecraft:enchantment", "minecraft:blast_protection").unwrap();
+        let bp_attrs = bp.as_compound().unwrap().get("effects").unwrap().as_compound().unwrap().get("minecraft:attributes").unwrap();
+        let mc_nbt::Tag::List(bp_list) = bp_attrs else { panic!("expected list") };
+        let bp_amt = bp_list.0[0].as_compound().unwrap().get("amount").unwrap().as_compound().unwrap();
+        assert!(matches!(bp_amt.get("base"), Some(mc_nbt::Tag::Float(v)) if (*v - 0.15).abs() < 1e-6), "got {:?}", bp_amt.get("base"));
+
+        let lunge = maps.synced_entry_nbt(ProtocolVersion::V26_3, "minecraft:enchantment", "minecraft:lunge").unwrap();
+        let lunge_effs = lunge.as_compound().unwrap().get("effects").unwrap().as_compound().unwrap().get("minecraft:post_piercing_attack").unwrap();
+        let mc_nbt::Tag::List(l_list) = lunge_effs else { panic!("expected list") };
+        let all_of = l_list.0[0].as_compound().unwrap().get("effect").unwrap().as_compound().unwrap().get("effects").unwrap();
+        let mc_nbt::Tag::List(sub) = all_of else { panic!("expected sub list") };
+        assert!(matches!(sub.0[0].as_compound().unwrap().get("amount"), Some(mc_nbt::Tag::Float(v)) if (*v - 1.0).abs() < 1e-6));
+        let mc_nbt::Tag::List(dir) = sub.0[2].as_compound().unwrap().get("direction").unwrap() else { panic!("expected direction list") };
+        assert!(dir.0.iter().all(|t| matches!(t, mc_nbt::Tag::Double(_))), "direction must be List<Double>: {:?}", dir.0);
+
+        // 3. sanitize_dimension_type coerces narrowed Short/Byte fields on custom entries
+        let mut custom = mc_nbt::Compound::new();
+        custom.insert("height", mc_nbt::Tag::Short(384));
+        custom.insert("logical_height", mc_nbt::Tag::Short(384));
+        custom.insert("min_y", mc_nbt::Tag::Byte(-64));
+        custom.insert("ambient_light", mc_nbt::Tag::Byte(0));
+        custom.insert("coordinate_scale", mc_nbt::Tag::Byte(1));
+        let mut custom_tag = mc_nbt::Tag::Compound(custom);
+        config_phase::sanitize_registry_entry_nbt(
+            "minecraft:dimension_type",
+            &mut custom_tag,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_3,
+        );
+        let c = custom_tag.as_compound().unwrap();
+        assert_eq!(c.get("height"), Some(&mc_nbt::Tag::Int(384)));
+        assert_eq!(c.get("logical_height"), Some(&mc_nbt::Tag::Int(384)));
+        assert_eq!(c.get("min_y"), Some(&mc_nbt::Tag::Int(-64)));
+        assert_eq!(c.get("ambient_light"), Some(&mc_nbt::Tag::Float(0.0)));
+        assert_eq!(c.get("coordinate_scale"), Some(&mc_nbt::Tag::Double(1.0)));
+    }
+
+    #[test]
+    fn f2_hover_show_item_strips_components_26_4_to_26_3() {
+        let mut comp_map = mc_nbt::Compound::new();
+        comp_map.put_str("minecraft:dispense_behavior", "minecraft:default");
+        let mut hover = mc_nbt::Compound::new();
+        hover.put_str("action", "show_item");
+        hover.put_str("id", "minecraft:stone");
+        hover.put_int("count", 1);
+        hover.insert("components", mc_nbt::Tag::Compound(comp_map));
+        let mut root = mc_nbt::Compound::new();
+        root.put_str("text", "item");
+        root.insert("hover_event", mc_nbt::Tag::Compound(hover));
+        let mut tag = mc_nbt::Tag::Compound(root);
+        text::translate_text_tag(&mut tag, ProtocolVersion::V26_4, ProtocolVersion::V26_3);
+        let he = tag.as_compound().unwrap().get("hover_event").unwrap().as_compound().unwrap();
+        assert_eq!(he.get_str("id"), Some("minecraft:stone"));
+        assert!(!he.contains_key("components"), "26.4 components must be stripped when downgrading to 26.3");
+    }
+
+    #[test]
+    fn f5_dispense_behavior_component_downgrades_cleanly_26_4_to_26_3() {
+        let maps = require_via_mappings!();
+        let db_id = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, "minecraft:dispense_behavior")
+            .expect("dispense_behavior in 26.4");
+        let dmg_264 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, "minecraft:damage")
+            .unwrap();
+        let dmg_263 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_3, "minecraft:damage")
+            .unwrap();
+
+        let mut patch_264 = Vec::new();
+        write_varint(&mut patch_264, 2); // 2 added components
+        write_varint(&mut patch_264, 0); // 0 removed
+        write_varint(&mut patch_264, db_id);
+        try_write_nbt(&mut patch_264, &mc_nbt::Tag::String("minecraft:default".to_owned())).unwrap();
+        write_varint(&mut patch_264, dmg_264);
+        write_varint(&mut patch_264, 5);
+
+        let mut r = patch_264.as_slice();
+        let mut out_263 = Vec::new();
+        items::translate_component_patch(&mut r, &mut out_263, ProtocolVersion::V26_4, ProtocolVersion::V26_3)
+            .expect("dispense_behavior must translate without failing the patch");
+        assert!(r.is_empty(), "all 26.4 bytes must be consumed");
+
+        let mut o = out_263.as_slice();
+        assert_eq!(read_varint(&mut o).unwrap(), 1, "only damage survives to 26.3");
+        assert_eq!(read_varint(&mut o).unwrap(), 0);
+        assert_eq!(read_varint(&mut o).unwrap(), dmg_263);
+        assert_eq!(read_varint(&mut o).unwrap(), 5);
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn v26_4_downgrade_fallbacks_preserve_shapes_items_and_ice_caves_biome() {
+        let maps = require_via_mappings!();
+
+        // 1. 26.4-only items map to thematic, shape-preserving <=26.3 fallbacks (never stone/pig).
+        for (src_item, want_263) in [
+            ("minecraft:ice_ball", "minecraft:snowball"),
+            ("minecraft:frostbite_spawn_egg", "minecraft:stray_spawn_egg"),
+            ("minecraft:brittle_ice", "minecraft:packed_ice"),
+            ("minecraft:ice_crystal", "minecraft:amethyst_cluster"),
+            ("minecraft:calcite_pillar", "minecraft:quartz_pillar"),
+            ("minecraft:snow_brick_slab", "minecraft:quartz_slab"),
+            ("minecraft:snow_brick_stairs", "minecraft:quartz_stairs"),
+            ("minecraft:snow_brick_wall", "minecraft:diorite_wall"),
+            ("minecraft:packed_ice_brick_slab", "minecraft:prismarine_brick_slab"),
+            ("minecraft:packed_ice_brick_stairs", "minecraft:prismarine_brick_stairs"),
+            ("minecraft:packed_ice_brick_wall", "minecraft:prismarine_wall"),
+            ("minecraft:polished_calcite_brick_slab", "minecraft:polished_diorite_slab"),
+            ("minecraft:polished_calcite_brick_stairs", "minecraft:polished_diorite_stairs"),
+            ("minecraft:calcite_slab", "minecraft:diorite_slab"),
+            ("minecraft:calcite_stairs", "minecraft:diorite_stairs"),
+            ("minecraft:calcite_wall", "minecraft:diorite_wall"),
+            ("minecraft:chiseled_soulshale", "minecraft:soul_soil"),
+        ] {
+            let id_264 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, src_item)
+                .unwrap_or_else(|| panic!("missing 26.4 item {src_item}"));
+            let mapped = maps
+                .map_registry(RegistryKind::Item, ProtocolVersion::V26_4, ProtocolVersion::V26_3, id_264)
+                .unwrap_or_else(|| panic!("unmapped 26.4 item {src_item}"));
+            let got = maps.registry_name(RegistryKind::Item, ProtocolVersion::V26_3, mapped);
+            assert_eq!(got, Some(want_263), "26.4 item {src_item} -> 26.3");
+        }
+
+        // 2. 26.4-only block registry mappings (e.g., brittle_ice -> frosted_ice, ice_crystal -> amethyst_cluster).
+        for (src_blk, want_263) in [
+            ("minecraft:brittle_ice", "minecraft:frosted_ice"),
+            ("minecraft:ice_crystal", "minecraft:amethyst_cluster"),
+            ("minecraft:calcite_pillar", "minecraft:quartz_pillar"),
+            ("minecraft:snow_brick_slab", "minecraft:quartz_slab"),
+            ("minecraft:packed_ice_brick_stairs", "minecraft:prismarine_brick_stairs"),
+            ("minecraft:chiseled_soulshale", "minecraft:soul_soil"),
+        ] {
+            let id_264 = maps
+                .registry_id_by_name(RegistryKind::Block, ProtocolVersion::V26_4, src_blk)
+                .unwrap_or_else(|| panic!("missing 26.4 block {src_blk}"));
+            let mapped = maps
+                .map_registry(RegistryKind::Block, ProtocolVersion::V26_4, ProtocolVersion::V26_3, id_264)
+                .unwrap_or_else(|| panic!("unmapped 26.4 block {src_blk}"));
+            let got = maps.registry_name(RegistryKind::Block, ProtocolVersion::V26_3, mapped);
+            assert_eq!(got, Some(want_263), "26.4 block {src_blk} -> 26.3");
+        }
+
+        // 3. `minecraft:ice_caves` biome remaps to `minecraft:ice_spikes` (not `plains`) on <=26.3.
+        let biome_264 = maps.synced_registry(ProtocolVersion::V26_4, "minecraft:worldgen/biome").unwrap();
+        let ice_caves_idx = biome_264
+            .entries
+            .iter()
+            .position(|(k, _)| k == "minecraft:ice_caves")
+            .expect("26.4 biome registry must contain minecraft:ice_caves");
+        let reg_id_264 = maps
+            .config_s2c(ProtocolVersion::V26_4, ConfigClientbound::RegistryData)
+            .unwrap();
+        let mut reg_body = Vec::new();
+        write_str(&mut reg_body, "minecraft:worldgen/biome");
+        write_varint(&mut reg_body, biome_264.entries.len() as i32);
+        for (k, _) in &biome_264.entries {
+            write_str(&mut reg_body, k);
+            write_bool(&mut reg_body, false);
+        }
+
+        for client_v in [ProtocolVersion::V26_3, ProtocolVersion::V1_21_4, ProtocolVersion::V1_20] {
+            let mut sess = ViaSession::new(client_v, ProtocolVersion::V26_4);
+            let _ = sess
+                .translate_clientbound(Phase::Configuration, reg_id_264, &reg_body)
+                .unwrap();
+            let dyn_map = sess
+                .config
+                .dynamic_maps
+                .get("minecraft:worldgen/biome")
+                .expect("biome dynamic map populated");
+            let mapped_cid = dyn_map[ice_caves_idx];
+            let plains_264_idx = biome_264
+                .entries
+                .iter()
+                .position(|(k, _)| k == "minecraft:plains")
+                .unwrap();
+            let ice_spikes_264_idx = biome_264
+                .entries
+                .iter()
+                .position(|(k, _)| k == "minecraft:ice_spikes")
+                .unwrap();
+            assert_eq!(
+                mapped_cid, dyn_map[ice_spikes_264_idx],
+                "{client_v}: ice_caves must map to ice_spikes, not plains ({})",
+                dyn_map[plains_264_idx]
+            );
+            assert_ne!(mapped_cid, dyn_map[plains_264_idx]);
+        }
+    }
 }

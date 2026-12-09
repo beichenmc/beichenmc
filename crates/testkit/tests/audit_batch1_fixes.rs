@@ -364,7 +364,7 @@ fn tick_freeze_pauses_scheduled_events() {
     std::fs::create_dir_all(pack_root.join("data/test/function")).unwrap();
     std::fs::write(
         pack_root.join("pack.mcmeta"),
-        r#"{"pack":{"description":"test","pack_format":61}}"#,
+        r#"{"pack":{"description":"test","min_format":1,"max_format":200}}"#,
     )
     .unwrap();
     std::fs::write(

@@ -252,10 +252,10 @@ fn check_line_length(line: &str) -> Result<(), String> {
 fn stringify(tag: &Tag) -> String {
     match tag {
         Tag::String(s) => s.clone(),
-        Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) => match tag.as_f64() {
-            Some(v) => format!("{}", v as i64),
-            None => tag.to_snbt(),
-        },
+        Tag::Byte(v) => v.to_string(),
+        Tag::Short(v) => v.to_string(),
+        Tag::Int(v) => v.to_string(),
+        Tag::Long(v) => v.to_string(),
         Tag::Float(_) | Tag::Double(_) => match tag.as_f64() {
             Some(v) => format_java_decimal(v),
             None => tag.to_snbt(),

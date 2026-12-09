@@ -319,6 +319,31 @@ impl Level {
         self.empty_time < EMPTY_TIME_LIMIT
     }
 
+    /// Swap this level's worldgen data, live-feature `WorldgenContext`, dimension
+    /// spec/wire id, and active `ChunkGenerator` pool after `/reload` or
+    /// `/datapack enable|disable` (P1-02 + P2-10).
+    pub fn reload_worldgen(
+        &mut self,
+        data: Option<std::sync::Arc<mc_worldgen::worldgen_data::WorldgenData>>,
+        set: Option<&mc_data::registry_set::RegistrySet>,
+    ) {
+        let (worldgen, worldgen_data) =
+            live_worldgen(&self.dimension, self.world.level_dat.seed, data.clone());
+        self.worldgen = worldgen;
+        self.worldgen_data = worldgen_data;
+        self.uncached_biomes = std::sync::OnceLock::new();
+        self.spec = beichen_world::dimension::DimensionSpec::for_dimension_with_set(
+            &self.dimension_name,
+            set,
+        );
+        self.dimension_type = self.spec.dimension_type;
+        if let Some(old_gen) = self.world.generator.take() {
+            let new_gen = old_gen.respawn_with_data(data);
+            drop(old_gen);
+            self.world.generator = Some(new_gen);
+        }
+    }
+
     /// `ServerChunkCache.hasActiveTickets` → `TicketStorage.shouldKeepDimensionActive`
     /// (`TicketStorage`): only ticket types flagged
     /// `FLAG_KEEP_DIMENSION_ACTIVE` count (`TicketType`). Those are

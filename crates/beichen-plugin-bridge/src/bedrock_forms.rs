@@ -11,8 +11,8 @@ use std::sync::{LazyLock, Mutex};
 
 use mc_nbt::{Compound, Tag};
 use mc_protocol::dialog::{
-    ActionButton, CommonDialogData, Dialog, DialogAction, DialogBody, DialogHolderSet, DialogInput,
-    InputControl,
+    ActionButton, CommonDialogData, Dialog, DialogAction, DialogBody, DialogHolder,
+    DialogHolderSet, DialogInput, InputControl,
 };
 use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
@@ -69,6 +69,25 @@ pub enum PendingBedrockForm {
     },
 }
 
+/// Target dialog carried by [`BedrockFormOutcome::ShowDialog`].
+#[derive(Debug, Clone)]
+pub enum BedrockDialogTarget {
+    /// Registry dialog identifier (e.g. `"minecraft:custom_options"`).
+    Id(String),
+    /// Inline nested dialog ready to render directly as a follow-up Bedrock form.
+    Inline(Box<Dialog>),
+}
+
+impl PartialEq for BedrockDialogTarget {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Id(a), Self::Id(b)) => a == b,
+            (Self::Inline(a), Self::Inline(b)) => a.to_tag() == b.to_tag(),
+            _ => false,
+        }
+    }
+}
+
 /// Decoded server-side outcome of a Bedrock `ModalFormResponse`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BedrockFormOutcome {
@@ -89,6 +108,10 @@ pub enum BedrockFormOutcome {
     SuggestCommand(String),
     /// Advisory fallback for copy-to-clipboard actions.
     CopyToClipboard(String),
+    /// Open a follow-up dialog (`minecraft:show_dialog` or inline `DialogList` selection).
+    ShowDialog(BedrockDialogTarget),
+    /// Advisory fallback for book page transitions (`minecraft:change_page`).
+    ChangePage(i32),
 }
 
 fn body_text(common: &CommonDialogData) -> String {
@@ -433,7 +456,12 @@ pub fn dialog_to_bedrock_form(dialog: &Dialog) -> BedrockFormSpec {
                                 }
                             }
                         };
-                        all_buttons.push((lbl, None));
+                        all_buttons.push((
+                            lbl,
+                            Some(DialogAction::ShowDialog(DialogHolder::Inline(Box::new(
+                                d.clone(),
+                            )))),
+                        ));
                     }
                 }
             }
@@ -570,9 +598,29 @@ fn resolve_action(
     match action {
         DialogAction::Custom { id, payload } => {
             let merged = match (payload, inputs) {
-                (Some(Tag::Compound(c)), _) => Some(c.clone()),
-                (None, Some((c, _))) => Some(c),
-                _ => None,
+                (Some(Tag::Compound(c)), Some((inp, _))) => {
+                    let mut out = c.clone();
+                    for (k, v) in inp.iter() {
+                        out.insert(k.to_string(), v.clone());
+                    }
+                    Some(out)
+                }
+                (Some(Tag::Compound(c)), None) => Some(c.clone()),
+                (Some(other), Some((inp, _))) => {
+                    let mut out = Compound::new();
+                    out.insert("payload".to_string(), other.clone());
+                    for (k, v) in inp.iter() {
+                        out.insert(k.to_string(), v.clone());
+                    }
+                    Some(out)
+                }
+                (Some(other), None) => {
+                    let mut out = Compound::new();
+                    out.insert("payload".to_string(), other.clone());
+                    Some(out)
+                }
+                (None, Some((inp, _))) => Some(inp),
+                (None, None) => None,
             };
             BedrockFormOutcome::CustomClick {
                 id: id.to_string(),
@@ -604,7 +652,15 @@ fn resolve_action(
         DialogAction::OpenUrl(url) => BedrockFormOutcome::OpenUrl(url.clone()),
         DialogAction::SuggestCommand(cmd) => BedrockFormOutcome::SuggestCommand(cmd.clone()),
         DialogAction::CopyToClipboard(v) => BedrockFormOutcome::CopyToClipboard(v.clone()),
-        DialogAction::ChangePage(_) | DialogAction::ShowDialog(_) => BedrockFormOutcome::NoOp,
+        DialogAction::ChangePage(page) => BedrockFormOutcome::ChangePage(*page),
+        DialogAction::ShowDialog(holder) => match holder {
+            DialogHolder::Id(id) => {
+                BedrockFormOutcome::ShowDialog(BedrockDialogTarget::Id(id.to_string()))
+            }
+            DialogHolder::Inline(dialog) => {
+                BedrockFormOutcome::ShowDialog(BedrockDialogTarget::Inline(dialog.clone()))
+            }
+        },
     }
 }
 
@@ -617,6 +673,8 @@ pub struct BedrockFormStore {
 
 impl BedrockFormStore {
     pub fn register(&mut self, player: Uuid, form: PendingBedrockForm) -> u32 {
+        // Evict any superseded pending forms for this player so stale entries never accumulate.
+        self.clear_player(player);
         self.next_id = self.next_id.wrapping_add(1);
         if self.next_id == 0 {
             self.next_id = 1;
@@ -933,5 +991,77 @@ mod tests {
             }
             other => panic!("expected CustomClick, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn custom_action_merges_inputs_show_dialog_and_store_evicts_superseded() {
+        // P2-12: DialogAction::Custom with a static compound payload MUST merge form inputs.
+        let mut base = Compound::new();
+        base.insert("action", Tag::String("buy".into()));
+        let dialog = Dialog::Notice {
+            common: CommonDialogData {
+                title: Text::literal("Shop"),
+                inputs: vec![DialogInput {
+                    key: "amount".into(),
+                    control: InputControl::text(Text::literal("Amount"), 8),
+                }],
+                ..Default::default()
+            },
+            action: Some(ActionButton::new(
+                Text::literal("Confirm"),
+                150,
+                None,
+                DialogAction::Custom {
+                    id: id("beichen:shop_buy"),
+                    payload: Some(Tag::Compound(base)),
+                },
+            )),
+        };
+        let spec = dialog_to_bedrock_form(&dialog);
+        match parse_form_response(&spec.pending, Some(r#"["12"]"#)) {
+            BedrockFormOutcome::CustomClick { id, payload } => {
+                assert_eq!(id, "beichen:shop_buy");
+                let c = payload.expect("merged payload");
+                assert_eq!(c.get_str("action"), Some("buy"));
+                assert_eq!(c.get_str("amount"), Some("12"));
+            }
+            other => panic!("expected CustomClick with merged inputs, got {other:?}"),
+        }
+
+        // P2-13: Inline DialogList items and ShowDialog/ChangePage produce real outcomes.
+        let nested = Dialog::Notice {
+            common: CommonDialogData::titled(Text::literal("Nested Page")),
+            action: None,
+        };
+        let dlist = Dialog::DialogList {
+            common: CommonDialogData::titled(Text::literal("Main Menu")),
+            dialogs: DialogHolderSet::Inline(vec![nested.clone()]),
+            exit_action: Some(ActionButton::new(
+                Text::literal("Page 2"),
+                150,
+                None,
+                DialogAction::ChangePage(2),
+            )),
+            columns: 1,
+            button_width: 150,
+        };
+        let list_spec = dialog_to_bedrock_form(&dlist);
+        assert_eq!(
+            parse_form_response(&list_spec.pending, Some("0")),
+            BedrockFormOutcome::ShowDialog(BedrockDialogTarget::Inline(Box::new(nested)))
+        );
+        assert_eq!(
+            parse_form_response(&list_spec.pending, Some("1")),
+            BedrockFormOutcome::ChangePage(2)
+        );
+
+        // P3: BedrockFormStore::register evicts superseded pending forms for the same player.
+        let mut store = BedrockFormStore::default();
+        let player = Uuid::new_v4();
+        let id1 = store.register(player, spec.pending.clone());
+        let id2 = store.register(player, list_spec.pending.clone());
+        assert_ne!(id1, id2);
+        assert!(store.take(player, id1).is_none(), "superseded form must be evicted");
+        assert!(store.take(player, id2).is_some(), "latest form must remain retrievable");
     }
 }

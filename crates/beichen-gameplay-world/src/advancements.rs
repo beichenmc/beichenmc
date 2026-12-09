@@ -566,9 +566,18 @@ fn grant_rewards(server: &mut beichen_state::ServerState, eid: i32, rewards: &Ad
         award_recipes(server, eid, &rewards.recipes);
     }
     if let Some(function) = &rewards.function {
-        // No function system exists in the port yet; vanilla's built-in advancements carry no
-        // function reward, so this only fires for datapacks.
-        tracing::warn!("advancement function reward {function} not run: no function system");
+        if let Ok(id) = function.parse::<mc_protocol::Identifier>() {
+            let level = server.entity_level(eid);
+            if let Some(p) = server.players().players.get(&eid) {
+                let pos = (p.pos.x, p.pos.y, p.pos.z);
+                let rot = (p.y_rot, p.x_rot);
+                beichen_combat::host::CombatOps::run_function_as_entity(
+                    server, &id, eid, pos, rot, level,
+                );
+            }
+        } else {
+            tracing::warn!("advancement function reward {function}: invalid identifier");
+        }
     }
 }
 

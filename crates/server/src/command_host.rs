@@ -995,10 +995,6 @@ impl CommandHost for Server {
         }
     }
 
-    fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
-        Server::set_view_distance(self, new_vd)
-    }
-
     fn anticheat_format_status(&self) -> String {
         crate::anticheat_bridge::format_status(self)
     }

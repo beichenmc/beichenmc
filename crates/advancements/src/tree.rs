@@ -67,11 +67,27 @@ impl AdvancementTree {
     /// `AdvancementTree.addAll` + the root layout of `ServerAdvancementManager.apply`.
     /// Entries are inserted parents-first; an entry whose parent never appears is an error
     /// (vanilla logs `Couldn't load advancements` and drops the rest).
-    pub fn build(mut entries: Vec<(String, Advancement)>) -> Result<Self, ParseError> {
+    pub fn build(entries: Vec<(String, Advancement)>) -> Result<Self, ParseError> {
+        Self::build_inner(entries, true).map(|(tree, _)| tree)
+    }
+
+    /// Lenient variant for datapack reloads (`ServerAdvancementManager.apply`):
+    /// skips advancements whose triggers fail to parse or whose parent never
+    /// resolves, returning `(tree, warnings)` rather than aborting the entire
+    /// advancement tree.
+    pub fn build_lenient(entries: Vec<(String, Advancement)>) -> (Self, Vec<String>) {
+        Self::build_inner(entries, false).expect("lenient advancement build never returns Err")
+    }
+
+    fn build_inner(
+        mut entries: Vec<(String, Advancement)>,
+        strict: bool,
+    ) -> Result<(Self, Vec<String>), ParseError> {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut nodes: Vec<AdvancementNode> = Vec::with_capacity(entries.len());
         let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len());
         let mut roots = Vec::new();
+        let mut warnings = Vec::new();
         let mut pending = entries;
         while !pending.is_empty() {
             let before = pending.len();
@@ -88,9 +104,14 @@ impl AdvancementTree {
                     },
                 };
                 if index.contains_key(&id) {
-                    return Err(ParseError(format!("duplicate advancement {id}")));
+                    let msg = format!("duplicate advancement {id}");
+                    if strict {
+                        return Err(ParseError(msg));
+                    }
+                    warnings.push(msg);
+                    continue;
                 }
-                let triggers = adv
+                let triggers_res: Result<Vec<(String, TriggerInstance)>, ParseError> = adv
                     .criteria
                     .iter()
                     .map(|(name, c)| {
@@ -98,9 +119,18 @@ impl AdvancementTree {
                             .map(|t| (name.clone(), t))
                             .map_err(|e| ParseError(format!("{id} criterion {name}: {e}")))
                     })
-                    .collect::<Result<BTreeMap<_, _>, _>>()?
-                    .into_iter()
-                    .collect();
+                    .collect::<Result<BTreeMap<_, _>, _>>()
+                    .map(|m| m.into_iter().collect());
+                let triggers = match triggers_res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if strict {
+                            return Err(e);
+                        }
+                        warnings.push(e.0);
+                        continue;
+                    }
+                };
                 let i = nodes.len();
                 index.insert(id.clone(), i);
                 nodes.push(AdvancementNode { id, advancement: adv, parent, children: Vec::new(), triggers });
@@ -114,7 +144,12 @@ impl AdvancementTree {
                     .iter()
                     .map(|(id, a)| format!("{id} (parent {})", a.parent.as_deref().unwrap_or("?")))
                     .collect();
-                return Err(ParseError(format!("Couldn't load advancements: {}", missing.join(", "))));
+                let msg = format!("Couldn't load advancements: {}", missing.join(", "));
+                if strict {
+                    return Err(ParseError(msg));
+                }
+                warnings.push(msg);
+                break;
             }
             pending = rest;
         }
@@ -149,7 +184,7 @@ impl AdvancementTree {
         }
         let mut tree = AdvancementTree { nodes, index: Arc::new(index), roots, recipe_listeners };
         tree.layout_roots();
-        Ok(tree)
+        Ok((tree, warnings))
     }
 
     /// `ServerAdvancementManager.apply`: `TreeNodePosition.run(root)` for every root with a display.

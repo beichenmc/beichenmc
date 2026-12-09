@@ -95,36 +95,109 @@ impl DimensionSpec {
     /// is this id. Unknown ids get overworld values (custom datapack dimensions are not
     /// loaded until W11's runtime registries).
     pub fn for_dimension(id: &str) -> DimensionSpec {
-        let key = if crate::environment::dimension_type(id).is_some() { id } else { "minecraft:overworld" };
-        Self::for_type(key)
+        Self::for_dimension_with_set(id, None)
+    }
+
+    /// Resolve a dimension's spec using an optional datapack [`mc_data::registry_set::RegistrySet`]
+    /// overlay (checking pack-defined/replaced `dimension_type` JSON and resolving the
+    /// overlaid synced `minecraft:dimension_type` wire id).
+    pub fn for_dimension_with_set(
+        id: &str,
+        set: Option<&mc_data::registry_set::RegistrySet>,
+    ) -> DimensionSpec {
+        if let Some(spec) = Self::for_dimension_type_with_set(id, set) {
+            return spec;
+        }
+        Self::for_dimension_type_with_set("minecraft:overworld", set)
+            .unwrap_or_else(|| Self::for_type("minecraft:overworld"))
     }
 
     /// The spec of a named vanilla dimension type (`minecraft:the_end`, any corpus id), or None
     /// when `type_id` is not a dimension type. A typed level takes its sky, height, ambient light
     /// and sea level from this, whatever its own key is.
     pub fn for_dimension_type(type_id: &str) -> Option<DimensionSpec> {
-        crate::environment::dimension_type(type_id).map(|_| Self::for_type(type_id))
+        Self::for_dimension_type_with_set(type_id, None)
+    }
+
+    /// Resolve a named dimension type from the installed [`mc_data::registry_set::RegistrySet`]
+    /// first (so pack-added and pack-replaced dimension types override heights, ambient light,
+    /// monster spawn bounds, and synced wire id), falling back to the vanilla corpus.
+    pub fn for_dimension_type_with_set(
+        type_id: &str,
+        set: Option<&mc_data::registry_set::RegistrySet>,
+    ) -> Option<DimensionSpec> {
+        let overlay_doc: Option<serde_json::Value> = set
+            .and_then(|s| s.json("dimension_type", type_id))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let wire_id = set
+            .and_then(|s| s.synced_registry("minecraft:dimension_type"))
+            .and_then(|reg| reg.entries.iter().position(|e| e == type_id))
+            .map(|i| i as i32);
+        if let Some(val) = overlay_doc {
+            return Some(Self::from_json(type_id, &val, wire_id));
+        }
+        crate::environment::dimension_type(type_id).map(|t| Self::from_json(type_id, t, wire_id))
     }
 
     /// The spec of the corpus dimension type `key` (checked by the callers above).
     fn for_type(key: &str) -> DimensionSpec {
         let t = crate::environment::dimension_type(key).expect("the caller checked the dimension type");
-        let int = |name: &str| t[name].as_i64().unwrap_or_else(|| panic!("{key} sets {name}")) as i32;
-        let flag = |name: &str| t[name].as_bool().unwrap_or(false);
-        // `monster_spawn_light_level`: a constant, or a `uniform` with inclusive bounds.
-        let (monster_spawn_light_min, monster_spawn_light_max_exclusive) = match t["monster_spawn_light_level"].as_object() {
-            Some(uniform) => {
-                let bound = |name: &str| {
-                    uniform[name].as_i64().unwrap_or_else(|| panic!("{key} uniform sets {name}")) as i32
-                };
-                (bound("min_inclusive"), bound("max_inclusive") + 1)
-            }
-            None => {
-                let constant = int("monster_spawn_light_level");
-                (constant, constant + 1)
-            }
+        Self::from_json(key, t, None)
+    }
+
+    fn from_json(key: &str, t: &serde_json::Value, overlay_wire_id: Option<i32>) -> DimensionSpec {
+        let int = |name: &str, default: i32| {
+            t.get(name)
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or(default)
         };
-        let min_y = int("min_y");
+        let flag = |name: &str| {
+            t.get(name)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        let ms = t.get("monster_settings").and_then(serde_json::Value::as_object);
+        let spawn_light = t
+            .get("monster_spawn_light_level")
+            .or_else(|| ms.and_then(|m| m.get("monster_spawn_light_level")));
+        // `monster_spawn_light_level`: a constant, or a `uniform` with inclusive bounds.
+        let (monster_spawn_light_min, monster_spawn_light_max_exclusive) =
+            match spawn_light.and_then(serde_json::Value::as_object) {
+                Some(uniform) => {
+                    let min_i = uniform
+                        .get("min_inclusive")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    let max_i = uniform
+                        .get("max_inclusive")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(7) as i32;
+                    (min_i, max_i + 1)
+                }
+                None => {
+                    let constant = spawn_light
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    (constant, constant + 1)
+                }
+            };
+        let block_light_limit = t
+            .get("monster_spawn_block_light_limit")
+            .or_else(|| ms.and_then(|m| m.get("monster_spawn_block_light_limit")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0) as i32;
+        let min_y = int("min_y", -64);
+        let height = int("height", 384).max(16);
+        let logical_height = int("logical_height", height).clamp(0, height);
+        let attrs = t.get("attributes").and_then(serde_json::Value::as_object);
+        let attr_bool = |name: &str, default: bool| -> bool {
+            let full = format!("minecraft:gameplay/{name}");
+            attrs
+                .and_then(|m| m.get(&full).or_else(|| m.get(name)))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| crate::environment::bool_attribute(key, name, default))
+        };
         let mut spec = DimensionSpec {
             dimension_type: 0,
             sea_level: match key {
@@ -134,23 +207,23 @@ impl DimensionSpec {
             },
             coordinate_scale: t["coordinate_scale"].as_f64().unwrap_or(1.0),
             min_y,
-            max_y: min_y + int("height"),
-            logical_height: int("logical_height"),
+            max_y: min_y + height,
+            logical_height,
             has_ceiling: flag("has_ceiling"),
             has_skylight: flag("has_skylight"),
             has_fixed_time: flag("has_fixed_time"),
             has_ender_dragon_fight: flag("has_ender_dragon_fight"),
             bed_rule: crate::environment::bed_rule(key, "bed_rule", BedRuleSpec::CAN_SLEEP_WHEN_DARK),
             straw_bed_rule: crate::environment::bed_rule(key, "straw_bed_rule", BedRuleSpec::DESTROY_ON_LEAVE),
-            respawn_anchor_works: crate::environment::bool_attribute(key, "respawn_anchor_works", false),
-            water_evaporates: crate::environment::bool_attribute(key, "water_evaporates", false),
-            fast_lava: crate::environment::bool_attribute(key, "fast_lava", false),
+            respawn_anchor_works: attr_bool("respawn_anchor_works", false),
+            water_evaporates: attr_bool("water_evaporates", false),
+            fast_lava: attr_bool("fast_lava", false),
             infiniburn_tag: match t["infiniburn"].as_str() {
                 Some("#minecraft:infiniburn_end") => "infiniburn_end",
                 Some("#minecraft:infiniburn_nether") => "infiniburn_nether",
                 _ => "infiniburn_overworld",
             },
-            piglins_zombify: crate::environment::bool_attribute(key, "piglins_zombify", true),
+            piglins_zombify: attr_bool("piglins_zombify", true),
             day_timeline: t["timelines"].as_str() == Some("#minecraft:in_overworld"),
             in_portal_dimension: matches!(
                 key,
@@ -158,16 +231,14 @@ impl DimensionSpec {
             ),
             owns_level_dat: !matches!(key, "minecraft:the_nether" | "minecraft:the_end"),
             ambient_light: t["ambient_light"].as_f64().unwrap_or(0.0) as f32,
-            monster_spawn_block_light_limit: int("monster_spawn_block_light_limit"),
+            monster_spawn_block_light_limit: block_light_limit,
             monster_spawn_light_min,
             monster_spawn_light_max_exclusive,
         };
-        // `minecraft:dimension_type` is a SYNCED registry — it is not in the static
-        // `registries.json` dump, so `registry::protocol_id` always misses and would leave
-        // the fallback (`0` = overworld) on every level. Resolve against the synced wire
-        // order instead (overworld 0, overworld_caves 1, the_end 2, the_nether 3).
-        spec.dimension_type = mc_data::synced::entry_id("minecraft:dimension_type", key)
-            .map(|i| i as i32)
+        // `minecraft:dimension_type` is a SYNCED registry: prefer the overlaid
+        // registry wire order when a datapack overlay is active, else static.
+        spec.dimension_type = overlay_wire_id
+            .or_else(|| mc_data::synced::entry_id("minecraft:dimension_type", key).map(|i| i as i32))
             .or_else(|| mc_data::registry::protocol_id("minecraft:dimension_type", key))
             .unwrap_or(spec.dimension_type);
         spec

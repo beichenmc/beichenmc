@@ -48,7 +48,7 @@ use crate::proto::packets::{
     BedrockMapItemData, BedrockMapTrackedObject, BedrockTextType,
     CorrectPlayerMovePredictionPacket, ItemStackResponseEntry, MoveMode, PlayStatus,
     PlayerListAddEntry, ScoreEntry, SetActorDataPacket, StartGameParams, SubChunkBlockEntry,
-    MAP_OBJECT_TYPE_BLOCK, PKT_BOSS_EVENT, PKT_LEVEL_CHUNK, PKT_SUB_CHUNK,
+    PKT_BOSS_EVENT, PKT_LEVEL_CHUNK, PKT_SUB_CHUNK,
     POS_TRACK_BROADCAST_NOT_FOUND, POS_TRACK_BROADCAST_UPDATE,
 };
 
@@ -252,6 +252,7 @@ pub struct JavaToBedrockEncoder {
     open_container_local_count: usize,
     open_container_menu_type: i32,
     open_container_entity_id: i64,
+    last_container_state_id: i32,
     override_opened_window: Option<u8>,
     beacon_levels: i32,
     beacon_primary: i32,
@@ -373,6 +374,7 @@ impl JavaToBedrockEncoder {
             open_container_local_count: 0,
             open_container_menu_type: -1,
             open_container_entity_id: -1,
+            last_container_state_id: 0,
             override_opened_window: None,
             beacon_levels: 0,
             beacon_primary: 0,
@@ -599,6 +601,26 @@ impl JavaToBedrockEncoder {
         if self.open_container_id == Some(window_id) {
             self.clear_open_container();
         }
+    }
+
+    pub fn open_container_id(&self) -> Option<u8> {
+        self.open_container_id
+    }
+
+    pub fn open_container_type(&self) -> u8 {
+        self.open_container_type
+    }
+
+    pub fn open_container_local_count(&self) -> usize {
+        self.open_container_local_count
+    }
+
+    pub fn open_container_menu_type(&self) -> i32 {
+        self.open_container_menu_type
+    }
+
+    pub fn last_container_state_id(&self) -> i32 {
+        self.last_container_state_id
     }
 
     fn clear_open_container(&mut self) {
@@ -2703,21 +2725,23 @@ impl JavaToBedrockEncoder {
                 if let Ok(cid) = VarInt::decode(&mut r) {
                     let window_id = (cid.0.clamp(0, 127)) as u8;
                     let ctype = if self.open_container_id == Some(window_id) {
-                        self.open_container_type
+                        let ct = self.open_container_type;
+                        self.clear_open_container();
+                        ct
                     } else {
                         0
                     };
-                    self.clear_open_container();
                     out.to_bedrock
                         .push(encode_container_close(window_id, ctype, true));
                 }
             }
             id if id == jc::CONTAINER_SET_CONTENT => {
-                if let (Ok(cid), Ok(_state_id), Ok(count)) = (
+                if let (Ok(cid), Ok(state_id), Ok(count)) = (
                     VarInt::decode(&mut r),
                     VarInt::decode(&mut r),
                     VarInt::decode(&mut r),
                 ) {
+                    self.last_container_state_id = state_id.0;
                     let shield_nid = maps.shield_network_id();
                     let n_items = count.0.clamp(0, 128) as usize;
                     let mut items = Vec::with_capacity(n_items);
@@ -2866,12 +2890,13 @@ impl JavaToBedrockEncoder {
                 }
             }
             id if id == jc::CONTAINER_SET_SLOT => {
-                if let (Ok(cid), Ok(_state_id), Ok(slot_idx), Ok(slot)) = (
+                if let (Ok(cid), Ok(state_id), Ok(slot_idx), Ok(slot)) = (
                     VarInt::decode(&mut r),
                     VarInt::decode(&mut r),
                     i16::decode(&mut r),
                     Slot::decode(&mut r),
                 ) {
+                    self.last_container_state_id = state_id.0;
                     let is_charged_cb = slot_is_charged_crossbow(&slot);
                     let bstack = self.java_slot_to_bedrock_with_encoder(&slot, maps);
                     let shield_nid = maps.shield_network_id();
@@ -3250,15 +3275,7 @@ impl JavaToBedrockEncoder {
                                 })
                                 .collect()
                         });
-                    let tracked: Option<Vec<BedrockMapTrackedObject>> = decos.as_ref().map(|ds| {
-                        ds.iter()
-                            .map(|_| BedrockMapTrackedObject {
-                                object_type: MAP_OBJECT_TYPE_BLOCK,
-                                entity_unique_id: None,
-                                block_pos: Some(BedrockBlockPos::default()),
-                            })
-                            .collect()
-                    });
+                    let tracked: Option<Vec<BedrockMapTrackedObject>> = None;
                     let pixels: Option<Vec<[u8; 4]>> = pkt.color_patch.as_ref().map(|patch| {
                         patch
                             .colors
@@ -4729,7 +4746,7 @@ fn convert_lectern_book_nbt(book_java: &Compound) -> (Compound, i32) {
 /// preserving double-chest `pairx`/`pairz`/`pairlead`, sign `FrontText`/`BackText` (with color,
 /// glow, wax, and `Compound` text messages), custom names, banners, beacons, beds, lecterns,
 /// shulkers, and spawners.
-fn convert_java_block_entity_nbt(
+pub fn convert_java_block_entity_nbt(
     pos: BedrockBlockPos,
     entity_type: i32,
     java: &Compound,

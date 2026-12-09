@@ -824,6 +824,11 @@ pub struct NetShared {
     /// then pack entries): the ids item components and `RegistryData` use.
     /// `None` keeps the static table.
     enchantment_ids: Mutex<Option<Arc<Vec<String>>>>,
+    /// Pack-provided (new or replaced) `minecraft:enchantment` NBT payloads,
+    /// always sent on the wire even when the client acknowledged `minecraft:core`.
+    enchantment_data: Mutex<Option<Arc<FxHashMap<String, mc_nbt::Tag>>>>,
+    /// Non-biome datapack tag overlay published in `UpdateTags` (P1-01).
+    tag_overlay: Mutex<Option<Arc<mc_data::tags::TagOverlay>>>,
     /// `true` once the game listener has bound: `main` prints vanilla's boot-completion
     /// line (`Done (N.NNNs)! For help, type "help"`) when it flips, the way
     /// `DedicatedServer` prints it as the level finishes loading.
@@ -860,6 +865,8 @@ impl NetShared {
             access: RwLock::new(Arc::new(access::AccessControl::in_memory())),
             worldgen: Mutex::new(None),
             enchantment_ids: Mutex::new(None),
+            enchantment_data: Mutex::new(None),
+            tag_overlay: Mutex::new(None),
             listener_up: tokio::sync::watch::channel(false).0,
             session_id: Mutex::new(None),
             ops: Mutex::new(None),
@@ -954,6 +961,31 @@ impl NetShared {
         *self.enchantment_ids.lock() = Some(ids);
     }
 
+    /// Install both the `minecraft:enchantment` order and the NBT definitions for
+    /// pack-new or pack-replaced enchantments (sent even when `minecraft:core` is negotiated).
+    pub fn set_enchantment_sync(
+        &self,
+        ids: Arc<Vec<String>>,
+        pack_data: Option<Arc<FxHashMap<String, mc_nbt::Tag>>>,
+    ) {
+        mc_protocol::item::set_registry_len("minecraft:enchantment", ids.len());
+        *self.enchantment_ids.lock() = Some(ids);
+        *self.enchantment_data.lock() = pack_data;
+    }
+
+    pub fn enchantment_data(&self) -> Option<Arc<FxHashMap<String, mc_nbt::Tag>>> {
+        self.enchantment_data.lock().clone()
+    }
+
+    /// Install or clear the non-biome datapack tag overlay used in `UpdateTags`.
+    pub fn set_tag_overlay(&self, overlay: Option<Arc<mc_data::tags::TagOverlay>>) {
+        *self.tag_overlay.lock() = overlay;
+    }
+
+    pub fn tag_overlay(&self) -> Option<Arc<mc_data::tags::TagOverlay>> {
+        self.tag_overlay.lock().clone()
+    }
+
     pub fn set_worldgen(&self, set: Arc<mc_data::registry_set::RegistrySet>) {
         for reg in mc_data::synced::ALL.iter() {
             if let Some(owned) = set.synced_registry(reg.name) {
@@ -961,6 +993,20 @@ impl NetShared {
             }
         }
         *self.worldgen.lock() = Some(set);
+    }
+
+    /// Clear any installed worldgen registry overlay (e.g. after `/reload`
+    /// disables the last worldgen datapack), restoring vanilla registry lengths.
+    pub fn clear_worldgen(&self) {
+        for reg in mc_data::synced::ALL.iter() {
+            if matches!(
+                reg.name,
+                "minecraft:worldgen/biome" | "minecraft:dimension_type"
+            ) {
+                mc_protocol::item::clear_registry_len(reg.name);
+            }
+        }
+        *self.worldgen.lock() = None;
     }
 
     /// The installed worldgen overlay, `None` on the vanilla path.
@@ -1006,11 +1052,29 @@ impl NetShared {
     fn config_frames_for(&self, threshold: Option<usize>, negotiated: bool) -> anyhow::Result<Arc<Vec<Bytes>>> {
         let overlay = self.worldgen();
         let enchant_ids = self.enchantment_ids();
+        let enchant_data = self.enchantment_data();
+        let tag_overlay = self.tag_overlay();
         let mut guard = self.config_frames.lock();
         let fresh = match guard.as_mut() {
-            Some(c) if c.threshold == threshold && same_arc(&c.overlay, &overlay) && same_arc(&c.enchant_ids, &enchant_ids) => c,
+            Some(c)
+                if c.threshold == threshold
+                    && same_arc(&c.overlay, &overlay)
+                    && same_arc(&c.enchant_ids, &enchant_ids)
+                    && same_arc(&c.enchant_data, &enchant_data)
+                    && same_arc(&c.tag_overlay, &tag_overlay) =>
+            {
+                c
+            }
             _ => {
-                *guard = Some(ConfigFramesCache { overlay, enchant_ids, threshold, full: None, negotiated: None });
+                *guard = Some(ConfigFramesCache {
+                    overlay,
+                    enchant_ids,
+                    enchant_data,
+                    tag_overlay,
+                    threshold,
+                    full: None,
+                    negotiated: None,
+                });
                 guard.as_mut().expect("just installed")
             }
         };
@@ -1021,6 +1085,8 @@ impl NetShared {
         let frames = Arc::new(config_variant(
             fresh.overlay.as_deref(),
             fresh.enchant_ids.as_deref(),
+            fresh.enchant_data.as_deref(),
+            fresh.tag_overlay.as_deref(),
             threshold,
             negotiated,
         )?);
@@ -1100,6 +1166,8 @@ impl NetShared {
 struct ConfigFramesCache {
     overlay: Option<Arc<mc_data::registry_set::RegistrySet>>,
     enchant_ids: Option<Arc<Vec<String>>>,
+    enchant_data: Option<Arc<FxHashMap<String, mc_nbt::Tag>>>,
+    tag_overlay: Option<Arc<mc_data::tags::TagOverlay>>,
     threshold: Option<usize>,
     full: Option<Arc<Vec<Bytes>>>,
     negotiated: Option<Arc<Vec<Bytes>>>,
@@ -1141,6 +1209,8 @@ fn packet_body(id: i32, packet: &impl Encode) -> Vec<u8> {
 fn config_registry_bodies(
     overlay: Option<&mc_data::registry_set::RegistrySet>,
     enchant_ids: Option<&Vec<String>>,
+    enchant_data: Option<&FxHashMap<String, mc_nbt::Tag>>,
+    tag_overlay: Option<&mc_data::tags::TagOverlay>,
     negotiated: bool,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut bodies = Vec::with_capacity(mc_data::synced::ALL.len() + 1);
@@ -1168,15 +1238,47 @@ fn config_registry_bodies(
                     None => reg.entries[i],
                 },
             };
-            let data = if negotiated {
-                // RegistrySynchronization.packRegistry: skip
-                // contents when the entry's pack is negotiated.
+            // Per-entry known-pack stripping (`RegistrySynchronization.packRegistry`):
+            // only entries byte-identical to `minecraft:core` may omit `data` when
+            // `negotiated == true`. Pack-new and pack-replaced entries ALWAYS carry data.
+            let data = if reg.name == "minecraft:enchantment" {
+                if let Some(pack_tag) = enchant_data.and_then(|m| m.get(name)) {
+                    Some(pack_tag.clone())
+                } else if negotiated {
+                    None
+                } else {
+                    let snbt = reg
+                        .entries
+                        .iter()
+                        .position(|e| *e == name)
+                        .and_then(|vi| reg.data.get(vi).copied())
+                        .unwrap_or("");
+                    if snbt.is_empty() {
+                        None
+                    } else {
+                        Some(mc_nbt::snbt::parse(snbt).map_err(|e| {
+                            anyhow::anyhow!("registry {} entry {} SNBT: {e}", reg.name, name)
+                        })?)
+                    }
+                }
+            } else if let Some(o) = owned {
+                let from_core = o.from_vanilla_core.get(i).copied().unwrap_or(false);
+                if negotiated && from_core {
+                    None
+                } else {
+                    let snbt = o.data[i].as_str();
+                    if snbt.is_empty() {
+                        None
+                    } else {
+                        Some(mc_nbt::snbt::parse(snbt).map_err(|e| {
+                            anyhow::anyhow!("registry {} entry {} SNBT: {e}", reg.name, name)
+                        })?)
+                    }
+                }
+            } else if negotiated {
                 None
             } else {
-                let snbt = match owned {
-                    Some(o) => o.data[i].as_str(),
-                    None => reg.data.get(i).copied().unwrap_or(""),
-                };
+                let snbt = reg.data.get(i).copied().unwrap_or("");
                 if snbt.is_empty() {
                     None
                 } else {
@@ -1213,6 +1315,13 @@ fn config_registry_bodies(
                         .collect();
                     return (r.name.parse().unwrap(), tags);
                 }
+            }
+            if let Some(merged) = tag_overlay.and_then(|ov| ov.registry_tags(r.name)) {
+                let tags: Vec<(mc_protocol::Identifier, Vec<i32>)> = merged
+                    .iter()
+                    .filter_map(|(n, ids)| n.parse().ok().map(|id| (id, ids.to_vec())))
+                    .collect();
+                return (r.name.parse().unwrap(), tags);
             }
             (
                 r.name.parse().unwrap(),
@@ -1251,10 +1360,15 @@ fn frame_bodies(bodies: &[Vec<u8>], threshold: Option<usize>) -> anyhow::Result<
 fn config_variant(
     overlay: Option<&mc_data::registry_set::RegistrySet>,
     enchant_ids: Option<&Vec<String>>,
+    enchant_data: Option<&FxHashMap<String, mc_nbt::Tag>>,
+    tag_overlay: Option<&mc_data::tags::TagOverlay>,
     threshold: Option<usize>,
     negotiated: bool,
 ) -> anyhow::Result<Vec<Bytes>> {
-    frame_bodies(&config_registry_bodies(overlay, enchant_ids, negotiated)?, threshold)
+    frame_bodies(
+        &config_registry_bodies(overlay, enchant_ids, enchant_data, tag_overlay, negotiated)?,
+        threshold,
+    )
 }
 
 /// Encode `id + packet` into a complete frame (compression-aware).
@@ -4243,10 +4357,10 @@ mod config_frame_cache_tests {
     #[test]
     fn config_frames_match_io_send_bytes_for_both_variants() {
         for threshold in [None, Some(0), Some(256)] {
-            let full = config_variant(None, None, threshold, false).unwrap();
-            let negotiated = config_variant(None, None, threshold, true).unwrap();
-            let expected_full = io_send_frames(&config_registry_bodies(None, None, false).unwrap(), threshold);
-            let expected_neg = io_send_frames(&config_registry_bodies(None, None, true).unwrap(), threshold);
+            let full = config_variant(None, None, None, None, threshold, false).unwrap();
+            let negotiated = config_variant(None, None, None, None, threshold, true).unwrap();
+            let expected_full = io_send_frames(&config_registry_bodies(None, None, None, None, false).unwrap(), threshold);
+            let expected_neg = io_send_frames(&config_registry_bodies(None, None, None, None, true).unwrap(), threshold);
             assert_eq!(full, expected_full, "full variant, threshold {threshold:?}");
             assert_eq!(negotiated, expected_neg, "negotiated variant, threshold {threshold:?}");
         }
@@ -4258,7 +4372,7 @@ mod config_frame_cache_tests {
         for threshold in [None, Some(256)] {
             for negotiated in [false, true] {
                 let cached = shared.config_frames_for(threshold, negotiated).unwrap();
-                let fresh = config_variant(None, None, threshold, negotiated).unwrap();
+                let fresh = config_variant(None, None, None, None, threshold, negotiated).unwrap();
                 assert_eq!(*cached, fresh, "negotiated={negotiated}, threshold {threshold:?}");
                 let again = shared.config_frames_for(threshold, negotiated).unwrap();
                 assert!(Arc::ptr_eq(&cached, &again), "a second join reuses the cache");
@@ -4308,10 +4422,121 @@ mod config_frame_cache_tests {
         let after_neg = shared.config_frames_for(None, true).unwrap();
         assert!(!Arc::ptr_eq(&before_full, &after_full), "a new enchantment list rebuilds the frames");
         assert!(!Arc::ptr_eq(&before_neg, &after_neg), "the negotiated variant rebuilds too");
-        assert_eq!(*after_full, config_variant(None, Some(&ids), None, false).unwrap());
-        assert_eq!(*after_neg, config_variant(None, Some(&ids), None, true).unwrap());
+        assert_eq!(*after_full, config_variant(None, Some(&ids), None, None, None, false).unwrap());
+        assert_eq!(*after_neg, config_variant(None, Some(&ids), None, None, None, true).unwrap());
         assert_ne!(*before_full, *after_full, "the new order reaches the registry data");
         mc_protocol::item::clear_registry_len("minecraft:enchantment");
+    }
+
+    #[test]
+    fn negotiated_registry_sync_sends_data_for_pack_new_and_replaced_entries() {
+        let dir = std::env::temp_dir().join(format!("beichen-net-overlay-neg-{}", std::process::id()));
+        let pack = dir.join("pack");
+        let _ = std::fs::remove_dir_all(&pack);
+        std::fs::create_dir_all(pack.join("data/custom/worldgen/biome")).unwrap();
+        std::fs::create_dir_all(pack.join("data/minecraft/worldgen/biome")).unwrap();
+        std::fs::create_dir_all(pack.join("data/custom/tags/block")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"neg sync test","min_format":1,"max_format":200}}"#,
+        ).unwrap();
+        std::fs::write(
+            pack.join("data/custom/worldgen/biome/neon.json"),
+            r##"{"has_precipitation":true,"temperature":0.7,"downfall":0.5,"effects":{"water_color":"#123456"}}"##,
+        ).unwrap();
+        std::fs::write(
+            pack.join("data/minecraft/worldgen/biome/plains.json"),
+            r##"{"has_precipitation":true,"temperature":1.9,"downfall":0.2,"effects":{"water_color":"#654321"}}"##,
+        ).unwrap();
+        std::fs::write(
+            pack.join("data/custom/tags/block/special.json"),
+            r#"{"replace":false,"values":["minecraft:stone"]}"#,
+        ).unwrap();
+
+        let stack = mc_data::pack::PackStack::open_strict(&[pack.clone()]).unwrap();
+        let set = mc_data::registry_set::RegistrySet::load_from_stack(&stack, |_| Vec::new()).unwrap();
+        let tag_ov = mc_data::tags::TagOverlay::load_from_stack(&stack, None).unwrap();
+
+        let mut ench_ids: Vec<String> = mc_data::synced::ALL
+            .iter()
+            .find(|r| r.name == "minecraft:enchantment")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        ench_ids.push("custom:zap".to_string());
+        let mut ench_data = FxHashMap::default();
+        let mut zap_c = mc_nbt::Compound::new();
+        zap_c.insert("weight", mc_nbt::Tag::Int(5));
+        ench_data.insert("custom:zap".to_string(), mc_nbt::Tag::Compound(zap_c));
+
+        let bodies = config_registry_bodies(
+            Some(&set),
+            Some(&ench_ids),
+            Some(&ench_data),
+            Some(&tag_ov),
+            true,
+        )
+        .unwrap();
+
+        // Decode biome, enchantment, and UpdateTags packets from negotiated bodies.
+        let mut checked_biome = false;
+        let mut checked_ench = false;
+        let mut checked_tags = false;
+        for body in &bodies {
+            let mut slice = body.as_slice();
+            let pid = VarInt::decode(&mut slice).unwrap().0;
+            if pid == cfgpkt::RegistryData::ID {
+                let reg = mc_protocol::Identifier::decode(&mut slice).unwrap().to_string();
+                let count = VarInt::decode(&mut slice).unwrap().0 as usize;
+                let mut entries: Vec<(String, bool)> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let id = mc_protocol::Identifier::decode(&mut slice).unwrap().to_string();
+                    let has_data = bool::decode(&mut slice).unwrap();
+                    if has_data {
+                        let _ = mc_protocol::nbt_helpers::read_tag(&mut slice).unwrap();
+                    }
+                    entries.push((id, has_data));
+                }
+                if reg == "minecraft:worldgen/biome" {
+                    checked_biome = true;
+                    let neon = entries.iter().find(|(id, _)| id == "custom:neon").unwrap();
+                    assert!(neon.1, "pack-new biome must carry data in negotiated mode");
+                    let plains = entries.iter().find(|(id, _)| id == "minecraft:plains").unwrap();
+                    assert!(plains.1, "pack-replaced biome must carry data in negotiated mode");
+                    let badlands = entries.iter().find(|(id, _)| id == "minecraft:badlands").unwrap();
+                    assert!(!badlands.1, "untouched vanilla biome must omit data in negotiated mode");
+                } else if reg == "minecraft:enchantment" {
+                    checked_ench = true;
+                    let zap = entries.iter().find(|(id, _)| id == "custom:zap").unwrap();
+                    assert!(zap.1, "pack-new enchantment must carry data in negotiated mode");
+                    let sharp = entries.iter().find(|(id, _)| id == "minecraft:sharpness").unwrap();
+                    assert!(!sharp.1, "untouched vanilla enchantment must omit data in negotiated mode");
+                }
+            } else if pid == cfgpkt::UpdateTags::ID {
+                checked_tags = true;
+                let reg_count = VarInt::decode(&mut slice).unwrap().0 as usize;
+                let mut found_special = false;
+                for _ in 0..reg_count {
+                    let reg = mc_protocol::Identifier::decode(&mut slice).unwrap().to_string();
+                    let tag_count = VarInt::decode(&mut slice).unwrap().0 as usize;
+                    for _ in 0..tag_count {
+                        let tag_id = mc_protocol::Identifier::decode(&mut slice).unwrap().to_string();
+                        let id_count = VarInt::decode(&mut slice).unwrap().0 as usize;
+                        for _ in 0..id_count {
+                            let _ = VarInt::decode(&mut slice).unwrap();
+                        }
+                        if reg == "minecraft:block" && tag_id == "custom:special" && id_count > 0 {
+                            found_special = true;
+                        }
+                    }
+                }
+                assert!(found_special, "custom block tag must appear in UpdateTags");
+            }
+        }
+        assert!(checked_biome && checked_ench && checked_tags);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

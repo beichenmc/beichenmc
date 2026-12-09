@@ -10,9 +10,9 @@ use tokio::sync::mpsc;
 use crate::auth::VerifiedTransportIdentity;
 use crate::raknet::codec::{
     decode_ack_or_nack, decode_frame_set, encode_ack_or_nack, encode_connected_pong,
-    encode_connection_request_accepted, encode_frame_set, Frame, FrameSet, Reliability, SplitInfo,
-    ID_ACK, ID_CONNECTED_PING, ID_CONNECTION_REQUEST, ID_DISCONNECTION_NOTIFICATION, ID_NACK,
-    ID_NEW_INCOMING_CONNECTION,
+    encode_connection_request_accepted, try_encode_frame_set, Frame, FrameSet, Reliability,
+    SplitInfo, ID_ACK, ID_CONNECTED_PING, ID_CONNECTION_REQUEST, ID_DISCONNECTION_NOTIFICATION,
+    ID_NACK, ID_NEW_INCOMING_CONNECTION, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 const MAX_IN_FLIGHT_SPLITS: usize = 32;
@@ -21,9 +21,16 @@ const MAX_TOTAL_SPLIT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ORDERED_BUF: usize = 512;
 const ORD_MASK: u32 = 0x00FF_FFFF;
 const MAX_NACK_RETRANSMITS_PER_DATAGRAM: usize = 16;
+const MAX_RETRANSMIT_RETRIES: u8 = 8;
 const RELIABLE_WINDOW_SIZE: u32 = 4096;
 const RETRANSMIT_RTO: Duration = Duration::from_millis(250);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum SplitOutcome {
+    Complete(Vec<u8>),
+    Buffered,
+    Rejected,
+}
 
 /// Bidirectional message handle handed to `BedrockSession` by any transport (RakNet or NetherNet).
 pub struct BedrockTransportConn {
@@ -139,6 +146,7 @@ impl RakNetPeer {
         if header == ID_NACK {
             if let Ok(ranges) = decode_ack_or_nack(buf) {
                 let mut retransmit_seen = HashSet::new();
+                let mut retry_exhausted = false;
                 'nack_outer: for r in ranges {
                     for seq in r.start..=r.end.min(r.start.saturating_add(64)) {
                         if retransmit_seen.len() >= MAX_NACK_RETRANSMITS_PER_DATAGRAM {
@@ -148,10 +156,18 @@ impl RakNetPeer {
                             continue;
                         }
                         if let Some(sent) = self.sent_history.get_mut(&seq) {
+                            if sent.retries >= MAX_RETRANSMIT_RETRIES {
+                                retry_exhausted = true;
+                                break 'nack_outer;
+                            }
+                            sent.retries += 1;
                             sent.sent_at = Instant::now();
                             replies.push(sent.wire.clone());
                         }
                     }
+                }
+                if retry_exhausted {
+                    self.close_peer();
                 }
             }
             return (replies, None);
@@ -163,36 +179,48 @@ impl RakNetPeer {
         let Ok(fs) = decode_frame_set(buf) else {
             return (replies, None);
         };
-        self.pending_acks.push(fs.sequence_number);
+        let mut ack_datagram = true;
 
         for frame in fs.frames {
             if let Some(ri) = frame.reliable_index {
-                if ri < self.reliable_window_base {
-                    continue; // replayed reliable index below sliding window
+                let ri_masked = ri & ORD_MASK;
+                let rel_diff = ri_masked.wrapping_sub(self.reliable_window_base) & ORD_MASK;
+                if rel_diff >= 0x0080_0000 {
+                    continue; // replayed reliable index below 24-bit sliding window
                 }
-                if !self.seen_reliable.insert(ri) {
+                if !self.seen_reliable.insert(ri_masked) {
                     continue; // duplicate reliable frame
                 }
-                if ri >= self.reliable_window_base.saturating_add(RELIABLE_WINDOW_SIZE) {
-                    let new_base = ri.saturating_sub(RELIABLE_WINDOW_SIZE / 2);
+                if rel_diff >= RELIABLE_WINDOW_SIZE {
+                    let new_base = ri_masked.wrapping_sub(RELIABLE_WINDOW_SIZE / 2) & ORD_MASK;
                     self.reliable_window_base = new_base;
-                    self.seen_reliable.retain(|&idx| idx >= new_base);
+                    self.seen_reliable
+                        .retain(|&idx| (idx.wrapping_sub(new_base) & ORD_MASK) < 0x0080_0000);
                 }
             }
             let ord_idx = frame.ordered_index.filter(|_| frame.order_channel == 0);
             let payload = if let Some(sp) = frame.split {
                 if !self.connected {
-                    // Reject pre-auth split bombs before handshake completion.
+                    // Reject pre-auth split bombs before handshake completion without ACKing.
+                    ack_datagram = false;
                     continue;
                 }
                 match self.reassemble_split(sp, frame.payload) {
-                    Some(full) => full,
-                    None => continue,
+                    SplitOutcome::Complete(full) => full,
+                    SplitOutcome::Buffered => continue,
+                    SplitOutcome::Rejected => {
+                        ack_datagram = false;
+                        self.close_peer();
+                        break;
+                    }
                 }
             } else {
                 frame.payload
             };
             if payload.is_empty() {
+                if frame.reliable_index.is_some() {
+                    ack_datagram = false;
+                }
                 continue;
             }
             if let Some(ord) = ord_idx {
@@ -204,12 +232,24 @@ impl RakNetPeer {
                         self.deliver_payload(queued, &mut replies, &mut new_conn);
                         self.next_ordered_recv = self.next_ordered_recv.wrapping_add(1) & ORD_MASK;
                     }
-                } else if diff < 0x0080_0000 && self.ordered_buf.len() < MAX_ORDERED_BUF {
-                    self.ordered_buf.entry(ord).or_insert(payload);
+                } else if diff < 0x0080_0000 {
+                    if self.ordered_buf.len() < MAX_ORDERED_BUF {
+                        self.ordered_buf.entry(ord).or_insert(payload);
+                    } else {
+                        // Ordered-buffer overflow: do NOT ACK a dropped reliable frame; close peer
+                        // so the client reconnects cleanly instead of stalling forever on an index gap.
+                        ack_datagram = false;
+                        self.close_peer();
+                        break;
+                    }
                 }
             } else {
                 self.deliver_payload(payload, &mut replies, &mut new_conn);
             }
+        }
+
+        if ack_datagram && !self.closed {
+            self.pending_acks.push(fs.sequence_number);
         }
 
         // Flush ACKs promptly so the client does not stall its send window.
@@ -219,6 +259,13 @@ impl RakNetPeer {
         }
 
         (replies, new_conn)
+    }
+
+    fn close_peer(&mut self) {
+        self.closed = true;
+        self.game_tx = None;
+        self.outbound_rx = None;
+        self.sent_history.clear();
     }
 
     fn deliver_payload(
@@ -277,12 +324,13 @@ impl RakNetPeer {
                 replies.extend(self.queue_unreliable(pong));
             }
             ID_DISCONNECTION_NOTIFICATION => {
-                self.closed = true;
-                self.game_tx = None;
+                self.close_peer();
             }
             0xFE => {
-                if let Some(tx) = &self.game_tx {
-                    let _ = tx.send(payload);
+                if let Some(tx) = &self.game_tx
+                    && tx.send(payload).is_err()
+                {
+                    self.close_peer();
                 }
             }
             _ => {}
@@ -291,7 +339,9 @@ impl RakNetPeer {
 
     /// Wrap an outbound payload into one or more ReliableOrdered FrameSet datagrams (splitting at MTU).
     pub fn queue_reliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
-        let max_chunk = usize::from(self.mtu).saturating_sub(64).max(256);
+        let max_chunk = usize::from(self.mtu)
+            .saturating_sub(64)
+            .clamp(256, MAX_FRAME_PAYLOAD_BYTES);
         let ordered_idx = self.next_ordered;
         self.next_ordered = self.next_ordered.wrapping_add(1) & 0x00FF_FFFF;
 
@@ -301,7 +351,7 @@ impl RakNetPeer {
             self.next_reliable = self.next_reliable.wrapping_add(1) & 0x00FF_FFFF;
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
-            let wire = encode_frame_set(&FrameSet {
+            let Ok(wire) = try_encode_frame_set(&FrameSet {
                 sequence_number: seq,
                 frames: vec![Frame {
                     reliability: Reliability::ReliableOrdered,
@@ -312,7 +362,9 @@ impl RakNetPeer {
                     split: None,
                     payload,
                 }],
-            });
+            }) else {
+                return datagrams;
+            };
             self.sent_history.insert(
                 seq,
                 SentDatagram {
@@ -332,7 +384,7 @@ impl RakNetPeer {
                 self.next_reliable = self.next_reliable.wrapping_add(1) & 0x00FF_FFFF;
                 let seq = self.next_seq;
                 self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
-                let wire = encode_frame_set(&FrameSet {
+                let Ok(wire) = try_encode_frame_set(&FrameSet {
                     sequence_number: seq,
                     frames: vec![Frame {
                         reliability: Reliability::ReliableOrdered,
@@ -347,7 +399,9 @@ impl RakNetPeer {
                         }),
                         payload: chunk.to_vec(),
                     }],
-                });
+                }) else {
+                    break;
+                };
                 self.sent_history.insert(
                     seq,
                     SentDatagram {
@@ -362,45 +416,96 @@ impl RakNetPeer {
         datagrams
     }
 
-    /// Wrap an outbound payload into an Unreliable FrameSet datagram without storing it
-    /// in `sent_history` (immune to `ID_NACK` replay amplification).
+    /// Wrap an outbound payload into Unreliable FrameSet datagram(s) without storing them
+    /// in `sent_history` (immune to `ID_NACK` replay amplification), splitting if over wire cap.
     pub fn queue_unreliable(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
-        vec![encode_frame_set(&FrameSet {
-            sequence_number: seq,
-            frames: vec![Frame {
-                reliability: Reliability::Unreliable,
-                reliable_index: None,
-                sequenced_index: None,
-                ordered_index: None,
-                order_channel: 0,
-                split: None,
-                payload,
-            }],
-        })]
+        let max_chunk = usize::from(self.mtu)
+            .saturating_sub(64)
+            .clamp(256, MAX_FRAME_PAYLOAD_BYTES);
+        if payload.len() <= max_chunk {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+            match try_encode_frame_set(&FrameSet {
+                sequence_number: seq,
+                frames: vec![Frame {
+                    reliability: Reliability::Unreliable,
+                    reliable_index: None,
+                    sequenced_index: None,
+                    ordered_index: None,
+                    order_channel: 0,
+                    split: None,
+                    payload,
+                }],
+            }) {
+                Ok(wire) => vec![wire],
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let split_id = self.next_split_id;
+            self.next_split_id = self.next_split_id.wrapping_add(1);
+            let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
+            let total = chunks.len() as u32;
+            let mut out = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+                if let Ok(wire) = try_encode_frame_set(&FrameSet {
+                    sequence_number: seq,
+                    frames: vec![Frame {
+                        reliability: Reliability::Unreliable,
+                        reliable_index: None,
+                        sequenced_index: None,
+                        ordered_index: None,
+                        order_channel: 0,
+                        split: Some(SplitInfo {
+                            count: total,
+                            id: split_id,
+                            index: idx as u32,
+                        }),
+                        payload: chunk.to_vec(),
+                    }],
+                }) {
+                    out.push(wire);
+                }
+            }
+            out
+        }
     }
 
     /// Periodic tick: drain outbound game packets from the session task and retransmit stale datagrams.
     pub fn poll_tick(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut outbound_payloads = Vec::new();
+        let mut outbound_disconnected = false;
         if let Some(rx) = self.outbound_rx.as_mut() {
-            while let Ok(p) = rx.try_recv() {
-                outbound_payloads.push(p);
+            loop {
+                match rx.try_recv() {
+                    Ok(p) => outbound_payloads.push(p),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        outbound_disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for p in outbound_payloads {
             out.extend(self.queue_reliable(p));
         }
+        if outbound_disconnected {
+            self.close_peer();
+            return out;
+        }
 
-        // Retransmit unacked reliable datagrams older than RTO.
+        // Retransmit unacked reliable datagrams older than RTO; close peer on retry exhaustion
+        // instead of silently dropping reliable history and leaving an ordered-delivery gap.
         let now = Instant::now();
-        let mut expired = Vec::new();
-        for (&seq, sent) in &mut self.sent_history {
+        let mut retry_exhausted = false;
+        for sent in self.sent_history.values_mut() {
             if now.duration_since(sent.sent_at) >= RETRANSMIT_RTO {
-                if sent.retries >= 8 {
-                    expired.push(seq);
+                if sent.retries >= MAX_RETRANSMIT_RETRIES {
+                    retry_exhausted = true;
+                    break;
                 } else {
                     sent.retries += 1;
                     sent.sent_at = now;
@@ -408,15 +513,19 @@ impl RakNetPeer {
                 }
             }
         }
-        for seq in expired {
-            self.sent_history.remove(&seq);
+        if retry_exhausted {
+            self.close_peer();
+            return out;
         }
 
-        // Prune stale incomplete split buckets (>10s old) and update byte accounting.
+        // Prune stale incomplete split buckets (>10s old); if a reliable split expired after
+        // earlier parts were ACKed, close the peer so it reconnects cleanly without a permanent gap.
         let mut stale_bytes = 0usize;
+        let mut pruned_any = false;
         self.splits.retain(|_, b| {
             let keep = now.duration_since(b.created) < Duration::from_secs(10);
             if !keep {
+                pruned_any = true;
                 stale_bytes = stale_bytes.saturating_add(
                     b.parts.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum::<usize>(),
                 );
@@ -424,21 +533,24 @@ impl RakNetPeer {
             keep
         });
         self.split_bytes_in_flight = self.split_bytes_in_flight.saturating_sub(stale_bytes);
+        if pruned_any {
+            self.close_peer();
+        }
 
         out
     }
 
-    fn reassemble_split(&mut self, sp: SplitInfo, data: Vec<u8>) -> Option<Vec<u8>> {
+    fn reassemble_split(&mut self, sp: SplitInfo, data: Vec<u8>) -> SplitOutcome {
         let total = sp.count as usize;
         let index = sp.index as usize;
         if total == 0 || total > MAX_SPLIT_PARTS || index >= total {
-            return None;
+            return SplitOutcome::Rejected;
         }
         if !self.splits.contains_key(&sp.id) && self.splits.len() >= MAX_IN_FLIGHT_SPLITS {
-            return None;
+            return SplitOutcome::Rejected;
         }
         if self.split_bytes_in_flight.saturating_add(data.len()) > MAX_TOTAL_SPLIT_BYTES {
-            return None;
+            return SplitOutcome::Rejected;
         }
         let bucket = self.splits.entry(sp.id).or_insert_with(|| SplitBucket {
             total,
@@ -447,7 +559,7 @@ impl RakNetPeer {
             created: Instant::now(),
         });
         if bucket.total != total {
-            return None;
+            return SplitOutcome::Rejected;
         }
         if bucket.parts[index].is_none() {
             self.split_bytes_in_flight = self.split_bytes_in_flight.saturating_add(data.len());
@@ -455,7 +567,9 @@ impl RakNetPeer {
             bucket.received += 1;
         }
         if bucket.received == bucket.total {
-            let done = self.splits.remove(&sp.id)?;
+            let Some(done) = self.splits.remove(&sp.id) else {
+                return SplitOutcome::Rejected;
+            };
             let total_len: usize = done
                 .parts
                 .iter()
@@ -466,16 +580,16 @@ impl RakNetPeer {
             for part in done.parts.into_iter().flatten() {
                 full.extend_from_slice(&part);
             }
-            return Some(full);
+            return SplitOutcome::Complete(full);
         }
-        None
+        SplitOutcome::Buffered
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raknet::codec::ID_CONNECTION_REQUEST_ACCEPTED;
+    use crate::raknet::codec::{encode_frame_set, ID_CONNECTION_REQUEST_ACCEPTED};
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -617,5 +731,188 @@ mod tests {
             nack_replies.is_empty(),
             "ID_NACK for ConnectionRequestAccepted sequence number must return 0 replays"
         );
+    }
+
+    #[test]
+    fn ordered_overflow_does_not_ack_and_closes_peer() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002);
+        let mut peer = RakNetPeer::new(addr, 1200);
+        let nic = encode_frame_set(&FrameSet {
+            sequence_number: 0,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(0),
+                sequenced_index: None,
+                ordered_index: Some(0),
+                order_channel: 0,
+                split: None,
+                payload: vec![ID_NEW_INCOMING_CONNECTION],
+            }],
+        });
+        let (_r, conn) = peer.on_datagram(&nic);
+        let _conn = conn.expect("established");
+
+        // Skip ordered_index=1 so indices 2..=513 fill MAX_ORDERED_BUF (512).
+        for i in 0..MAX_ORDERED_BUF as u32 {
+            let fs = encode_frame_set(&FrameSet {
+                sequence_number: 1 + i,
+                frames: vec![Frame {
+                    reliability: Reliability::ReliableOrdered,
+                    reliable_index: Some(1 + i),
+                    sequenced_index: None,
+                    ordered_index: Some(2 + i),
+                    order_channel: 0,
+                    split: None,
+                    payload: vec![0xFE, 1],
+                }],
+            });
+            let (replies, _) = peer.on_datagram(&fs);
+            assert!(
+                replies.iter().any(|r| r.first() == Some(&ID_ACK)),
+                "buffered datagram {i} should be ACKed"
+            );
+            assert!(!peer.closed);
+        }
+
+        // One more out-of-order frame overflows MAX_ORDERED_BUF -> MUST NOT ACK and MUST close peer!
+        let overflow_seq = 1 + MAX_ORDERED_BUF as u32;
+        let overflow = encode_frame_set(&FrameSet {
+            sequence_number: overflow_seq,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(overflow_seq),
+                sequenced_index: None,
+                ordered_index: Some(2 + MAX_ORDERED_BUF as u32),
+                order_channel: 0,
+                split: None,
+                payload: vec![0xFE, 2],
+            }],
+        });
+        let (replies, _) = peer.on_datagram(&overflow);
+        assert!(
+            !replies.iter().any(|r| r.first() == Some(&ID_ACK)),
+            "dropped overflow datagram must NOT be ACKed"
+        );
+        assert!(peer.closed, "overflow must close peer instead of zombifying");
+    }
+
+    #[test]
+    fn nack_exhaustion_and_session_disconnect_close_peer() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40003);
+        let mut peer = RakNetPeer::new(addr, 1200);
+        let nic = encode_frame_set(&FrameSet {
+            sequence_number: 0,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(0),
+                sequenced_index: None,
+                ordered_index: Some(0),
+                order_channel: 0,
+                split: None,
+                payload: vec![ID_NEW_INCOMING_CONNECTION],
+            }],
+        });
+        let (_r, conn) = peer.on_datagram(&nic);
+        let conn = conn.expect("established");
+
+        // Enqueue one reliable outbound batch and flush into sent_history.
+        conn.tx.send(vec![0xFE, 0x11, 0x22]).unwrap();
+        let out = peer.poll_tick();
+        let sent_seq = decode_frame_set(&out[0]).unwrap().sequence_number;
+        assert!(peer.sent_history.contains_key(&sent_seq));
+
+        // Repeated NACKs consume retry budget and close the peer on exhaustion (P1-9).
+        let nack = encode_ack_or_nack(ID_NACK, vec![sent_seq]);
+        for _ in 0..MAX_RETRANSMIT_RETRIES {
+            let (replays, _) = peer.on_datagram(&nack);
+            assert_eq!(replays.len(), 1);
+            assert!(!peer.closed);
+        }
+        let (after, _) = peer.on_datagram(&nack);
+        assert!(after.is_empty());
+        assert!(peer.closed, "NACK retry exhaustion must close peer");
+
+        // Separate peer: dropping BedrockTransportConn closes peer on next poll_tick (P1-10).
+        let mut peer2 = RakNetPeer::new(addr, 1200);
+        let (_r, conn2) = peer2.on_datagram(&nic);
+        drop(conn2.expect("established"));
+        let _ = peer2.poll_tick();
+        assert!(peer2.closed, "outbound channel disconnect must close peer");
+    }
+
+    #[test]
+    fn reliable_index_wraps_across_24bit_boundary_and_oversize_frame_errors() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40004);
+        let mut peer = RakNetPeer::new(addr, 1200);
+        let nic = encode_frame_set(&FrameSet {
+            sequence_number: 0,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(0),
+                sequenced_index: None,
+                ordered_index: Some(0),
+                order_channel: 0,
+                split: None,
+                payload: vec![ID_NEW_INCOMING_CONNECTION],
+            }],
+        });
+        let (_r, conn) = peer.on_datagram(&nic);
+        let mut conn = conn.expect("established");
+
+        // Position reliable window right before the 24-bit wrap boundary (0xFF_FFFE).
+        peer.reliable_window_base = 0x00FF_FFFE;
+        peer.seen_reliable.clear();
+        peer.next_ordered_recv = 1;
+
+        for (step, rel_idx) in [0x00FF_FFFEu32, 0x00FF_FFFF, 0, 1].into_iter().enumerate() {
+            let fs = encode_frame_set(&FrameSet {
+                sequence_number: 10 + step as u32,
+                frames: vec![Frame {
+                    reliability: Reliability::ReliableOrdered,
+                    reliable_index: Some(rel_idx),
+                    sequenced_index: None,
+                    ordered_index: Some(1 + step as u32),
+                    order_channel: 0,
+                    split: None,
+                    payload: vec![0xFE, step as u8],
+                }],
+            });
+            peer.on_datagram(&fs);
+            assert_eq!(conn.rx.try_recv().unwrap(), vec![0xFE, step as u8]);
+        }
+        // Advance across RELIABLE_WINDOW_SIZE so base wraps cleanly from 0x00FF_FFFE past 0 -> 2048.
+        let far_rel = RELIABLE_WINDOW_SIZE;
+        let far_fs = encode_frame_set(&FrameSet {
+            sequence_number: 20,
+            frames: vec![Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(far_rel),
+                sequenced_index: None,
+                ordered_index: Some(5),
+                order_channel: 0,
+                split: None,
+                payload: vec![0xFE, 0x99],
+            }],
+        });
+        peer.on_datagram(&far_fs);
+        assert_eq!(conn.rx.try_recv().unwrap(), vec![0xFE, 0x99]);
+        assert_eq!(peer.reliable_window_base, RELIABLE_WINDOW_SIZE / 2);
+        assert!(!peer.seen_reliable.contains(&0x00FF_FFFE));
+        assert!(peer.seen_reliable.contains(&far_rel));
+
+        // Oversize frame (> 8191 bytes) must be rejected by try_encode_frame_set (P2-10).
+        let oversize = try_encode_frame_set(&FrameSet {
+            sequence_number: 1,
+            frames: vec![Frame {
+                reliability: Reliability::Unreliable,
+                reliable_index: None,
+                sequenced_index: None,
+                ordered_index: None,
+                order_channel: 0,
+                split: None,
+                payload: vec![0u8; MAX_FRAME_PAYLOAD_BYTES + 1],
+            }],
+        });
+        assert!(oversize.is_err());
     }
 }

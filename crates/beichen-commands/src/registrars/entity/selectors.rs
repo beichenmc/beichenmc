@@ -1292,7 +1292,7 @@ impl Pred {
             Pred::RotX(b) => rotation_matches(*b, t.rotation().1),
             Pred::RotY(b) => rotation_matches(*b, t.rotation().0),
             Pred::Predicate { id, inverted } => {
-                let Some(condition) = server.core().predicates.get(id) else { return Ok(false) };
+                let Some(condition) = server.core().predicates.resolve(id) else { return Ok(false) };
                 let matches = predicate_matches(server, t, condition);
                 matches != *inverted
             }

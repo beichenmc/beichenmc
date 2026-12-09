@@ -296,17 +296,71 @@ impl wit::recipes::Host for ServerCtx {
 
     /// R-NEW-WasmSuiteMisc: `Bukkit.removeRecipe` on a vanilla key
     /// (`DeathLocatorScen`) — the guest has no other way to hide a
-    /// vanilla recipe.
+    /// vanilla recipe. Captures display ids before hiding so connected clients
+    /// immediately receive `RecipeBookRemove` (`P2-16`).
     fn disable_vanilla(&mut self, id: String) -> R<bool> {
+        let display_ids: Vec<i32> = beichen_menu::recipebook::displays_for_vanilla_unfiltered(&id)
+            .into_iter()
+            .map(|d| d.display.id)
+            .collect();
         hide_vanilla_owned(&self.plugin, &id);
+        if !display_ids.is_empty()
+            && let Ok(api) = self.api()
+        {
+            use beichen_player::conn::ConnExt;
+            use mc_protocol::packets::play_clientbound_ui as cbui;
+            let pkt = cbui::RecipeBookRemove {
+                recipes: display_ids,
+            };
+            for p in api.server.players().players.values() {
+                if api
+                    .server
+                    .players()
+                    .advancements
+                    .recipes_of(p.identity.uuid)
+                    .is_some_and(|set| set.contains(&id))
+                {
+                    p.conn.send(cbui::RecipeBookRemove::ID, &pkt);
+                }
+            }
+        }
         Ok(beichen_menu::recipes::is_vanilla_disabled(&id))
     }
 
     /// R-NEW-WasmSuiteMisc: `Bukkit.addRecipe(original)` restoring a vanilla
-    /// key (`DeathLocatorScen`).
+    /// key (`DeathLocatorScen`). Re-publishes `RecipeBookAdd` to online clients
+    /// that already unlocked `id` (`P2-16`).
     fn enable_vanilla(&mut self, id: String) -> R<bool> {
         let was = beichen_menu::recipes::is_vanilla_disabled(&id);
-        release_vanilla_owned(&self.plugin, &id);
+        let restored = release_vanilla_owned(&self.plugin, &id);
+        if restored
+            && let Ok(api) = self.api()
+        {
+            use beichen_player::conn::ConnExt;
+            use mc_protocol::packets::play_clientbound_ui as cbui;
+            let entries: Vec<cbui::RecipeBookAddEntry> =
+                beichen_menu::recipebook::displays_for_recipe(&id)
+                    .into_iter()
+                    .map(|info| cbui::RecipeBookAddEntry::new(info.display, false, false))
+                    .collect();
+            if !entries.is_empty() {
+                let pkt = cbui::RecipeBookAdd {
+                    entries,
+                    replace: false,
+                };
+                for p in api.server.players().players.values() {
+                    if api
+                        .server
+                        .players()
+                        .advancements
+                        .recipes_of(p.identity.uuid)
+                        .is_some_and(|set| set.contains(&id))
+                    {
+                        p.conn.send(cbui::RecipeBookAdd::ID, &pkt);
+                    }
+                }
+            }
+        }
         Ok(was)
     }
 }

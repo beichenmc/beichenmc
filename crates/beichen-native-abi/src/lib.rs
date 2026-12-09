@@ -39,6 +39,9 @@ pub const HOST_OP_BROADCAST_RAW_PACKET_BIN: u32 = 3;
 pub const HOST_OP_GET_BLOCK_STATE_ID_BIN: u32 = 4;
 /// `[world_len: u16 LE][world_utf8...][x: i32 LE][y: i32 LE][z: i32 LE][state_id: u32 LE][flags: u8]` → `[ok: u8]`.
 pub const HOST_OP_SET_BLOCK_STATE_ID_BIN: u32 = 5;
+/// Non-loading block-state ID read (never triggers synchronous chunk load/generation):
+/// `[world_len: u16 LE][world_utf8...][x: i32 LE][y: i32 LE][z: i32 LE]` → `[state_id: u32 LE]` (`u32::MAX` if unloaded).
+pub const HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN: u32 = 6;
 
 /// Return status codes across the C-ABI.
 pub const STATUS_OK: i32 = 0;
@@ -234,6 +237,28 @@ impl HostHandle {
         buf.extend_from_slice(&y.to_le_bytes());
         buf.extend_from_slice(&z.to_le_bytes());
         let out = unsafe { self.call_raw(HOST_OP_GET_BLOCK_STATE_ID_BIN, &buf) }.ok()?;
+        if out.len() < 4 {
+            return None;
+        }
+        let id = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+        (id != u32::MAX).then_some(id)
+    }
+
+    /// Fast-path non-loading block-state ID read (`None` if world unknown or chunk not currently loaded).
+    /// Never triggers synchronous chunk generation/loading on the tick thread.
+    ///
+    /// # Safety
+    /// Must only be called synchronously while this handle is active on the tick thread.
+    pub unsafe fn get_block_state_id_if_loaded(&self, world: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let w = world.as_bytes();
+        let wlen = u16::try_from(w.len()).ok()?;
+        let mut buf = Vec::with_capacity(2 + w.len() + 12);
+        buf.extend_from_slice(&wlen.to_le_bytes());
+        buf.extend_from_slice(w);
+        buf.extend_from_slice(&x.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+        buf.extend_from_slice(&z.to_le_bytes());
+        let out = unsafe { self.call_raw(HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN, &buf) }.ok()?;
         if out.len() < 4 {
             return None;
         }

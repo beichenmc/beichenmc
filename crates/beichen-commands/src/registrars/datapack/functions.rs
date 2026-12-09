@@ -249,12 +249,47 @@ pub fn run_function_ids(server: &mut dyn CommandHost, ids: &[Identifier], args: 
     });
 }
 
+thread_local! {
+    static ACTIVE_DISPATCHER: std::cell::Cell<*const Dispatcher> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Bind `d` as the active dispatcher for the dynamic extent of `f` so nested
+/// function invocations (e.g. advancement reward functions or enchantment
+/// `run_function` effects triggered during a command) reuse `d` while
+/// `server.commands` is moved out.
+pub fn with_active_dispatcher<R>(d: &Dispatcher, f: impl FnOnce() -> R) -> R {
+    struct Guard(*const Dispatcher);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_DISPATCHER.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ACTIVE_DISPATCHER.with(|c| c.replace(d as *const Dispatcher));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// Run `f` with `self.commands` moved out (the `Server::run_command`
 /// pattern: a handler cannot re-enter the tree `Server` still holds).
 fn with_dispatcher<R>(server: &mut dyn CommandHost, f: impl FnOnce(&Dispatcher, &mut dyn CommandHost) -> R) -> R {
+    if server.commands_mut().is_empty() {
+        let active = ACTIVE_DISPATCHER.with(|c| c.get());
+        if !active.is_null() {
+            // SAFETY: `active` points to a live `Dispatcher` on the enclosing
+            // `with_active_dispatcher` stack frame; its Drop guard pops it before
+            // the dispatcher is moved or dropped.
+            let d: &Dispatcher = unsafe { &*active };
+            return f(d, server);
+        }
+    }
     let cmds = std::mem::replace(server.commands_mut(), Dispatcher::default());
-    let r = f(&cmds, server);
-    *server.commands_mut() = cmds;
+    let r = with_active_dispatcher(&cmds, || f(&cmds, server));
+    if server.commands_mut().is_empty() {
+        *server.commands_mut() = cmds;
+    } else {
+        server.commands_mut().set_parse_registries_arc(cmds.parse_registries());
+    }
     r
 }
 
@@ -264,8 +299,54 @@ fn with_dispatcher<R>(server: &mut dyn CommandHost, f: impl FnOnce(&Dispatcher, 
 /// atomically onto `ServerCore`.
 pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
     let server = server.as_command_host_mut();
-    let packs = crate::functions::function_packs(server);
-    let stack = mc_data::pack::PackStack::open_lenient(&packs);
+    let world_dir = server.core().config.world_dir.clone();
+    let profile_packs = server.core().profile.world.datapacks.clone();
+    let selection = crate::datapack_cmds::DatapackSelection::load(&world_dir);
+    let (strict_profile, lenient_world) =
+        crate::datapack_cmds::resolve_split(&world_dir, &profile_packs, &selection);
+    let has_profile_packs = !strict_profile.is_empty();
+    let stack = match mc_data::pack::PackStack::open_layered(&strict_profile, &lenient_world) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("reload: profile datapack error ({e}); falling back to lenient open");
+            let mut all = strict_profile;
+            all.extend(lenient_world);
+            mc_data::pack::PackStack::open_lenient(&all)
+        }
+    };
+
+    // P2-01 + P2-18: build & install active `Enchantments` and `enchantment_provider/`
+    // overlays FIRST so loot tables parsed in this same reload resolve pack enchantments.
+    let extra = crate::enchantment_packs::collect_enchantments_from_stack(&stack);
+    let pack_ench_data: rustc_hash::FxHashMap<String, mc_nbt::Tag> =
+        extra.iter().cloned().collect();
+    let (enchantments, failed) = mc_rules::enchant::Enchantments::build(extra);
+    for e in failed {
+        tracing::error!("Failed to load enchantment {e}");
+    }
+    let enchantments = std::sync::Arc::new(enchantments);
+    let ids = std::sync::Arc::new(enchantments.ids().to_vec());
+    let pack_ench_arc = if pack_ench_data.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(pack_ench_data))
+    };
+    mc_rules::enchant::install_active_registry(if pack_ench_arc.is_some() {
+        Some(enchantments.clone())
+    } else {
+        None
+    });
+    mc_loot::enchant_provider::install_overlay_from_stack(&stack);
+
+    // P1-01: rebuild non-biome datapack tags BEFORE recipe/loot parsing so block/item/
+    // enchantment tag checks during recipe & loot parsing see the reloaded tags.
+    let tag_overlay = mc_data::tags::TagOverlay::load_from_stack(&stack, Some(enchantments.ids()))
+        .map(std::sync::Arc::new);
+    mc_data::tags::install_overlay(tag_overlay.clone());
+    server.services().shared_net.set_tag_overlay(tag_overlay);
+
+    // P1-09: rebuild datapack recipes (crafting, smithing, cooking, stonecutting, recipe book).
+    beichen_menu::recipes::load_datapack_recipes_from_stack(&stack);
 
     let predicates = crate::predicate_library::PredicateLibrary::load_from_stack(&stack);
     let item_modifiers = crate::item_modifier_library::ItemModifierLibrary::load_from_stack(&stack);
@@ -288,13 +369,42 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
                 _ => None,
             })
             .collect();
-    let extra = crate::enchantment_packs::collect_enchantments_from_stack(&stack);
-    let (enchantments, failed) = mc_rules::enchant::Enchantments::build(extra);
-    for e in failed {
-        tracing::error!("Failed to load enchantment {e}");
+
+    // P1-08: rebuild datapack advancement tree and remap loaded players by advancement id.
+    let adv_tree = beichen_state::advancements::load_tree_from_stack(&stack);
+    server.players_mut().advancements.reload_tree(adv_tree);
+
+    // P1-02: rebuild worldgen overlay (`RegistrySet` + `WorldgenData`) and republish
+    // to `NetShared` + every loaded `Level` when worldgen packs are enabled/changed/disabled.
+    let want_worldgen_overlay =
+        has_profile_packs || mc_data::registry_set::RegistrySet::stack_has_worldgen(&stack);
+    if want_worldgen_overlay {
+        match beichen_world::chunkgen::load_datapacks_from_stack(&stack) {
+            Ok(Some(rt)) => {
+                server.services().shared_net.set_worldgen(rt.set.clone());
+                let set_ref = rt.set.as_ref();
+                for level in &mut server.worlds_mut().levels {
+                    level.reload_worldgen(Some(rt.data.clone()), Some(set_ref));
+                }
+            }
+            Ok(None) => {
+                mc_world::clear_biome_names();
+                server.services().shared_net.clear_worldgen();
+                for level in &mut server.worlds_mut().levels {
+                    level.reload_worldgen(None, None);
+                }
+            }
+            Err(e) => {
+                tracing::error!("reload: failed to rebuild worldgen datapack overlay: {e}");
+            }
+        }
+    } else if server.services().shared_net.worldgen().is_some() {
+        mc_world::clear_biome_names();
+        server.services().shared_net.clear_worldgen();
+        for level in &mut server.worlds_mut().levels {
+            level.reload_worldgen(None, None);
+        }
     }
-    let enchantments = std::sync::Arc::new(enchantments);
-    let ids = std::sync::Arc::new(enchantments.ids().to_vec());
 
     // Atomic swap onto `ServerCore` once all pack registries have built.
     let loot_overrides = loot_tables.override_count();
@@ -303,7 +413,10 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
     server.core_mut().loot_tables = loot_tables;
     server.core_mut().dialogs = dialogs;
     server.core_mut().enchantments = enchantments;
-    server.services().shared_net.set_enchantment_ids(ids);
+    server
+        .services()
+        .shared_net
+        .set_enchantment_sync(ids, pack_ench_arc);
     tracing::info!(
         "reload: {} pack(s), {} function(s), {} tag(s), {} loot_table override(s)",
         stack.packs().len(),
@@ -362,20 +475,59 @@ impl Dispatcher {
     ) -> Result<Option<(bool, i32)>, String> {
         // A failed instantiation is the `FunctionInstantiationException` the caller reports.
         let body = f.instantiate(args)?;
-        for (i, line) in f.lines.iter().enumerate() {
-            if chain.stopped.get() {
-                break;
+        // P1-07 (`MacroFunction.substituteAndParse`): parse ALL macro-substituted lines
+        // upfront before executing line 0 so invalid substitutions fail atomically.
+        let mut pre_parsed: Option<Vec<(String, Parsed)>> = None;
+        if f.is_macro() {
+            let mut parsed_lines = Vec::with_capacity(f.lines.len());
+            for (i, line) in f.lines.iter().enumerate() {
+                let text: &str = match line {
+                    FnLine::Plain(s) => s.as_str(),
+                    FnLine::Macro { .. } => body[i].as_str(),
+                };
+                match self.parse(text).filter(|p| p.ok) {
+                    Some(p) => parsed_lines.push((text.to_string(), p)),
+                    None => {
+                        return Err(format!(
+                            "Failed to parse command on line {}: {}",
+                            i + 1,
+                            self.parse_error(text)
+                        ));
+                    }
+                }
             }
-            let text: &str = match line {
-                FnLine::Plain(s) => s.as_str(),
-                FnLine::Macro { .. } => body[i].as_str(),
-            };
-            // `ExecuteCommand.execute` charges each command before it runs.
-            if !chain.charge() {
-                break;
+            pre_parsed = Some(parsed_lines);
+        }
+        if let Some(mut parsed_lines) = pre_parsed {
+            for (text, parsed) in &mut parsed_lines {
+                if chain.stopped.get() {
+                    break;
+                }
+                if !chain.charge() {
+                    break;
+                }
+                let player = src.entity.filter(|e| server.players().players.contains_key(e));
+                let (_result, ret) = self.run_parsed(server, player, src, text, parsed, out);
+                if let Some(ret) = ret {
+                    return Ok(Some(ret));
+                }
             }
-            if let Some(ret) = self.run_line(server, src, text, out).ret {
-                return Ok(Some(ret));
+        } else {
+            for line in &f.lines {
+                if chain.stopped.get() {
+                    break;
+                }
+                let text: &str = match line {
+                    FnLine::Plain(s) => s.as_str(),
+                    FnLine::Macro { .. } => continue,
+                };
+                // `ExecuteCommand.execute` charges each command before it runs.
+                if !chain.charge() {
+                    break;
+                }
+                if let Some(ret) = self.run_line(server, src, text, out).ret {
+                    return Ok(Some(ret));
+                }
             }
         }
         // Falling off the end reports nothing: a body has no `FallthroughTask` of its own (only
@@ -447,7 +599,9 @@ impl Dispatcher {
         let reached = crate::RETURN_REACHED.with(|r| r.replace(outer_reached));
         let mut result = ctx.result;
         let mut ret = ctx.ret;
-        out.append(&mut ctx.output);
+        if !src.silent {
+            out.append(&mut ctx.output);
+        }
         let failed = r.is_err();
         if let Err(e) = r {
             result = Some((false, 0));
@@ -614,7 +768,7 @@ fn sender_of(ctx: &CommandCtx) -> FnSource {
         rotation: ctx.source_rotation(),
         level: ctx.source_level(),
         op: ctx.op_level.min(GAMEMASTERS),
-        silent: ctx.silent,
+        silent: true,
         anchor: ctx.parsed.exec.as_ref().and_then(|e| e.anchor.clone()),
     }
 }
@@ -887,7 +1041,7 @@ fn register_schedule(d: &mut Dispatcher) {
     let clear = d.child(root, NodeKind::Literal("clear".into()), GAMEMASTERS);
     let target = d.child(
         clear,
-        NodeKind::Argument { name: "function".into(), arg: ArgumentKind::ResourceLocation },
+        NodeKind::Argument { name: "function".into(), arg: ArgumentKind::Word },
         GAMEMASTERS,
     );
     // `ScheduleCommand.SUGGEST_SCHEDULE` (`ScheduleCommand`): the queued event ids.
@@ -896,13 +1050,17 @@ fn register_schedule(d: &mut Dispatcher) {
     d.on(target, GAMEMASTERS, schedule_remove);
 }
 
-/// `ScheduleCommand.remove` (ScheduleCommand): the queue drops every event keyed by the function id,
-/// and `commands.schedule.cleared.failure` is the error when none was queued. Otherwise
-/// `commands.schedule.cleared.success` (count, id) goes out with `sendSuccess(…, true)` and the command returns the
-/// count removed.
+/// `ScheduleCommand.remove` (ScheduleCommand): the queue drops every event keyed by the function id
+/// (or `#tag` id for scheduled function tags), and `commands.schedule.cleared.failure` is the error
+/// when none was queued. Otherwise `commands.schedule.cleared.success` (count, id) goes out with
+/// `sendSuccess(…, true)` and the command returns the count removed.
 fn schedule_remove(ctx: &mut CommandCtx) -> Result<(), String> {
     let raw = ctx.parsed.args.first().cloned().unwrap_or_default();
-    let id = crate::attribute_cmds::normalize_id(&raw)?;
+    let id = if let Some(tag_raw) = raw.strip_prefix('#') {
+        format!("#{}", crate::attribute_cmds::normalize_id(tag_raw)?)
+    } else {
+        crate::attribute_cmds::normalize_id(&raw)?
+    };
     let count = ctx.server.core_mut().scheduled_events.remove(&id);
     if count == 0 {
         return Err(lang_msg("commands.schedule.cleared.failure", &[&id]));

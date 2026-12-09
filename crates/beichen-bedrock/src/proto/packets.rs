@@ -1297,13 +1297,8 @@ pub fn decode_player_auth_input(body: &[u8]) -> IoResult<PlayerAuthInputData> {
         let count = r.read_var_i32()?.clamp(0, 64) as usize;
         for _ in 0..count {
             let action_type = r.read_var_i32()?;
-            // StartBreak(0), AbortBreak(1), ContinueBreak(18), PredictDestroyBlock(36), CrackBreak(18) carry pos+face
-            let has_pos = matches!(action_type, 0 | 1 | 18 | 26 | 36);
-            let (pos, face) = if has_pos {
-                (Some(r.read_s_block_pos()?), r.read_var_i32()?)
-            } else {
-                (None, 0)
-            };
+            let pos = Some(r.read_s_block_pos()?);
+            let face = r.read_var_i32()?;
             block_actions.push(PlayerBlockAction {
                 action_type,
                 pos,
@@ -1473,24 +1468,35 @@ pub fn decode_inventory_transaction(body: &[u8]) -> IoResult<BedrockInventoryTx>
         }
     }
     let tx_type = r.read_var_u32()?;
-    let action_count = r.read_var_u32()?;
-    for _ in 0..action_count.min(128) {
-        let src_type = r.read_var_u32()?;
-        match src_type {
+    let action_count = r.read_var_u32()?.min(128) as usize;
+    let mut actions = Vec::with_capacity(action_count);
+    for _ in 0..action_count {
+        let source_type = r.read_var_u32()?;
+        let mut window_id = 0i32;
+        let mut source_flags = 0u32;
+        match source_type {
             0 => {
-                let _window = r.read_var_i32()?;
+                window_id = r.read_var_i32()?;
             }
             2 => {
-                let _flags = r.read_var_u32()?;
+                source_flags = r.read_var_u32()?;
             }
             3 | 99999 => {
-                let _window = r.read_var_i32()?;
+                window_id = r.read_var_i32()?;
             }
             _ => {}
         }
-        let _slot = r.read_var_u32()?;
-        let _old = BedrockItemStack::decode(&mut r)?;
-        let _new = BedrockItemStack::decode(&mut r)?;
+        let inventory_slot = r.read_var_u32()?;
+        let old_item = BedrockItemStack::decode(&mut r)?;
+        let new_item = BedrockItemStack::decode(&mut r)?;
+        actions.push(BedrockInventoryAction {
+            source_type,
+            window_id,
+            source_flags,
+            inventory_slot,
+            old_item,
+            new_item,
+        });
     }
 
     match tx_type {
@@ -1532,6 +1538,10 @@ pub fn decode_inventory_transaction(body: &[u8]) -> IoResult<BedrockInventoryTx>
                 hotbar_slot,
             })
         }
+        0 if !actions.is_empty() => Ok(BedrockInventoryTx::NormalActions {
+            legacy_request_id: legacy_req_id,
+            actions,
+        }),
         _ => Ok(BedrockInventoryTx::Normal),
     }
 }
@@ -1635,4 +1645,81 @@ pub fn decode_client_movement_prediction_sync(
         entity_unique_id: r.read_var_i64()?,
         flying: r.read_bool()?,
     })
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_player_auth_input_reads_pos_and_face_for_stop_and_continue_break() {
+        let mut w = BedrockWriter::default();
+        w.write_f32_le(0.0); // pitch
+        w.write_f32_le(0.0); // yaw
+        w.write_vec3f(Vec3f::new(1.0, 64.0, 2.0));
+        w.write_vec2f(Vec2f::default());
+        w.write_f32_le(0.0); // head_yaw
+        w.write_var_u64(input_flags::PERFORM_BLOCK_ACTIONS);
+        w.write_var_u32(1); // input_mode
+        w.write_var_u32(0); // play_mode
+        w.write_var_u32(0); // interaction_model
+        w.write_vec2f(Vec2f::default()); // interact_rot
+        w.write_var_u64(10); // tick
+        w.write_vec3f(Vec3f::ZERO);
+        // 2 block actions: StopBreak(2) and ContinueDestroyBlock(27)
+        w.write_var_i32(2);
+        w.write_var_i32(BedrockPlayerActionType::StopBreak as i32);
+        w.write_s_block_pos(BedrockBlockPos::new(10, 65, -3));
+        w.write_var_i32(1);
+        w.write_var_i32(BedrockPlayerActionType::ContinueDestroyBlock as i32);
+        w.write_s_block_pos(BedrockBlockPos::new(11, 66, -4));
+        w.write_var_i32(4);
+
+        let parsed = decode_player_auth_input(&w.into_bytes()).expect("decode legacy auth input");
+        assert_eq!(parsed.block_actions.len(), 2);
+        assert_eq!(parsed.block_actions[0].action_type, BedrockPlayerActionType::StopBreak as i32);
+        assert_eq!(parsed.block_actions[0].pos, Some(BedrockBlockPos::new(10, 65, -3)));
+        assert_eq!(parsed.block_actions[0].face, 1);
+        assert_eq!(
+            parsed.block_actions[1].action_type,
+            BedrockPlayerActionType::ContinueDestroyBlock as i32
+        );
+        assert_eq!(parsed.block_actions[1].pos, Some(BedrockBlockPos::new(11, 66, -4)));
+        assert_eq!(parsed.block_actions[1].face, 4);
+    }
+
+    #[test]
+    fn legacy_inventory_transaction_collects_normal_actions() {
+        let mut w = BedrockWriter::default();
+        w.write_var_i32(77); // legacy_req_id != 0
+        w.write_var_u32(0); // changed slots count
+        w.write_var_u32(0); // tx_type = Normal
+        w.write_var_u32(1); // action_count = 1
+        w.write_var_u32(2); // source_type = World (Q-drop)
+        w.write_var_u32(0); // source_flags
+        w.write_var_u32(0); // slot
+        BedrockItemStack::air().encode(&mut w);
+        BedrockItemStack {
+            network_id: 1,
+            count: 3,
+            metadata: 0,
+            block_runtime_id: 0,
+            extra_data: Vec::new(),
+        }
+        .encode(&mut w);
+
+        match decode_inventory_transaction(&w.into_bytes()).expect("decode legacy tx") {
+            BedrockInventoryTx::NormalActions {
+                legacy_request_id,
+                actions,
+            } => {
+                assert_eq!(legacy_request_id, 77);
+                assert_eq!(actions.len(), 1);
+                assert_eq!(actions[0].source_type, 2);
+                assert_eq!(actions[0].new_item.network_id, 1);
+                assert_eq!(actions[0].new_item.count, 3);
+            }
+            other => panic!("expected NormalActions, got {other:?}"),
+        }
+    }
 }

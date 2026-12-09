@@ -26,6 +26,20 @@ impl PredicateLibrary {
         self.conditions.get(id)
     }
 
+    /// Resolve a predicate id against pack overrides first, respecting
+    /// `filter.block` masks, and falling back to the embedded vanilla predicate
+    /// table when unmasked (`execute if predicate`, selector `predicate=`).
+    pub fn resolve(&self, id: &Identifier) -> Option<&LootCondition> {
+        if let Some(cond) = self.conditions.get(id) {
+            return Some(cond);
+        }
+        let full = id.to_string();
+        if self.masked_vanilla.contains(&full) {
+            return None;
+        }
+        mc_loot::vanilla_predicate(&full)
+    }
+
     /// Whether a vanilla predicate id was explicitly masked out by a pack's
     /// `pack.mcmeta` `filter.block`.
     pub fn is_vanilla_masked(&self, id: &str) -> bool {

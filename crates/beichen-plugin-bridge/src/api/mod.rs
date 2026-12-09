@@ -28,6 +28,7 @@ pub mod player;
 pub mod perms;
 pub mod recipes;
 pub mod region_jobs;
+pub mod runtime_tuning;
 pub mod scoreboard;
 pub mod server;
 pub mod spectator;

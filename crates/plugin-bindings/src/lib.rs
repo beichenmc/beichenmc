@@ -113,6 +113,20 @@ pub mod bindings {
 
         pub use beichenmc::item_meta::item_meta::get_item_name;
     }
+
+    /// Optional host import (`beichenmc:runtime-tuning@0.1.0`) for runtime
+    /// view-distance / mob-cap tuning, container RAM limits, and pregen coverage.
+    pub mod runtime_tuning {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-runtime-tuning",
+        });
+
+        pub use beichenmc::runtime_tuning::runtime_tuning::{
+            PregenCoverage, get_pregen_coverage, max_mob_cap, max_view_distance, memory_limit_mb,
+            mob_cap, set_mob_cap, set_view_distance, view_distance,
+        };
+    }
 }
 
 pub use bindings::block_physics::BlockPhysicsGuest;

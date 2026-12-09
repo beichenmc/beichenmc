@@ -1659,7 +1659,7 @@ pub(crate) fn component_value(name: &str, tag: &mc_nbt::Tag) -> Option<DataCompo
             let c = tag.as_compound()?;
             let mut list = Vec::with_capacity(c.len());
             for (k, lvl) in c.iter() {
-                let id = i32::from(mc_data::synced::entry_id("minecraft:enchantment", &ns(k))?);
+                let id = mc_rules::enchant::active_registry().id_of(&ns(k))?;
                 list.push((id, lvl.as_f64()? as i32));
             }
             DataComponent::Enchantments(list)

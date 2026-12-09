@@ -49,10 +49,16 @@ const MAX_CHAIN_LEN: usize = 8;
 const JWT_CLOCK_SKEW_SECS: i64 = 300;
 /// Default JWKS cache TTL.
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Maximum stale age before cached/disk-bootstrapped JWKS keys expire and fail closed.
+const JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Minimum cooldown between forced JWKS refreshes triggered by an unknown `kid`.
 const JWKS_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// HTTP timeout for fetching Mojang OIDC JWKS.
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on decoded Bedrock skin geometry JSON size (256 KiB).
+pub const MAX_SKIN_GEOMETRY_BYTES: usize = 256 * 1024;
+/// Hard cap on decoded Bedrock skin animation payload size (64 KiB).
+pub const MAX_SKIN_ANIMATION_BYTES: usize = 64 * 1024;
 
 /// Decoded Bedrock player skin payload extracted from `clientData` JWT.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,10 +393,9 @@ impl JwksKeySet {
 
     pub fn find_by_kid(&self, kid: &str) -> Option<&JwkEntry> {
         if kid.is_empty() {
-            self.keys.first()
-        } else {
-            self.keys.iter().find(|k| k.kid == kid)
+            return None;
         }
+        self.keys.iter().find(|k| k.kid == kid)
     }
 }
 
@@ -398,6 +403,8 @@ impl JwksKeySet {
 struct JwksCacheState {
     keys: Option<JwksKeySet>,
     fetched_at: Option<Instant>,
+    /// Earliest known freshness timestamp for stale keys (enforces `JWKS_MAX_STALE_AGE`).
+    stale_since: Option<Instant>,
     last_refresh_attempt: Option<Instant>,
 }
 
@@ -433,14 +440,26 @@ impl JwksCache {
     ) -> Self {
         let mut state = JwksCacheState::default();
         if let Some(ref path) = disk_cache_path
+            && let Ok(meta) = std::fs::metadata(path)
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_none_or(|age| age < JWKS_MAX_STALE_AGE)
             && let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(ks) = JwksKeySet::from_json(&raw)
             && !ks.keys.is_empty()
         {
             // Bootstrapped from disk as stale so first online call refreshes when reachable,
-            // while remaining immediately usable if Mojang's JWKS endpoint is down at boot.
+            // while remaining usable during outages up to `JWKS_MAX_STALE_AGE`.
+            let disk_age = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .unwrap_or_default();
             state.keys = Some(ks);
             state.fetched_at = None;
+            state.stale_since = Instant::now().checked_sub(disk_age).or_else(|| Some(Instant::now()));
         }
         Self {
             inner: Arc::new(RwLock::new(state)),
@@ -464,10 +483,12 @@ impl JwksCache {
 
     /// Construct a cache pre-populated with a static JWKS (ideal for offline/unit tests).
     pub fn from_static(keys: JwksKeySet) -> Self {
+        let now = Instant::now();
         Self {
             inner: Arc::new(RwLock::new(JwksCacheState {
                 keys: Some(keys),
-                fetched_at: Some(Instant::now()),
+                fetched_at: Some(now),
+                stale_since: Some(now),
                 last_refresh_attempt: None,
             })),
             jwks_url: String::new(),
@@ -489,6 +510,7 @@ impl JwksCache {
         let mut guard = self.inner.write();
         guard.keys = Some(keys);
         guard.fetched_at = None;
+        guard.stale_since = Some(Instant::now());
     }
 
     /// Return currently cached JWKS if present and fresh.
@@ -504,9 +526,20 @@ impl JwksCache {
         }
     }
 
-    /// Return currently cached JWKS even if stale (last-known-good keys).
+    /// Return currently cached JWKS even if stale (last-known-good keys), provided they have not
+    /// exceeded `JWKS_MAX_STALE_AGE` (static offline caches with empty `jwks_url` never expire).
     pub fn get_cached_stale(&self) -> Option<JwksKeySet> {
-        self.inner.read().keys.clone()
+        let guard = self.inner.read();
+        let ks = guard.keys.as_ref()?;
+        if self.jwks_url.is_empty()
+            || guard
+                .stale_since
+                .is_some_and(|ts| ts.elapsed() < JWKS_MAX_STALE_AGE)
+        {
+            Some(ks.clone())
+        } else {
+            None
+        }
     }
 
     /// Fetch and cache Mojang's OIDC JWKS over HTTPS if missing or expired.
@@ -525,6 +558,9 @@ impl JwksCache {
         {
             let guard = self.inner.read();
             if let Some(ref stale) = guard.keys
+                && guard
+                    .stale_since
+                    .is_some_and(|ts| ts.elapsed() < JWKS_MAX_STALE_AGE)
                 && guard
                     .last_refresh_attempt
                     .is_some_and(|t| t.elapsed() < self.kid_refresh_cooldown)
@@ -571,9 +607,11 @@ impl JwksCache {
                 if let Some(ref path) = self.disk_cache_path {
                     self.persist_to_disk(path, &ks);
                 }
+                let now = Instant::now();
                 let mut guard = self.inner.write();
                 guard.keys = Some(ks.clone());
-                guard.fetched_at = Some(Instant::now());
+                guard.fetched_at = Some(now);
+                guard.stale_since = Some(now);
                 Ok(ks)
             }
             Err(err) => {
@@ -777,10 +815,16 @@ impl ClientDataPayload {
     fn into_skin(self) -> (BedrockSkin, i32, i32, String, String, String) {
         let skin_data = decode_b64_any(&self.skin_data).unwrap_or_default();
         let cape_data = decode_b64_any(&self.cape_data).unwrap_or_default();
-        let skin_geometry_data = decode_b64_utf8_or_raw(&self.skin_geometry_data);
+        let mut skin_geometry_data = decode_b64_utf8_or_raw(&self.skin_geometry_data);
+        if skin_geometry_data.len() > MAX_SKIN_GEOMETRY_BYTES {
+            skin_geometry_data = "{}".to_string();
+        }
         let skin_resource_patch = decode_b64_utf8_or_raw(&self.skin_resource_patch);
         let skin_geometry_version = decode_b64_utf8_or_raw(&self.skin_geometry_version);
-        let skin_animation_data = decode_b64_utf8_or_raw(&self.skin_animation_data);
+        let mut skin_animation_data = decode_b64_utf8_or_raw(&self.skin_animation_data);
+        if skin_animation_data.len() > MAX_SKIN_ANIMATION_BYTES {
+            skin_animation_data.clear();
+        }
 
         let skin = BedrockSkin {
             skin_id: self.skin_id,
@@ -870,9 +914,8 @@ fn decode_jwt_payload(jwt: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn check_timestamps(exp: Option<i64>, nbf: Option<i64>, now_secs: i64) -> Result<()> {
-    if let Some(exp) = exp
-        && now_secs > exp.saturating_add(JWT_CLOCK_SKEW_SECS)
-    {
+    let exp = exp.ok_or_else(|| anyhow!("Bedrock login JWT missing required exp claim"))?;
+    if now_secs > exp.saturating_add(JWT_CLOCK_SKEW_SECS) {
         bail!("Bedrock login JWT has expired");
     }
     if let Some(nbf) = nbf
@@ -1163,19 +1206,28 @@ fn md5_bytes(input: &[u8]) -> [u8; 16] {
 }
 
 /// Sanitize a Bedrock gamertag into a legal Java Edition username (max 16 chars, `[A-Za-z0-9_.]`).
-/// Appends a deterministic hash suffix if stripping non-ASCII chars collapses the name to the prefix alone.
+/// Appends a deterministic hash suffix whenever stripping illegal/non-ASCII characters or truncating
+/// to 16 chars alters the name, preventing username collisions across long or non-ASCII gamertags.
 pub fn make_java_username(bedrock_name: &str, prefix: &str, replace_spaces: &str) -> String {
     let mut s = String::with_capacity(16);
     s.push_str(prefix);
     let prefix_len = s.len();
+    let mut altered = false;
     for ch in bedrock_name.chars() {
         if ch == ' ' {
+            if s.len() + replace_spaces.len() > 16 {
+                altered = true;
+                break;
+            }
             s.push_str(replace_spaces);
         } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            if s.len() >= 16 {
+                altered = true;
+                break;
+            }
             s.push(ch);
-        }
-        if s.len() >= 16 {
-            break;
+        } else {
+            altered = true;
         }
     }
     if s.len() == prefix_len {
@@ -1187,6 +1239,16 @@ pub fn make_java_username(bedrock_name: &str, prefix: &str, replace_spaces: &str
         if s.is_empty() {
             s.push_str("Bedrock_");
         }
+        let max_base = 16usize.saturating_sub(suffix.len());
+        s.truncate(max_base);
+        s.push_str(&suffix);
+    } else if altered {
+        let digest = Sha256::digest(bedrock_name.as_bytes());
+        let suffix = format!("_{:02x}{:02x}", digest[0], digest[1]);
+        let max_base = 16usize.saturating_sub(suffix.len());
+        if s.len() > max_base {
+            s.truncate(max_base);
+        }
         s.push_str(&suffix);
     }
     s.truncate(16);
@@ -1194,6 +1256,24 @@ pub fn make_java_username(bedrock_name: &str, prefix: &str, replace_spaces: &str
         s.push_str("BedrockPlayer");
     }
     s
+}
+
+/// Inspect a Bedrock `Login` packet for a modern OIDC `MultiplayerToken` and return its header
+/// `kid` (empty string if header omits `kid`) so callers can fetch/refresh [`JwksCache`] before
+/// invoking [`parse_login_identity_full`]. Returns `None` when no OIDC token is present.
+pub fn peek_oidc_token_kid(login: &LoginPacketData) -> Option<String> {
+    let outer: OuterLoginJson = serde_json::from_str(&login.chain_json).ok()?;
+    let token = outer.token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let kid = split_jwt(token)
+        .ok()
+        .and_then(|(h_b64, _, _)| decode_b64url(h_b64).ok())
+        .and_then(|hb| serde_json::from_slice::<JwtHeader>(&hb).ok())
+        .map(|h| h.kid)
+        .unwrap_or_default();
+    Some(kid)
 }
 
 /// Parse (and cryptographically verify in `Online`/`Floodgate` modes) a Bedrock `Login` packet
@@ -1800,5 +1880,55 @@ mod security_tests {
 
         srv.abort();
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn enforces_exp_required_exact_kid_skin_caps_and_username_collision_hash() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // P2-4: missing exp must be rejected on trusted tokens.
+        assert!(check_timestamps(None, None, now).is_err());
+        assert!(check_timestamps(None, Some(now - 10), now).is_err());
+        assert!(check_timestamps(Some(now + 600), None, now).is_ok());
+
+        // P3: empty kid must never fall back to the first JWKS key.
+        let (_, jwks, _) =
+            build_oidc_es384_test_login_packet(944, "KidCheck", "2535400000009999");
+        assert!(jwks.find_by_kid("").is_none());
+        assert!(jwks.find_by_kid("   ").is_none());
+        assert!(jwks.find_by_kid("test-es384-1").is_some());
+
+        // P2-5: oversized skin geometry/animation must be capped cleanly.
+        let mut raw_skin = BedrockSkin {
+            skin_id: "HugeSkin".into(),
+            skin_image_width: 64,
+            skin_image_height: 64,
+            skin_data: vec![0xFF; 64 * 64 * 4],
+            skin_geometry_data: "x".repeat(MAX_SKIN_GEOMETRY_BYTES + 1024),
+            skin_animation_data: "y".repeat(MAX_SKIN_ANIMATION_BYTES + 1024),
+            ..BedrockSkin::default()
+        };
+        crate::skin::sanitize_bedrock_skin(&mut raw_skin, Uuid::nil());
+        assert_eq!(raw_skin.skin_geometry_data, "{}");
+        assert!(raw_skin.skin_animation_data.is_empty());
+        raw_skin.skin_geometry_data = r#"{"ok":true}"#.into();
+        raw_skin.skin_animation_data = "short".into();
+        crate::skin::sanitize_bedrock_skin(&mut raw_skin, Uuid::nil());
+        assert_eq!(raw_skin.skin_geometry_data, r#"{"ok":true}"#);
+        assert_eq!(raw_skin.skin_animation_data, "short");
+
+        // P2-6: truncated or stripped gamertags must not collide.
+        let u1 = make_java_username("VeryLongPlayerNameOne", "B_", "_");
+        let u2 = make_java_username("VeryLongPlayerNameTwo", "B_", "_");
+        assert_ne!(u1, u2);
+        assert!(u1.len() <= 16 && u2.len() <= 16);
+        let s1 = make_java_username("Player!Alpha", "B_", "_");
+        let s2 = make_java_username("Player@Alpha", "B_", "_");
+        assert_ne!(s1, s2);
+        assert!(s1.len() <= 16 && s2.len() <= 16);
+        // Unaltered short ASCII gamertag keeps its clean prefix+name without a hash suffix.
+        assert_eq!(make_java_username("ValidPlayer", "B_", "_"), "B_ValidPlayer");
     }
 }

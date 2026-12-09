@@ -40,8 +40,8 @@ chmod +x beichenmc
 On Windows (PowerShell):
 
 ```powershell
-.\beichenmc-v0.3.1-windows-x86_64.exe --extract --accept-eula
-.\beichenmc-v0.3.1-windows-x86_64.exe nogui
+.\beichenmc-v0.3.2-windows-x86_64.exe --extract --accept-eula
+.\beichenmc-v0.3.2-windows-x86_64.exe nogui
 ```
 
 BeichenMC bundles zero Mojang files. The one-time `--extract --accept-eula` step downloads Mojang's official 26.4 server JAR and unpacks game tables locally into `./vanilla-data/` under the [Minecraft EULA](https://aka.ms/MinecraftEULA) (Java 25 is used only for this step; once `./vanilla-data/` exists, you can copy it anywhere and run BeichenMC with zero Java installed).

@@ -33,6 +33,8 @@ pub(crate) struct AddonHostState {
     pub custom_recipes: Vec<String>,
     pub disabled_vanilla_recipes: std::collections::HashSet<String>,
     pub registered_commands: Vec<String>,
+    /// Last per-tick snapshot sent via `OnlinePlayerDeltas` so idle players emit zero updates.
+    pub last_tick_states: std::collections::HashMap<i32, beichen_native_abi::PlayerTickDto>,
 }
 
 /// Active tick-thread call context passed as `host_ctx` inside [`HostHandle`].
@@ -49,7 +51,7 @@ pub(crate) struct LoadedAddon {
     pub state: Box<AddonHostState>,
     pub enabled: bool,
     // Kept last so `destroy()` runs before the dynamic library is unmapped.
-    _lib: Library,
+    _lib: Option<Library>,
 }
 
 // SAFETY: `NativePluginGame` lives exclusively on BeichenMC's single tick thread
@@ -79,7 +81,15 @@ impl LoadedAddon {
             return 0;
         }
         // SAFETY: valid vtable while `self` is alive.
-        unsafe { (self.vtable.listened_events)(self.vtable.addon_ctx) }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (self.vtable.listened_events)(self.vtable.addon_ctx)
+        })) {
+            Ok(mask) => mask,
+            Err(_) => {
+                tracing::error!("native addon `{}` panicked in listened_events", self.name);
+                0
+            }
+        }
     }
 
     pub(crate) fn owns_command(&self, label: &str) -> bool {
@@ -88,7 +98,15 @@ impl LoadedAddon {
         }
         let lower = label.to_ascii_lowercase();
         // SAFETY: valid vtable while `self` is alive.
-        unsafe { (self.vtable.owns_command)(self.vtable.addon_ctx, lower.as_ptr(), lower.len()) }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (self.vtable.owns_command)(self.vtable.addon_ctx, lower.as_ptr(), lower.len())
+        })) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::error!("native addon `{}` panicked in owns_command({lower})", self.name);
+                false
+            }
+        }
     }
 
     pub(crate) fn invoke_command(
@@ -105,7 +123,7 @@ impl LoadedAddon {
         let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
         // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = unsafe {
+        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (self.vtable.on_command)(
                 self.vtable.addon_ctx,
                 host,
@@ -114,6 +132,13 @@ impl LoadedAddon {
                 Some(write_to_vec),
                 (&mut out as *mut Vec<u8>).cast::<c_void>(),
             )
+        })) {
+            Ok(rc) => rc,
+            Err(_) => {
+                tracing::error!("native addon `{}` panicked in on_command; disabling addon", self.name);
+                self.enabled = false;
+                return CommandResponse::default();
+            }
         };
         if rc != STATUS_OK || out.is_empty() {
             return CommandResponse::default();
@@ -133,7 +158,7 @@ impl LoadedAddon {
         let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
         // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = unsafe {
+        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (self.vtable.on_tab_complete)(
                 self.vtable.addon_ctx,
                 host,
@@ -142,6 +167,13 @@ impl LoadedAddon {
                 Some(write_to_vec),
                 (&mut out as *mut Vec<u8>).cast::<c_void>(),
             )
+        })) {
+            Ok(rc) => rc,
+            Err(_) => {
+                tracing::error!("native addon `{}` panicked in on_tab_complete; disabling addon", self.name);
+                self.enabled = false;
+                return None;
+            }
         };
         if rc != STATUS_OK || out.is_empty() {
             return None;
@@ -151,21 +183,20 @@ impl LoadedAddon {
             .and_then(|r| r.suggestions)
     }
 
-    pub(crate) fn invoke_event(
+    pub(crate) fn invoke_event_raw(
         &mut self,
         server: &mut dyn HostOps,
         bit: u64,
-        event: &beichen_native_abi::NativeEvent,
+        payload: &[u8],
     ) -> Option<beichen_native_abi::NativeEventOutcome> {
         if !self.enabled || (self.listened_native_mask() & bit) == 0 {
             return None;
         }
-        let payload = serde_json::to_vec(event).ok()?;
         let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
         let kind = bit.trailing_zeros();
         // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = unsafe {
+        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (self.vtable.on_event)(
                 self.vtable.addon_ctx,
                 host,
@@ -175,6 +206,13 @@ impl LoadedAddon {
                 Some(write_to_vec),
                 (&mut out as *mut Vec<u8>).cast::<c_void>(),
             )
+        })) {
+            Ok(rc) => rc,
+            Err(_) => {
+                tracing::error!("native addon `{}` panicked in on_event(kind={kind}); disabling addon", self.name);
+                self.enabled = false;
+                return None;
+            }
         };
         if rc != STATUS_OK || out.is_empty() {
             return None;
@@ -185,6 +223,13 @@ impl LoadedAddon {
 
 impl Drop for LoadedAddon {
     fn drop(&mut self) {
+        if self.enabled {
+            tracing::warn!(
+                "native addon `{}` dropped while still enabled (on_shutdown was not called first)",
+                self.name
+            );
+            self.enabled = false;
+        }
         for id in std::mem::take(&mut self.state.custom_recipes) {
             beichen_menu::recipes::remove_recipe(&id);
         }
@@ -192,7 +237,13 @@ impl Drop for LoadedAddon {
             beichen_menu::recipes::enable_vanilla(&id);
         }
         // SAFETY: `destroy` frees `addon_ctx` before `_lib` drops.
-        unsafe { (self.vtable.destroy)(self.vtable.addon_ctx) };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (self.vtable.destroy)(self.vtable.addon_ctx)
+        }))
+        .is_err()
+        {
+            tracing::error!("native addon `{}` panicked in destroy()", self.name);
+        }
     }
 }
 
@@ -253,6 +304,7 @@ pub fn install(server: &mut dyn HostOps) {
         return;
     }
 
+    let eula_accepted = is_eula_accepted(&server.core().config.server_root);
     let init_cfg = AddonInitConfig {
         server_root: server.core().config.server_root.display().to_string(),
         plugins_dir: plugins_dir.display().to_string(),
@@ -260,7 +312,7 @@ pub fn install(server: &mut dyn HostOps) {
         world_dir: server.core().config.world_dir.display().to_string(),
         minecraft_version: mc_data::GAME_VERSION.to_string(),
         protocol_version: mc_data::PROTOCOL_VERSION,
-        eula_accepted: true,
+        eula_accepted,
     };
     let init_bytes = serde_json::to_vec(&init_cfg).unwrap_or_default();
 
@@ -330,13 +382,20 @@ fn load_one_addon(
         call: dispatch::host_call_trampoline,
     };
 
-    let rc = unsafe { init_fn(host, init_bytes.as_ptr(), init_bytes.len(), vtable.as_mut_ptr()) };
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        init_fn(host, init_bytes.as_ptr(), init_bytes.len(), vtable.as_mut_ptr())
+    })) {
+        Ok(rc) => rc,
+        Err(_) => anyhow::bail!("beichen_native_addon_init panicked"),
+    };
     if rc != STATUS_OK {
         anyhow::bail!("beichen_native_addon_init returned error status {rc}");
     }
     let vtable = unsafe { vtable.assume_init() };
     if vtable.abi_version != ABI_VERSION {
-        unsafe { (vtable.destroy)(vtable.addon_ctx) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (vtable.destroy)(vtable.addon_ctx)
+        }));
         anyhow::bail!(
             "ABI version mismatch: addon={}, host={ABI_VERSION}",
             vtable.abi_version
@@ -359,17 +418,49 @@ fn load_one_addon(
         vtable,
         state,
         enabled: false,
-        _lib: lib,
+        _lib: Some(lib),
     };
     let enable_rc = {
         let (_guard, host) = addon.host_handle(server);
-        unsafe { (addon.vtable.on_enable)(addon.vtable.addon_ctx, host) }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (addon.vtable.on_enable)(addon.vtable.addon_ctx, host)
+        })) {
+            Ok(rc) => rc,
+            Err(_) => anyhow::bail!("addon on_enable panicked"),
+        }
     };
     if enable_rc != STATUS_OK {
         anyhow::bail!("addon on_enable returned error status {enable_rc}");
     }
     addon.enabled = true;
     Ok(addon)
+}
+
+fn is_eula_accepted(server_root: &Path) -> bool {
+    if std::env::var("BEICHEN_ACCEPT_EULA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    let root_eula = server_root.join("eula.txt");
+    let candidate = if root_eula.exists() {
+        root_eula
+    } else {
+        PathBuf::from("eula.txt")
+    };
+    if let Ok(text) = std::fs::read_to_string(&candidate) {
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("eula")
+                && v.trim().eq_ignore_ascii_case("true")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn discover_addon_files(dir: &Path, allowlist: &[String]) -> Vec<PathBuf> {
@@ -447,6 +538,7 @@ pub(crate) fn native_mask_to_hook_mask(m: u64) -> EventMask {
         (nm::PICKUP_ITEM, HookKind::PickupItem),
         (nm::INVENTORY_CLICK, HookKind::InventoryClick),
         (nm::INVENTORY_DRAG, HookKind::InventoryDrag),
+        (nm::INVENTORY_CHANGED, HookKind::InventoryChanged),
         (nm::GUI_CLICK, HookKind::GuiClick),
         (nm::CRAFT_ITEM, HookKind::CraftItem),
         (nm::PREPARE_CRAFT, HookKind::PrepareItemCraft),
@@ -802,5 +894,159 @@ mod tests {
         assert_eq!(dispatch::parse_pose_id("sneaking"), Some(5));
         assert_eq!(dispatch::parse_pose_id("dying"), Some(7));
         assert_eq!(dispatch::parse_pose_id("sitting"), Some(10));
+
+        assert!(native_mask_to_hook_mask(nm::INVENTORY_CHANGED).has(HookKind::InventoryChanged));
+    }
+
+    extern "C" fn noop_enable(_: *mut c_void, _: HostHandle) -> i32 { STATUS_OK }
+    extern "C" fn noop_disable(_: *mut c_void, _: HostHandle) {}
+    extern "C" fn noop_tick(_: *mut c_void, _: HostHandle, _: u64) {}
+    extern "C" fn all_events_mask(_: *mut c_void) -> u64 { nm::ALL }
+    extern "C" fn noop_owns(_: *mut c_void, _: *const u8, _: usize) -> bool { false }
+    extern "C" fn noop_cmd(
+        _: *mut c_void,
+        _: HostHandle,
+        _: *const u8,
+        _: usize,
+        _: Option<beichen_native_abi::WriteBytesFn>,
+        _: *mut c_void,
+    ) -> i32 {
+        STATUS_OK
+    }
+    extern "C" fn noop_destroy(_: *mut c_void) {}
+
+    extern "C" fn failing_event(
+        _: *mut c_void,
+        host: HostHandle,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        _: Option<beichen_native_abi::WriteBytesFn>,
+        _: *mut c_void,
+    ) -> i32 {
+        // Trigger a host-side panic inside `host_call_trampoline` (DummyHost::players is unimplemented!())
+        // and confirm the C-ABI boundary catches it and returns STATUS_ERR instead of aborting.
+        let req = [0u8; 8];
+        let rc = unsafe {
+            (host.call)(
+                host.ctx,
+                beichen_native_abi::HOST_OP_SEND_RAW_PACKET_BIN,
+                req.as_ptr(),
+                req.len(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, beichen_native_abi::STATUS_ERR);
+        beichen_native_abi::STATUS_ERR
+    }
+
+    extern "C" fn cancel_loot_event(
+        _: *mut c_void,
+        _: HostHandle,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        write_out: Option<beichen_native_abi::WriteBytesFn>,
+        write_ctx: *mut c_void,
+    ) -> i32 {
+        let out = beichen_native_abi::NativeEventOutcome {
+            cancelled: true,
+            ..Default::default()
+        };
+        if let (Some(w), Ok(bytes)) = (write_out, serde_json::to_vec(&out)) {
+            unsafe { w(write_ctx, bytes.as_ptr(), bytes.len()) };
+        }
+        STATUS_OK
+    }
+
+    fn synthetic_addon(
+        name: &'static str,
+        on_event: unsafe extern "C" fn(
+            *mut c_void,
+            HostHandle,
+            u32,
+            *const u8,
+            usize,
+            Option<beichen_native_abi::WriteBytesFn>,
+            *mut c_void,
+        ) -> i32,
+    ) -> LoadedAddon {
+        LoadedAddon {
+            name: name.to_string(),
+            path: PathBuf::from(format!("{name}.synthetic")),
+            vtable: AddonVtable {
+                abi_version: ABI_VERSION,
+                addon_ctx: std::ptr::null_mut(),
+                name_ptr: name.as_ptr(),
+                name_len: name.len(),
+                on_enable: noop_enable,
+                on_disable: noop_disable,
+                on_tick: noop_tick,
+                listened_events: all_events_mask,
+                owns_command: noop_owns,
+                on_command: noop_cmd,
+                on_tab_complete: noop_cmd,
+                on_event,
+                destroy: noop_destroy,
+            },
+            state: Box::new(AddonHostState {
+                name: name.to_string(),
+                ..Default::default()
+            }),
+            enabled: true,
+            _lib: None,
+        }
+    }
+
+    #[test]
+    fn host_trampoline_catches_panic_and_returns_status_err() {
+        let mut addon = synthetic_addon("panic-test", failing_event);
+        let mut host = DummyHost;
+        let payload = serde_json::to_vec(&beichen_native_abi::NativeEvent::Quit {
+            eid: 1,
+            uuid: Uuid::nil().to_string(),
+            name: "Tester".into(),
+        })
+        .unwrap();
+        let outcome = addon.invoke_event_raw(&mut host, nm::QUIT, &payload);
+        assert!(outcome.is_none());
+        addon.enabled = false;
+    }
+
+    #[test]
+    fn loot_generate_cancel_clears_drops() {
+        let addon = synthetic_addon("loot-cancel", cancel_loot_event);
+        let mut game = NativePluginGame::new(None, vec![addon]);
+        let mut host = DummyHost;
+        let mut drops = vec![ItemStack {
+            item: mc_data::item::Item(1),
+            count: 3,
+            patch: Default::default(),
+        }];
+        let mut info = LootInfo {
+            table: "minecraft:chests/simple_dungeon",
+            killer: None,
+            tool: None,
+            killed_by_lightning: false,
+            victim_is_baby: false,
+            drops: &mut drops,
+        };
+        game.on_loot_with_host(&mut host, &mut info);
+        assert!(drops.is_empty(), "cancelled LootGenerateEvent must clear drops");
+        // Mark disabled so Drop does not warn.
+        game.addons[0].enabled = false;
+    }
+
+    #[test]
+    fn is_eula_accepted_reads_server_root_file() {
+        let dir = std::env::temp_dir().join(format!("beichen-eula-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let eula = dir.join("eula.txt");
+        std::fs::write(&eula, "# comment\neula=false\n").unwrap();
+        assert!(!is_eula_accepted(&dir));
+        std::fs::write(&eula, "# accepted\neula=true\n").unwrap();
+        assert!(is_eula_accepted(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

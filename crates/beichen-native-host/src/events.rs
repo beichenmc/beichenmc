@@ -25,15 +25,26 @@ use crate::dispatch::{
 use crate::{NativePluginGame, native_mask_to_hook_mask};
 
 impl NativePluginGame {
+    #[inline]
+    fn any_listens(&self, bit: u64) -> bool {
+        (self.combined_native_mask() & bit) != 0
+    }
+
     fn dispatch_all(
         &mut self,
         host: &mut dyn HostOps,
         bit: u64,
         event: &NativeEvent,
     ) -> Vec<beichen_native_abi::NativeEventOutcome> {
+        if !self.any_listens(bit) {
+            return Vec::new();
+        }
+        let Ok(payload) = serde_json::to_vec(event) else {
+            return Vec::new();
+        };
         let mut outcomes = Vec::new();
         for addon in &mut self.addons {
-            if let Some(o) = addon.invoke_event(host, bit, event) {
+            if let Some(o) = addon.invoke_event_raw(host, bit, &payload) {
                 outcomes.push(o);
             }
         }
@@ -77,6 +88,7 @@ impl GameHooks for NativePluginGame {
     }
 
     fn on_tick(&mut self, host: &mut dyn HostOps) {
+        self.pending_block_break = None;
         if let Some(inner) = self.inner.as_mut() {
             inner.on_tick(host);
         }
@@ -87,7 +99,17 @@ impl GameHooks for NativePluginGame {
             }
             let (_guard, handle) = addon.host_handle(host);
             // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-            unsafe { (addon.vtable.on_tick)(addon.vtable.addon_ctx, handle, tick) };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (addon.vtable.on_tick)(addon.vtable.addon_ctx, handle, tick)
+            }))
+            .is_err()
+            {
+                tracing::error!(
+                    "native addon `{}` panicked in on_tick(tick={tick}); disabling addon",
+                    addon.name
+                );
+                addon.enabled = false;
+            }
         }
         self.sync_listen_mask(host);
     }
@@ -99,7 +121,13 @@ impl GameHooks for NativePluginGame {
             }
             let (_guard, handle) = addon.host_handle(host);
             // SAFETY: synchronous tick-thread callback while players are still online.
-            unsafe { (addon.vtable.on_disable)(addon.vtable.addon_ctx, handle) };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (addon.vtable.on_disable)(addon.vtable.addon_ctx, handle)
+            }))
+            .is_err()
+            {
+                tracing::error!("native addon `{}` panicked in on_disable", addon.name);
+            }
             addon.enabled = false;
         }
         if let Some(inner) = self.inner.as_mut() {
@@ -387,9 +415,9 @@ impl GameHooks for NativePluginGame {
         drops: &mut Vec<ItemStack>,
     ) -> bool {
         let suppressed_by_break = match self.pending_block_break {
-            Some((p, bpos, suppress, _)) if p == player && bpos == pos => {
+            Some((p, bpos, suppress, _)) if p == player => {
                 self.pending_block_break = None;
-                suppress
+                bpos == pos && suppress
             }
             _ => false,
         };
@@ -502,13 +530,30 @@ impl GameHooks for NativePluginGame {
             .as_ref()
             .map(text_to_json)
             .unwrap_or_default();
+        let keep_inv = beichen_world::gamerules::get_bool(
+            &host.core().gamerules,
+            beichen_world::gamerules::rules::KEEP_INVENTORY,
+        );
+        let initial_xp = host
+            .players()
+            .players
+            .get(&info.victim)
+            .map(|p| {
+                let scatter = !keep_inv && p.gamemode != 3;
+                if scatter && !p.experience_consumed {
+                    (p.xp_level * 7).min(100)
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
         let ev = NativeEvent::DeathPlayer {
             victim_eid: info.victim,
             killer_eid: info.killer,
             cause: info.cause.to_string(),
             death_message_json: orig_death_msg.clone(),
             drops_b64: info.drops.iter().map(|s| stack_to_b64(Some(s))).collect(),
-            dropped_xp: 0,
+            dropped_xp: initial_xp,
         };
         let mut outcome = self
             .inner
@@ -519,6 +564,17 @@ impl GameHooks for NativePluginGame {
         for o in self.dispatch_all(host, nm::DEATH_PLAYER, &ev) {
             if o.suppress_drops {
                 outcome.suppress_drops = true;
+            }
+            if let Some(new_drops) = o.drops_b64 {
+                outcome.drops = Some(
+                    new_drops
+                        .iter()
+                        .filter_map(|b| stack_from_b64(b))
+                        .collect(),
+                );
+            }
+            if let Some(xp) = o.dropped_xp {
+                outcome.dropped_xp = Some(xp.max(0));
             }
             if o.suppress_death_message {
                 outcome.suppress_message = true;
@@ -565,17 +621,19 @@ impl GameHooks for NativePluginGame {
     }
 
     fn on_respawn(&mut self, host: &mut dyn HostOps, player: i32) -> RespawnChoice {
+        let mut choice = self
+            .inner
+            .as_mut()
+            .map_or(RespawnChoice::Default, |g| g.on_respawn(host, player));
         let ev = NativeEvent::Respawn { eid: player };
         for o in self.dispatch_all(host, nm::RESPAWN, &ev) {
             if o.respawn_spectator
                 && let Some(loc) = o.respawn_location
             {
-                return RespawnChoice::Spectate(Vec3::new(loc.x, loc.y, loc.z));
+                choice = RespawnChoice::Spectate(Vec3::new(loc.x, loc.y, loc.z));
             }
         }
-        self.inner
-            .as_mut()
-            .map_or(RespawnChoice::Default, |g| g.on_respawn(host, player))
+        choice
     }
 
     fn on_move_allowed(&mut self, host: &mut dyn HostOps, player: i32, to: Vec3) -> bool {
@@ -1677,7 +1735,9 @@ impl GameHooks for NativePluginGame {
             drops_b64: info.drops.iter().map(|s| stack_to_b64(Some(s))).collect(),
         };
         for o in self.dispatch_all(host, nm::LOOT_GENERATE, &ev) {
-            if let Some(new_drops) = o.drops_b64 {
+            if o.cancelled || o.suppress_drops {
+                info.drops.clear();
+            } else if let Some(new_drops) = o.drops_b64 {
                 *info.drops = new_drops
                     .iter()
                     .filter_map(|b| stack_from_b64(b))
@@ -1824,6 +1884,16 @@ impl GameHooks for NativePluginGame {
     ) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_inventory_changed(host, player, changes);
+        }
+        if !changes.is_empty() && self.any_listens(nm::INVENTORY_CHANGED) {
+            let ev = NativeEvent::InventoryChanged {
+                eid: player,
+                changes: changes
+                    .iter()
+                    .map(|(slot, _old, new)| (*slot as u16, stack_to_b64(new.0.as_ref())))
+                    .collect(),
+            };
+            let _ = self.dispatch_all(host, nm::INVENTORY_CHANGED, &ev);
         }
     }
 

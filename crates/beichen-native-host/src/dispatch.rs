@@ -113,7 +113,7 @@ fn handle_op(
             }
             Ok(Vec::new())
         }
-        HOST_OP_GET_BLOCK_STATE_ID_BIN => {
+        HOST_OP_GET_BLOCK_STATE_ID_BIN | HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN => {
             if req.len() < 14 {
                 return Err(STATUS_ERR);
             }
@@ -129,9 +129,8 @@ fn handle_op(
             let id = resolve_level(server, world)
                 .and_then(|lvl| {
                     let cp = ChunkPos::new(x >> 4, z >> 4);
-                    if !server.level(lvl).world.chunks.contains_key(&cp) {
-                        server.ensure_chunk_loaded(lvl, cp);
-                    }
+                    // Never synchronously block the tick thread on chunk generation/IO;
+                    // plugins that explicitly want chunk loading must use `RequestChunk`.
                     let w = &server.level(lvl).world;
                     if w.chunks.contains_key(&cp) {
                         Some(w.block_state(BlockPos::new(x, y, z)).0 as u32)
@@ -483,6 +482,50 @@ pub(crate) fn player_to_dto(server: &dyn HostOps, p: &Player) -> PlayerDto {
                 signature: pr.signature.clone(),
             })
             .collect(),
+    }
+}
+
+pub(crate) fn player_to_tick_dto(server: &dyn HostOps, p: &Player) -> PlayerTickDto {
+    let world = level_short_name(server, p.level);
+    let max_health = p
+        .attributes
+        .get("max_health")
+        .map(|i| i.value_now())
+        .unwrap_or(20.0);
+    let allow_flight = p.may_fly.unwrap_or(matches!(p.gamemode, 1 | 3));
+    let invulnerable = matches!(p.gamemode, 1 | 3);
+    PlayerTickDto {
+        eid: p.eid,
+        world,
+        x: p.pos.x,
+        y: p.pos.y,
+        z: p.pos.z,
+        yaw: p.y_rot,
+        pitch: p.x_rot,
+        vx: p.delta.x,
+        vy: p.delta.y,
+        vz: p.delta.z,
+        on_ground: p.on_ground,
+        gamemode: p.gamemode,
+        health: p.health,
+        max_health,
+        absorption: p.absorption,
+        food: p.food,
+        saturation: p.saturation,
+        xp_level: p.xp_level,
+        xp_progress: p.xp_progress,
+        fire_ticks: p.fire_ticks,
+        fall_distance: p.fall_distance,
+        sneaking: p.input_shift,
+        sprinting: p.input_sprint,
+        allow_flight,
+        flying: p.is_flying,
+        fly_speed: p.fly_speed,
+        invulnerable,
+        dead: p.dead,
+        held_slot: p.inventory.selected,
+        op_level: p.op_level,
+        ping_ms: p.keepalive.latency.max(0),
     }
 }
 
@@ -882,6 +925,25 @@ fn dispatch_json(
                 .collect();
             players.sort_by_key(|p| p.eid);
             HostResponse::Players { players }
+        }
+        HostRequest::OnlinePlayerDeltas => {
+            let mut changed = Vec::new();
+            let players_map = &server.players().players;
+            state
+                .last_tick_states
+                .retain(|eid, _| players_map.contains_key(eid));
+            for p in players_map.values() {
+                let snap = player_to_tick_dto(server, p);
+                let is_dirty = state
+                    .last_tick_states
+                    .get(&p.eid)
+                    .is_none_or(|prev| prev != &snap);
+                if is_dirty {
+                    state.last_tick_states.insert(p.eid, snap.clone());
+                    changed.push(snap);
+                }
+            }
+            HostResponse::PlayerDeltas { players: changed }
         }
         HostRequest::GetPlayer { eid, uuid, name } => {
             let resolved = eid
@@ -1384,23 +1446,29 @@ fn dispatch_json(
             stack_b64,
         } => {
             let stack = stack_from_b64(&stack_b64);
+            let mut changed = false;
             let mut has_open = false;
             if let Some(p) = server.players_mut().players.get_mut(&eid) {
                 let idx = slot as usize;
-                if idx < p.inventory.slots.len() {
-                    p.inventory.slots[idx] = Slot(stack);
+                let next = Slot(stack);
+                if idx < p.inventory.slots.len() && p.inventory.slots[idx] != next {
+                    p.inventory.slots[idx] = next;
                     p.inventory.dirty.insert(idx);
                     p.equipment_dirty = true;
+                    changed = true;
                 }
                 has_open = p.open_menu.is_some();
             }
-            server.menu_sync(eid, MenuSyncOp::BroadcastInventory);
-            if has_open {
-                server.menu_sync(eid, MenuSyncOp::BroadcastOpenMenu);
+            if changed {
+                server.menu_sync(eid, MenuSyncOp::BroadcastInventory);
+                if has_open {
+                    server.menu_sync(eid, MenuSyncOp::BroadcastOpenMenu);
+                }
             }
             HostResponse::Ok
         }
         HostRequest::SetInventoryContents { eid, slots_b64 } => {
+            let mut changed = false;
             let mut has_open = false;
             if let Some(p) = server.players_mut().players.get_mut(&eid) {
                 for (i, s) in p.inventory.slots.iter_mut().enumerate() {
@@ -1409,13 +1477,16 @@ fn dispatch_json(
                         *s = next;
                         p.inventory.dirty.insert(i);
                         p.equipment_dirty = true;
+                        changed = true;
                     }
                 }
                 has_open = p.open_menu.is_some();
             }
-            server.menu_sync(eid, MenuSyncOp::BroadcastInventory);
-            if has_open {
-                server.menu_sync(eid, MenuSyncOp::BroadcastOpenMenu);
+            if changed {
+                server.menu_sync(eid, MenuSyncOp::BroadcastInventory);
+                if has_open {
+                    server.menu_sync(eid, MenuSyncOp::BroadcastOpenMenu);
+                }
             }
             HostResponse::Ok
         }
@@ -1655,9 +1726,7 @@ fn dispatch_json(
             let y = resolve_level(server, &world)
                 .and_then(|lvl| {
                     let cp = ChunkPos::new(x >> 4, z >> 4);
-                    if !server.level(lvl).world.chunks.contains_key(&cp) {
-                        server.ensure_chunk_loaded(lvl, cp);
-                    }
+                    // Non-blocking: never stall the tick thread on 60s synchronous chunk generation.
                     let w = &server.level(lvl).world;
                     let lc = w.chunks.get(&cp)?;
                     let lx = (x & 15) as usize;
@@ -1674,16 +1743,9 @@ fn dispatch_json(
                     if top_avail > min_y {
                         return Some((top_avail - 1) as i64);
                     }
-                    // Fallback column scan when heightmap is unprimed or column is empty.
-                    let max_y = w.range.max_y();
-                    for yy in (min_y..max_y).rev() {
-                        if !w.block_state(BlockPos::new(x, yy, z)).is_air() {
-                            return Some(yy as i64);
-                        }
-                    }
                     Some((min_y - 1) as i64)
                 })
-                .unwrap_or(64);
+                .unwrap_or(-65);
             HostResponse::Int { value: y }
         }
         HostRequest::BiomeAt { world, pos } => {
@@ -1825,12 +1887,9 @@ fn dispatch_json(
             )
             .is_none()
             {
-                let parsed = match val_str.trim().to_ascii_lowercase().as_str() {
-                    "true" => 1i64,
-                    "false" => 0i64,
-                    other => other.parse::<i64>().unwrap_or(0),
+                return HostResponse::Err {
+                    message: format!("unknown or invalid gamerule `{name}` = `{val_str}`"),
                 };
-                server.core_mut().gamerules.insert(canon, parsed);
             }
             HostResponse::Ok
         }
@@ -2450,13 +2509,54 @@ fn dispatch_json(
             HostResponse::Ok
         }
         HostRequest::DisableVanillaRecipe { id } => {
+            // P2-16: capture display ids BEFORE hiding so online clients drop stale recipe-book entries.
+            let display_ids: Vec<i32> = beichen_menu::recipebook::displays_for_vanilla_unfiltered(&id)
+                .into_iter()
+                .map(|d| d.display.id)
+                .collect();
             beichen_menu::recipes::disable_vanilla(&id);
-            state.disabled_vanilla_recipes.insert(id);
+            state.disabled_vanilla_recipes.insert(id.clone());
+            if !display_ids.is_empty() {
+                let pkt = cbui::RecipeBookRemove {
+                    recipes: display_ids,
+                };
+                for p in server.players().players.values() {
+                    if server
+                        .players()
+                        .advancements
+                        .recipes_of(p.identity.uuid)
+                        .is_some_and(|set| set.contains(&id))
+                    {
+                        p.conn.send(cbui::RecipeBookRemove::ID, &pkt);
+                    }
+                }
+            }
             HostResponse::Ok
         }
         HostRequest::EnableVanillaRecipe { id } => {
             beichen_menu::recipes::enable_vanilla(&id);
             state.disabled_vanilla_recipes.remove(&id);
+            let entries: Vec<cbui::RecipeBookAddEntry> =
+                beichen_menu::recipebook::displays_for_recipe(&id)
+                    .into_iter()
+                    .map(|info| cbui::RecipeBookAddEntry::new(info.display, false, false))
+                    .collect();
+            if !entries.is_empty() {
+                let pkt = cbui::RecipeBookAdd {
+                    entries,
+                    replace: false,
+                };
+                for p in server.players().players.values() {
+                    if server
+                        .players()
+                        .advancements
+                        .recipes_of(p.identity.uuid)
+                        .is_some_and(|set| set.contains(&id))
+                    {
+                        p.conn.send(cbui::RecipeBookAdd::ID, &pkt);
+                    }
+                }
+            }
             HostResponse::Ok
         }
         HostRequest::RollLootTable {

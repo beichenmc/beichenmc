@@ -88,8 +88,9 @@ pub use eval::{
 };
 pub use eval::{block_predicate_matches, mob_effects_match, state_properties_match};
 pub use eval::{
-    apply_item_modifier, EntityComponentSource, EntityRole, EnvironmentAttributeLookup,
-    ItemModifierLookup, PredicateLookup, PredicateResolve, ENTITY_SAVE_NBT,
+    apply_item_modifier, vanilla_predicate, EntityComponentSource, EntityRole,
+    EnvironmentAttributeLookup, ItemModifierLookup, PredicateLookup, PredicateResolve,
+    ENTITY_SAVE_NBT,
 };
 pub use mc_rules::enchant::Enchantments;
 pub use model::{parse_block_predicate, parse_item_modifier, parse_item_predicate, parse_table_with_providers};
@@ -424,6 +425,8 @@ impl LootTables {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::error!("Failed to read loot_table {id}: invalid UTF-8: {e}");
+                    // P2-19: tombstone failed override so it does not silently revert to vanilla.
+                    overrides.insert(id, None);
                     continue;
                 }
             };
@@ -431,6 +434,7 @@ impl LootTables {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::error!("Failed to parse loot_table {id}: {e}");
+                    overrides.insert(id, None);
                     continue;
                 }
             };
@@ -440,6 +444,7 @@ impl LootTables {
                 }
                 Err(e) => {
                     tracing::error!("Failed to parse loot_table {id}: {e}");
+                    overrides.insert(id, None);
                 }
             }
         }

@@ -1867,6 +1867,21 @@ pub static WIRED: &[Wired] = &[
             Ok(())
         },
     ),
+    w(
+        "beichen",
+        &["mob-cap", "max"],
+        LeafType::Int,
+        |k| int(k.beichen.mob_cap.max as i64),
+        |k, v| {
+            let mut n = k.beichen.mob_cap.max;
+            set_i32(v, &mut n, "beichen.mob-cap.max")?;
+            if !(0..=512).contains(&n) {
+                return Err("beichen.mob-cap.max must be in 0..=512".into());
+            }
+            k.beichen.mob_cap.max = n;
+            Ok(())
+        },
+    ),
 ];
 
 // ---------------------------------------------------------------------------

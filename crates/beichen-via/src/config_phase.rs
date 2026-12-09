@@ -433,13 +433,24 @@ pub fn translate_s2c_registry_data(
             .get("minecraft:dripstone_caves")
             .copied()
             .unwrap_or(fallback);
+        let ice_fallback = client_idx_by_key
+            .get("minecraft:ice_spikes")
+            .or_else(|| client_idx_by_key.get("minecraft:frozen_peaks"))
+            .copied()
+            .unwrap_or(fallback);
         for (i, slot) in id_map.iter_mut().enumerate() {
             if *slot < 0 {
-                *slot = if backend_entries[i].0 == "minecraft:sulfur_caves" {
-                    dripstone
-                } else {
-                    fallback
+                *slot = match backend_entries[i].0.as_str() {
+                    "minecraft:sulfur_caves" => dripstone,
+                    "minecraft:ice_caves" => ice_fallback,
+                    _ => fallback,
                 };
+            }
+            if reg_name == "minecraft:dimension_type" {
+                state
+                    .dimension_name_to_id
+                    .entry(backend_entries[i].0.clone())
+                    .or_insert(*slot);
             }
         }
         state.dynamic_maps.insert(reg_name, id_map);
@@ -465,11 +476,29 @@ pub fn translate_s2c_registry_data(
             if key == "minecraft:plains" || key == "minecraft:generic" || key == "minecraft:overworld" {
                 fallback_idx_for_client = cid;
             }
-            let payload = if state.client_accepted_core_pack {
+            let pack_replaced = backend_nbt.as_ref().is_some_and(|btag| {
+                maps.synced_entry_nbt(backend_ver, &reg_name, key)
+                    .as_ref()
+                    .is_none_or(|vanilla_tag| vanilla_tag != btag)
+            });
+            let payload = if pack_replaced {
+                backend_nbt.clone().map(|mut tag| {
+                    if backend_ver != client_ver {
+                        sanitize_registry_entry_nbt(&reg_name, &mut tag, backend_ver, client_ver);
+                    }
+                    tag
+                })
+            } else if state.client_accepted_core_pack {
                 None
             } else {
-                maps.synced_entry_nbt(client_ver, &reg_name, key)
-                    .or_else(|| backend_nbt.clone())
+                maps.synced_entry_nbt(client_ver, &reg_name, key).or_else(|| {
+                    backend_nbt.clone().map(|mut tag| {
+                        if backend_ver != client_ver {
+                            sanitize_registry_entry_nbt(&reg_name, &mut tag, backend_ver, client_ver);
+                        }
+                        tag
+                    })
+                })
             };
             client_entries.push((key.clone(), payload));
             id_map.push(cid);
@@ -536,13 +565,17 @@ pub fn translate_s2c_registry_data(
         .get("minecraft:dripstone_caves")
         .copied()
         .unwrap_or(fallback_idx_for_client);
+    let ice_cid = key_to_client_idx
+        .get("minecraft:ice_spikes")
+        .or_else(|| key_to_client_idx.get("minecraft:frozen_peaks"))
+        .copied()
+        .unwrap_or(fallback_idx_for_client);
     for (i, slot) in id_map.iter_mut().enumerate() {
         if *slot < 0 {
-            let key = &backend_entries[i].0;
-            *slot = if key == "minecraft:sulfur_caves" {
-                dripstone_cid
-            } else {
-                fallback_idx_for_client
+            *slot = match backend_entries[i].0.as_str() {
+                "minecraft:sulfur_caves" => dripstone_cid,
+                "minecraft:ice_caves" => ice_cid,
+                _ => fallback_idx_for_client,
             };
         }
     }
@@ -1800,6 +1833,30 @@ fn sanitize_dimension_type(root: &mut Compound, src: ProtocolVersion, dst: Proto
             }
         }
     }
+    // Coerce core dimension_type numeric fields to vanilla DFU `NbtOps` types
+    // (`TAG_Int` / `TAG_Float` / `TAG_Double`) so strict decoders never reject
+    // narrowed `Byte`/`Short` tags on custom or fallback entries.
+    for int_key in ["height", "logical_height", "min_y", "monster_spawn_block_light_limit"] {
+        let coerced = match root.get(int_key) {
+            Some(Tag::Byte(v)) => Some(i32::from(*v)),
+            Some(Tag::Short(v)) => Some(i32::from(*v)),
+            Some(Tag::Long(v)) => i32::try_from(*v).ok(),
+            _ => None,
+        };
+        if let Some(i) = coerced {
+            root.put_int(int_key, i);
+        }
+    }
+    if let Some(v) = root.get("ambient_light").and_then(Tag::as_f64)
+        && !matches!(root.get("ambient_light"), Some(Tag::Float(_)))
+    {
+        root.put_float("ambient_light", v as f32);
+    }
+    if let Some(v) = root.get("coordinate_scale").and_then(Tag::as_f64)
+        && !matches!(root.get("coordinate_scale"), Some(Tag::Double(_)))
+    {
+        root.put_double("coordinate_scale", v);
+    }
 }
 
 fn sanitize_biome(root: &mut Compound, src: ProtocolVersion, dst: ProtocolVersion) {
@@ -2574,5 +2631,84 @@ mod tests {
             Some("minecraft:entity.wolf.ambient")
         );
         assert!(!ws_tag.as_compound().unwrap().contains_key("adult_sounds"));
+    }
+
+    #[test]
+    fn pack_replaced_vanilla_biome_is_preserved_and_legacy_custom_dimension_mapped() {
+        // Ensure ViaMappings::global() is initialized (skip gracefully if vanilla-data absent).
+        if std::env::var_os("BEICHEN_DATA_DIR").is_none() {
+            return;
+        }
+        // Build a synthetic RegistryData for `minecraft:worldgen/biome` where `minecraft:plains`
+        // has pack-replaced temperature 2.0f (instead of vanilla 0.8f).
+        let mut plains_override = Compound::new();
+        plains_override.insert("has_precipitation", Tag::Byte(0));
+        plains_override.insert("temperature", Tag::Float(2.0));
+        plains_override.insert("downfall", Tag::Float(0.0));
+        let mut effects = Compound::new();
+        effects.put_str("water_color", "#3f76e4");
+        plains_override.insert("effects", Tag::Compound(effects));
+
+        let mut body = Vec::new();
+        write_str(&mut body, "minecraft:worldgen/biome");
+        write_varint(&mut body, 1);
+        write_str(&mut body, "minecraft:plains");
+        body.push(1);
+        write_nbt(&mut body, &Tag::Compound(plains_override));
+
+        // Even when `client_accepted_core_pack == true`, a pack-replaced vanilla biome
+        // must carry its sanitized override data instead of None or vanilla 0.8f.
+        let mut state = ConfigState {
+            client_accepted_core_pack: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut slice = body.as_slice();
+        let forward = translate_s2c_registry_data(
+            &mut slice,
+            &mut out,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_3,
+            &mut state,
+        )
+        .expect("translate 778->777");
+        assert!(forward);
+
+        let mut r = out.as_slice();
+        let reg = read_str(&mut r).unwrap();
+        assert_eq!(reg, "minecraft:worldgen/biome");
+        let count = read_varint(&mut r).unwrap();
+        assert_eq!(count, 1);
+        let key = read_str(&mut r).unwrap();
+        assert_eq!(key, "minecraft:plains");
+        assert_eq!(r[0], 1, "pack-replaced plains must carry NBT payload");
+        r = &r[1..];
+        let tag = read_nbt(&mut r).unwrap();
+        assert_eq!(tag.as_compound().unwrap().get("temperature"), Some(&Tag::Float(2.0)));
+
+        // Legacy 1.20.3 path must register custom dimension keys in `dimension_name_to_id`.
+        let mut dim_body = Vec::new();
+        write_str(&mut dim_body, "minecraft:dimension_type");
+        write_varint(&mut dim_body, 2);
+        write_str(&mut dim_body, "minecraft:overworld");
+        dim_body.push(0);
+        write_str(&mut dim_body, "custom:sky_realm");
+        dim_body.push(0);
+        let mut legacy_state = ConfigState::default();
+        let mut legacy_out = Vec::new();
+        let mut dim_slice = dim_body.as_slice();
+        let fwd_legacy = translate_s2c_registry_data(
+            &mut dim_slice,
+            &mut legacy_out,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_20_3,
+            &mut legacy_state,
+        )
+        .expect("translate legacy dim");
+        assert!(!fwd_legacy);
+        assert!(
+            legacy_state.dimension_name_to_id.contains_key("custom:sky_realm"),
+            "legacy dimension_name_to_id must map custom dimensions"
+        );
     }
 }

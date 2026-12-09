@@ -292,8 +292,21 @@ impl BedrockMappings {
         let bedrock_protocol = read_i32_le(&mut cur)?;
         let bedrock_version = read_str_u16(&mut cur)?;
         let java_protocol = read_i32_le(&mut cur)?;
+        if java_protocol != mc_data::PROTOCOL_VERSION {
+            bail!(
+                "stale Bedrock mappings archive: archive java_protocol={java_protocol} != running protocol {} (regenerate with `extract-bedrock --accept-eula --force`)",
+                mc_data::PROTOCOL_VERSION
+            );
+        }
 
         let block_count = read_u32_le(&mut cur)? as usize;
+        let mc_data_ready = mc_data::is_initialized() || mc_data::init_from_env().is_ok();
+        if mc_data_ready && block_count != BlockState::count() {
+            bail!(
+                "stale Bedrock mappings archive: block_states count {block_count} != running BlockState::count() {} (regenerate with `extract-bedrock --accept-eula --force`)",
+                BlockState::count()
+            );
+        }
         let mut block_states = Vec::with_capacity(block_count.min(262_144));
         for _ in 0..block_count {
             let rid = read_u32_le(&mut cur)?;
@@ -343,15 +356,47 @@ impl BedrockMappings {
 
         // Section 6: Biomes: count * (java_name: String, bedrock_name: String, bedrock_id: u32)
         let biome_count = read_u32_le(&mut cur)? as usize;
-        let mut java_biomes = Vec::with_capacity(biome_count.min(1024));
+        let mut raw_biomes = Vec::with_capacity(biome_count.min(1024));
         let mut biomes_by_name = FxHashMap::default();
         for _ in 0..biome_count {
             let java_name = read_str_u16(&mut cur)?;
             let bedrock_name = read_str_u16(&mut cur)?;
             let bedrock_id = read_u32_le(&mut cur)?;
-            java_biomes.push(bedrock_id);
+            raw_biomes.push(bedrock_id);
             biomes_by_name.insert(java_name, (bedrock_name, bedrock_id));
         }
+        // Repair 26.4 `minecraft:ice_caves` on older archives where it defaulted to plains (1).
+        biomes_by_name
+            .entry("minecraft:ice_caves".to_string())
+            .and_modify(|(bname, bid)| {
+                if *bid == 1 {
+                    *bname = "minecraft:ice_plains_spikes".to_string();
+                    *bid = 140;
+                }
+            })
+            .or_insert_with(|| ("minecraft:ice_plains_spikes".to_string(), 140));
+        // Index `java_biomes` strictly by the running synced `minecraft:worldgen/biome`
+        // registry order (never by archive iteration order), resolving each entry by name.
+        let java_biomes = if mc_data_ready {
+            if let Some(reg) = mc_data::synced::ALL
+                .iter()
+                .find(|r| r.name == "minecraft:worldgen/biome")
+            {
+                reg.entries
+                    .iter()
+                    .map(|name| {
+                        biomes_by_name
+                            .get(*name)
+                            .map(|&(_, id)| id)
+                            .unwrap_or_else(|| java_biome_to_bedrock(name))
+                    })
+                    .collect()
+            } else {
+                raw_biomes
+            }
+        } else {
+            raw_biomes
+        };
 
         // Section 7: Sounds
         let sound_count = read_u32_le(&mut cur)? as usize;
@@ -487,9 +532,31 @@ impl BedrockMappings {
             write_str_u16(&mut buf, e);
         }
 
-        // Biomes
-        buf.extend_from_slice(&(self.biomes_by_name.len() as u32).to_le_bytes());
-        for (java_name, (bedrock_name, bedrock_id)) in &self.biomes_by_name {
+        // Biomes (deterministic order: synced Java biome registry order first, then sorted extras)
+        let mut ordered_biomes: Vec<(&String, &(String, u32))> = Vec::with_capacity(self.biomes_by_name.len());
+        let mut emitted_biomes = rustc_hash::FxHashSet::default();
+        if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
+            if let Some(reg) = mc_data::synced::ALL
+                .iter()
+                .find(|r| r.name == "minecraft:worldgen/biome")
+            {
+                for name in reg.entries {
+                    if let Some((k, v)) = self.biomes_by_name.get_key_value(*name) {
+                        ordered_biomes.push((k, v));
+                        emitted_biomes.insert(k.as_str());
+                    }
+                }
+            }
+        }
+        let mut extra_biomes: Vec<(&String, &(String, u32))> = self
+            .biomes_by_name
+            .iter()
+            .filter(|(k, _)| !emitted_biomes.contains(k.as_str()))
+            .collect();
+        extra_biomes.sort_by(|a, b| a.0.cmp(b.0));
+        ordered_biomes.extend(extra_biomes);
+        buf.extend_from_slice(&(ordered_biomes.len() as u32).to_le_bytes());
+        for (java_name, (bedrock_name, bedrock_id)) in ordered_biomes {
             write_str_u16(&mut buf, java_name);
             write_str_u16(&mut buf, bedrock_name);
             buf.extend_from_slice(&bedrock_id.to_le_bytes());
@@ -622,6 +689,20 @@ impl BedrockMappings {
             block_entities.insert(j.to_string(), b.to_string());
         }
 
+        let mut java_biomes = Vec::new();
+        let mut biomes_by_name = FxHashMap::default();
+        if let Some(reg) = mc_data::synced::ALL
+            .iter()
+            .find(|r| r.name == "minecraft:worldgen/biome")
+        {
+            java_biomes.reserve(reg.entries.len());
+            for name in reg.entries {
+                let bid = java_biome_to_bedrock(name);
+                java_biomes.push(bid);
+                biomes_by_name.insert((*name).to_string(), ((*name).to_string(), bid));
+            }
+        }
+
         Self {
             bedrock_protocol: crate::proto::codec::PROTOCOL_2225,
             bedrock_version: "1.26.66".to_string(),
@@ -634,8 +715,8 @@ impl BedrockMappings {
             item_registry,
             java_items,
             java_entities,
-            java_biomes: Vec::new(),
-            biomes_by_name: FxHashMap::default(),
+            java_biomes,
+            biomes_by_name,
             sounds: FxHashMap::default(),
             particles: FxHashMap::default(),
             effects: Vec::new(),
@@ -988,6 +1069,39 @@ fn overlay_creative_and_repair_items(
                 "minecraft:straw_bed" if ji.name == "minecraft:bed" => {
                     Some("minecraft:straw_bed")
                 }
+                "minecraft:ice_ball" if ji.name != "minecraft:snowball" => {
+                    Some("minecraft:snowball")
+                }
+                "minecraft:snow_bricks" => Some("minecraft:snow"),
+                "minecraft:snow_brick_slab" => Some("minecraft:quartz_slab"),
+                "minecraft:snow_brick_stairs" => Some("minecraft:quartz_stairs"),
+                "minecraft:snow_brick_wall" => Some("minecraft:diorite_wall"),
+                "minecraft:packed_ice_bricks" | "minecraft:chiseled_packed_ice" => {
+                    Some("minecraft:packed_ice")
+                }
+                "minecraft:packed_ice_brick_slab" => Some("minecraft:prismarine_brick_slab"),
+                "minecraft:packed_ice_brick_stairs" => Some("minecraft:prismarine_bricks_stairs"),
+                "minecraft:packed_ice_brick_wall" => Some("minecraft:prismarine_wall"),
+                "minecraft:brittle_ice" => Some("minecraft:frosted_ice"),
+                "minecraft:ice_crystal" => Some("minecraft:amethyst_cluster"),
+                "minecraft:icicle" => Some("minecraft:pointed_dripstone"),
+                "minecraft:calcite_pillar" => Some("minecraft:quartz_pillar"),
+                "minecraft:calcite_slab" => Some("minecraft:diorite_slab"),
+                "minecraft:calcite_stairs" => Some("minecraft:diorite_stairs"),
+                "minecraft:calcite_wall"
+                | "minecraft:polished_calcite_wall"
+                | "minecraft:polished_calcite_brick_wall" => Some("minecraft:diorite_wall"),
+                "minecraft:polished_calcite" | "minecraft:polished_calcite_bricks" => {
+                    Some("minecraft:calcite")
+                }
+                "minecraft:polished_calcite_slab" | "minecraft:polished_calcite_brick_slab" => {
+                    Some("minecraft:polished_diorite_slab")
+                }
+                "minecraft:polished_calcite_stairs"
+                | "minecraft:polished_calcite_brick_stairs" => {
+                    Some("minecraft:polished_diorite_stairs")
+                }
+                "minecraft:chiseled_soulshale" => Some("minecraft:soul_soil"),
                 other
                     if other.ends_with("_sign")
                         && !other.ends_with("_hanging_sign")
@@ -1205,6 +1319,7 @@ pub fn map_java_block_name(java: &str) -> &str {
         "minecraft:dandelion" => "minecraft:yellow_flower",
         "minecraft:piston_head" => "minecraft:piston_arm_collision",
         "minecraft:moving_piston" => "minecraft:moving_block",
+        "minecraft:light" => "minecraft:light_block_15",
         "minecraft:powered_rail" => "minecraft:golden_rail",
         "minecraft:nether_quartz_ore" => "minecraft:quartz_ore",
         "minecraft:repeater" => "minecraft:unpowered_repeater",
@@ -1217,6 +1332,32 @@ pub fn map_java_block_name(java: &str) -> &str {
         "minecraft:soul_wall_torch" => "minecraft:soul_torch",
         "minecraft:redstone_wall_torch" => "minecraft:redstone_torch",
         "minecraft:copper_wall_torch" => "minecraft:copper_torch",
+        // Java 26.4 blocks -> shape-preserving BDS 1.26.66 equivalents.
+        "minecraft:snow_bricks" => "minecraft:snow",
+        "minecraft:snow_brick_slab" => "minecraft:quartz_slab",
+        "minecraft:snow_brick_stairs" => "minecraft:quartz_stairs",
+        "minecraft:snow_brick_wall" => "minecraft:diorite_wall",
+        "minecraft:packed_ice_bricks" | "minecraft:chiseled_packed_ice" => "minecraft:packed_ice",
+        "minecraft:packed_ice_brick_slab" => "minecraft:prismarine_brick_slab",
+        "minecraft:packed_ice_brick_stairs" => "minecraft:prismarine_bricks_stairs",
+        "minecraft:packed_ice_brick_wall" => "minecraft:prismarine_wall",
+        "minecraft:brittle_ice" => "minecraft:frosted_ice",
+        "minecraft:ice_crystal" => "minecraft:amethyst_cluster",
+        "minecraft:icicle" => "minecraft:pointed_dripstone",
+        "minecraft:calcite_pillar" => "minecraft:quartz_pillar",
+        "minecraft:calcite_slab" => "minecraft:diorite_slab",
+        "minecraft:calcite_stairs" => "minecraft:diorite_stairs",
+        "minecraft:calcite_wall"
+        | "minecraft:polished_calcite_wall"
+        | "minecraft:polished_calcite_brick_wall" => "minecraft:diorite_wall",
+        "minecraft:polished_calcite" | "minecraft:polished_calcite_bricks" => "minecraft:calcite",
+        "minecraft:polished_calcite_slab" | "minecraft:polished_calcite_brick_slab" => {
+            "minecraft:polished_diorite_slab"
+        }
+        "minecraft:polished_calcite_stairs" | "minecraft:polished_calcite_brick_stairs" => {
+            "minecraft:polished_diorite_stairs"
+        }
+        "minecraft:chiseled_soulshale" => "minecraft:soul_soil",
         s if s.starts_with("minecraft:potted_") => "minecraft:flower_pot",
         other => other,
     }
@@ -1230,6 +1371,7 @@ pub fn map_java_item_name(java: &str) -> &str {
         "minecraft:straw_bed" => "minecraft:straw_bed",
         "minecraft:oak_boat" => "minecraft:oak_boat",
         "minecraft:totem_of_undying" => "minecraft:totem_of_undying",
+        "minecraft:ice_ball" => "minecraft:snowball",
         other => map_java_block_name(other),
     }
 }
@@ -1288,6 +1430,8 @@ pub fn map_java_entity_name(java: &str) -> &str {
         | "minecraft:interaction"
         | "minecraft:marker" => "minecraft:armor_stand",
         "minecraft:ominous_item_spawner" => "minecraft:item",
+        "minecraft:frostbite" => "minecraft:stray",
+        "minecraft:ice_ball" => "minecraft:snowball",
         other => other,
     }
 }
@@ -1322,7 +1466,8 @@ pub fn java_biome_to_bedrock(name: &str) -> u32 {
         "minecraft:dark_forest" => 29,
         "minecraft:savanna" => 35,
         "minecraft:badlands" => 37,
-        "minecraft:meadow" => 177,
+        "minecraft:ice_spikes" | "minecraft:ice_caves" => 140,
+        "minecraft:meadow" => 186,
         _ => 1,
     }
 }
@@ -1967,6 +2112,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn v26_4_blocks_items_entities_biomes_and_stale_archive_guard() {
+        if !mc_data::is_initialized() {
+            let _ = mc_data::init_from_env();
+        }
+        let maps = BedrockMappings::global();
+
+        // 1. All 25 new Java 26.4 blocks map to non-stone BDS 1.26.66 equivalents (both blocks & items).
+        let stone_item_id = Item::from_name("minecraft:stone").unwrap().0;
+        let stone_nid = maps.java_item_entry(i32::from(stone_item_id)).unwrap().network_id;
+        for name in [
+            "minecraft:snow_bricks",
+            "minecraft:snow_brick_slab",
+            "minecraft:snow_brick_stairs",
+            "minecraft:snow_brick_wall",
+            "minecraft:packed_ice_bricks",
+            "minecraft:packed_ice_brick_slab",
+            "minecraft:packed_ice_brick_stairs",
+            "minecraft:packed_ice_brick_wall",
+            "minecraft:chiseled_packed_ice",
+            "minecraft:brittle_ice",
+            "minecraft:ice_crystal",
+            "minecraft:icicle",
+            "minecraft:calcite_pillar",
+            "minecraft:calcite_slab",
+            "minecraft:calcite_stairs",
+            "minecraft:calcite_wall",
+            "minecraft:polished_calcite",
+            "minecraft:polished_calcite_slab",
+            "minecraft:polished_calcite_stairs",
+            "minecraft:polished_calcite_wall",
+            "minecraft:polished_calcite_bricks",
+            "minecraft:polished_calcite_brick_slab",
+            "minecraft:polished_calcite_brick_stairs",
+            "minecraft:polished_calcite_brick_wall",
+            "minecraft:chiseled_soulshale",
+        ] {
+            let blk = Block::from_name(name).unwrap_or_else(|| panic!("missing 26.4 block {name}"));
+            let rid = maps.java_block_state_to_bedrock(i32::from(blk.default_state().0));
+            assert_ne!(rid, maps.stone_runtime_id, "{name} block must not fall back to stone");
+            let it = Item::from_name(name).unwrap_or_else(|| panic!("missing 26.4 item {name}"));
+            let entry = maps.java_item_entry(i32::from(it.0)).expect(name);
+            assert_ne!(
+                entry.network_id, stone_nid,
+                "{name} item must not fall back to stone (got {:?})",
+                entry
+            );
+        }
+        // `ice_ball` item maps to snowball (never stone)
+        let ice_ball = Item::from_name("minecraft:ice_ball").unwrap();
+        let ib_entry = maps.java_item_entry(i32::from(ice_ball.0)).unwrap();
+        assert_eq!(ib_entry.name, "minecraft:snowball");
+
+        // 2. Fallback entity helper maps frostbite & ice_ball
+        assert_eq!(map_java_entity_name("minecraft:frostbite"), "minecraft:stray");
+        assert_eq!(map_java_entity_name("minecraft:ice_ball"), "minecraft:snowball");
+
+        // 3. `ice_caves` maps to ice_plains_spikes (140) both by name AND by synced Java biome id
+        let ice_caves_id = mc_data::synced::biome_id("minecraft:ice_caves").unwrap();
+        assert_eq!(maps.java_biome_name_to_bedrock("minecraft:ice_caves"), 140);
+        assert_eq!(maps.java_biome_id_to_bedrock(u32::from(ice_caves_id)), 140);
+        let desert_id = mc_data::synced::biome_id("minecraft:desert").unwrap();
+        assert_eq!(maps.java_biome_id_to_bedrock(u32::from(desert_id)), 2);
+
+        // 4. Stale archive guard rejects mismatched java_protocol and mismatched block_states count
+        let mut stale_proto = BedrockMappings::build_fallback();
+        stale_proto.java_protocol = mc_data::PROTOCOL_VERSION - 1;
+        let bytes = stale_proto.encode_archive().unwrap();
+        assert!(
+            BedrockMappings::decode_archive(&bytes).is_err(),
+            "stale java_protocol archive must be rejected"
+        );
+        let mut stale_blocks = BedrockMappings::build_fallback();
+        stale_blocks.block_states.pop();
+        let bytes2 = stale_blocks.encode_archive().unwrap();
+        assert!(
+            BedrockMappings::decode_archive(&bytes2).is_err(),
+            "mismatched block_states count archive must be rejected"
+        );
+    }
 }
 
 /// Canonical runtime Bedrock blockstate overrides covering:
@@ -2042,6 +2268,142 @@ fn canonical_bedrock_block_override(bs: BlockState) -> Option<(u32, bool)> {
                 ],
             ) as u32;
             Some((rid, false))
+        }
+        // Java 26.4 blocks -> shape-preserving BDS 1.26.66 runtime hashes with full state conversion
+        // so both freshly extracted archives and older archives map every state accurately.
+        "minecraft:snow_bricks" => Some((bedrock_block_state_hash("minecraft:snow", &[]) as u32, false)),
+        "minecraft:packed_ice_bricks" | "minecraft:chiseled_packed_ice" => {
+            Some((bedrock_block_state_hash("minecraft:packed_ice", &[]) as u32, false))
+        }
+        "minecraft:polished_calcite" | "minecraft:polished_calcite_bricks" => {
+            Some((bedrock_block_state_hash("minecraft:calcite", &[]) as u32, false))
+        }
+        "minecraft:chiseled_soulshale" => {
+            Some((bedrock_block_state_hash("minecraft:soul_soil", &[]) as u32, false))
+        }
+        "minecraft:brittle_ice" => {
+            let age = bs
+                .property("age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 3);
+            let rid = bedrock_block_state_hash("minecraft:frosted_ice", &[("age", Tag::Int(age))]) as u32;
+            Some((rid, false))
+        }
+        "minecraft:ice_crystal" => {
+            let wl = bs.property("waterlogged") == Some("true");
+            let face = bs.property("facing").unwrap_or("up");
+            let rid = bedrock_block_state_hash(
+                "minecraft:amethyst_cluster",
+                &[("minecraft:block_face", Tag::String(face.to_string()))],
+            ) as u32;
+            Some((rid, wl))
+        }
+        "minecraft:icicle" => {
+            let wl = bs.property("waterlogged") == Some("true");
+            let thick = match bs.property("thickness").unwrap_or("tip") {
+                "tip_merge" => "merge",
+                other => other,
+            };
+            let hanging = i8::from(bs.property("vertical_direction") == Some("down"));
+            let rid = bedrock_block_state_hash(
+                "minecraft:pointed_dripstone",
+                &[
+                    ("dripstone_thickness", Tag::String(thick.to_string())),
+                    ("hanging", Tag::Byte(hanging)),
+                ],
+            ) as u32;
+            Some((rid, wl))
+        }
+        "minecraft:calcite_pillar" => {
+            let axis = bs.property("axis").unwrap_or("y");
+            let rid = bedrock_block_state_hash(
+                "minecraft:quartz_pillar",
+                &[("pillar_axis", Tag::String(axis.to_string()))],
+            ) as u32;
+            Some((rid, false))
+        }
+        bname @ ("minecraft:snow_brick_slab"
+        | "minecraft:packed_ice_brick_slab"
+        | "minecraft:calcite_slab"
+        | "minecraft:polished_calcite_slab"
+        | "minecraft:polished_calcite_brick_slab") => {
+            let wl = bs.property("waterlogged") == Some("true");
+            let ty = bs.property("type").unwrap_or("bottom");
+            let is_double = ty == "double";
+            let vhalf = if ty == "top" { "top" } else { "bottom" };
+            let target = match (bname, is_double) {
+                ("minecraft:snow_brick_slab", false) => "minecraft:quartz_slab",
+                ("minecraft:snow_brick_slab", true) => "minecraft:quartz_double_slab",
+                ("minecraft:packed_ice_brick_slab", false) => "minecraft:prismarine_brick_slab",
+                ("minecraft:packed_ice_brick_slab", true) => "minecraft:prismarine_brick_double_slab",
+                ("minecraft:calcite_slab", false) => "minecraft:diorite_slab",
+                ("minecraft:calcite_slab", true) => "minecraft:diorite_double_slab",
+                (_, false) => "minecraft:polished_diorite_slab",
+                (_, true) => "minecraft:polished_diorite_double_slab",
+            };
+            let rid = bedrock_block_state_hash(
+                target,
+                &[("minecraft:vertical_half", Tag::String(vhalf.to_string()))],
+            ) as u32;
+            Some((rid, wl))
+        }
+        bname @ ("minecraft:snow_brick_stairs"
+        | "minecraft:packed_ice_brick_stairs"
+        | "minecraft:calcite_stairs"
+        | "minecraft:polished_calcite_stairs"
+        | "minecraft:polished_calcite_brick_stairs") => {
+            let wl = bs.property("waterlogged") == Some("true");
+            let target = map_java_block_name(bname);
+            let dir = match bs.property("facing").unwrap_or("east") {
+                "east" => 0,
+                "west" => 1,
+                "south" => 2,
+                "north" => 3,
+                _ => 0,
+            };
+            let upside_down = i8::from(bs.property("half") == Some("top"));
+            let corner = match bs.property("shape").unwrap_or("straight") {
+                "inner_left" => "inner_left",
+                "inner_right" => "inner_right",
+                "outer_left" => "outer_left",
+                "outer_right" => "outer_right",
+                _ => "none",
+            };
+            let rid = bedrock_block_state_hash(
+                target,
+                &[
+                    ("minecraft:corner", Tag::String(corner.to_string())),
+                    ("upside_down_bit", Tag::Byte(upside_down)),
+                    ("weirdo_direction", Tag::Int(dir)),
+                ],
+            ) as u32;
+            Some((rid, wl))
+        }
+        bname @ ("minecraft:snow_brick_wall"
+        | "minecraft:packed_ice_brick_wall"
+        | "minecraft:calcite_wall"
+        | "minecraft:polished_calcite_wall"
+        | "minecraft:polished_calcite_brick_wall") => {
+            let wl = bs.property("waterlogged") == Some("true");
+            let target = map_java_block_name(bname);
+            let conn = |k: &str| match bs.property(k).unwrap_or("none") {
+                "low" => "short",
+                "tall" => "tall",
+                _ => "none",
+            };
+            let post = i8::from(bs.property("up") != Some("false"));
+            let rid = bedrock_block_state_hash(
+                target,
+                &[
+                    ("wall_connection_type_east", Tag::String(conn("east").to_string())),
+                    ("wall_connection_type_north", Tag::String(conn("north").to_string())),
+                    ("wall_connection_type_south", Tag::String(conn("south").to_string())),
+                    ("wall_connection_type_west", Tag::String(conn("west").to_string())),
+                    ("wall_post_bit", Tag::Byte(post)),
+                ],
+            ) as u32;
+            Some((rid, wl))
         }
         _ => None,
     }

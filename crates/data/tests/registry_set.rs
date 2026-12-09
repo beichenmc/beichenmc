@@ -124,24 +124,35 @@ fn pack_load_sorted_union_and_tag_merge() {
     assert_eq!(set.biome_name(aa), Some("terralith:aa_valley"));
 
     // Pack-replaced vanilla doc: the SNBT is re-encoded from the
-    // pack JSON (temperature 1.2f), not the base's 0.8f.
+    // pack JSON in 26.4 flat format (root temperature 1.2f, "#rrggbb"
+    // color strings, no nested `climate`), and marked non-vanilla-core.
     let synced = set
         .synced_registry("minecraft:worldgen/biome")
         .expect("biome reg");
     let plains_idx = synced.entries.iter().position(|e| e == "minecraft:plains").unwrap();
+    assert!(!synced.from_vanilla_core[plains_idx]);
+    assert!(!synced.data[plains_idx].contains("climate:"));
     assert!(
         synced.data[plains_idx].contains("temperature:1.2f"),
         "re-encoded plains SNBT: {}",
         synced.data[plains_idx]
     );
     assert!(
-        synced.data[plains_idx].contains("water_color:9999999"),
-        "STRING_RGB_COLOR number passthrough: {}",
+        synced.data[plains_idx].contains("water_color:\"#98967f\""),
+        "STRING_RGB_COLOR hex format: {}",
         synced.data[plains_idx]
     );
 
-    // Pack-new biome carries encoded data (client has no pack).
+    // Untouched vanilla biome stays verbatim and marked `from_vanilla_core = true`.
+    let badlands_idx = synced.entries.iter().position(|e| e == "minecraft:badlands").unwrap();
+    assert!(synced.from_vanilla_core[badlands_idx]);
+    assert!(!synced.data[badlands_idx].contains("climate:"));
+    assert!(synced.data[badlands_idx].contains("attributes:"));
+
+    // Pack-new biome carries encoded flat 26.4 data (client has no pack).
     let aa_idx = synced.entries.iter().position(|e| e == "terralith:aa_valley").unwrap();
+    assert!(!synced.from_vanilla_core[aa_idx]);
+    assert!(!synced.data[aa_idx].contains("climate:"));
     assert!(
         synced.data[aa_idx].contains("temperature:0.5f"),
         "new biome SNBT: {}",
@@ -149,6 +160,7 @@ fn pack_load_sorted_union_and_tag_merge() {
     );
     assert!(synced.data[aa_idx].contains("downfall:0.9f"));
     assert!(synced.data[aa_idx].contains("has_precipitation:1b"));
+    assert!(synced.data[aa_idx].contains("water_color:\"#3f76e4\""));
 
     // The dimension_type registry is overlaid too — the
     // full vanilla list is present, with the base doc
@@ -280,4 +292,59 @@ fn identifier_order_path_then_namespace() {
         a_path.cmp(b_path).then_with(|| a_ns.cmp(b_ns))
     });
     assert_eq!(reference, *entries);
+}
+
+#[test]
+fn optional_biome_tag_entries_include_present_and_skip_missing() {
+    let tmp = std::env::temp_dir().join("rs-registry-set-test-optional-tag");
+    let pack = tmp.join("optpack");
+    let _ = std::fs::remove_dir_all(&pack);
+    write_json(
+        &pack,
+        "data/test/worldgen/biome/present_biome.json",
+        r##"{"has_precipitation":true,"temperature":0.6,"downfall":0.5,"effects":{"water_color":"#3f76e4"},"attributes":{"minecraft:visual/sky_color":"#78a7ff"}}"##,
+    );
+    write_json(
+        &pack,
+        "data/test/tags/worldgen/biome/opt.json",
+        r#"{"replace":false,"values":[{"id":"test:present_biome","required":false},{"id":"test:missing_biome","required":false}]}"#,
+    );
+    write_json(
+        &pack,
+        "data/test/dimension_type/custom_sky.json",
+        r##"{"has_fixed_time":true,"has_skylight":true,"has_ceiling":false,"has_ender_dragon_fight":false,"coordinate_scale":2.0,"min_y":0,"height":256,"logical_height":256,"infiniburn":"#minecraft:infiniburn_overworld","ambient_light":0.1,"monster_spawn_block_light_limit":7,"monster_spawn_light_level":{"type":"minecraft:uniform","min_inclusive":0,"max_inclusive":7},"skybox":"end","cardinal_light":"nether","default_clock":"minecraft:overworld","timelines":"#minecraft:in_overworld"}"##,
+    );
+
+    let set = RegistrySet::load(&[pack], test_base).expect("load");
+    let tag = set.biome_tag("test:opt").expect("opt tag");
+    assert_eq!(tag, &[set.biome_id("test:present_biome").unwrap()]);
+
+    let biome_reg = set.synced_registry("minecraft:worldgen/biome").unwrap();
+    let idx = biome_reg.entries.iter().position(|e| e == "test:present_biome").unwrap();
+    assert!(!biome_reg.from_vanilla_core[idx]);
+    assert!(biome_reg.data[idx].contains("\"minecraft:visual/sky_color\":\"#78a7ff\""));
+
+    let dt_reg = set.synced_registry("minecraft:dimension_type").unwrap();
+    let dt_idx = dt_reg.entries.iter().position(|e| e == "test:custom_sky").unwrap();
+    assert!(!dt_reg.from_vanilla_core[dt_idx]);
+    let snbt = &dt_reg.data[dt_idx];
+    assert!(snbt.contains("skybox:\"end\""), "flat string skybox: {snbt}");
+    assert!(snbt.contains("cardinal_light:\"nether\""), "flat string cardinal_light: {snbt}");
+    assert!(snbt.contains("monster_spawn_block_light_limit:7"), "root monster_spawn_block_light_limit: {snbt}");
+    assert!(snbt.contains("default_clock:\"minecraft:overworld\""), "default_clock: {snbt}");
+    assert!(!snbt.contains("monster_settings:"), "must not emit nested monster_settings: {snbt}");
+}
+
+#[test]
+fn invalid_pack_biome_returns_load_error() {
+    let tmp = std::env::temp_dir().join("rs-registry-set-test-bad-biome");
+    let pack = tmp.join("badpack");
+    let _ = std::fs::remove_dir_all(&pack);
+    write_json(
+        &pack,
+        "data/test/worldgen/biome/broken.json",
+        r#"{"has_precipitation":true,"temperature":0.5,"downfall":0.5,"effects":{}}"#,
+    );
+    let err = RegistrySet::load(&[pack], test_base).err().expect("missing water_color must error");
+    assert!(err.contains("water_color"), "error should mention water_color: {err}");
 }

@@ -352,6 +352,7 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
     //    or the mode consumed the stacks (`getDrops().clear()` in Meetups death-chest scenarios). The cursor and the
     //    2x2 grid are not part of it: they drop when `PlayerList.respawn` removes this player (`respawn_with`).
     let mode_consumed = outcome.suppress_drops;
+    let final_drops = outcome.drops.unwrap_or(drops);
     if scatter {
         // `Inventory.dropAll` (`Inventory`): each stack's origin and velocity come from the player (its eye,
         // its own `Entity.random`), drawn before any slot is cleared, so no lookup after a stack has left the inventory
@@ -362,7 +363,7 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
             let scattered: Vec<_> = if mode_consumed {
                 Vec::new()
             } else {
-                drops.into_iter().filter(|s| s.count > 0).map(|s| (beichen_state::entity_util::inventory_drop(p), s)).collect()
+                final_drops.into_iter().filter(|s| s.count > 0).map(|s| (beichen_state::entity_util::inventory_drop(p), s)).collect()
             };
             for s in p.inventory.slots.iter_mut() {
                 *s = Slot(None);
@@ -381,7 +382,8 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
     // respawn: `restoreFrom` transfers them (`ServerPlayer`).
     {
         let p = server.players().players.get(&eid).unwrap();
-        let xp_reward = if scatter && !p.experience_consumed { (p.xp_level * 7).min(100) } else { 0 };
+        let default_xp = if scatter && !p.experience_consumed { (p.xp_level * 7).min(100) } else { 0 };
+        let xp_reward = outcome.dropped_xp.unwrap_or(default_xp).max(0);
         if xp_reward > 0 {
             let (pos, lvl) = (p.pos, p.level);
             server.spawn_experience_orb(lvl, pos, xp_reward);
@@ -480,7 +482,7 @@ pub fn prevents_equipment_drop(stack: &ItemStack) -> bool {
     let Some(DataComponent::Enchantments(list)) = stack.patch.get(mc_data::components::ENCHANTMENTS) else {
         return false;
     };
-    let reg = mc_rules::enchant::registry();
+    let reg = mc_rules::enchant::active_registry();
     list.iter().any(|(id, level)| {
         *level > 0
             && reg

@@ -1267,6 +1267,14 @@ fn project_smithing_transform_row(
     }
 }
 
+/// Project a vanilla `minecraft:smithing_trim` recipe into Bedrock `CraftingData` for
+/// recipe-book / smithing-table UI discovery.
+///
+/// Like furnace/cooking rows, smithing-trim rows are intentionally NOT inserted into
+/// `by_network_id` (`lookup_vanilla_recipe`): a trim recipe has no static output item
+/// (its output equals the player's base armor stack with the selected trim component
+/// applied), so actual crafting is executed by the smithing-table slot handler rather
+/// than fixed-output `CraftRecipeAuto`.
 fn project_smithing_trim_row(
     maps: &BedrockMappings,
     id: &str,

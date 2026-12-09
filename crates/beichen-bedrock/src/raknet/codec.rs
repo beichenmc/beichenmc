@@ -396,17 +396,27 @@ pub fn encode_connected_pong(ping_time: i64, pong_time: i64) -> Vec<u8> {
 // FrameSet (`0x80..=0x8F`) & ACK/NACK (`0xC0`/`0xA0`)
 // ============================================================================
 
-pub fn encode_frame_set(fs: &FrameSet) -> Vec<u8> {
+/// Maximum single RakNet frame payload size in bytes (`u16::MAX / 8 = 8191`, since the
+/// wire header stores payload length in bits as a `u16`).
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 8191;
+
+pub fn try_encode_frame_set(fs: &FrameSet) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.push(0x84); // VALID | DATA
     write_u24_le(&mut out, fs.sequence_number);
     for f in &fs.frames {
+        if f.payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+            bail!(
+                "RakNet frame payload ({} bytes) exceeds 16-bit wire limit ({MAX_FRAME_PAYLOAD_BYTES} bytes)",
+                f.payload.len()
+            );
+        }
         let mut flags = (f.reliability as u8) << 5;
         if f.split.is_some() {
             flags |= 0x10;
         }
         out.push(flags);
-        let bit_len = (f.payload.len() as u16).wrapping_mul(8);
+        let bit_len = (f.payload.len() as u16) * 8;
         out.extend_from_slice(&bit_len.to_be_bytes());
         if f.reliability.is_reliable() {
             write_u24_le(&mut out, f.reliable_index.unwrap_or(0));
@@ -425,7 +435,11 @@ pub fn encode_frame_set(fs: &FrameSet) -> Vec<u8> {
         }
         out.extend_from_slice(&f.payload);
     }
-    out
+    Ok(out)
+}
+
+pub fn encode_frame_set(fs: &FrameSet) -> Vec<u8> {
+    try_encode_frame_set(fs).expect("RakNet frame payload exceeds 8191-byte wire limit")
 }
 
 pub fn decode_frame_set(buf: &[u8]) -> Result<FrameSet> {

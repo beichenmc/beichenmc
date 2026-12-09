@@ -104,7 +104,7 @@ impl PackMeta {
             _ => String::new(),
         };
 
-        let (min_format, max_format) = parse_format_range(pack);
+        let (min_format, max_format) = parse_format_range(pack)?;
 
         let mut overlays = Vec::new();
         if let Some(entries) = root
@@ -114,23 +114,21 @@ impl PackMeta {
         {
             for entry in entries {
                 let Some(obj) = entry.as_object() else {
-                    continue;
+                    return Err("pack.mcmeta overlay entry must be an object".to_string());
                 };
                 let Some(dir) = obj.get("directory").and_then(Value::as_str) else {
-                    continue;
+                    return Err("pack.mcmeta overlay entry missing string `directory`".to_string());
                 };
                 if !is_safe_overlay_dir(dir) {
                     tracing::warn!("pack.mcmeta: ignoring unsafe overlay directory `{dir}`");
                     continue;
                 }
-                let (min_f, max_f) = parse_overlay_range(obj);
-                if let (Some(min_format), Some(max_format)) = (min_f, max_f) {
-                    overlays.push(PackOverlay {
-                        directory: dir.to_string(),
-                        min_format,
-                        max_format,
-                    });
-                }
+                let (min_format, max_format) = parse_overlay_range(obj)?;
+                overlays.push(PackOverlay {
+                    directory: dir.to_string(),
+                    min_format,
+                    max_format,
+                });
             }
         }
 
@@ -142,26 +140,24 @@ impl PackMeta {
         {
             for block in blocks {
                 let Some(obj) = block.as_object() else {
-                    continue;
+                    return Err("pack.mcmeta filter.block entry must be an object".to_string());
                 };
-                let ns_re = match obj.get("namespace").and_then(Value::as_str) {
-                    Some(pat) => match compile_filter_regex(pat) {
-                        Ok(r) => Some(r),
-                        Err(e) => {
-                            tracing::warn!("pack.mcmeta: ignoring invalid filter namespace regex `{pat}`: {e}");
-                            continue;
-                        }
-                    },
+                let ns_re = match obj.get("namespace") {
+                    Some(Value::String(pat)) => Some(compile_filter_regex(pat).map_err(|e| {
+                        format!("pack.mcmeta invalid filter namespace regex `{pat}`: {e}")
+                    })?),
+                    Some(_) => {
+                        return Err("pack.mcmeta filter.block `namespace` must be a string".to_string());
+                    }
                     None => None,
                 };
-                let path_re = match obj.get("path").and_then(Value::as_str) {
-                    Some(pat) => match compile_filter_regex(pat) {
-                        Ok(r) => Some(r),
-                        Err(e) => {
-                            tracing::warn!("pack.mcmeta: ignoring invalid filter path regex `{pat}`: {e}");
-                            continue;
-                        }
-                    },
+                let path_re = match obj.get("path") {
+                    Some(Value::String(pat)) => Some(compile_filter_regex(pat).map_err(|e| {
+                        format!("pack.mcmeta invalid filter path regex `{pat}`: {e}")
+                    })?),
+                    Some(_) => {
+                        return Err("pack.mcmeta filter.block `path` must be a string".to_string());
+                    }
                     None => None,
                 };
                 if ns_re.is_some() || path_re.is_some() {
@@ -222,86 +218,126 @@ fn is_safe_overlay_dir(dir: &str) -> bool {
         && !dir.bytes().any(|b| b == 0)
 }
 
-fn parse_version_value(v: &Value, default_minor: u32) -> Option<PackFormatVersion> {
+fn parse_version_value(
+    v: &Value,
+    default_minor: u32,
+    field: &str,
+) -> Result<PackFormatVersion, String> {
     match v {
         Value::Number(n) => n
             .as_u64()
             .and_then(|u| u32::try_from(u).ok())
-            .map(|major| PackFormatVersion::new(major, default_minor)),
-        Value::Array(arr) => {
-            let major = arr.first()?.as_u64().and_then(|u| u32::try_from(u).ok())?;
-            let minor = arr
-                .get(1)
-                .and_then(Value::as_u64)
+            .map(|major| PackFormatVersion::new(major, default_minor))
+            .ok_or_else(|| format!("pack.mcmeta `{field}` must be a non-negative integer")),
+        Value::Array(arr) if !arr.is_empty() && arr.len() <= 2 => {
+            let major = arr[0]
+                .as_u64()
                 .and_then(|u| u32::try_from(u).ok())
-                .unwrap_or(default_minor);
-            Some(PackFormatVersion::new(major, minor))
+                .ok_or_else(|| format!("pack.mcmeta `{field}[0]` must be a non-negative integer"))?;
+            let minor = match arr.get(1) {
+                Some(m) => m
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| format!("pack.mcmeta `{field}[1]` must be a non-negative integer"))?,
+                None => default_minor,
+            };
+            Ok(PackFormatVersion::new(major, minor))
         }
-        _ => None,
+        _ => Err(format!(
+            "pack.mcmeta `{field}` must be an integer or [major, minor] array"
+        )),
     }
 }
 
-fn parse_inclusive_range(v: &Value) -> (Option<PackFormatVersion>, Option<PackFormatVersion>) {
+fn parse_inclusive_range(
+    v: &Value,
+    field: &str,
+) -> Result<(Option<PackFormatVersion>, Option<PackFormatVersion>), String> {
     match v {
         Value::Number(_) => {
-            let min = parse_version_value(v, 0);
-            let max = parse_version_value(v, u32::MAX);
-            (min, max)
+            let min = parse_version_value(v, 0, field)?;
+            let max = parse_version_value(v, u32::MAX, field)?;
+            Ok((Some(min), Some(max)))
         }
-        Value::Array(arr) if arr.len() >= 2 => (
-            parse_version_value(&arr[0], 0),
-            parse_version_value(&arr[1], u32::MAX),
-        ),
-        Value::Object(obj) => (
-            obj.get("min_inclusive").and_then(|x| parse_version_value(x, 0)),
-            obj.get("max_inclusive")
-                .and_then(|x| parse_version_value(x, u32::MAX)),
-        ),
-        _ => (None, None),
+        Value::Array(arr) => {
+            if arr.len() != 2 {
+                return Err(format!(
+                    "pack.mcmeta `{field}` array must have exactly 2 elements"
+                ));
+            }
+            let min = parse_version_value(&arr[0], 0, field)?;
+            let max = parse_version_value(&arr[1], u32::MAX, field)?;
+            Ok((Some(min), Some(max)))
+        }
+        Value::Object(obj) => {
+            let min = match obj.get("min_inclusive") {
+                Some(x) => Some(parse_version_value(x, 0, "min_inclusive")?),
+                None => None,
+            };
+            let max = match obj.get("max_inclusive") {
+                Some(x) => Some(parse_version_value(x, u32::MAX, "max_inclusive")?),
+                None => None,
+            };
+            if min.is_none() && max.is_none() {
+                return Err(format!(
+                    "pack.mcmeta `{field}` object must specify min_inclusive or max_inclusive"
+                ));
+            }
+            Ok((min, max))
+        }
+        _ => Err(format!(
+            "pack.mcmeta `{field}` must be an integer, [min, max], or {{min_inclusive, max_inclusive}}"
+        )),
     }
 }
 
 fn parse_format_range(
     pack: &serde_json::Map<String, Value>,
-) -> (Option<PackFormatVersion>, Option<PackFormatVersion>) {
+) -> Result<(Option<PackFormatVersion>, Option<PackFormatVersion>), String> {
     if pack.contains_key("min_format") || pack.contains_key("max_format") {
-        let min = pack.get("min_format").and_then(|v| parse_version_value(v, 0));
-        let max = pack
-            .get("max_format")
-            .and_then(|v| parse_version_value(v, u32::MAX));
-        return (min, max);
+        let min = match pack.get("min_format") {
+            Some(v) => Some(parse_version_value(v, 0, "min_format")?),
+            None => None,
+        };
+        let max = match pack.get("max_format") {
+            Some(v) => Some(parse_version_value(v, u32::MAX, "max_format")?),
+            None => None,
+        };
+        return Ok((min, max));
     }
     if let Some(sup) = pack.get("supported_formats") {
-        let range = parse_inclusive_range(sup);
-        if range.0.is_some() || range.1.is_some() {
-            return range;
-        }
+        return parse_inclusive_range(sup, "supported_formats");
     }
     if let Some(pf) = pack.get("pack_format") {
-        return (
-            parse_version_value(pf, 0),
-            parse_version_value(pf, u32::MAX),
-        );
+        return Ok((
+            Some(parse_version_value(pf, 0, "pack_format")?),
+            Some(parse_version_value(pf, u32::MAX, "pack_format")?),
+        ));
     }
-    (None, None)
+    Ok((None, None))
 }
 
 fn parse_overlay_range(
     entry: &serde_json::Map<String, Value>,
-) -> (Option<PackFormatVersion>, Option<PackFormatVersion>) {
+) -> Result<(PackFormatVersion, PackFormatVersion), String> {
+    let default_min = PackFormatVersion::new(0, 0);
+    let default_max = PackFormatVersion::new(u32::MAX, u32::MAX);
     if entry.contains_key("min_format") || entry.contains_key("max_format") {
-        let min = entry
-            .get("min_format")
-            .and_then(|v| parse_version_value(v, 0));
-        let max = entry
-            .get("max_format")
-            .and_then(|v| parse_version_value(v, u32::MAX));
-        return (min, max);
+        let min = match entry.get("min_format") {
+            Some(v) => parse_version_value(v, 0, "overlays[].min_format")?,
+            None => default_min,
+        };
+        let max = match entry.get("max_format") {
+            Some(v) => parse_version_value(v, u32::MAX, "overlays[].max_format")?,
+            None => default_max,
+        };
+        return Ok((min, max));
     }
     if let Some(formats) = entry.get("formats") {
-        return parse_inclusive_range(formats);
+        let (min, max) = parse_inclusive_range(formats, "overlays[].formats")?;
+        return Ok((min.unwrap_or(default_min), max.unwrap_or(default_max)));
     }
-    (None, None)
+    Ok((default_min, default_max))
 }
 
 #[cfg(test)]

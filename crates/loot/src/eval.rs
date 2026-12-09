@@ -863,19 +863,13 @@ impl std::fmt::Debug for LootContext<'_> {
 /// (`Enchantment.STREAM_CODEC` = `ByteBufCodecs.holderRegistry`, which writes
 /// the raw id).
 fn enchantment_id(name: &str) -> Option<u16> {
-    synced::entry_id("minecraft:enchantment", &ns_of(name))
+    mc_rules::enchant::active_registry()
+        .id_of(&ns_of(name))
+        .and_then(|id| u16::try_from(id).ok())
 }
 
 fn enchantment_name(entry_id: i32) -> Option<&'static str> {
-    if entry_id < 0 {
-        return None;
-    }
-    synced::ALL
-        .iter()
-        .find(|r| r.name == "minecraft:enchantment")?
-        .entries
-        .get(entry_id as usize)
-        .copied()
+    mc_rules::enchant::active_registry().name_of(entry_id)
 }
 
 /// `ItemEnchantments` map from a stack's patch: `(enchantment name, level)`.
@@ -1203,7 +1197,7 @@ pub trait PredicateLookup {
     fn resolve_predicate(&self, name: &str) -> PredicateResolve<'_>;
 }
 
-fn vanilla_predicate(name: &str) -> Option<&'static LootCondition> {
+pub fn vanilla_predicate(name: &str) -> Option<&'static LootCondition> {
     static VANILLA_PREDICATES: std::sync::LazyLock<rustc_hash::FxHashMap<String, LootCondition>> =
         std::sync::LazyLock::new(|| {
             let mut map = rustc_hash::FxHashMap::default();
@@ -1250,7 +1244,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
             tables,
             visited: Vec::new(),
             out: Vec::new(),
-            enchantments: mc_rules::enchant::registry(),
+            enchantments: mc_rules::enchant::active_registry(),
             modifiers: ctx.item_modifiers,
             keep_empty: false,
         }
@@ -3308,7 +3302,7 @@ mod component_codec_tests {
             stack,
             &ctx,
             None,
-            mc_rules::enchant::registry(),
+            mc_rules::enchant::active_registry(),
             &mut rng,
         );
         assert_eq!(
@@ -3372,7 +3366,7 @@ mod component_codec_tests {
                 stack,
                 &ctx,
                 None,
-                mc_rules::enchant::registry(),
+                mc_rules::enchant::active_registry(),
                 &mut rng,
             );
             assert_eq!(out.patch.get_named(name), Some(&expected), "{name}");

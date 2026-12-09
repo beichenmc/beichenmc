@@ -1,5 +1,5 @@
 //! Version-parameterized `Slot`, `ItemStackTemplate`, `HashedSlot`, `DataComponentPatch`,
-//! `SlotDisplay`, `RecipeDisplay`, and `MerchantOffers` wire translators for 763..=777.
+//! `SlotDisplay`, `RecipeDisplay`, and `MerchantOffers` wire translators for 763..=778.
 
 use mc_protocol::{DecodeError, Encode};
 use uuid::Uuid;
@@ -785,6 +785,7 @@ fn translate_component_patch_inner(
         let mapped_cid = maps.map_registry(RegistryKind::DataComponentType, src, dst, cid);
         let emit = mapped_cid.is_some();
         let mut comp_buf = Vec::new();
+        let mut keep_component = true;
         let extra_hide = if src_delimited {
             let comp_len = read_varint(r)?;
             if comp_len < 0 || comp_len > MAX_UNTRUSTED_COMPONENT_BYTES {
@@ -794,7 +795,7 @@ fn translate_component_patch_inner(
                 });
             }
             let mut comp_slice = read_bytes(r, comp_len as usize)?;
-            translate_single_component(
+            match translate_single_component(
                 short,
                 &mut comp_slice,
                 &mut comp_buf,
@@ -804,7 +805,17 @@ fn translate_component_patch_inner(
                 untrusted,
                 next,
                 cfg,
-            )?
+            ) {
+                Ok(h) => h,
+                Err(_) if !untrusted => {
+                    // For trusted length-delimited patches, the component's exact bytes were
+                    // already consumed via `comp_slice`, so an unknown future component can be
+                    // dropped cleanly instead of failing the entire packet.
+                    keep_component = false;
+                    false
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             translate_single_component(
                 short,
@@ -830,7 +841,7 @@ fn translate_component_patch_inner(
                 });
             }
         }
-        if let Some(dcid) = mapped_cid {
+        if keep_component && let Some(dcid) = mapped_cid {
             if untrusted {
                 if let Some(slot) = out_added.iter_mut().find(|(id, _)| *id == dcid) {
                     slot.1 = comp_buf;
@@ -1039,7 +1050,8 @@ fn translate_single_component(
         | "bucket_entity_data"
         | "recipes"
         | "lock"
-        | "container_loot" => {
+        | "container_loot"
+        | "dispense_behavior" => {
             copy_nbt(r, w)?;
         }
         "entity_data" => {

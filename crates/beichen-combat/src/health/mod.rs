@@ -272,7 +272,7 @@ mod component_patch_removal_tests {
 
     #[test]
     fn removed_weapon_and_blocks_attacks_omitted_from_weapon_components() {
-        let reg = mc_rules::enchant::registry();
+        let reg = mc_rules::enchant::active_registry();
         let axe = stack_with_removed("minecraft:iron_axe", mc_data::components::WEAPON);
         let comps = crate::combat::weapon_components(reg, &axe);
         assert!(!comps.contains_key("minecraft:weapon"));

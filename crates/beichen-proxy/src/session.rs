@@ -580,12 +580,32 @@ async fn drive_session(
                 && state.bans.config().ban_evasion_block
                 && state.auth.is_ready()
                 && !state.bans.is_exempt_name(&username)
-                && let Ok(alts) = state
+            {
+                let alts = match state
                     .auth
                     .store()
                     .list_accounts_by_ip(&peer.ip().to_string())
                     .await
-            {
+                {
+                    Ok(alts) => alts,
+                    Err(e) => {
+                        tracing::error!(
+                            player = %username,
+                            ip = %peer.ip(),
+                            err = %e,
+                            "ban-evasion alt lookup failed (fail-closed lockdown)"
+                        );
+                        state
+                            .metrics
+                            .bans_login_blocked
+                            .fetch_add(1, Ordering::Relaxed);
+                        let screen = state.brand_text(
+                            "北辰 — Error de seguridad / Security Check Unavailable\n\nNo se pudo verificar el estado de sanciones. Intenta de nuevo en unos instantes.",
+                        );
+                        send_login_disconnect(client, &screen).await?;
+                        return Ok(());
+                    }
+                };
                 for alt in alts {
                     if alt.eq_ignore_ascii_case(&username) {
                         continue;

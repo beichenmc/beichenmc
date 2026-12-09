@@ -1,9 +1,9 @@
-//! Bidirectional Text Component wire & schema translator across protocols `763 (1.20.1) ..= 777 (26.3)`.
+//! Bidirectional Text Component wire & schema translator across protocols `763 (1.20.1) ..= 778 (26.4)`.
 //!
-//! Three wire/schema regimes exist across `763..=777`:
+//! Three wire/schema regimes exist across `763..=778`:
 //! - `1.20.1..=1.20.2` (`763..=764`): UTF-8 JSON string (max 262,144 chars), camelCase `clickEvent`/`hoverEvent`
 //! - `1.20.3..=1.21.4` (`765..=769`): anonymous Network NBT, camelCase `clickEvent`/`hoverEvent`
-//! - `1.21.5..=26.3` (`770..=777`): anonymous Network NBT, snake_case `click_event`/`hover_event`
+//! - `1.21.5..=26.4` (`770..=778`): anonymous Network NBT, snake_case `click_event`/`hover_event`
 //!
 //! When both `src` and `dst` are in the same regime, every helper fast-paths with zero NBT/JSON
 //! parsing overhead!
@@ -348,7 +348,8 @@ fn sanitize_show_item_fields(item: &mut Compound, src: ProtocolVersion, dst: Pro
             || (src >= ProtocolVersion::V1_21_9 && dst < ProtocolVersion::V1_21_9)
             || (src >= ProtocolVersion::V1_21_11 && dst < ProtocolVersion::V1_21_11)
             || (src >= ProtocolVersion::V26_1 && dst < ProtocolVersion::V26_1)
-            || (src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3);
+            || (src >= ProtocolVersion::V26_3 && dst < ProtocolVersion::V26_3)
+            || (src >= ProtocolVersion::V26_4 && dst < ProtocolVersion::V26_4);
         if crosses_component_era {
             item.remove("components");
         }

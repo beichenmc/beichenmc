@@ -19,7 +19,8 @@
 //! `minecraft:block/fast_cooking` block (smoker, blast furnace). Both files
 //! come from `tools/extractor/gen_cooking.js`.
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, RwLock};
 
 use mc_data::item::Item;
 use mc_protocol::item::ItemStack;
@@ -79,6 +80,59 @@ impl CookingRecipe {
     }
 }
 
+/// Parse one cooking recipe JSON object (vanilla extracted row or datapack
+/// `data/<ns>/recipe/*.json` with `"_id"` injected).
+pub(crate) fn parse_cooking_recipe(v: &serde_json::Value) -> Option<CookingRecipe> {
+    let kind = match v.get("type").and_then(|t| t.as_str()) {
+        Some("minecraft:smelting") => CookingKind::Smelting,
+        Some("minecraft:blasting") => CookingKind::Blasting,
+        Some("minecraft:smoking") => CookingKind::Smoking,
+        Some("minecraft:campfire_cooking") => CookingKind::Campfire,
+        _ => return None,
+    };
+    let input = v.get("ingredient").and_then(parse_ingredient)?;
+    let result = v.get("result").and_then(parse_result)?;
+    let id = v.get("_id").and_then(|s| s.as_str())?;
+    let default_time = match kind {
+        CookingKind::Smelting => 200,
+        CookingKind::Blasting | CookingKind::Smoking => 100,
+        CookingKind::Campfire => 600,
+    };
+    let cooking_time = v
+        .get("cookingtime")
+        .and_then(|c| c.as_i64())
+        .map(|c| c as i32)
+        .unwrap_or(default_time);
+    let experience = v.get("experience").and_then(|e| e.as_f64()).unwrap_or(0.0) as f32;
+    Some(CookingRecipe {
+        id: id.to_owned().leak(),
+        kind,
+        input,
+        result,
+        cooking_time,
+        experience,
+    })
+}
+
+static HAS_DATAPACK_COOKING: AtomicBool = AtomicBool::new(false);
+static DATAPACK_COOKING: RwLock<Vec<&'static CookingRecipe>> = RwLock::new(Vec::new());
+
+pub(crate) fn set_datapack_recipes(list: Vec<&'static CookingRecipe>) {
+    let has = !list.is_empty();
+    *DATAPACK_COOKING.write().unwrap_or_else(|e| e.into_inner()) = list;
+    HAS_DATAPACK_COOKING.store(has, Ordering::Release);
+}
+
+pub fn datapack_recipes() -> Vec<&'static CookingRecipe> {
+    if !HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    DATAPACK_COOKING
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Every cooking recipe in vanilla id order (`RecipeManager.prepare` order
 /// across all four types — the order `find_cooking` scans).
 static RECIPES: LazyLock<Vec<CookingRecipe>> = LazyLock::new(|| {
@@ -88,39 +142,10 @@ static RECIPES: LazyLock<Vec<CookingRecipe>> = LazyLock::new(|| {
         .expect("cooking.json");
     let mut out = Vec::with_capacity(json.len());
     for v in &json {
-        let kind = match v.get("type").and_then(|t| t.as_str()) {
-            Some("minecraft:smelting") => CookingKind::Smelting,
-            Some("minecraft:blasting") => CookingKind::Blasting,
-            Some("minecraft:smoking") => CookingKind::Smoking,
-            Some("minecraft:campfire_cooking") => CookingKind::Campfire,
-            other => {
-                tracing::warn!("dropped cooking recipe with type {other:?}");
-                continue;
-            }
-        };
-        let Some(input) = v.get("ingredient").and_then(parse_ingredient) else {
-            tracing::warn!("cooking recipe without parsable ingredient: {v}");
-            continue;
-        };
-        let Some(result) = v.get("result").and_then(parse_result) else {
-            tracing::warn!("cooking recipe without parsable result: {v}");
-            continue;
-        };
-        let Some(id) = v.get("_id").and_then(|s| s.as_str()) else {
-            tracing::warn!("dropped cooking recipe without an id: {v}");
-            continue;
-        };
-        out.push(CookingRecipe {
-            id: id.to_owned().leak(),
-            kind,
-            input,
-            result,
-            cooking_time: v
-                .get("cookingtime")
-                .and_then(|c| c.as_i64())
-                .expect("cookingtime is required on 26.3 cooking recipes") as i32,
-            experience: v.get("experience").and_then(|e| e.as_f64()).unwrap_or(0.0) as f32,
-        });
+        match parse_cooking_recipe(v) {
+            Some(r) => out.push(r),
+            None => tracing::warn!("dropped cooking recipe: {v}"),
+        }
     }
     tracing::info!("loaded {} cooking recipes", out.len());
     out
@@ -133,13 +158,34 @@ pub fn recipes() -> &'static [CookingRecipe] {
 
 /// `RecipeManager.CachedCheck.getRecipeFor` / `RecipeMap.getRecipesFor` →
 /// `findFirst` — the first recipe of `kind` whose ingredient matches.
+/// Datapack cooking recipes are checked first; disabled/masked vanilla ids are skipped.
 pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<&'static CookingRecipe> {
-    RECIPES.iter().find(|r| r.kind == kind && r.matches(input))
+    if HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
+        let dp = DATAPACK_COOKING.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = dp.iter().find(|r| r.kind == kind && r.matches(input)) {
+            return Some(r);
+        }
+    }
+    let any_disabled = crate::recipes::has_disabled_vanilla();
+    RECIPES.iter().find(|r| {
+        r.kind == kind
+            && !(any_disabled && crate::recipes::is_vanilla_disabled(r.id))
+            && r.matches(input)
+    })
 }
 
 /// `RecipeManager.byKey` — recipe id → row (used by the furnace XP award,
 /// which stores ids in `RecipesUsed`).
 pub fn recipe_by_id(id: &str) -> Option<&'static CookingRecipe> {
+    if HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
+        let dp = DATAPACK_COOKING.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = dp.iter().find(|r| r.id == id) {
+            return Some(r);
+        }
+    }
+    if crate::recipes::has_disabled_vanilla() && crate::recipes::is_vanilla_disabled(id) {
+        return None;
+    }
     RECIPES.iter().find(|r| r.id == id)
 }
 

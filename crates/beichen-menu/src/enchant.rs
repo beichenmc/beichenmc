@@ -191,7 +191,7 @@ fn offer_list(
 /// `EnchantItemEvent.getEnchantsToAdd` keys
 /// (`ItemEnchantments.STREAM_CODEC`'s id space).
 pub fn enchantment_name(id: i32) -> Option<String> {
-    mc_rules::enchant::registry().name_of(id).map(str::to_string)
+    mc_rules::enchant::active_registry().name_of(id).map(str::to_string)
 }
 
 /// `EnchantmentMenu.clickMenuButton` enchant application:
@@ -623,13 +623,7 @@ pub(crate) fn is_curse(entry_id: i32) -> bool {
 /// Synced-registry name for a plain `minecraft:enchantment` registry id (the
 /// value `ItemEnchantments.STREAM_CODEC` writes via `holderRegistry`).
 fn synced_enchantment_name(entry_id: i32) -> Option<&'static str> {
-    if entry_id < 0 {
-        return None;
-    }
-    let reg = mc_data::synced::ALL
-        .iter()
-        .find(|r| r.name == "minecraft:enchantment")?;
-    reg.entries.get(entry_id as usize).copied()
+    mc_rules::enchant::active_registry().name_of(entry_id)
 }
 
 fn upsert_ench(map: &mut Vec<(i32, i32)>, id: i32, level: i32) {

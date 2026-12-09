@@ -1007,10 +1007,13 @@ impl GameHooks for PluginGame {
             return DeathOutcome {
                 suppress_drops: false,
                 suppress_message: guest_owns_line,
+                ..DeathOutcome::default()
             };
         }
         let event = Event::PlayerDeath(super::api::extras::death_record(server, &info));
         let sp: HostPtr = host_ptr(server);
+        let mut inner_drops = None;
+        let mut inner_dropped_xp = None;
         let event = self.plugins.dispatch(sp, event, |e| {
             if let Event::PlayerDeath(ev) = e {
                 let server = unsafe { sp.unwrap().as_mut() };
@@ -1022,6 +1025,8 @@ impl GameHooks for PluginGame {
                     if outcome.suppress_message {
                         ev.show_death_message = false;
                     }
+                    inner_drops = outcome.drops;
+                    inner_dropped_xp = outcome.dropped_xp;
                 }
             }
         });
@@ -1029,6 +1034,8 @@ impl GameHooks for PluginGame {
             return DeathOutcome {
                 suppress_drops: !ev.keep_drops,
                 suppress_message: !ev.show_death_message,
+                drops: inner_drops,
+                dropped_xp: inner_dropped_xp,
             };
         }
         DeathOutcome::default()

@@ -1130,3 +1130,17 @@ fn viewdistance_requires_op_level_2_and_validates_min_2() {
     // Values above the default max still parse so the handler can report the configured max.
     assert!(d.parse_as("viewdistance 20", 2).is_some_and(|p| p.ok));
 }
+
+#[test]
+fn mobcap_requires_op_level_2_and_validates_categories_and_min_0() {
+    let d = fresh();
+    for line in ["mobcap", "mobcap monsters", "mobcap monsters 12", "mobcap animals 0"] {
+        let (msg, cursor) = d.parse_failure(line, 0);
+        assert_eq!(msg, lang_msg(UNKNOWN_COMMAND, &[]), "{line}");
+        assert_eq!(cursor, 0, "{line}");
+        assert!(d.parse_as(line, 1).is_none(), "{line} must be hidden at op level 1");
+        assert!(d.parse_as(line, 2).is_some_and(|p| p.ok), "{line} must parse at op level 2");
+    }
+    assert!(d.parse_as("mobcap monsters -1", 2).is_none(), "negative limits must fail parse");
+    assert!(d.parse_as("mobcap bogus 10", 2).is_none(), "unknown categories must fail parse");
+}

@@ -392,7 +392,7 @@ impl Overlay {
                     .json("worldgen/carver", id)
                     .or_else(|| crate::biome_source::configured_carver_json(id))
                 else {
-                    continue;
+                    return Err(format!("worldgen/biome {name}: unknown carver {id}"));
                 };
                 let v: Value =
                     serde_json::from_str(json).map_err(|e| format!("worldgen/carver {id}: {e}"))?;
@@ -514,11 +514,24 @@ impl Overlay {
         // the document and field instead.
         let data = WorldgenData::Overlaid(Arc::new(overlay));
         validate_biome_sources(&data)?;
-        match data {
-            WorldgenData::Overlaid(overlay) => Arc::try_unwrap(overlay)
-                .map_err(|_| "overlay validation retained a reference".to_string()),
-            WorldgenData::Vanilla => unreachable!("constructed as an overlay"),
+        // P1-05: rebuild per-preset decoration `step_data` and `preset_biome_masks`
+        // from the overlaid biome sources (already in overlay biome id space) so
+        // placed features referenced only by pack-new biomes actually generate.
+        let mut preset_possible: Vec<(&'static str, Vec<u16>)> = Vec::with_capacity(3);
+        for preset in ["overworld", "nether", "end"] {
+            let source = crate::biome_source::BiomeSource::from_data(&data, preset);
+            let possible = crate::feature::registry::possible_biomes_with(&data, &source);
+            preset_possible.push((preset, possible));
         }
+        let mut overlay = match data {
+            WorldgenData::Overlaid(overlay) => Arc::try_unwrap(overlay)
+                .map_err(|_| "overlay validation retained a reference".to_string())?,
+            WorldgenData::Vanilla => unreachable!("constructed as an overlay"),
+        };
+        for (preset, possible) in preset_possible {
+            overlay.features.rebuild_steps_for_preset(preset, possible);
+        }
+        Ok(overlay)
     }
 
     fn biome_id(&self, name: &str) -> Option<u16> {
@@ -730,7 +743,7 @@ mod validation_tests {
         std::fs::create_dir_all(dir.join("data")).expect("pack data dir");
         std::fs::write(
             dir.join("pack.mcmeta"),
-            r#"{"pack":{"pack_format":107,"description":"biome-source validation test"}}"#,
+            r#"{"pack":{"min_format":1,"max_format":200,"description":"biome-source validation test"}}"#,
         )
         .expect("pack.mcmeta");
         for (rel, body) in files {

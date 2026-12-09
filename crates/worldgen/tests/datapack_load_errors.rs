@@ -27,7 +27,7 @@ fn pack(name: &str, files: &[(&str, &str)]) -> PathBuf {
     std::fs::create_dir_all(dir.join("data")).expect("pack data dir");
     std::fs::write(
         dir.join("pack.mcmeta"),
-        r#"{"pack":{"pack_format":107,"description":"load-error test"}}"#,
+        r#"{"pack":{"min_format":1,"max_format":200,"description":"load-error test"}}"#,
     )
     .expect("pack.mcmeta");
     for (rel, body) in files {

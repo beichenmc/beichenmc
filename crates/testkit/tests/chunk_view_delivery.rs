@@ -727,3 +727,51 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
         "Wide seen set must converge exactly to view(3)"
     );
 }
+
+#[test]
+fn mobcap_command_enforces_op_level_ceiling_and_updates_live_spawn_knobs() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, "CapOp");
+    c.sync(&mut srv, 4);
+    let eid = srv.eid("CapOp");
+
+    let query = srv.cmd("mobcap");
+    assert!(query.contains("monsters=70"), "default monsters cap missing: {query}");
+    assert!(query.contains("max: 128"), "default max cap missing: {query}");
+
+    // OP levels 0 and 1 must be refused.
+    for level in [0u8, 1] {
+        let out = srv.server.run_command(Some(eid), "CapOp", "mobcap monsters 15", level);
+        assert!(
+            out.contains("Unknown or incomplete command"),
+            "op level {level} must not run /mobcap: {out}"
+        );
+    }
+
+    // OP level 2 updates live cap immediately (including when paper-world overrode it).
+    if let Some(lk) = srv.server.core.level_knobs.get_mut(0).and_then(|o| o.as_mut()) {
+        lk.paper_world.spawn_limits.monster = 25;
+    }
+    let ok = srv.server.run_command(Some(eid), "CapOp", "mobcap monsters 12", 2);
+    assert!(
+        !ok.contains("Unknown") && !ok.contains("exceeds"),
+        "op level 2 should succeed, got: {ok}"
+    );
+    assert_eq!(srv.server.mob_cap("monsters"), Some(12));
+    assert_eq!(srv.server.core.knobs.bukkit.spawn_limits.monsters, 12);
+    if let Some(lk) = srv.server.core.level_knobs.first().and_then(|o| o.as_ref()) {
+        assert_eq!(lk.paper_world.spawn_limits.monster, 12);
+    }
+
+    // Above configured max (128) errors rather than silently clamping.
+    let over = srv.cmd("mobcap monsters 200");
+    assert!(over.contains("exceeds the configured maximum of 128"), "expected max error: {over}");
+    assert_eq!(srv.server.mob_cap("monsters"), Some(12));
+
+    // Raising beichen.mob-cap.max allows higher values.
+    srv.server.core.knobs.beichen.mob_cap.max = 250;
+    let raised = srv.cmd("mobcap monsters 180");
+    assert!(raised.contains("from 12 to 180"), "expected raised cap to apply: {raised}");
+    assert_eq!(srv.server.mob_cap("monsters"), Some(180));
+}

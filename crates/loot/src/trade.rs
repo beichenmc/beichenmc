@@ -221,7 +221,7 @@ pub fn debug_tag_entries(registry: &str, tag: &str) -> Option<Vec<String>> {
 /// Diagnostics: an enchantment's parsed payload subset
 /// (`(max_level, weight, primary_ref)`).
 pub fn debug_enchant_info(name: &str) -> Option<(i32, i32, Option<String>)> {
-    mc_rules::enchant::registry()
+    mc_rules::enchant::active_registry()
         .get(name)
         .map(|d| (d.max_level, d.weight, d.primary_items.clone()))
 }
@@ -234,7 +234,7 @@ pub fn debug_enchant_with_levels(
     options: Option<&[String]>,
     rng: &mut impl LootRng,
 ) -> (Vec<(String, i32)>, Vec<(String, i32)>) {
-    let reg = mc_rules::enchant::registry();
+    let reg = mc_rules::enchant::active_registry();
     let avail = available_enchantments(reg, cost, stack, options);
     let picked = select_enchantment(reg, stack, cost, options, rng);
     (picked, avail)
@@ -247,7 +247,7 @@ pub fn debug_available_enchantments(
     cost: i32,
     options: Option<&[String]>,
 ) -> Vec<(String, i32)> {
-    available_enchantments(mc_rules::enchant::registry(), cost, stack, options)
+    available_enchantments(mc_rules::enchant::active_registry(), cost, stack, options)
 }
 
 /// Diagnostics (parity harness): `EnchantRandomlyFunction`'s item half — the
@@ -260,7 +260,7 @@ pub fn debug_enchant_randomly(
     rng: &mut impl LootRng,
 ) -> Option<ItemStack> {
     enchant_randomly(
-        mc_rules::enchant::registry(),
+        mc_rules::enchant::active_registry(),
         stack.clone(),
         options,
         only_compatible,
@@ -955,7 +955,7 @@ fn apply_modifier(
         }
         TradeModifier::EnchantRandomly { options, only_compatible, include_additional_cost_component } => {
             enchant_randomly(
-                mc_rules::enchant::registry(),
+                mc_rules::enchant::active_registry(),
                 stack,
                 options.as_deref(),
                 *only_compatible,
@@ -967,7 +967,7 @@ fn apply_modifier(
             // `EnchantWithLevelsFunction.run`:
             // the pre-jitter cost is what the component carries.
             let cost = number_get_int(levels, 0, rng);
-            let mut out = enchant_item(mc_rules::enchant::registry(), stack, cost, options.as_deref(), rng);
+            let mut out = enchant_item(mc_rules::enchant::active_registry(), stack, cost, options.as_deref(), rng);
             if *include_additional_cost_component && !out.is_empty() && cost > 0 {
                 crate::eval::set_component(&mut out, "additional_trade_cost", DataComponent::Int(cost));
             }
@@ -1251,7 +1251,7 @@ pub(crate) fn enchant_stack_upgrade(stack: &mut ItemStack, enchantment: &str, le
 /// `EnchantmentHelper.updateEnchantments` — stored for enchanted books,
 /// plain `enchantments` otherwise.
 pub(crate) fn enchant_stack(stack: &mut ItemStack, enchantment: &str, level: i32) {
-    let Some(id) = mc_data::synced::entry_id("minecraft:enchantment", enchantment) else {
+    let Some(id) = mc_rules::enchant::active_registry().id_of(enchantment) else {
         return;
     };
     let key = if stack.item.name() == "minecraft:enchanted_book" {
@@ -1263,9 +1263,9 @@ pub(crate) fn enchant_stack(stack: &mut ItemStack, enchantment: &str, level: i32
         Some(DataComponent::Enchantments(l)) => l.clone(),
         _ => Vec::new(),
     };
-    match list.iter_mut().find(|(i, _)| *i == id as i32) {
+    match list.iter_mut().find(|(i, _)| *i == id) {
         Some((_, lv)) => *lv = (*lv).max(level),
-        None => list.push((id as i32, level)),
+        None => list.push((id, level)),
     }
     crate::eval::set_component(stack, key, DataComponent::Enchantments(list));
 }

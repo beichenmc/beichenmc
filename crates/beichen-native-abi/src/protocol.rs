@@ -66,7 +66,8 @@ pub mod event_mask {
     pub const COMBAT_PACKETS: u64 = 1 << 59;
     pub const SHIELD_DISARM: u64 = 1 << 60;
     pub const LOOT_GENERATE: u64 = 1 << 61;
-    pub const ALL: u64 = (1u64 << 62) - 1;
+    pub const INVENTORY_CHANGED: u64 = 1 << 62;
+    pub const ALL: u64 = (1u64 << 63) - 1;
 }
 
 /// Config passed from `beichen-native-host` into [`crate::AddonInitFn`].
@@ -165,6 +166,43 @@ pub struct PlayerDto {
     #[serde(default)]
     pub hostname: Option<String>,
     pub properties: Vec<ProfilePropertyDto>,
+}
+
+/// Compact per-tick mutable player state emitted only for players whose state changed
+/// since the addon's previous `OnlinePlayerDeltas` poll (omits static identity/profile fields).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayerTickDto {
+    pub eid: i32,
+    pub world: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub on_ground: bool,
+    pub gamemode: i32,
+    pub health: f32,
+    pub max_health: f64,
+    pub absorption: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub xp_level: i32,
+    pub xp_progress: f32,
+    pub fire_ticks: i32,
+    pub fall_distance: f64,
+    pub sneaking: bool,
+    pub sprinting: bool,
+    pub allow_flight: bool,
+    pub flying: bool,
+    pub fly_speed: f32,
+    pub invulnerable: bool,
+    pub dead: bool,
+    pub held_slot: i32,
+    pub op_level: u8,
+    pub ping_ms: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +442,7 @@ pub enum HostRequest (tag = "op") {
 
     // --- Players ---
     OnlinePlayers,
+    OnlinePlayerDeltas,
     GetPlayer { eid: Option<i32>, uuid: Option<String>, name: Option<String> },
     GetOfflinePlayer { name: Option<String>, uuid: Option<String> },
     TeleportPlayer { eid: i32, to: LocationDto },
@@ -539,6 +578,7 @@ pub enum HostResponse (tag = "res") {
     ServerInfo { info: ServerInfoDto },
     RankInfo { primary_group: Option<String>, prefix: Option<String>, suffix: Option<String>, op_level: u8 },
     Players { players: Vec<PlayerDto> },
+    PlayerDeltas { players: Vec<PlayerTickDto> },
     OptPlayer { player: Option<PlayerDto> },
     OfflinePlayer { uuid: Option<String>, name: Option<String>, played_before: bool },
     Worlds { worlds: Vec<WorldDto> },
@@ -623,6 +663,7 @@ pub enum NativeEvent (tag = "event") {
     AttackPacket { eid: i32 },
     ShieldDisarm { attacker_eid: i32, victim_eid: i32 },
     LootGenerate { table: String, killer_eid: Option<i32>, drops_b64: Vec<String> },
+    InventoryChanged { eid: i32, changes: Vec<(u16, String)> },
 }
 }
 

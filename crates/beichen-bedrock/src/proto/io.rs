@@ -156,6 +156,9 @@ impl<'a> BedrockReader<'a> {
         let mut out = 0u32;
         for shift in (0..35).step_by(7) {
             let b = self.read_u8()?;
+            if shift == 28 && (b & 0xF0) != 0 {
+                return Err(BedrockIoError::VarIntOverflow("u32"));
+            }
             out |= u32::from(b & 0x7F) << shift;
             if (b & 0x80) == 0 {
                 return Ok(out);
@@ -173,6 +176,9 @@ impl<'a> BedrockReader<'a> {
         let mut out = 0u64;
         for shift in (0..70).step_by(7) {
             let b = self.read_u8()?;
+            if shift == 63 && (b & 0xFE) != 0 {
+                return Err(BedrockIoError::VarIntOverflow("u64"));
+            }
             out |= u64::from(b & 0x7F) << shift;
             if (b & 0x80) == 0 {
                 return Ok(out);
@@ -191,6 +197,9 @@ impl<'a> BedrockReader<'a> {
         let mut out = 0u128;
         for shift in (0..133).step_by(7) {
             let b = self.read_u8()?;
+            if shift == 126 && (b & 0xFC) != 0 {
+                return Err(BedrockIoError::VarIntOverflow("u128"));
+            }
             out |= u128::from(b & 0x7F) << shift;
             if (b & 0x80) == 0 {
                 return Ok(out);
@@ -415,5 +424,36 @@ impl BedrockWriter {
         self.write_var_i32(p.x);
         self.write_var_i32(p.y);
         self.write_var_i32(p.z);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_varint_final_byte_excess_bits() {
+        // Max valid u32 (0xFFFF_FFFF) uses 0x0F in byte 5; 0x10 sets bit 32 and must error.
+        let mut ok32 = BedrockReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+        assert_eq!(ok32.read_var_u32().unwrap(), u32::MAX);
+        let mut bad32 = BedrockReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10]);
+        assert!(matches!(bad32.read_var_u32(), Err(BedrockIoError::VarIntOverflow("u32"))));
+
+        // Max valid u64 uses 0x01 in byte 10; 0x02 sets bit 64 and must error.
+        let mut ok64 = BedrockReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+        assert_eq!(ok64.read_var_u64().unwrap(), u64::MAX);
+        let mut bad64 = BedrockReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]);
+        assert!(matches!(bad64.read_var_u64(), Err(BedrockIoError::VarIntOverflow("u64"))));
+
+        // Max valid u128 uses 0x03 in byte 19; 0x04 sets bit 128 and must error.
+        let mut buf_ok = [0xFFu8; 19];
+        buf_ok[18] = 0x03;
+        assert_eq!(BedrockReader::new(&buf_ok).read_var_u128().unwrap(), u128::MAX);
+        let mut buf_bad = [0xFFu8; 19];
+        buf_bad[18] = 0x04;
+        assert!(matches!(
+            BedrockReader::new(&buf_bad).read_var_u128(),
+            Err(BedrockIoError::VarIntOverflow("u128"))
+        ));
     }
 }

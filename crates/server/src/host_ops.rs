@@ -190,6 +190,18 @@ impl HostOps for Server {
         Server::request_stop(self);
     }
 
+    fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
+        Server::set_view_distance(self, new_vd)
+    }
+
+    fn mob_cap(&self, category: &str) -> Option<i32> {
+        Server::mob_cap(self, category)
+    }
+
+    fn set_mob_cap(&mut self, category: &str, limit: i32) -> Result<(i32, i32), String> {
+        Server::set_mob_cap(self, category, limit)
+    }
+
     fn has_command_root(&self, name: &str) -> bool {
         self.commands().root_of(name).is_some()
     }

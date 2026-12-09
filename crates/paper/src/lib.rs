@@ -1159,6 +1159,8 @@ pub struct Beichen {
     pub threading: BeichenThreading,
     /// Runtime `/viewdistance` command bounds (`beichen.view-distance`).
     pub view_distance: BeichenViewDistance,
+    /// Runtime `/mobcap` command bounds (`beichen.mob-cap`).
+    pub mob_cap: BeichenMobCap,
 }
 
 /// `beichen.view-distance` — runtime view distance command settings.
@@ -1167,6 +1169,15 @@ pub struct BeichenViewDistance {
     /// Maximum view distance (chunks) allowed by `/viewdistance <chunks>`.
     /// Valid range: `2..=32`. Default: `12`.
     /// YAML: beichen/view-distance/max
+    pub max: i32,
+}
+
+/// `beichen.mob-cap` — runtime mob cap command settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeichenMobCap {
+    /// Maximum per-category spawn limit allowed by `/mobcap <category> <limit>`.
+    /// Valid range: `0..=512`. Default: `128`.
+    /// YAML: beichen/mob-cap/max
     pub max: i32,
 }
 
@@ -1400,6 +1411,7 @@ impl Beichen {
                 tier2_threads: 0,
             },
             view_distance: BeichenViewDistance { max: 12 },
+            mob_cap: BeichenMobCap { max: 128 },
             pregen: BeichenPregen {
                 shape: "square".to_string(),
                 center_x: 0.0,

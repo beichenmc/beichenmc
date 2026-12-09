@@ -539,3 +539,212 @@ fn worldgen_zip_datapack_loads_through_registry_and_worldgen() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_schedule() {
+    let mut srv = TestServer::new().expect("boot");
+    let _c = FakeClient::connect(&mut srv, "AuditTester");
+    srv.tick_n(2);
+    let world = srv.server.core.config.world_dir.clone();
+
+    // P2-06: `/datapack create` must persist existing selection so created pack starts disabled.
+    let created = srv.cmd("datapack create unenabled \"Should stay disabled\"");
+    assert!(created.contains("unenabled"), "create failed: {created}");
+    let pack_disabled = world.join("datapacks/unenabled");
+    fs::create_dir_all(pack_disabled.join("data/unenabled/function")).unwrap();
+    fs::write(
+        pack_disabled.join("data/unenabled/function/nope.mcfunction"),
+        "data modify storage test:audit disabled_ran set value 1\n",
+    )
+    .unwrap();
+    srv.cmd("reload");
+    assert!(
+        !srv.server.core.functions.has(&"unenabled:nope".parse().unwrap()),
+        "newly created datapack must stay disabled across /reload until explicitly enabled"
+    );
+
+    // Build a comprehensive pack covering P1-01, P1-02, P1-07, P1-08, P1-09, P2-14, P2-15.
+    let pack = world.join("datapacks/audit_all");
+    let files: &[(&str, &str)] = &[
+        (
+            "pack.mcmeta",
+            r#"{"pack":{"min_format":1,"max_format":200,"description":"audit fixes"}}"#,
+        ),
+        // P1-01: custom block tag + extension of vanilla tag
+        (
+            "data/audit/tags/block/custom_rocks.json",
+            r#"{"replace":false,"values":["minecraft:granite","minecraft:diorite"]}"#,
+        ),
+        // P1-02: pack biome reloaded live
+        (
+            "data/audit/worldgen/biome/reload_meadow.json",
+            r##"{"has_precipitation":true,"temperature":0.75,"downfall":0.6,"effects":{"water_color":"#3f76e4"},"carvers":[],"features":[],"spawners":{},"spawn_costs":{}}"##,
+        ),
+        // P1-07: atomic macro (line 1 invalid -> line 0 must NOT execute)
+        (
+            "data/audit/function/atomic_macro.mcfunction",
+            "data modify storage test:audit partial set value 1\n$totally_invalid_cmd $(x)\n",
+        ),
+        // P2-14: Long > 2^53 macro precision
+        (
+            "data/audit/function/big_long.mcfunction",
+            "$data modify storage test:audit big set value \"$(n)\"\n",
+        ),
+        // P1-08: custom advancement with function reward
+        (
+            "data/audit/function/adv_reward.mcfunction",
+            "data modify storage test:audit adv_fn_ran set value 42\n",
+        ),
+        (
+            "data/audit/advancement/custom_milestone.json",
+            r#"{
+                "criteria": {"manual": {"trigger": "minecraft:impossible"}},
+                "rewards": {"function": "audit:adv_reward"}
+            }"#,
+        ),
+        // P1-09: custom crafting + smelting recipes
+        (
+            "data/audit/recipe/dirt_to_diamond.json",
+            r#"{
+                "type": "minecraft:crafting_shapeless",
+                "ingredients": ["minecraft:dirt", "minecraft:cobblestone"],
+                "result": {"id": "minecraft:diamond", "count": 2}
+            }"#,
+        ),
+        (
+            "data/audit/recipe/smelt_dirt_gold.json",
+            r#"{
+                "type": "minecraft:smelting",
+                "ingredient": "minecraft:dirt",
+                "result": {"id": "minecraft:gold_ingot"},
+                "experience": 1.0,
+                "cookingtime": 100
+            }"#,
+        ),
+        // P2-15: function tag for `/schedule clear #tag`
+        (
+            "data/audit/function/scheduled_ping.mcfunction",
+            "data modify storage test:audit ping_fired set value 1\n",
+        ),
+        (
+            "data/audit/tags/function/ping_tag.json",
+            r#"{"values":["audit:scheduled_ping"]}"#,
+        ),
+    ];
+    for (rel, body) in files {
+        let p = pack.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+
+    let en = srv.cmd("datapack enable audit_all");
+    assert!(en.contains("audit_all"), "enable failed: {en}");
+
+    // P1-01: custom block tag membership works live after reload
+    let granite_id = mc_data::block::Block::from_name("minecraft:granite").unwrap().0;
+    let stone_id = mc_data::block::Block::from_name("minecraft:stone").unwrap().0;
+    assert!(
+        mc_data::tags::block_contains("audit:custom_rocks", granite_id),
+        "custom block tag must be active after /reload"
+    );
+    assert!(!mc_data::tags::block_contains("audit:custom_rocks", stone_id));
+
+    // P1-02: worldgen overlay was rebuilt on enable/reload
+    let wg = srv
+        .server
+        .services
+        .shared_net
+        .worldgen()
+        .expect("worldgen overlay must be published after /datapack enable");
+    assert!(
+        wg.biome_id("audit:reload_meadow").is_some(),
+        "reloaded worldgen overlay must contain audit:reload_meadow"
+    );
+
+    // P1-06: vanilla predicate resolves in `execute if predicate` and selector `predicate=`
+    if let Some(first_vp) = mc_data::datapack_ids::vanilla("minecraft:predicate")
+        .and_then(|ids| ids.iter().find(|id| mc_loot::vanilla_predicate(id).is_some()).map(|s| s.to_string()))
+    {
+        let ex_out = srv.cmd(&format!("execute if predicate {first_vp}"));
+        assert!(
+            ex_out.starts_with("Test passed") || ex_out.starts_with("Test failed"),
+            "vanilla predicate {first_vp} should evaluate instead of erroring: {ex_out}"
+        );
+    }
+
+    // P1-07: atomic macro instantiation rejects invalid substituted line BEFORE running line 0
+    let macro_err = srv.cmd(r#"function audit:atomic_macro {x:"bad"}"#);
+    assert!(
+        !srv.cmd("data get storage test:audit").contains("partial: 1"),
+        "failed macro must not execute earlier lines (err={macro_err})"
+    );
+
+    // P2-14: exact Long > 2^53 formatting
+    srv.cmd("function audit:big_long {n:9007199254740993L}");
+    let big_out = srv.cmd("data get storage test:audit big");
+    assert!(
+        big_out.contains("9007199254740993"),
+        "Long > 2^53 lost precision: {big_out}"
+    );
+
+    // P1-08: custom advancement loaded & function reward executes on grant
+    let adv_out = srv.cmd("advancement grant AuditTester only audit:custom_milestone");
+    assert!(adv_out.contains("Granted") || adv_out.contains("advancement"), "grant failed: {adv_out}");
+    let adv_fn = srv.cmd("data get storage test:audit adv_fn_ran");
+    assert!(
+        adv_fn.contains("42"),
+        "advancement rewards.function did not execute: {adv_fn}"
+    );
+
+    // P1-09 + P2-02: datapack crafting & smelting recipes active + `/recipe give` works
+    let dirt = mc_protocol::item::ItemStack {
+        item: mc_data::item::Item::from_name("minecraft:dirt").unwrap(),
+        count: 1,
+        patch: Default::default(),
+    };
+    let cooked = beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &dirt)
+        .expect("datapack smelting recipe must match dirt");
+    assert_eq!(cooked.id, "audit:smelt_dirt_gold");
+    let rec_out = srv.cmd("recipe give AuditTester audit:dirt_to_diamond");
+    assert!(
+        rec_out.contains("Unlocked")
+            || rec_out.contains("Gave")
+            || rec_out.contains("commands.recipe.give.success"),
+        "recipe give failed for datapack recipe: {rec_out}"
+    );
+    // P2-02: disable_vanilla hides vanilla smelting recipes too
+    let raw_iron = mc_protocol::item::ItemStack {
+        item: mc_data::item::Item::from_name("minecraft:raw_iron").unwrap(),
+        count: 1,
+        patch: Default::default(),
+    };
+    let iron_id = beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &raw_iron)
+        .expect("vanilla raw_iron smelting")
+        .id;
+    beichen_menu::recipes::disable_vanilla(iron_id);
+    assert!(
+        beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &raw_iron).is_none(),
+        "disable_vanilla must hide cooking recipe {iron_id}"
+    );
+    beichen_menu::recipes::enable_vanilla(iron_id);
+
+    // P2-15: `/schedule clear #tag` succeeds and prevents tag from firing
+    srv.cmd("schedule function #audit:ping_tag 3t");
+    let cleared = srv.cmd("schedule clear #audit:ping_tag");
+    assert!(
+        cleared.contains("Removed") || cleared.contains("cleared.success"),
+        "schedule clear #tag failed: {cleared}"
+    );
+    srv.tick_n(5);
+    assert!(
+        !srv.cmd("data get storage test:audit").contains("ping_fired: 1"),
+        "cleared tag schedule must not fire"
+    );
+
+    // Clean up global overlays by disabling audit_all and reloading
+    srv.cmd("datapack disable audit_all");
+    assert!(
+        srv.server.services.shared_net.worldgen().is_none(),
+        "disabling last worldgen pack must clear worldgen overlay"
+    );
+}

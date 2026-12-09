@@ -424,6 +424,18 @@ impl FramedChunkCache {
     }
 }
 
+/// Summary of how many chunks inside a square block region already exist
+/// (either resident in memory or recorded in an on-disk Anvil `.mca` header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PregenCoverage {
+    /// Total chunks covering `[center - radius, center + radius)` on both axes.
+    pub total_chunks: u64,
+    /// Chunks within that square that are resident or present in `.mca` headers.
+    pub present_chunks: u64,
+    /// `true` iff every chunk in the square is already present (`present == total`).
+    pub complete: bool,
+}
+
 pub struct World {
     pub dir: PathBuf,
     pub chunks: ChunkMap<LoadedChunk>,
@@ -1862,6 +1874,43 @@ impl World {
     /// Queued chunk saves (`Save` / `SaveOwned`) not yet written by storage workers.
     pub fn pending_chunk_saves(&self) -> usize {
         self.io.pending_saves()
+    }
+
+    /// Measure pregeneration coverage across the square block area
+    /// `[center_x - radius, center_x + radius)` × `[center_z - radius, center_z + radius)`
+    /// without loading or generating any chunks.
+    ///
+    /// Uses resident chunks + [`crate::chunkio::RegionPresenceIndex`] (4 KiB `.mca`
+    /// region headers cached per region file), so checking a 7000×7000 square scans
+    /// only ~196 region headers in a few milliseconds. `radius_blocks` is clamped to
+    /// `1..=30_000`.
+    pub fn pregen_coverage(
+        &mut self,
+        center_x: i32,
+        center_z: i32,
+        radius_blocks: i32,
+    ) -> PregenCoverage {
+        let radius = radius_blocks.clamp(1, 30_000);
+        let min_cx = center_x.saturating_sub(radius).div_euclid(16);
+        let max_cx = center_x.saturating_add(radius - 1).div_euclid(16);
+        let min_cz = center_z.saturating_sub(radius).div_euclid(16);
+        let max_cz = center_z.saturating_add(radius - 1).div_euclid(16);
+        let mut total_chunks = 0u64;
+        let mut present_chunks = 0u64;
+        for cx in min_cx..=max_cx {
+            for cz in min_cz..=max_cz {
+                total_chunks += 1;
+                let pos = ChunkPos::new(cx, cz);
+                if self.chunks.contains_key(&pos) || !self.region_presence.is_definitely_absent(pos) {
+                    present_chunks += 1;
+                }
+            }
+        }
+        PregenCoverage {
+            total_chunks,
+            present_chunks,
+            complete: total_chunks > 0 && present_chunks == total_chunks,
+        }
     }
 
     /// Upper-bound count of chunks currently pinned against eviction by force-loads,
@@ -8417,6 +8466,65 @@ mod security_tests {
         assert!(e_air.payload.is_none());
         let e_miss = w.encode_bedrock_subchunk(ChunkPos::new(99, 99), 4, [99, 0, 99], mapper.as_ref());
         assert_eq!(e_miss.result, mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND);
+
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pregen_coverage_counts_resident_and_disk_chunks_without_generating() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-pregen-cov-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w = World::open_at(
+            dir.clone(),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .expect("open_at");
+        // Radius 16 around (0,0) covers chunks [-1..=0] x [-1..=0] = 4 chunks.
+        let empty = w.pregen_coverage(0, 0, 16);
+        assert_eq!(empty.total_chunks, 4);
+        assert_eq!(empty.present_chunks, 0);
+        assert!(!empty.complete);
+
+        // Install 2 resident chunks -> 2/4 present, still incomplete.
+        for pos in [ChunkPos::new(-1, -1), ChunkPos::new(0, 0)] {
+            let chunk = Chunk::new(pos, mc_world::chunk::HeightRange::OVERWORLD);
+            w.chunks.insert(pos, LoadedChunk {
+                chunk,
+                unviewed_ticks: 0,
+                status: ChunkStatus::Full,
+                in_halo: false,
+            });
+        }
+        let partial = w.pregen_coverage(0, 0, 16);
+        assert_eq!(partial.total_chunks, 4);
+        assert_eq!(partial.present_chunks, 2);
+        assert!(!partial.complete);
+
+        // Install the remaining 2 -> 4/4 complete.
+        for pos in [ChunkPos::new(-1, 0), ChunkPos::new(0, -1)] {
+            let chunk = Chunk::new(pos, mc_world::chunk::HeightRange::OVERWORLD);
+            w.chunks.insert(pos, LoadedChunk {
+                chunk,
+                unviewed_ticks: 0,
+                status: ChunkStatus::Full,
+                in_halo: false,
+            });
+        }
+        let full = w.pregen_coverage(0, 0, 16);
+        assert_eq!(full.total_chunks, 4);
+        assert_eq!(full.present_chunks, 4);
+        assert!(full.complete);
 
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);

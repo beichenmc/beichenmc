@@ -147,7 +147,7 @@ fn scheduled_events_survive_a_reboot_and_an_empty_queue_still_writes() {
         std::fs::write(fdir.join("tick.mcfunction"), "say hi\n").unwrap();
         std::fs::write(
             world.join("datapacks/sd2/pack.mcmeta"),
-            r#"{"pack":{"pack_format":107,"description":"sd2"}}"#,
+            r#"{"pack":{"min_format":1,"max_format":200,"description":"sd2"}}"#,
         )
         .unwrap();
         srv.cmd("reload");

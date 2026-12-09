@@ -441,7 +441,8 @@ fn extract_bedrock_to_runtime_dir_with_repo(
     );
 
     println!("[2/6] Building Java 26.4 BlockState -> Bedrock FNV-1a 32-bit runtime ID table...");
-    let (block_states, default_block_hashes, block_coverage) = build_block_state_table(&data_dir)?;
+    let (block_states, default_block_hashes, block_coverage) =
+        build_block_state_table(&data_dir, &item_registry)?;
 
     println!("[3/6] Building Java 26.4 Item -> Bedrock ItemRegistry table...");
     let (java_items, final_item_registry, item_matched) = build_item_table(
@@ -807,11 +808,17 @@ struct JavaBlockDef {
 
 fn build_block_state_table(
     data_dir: &Path,
+    captured_registry: &[BdsItemRegistryEntry],
 ) -> Res<(Vec<BlockStateMapping>, HashMap<String, u32>, BlockCoverage)> {
     let text = fs::read_to_string(data_dir.join("blocks.json"))
         .map_err(|e| format!("reading blocks.json: {e}"))?;
     let parsed: JavaBlocksFile =
         serde_json::from_str(&text).map_err(|e| format!("parsing blocks.json: {e}"))?;
+
+    let known_bds_names: std::collections::HashSet<&str> =
+        captured_registry.iter().map(|e| e.name.as_str()).collect();
+    let validate_bds_names = !known_bds_names.is_empty();
+    let mut unvalidated_blocks: Vec<(String, String)> = Vec::new();
 
     let total_states = parsed.states.len();
     let default_stone = bedrock_block_state_hash("minecraft:stone", &BTreeMap::new());
@@ -826,6 +833,19 @@ fn build_block_state_table(
     let mut waterlogged_count = 0usize;
 
     for block in &parsed.blocks {
+        if validate_bds_names {
+            let short = block.name.strip_prefix("minecraft:").unwrap_or(&block.name);
+            let mapped = if short.ends_with("_slab") {
+                map_slab_block_name(short, false)
+            } else {
+                map_java_block_name(&block.name)
+            };
+            if !known_bds_names.contains(mapped.as_str())
+                && !is_known_bds_placed_only_block(&mapped)
+            {
+                unvalidated_blocks.push((block.name.clone(), mapped));
+            }
+        }
         for state_id in block.state_min..=block.state_max {
             if state_id >= total_states {
                 continue;
@@ -856,7 +876,125 @@ fn build_block_state_table(
         }
     }
 
+    if !unvalidated_blocks.is_empty() {
+        let preview: Vec<String> = unvalidated_blocks
+            .iter()
+            .take(12)
+            .map(|(j, b)| format!("{j} -> {b}"))
+            .collect();
+        return Err(format!(
+            "{} Java block(s) mapped to Bedrock identifiers absent from captured BDS palette/ItemRegistry: {}",
+            unvalidated_blocks.len(),
+            preview.join(", ")
+        ));
+    }
+
     Ok((table, default_block_hashes, BlockCoverage { waterlogged_count }))
+}
+
+fn is_known_bds_placed_only_block(bedrock_name: &str) -> bool {
+    let short = bedrock_name.strip_prefix("minecraft:").unwrap_or(bedrock_name);
+    short.ends_with("_double_slab")
+        || short.ends_with("_standing_sign")
+        || short.ends_with("_wall_sign")
+        || short.ends_with("_hanging_sign")
+        || short.ends_with("_candle_cake")
+        || short.ends_with("_head")
+        || short.ends_with("_skull")
+        || short.starts_with("light_block_")
+        || matches!(
+            short,
+            "air"
+                | "water"
+                | "flowing_water"
+                | "lava"
+                | "flowing_lava"
+                | "fire"
+                | "soul_fire"
+                | "portal"
+                | "end_portal"
+                | "end_gateway"
+                | "piston_arm_collision"
+                | "sticky_piston_arm_collision"
+                | "moving_block"
+                | "bed"
+                | "standing_sign"
+                | "wall_sign"
+                | "standing_banner"
+                | "wall_banner"
+                | "flower_pot"
+                | "cake"
+                | "candle_cake"
+                | "reeds"
+                | "beetroot"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "nether_wart"
+                | "melon_stem"
+                | "pumpkin_stem"
+                | "torchflower_crop"
+                | "pitcher_crop"
+                | "cocoa"
+                | "sweet_berry_bush"
+                | "cave_vines"
+                | "cave_vines_body_with_berries"
+                | "cave_vines_head_with_berries"
+                | "kelp"
+                | "bubble_column"
+                | "powder_snow"
+                | "trip_wire"
+                | "redstone_wire"
+                | "unpowered_repeater"
+                | "powered_repeater"
+                | "unpowered_comparator"
+                | "powered_comparator"
+                | "unlit_redstone_torch"
+                | "lit_redstone_lamp"
+                | "lit_furnace"
+                | "lit_blast_furnace"
+                | "lit_smoker"
+                | "lit_redstone_ore"
+                | "lit_deepslate_redstone_ore"
+                | "cauldron"
+                | "brewing_stand"
+                | "campfire"
+                | "soul_campfire"
+                | "hopper"
+                | "wooden_door"
+                | "iron_door"
+                | "spruce_door"
+                | "birch_door"
+                | "jungle_door"
+                | "acacia_door"
+                | "dark_oak_door"
+                | "crimson_door"
+                | "warped_door"
+                | "mangrove_door"
+                | "bamboo_door"
+                | "cherry_door"
+                | "pale_oak_door"
+                | "copper_door"
+                | "exposed_copper_door"
+                | "weathered_copper_door"
+                | "oxidized_copper_door"
+                | "waxed_copper_door"
+                | "waxed_exposed_copper_door"
+                | "waxed_weathered_copper_door"
+                | "waxed_oxidized_copper_door"
+                | "bamboo_sapling"
+                | "bamboo"
+                | "frame"
+                | "glow_frame"
+                | "nether_sprouts"
+                | "iron_chain"
+                | "chain"
+                | "frosted_ice"
+                | "snow_layer"
+                | "end_rod"
+                | "skull"
+                | "calibrated_sculk_sensor"
+        )
 }
 
 fn prop_val<'a>(props: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
@@ -1439,7 +1577,7 @@ fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockS
             "open_bit",
             BedrockNbtVal::Byte(u8::from(prop_val(props, "powered") == Some("true"))),
         );
-    } else if short == "pointed_dripstone" {
+    } else if short == "pointed_dripstone" || short == "icicle" {
         let thick = match prop_val(props, "thickness").unwrap_or("tip") {
             "tip_merge" => "merge",
             other => other,
@@ -1447,6 +1585,12 @@ fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockS
         let hanging = u8::from(prop_val(props, "vertical_direction") == Some("down"));
         states.insert("dripstone_thickness", BedrockNbtVal::Str(thick.to_owned()));
         states.insert("hanging", BedrockNbtVal::Byte(hanging));
+    } else if matches!(short, "frosted_ice" | "brittle_ice") {
+        let age = prop_val(props, "age")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(0, 3);
+        states.insert("age", BedrockNbtVal::Int(age));
     } else if short == "bamboo" {
         let age_bit = u8::from(prop_val(props, "stage") == Some("1"));
         let leaf = match prop_val(props, "leaves").unwrap_or("none") {
@@ -1574,7 +1718,11 @@ fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockS
         states.insert("respawn_anchor_charge", BedrockNbtVal::Int(charge));
     } else if matches!(
         short,
-        "amethyst_cluster" | "small_amethyst_bud" | "medium_amethyst_bud" | "large_amethyst_bud"
+        "amethyst_cluster"
+            | "ice_crystal"
+            | "small_amethyst_bud"
+            | "medium_amethyst_bud"
+            | "large_amethyst_bud"
     ) {
         let face = prop_val(props, "facing").unwrap_or("up");
         states.insert("minecraft:block_face", BedrockNbtVal::Str(face.to_owned()));
@@ -1751,18 +1899,19 @@ fn translate_java_block_state(java_name: &str, props: &[(&str, &str)]) -> BlockS
 }
 
 fn map_slab_block_name(short: &str, is_double: bool) -> String {
-    if short == "stone_slab" {
-        return if is_double {
-            "minecraft:normal_stone_double_slab".to_owned()
-        } else {
-            "minecraft:normal_stone_slab".to_owned()
-        };
-    }
+    let base_override = match short {
+        "stone_slab" => Some("normal_stone"),
+        "snow_brick_slab" => Some("quartz"),
+        "packed_ice_brick_slab" => Some("prismarine_brick"),
+        "calcite_slab" => Some("diorite"),
+        "polished_calcite_slab" | "polished_calcite_brick_slab" => Some("polished_diorite"),
+        _ => None,
+    };
+    let base = base_override.unwrap_or_else(|| short.strip_suffix("_slab").unwrap_or(short));
     if is_double {
-        let base = short.strip_suffix("_slab").unwrap_or(short);
         format!("minecraft:{base}_double_slab")
     } else {
-        format!("minecraft:{short}")
+        format!("minecraft:{base}_slab")
     }
 }
 
@@ -1862,7 +2011,34 @@ pub fn map_java_block_name(java: &str) -> String {
         "tripwire" => "minecraft:trip_wire",
         "piston_head" => "minecraft:piston_arm_collision",
         "moving_piston" => "minecraft:moving_block",
+        "light" => "minecraft:light_block_15",
         "test_block" | "test_instance_block" => "minecraft:structure_block",
+        // Java 26.4 blocks absent from BDS 1.26.66 vanilla palette -> shape-preserving equivalents.
+        "snow_bricks" => "minecraft:snow",
+        "snow_brick_slab" => "minecraft:quartz_slab",
+        "snow_brick_stairs" => "minecraft:quartz_stairs",
+        "snow_brick_wall" => "minecraft:diorite_wall",
+        "packed_ice_bricks" | "chiseled_packed_ice" => "minecraft:packed_ice",
+        "packed_ice_brick_slab" => "minecraft:prismarine_brick_slab",
+        "packed_ice_brick_stairs" => "minecraft:prismarine_bricks_stairs",
+        "packed_ice_brick_wall" => "minecraft:prismarine_wall",
+        "brittle_ice" => "minecraft:frosted_ice",
+        "ice_crystal" => "minecraft:amethyst_cluster",
+        "icicle" => "minecraft:pointed_dripstone",
+        "calcite_pillar" => "minecraft:quartz_pillar",
+        "calcite_slab" => "minecraft:diorite_slab",
+        "calcite_stairs" => "minecraft:diorite_stairs",
+        "calcite_wall" | "polished_calcite_wall" | "polished_calcite_brick_wall" => {
+            "minecraft:diorite_wall"
+        }
+        "polished_calcite" | "polished_calcite_bricks" => "minecraft:calcite",
+        "polished_calcite_slab" | "polished_calcite_brick_slab" => {
+            "minecraft:polished_diorite_slab"
+        }
+        "polished_calcite_stairs" | "polished_calcite_brick_stairs" => {
+            "minecraft:polished_diorite_stairs"
+        }
+        "chiseled_soulshale" => "minecraft:soul_soil",
         _ => return java.to_owned(),
     };
     mapped.to_owned()
@@ -1915,6 +2091,7 @@ fn map_java_item_name_to_bedrock(java: &str) -> String {
         "furnace_minecart" => "minecraft:minecart".to_owned(),
         "debug_stick" => "minecraft:stick".to_owned(),
         "knowledge_book" => "minecraft:book".to_owned(),
+        "ice_ball" => "minecraft:snowball".to_owned(),
         _ => map_java_block_name(java),
     }
 }
@@ -2194,21 +2371,41 @@ pub fn map_java_entity_name(java: &str) -> String {
 // ============================================================================
 
 fn build_biome_table(out_dir: &Path) -> Res<Vec<BiomeMapping>> {
-    let biome_dir = out_dir.join("worldgen/worldgen/biome");
+    // Prefer exact Java synced `minecraft:worldgen/biome` registry order from
+    // `data/synced_registries.json` so archive entry index == Java biome registry id.
     let mut names: Vec<String> = Vec::new();
-    if biome_dir.is_dir() {
-        for entry in fs::read_dir(&biome_dir)
-            .map_err(|e| format!("reading {}: {e}", biome_dir.display()))?
-        {
-            let p = entry.map_err(|e| format!("biome entry: {e}"))?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            {
-                names.push(format!("minecraft:{stem}"));
+    let synced_path = out_dir.join("data/synced_registries.json");
+    if synced_path.is_file()
+        && let Ok(text) = fs::read_to_string(&synced_path)
+        && let Ok(root) = serde_json::from_str::<Value>(&text)
+        && let Some(regs) = root.get("registries").and_then(Value::as_array)
+        && let Some(biome_reg) = regs
+            .iter()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some("minecraft:worldgen/biome"))
+        && let Some(entries) = biome_reg.get("entries").and_then(Value::as_array)
+    {
+        for entry in entries {
+            if let Some(nm) = entry.get("name").and_then(Value::as_str) {
+                names.push(nm.to_owned());
             }
         }
     }
-    names.sort();
+    if names.is_empty() {
+        let biome_dir = out_dir.join("worldgen/worldgen/biome");
+        if biome_dir.is_dir() {
+            for entry in fs::read_dir(&biome_dir)
+                .map_err(|e| format!("reading {}: {e}", biome_dir.display()))?
+            {
+                let p = entry.map_err(|e| format!("biome entry: {e}"))?.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    names.push(format!("minecraft:{stem}"));
+                }
+            }
+        }
+        names.sort();
+    }
     Ok(names
         .into_iter()
         .map(|java_name| {
@@ -2267,7 +2464,7 @@ fn map_java_biome(java: &str) -> (&'static str, u32) {
         "minecraft:sunflower_plains" => ("minecraft:sunflower_plains", 129),
         "minecraft:windswept_gravelly_hills" => ("minecraft:extreme_hills_mutated", 131),
         "minecraft:flower_forest" => ("minecraft:flower_forest", 132),
-        "minecraft:ice_spikes" => ("minecraft:ice_plains_spikes", 140),
+        "minecraft:ice_spikes" | "minecraft:ice_caves" => ("minecraft:ice_plains_spikes", 140),
         "minecraft:old_growth_birch_forest" => ("minecraft:birch_forest_mutated", 155),
         "minecraft:old_growth_spruce_taiga" => ("minecraft:redwood_taiga_mutated", 160),
         "minecraft:windswept_savanna" => ("minecraft:savanna_mutated", 163),

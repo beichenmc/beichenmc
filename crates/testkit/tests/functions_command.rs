@@ -111,14 +111,28 @@ fn function_permission_grant_does_not_raise_the_callers_op_level() {
         Some(PermSnapshot::from_nodes([("minecraft.command.function", true)])),
     ));
 
-    let out = srv.server.run_command(Some(client.eid), NAME, "function test:noesc", 0);
+    let run = srv.server.run_command_detailed(Some(client.eid), NAME, "function test:noesc", 0);
     assert!(
-        out.contains("There are 1 of a max of 20 players online"),
-        "the function grant did not admit /function: {out}",
+        run.text.contains("test:noesc")
+            || run.feedback.iter().any(|l| l.to_plain().contains("test:noesc")),
+        "the function grant did not admit /function: text={:?} feedback={:?}",
+        run.text,
+        run.feedback,
+    );
+    assert!(
+        !run.text.contains("There are 1 of a max of 20 players online")
+            && !run
+                .feedback
+                .iter()
+                .any(|l| l.to_plain().contains("There are 1 of a max of 20 players online")),
+        "body output must be suppressed by FunctionCommand.modifySenderForExecution: text={:?} feedback={:?}",
+        run.text,
+        run.feedback,
     );
     assert!(
         out_storage(&mut srv).contains("ran: 0"),
-        "the granted function escalated its op-0 caller to GAMEMASTERS: {out}",
+        "the granted function escalated its op-0 caller to GAMEMASTERS: {:?}",
+        run.text,
     );
 }
 

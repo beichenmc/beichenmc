@@ -478,3 +478,32 @@ fn bedrock_0_1_0_exposes_expected_additive_surface() {
         );
     }
 }
+
+#[test]
+fn runtime_tuning_0_1_0_exposes_expected_additive_surface() {
+    let wit_text = fs::read_to_string(
+        repo()
+            .join("crates")
+            .join("plugin-host")
+            .join("wit-runtime-tuning")
+            .join("runtime-tuning.wit"),
+    )
+    .expect("read wit-runtime-tuning/runtime-tuning.wit");
+    for expected in [
+        "package beichenmc:runtime-tuning@0.1.0;",
+        "record pregen-coverage",
+        "view-distance: func() -> s32;",
+        "max-view-distance: func() -> s32;",
+        "set-view-distance: func(chunks: s32) -> result<s32, string>;",
+        "mob-cap: func(category: string) -> option<s32>;",
+        "max-mob-cap: func() -> s32;",
+        "set-mob-cap: func(category: string, limit: s32) -> result<s32, string>;",
+        "memory-limit-mb: func() -> option<u64>;",
+        "get-pregen-coverage: func(%world: string, center-x: s32, center-z: s32, radius-blocks: s32) -> option<pregen-coverage>;",
+    ] {
+        assert!(
+            wit_text.contains(expected),
+            "wit-runtime-tuning/runtime-tuning.wit missing expected declaration: {expected}"
+        );
+    }
+}

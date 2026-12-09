@@ -1,4 +1,4 @@
-//! Runtime-loaded Mojang-report mapping tables for protocols 763 (1.20.1) .. 777 (26.3).
+//! Runtime-loaded Mojang-report mapping tables for protocols 763 (1.20.1) ..= 778 (26.4).
 //!
 //! Loaded once from `<data-dir>/via/mappings.bin.zlib` (or `BEICHEN_VIA_MAPPINGS`, or
 //! in-memory bytes via [`ViaMappings::init_from_bytes`] for WASM hosts) into a global
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use flate2::read::ZlibDecoder;
-use mc_nbt::Tag;
+use mc_nbt::{Compound, List, Tag};
 use rustc_hash::FxHashMap;
 
 use crate::generated::{
@@ -21,6 +21,7 @@ use crate::generated::{
 
 static MAPPINGS_PATH: OnceLock<PathBuf> = OnceLock::new();
 static INSTANCE: OnceLock<ViaMappings> = OnceLock::new();
+static FALLBACK_INSTANCE: OnceLock<ViaMappings> = OnceLock::new();
 
 /// Protocol phase for packet translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,8 +188,13 @@ impl ViaMappings {
     /// mode using the checked-in `mc-data` wire packet constants (zero Mojang assets).
     ///
     /// Idempotent: if full multi-version mappings were already loaded, keeps them.
+    /// Unlike `INSTANCE`, calling [`Self::init`] or [`Self::init_from_bytes`] later cleanly
+    /// upgrades from fallback mode to full multi-version mappings.
     pub fn init_native_26_3_fallback() -> &'static Self {
-        INSTANCE.get_or_init(Self::build_native_26_3_fallback)
+        if let Some(inst) = INSTANCE.get() {
+            return inst;
+        }
+        FALLBACK_INSTANCE.get_or_init(Self::build_native_26_3_fallback)
     }
 
     /// Return the global `ViaMappings` instance, lazily loading from runtime assets if needed.
@@ -196,6 +202,9 @@ impl ViaMappings {
     pub fn try_global() -> Result<&'static Self, String> {
         if let Some(inst) = INSTANCE.get() {
             return Ok(inst);
+        }
+        if let Some(fb) = FALLBACK_INSTANCE.get() {
+            return Ok(fb);
         }
         let path = Self::resolve_mappings_path()?;
         let _ = MAPPINGS_PATH.set(path.clone());
@@ -205,10 +214,20 @@ impl ViaMappings {
     }
 
     /// Return the global `ViaMappings` instance if full multi-version mappings are available
-    /// (loading from disk if not yet initialized), or `Err` if absent or only native 26.3
-    /// fallback mode is active.
+    /// (loading from disk if not yet initialized, even if native fallback was initialized first),
+    /// or `Err` if absent.
     pub fn try_multi_version() -> Result<&'static Self, String> {
-        let inst = Self::try_global()?;
+        if let Some(inst) = INSTANCE.get() {
+            if inst.multi_version {
+                return Ok(inst);
+            }
+            return Err("beichen-via INSTANCE is not multi-version".into());
+        }
+        let path = Self::resolve_mappings_path()?;
+        let _ = MAPPINGS_PATH.set(path.clone());
+        let loaded = Self::load_from_path(&path)?;
+        let _ = INSTANCE.set(loaded);
+        let inst = INSTANCE.get().expect("beichen-via INSTANCE just initialized");
         if inst.multi_version {
             Ok(inst)
         } else {
@@ -796,7 +815,50 @@ impl ViaMappings {
         self.canonical_to_raw(phase, dir, dst, canon)
     }
 
-    /// Map a block state ID across any `(src, dst)` pair in `763..=777`.
+    /// Total number of block states in protocol `ver` (0 if unavailable).
+    #[inline]
+    pub fn block_state_count(&self, ver: ProtocolVersion) -> usize {
+        let v = ver.idx();
+        if let Some(tbl) = self.block_up.get(v) {
+            tbl.len()
+        } else if v > 0 {
+            self.block_down.get(v - 1).map_or(0, Vec::len)
+        } else {
+            0
+        }
+    }
+
+    /// Map a block state ID across any `(src, dst)` pair in `763..=778`, returning `None`
+    /// if `state_id` is out of range for `src`.
+    #[inline]
+    pub fn try_map_block_state(&self, src: ProtocolVersion, dst: ProtocolVersion, state_id: i32) -> Option<i32> {
+        if state_id < 0 {
+            return None;
+        }
+        if src == dst {
+            let max = self.block_state_count(src);
+            if max > 0 && (state_id as usize) >= max {
+                return None;
+            }
+            return Some(state_id);
+        }
+        let mut cur = state_id as usize;
+        let mut v = src.idx();
+        let target = dst.idx();
+        while v < target {
+            let tbl = self.block_up.get(v)?;
+            cur = *tbl.get(cur)? as usize;
+            v += 1;
+        }
+        while v > target {
+            let tbl = self.block_down.get(v - 1)?;
+            cur = *tbl.get(cur)? as usize;
+            v -= 1;
+        }
+        Some(cur as i32)
+    }
+
+    /// Map a block state ID across any `(src, dst)` pair in `763..=778`.
     #[inline]
     pub fn map_block_state(&self, src: ProtocolVersion, dst: ProtocolVersion, state_id: i32) -> i32 {
         if src == dst || state_id < 0 {
@@ -963,7 +1025,10 @@ impl ViaMappings {
         self.json_pool.get(pool_idx as usize).map(String::as_str)
     }
 
-    /// Convert a vanilla synced registry entry into exact network NBT for `ver`.
+    /// Convert a vanilla synced registry entry into exact network NBT for `ver`,
+    /// preserving vanilla DFU `NbtOps` codec numeric tag types (`Int` for JSON integers,
+    /// `Float` for JSON floats, `Double`/`Long` for known schema fields) rather than
+    /// smallest-width `JsonOps -> NbtOps` narrowing.
     pub fn synced_entry_nbt(&self, ver: ProtocolVersion, reg_name: &str, entry_key: &str) -> Option<Tag> {
         let spec = self.synced_registry(ver, reg_name)?;
         let key = if entry_key.contains(':') {
@@ -974,7 +1039,7 @@ impl ViaMappings {
         let &pool_idx = spec.key_to_pool.get(&key)?;
         let json_str = self.synced_entry_json(pool_idx)?;
         let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
-        Some(mc_nbt::json_to_nbt(&val))
+        Some(registry_json_to_nbt(reg_name, &val))
     }
 
     /// Extract vanilla `height` (in blocks, e.g. 384 or 256) for a `dimension_type` key.
@@ -1082,6 +1147,86 @@ fn read_u32(cur: &mut &[u8]) -> u32 {
 fn read_str(cur: &mut &[u8]) -> String {
     let n = read_u32(cur) as usize;
     String::from_utf8(take_bytes(cur, n).to_vec()).expect("utf8")
+}
+
+/// Convert a synced registry entry's Mojang JSON payload into network NBT with
+/// vanilla DFU `NbtOps` codec tag types (`TAG_Int` for integers, `TAG_Float` for
+/// floats, and `TAG_Double`/`TAG_Long` for fields whose codecs emit doubles/longs).
+///
+/// Using `mc_nbt::json_to_nbt` (`JsonOps.convertTo(NbtOps)`) narrows small integers
+/// like `height: 384` / `min_y: -64` into `Short`/`Byte` and turns floats like
+/// `4.0` / `0.15` into `Byte(4)` / `Double(0.15)`, which strict NBT registry decoders
+/// reject (`DimensionKindElement::height`, `LevelBasedValue`, `FloatProvider`).
+pub(crate) fn registry_json_to_nbt(reg_name: &str, v: &serde_json::Value) -> Tag {
+    let canon_reg = reg_name.strip_prefix("minecraft:").unwrap_or(reg_name);
+    json_to_registry_nbt_inner(canon_reg, None, None, v)
+}
+
+fn json_to_registry_nbt_inner(
+    canon_reg: &str,
+    key: Option<&str>,
+    parent_key: Option<&str>,
+    v: &serde_json::Value,
+) -> Tag {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut c = Compound::new();
+            for (k, val) in map {
+                c.insert(k.clone(), json_to_registry_nbt_inner(canon_reg, Some(k), key, val));
+            }
+            Tag::Compound(c)
+        }
+        serde_json::Value::Array(items) => Tag::List(List(
+            items
+                .iter()
+                .map(|el| json_to_registry_nbt_inner(canon_reg, key, parent_key, el))
+                .collect(),
+        )),
+        serde_json::Value::Null => Tag::End,
+        serde_json::Value::Bool(b) => Tag::Byte(i8::from(*b)),
+        serde_json::Value::String(s) => Tag::String(s.clone()),
+        serde_json::Value::Number(n) => {
+            let lit = n.to_string();
+            let is_float_lit = lit.contains('.') || lit.contains('e') || lit.contains('E');
+            if !is_float_lit {
+                if let Ok(iv) = lit.parse::<i64>() {
+                    let is_long = matches!(key, Some("seed" | "fixed_time"));
+                    if !is_long && let Ok(i) = i32::try_from(iv) {
+                        return Tag::Int(i);
+                    }
+                    return Tag::Long(iv);
+                }
+            }
+            let d = lit.parse::<f64>().unwrap_or(0.0);
+            let is_double = match (canon_reg, key) {
+                ("dimension_type", Some("coordinate_scale" | "offset")) => true,
+                ("worldgen/biome", Some("offset" | "tick_chance")) => true,
+                ("enchantment", Some("coordinate_scale" | "direction" | "offset")) => true,
+                ("enchantment", Some("min" | "max")) => matches!(
+                    parent_key,
+                    Some(
+                        "horizontal_speed"
+                            | "fall_distance"
+                            | "speed"
+                            | "vertical_speed"
+                            | "distance"
+                            | "x"
+                            | "y"
+                            | "z"
+                    )
+                ),
+                ("dispense_behavior", Some("scale" | "offset")) => true,
+                ("sulfur_cube_archetype", Some("amount")) => true,
+                ("worldgen/block_state_provider", Some("base_amplitude")) => true,
+                _ => false,
+            };
+            if is_double {
+                Tag::Double(d)
+            } else {
+                Tag::Float(d as f32)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

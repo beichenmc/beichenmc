@@ -221,18 +221,15 @@ impl Server {
         // when at least one pack carries worldgen/biome/structure content.
         let datapack_runtime: Option<beichen_world::chunkgen::DatapackRuntime> = {
             let selection = crate::command::datapack_cmds::DatapackSelection::load(&config.world_dir);
-            let resolved = crate::command::datapack_cmds::resolve(
+            let (strict_profile, lenient_world) = crate::command::datapack_cmds::resolve_split(
                 &config.world_dir,
                 &profile.world.datapacks,
                 &selection,
             );
-            let has_profile_packs = !profile.world.datapacks.is_empty();
-            let stack = if has_profile_packs {
-                mc_data::pack::PackStack::open_strict(&resolved)
-                    .map_err(|e| anyhow::anyhow!("[world] datapacks: {e}"))?
-            } else {
-                mc_data::pack::PackStack::open_lenient(&resolved)
-            };
+            let has_profile_packs = !strict_profile.is_empty();
+            // P2-07: per-source strictness (profile packs strict, world packs lenient).
+            let stack = mc_data::pack::PackStack::open_layered(&strict_profile, &lenient_world)
+                .map_err(|e| anyhow::anyhow!("[world] datapacks: {e}"))?;
             let runtime = if has_profile_packs
                 || mc_data::registry_set::RegistrySet::stack_has_worldgen(&stack)
             {
@@ -345,10 +342,14 @@ impl Server {
         // per-dimension folder `<world>/dimensions/<namespace>/<path>/`
         // (`LevelStorageSource.getDimensionPath`) and never writes its own
         // `level.dat` (the seed/time/hardcore come from the overworld).
+        let overlay_set = datapack_runtime.as_ref().map(|rt| rt.set.as_ref());
         let mut levels = vec![crate::level::Level::new(
             crate::level::LevelId::OVERWORLD,
             mc_protocol::Identifier::new("minecraft", "overworld"),
-            beichen_world::dimension::DimensionSpec::for_dimension("minecraft:overworld"),
+            beichen_world::dimension::DimensionSpec::for_dimension_with_set(
+                "minecraft:overworld",
+                overlay_set,
+            ),
             world,
             datapack_runtime.as_ref().map(|rt| rt.data.clone()),
         )];
@@ -379,7 +380,10 @@ impl Server {
                 .join("dimensions")
                 .join(&dim.namespace)
                 .join(&dim.path);
-            let spec = beichen_world::dimension::DimensionSpec::for_dimension(&dim.to_string());
+            let spec = beichen_world::dimension::DimensionSpec::for_dimension_with_set(
+                &dim.to_string(),
+                overlay_set,
+            );
             // `want_generator` drives every level's generator pool, not just
             // the overworld: the nether/end generators use their own biome
             // presets (worldgen `nether`/`end`), seeded from the profile seed
@@ -1886,6 +1890,104 @@ impl Server {
         (old_vd, resized)
     }
 
+    /// Resolve a canonical or alias mob-cap category name (`monsters`/`monster`,
+    /// `animals`/`creature`, `water_animals`/`water_creature`, `water_ambient`,
+    /// `underground_water`/`water_underground_creature`, `axolotls`, `ambient`).
+    fn canonical_mob_cap_category(category: &str) -> Option<&'static str> {
+        match category.trim().to_ascii_lowercase().as_str() {
+            "monsters" | "monster" => Some("monsters"),
+            "animals" | "animal" | "creature" | "creatures" => Some("animals"),
+            "water_animals" | "water_animal" | "water_creature" | "water-animals" | "water-creature" => {
+                Some("water_animals")
+            }
+            "water_ambient" | "water-ambient" => Some("water_ambient"),
+            "underground_water"
+            | "underground_water_creature"
+            | "water_underground_creature"
+            | "water-underground-creature"
+            | "underground-water" => Some("underground_water"),
+            "axolotls" | "axolotl" => Some("axolotls"),
+            "ambient" => Some("ambient"),
+            _ => None,
+        }
+    }
+
+    /// Read the live effective spawn limit for `category` (honouring any
+    /// overworld `paper-world` override when `>= 0`, else global `bukkit.yml`).
+    pub fn mob_cap(&self, category: &str) -> Option<i32> {
+        let cat = Self::canonical_mob_cap_category(category)?;
+        let l = &self.0.core.knobs.bukkit.spawn_limits;
+        let pl = self
+            .0
+            .core
+            .level_knobs
+            .first()
+            .and_then(|o| o.as_ref())
+            .map(|lk| &lk.paper_world.spawn_limits);
+        let pick = |paper: Option<i32>, bukkit: i32| match paper {
+            Some(v) if v >= 0 => v,
+            _ => bukkit,
+        };
+        Some(match cat {
+            "monsters" => pick(pl.map(|p| p.monster), l.monsters),
+            "animals" => pick(pl.map(|p| p.creature), l.animals),
+            "water_animals" => pick(pl.map(|p| p.water_creature), l.water_animals),
+            "water_ambient" => pick(pl.map(|p| p.water_ambient), l.water_ambient),
+            "underground_water" => {
+                pick(pl.map(|p| p.underground_water_creature), l.water_underground_creature)
+            }
+            "axolotls" => pick(pl.map(|p| p.axolotls), l.axolotls),
+            "ambient" => pick(pl.map(|p| p.ambient), l.ambient),
+            _ => return None,
+        })
+    }
+
+    /// Runtime-only update of a mob spawn cap across global `bukkit.spawn_limits`
+    /// and any per-world `paper_world.spawn_limits` overrides. Takes effect on
+    /// the very next natural spawn tick without restarting or writing YAML files.
+    pub fn set_mob_cap(&mut self, category: &str, limit: i32) -> Result<(i32, i32), String> {
+        let cat = Self::canonical_mob_cap_category(category)
+            .ok_or_else(|| format!("Unknown mob cap category '{category}'."))?;
+        let max_cap = self.0.core.knobs.beichen.mob_cap.max.clamp(0, 512);
+        if limit < 0 {
+            return Err(format!("Mob cap {limit} must be >= 0."));
+        }
+        if limit > max_cap {
+            return Err(format!(
+                "Mob cap {limit} exceeds the configured maximum of {max_cap} (beichen.mob-cap.max)."
+            ));
+        }
+        let old = self.mob_cap(cat).unwrap_or(0);
+        let l = &mut self.0.core.knobs.bukkit.spawn_limits;
+        match cat {
+            "monsters" => l.monsters = limit,
+            "animals" => l.animals = limit,
+            "water_animals" => l.water_animals = limit,
+            "water_ambient" => l.water_ambient = limit,
+            "underground_water" => l.water_underground_creature = limit,
+            "axolotls" => l.axolotls = limit,
+            "ambient" => l.ambient = limit,
+            _ => unreachable!(),
+        }
+        for lk in self.0.core.level_knobs.iter_mut().flatten() {
+            let p = &mut lk.paper_world.spawn_limits;
+            let slot = match cat {
+                "monsters" => &mut p.monster,
+                "animals" => &mut p.creature,
+                "water_animals" => &mut p.water_creature,
+                "water_ambient" => &mut p.water_ambient,
+                "underground_water" => &mut p.underground_water_creature,
+                "axolotls" => &mut p.axolotls,
+                "ambient" => &mut p.ambient,
+                _ => unreachable!(),
+            };
+            if *slot >= 0 {
+                *slot = limit;
+            }
+        }
+        Ok((old, limit))
+    }
+
     /// `set_time`'s clock payload — the overworld day clock's total ticks
     /// (`ServerClockManager.ClockInstance.totalTicks`). `advance_time` gates
     /// this clock only (`ClockInstance.tick` runs under it,
@@ -2271,7 +2373,9 @@ impl Server {
                         silent: false,
                         line: line.to_string(),
                     };
-                    let r = cmds.dispatch(&mut ctx);
+                    let r = beichen_commands::functions::with_active_dispatcher(&cmds, || {
+                        cmds.dispatch(&mut ctx)
+                    });
                     // An execution error (no context, `CommandSyntaxException.create`) reports `(false, 0)` to its
                     // callback (`CommandSourceStack.handleError`). A parse error reports nothing: vanilla raises it
                     // before any callback exists (`Commands.finishParsing`, `Commands`).

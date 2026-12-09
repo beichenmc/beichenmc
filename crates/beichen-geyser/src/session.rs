@@ -24,8 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::{
-    parse_login_identity, verify_transport_identity_binding, AccountLinkStore, BedrockIdentity,
-    SqliteAccountLinkStore,
+    parse_login_identity, parse_login_identity_full, peek_oidc_token_kid,
+    verify_transport_identity_binding, AccountLinkStore, BedrockIdentity, JwksCache,
+    SqliteAccountLinkStore, MOJANG_BEDROCK_ROOT_KEY_B64,
 };
 use crate::config::{GeyserConfig, JavaForwardingMode};
 use crate::crypto::{server_initiate_handshake, BedrockCipher};
@@ -247,9 +248,20 @@ fn zlib_deflate_java(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
 
 /// Run a complete Bedrock client session from initial transport connect through Play teardown.
 pub async fn run_bedrock_session(
+    conn: BedrockTransportConn,
+    cfg: Arc<GeyserConfig>,
+    online_players: Arc<AtomicU32>,
+) -> Result<()> {
+    run_bedrock_session_with_jwks(conn, cfg, online_players, Arc::new(JwksCache::default())).await
+}
+
+/// Run a complete Bedrock client session using an explicit [`JwksCache`] for OIDC `MultiplayerToken`
+/// verification (Bedrock 818+/26.x).
+pub async fn run_bedrock_session_with_jwks(
     mut conn: BedrockTransportConn,
     cfg: Arc<GeyserConfig>,
     online_players: Arc<AtomicU32>,
+    jwks: Arc<JwksCache>,
 ) -> Result<()> {
     let mut compression_enabled = false;
     let mut cipher: Option<BedrockCipher> = None;
@@ -319,7 +331,28 @@ pub async fn run_bedrock_session(
                     {
                         codec = negotiated;
                     }
-                    let mut id = parse_login_identity(&login_data, &cfg)?;
+                    let mut id = if let Some(kid) = peek_oidc_token_kid(&login_data) {
+                        let root = cfg
+                            .test_root_key_b64
+                            .as_deref()
+                            .unwrap_or(MOJANG_BEDROCK_ROOT_KEY_B64);
+                        let ks = match jwks.get_or_fetch_for_kid(&kid).await {
+                            Ok(ks) => ks,
+                            Err(e) => {
+                                let _ = send_bedrock(
+                                    &conn.tx,
+                                    &[codec.encode_disconnect("Authentication service unavailable")],
+                                    compression_enabled,
+                                    &cfg,
+                                    cipher.as_mut(),
+                                );
+                                bail!("failed to fetch Mojang OIDC JWKS for kid={kid:?}: {e}");
+                            }
+                        };
+                        parse_login_identity_full(&login_data, &cfg, root, Some(&ks))?
+                    } else {
+                        parse_login_identity(&login_data, &cfg)?
+                    };
                     if let Some(ref transport_id) = conn.transport_identity
                         && let Err(err) = verify_transport_identity_binding(&id, transport_id)
                     {
@@ -347,17 +380,39 @@ pub async fn run_bedrock_session(
                         bedrock_name = %id.bedrock_name,
                         java_name = %id.java_username,
                         java_uuid = %id.java_uuid,
+                        oidc = id.authenticated_via_oidc,
                         "Bedrock player logging in"
                     );
                     let client_pk = id.client_public_key_b64.clone();
                     identity = Some(id);
 
-                    // Enable P-384 ECDH + AES-256-CTR on RakNet when the client supplied a P-384 public key
-                    // (bypassed on NetherNet where WebRTC DTLS encrypts the transport).
-                    if !conn.is_dtls_encrypted()
-                        && !client_pk.is_empty()
-                        && let Ok(bundle) = server_initiate_handshake(&client_pk)
-                    {
+                    // Fail closed on non-DTLS transports (RakNet): require a valid P-384 client
+                    // public key and successful ECDH handshake initiation (never fall back to plaintext).
+                    // Only DTLS-encrypted NetherNet WebRTC transports may skip RakNet ECDH.
+                    if !conn.is_dtls_encrypted() {
+                        if client_pk.is_empty() {
+                            let _ = send_bedrock(
+                                &conn.tx,
+                                &[codec.encode_disconnect("Encryption key required")],
+                                compression_enabled,
+                                &cfg,
+                                None,
+                            );
+                            bail!("RakNet Bedrock login missing required P-384 client public key");
+                        }
+                        let bundle = match server_initiate_handshake(&client_pk) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = send_bedrock(
+                                    &conn.tx,
+                                    &[codec.encode_disconnect("Encryption handshake failed")],
+                                    compression_enabled,
+                                    &cfg,
+                                    None,
+                                );
+                                bail!("RakNet ECDH handshake initiation failed: {e}");
+                            }
+                        };
                         let s2c = codec.encode_server_to_client_handshake(&bundle.handshake_jwt);
                         send_bedrock(&conn.tx, &[s2c], compression_enabled, &cfg, None)?;
                         cipher = Some(bundle.cipher);
@@ -422,10 +477,11 @@ pub async fn run_bedrock_session(
         }
     }
 
-    let identity = identity.ok_or_else(|| anyhow!("Bedrock completed resource packs without Login"))?;
+    let mut identity =
+        identity.ok_or_else(|| anyhow!("Bedrock completed resource packs without Login"))?;
 
-    // 2. Connect to Java 26.3 backend and drive Login + Configuration -> Play!
-    let mut java = match connect_java_backend(&cfg, &identity, conn.peer.ip()).await {
+    // 2. Connect to Java 26.4 backend and drive Login + Configuration -> Play!
+    let mut java = match connect_java_backend(&cfg, &mut identity, conn.peer.ip()).await {
         Ok(j) => j,
         Err(e) => {
             let _ = send_bedrock(
@@ -469,7 +525,18 @@ pub async fn run_bedrock_session(
             }
             bed_opt = conn.rx.recv() => {
                 let Some(frame) = bed_opt else { break };
-                let Ok(packets) = decode_batch_with_cipher(&frame, compression_enabled, cipher.as_mut()) else { continue };
+                let packets = match decode_batch_with_cipher(&frame, compression_enabled, cipher.as_mut()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(
+                            peer = %conn.peer,
+                            protocol = codec.wire_protocol(),
+                            err = %e,
+                            "Bedrock Play batch decode/decrypt error; terminating session"
+                        );
+                        break;
+                    }
+                };
                 let mut bedrock_replies = Vec::new();
                 let mut java_out: Vec<JavaOutbound> = Vec::new();
                 for pkt in &packets {
@@ -501,10 +568,10 @@ impl Drop for OnlineGuard {
     }
 }
 
-/// Open TCP to `cfg.java_backend`, complete Java 26.3 Login + Configuration, and return `JavaStream` in Play!
+/// Open TCP to `cfg.java_backend`, complete Java 26.4 Login + Configuration, and return `JavaStream` in Play!
 async fn connect_java_backend(
     cfg: &GeyserConfig,
-    id: &BedrockIdentity,
+    id: &mut BedrockIdentity,
     client_ip: IpAddr,
 ) -> Result<JavaStream> {
     let stream = tokio::time::timeout(
@@ -595,6 +662,21 @@ async fn connect_java_backend(
                     .await?;
             }
             x if x == login::clientbound::LOGIN_FINISHED => {
+                if let (Ok(backend_uuid), Ok(backend_name)) =
+                    (uuid::Uuid::decode(&mut r), mc_protocol::read_utf8(&mut r, 16))
+                {
+                    if backend_uuid != id.java_uuid || backend_name != id.java_username {
+                        tracing::info!(
+                            bedrock_uuid = %id.java_uuid,
+                            backend_uuid = %backend_uuid,
+                            bedrock_name = %id.java_username,
+                            backend_name = %backend_name,
+                            "adopting Java backend-assigned identity from LOGIN_FINISHED"
+                        );
+                        id.java_uuid = backend_uuid;
+                        id.java_username = backend_name;
+                    }
+                }
                 let fin_options = body.last().copied().unwrap_or(0);
                 java.write_packet(login::serverbound::LOGIN_ACKNOWLEDGED, &[])
                     .await?;

@@ -526,7 +526,6 @@ pub trait CommandHost: HostOps {
         pos: BlockPos,
     ) -> bool;
     fn save_everything(&mut self, flush: bool);
-    fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize);
     fn anticheat_format_status(&self) -> String;
     fn anticheat_sync_world_xray_encoders(&mut self);
     fn plugin_admin(&mut self, op: beichen_state::hooks::PluginAdminOp) -> Result<String, String>;

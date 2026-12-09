@@ -1168,7 +1168,7 @@ impl Enchantments {
     /// fails is returned in the error list and left out (`ServerFunctionLibrary
     /// .reload`'s per-entry error, `RegistryDataLoader` logs and skips).
     pub fn build(extra: Vec<(String, Tag)>) -> (Self, Vec<String>) {
-        let vanilla = registry();
+        let vanilla = &REGISTRY;
         let mut defs = vanilla.defs.clone();
         let mut by_name = vanilla.by_name.clone();
         let mut ids = vanilla.ids.clone();
@@ -1190,8 +1190,53 @@ impl Enchantments {
     }
 }
 
-/// Parse `mc_data::synced::ALL` `minecraft:enchantment` registry once.
+static HAS_ACTIVE_REGISTRY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_REGISTRY: std::sync::RwLock<Option<&'static Enchantments>> =
+    std::sync::RwLock::new(None);
+
+/// Install (or clear) the active per-server `minecraft:enchantment` registry
+/// (including pack-added enchantments) so loot, trades, providers, anvil/grindstone,
+/// and command component parsing resolve pack enchantment ids consistently.
+pub fn install_active_registry(reg: Option<std::sync::Arc<Enchantments>>) {
+    let mut guard = ACTIVE_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    match reg {
+        Some(arc) => {
+            let leaked: &'static Enchantments = match std::sync::Arc::try_unwrap(arc) {
+                Ok(owned) => Box::leak(Box::new(owned)),
+                Err(shared) => {
+                    let leaked_arc: &'static std::sync::Arc<Enchantments> =
+                        Box::leak(Box::new(shared));
+                    leaked_arc.as_ref()
+                }
+            };
+            *guard = Some(leaked);
+            HAS_ACTIVE_REGISTRY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        None => {
+            *guard = None;
+            HAS_ACTIVE_REGISTRY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Static vanilla `minecraft:enchantment` registry parsed once (never mutated
+/// by datapacks). Runtime consumers that need datapack enchantments use
+/// [`active_registry`] (or `ServerCore::enchantments`).
+#[inline]
 pub fn registry() -> &'static Enchantments {
+    &REGISTRY
+}
+
+/// Active `minecraft:enchantment` registry (datapack-overlaid when installed,
+/// otherwise the static vanilla table).
+#[inline]
+pub fn active_registry() -> &'static Enchantments {
+    if HAS_ACTIVE_REGISTRY.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(reg) = *ACTIVE_REGISTRY.read().unwrap_or_else(|e| e.into_inner())
+    {
+        return reg;
+    }
     &REGISTRY
 }
 

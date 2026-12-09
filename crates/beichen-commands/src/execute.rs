@@ -1084,7 +1084,7 @@ impl Dispatcher {
                     let full = if raw.contains(':') { raw.clone() } else { format!("minecraft:{raw}") };
                     let no_such = || predicate_no_such(ctx, &raw, &full);
                     let id: mc_protocol::Identifier = full.parse().map_err(|_| no_such())?;
-                    ctx.server.core().predicates.get(&id).ok_or_else(no_such)?
+                    ctx.server.core().predicates.resolve(&id).ok_or_else(no_such)?
                 };
                 let (x, y, z) = exec.position.unwrap_or_else(|| ctx.source_position());
                 let entity = exec.entity.or(ctx.player);

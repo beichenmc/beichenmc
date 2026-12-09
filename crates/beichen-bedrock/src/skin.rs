@@ -322,6 +322,12 @@ pub fn sanitize_bedrock_skin(skin: &mut BedrockSkin, fallback_uuid: Uuid) {
         };
         skin.skin_resource_patch = format!(r#"{{"geometry":{{"default":"{geom}"}}}}"#);
     }
+    if skin.skin_geometry_data.len() > crate::auth::MAX_SKIN_GEOMETRY_BYTES {
+        skin.skin_geometry_data = "{}".to_string();
+    }
+    if skin.skin_animation_data.len() > crate::auth::MAX_SKIN_ANIMATION_BYTES {
+        skin.skin_animation_data.clear();
+    }
     if skin.skin_id.is_empty() {
         skin.skin_id = format!("Player_{}", fallback_uuid.simple());
     }

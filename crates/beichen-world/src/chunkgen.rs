@@ -464,6 +464,8 @@ pub struct ChunkGenerator {
     locator: Arc<std::sync::Mutex<Option<GenDriver>>>,
     /// Precomputed superflat chunk template (`Some` when `level-type=minecraft:flat`).
     flat: Option<Arc<ResolvedFlat>>,
+    /// Original spawn spec kept so `/reload` can cleanly respawn the pool with updated `WorldgenData`.
+    spec: GenerateSpec,
 }
 
 /// The locator driver as a handle that outlives any borrow of the world, so the
@@ -583,6 +585,7 @@ impl ChunkGenerator {
     /// Spawn the configured threads (`0` = every available core), each owning a
     /// [`GenDriver`] (its `RandomState` compiles once per thread).
     pub fn spawn(spec: GenerateSpec) -> Self {
+        let saved_spec = spec.clone();
         let flat = spec
             .flat
             .as_ref()
@@ -682,6 +685,7 @@ impl ChunkGenerator {
             data: spec.data,
             locator: Arc::new(std::sync::Mutex::new(None)),
             flat,
+            spec: saved_spec,
         };
         // `ChunkGeneratorStructureState` is built with the level (`ServerChunkCache`), before any
         // tick: the ring positions are computed here, so the first eye of ender or cartographer
@@ -696,6 +700,7 @@ impl ChunkGenerator {
     /// caller thread (for offline `beichen-pregen`, where workers immediately populate the
     /// shared `StructureState` themselves).
     pub fn spawn_for_pregen(spec: GenerateSpec) -> Self {
+        let saved_spec = spec.clone();
         let flat = spec
             .flat
             .as_ref()
@@ -794,7 +799,20 @@ impl ChunkGenerator {
             data: spec.data,
             locator: Arc::new(std::sync::Mutex::new(None)),
             flat,
+            spec: saved_spec,
         }
+    }
+
+    /// Respawn a fresh generator pool using the same seed/threads/preset/height
+    /// settings but a new datapack [`mc_worldgen::worldgen_data::WorldgenData`]
+    /// overlay (used by `/reload` and `/datapack enable|disable`).
+    pub fn respawn_with_data(
+        &self,
+        data: Option<Arc<mc_worldgen::worldgen_data::WorldgenData>>,
+    ) -> Self {
+        let mut next = self.spec.clone();
+        next.data = data;
+        Self::spawn(next)
     }
 
     /// The generator state of this world (`ChunkGenerator.getGeneratorState`). The locator's

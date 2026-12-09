@@ -61,6 +61,10 @@ pub async fn connect_backend(
         )
     };
 
+    if fwd_mode == ForwardingMode::Modern && secret.is_empty() {
+        bail!("Velocity Modern forwarding requires a non-empty forwarding_secret");
+    }
+
     let backend_ver = resolve_backend_protocol(state, server_name, addr).await;
     let stream = tokio::time::timeout(conn_timeout, TcpStream::connect(addr))
         .await

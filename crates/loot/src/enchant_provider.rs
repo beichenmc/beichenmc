@@ -204,7 +204,7 @@ impl EnchantmentProvider {
         enchantments: &[String],
     ) {
         let picked = crate::trade::select_enchantment(
-            mc_rules::enchant::registry(),
+            mc_rules::enchant::active_registry(),
             stack,
             cost,
             Some(enchantments),
@@ -245,7 +245,7 @@ fn has_enchantments_component(stack: &ItemStack) -> bool {
 /// `Enchantment.getMinLevel()`/`getMaxLevel()`:
 /// `1` and `definition.max_level`.
 fn enchantment_levels(name: &str) -> (i32, i32) {
-    let reg = mc_rules::enchant::registry();
+    let reg = mc_rules::enchant::active_registry();
     (1, reg.get(name).map(|d| d.max_level).unwrap_or(1).max(1))
 }
 
@@ -271,14 +271,87 @@ static PROVIDERS: LazyLock<HashMap<String, EnchantmentProvider>> = LazyLock::new
     map
 });
 
+static HAS_OVERLAY_PROVIDERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static OVERLAY_PROVIDERS: std::sync::RwLock<Option<&'static HashMap<String, EnchantmentProvider>>> =
+    std::sync::RwLock::new(None);
+
+/// Load datapack `data/<ns>/enchantment_provider/**/*.json` overrides and
+/// `filter.block` masks from `stack` and install them as the active provider
+/// registry (`P2-18`). Clears the overlay when no pack modifies providers.
+pub fn install_overlay_from_stack(stack: &mc_data::pack::PackStack) {
+    if stack.is_empty() {
+        let mut guard = OVERLAY_PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        HAS_OVERLAY_PROVIDERS.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    let collected =
+        stack.collect_latest_lenient("enchantment_provider", "json", mc_data::pack::MAX_ENTRY_BYTES);
+    let any_filtered = PROVIDERS
+        .keys()
+        .any(|id| stack.is_vanilla_filtered("enchantment_provider", id, "json"));
+    if collected.entries.is_empty() && !any_filtered {
+        let mut guard = OVERLAY_PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        HAS_OVERLAY_PROVIDERS.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    let mut merged: HashMap<String, EnchantmentProvider> = HashMap::new();
+    for (id, prov) in PROVIDERS.iter() {
+        if !stack.is_vanilla_filtered("enchantment_provider", id, "json") {
+            merged.insert(id.clone(), prov.clone());
+        }
+    }
+    let mut keys: Vec<String> = collected.entries.keys().cloned().collect();
+    keys.sort();
+    for id in keys {
+        let Some(bytes) = collected.entries.get(&id) else {
+            continue;
+        };
+        let Ok(text) = mc_data::pack::utf8_strip_bom(bytes.clone()) else {
+            continue;
+        };
+        let parsed = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|json| mc_nbt::json::json_to_nbt(&json).as_compound().cloned())
+            .and_then(|c| parse_provider(&c));
+        match parsed {
+            Some(p) => {
+                merged.insert(id, p);
+            }
+            None => {
+                // Failed override removes vanilla fallback rather than silently reverting.
+                merged.remove(&id);
+            }
+        }
+    }
+    let leaked: &'static HashMap<String, EnchantmentProvider> = Box::leak(Box::new(merged));
+    let mut guard = OVERLAY_PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(leaked);
+    HAS_OVERLAY_PROVIDERS.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The `minecraft:enchantment_provider` registry, keyed by resource id.
 pub fn registry() -> &'static HashMap<String, EnchantmentProvider> {
+    if HAS_OVERLAY_PROVIDERS.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(ov) = *OVERLAY_PROVIDERS.read().unwrap_or_else(|e| e.into_inner())
+    {
+        return ov;
+    }
     &PROVIDERS
 }
 
 /// `RegistryAccess.lookupOrThrow(Registries.ENCHANTMENT_PROVIDER).getValue(key)`
 pub fn get(id: &str) -> Option<&'static EnchantmentProvider> {
-    PROVIDERS.get(id)
+    let reg = registry();
+    if let Some(p) = reg.get(id) {
+        return Some(p);
+    }
+    if !id.contains(':') {
+        return reg.get(&format!("minecraft:{id}"));
+    }
+    None
 }
 
 /// `EnchantmentHelper.enchantItemFromProvider(itemStack, registry, provider,

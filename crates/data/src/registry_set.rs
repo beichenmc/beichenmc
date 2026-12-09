@@ -47,8 +47,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use mc_nbt::snbt::to_snbt;
-use mc_nbt::{Compound, Tag};
-use rustc_hash::FxHashMap;
+use mc_nbt::{Compound, List, Tag};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
@@ -106,6 +106,11 @@ pub struct OwnedSyncedRegistry {
     /// encoded element as sent in `ClientboundRegistryDataPacket`,
     /// or `""` for entries whose data vanilla omits.
     pub data: Vec<String>,
+    /// Parallel to `entries`: `true` iff this entry is byte-identical to
+    /// the vanilla core pack (safe to omit `data` when the client acknowledged
+    /// `minecraft:core`). Pack-new and pack-replaced entries are `false` and
+    /// must ALWAYS carry their `data` payload on the wire.
+    pub from_vanilla_core: Vec<bool>,
 }
 
 impl RegistrySet {
@@ -124,6 +129,7 @@ impl RegistrySet {
                 name: r.name,
                 entries: r.entries.iter().map(|s| s.to_string()).collect(),
                 data: r.data.iter().map(|s| s.to_string()).collect(),
+                from_vanilla_core: vec![true; r.entries.len()],
             })
             .collect();
         let biome_names = biome_names_of(&synced);
@@ -178,7 +184,10 @@ impl RegistrySet {
 
         // Merge each worldgen layer over its vanilla base (pack order: later
         // packs replace earlier entries per id, and `filter.block` masks
-        // matching vanilla entries unless a pack re-adds them).
+        // matching vanilla entries unless a pack re-adds them). Track which
+        // ids were actually provided by a pack so `build_synced` keeps
+        // untouched vanilla entries verbatim instead of re-encoding them.
+        let mut pack_touched: FxHashMap<&'static str, FxHashSet<String>> = FxHashMap::default();
         for &layer in PACK_LAYERS {
             let collected = stack.collect_latest(layer, "json", MAX_ENTRY_BYTES)?;
             let mut merged: FxHashMap<String, String> = FxHashMap::default();
@@ -187,18 +196,21 @@ impl RegistrySet {
                     merged.insert(id, json);
                 }
             }
+            let mut touched: FxHashSet<String> = FxHashSet::default();
             for (id, bytes) in collected.entries {
                 let text = utf8_strip_bom(bytes)
                     .map_err(|e| format!("{layer}/{id}.json: invalid UTF-8: {e}"))?;
+                touched.insert(id.clone());
                 merged.insert(id, text);
             }
+            pack_touched.insert(layer, touched);
             this.layers.insert(layer.to_string(), merged);
         }
         // The synced overlay (biome + dimension_type) over the
         // merged worldgen/biome + dimension_type layers — built
         // before the biome tags so tag resolution sees the
         // overlaid biome ids (pack biomes included).
-        this.build_synced();
+        this.build_synced(stack, &pack_touched)?;
         // Biome tags: base from the static table, then pack merges.
         this.merge_biome_tags(stack)?;
         Ok(this)
@@ -361,10 +373,15 @@ impl RegistrySet {
     }
 
     /// Build the synced overlay: the sorted union of vanilla and
-    /// pack entries for the two terrain registries, with pack-new /
-    /// pack-replaced entries encoded from the pack JSON via the
-    /// registry's network codec shape.
-    fn build_synced(&mut self) {
+    /// pack entries for the two terrain registries, keeping untouched
+    /// vanilla entries verbatim (`from_vanilla_core = true`) and encoding
+    /// only pack-new / pack-replaced entries with the 26.4 network codec
+    /// shape (`from_vanilla_core = false`).
+    fn build_synced(
+        &mut self,
+        stack: &PackStack,
+        pack_touched: &FxHashMap<&'static str, FxHashSet<String>>,
+    ) -> Result<(), String> {
         for name in SYNCED_OVERLAY_REGISTRIES {
             let Some(vanilla) = crate::synced::ALL.iter().find(|r| r.name == *name) else {
                 continue;
@@ -374,35 +391,41 @@ impl RegistrySet {
             let Some(pack_docs) = self.layers.get(layer) else {
                 continue;
             };
-            // Sorted union by Identifier order (path, then namespace).
+            let empty_touched = FxHashSet::default();
+            let touched = pack_touched.get(layer).unwrap_or(&empty_touched);
+            // Sorted union by Identifier order (path, then namespace),
+            // respecting `filter.block` masks on untouched vanilla entries.
             let mut union: Vec<String> = vanilla
                 .entries
                 .iter()
+                .filter(|s| touched.contains(**s) || !stack.is_vanilla_filtered(layer, s, "json"))
                 .map(|s| s.to_string())
-                .chain(pack_docs.keys().cloned())
+                .chain(touched.iter().cloned())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
             union.sort_by(|a, b| compare_identifier(a, b));
             let mut entries: Vec<String> = Vec::with_capacity(union.len());
             let mut data: Vec<String> = Vec::with_capacity(union.len());
+            let mut from_vanilla_core: Vec<bool> = Vec::with_capacity(union.len());
             for id in union {
-                entries.push(id.clone());
-                let snbt = match pack_docs.get(&id) {
-                    // Vanilla entry, untouched by every pack: the
-                    // stored SNBT, verbatim.
-                    None => vanilla
-                        .entries
-                        .iter()
-                        .position(|e| *e == id)
+                let vanilla_idx = vanilla.entries.iter().position(|e| *e == id);
+                let is_pack_modified = touched.contains(&id) || vanilla_idx.is_none();
+                let snbt = if !is_pack_modified {
+                    // Untouched vanilla entry: keep extracted 26.4 network SNBT verbatim.
+                    vanilla_idx
                         .and_then(|i| vanilla.data.get(i))
                         .map(|s| s.to_string())
-                        .unwrap_or_default(),
-                    // Pack document (new or replacing vanilla): encode
-                    // with the registry's network codec shape.
-                    Some(doc) => encode_network_snbt(name, doc),
+                        .unwrap_or_default()
+                } else {
+                    let doc = pack_docs
+                        .get(&id)
+                        .ok_or_else(|| format!("{layer}/{id}: missing pack document"))?;
+                    encode_network_snbt(name, &id, doc)?
                 };
+                entries.push(id);
                 data.push(snbt);
+                from_vanilla_core.push(!is_pack_modified);
             }
             let pos = self
                 .synced
@@ -413,10 +436,12 @@ impl RegistrySet {
                 name: vanilla.name,
                 entries,
                 data,
+                from_vanilla_core,
             };
             self.synced_by_name.insert(vanilla.name, pos);
         }
         self.biome_names = biome_names_of(&self.synced);
+        Ok(())
     }
 
     /// Merge biome tags from every pack over the static base.
@@ -469,17 +494,12 @@ impl RegistrySet {
                     for item in arr {
                         let s = match item {
                             Value::String(s) => s.clone(),
-                            // Optional entry wrapper: {"id": ..., "required": bool}.
+                            // Optional/object entry wrapper: `{"id": ..., "required": bool}`.
+                            // Keep optional entries through resolution so present pack/vanilla
+                            // biomes are included and only unresolved targets are skipped.
                             Value::Object(map) => match map.get("id").and_then(Value::as_str) {
-                                Some(id)
-                                    if map
-                                        .get("required")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(true) =>
-                                {
-                                    id.to_string()
-                                }
-                                _ => continue,
+                                Some(id) => id.to_string(),
+                                None => continue,
                             },
                             _ => continue,
                         };
@@ -596,156 +616,351 @@ fn biome_names_of(synced: &[OwnedSyncedRegistry]) -> Vec<String> {
 
 /// Encode a pack JSON document of `registry` into the SNBT its
 /// *network* codec produces (`Biome.NETWORK_CODEC` /
-/// `DimensionType.NETWORK_CODEC`): the subset of fields the client
-/// receives, with vanilla's exact numeric types, serialized with
+/// `DimensionType.NETWORK_CODEC`): the subset of fields the 26.4 client
+/// receives, with vanilla's exact NBT types, serialized with
 /// `mc_nbt::snbt::to_snbt` (vanilla `Tag::toString` form).
-fn encode_network_snbt(registry: &str, doc: &str) -> String {
-    let Ok(v) = serde_json::from_str::<Value>(doc) else {
-        return String::new();
-    };
+fn encode_network_snbt(registry: &str, id: &str, doc: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(doc)
+        .map_err(|e| format!("{registry} {id}: invalid JSON: {e}"))?;
     let tag = match registry {
-        "minecraft:worldgen/biome" => biome_network_tag(&v),
-        "minecraft:dimension_type" => dimension_type_network_tag(&v),
-        _ => return String::new(),
+        "minecraft:worldgen/biome" => biome_network_tag(&v)
+            .map_err(|e| format!("{registry} {id}: {e}"))?,
+        "minecraft:dimension_type" => dimension_type_network_tag(&v)
+            .map_err(|e| format!("{registry} {id}: {e}"))?,
+        _ => return Err(format!("unsupported synced overlay registry {registry}")),
     };
-    tag.map(|t| to_snbt(&t)).unwrap_or_default()
+    Ok(to_snbt(&tag))
 }
 
-/// `Biome.NETWORK_CODEC` (`Biome`):
-/// `{ climate: {has_precipitation, temperature, temperature_modifier?, downfall},
-///   attributes?, effects: {water_color, foliage_color?, dry_foliage_color?,
-///   grass_color?, grass_color_modifier?} }`.
-fn biome_network_tag(v: &Value) -> Option<Tag> {
-    let mut climate = Compound::new();
-    climate.insert("has_precipitation", Tag::Byte(if v["has_precipitation"].as_bool().unwrap_or(false) { 1 } else { 0 }));
-    climate.insert(
-        "temperature",
-        Tag::Float(v["temperature"].as_f64().unwrap_or(0.0) as f32),
+/// 26.4 `Biome.NETWORK_CODEC` (flat root):
+/// `{ attributes?, downfall: Float, effects: {water_color: "#rrggbb",
+///   foliage_color?, dry_foliage_color?, grass_color?, grass_color_modifier?},
+///   has_precipitation: Byte, temperature: Float, temperature_modifier? }`.
+fn biome_network_tag(v: &Value) -> Result<Tag, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "biome document must be a JSON object".to_string())?;
+    let mut root = Compound::new();
+    root.insert(
+        "has_precipitation",
+        Tag::Byte(if obj.get("has_precipitation").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        }),
     );
-    climate.insert(
-        "downfall",
-        Tag::Float(v["downfall"].as_f64().unwrap_or(0.0) as f32),
-    );
-    if let Some(m) = v["temperature_modifier"].as_str() {
-        climate.insert("temperature_modifier", Tag::String(m.to_string()));
+    let temperature = obj
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "biome missing numeric `temperature`".to_string())?;
+    let downfall = obj
+        .get("downfall")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "biome missing numeric `downfall`".to_string())?;
+    root.insert("temperature", Tag::Float(temperature as f32));
+    root.insert("downfall", Tag::Float(downfall as f32));
+    if let Some(m) = obj.get("temperature_modifier").and_then(Value::as_str) {
+        root.insert("temperature_modifier", Tag::String(m.to_string()));
     }
-    let effects_src = &v["effects"];
+
+    let effects_src = obj
+        .get("effects")
+        .ok_or_else(|| "biome missing `effects` object".to_string())?;
     let mut effects = Compound::new();
     effects.insert(
         "water_color",
-        Tag::Int(color_int(effects_src, "water_color")?),
+        Tag::String(
+            color_hex_opt(effects_src, "water_color")
+                .ok_or_else(|| "biome `effects.water_color` missing or invalid".to_string())?,
+        ),
     );
-    if let Some(c) = color_int_opt(effects_src, "foliage_color") {
-        effects.insert("foliage_color", Tag::Int(c));
+    for key in ["foliage_color", "dry_foliage_color", "grass_color"] {
+        if let Some(c) = color_hex_opt(effects_src, key) {
+            effects.insert(key, Tag::String(c));
+        }
     }
-    if let Some(c) = color_int_opt(effects_src, "dry_foliage_color") {
-        effects.insert("dry_foliage_color", Tag::Int(c));
-    }
-    if let Some(c) = color_int_opt(effects_src, "grass_color") {
-        effects.insert("grass_color", Tag::Int(c));
-    }
-    if let Some(m) = effects_src["grass_color_modifier"].as_str() {
+    if let Some(m) = effects_src.get("grass_color_modifier").and_then(Value::as_str) {
         effects.insert("grass_color_modifier", Tag::String(m.to_string()));
     }
-    let mut root = Compound::new();
-    root.insert("climate", Tag::Compound(climate));
     root.insert("effects", Tag::Compound(effects));
-    // `attributes` (EnvironmentAttributeMap.NETWORK_CODEC) is an
-    // optional positional-attribute map; vanilla biome packs do not
-    // carry it — leave it absent (the codec's default).
-    Some(Tag::Compound(root))
+
+    if let Some(attrs) = obj.get("attributes").and_then(Value::as_object) {
+        if !attrs.is_empty() {
+            root.insert(
+                "attributes",
+                Tag::Compound(encode_environment_attributes_nbt(attrs)),
+            );
+        }
+    }
+    Ok(Tag::Compound(root))
 }
 
-/// `DimensionType.DIRECT_CODEC` (`DimensionType`):
-/// fixed field order with `coordinate_scale` a `Double` and
-/// `ambient_light` a `Float`.
-fn dimension_type_network_tag(v: &Value) -> Option<Tag> {
+/// 26.4 `DimensionType.NETWORK_CODEC` (flat root):
+/// `{ ambient_light: Float, attributes?, cardinal_light?: String,
+///   coordinate_scale: Double, default_clock?: String, has_ceiling: Byte,
+///   has_ender_dragon_fight: Byte, has_fixed_time?: Byte, has_skylight: Byte,
+///   height: Int, infiniburn: String, logical_height: Int, min_y: Int,
+///   monster_spawn_block_light_limit: Int, monster_spawn_light_level: Int|Compound,
+///   skybox?: String, timelines?: String|List }`.
+fn dimension_type_network_tag(v: &Value) -> Result<Tag, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "dimension_type document must be a JSON object".to_string())?;
     let mut root = Compound::new();
+    if let Some(fixed) = obj.get("has_fixed_time").and_then(Value::as_bool) {
+        if fixed {
+            root.insert("has_fixed_time", Tag::Byte(1));
+        }
+    }
     root.insert(
-        "has_fixed_time",
-        Tag::Byte(if v["has_fixed_time"].as_bool().unwrap_or(false) { 1 } else { 0 }),
+        "has_skylight",
+        Tag::Byte(if obj.get("has_skylight").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        }),
     );
-    root.insert("has_skylight", Tag::Byte(if v["has_skylight"].as_bool().unwrap_or(false) { 1 } else { 0 }));
-    root.insert("has_ceiling", Tag::Byte(if v["has_ceiling"].as_bool().unwrap_or(false) { 1 } else { 0 }));
+    root.insert(
+        "has_ceiling",
+        Tag::Byte(if obj.get("has_ceiling").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        }),
+    );
     root.insert(
         "has_ender_dragon_fight",
-        Tag::Byte(if v["has_ender_dragon_fight"].as_bool().unwrap_or(false) { 1 } else { 0 }),
+        Tag::Byte(
+            if obj
+                .get("has_ender_dragon_fight")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                1
+            } else {
+                0
+            },
+        ),
     );
     root.insert(
         "coordinate_scale",
-        Tag::Double(v["coordinate_scale"].as_f64().unwrap_or(1.0)),
+        Tag::Double(
+            obj.get("coordinate_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+        ),
     );
-    root.insert("min_y", Tag::Int(v["min_y"].as_i64().unwrap_or(0) as i32));
-    root.insert("height", Tag::Int(v["height"].as_i64().unwrap_or(256) as i32));
+    root.insert(
+        "min_y",
+        Tag::Int(obj.get("min_y").and_then(Value::as_i64).unwrap_or(0) as i32),
+    );
+    root.insert(
+        "height",
+        Tag::Int(obj.get("height").and_then(Value::as_i64).unwrap_or(256) as i32),
+    );
     root.insert(
         "logical_height",
-        Tag::Int(v["logical_height"].as_i64().unwrap_or(256) as i32),
+        Tag::Int(
+            obj.get("logical_height")
+                .and_then(Value::as_i64)
+                .unwrap_or(256) as i32,
+        ),
     );
-    // `infiniburn` is a `TagKey.hashedCodec` — a `#tag` string.
-    let infiniburn = v["infiniburn"]
-        .as_str()
+    let infiniburn = obj
+        .get("infiniburn")
+        .and_then(Value::as_str)
         .map(|s| s.to_string())
         .unwrap_or_else(|| "#minecraft:infiniburn_overworld".to_string());
     root.insert("infiniburn", Tag::String(infiniburn));
     root.insert(
         "ambient_light",
-        Tag::Float(v["ambient_light"].as_f64().unwrap_or(0.0) as f32),
+        Tag::Float(
+            obj.get("ambient_light")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+        ),
     );
-    // `monster_settings` (`DimensionType.MonsterSettings.CODEC`):
-    // {monster_spawn_light_level, monster_spawn_block_light_limit,
-    //  monster_spawn_distance, monster_spawn_max_slope, …} — pass
-    // through as ints when the pack carries them.
-    if let Some(ms) = v.get("monster_settings") {
-        let mut monster = Compound::new();
-        for (key, default) in [
-            ("monster_spawn_light_level", 0i32),
-            ("monster_spawn_block_light_limit", 0i32),
-            ("monster_spawn_distance", 32i32),
-            ("monster_spawn_max_slope", 32i32),
-        ] {
-            if let Some(n) = ms.get(key).and_then(Value::as_i64) {
-                monster.insert(key, Tag::Int(n as i32));
-            } else if !monster.contains_key(key) {
-                monster.insert(key, Tag::Int(default));
+
+    let ms_obj = obj.get("monster_settings").and_then(Value::as_object);
+    let block_light_limit = obj
+        .get("monster_spawn_block_light_limit")
+        .or_else(|| ms_obj.and_then(|m| m.get("monster_spawn_block_light_limit")))
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    root.insert(
+        "monster_spawn_block_light_limit",
+        Tag::Int(block_light_limit),
+    );
+
+    let spawn_light = obj
+        .get("monster_spawn_light_level")
+        .or_else(|| ms_obj.and_then(|m| m.get("monster_spawn_light_level")));
+    root.insert(
+        "monster_spawn_light_level",
+        match spawn_light {
+            Some(val) => encode_int_provider_nbt(val)?,
+            None => Tag::Int(0),
+        },
+    );
+
+    if let Some(clock) = obj.get("default_clock").and_then(Value::as_str) {
+        root.insert("default_clock", Tag::String(clock.to_string()));
+    }
+    if let Some(sb) = obj.get("skybox").and_then(Value::as_str) {
+        root.insert("skybox", Tag::String(sb.to_string()));
+    }
+    if let Some(cl) = obj.get("cardinal_light").and_then(Value::as_str) {
+        root.insert("cardinal_light", Tag::String(cl.to_string()));
+    }
+    if let Some(tl) = obj.get("timelines") {
+        match tl {
+            Value::String(s) => {
+                root.insert("timelines", Tag::String(s.clone()));
             }
-        }
-        root.insert("monster_settings", Tag::Compound(monster));
-    }
-    if let Some(skybox) = v.get("skybox") {
-        if let Some(star_brightness) = skybox.get("star_brightness").and_then(Value::as_f64) {
-            let mut sb = Compound::new();
-            sb.insert("star_brightness", Tag::Float(star_brightness as f32));
-            if let Some(fog) = skybox.get("fog_color").and_then(Value::as_i64) {
-                sb.insert("fog_color", Tag::Int(fog as i32));
+            Value::Array(arr) => {
+                let strs: Vec<Tag> = arr
+                    .iter()
+                    .filter_map(|e| e.as_str().map(|s| Tag::String(s.to_string())))
+                    .collect();
+                root.insert("timelines", Tag::List(List::from_vec(strs)));
             }
-            root.insert("skybox", Tag::Compound(sb));
+            _ => {}
         }
     }
-    if let Some(cl) = v.get("cardinal_light") {
-        let mut cardinal = Compound::new();
-        if let Some(t) = cl.get("type").and_then(Value::as_str) {
-            cardinal.insert("type", Tag::String(t.to_string()));
+    if let Some(attrs) = obj.get("attributes").and_then(Value::as_object) {
+        if !attrs.is_empty() {
+            root.insert(
+                "attributes",
+                Tag::Compound(encode_environment_attributes_nbt(attrs)),
+            );
         }
-        if let Some(b) = cl.get("brightness").and_then(Value::as_f64) {
-            cardinal.insert("brightness", Tag::Float(b as f32));
-        }
-        root.insert("cardinal_light", Tag::Compound(cardinal));
     }
-    Some(Tag::Compound(root))
+    Ok(Tag::Compound(root))
 }
 
-/// A `STRING_RGB_COLOR` field (`ExtraCodecs.STRING_RGB_COLOR`): a
-/// JSON number *or* a `"#RRGGBB"` string — `ARGB.opaque` in both
-/// forms (`ExtraCodecs`).
-fn color_int(v: &Value, key: &str) -> Option<i32> {
-    color_int_opt(v, key)
+fn encode_int_provider_nbt(v: &Value) -> Result<Tag, String> {
+    if let Some(n) = v.as_i64() {
+        return Ok(Tag::Int(n as i32));
+    }
+    if let Some(map) = v.as_object() {
+        let mut c = Compound::new();
+        for (k, val) in map {
+            match val {
+                Value::String(s) => {
+                    c.insert(k.clone(), Tag::String(s.clone()));
+                }
+                Value::Number(n) if n.is_i64() || n.is_u64() => {
+                    c.insert(k.clone(), Tag::Int(n.as_i64().unwrap_or(0) as i32));
+                }
+                Value::Object(_) => {
+                    c.insert(k.clone(), encode_int_provider_nbt(val)?);
+                }
+                _ => {}
+            }
+        }
+        return Ok(Tag::Compound(c));
+    }
+    Err("invalid monster_spawn_light_level IntProvider".to_string())
 }
 
-fn color_int_opt(v: &Value, key: &str) -> Option<i32> {
+fn encode_environment_attributes_nbt(attrs: &serde_json::Map<String, Value>) -> Compound {
+    let mut out = Compound::new();
+    for (k, v) in attrs {
+        if let Some(tag) = encode_env_attr_value(k, v) {
+            out.insert(k.clone(), tag);
+        }
+    }
+    out
+}
+
+fn encode_env_attr_value(key: &str, v: &Value) -> Option<Tag> {
+    let bare = key.rsplit('/').next().unwrap_or(key);
+    match v {
+        Value::Bool(b) => Some(Tag::Byte(if *b { 1 } else { 0 })),
+        Value::String(s) => Some(Tag::String(s.clone())),
+        Value::Number(n) => {
+            if bare.ends_with("_color") {
+                if let Some(raw) = n.as_i64() {
+                    let u = raw as u32;
+                    return Some(Tag::String(if bare == "cloud_color" && (u >> 24) != 0 {
+                        format!("#{u:08x}")
+                    } else {
+                        format!("#{:06x}", u & 0x00ff_ffff)
+                    }));
+                }
+            }
+            if matches!(
+                bare,
+                "cloud_height"
+                    | "sky_light_level"
+                    | "sky_light_factor"
+                    | "fog_start_distance"
+                    | "fog_end_distance"
+                    | "water_fog_end_distance"
+                    | "music_volume"
+                    | "probability"
+            ) {
+                return n.as_f64().map(|f| Tag::Float(f as f32));
+            }
+            if matches!(bare, "offset" | "tick_chance") {
+                return n.as_f64().map(Tag::Double);
+            }
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_v) = i32::try_from(i) {
+                    return Some(Tag::Int(i32_v));
+                }
+                return Some(Tag::Long(i));
+            }
+            n.as_f64().map(|f| Tag::Float(f as f32))
+        }
+        Value::Object(map) => {
+            let mut c = Compound::new();
+            for (ck, cv) in map {
+                if let Some(tag) = encode_env_attr_value(ck, cv) {
+                    c.insert(ck.clone(), tag);
+                }
+            }
+            Some(Tag::Compound(c))
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Some(Tag::List(List::new()));
+            }
+            let mut tags: Vec<Tag> = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(t) = encode_env_attr_value(bare, elem) {
+                    tags.push(t);
+                }
+            }
+            Some(Tag::List(List::from_vec(tags)))
+        }
+        Value::Null => None,
+    }
+}
+
+/// Format a `STRING_RGB_COLOR` field (`ExtraCodecs.STRING_RGB_COLOR`):
+/// accepts a JSON integer RGB value or a `"#RRGGBB"` string and emits
+/// vanilla 26.4's canonical lowercase `"#rrggbb"` wire string.
+fn color_hex_opt(v: &Value, key: &str) -> Option<String> {
     let raw = v.get(key)?;
     match raw {
-        Value::Number(n) => n.as_i64().map(|i| i as i32),
-        Value::String(s) => i32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+        Value::Number(n) => {
+            let i = n.as_i64()?;
+            Some(format!("#{:06x}", (i as u32) & 0x00ff_ffff))
+        }
+        Value::String(s) => {
+            let hex = s.trim().trim_start_matches('#');
+            if hex.len() == 6 || hex.len() == 8 {
+                let parsed = u32::from_str_radix(hex, 16).ok()?;
+                if hex.len() == 6 {
+                    Some(format!("#{:06x}", parsed & 0x00ff_ffff))
+                } else {
+                    Some(format!("#{parsed:08x}"))
+                }
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

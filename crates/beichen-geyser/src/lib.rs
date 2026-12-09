@@ -17,6 +17,7 @@ use anyhow::Result;
 use rand::RngCore;
 use tokio::sync::{mpsc, watch};
 
+use crate::auth::JwksCache;
 use crate::config::{GeyserConfig, TransportMode};
 use crate::nethernet::signaling::{spawn_nethernet_signaling, SignalingState};
 use crate::raknet::server::spawn_udp_transport;
@@ -36,6 +37,12 @@ pub struct RunningGeyser {
 impl RunningGeyser {
     /// Start the configured Bedrock transport listener(s) and session dispatcher.
     pub async fn start(cfg: GeyserConfig) -> Result<Self> {
+        Self::start_with_jwks(cfg, Arc::new(JwksCache::default())).await
+    }
+
+    /// Start the configured Bedrock transport listener(s) with an explicit [`JwksCache`]
+    /// (used for offline OIDC testing or shared proxy-wide JWKS caching).
+    pub async fn start_with_jwks(cfg: GeyserConfig, jwks: Arc<JwksCache>) -> Result<Self> {
         let server_guid = cfg
             .server_guid
             .unwrap_or_else(|| rand::rng().next_u64() | 1);
@@ -88,6 +95,7 @@ impl RunningGeyser {
         // 3. Session dispatcher loop
         let sess_cfg = Arc::clone(&cfg);
         let sess_online = Arc::clone(&online_players);
+        let sess_jwks = Arc::clone(&jwks);
         let mut disp_shutdown = shutdown_rx.clone();
         let disp = tokio::spawn(async move {
             loop {
@@ -101,8 +109,9 @@ impl RunningGeyser {
                         let Some(conn) = maybe else { break };
                         let c = Arc::clone(&sess_cfg);
                         let o = Arc::clone(&sess_online);
+                        let j = Arc::clone(&sess_jwks);
                         tokio::spawn(async move {
-                            if let Err(e) = session::run_bedrock_session(conn, c, o).await {
+                            if let Err(e) = session::run_bedrock_session_with_jwks(conn, c, o, j).await {
                                 tracing::debug!(err = %e, "Bedrock session ended with error");
                             }
                         });

@@ -203,11 +203,37 @@ pub fn learnable_recipes() -> impl Iterator<Item = &'static ManagerRecipe> {
         })
 }
 
-/// `RecipeManager.byKey` — the crafting/smithing recipe behind an id, plugin
-/// recipes included. A vanilla recipe a scenario removed at runtime
-/// (`Bukkit.removeRecipe`, `recipes::disable_vanilla`) is not in the manager
-/// any more, so its id resolves to `None` until it is restored.
+/// All learnable recipe ids (active vanilla recipes minus special/disabled/masked
+/// ones, plus all non-special datapack crafting, cooking, and stonecutting recipes).
+pub fn learnable_recipe_ids() -> Vec<String> {
+    let mut out: Vec<String> = learnable_recipes().map(|m| m.id.to_owned()).collect();
+    for r in recipes::datapack_recipes() {
+        if !r.is_special() {
+            out.push(r.id().to_owned());
+        }
+    }
+    for r in cooking::datapack_recipes() {
+        out.push(r.id.to_owned());
+    }
+    for r in stonecutting::datapack_recipes() {
+        out.push(r.id.to_owned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `RecipeManager.byKey` — the crafting/smithing recipe behind an id, datapack
+/// and plugin recipes included. A vanilla recipe a scenario removed at runtime
+/// (`Bukkit.removeRecipe`, `recipes::disable_vanilla`) or a datapack masked is
+/// not in the manager any more, so its id resolves to `None` until it is restored.
 pub fn recipe_by_id(id: &str) -> Option<Recipe> {
+    if let Some(r) = recipes::custom_recipes().into_iter().find(|r| r.id() == id) {
+        return Some(r);
+    }
+    if let Some(r) = recipes::datapack_recipes().into_iter().find(|r| r.id() == id) {
+        return Some(r.clone());
+    }
     if let Some(&mr) = MANAGER.iter().find(|m| m.id == id) {
         if recipes::is_vanilla_disabled(id) {
             return None;
@@ -217,7 +243,7 @@ pub fn recipe_by_id(id: &str) -> Option<Recipe> {
             _ => None,
         };
     }
-    recipes::custom_recipes().into_iter().find(|r| r.id() == id)
+    None
 }
 
 /// `RecipeManager.byKey` for any recipe family: `None` when the id is unknown
@@ -653,10 +679,88 @@ static DISPLAYS_BY_RECIPE: LazyLock<rustc_hash::FxHashMap<String, Vec<i32>>> = L
     map
 });
 
-/// Displays of plugin-registered recipes, appended after the static block so a
-/// client's ids stay valid for the whole process (`allDisplays` grows in
-/// vanilla too when a datapack reloads).
+/// Displays of plugin-registered and datapack-loaded recipes, appended after the
+/// static block so a client's ids stay valid for the whole process (`allDisplays`
+/// grows in vanilla too when a datapack reloads).
 static CUSTOM_DISPLAYS: RwLock<Vec<ServerDisplayInfo>> = RwLock::new(Vec::new());
+
+/// Rebuild display entries for active datapack recipes (crafting, cooking,
+/// stonecutting) whenever `/reload` refreshes the datapack recipe overlay.
+pub(crate) fn rebuild_datapack_displays() {
+    let mut table = CUSTOM_DISPLAYS.write().expect("custom display lock poisoned");
+    // Drop previously generated datapack displays while keeping plugin custom displays.
+    let plugin_ids: std::collections::HashSet<String> = recipes::custom_recipes()
+        .into_iter()
+        .map(|r| r.id().to_owned())
+        .collect();
+    table.retain(|d| plugin_ids.contains(&d.recipe_id));
+
+    let mut next_id = DISPLAYS.len() as i32
+        + table
+            .iter()
+            .map(|d| d.display.id + 1 - DISPLAYS.len() as i32)
+            .max()
+            .unwrap_or(0)
+            .max(table.len() as i32);
+
+    for r in recipes::datapack_recipes() {
+        if r.is_special() {
+            continue;
+        }
+        let category = book_category(r, book_meta(r.id()).as_ref());
+        let requirements = crafting_requirements(r);
+        for display in recipe_displays(r) {
+            table.push(ServerDisplayInfo {
+                display: up::RecipeDisplayEntry {
+                    id: next_id,
+                    display,
+                    group: None,
+                    category,
+                    crafting_requirements: requirements.clone(),
+                },
+                recipe_id: r.id().to_owned(),
+            });
+            next_id += 1;
+        }
+    }
+    for r in cooking::datapack_recipes() {
+        let category = cooking_category(r.kind, "");
+        table.push(ServerDisplayInfo {
+            display: up::RecipeDisplayEntry {
+                id: next_id,
+                display: cooking_display(r),
+                group: None,
+                category,
+                crafting_requirements: Some(vec![ingredient_holder_set(&r.input)]),
+            },
+            recipe_id: r.id.to_owned(),
+        });
+        next_id += 1;
+    }
+    for r in stonecutting::datapack_recipes() {
+        table.push(ServerDisplayInfo {
+            display: up::RecipeDisplayEntry {
+                id: next_id,
+                display: stonecutter_display(r),
+                group: None,
+                category: *category::STONECUTTER,
+                crafting_requirements: Some(vec![ingredient_holder_set(&r.input)]),
+            },
+            recipe_id: r.id.to_owned(),
+        });
+        next_id += 1;
+    }
+}
+
+/// Vanilla display entries for `recipe_id` ignoring `is_vanilla_disabled`, so
+/// callers disabling a vanilla recipe can capture the display ids to send in
+/// `RecipeBookRemove` before hiding the recipe (`P2-16`).
+pub fn displays_for_vanilla_unfiltered(recipe_id: &str) -> Vec<ServerDisplayInfo> {
+    match DISPLAYS_BY_RECIPE.get(recipe_id) {
+        Some(ids) => ids.iter().map(|id| DISPLAYS[*id as usize].clone()).collect(),
+        None => Vec::new(),
+    }
+}
 
 /// Make sure `recipe_id` (a plugin recipe) has display entries, and return
 /// them.
@@ -725,7 +829,10 @@ pub fn display_by_id(id: i32) -> Option<ServerDisplayInfo> {
         return Some(DISPLAYS[id].clone());
     }
     let table = CUSTOM_DISPLAYS.read().expect("custom display lock poisoned");
-    table.get(id - DISPLAYS.len()).cloned()
+    table
+        .iter()
+        .find(|d| d.display.id as usize == id)
+        .cloned()
 }
 
 /// `RecipeManager.allDisplays` as a snapshot: the initial recipe-book send and

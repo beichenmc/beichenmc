@@ -2795,3 +2795,50 @@ impl beichen_plugin_host::bedrock::beichenmc::bedrock::host::Host for FakeCtx {
         Ok(None)
     }
 }
+
+impl beichen_plugin_host::runtime_tuning::beichenmc::runtime_tuning::runtime_tuning::Host
+    for FakeCtx
+{
+    fn view_distance(&mut self) -> R<i32> {
+        Ok(10)
+    }
+    fn max_view_distance(&mut self) -> R<i32> {
+        Ok(12)
+    }
+    fn set_view_distance(&mut self, chunks: i32) -> R<Result<i32, String>> {
+        self.state
+            .lock()
+            .calls
+            .push(format!("set-view-distance {chunks}"));
+        Ok(Ok(chunks))
+    }
+    fn mob_cap(&mut self, _category: String) -> R<Option<i32>> {
+        Ok(None)
+    }
+    fn max_mob_cap(&mut self) -> R<i32> {
+        Ok(128)
+    }
+    fn set_mob_cap(&mut self, category: String, limit: i32) -> R<Result<i32, String>> {
+        self.state
+            .lock()
+            .calls
+            .push(format!("set-mob-cap {category} {limit}"));
+        Ok(Ok(limit))
+    }
+    fn memory_limit_mb(&mut self) -> R<Option<u64>> {
+        Ok(None)
+    }
+    fn get_pregen_coverage(
+        &mut self,
+        _world: String,
+        _center_x: i32,
+        _center_z: i32,
+        _radius_blocks: i32,
+    ) -> R<
+        Option<
+            beichen_plugin_host::runtime_tuning::beichenmc::runtime_tuning::runtime_tuning::PregenCoverage,
+        >,
+    > {
+        Ok(None)
+    }
+}

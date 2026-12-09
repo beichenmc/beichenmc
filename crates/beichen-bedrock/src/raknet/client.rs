@@ -8,8 +8,8 @@ use anyhow::{anyhow, bail, Result};
 use tokio::net::UdpSocket;
 
 use crate::raknet::codec::{
-    decode_frame_set, encode_ack_or_nack, encode_frame_set, write_raknet_addr, Frame, FrameSet,
-    Reliability, ID_ACK, ID_CONNECTION_REQUEST, ID_CONNECTION_REQUEST_ACCEPTED,
+    decode_frame_set, encode_ack_or_nack, try_encode_frame_set, write_raknet_addr, Frame, FrameSet,
+    Reliability, SplitInfo, ID_ACK, ID_CONNECTION_REQUEST, ID_CONNECTION_REQUEST_ACCEPTED,
     ID_DISCONNECTION_NOTIFICATION, ID_NEW_INCOMING_CONNECTION, ID_OPEN_CONNECTION_REPLY_1,
     ID_OPEN_CONNECTION_REPLY_2, ID_OPEN_CONNECTION_REQUEST_1, ID_OPEN_CONNECTION_REQUEST_2,
     ID_UNCONNECTED_PING, ID_UNCONNECTED_PONG, RAKNET_MAGIC, RAKNET_PROTOCOL_VERSION,
@@ -22,6 +22,7 @@ pub struct RakNetTestClient {
     next_seq: u32,
     next_rel: u32,
     next_ord: u32,
+    next_split_id: u16,
     seen_reliable: HashSet<u32>,
     split_buffers: HashMap<u16, (Vec<Option<Vec<u8>>>, usize)>,
     next_ordered_recv: u32,
@@ -90,6 +91,7 @@ impl RakNetTestClient {
             next_seq: 0,
             next_rel: 0,
             next_ord: 0,
+            next_split_id: 0,
             seen_reliable: HashSet::new(),
             split_buffers: HashMap::new(),
             next_ordered_recv: 0,
@@ -127,25 +129,59 @@ impl RakNetTestClient {
     }
 
     pub async fn send_reliable(&mut self, payload: Vec<u8>) -> Result<()> {
-        let seq = self.next_seq;
-        let rel = self.next_rel;
+        const MAX_CHUNK: usize = 1200;
         let ord = self.next_ord;
-        self.next_seq += 1;
-        self.next_rel += 1;
-        self.next_ord += 1;
-        let wire = encode_frame_set(&FrameSet {
-            sequence_number: seq,
-            frames: vec![Frame {
-                reliability: Reliability::ReliableOrdered,
-                reliable_index: Some(rel),
-                sequenced_index: None,
-                ordered_index: Some(ord),
-                order_channel: 0,
-                split: None,
-                payload,
-            }],
-        });
-        self.sock.send_to(&wire, self.server).await?;
+        self.next_ord = self.next_ord.wrapping_add(1) & 0x00FF_FFFF;
+
+        if payload.len() <= MAX_CHUNK {
+            let seq = self.next_seq;
+            let rel = self.next_rel;
+            self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+            self.next_rel = self.next_rel.wrapping_add(1) & 0x00FF_FFFF;
+            let wire = try_encode_frame_set(&FrameSet {
+                sequence_number: seq,
+                frames: vec![Frame {
+                    reliability: Reliability::ReliableOrdered,
+                    reliable_index: Some(rel),
+                    sequenced_index: None,
+                    ordered_index: Some(ord),
+                    order_channel: 0,
+                    split: None,
+                    payload,
+                }],
+            })?;
+            self.sock.send_to(&wire, self.server).await?;
+            return Ok(());
+        }
+
+        let chunks: Vec<&[u8]> = payload.chunks(MAX_CHUNK).collect();
+        let count = u32::try_from(chunks.len())
+            .map_err(|_| anyhow!("RakNet reliable payload has too many fragments"))?;
+        let split_id = self.next_split_id;
+        self.next_split_id = self.next_split_id.wrapping_add(1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let seq = self.next_seq;
+            let rel = self.next_rel;
+            self.next_seq = self.next_seq.wrapping_add(1) & 0x00FF_FFFF;
+            self.next_rel = self.next_rel.wrapping_add(1) & 0x00FF_FFFF;
+            let wire = try_encode_frame_set(&FrameSet {
+                sequence_number: seq,
+                frames: vec![Frame {
+                    reliability: Reliability::ReliableOrdered,
+                    reliable_index: Some(rel),
+                    sequenced_index: None,
+                    ordered_index: Some(ord),
+                    order_channel: 0,
+                    split: Some(SplitInfo {
+                        count,
+                        id: split_id,
+                        index: idx as u32,
+                    }),
+                    payload: chunk.to_vec(),
+                }],
+            })?;
+            self.sock.send_to(&wire, self.server).await?;
+        }
         Ok(())
     }
 
@@ -252,7 +288,7 @@ impl RakNetTestClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raknet::codec::SplitInfo;
+    use crate::raknet::codec::{encode_frame_set, SplitInfo};
 
     #[tokio::test]
     async fn dedups_reliable_preserves_multi_frame_and_resumes_split_after_timeout() {
@@ -268,6 +304,7 @@ mod tests {
             next_seq: 0,
             next_rel: 0,
             next_ord: 0,
+            next_split_id: 0,
             seen_reliable: HashSet::new(),
             split_buffers: HashMap::new(),
             next_ordered_recv: 0,

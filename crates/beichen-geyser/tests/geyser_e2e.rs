@@ -186,15 +186,16 @@ fn nethernet_segmentation_and_stun_binding_roundtrip() {
 
 #[test]
 fn java_chunk_sections_translate_to_bedrock_v9_subchunks() {
-    // Build 2 Java sections: section 0 = single-valued stone (state id 1), section 1 = single-valued air (0).
+    // Build 2 Java 26.4 sections: section 0 = single-valued stone (state id 1), section 1 = single-valued air (0).
     let mut java_sections = Vec::new();
     for state_id in [1i32, 0i32] {
-        // non_empty_block_count: i16
+        // non_empty_block_count: i16 + 26.1+ fluid_count: i16
         (if state_id == 0 { 0i16 } else { 4096i16 }).encode(&mut java_sections);
+        0i16.encode(&mut java_sections);
         // blocks PalettedContainer (bpe=0 single-valued)
         0u8.encode(&mut java_sections);
         VarInt(state_id).encode(&mut java_sections);
-        // biomes PalettedContainer (bpe=0 single-valued = plains 1)
+        // biomes PalettedContainer (bpe=0 single-valued = plains)
         0u8.encode(&mut java_sections);
         VarInt(1).encode(&mut java_sections);
     }
@@ -208,6 +209,305 @@ fn java_chunk_sections_translate_to_bedrock_v9_subchunks() {
     assert_eq!(encoded.payload[3], 0x01); // single-valued network palette
     let maps = BedrockMappings::global();
     assert_ne!(maps.java_block_state_to_bedrock(1), maps.air_runtime_id);
+}
+
+#[test]
+fn java_26_4_chunk_mixed_biomes_waterlogged_direct_palette_and_block_entities() {
+    if !mc_data::is_initialized() {
+        let _ = mc_data::init_from_env();
+    }
+    let maps = BedrockMappings::global();
+    // Pick a waterlogged block state and a high block state id (> 32767) for 16-bit direct palette testing.
+    let seagrass_state = mc_data::block::Block::from_name("minecraft:seagrass")
+        .unwrap()
+        .default_state()
+        .0 as i32;
+    let high_state_id = (mc_data::block::BlockState::count() - 1) as i32;
+    assert!(
+        high_state_id > 32767,
+        "26.4 must have >32767 states so 16-bit direct palette is exercised (got {high_state_id})"
+    );
+    let ice_caves_id = mc_data::synced::biome_id("minecraft:ice_caves").unwrap() as i32;
+    let desert_id = mc_data::synced::biome_id("minecraft:desert").unwrap() as i32;
+    assert_eq!(maps.java_biome_id_to_bedrock(ice_caves_id as u32), 140);
+    assert_eq!(maps.java_biome_id_to_bedrock(desert_id as u32), 2);
+
+    // Build a 1-section 26.4 chunk using:
+    // - 16-bit direct block palette containing seagrass (waterlogged) at idx 0 and high_state_id at idx 1
+    // - 1-bit indirect 4096-entry biome palette mixing ice_caves and desert
+    let mut sec = Vec::new();
+    2i16.encode(&mut sec); // non_empty_block_count
+    1i16.encode(&mut sec); // fluid_count (26.1+)
+    // Direct 16-bit block container (4 entries per u64 -> 1024 longs)
+    16u8.encode(&mut sec);
+    for long_i in 0..1024usize {
+        let word = if long_i == 0 {
+            (seagrass_state as u64) | ((high_state_id as u64) << 16)
+        } else {
+            0u64
+        };
+        word.encode(&mut sec);
+    }
+    // Indirect 1-bit 4096-entry biome container (64 entries per u64 -> 64 longs)
+    1u8.encode(&mut sec);
+    VarInt(2).encode(&mut sec);
+    VarInt(ice_caves_id).encode(&mut sec);
+    VarInt(desert_id).encode(&mut sec);
+    for long_i in 0..64usize {
+        // Alternate 0 (ice_caves) and 1 (desert) in first word, all 0 in rest
+        let word = if long_i == 0 { 0xAAAA_AAAA_AAAA_AAAAu64 } else { 0u64 };
+        word.encode(&mut sec);
+    }
+
+    // Wrap into a full LevelChunkWithLight packet with 1 Sign block entity at local (2, 65, 3) in chunk (1, -2)
+    let mut chunk_data = Vec::new();
+    VarInt(0).encode(&mut chunk_data); // 0 heightmaps
+    VarInt(sec.len() as i32).encode(&mut chunk_data);
+    chunk_data.extend_from_slice(&sec);
+    VarInt(1).encode(&mut chunk_data); // 1 block entity
+    let sign_type = mc_data::registry::protocol_id("minecraft:block_entity_type", "minecraft:sign")
+        .unwrap_or(0);
+    (((2u8) << 4) | 3u8).encode(&mut chunk_data); // packed_xz
+    65i16.encode(&mut chunk_data); // y
+    VarInt(sign_type).encode(&mut chunk_data);
+    let mut be_tag = Compound::new();
+    be_tag.insert("is_waxed".to_string(), Tag::Byte(1));
+    mc_protocol::nbt_helpers::write_tag(&Tag::Compound(be_tag), &mut chunk_data);
+
+    let chunk_pkt = jw::LevelChunkWithLight {
+        x: 1,
+        z: -2,
+        data: Bytes::from(chunk_data),
+    };
+    let mut body = Vec::new();
+    chunk_pkt.encode(&mut body);
+
+    let cfg = GeyserConfig::default();
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "ChunkTester".into(),
+        java_username: "B_ChunkTester".into(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000000000").unwrap(),
+        xuid: "2535400000000000".into(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".into(),
+        game_version: "1.26.66".into(),
+        skin_id: "Standard_Steve".into(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut tr = beichen_geyser::translator::SessionTranslator::new(ident, &cfg);
+    tr.encoder.section_count = 1;
+    tr.encoder.min_section_y = -4;
+
+    let res = tr.on_java_packet(play::clientbound::LEVEL_CHUNK_WITH_LIGHT, &body);
+    assert_eq!(res.to_bedrock.len(), 1);
+    assert_eq!(res.to_bedrock[0].id, PKT_LEVEL_CHUNK);
+
+    // Inspect decoded LevelChunk payload: sub_chunk_count=1, num_storages=2 (waterlogged!),
+    // mixed paletted biome storage (header != 0x01, containing 140 and 2), border=0, trailing Sign NBT.
+    let mut br = BedrockReader::new(&res.to_bedrock[0].body);
+    let _cx = br.read_var_i32().unwrap();
+    let _cz = br.read_var_i32().unwrap();
+    let _dim = br.read_var_i32().unwrap();
+    let sub_count = br.read_var_u32().unwrap();
+    assert_eq!(sub_count, 1);
+    let _has_limit = br.read_bool().unwrap();
+    let _cache = br.read_bool().unwrap();
+    let _blob_hashes = br.read_var_u32().unwrap();
+    let payload = br.read_bytes(1024 * 1024).unwrap();
+
+    let mut pr = BedrockReader::new(payload);
+    assert_eq!(pr.read_u8().unwrap(), 9, "subchunk version 9");
+    assert_eq!(pr.read_u8().unwrap(), 2, "waterlogged section must emit 2 storage layers");
+    assert_eq!(pr.read_u8().unwrap() as i8, -4);
+
+    // Helper to skip/read one Bedrock paletted storage and return its palette values.
+    let read_pal = |r: &mut BedrockReader<'_>| -> Vec<i32> {
+        let hdr = r.read_u8().unwrap();
+        let bpb = hdr >> 1;
+        if bpb == 0 {
+            return vec![r.read_var_i32().unwrap()];
+        }
+        let per_word = 32usize / usize::from(bpb);
+        let words = 4096usize.div_ceil(per_word);
+        for _ in 0..words {
+            let _ = r.read_u32_le().unwrap();
+        }
+        let pal_len = r.read_var_i32().unwrap() as usize;
+        (0..pal_len).map(|_| r.read_var_i32().unwrap()).collect()
+    };
+    let layer0_pal = read_pal(&mut pr);
+    assert!(
+        layer0_pal.contains(&(maps.java_block_state_to_bedrock(high_state_id) as i32)),
+        "16-bit direct palette high block state must survive translation"
+    );
+    let layer1_pal = read_pal(&mut pr);
+    assert!(
+        layer1_pal.contains(&(maps.water_runtime_id as i32)),
+        "layer 1 must carry water runtime id for seagrass"
+    );
+    let biome_pal = read_pal(&mut pr);
+    assert!(
+        biome_pal.contains(&140) && biome_pal.contains(&2),
+        "mixed 26.4 biome storage must contain mapped ice_caves (140) and desert (2), got {biome_pal:?}"
+    );
+    assert_eq!(pr.read_u8().unwrap(), 0, "border count byte");
+    let (_root_name, be_nbt) = read_network_nbt_compound(&mut pr).expect("trailing Sign BE NBT");
+    assert_eq!(be_nbt.get("id"), Some(&Tag::String("Sign".into())));
+    assert_eq!(be_nbt.get("x"), Some(&Tag::Int(18))); // 1 * 16 + 2
+    assert_eq!(be_nbt.get("y"), Some(&Tag::Int(65)));
+    assert_eq!(be_nbt.get("z"), Some(&Tag::Int(-29))); // -2 * 16 + 3
+}
+
+#[test]
+fn geyser_translator_handles_item_stack_request_and_embedded_auth_input() {
+    use beichen_geyser::proto::inventory::{
+        encode_item_stack_request, ItemStackRequestAction, ItemStackRequestEntry,
+        StackRequestSlotInfo,
+    };
+    use beichen_geyser::proto::packets::{PKT_ITEM_STACK_RESPONSE};
+
+    let cfg = GeyserConfig::default();
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "InvTester".into(),
+        java_username: "B_InvTester".into(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000000000").unwrap(),
+        xuid: "2535400000000000".into(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".into(),
+        game_version: "1.26.66".into(),
+        skin_id: "Standard_Steve".into(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut tr = beichen_geyser::translator::SessionTranslator::new(ident, &cfg);
+
+    // 1. Standalone ItemStackRequest: Take inventory slot 9 -> cursor (59), then Drop 1 from cursor, then CraftRecipe.
+    let reqs = vec![
+        ItemStackRequestEntry {
+            request_id: 101,
+            actions: vec![ItemStackRequestAction::Take {
+                count: 1,
+                source: StackRequestSlotInfo {
+                    container_id: 29, // Inventory
+                    dynamic_id: None,
+                    slot: 9,
+                    stack_network_id: 1,
+                },
+                destination: StackRequestSlotInfo {
+                    container_id: 59, // Cursor
+                    dynamic_id: None,
+                    slot: 0,
+                    stack_network_id: 0,
+                },
+            }],
+            filter_strings: Vec::new(),
+            filter_cause: 0,
+        },
+        ItemStackRequestEntry {
+            request_id: 102,
+            actions: vec![
+                ItemStackRequestAction::Drop {
+                    count: 1,
+                    source: StackRequestSlotInfo {
+                        container_id: 59,
+                        dynamic_id: None,
+                        slot: 0,
+                        stack_network_id: 1,
+                    },
+                    randomly: false,
+                },
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_network_id: 42,
+                    times_crafted: 1,
+                },
+            ],
+            filter_strings: Vec::new(),
+            filter_cause: 0,
+        },
+    ];
+    let pkt = encode_item_stack_request(&reqs);
+    let out = tr.on_bedrock_packet(&pkt);
+    assert_eq!(out.to_java.len(), 3, "expected Take click + Drop click + PlaceRecipe");
+    assert_eq!(out.to_java[0].id, play::serverbound::CONTAINER_CLICK);
+    let mut r0 = out.to_java[0].body.as_slice();
+    let click0 = jsb::ContainerClick::decode(&mut r0).unwrap();
+    assert_eq!(click0.container_id, 0);
+    assert_eq!(click0.slot_num, 9);
+    assert_eq!(click0.container_input, 0); // PICKUP
+    assert_eq!(out.to_java[1].id, play::serverbound::CONTAINER_CLICK);
+    let mut r1 = out.to_java[1].body.as_slice();
+    let click1 = jsb::ContainerClick::decode(&mut r1).unwrap();
+    assert_eq!(click1.slot_num, -999);
+    assert_eq!(out.to_java[2].id, play::serverbound::PLACE_RECIPE);
+    assert_eq!(out.to_bedrock.len(), 1);
+    assert_eq!(out.to_bedrock[0].id, PKT_ITEM_STACK_RESPONSE);
+
+    // 2. PlayerAuthInput with embedded ItemStackRequest (Swap hotbar 0 with inventory slot 10)
+    let embedded = ItemStackRequestEntry {
+        request_id: 103,
+        actions: vec![ItemStackRequestAction::Swap {
+            source: StackRequestSlotInfo {
+                container_id: 29,
+                dynamic_id: None,
+                slot: 10,
+                stack_network_id: 2,
+            },
+            destination: StackRequestSlotInfo {
+                container_id: 28, // Hotbar
+                dynamic_id: None,
+                slot: 0,
+                stack_network_id: 3,
+            },
+        }],
+        filter_strings: Vec::new(),
+        filter_cause: 0,
+    };
+    let auth_body = {
+        let mut w = BedrockWriter::with_capacity(128);
+        w.write_f32_le(0.0); // pitch
+        w.write_f32_le(0.0); // yaw
+        w.write_vec3f(Vec3f::new(0.0, 65.62, 0.0));
+        w.write_vec2f(Vec2f::default());
+        w.write_f32_le(0.0); // head_yaw
+        // Protocol 2225 InputFlagList (0 flags needed because Optionals carry explicit bools)
+        w.write_var_u32(0);
+        w.write_var_u32(1); // input_mode
+        w.write_var_u32(0); // play_mode
+        w.write_var_i32(2); // interaction_model
+        w.write_f32_le(0.0); // interact_rot.x
+        w.write_f32_le(0.0); // interact_rot.y
+        w.write_var_u64(5); // tick
+        w.write_vec3f(Vec3f::ZERO); // delta
+        w.write_bool(false); // Optional<UseItemTransactionData> = None
+        w.write_bool(true); // Optional<ItemStackRequest> = Some
+        embedded.encode(&mut w);
+        w.write_bool(false); // Optional<Slice<PlayerBlockAction>> = None
+        w.into_bytes()
+    };
+    let auth_pkt = RawBedrockPacket::new(
+        beichen_geyser::proto::packets::PKT_PLAYER_AUTH_INPUT,
+        auth_body,
+    );
+    let auth_out = tr.on_bedrock_packet(&auth_pkt);
+    assert!(
+        auth_out
+            .to_java
+            .iter()
+            .any(|p| p.id == play::serverbound::CONTAINER_CLICK),
+        "PlayerAuthInput-embedded ItemStackRequest must emit Java ContainerClick"
+    );
+    assert!(
+        auth_out
+            .to_bedrock
+            .iter()
+            .any(|p| p.id == PKT_ITEM_STACK_RESPONSE),
+        "PlayerAuthInput-embedded ItemStackRequest must emit Bedrock ItemStackResponse"
+    );
 }
 
 // --- Helper for mock Java 26.3 backend in E2E test ---
@@ -379,11 +679,12 @@ async fn full_raknet_bedrock_and_nethernet_signaling_e2e() {
         pos_pkt.encode(&mut body);
         java_write_pkt(&mut s, 64, play::clientbound::PLAYER_POSITION, &body).await;
 
-        // Chunk with 1 non-empty stone section
+        // Chunk with 1 non-empty stone section (Java 26.4 format: non_empty + fluid_count + blocks + biomes)
         let mut chunk_data = Vec::new();
         VarInt(0).encode(&mut chunk_data); // 0 heightmaps
         let mut sec = Vec::new();
-        4096i16.encode(&mut sec);
+        4096i16.encode(&mut sec); // non_empty_block_count
+        0i16.encode(&mut sec); // fluid_count (26.1+)
         0u8.encode(&mut sec);
         VarInt(1).encode(&mut sec);
         0u8.encode(&mut sec);
@@ -979,4 +1280,235 @@ async fn full_nethernet_webrtc_to_java_26_3_e2e() {
     assert!(events.contains(&"WEBRTC_CMD:voicechat status".to_string()));
 
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn geyser_oidc_login_verifies_via_jwks_and_raknet_empty_cpk_fails_closed() {
+    use std::sync::Arc;
+    use beichen_geyser::auth::{
+        build_oidc_es384_test_login_packet, build_test_login_packet, JwksCache,
+    };
+    use beichen_geyser::proto::packets::PKT_DISCONNECT;
+
+    // Minimal Java backend listener (accepts Login + Configuration + Play JoinGame so OIDC client reaches Play).
+    let java_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let java_addr = java_listener.local_addr().unwrap();
+    let (login_tx, mut login_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Uuid)>();
+
+    let backend = tokio::spawn(async move {
+        let Ok((mut s, _)) = java_listener.accept().await else {
+            return;
+        };
+        // Handshake
+        let (_hid, _hbody) = java_read_pkt(&mut s, false).await;
+        // Login Hello
+        let (lid, lbody) = java_read_pkt(&mut s, false).await;
+        assert_eq!(lid, login::serverbound::HELLO);
+        let mut r = lbody.as_slice();
+        let uname = mc_protocol::read_utf8(&mut r, 16).unwrap();
+        let uuid = Uuid::decode(&mut r).unwrap();
+        let _ = login_tx.send((uname.clone(), uuid));
+
+        // LoginFinished (26.4 format: uuid + username + props(0) + uuid + options(0))
+        let mut lf = Vec::new();
+        uuid.encode(&mut lf);
+        mc_protocol::write_utf8(&mut lf, &uname, 16);
+        VarInt(0).encode(&mut lf);
+        uuid.encode(&mut lf);
+        0u8.encode(&mut lf);
+        java_write_pkt(&mut s, -1, login::clientbound::LOGIN_FINISHED, &lf).await;
+        let (ack_id, _) = java_read_pkt(&mut s, false).await;
+        assert_eq!(ack_id, login::serverbound::LOGIN_ACKNOWLEDGED);
+
+        // Configuration: receive ClientInformation, send FinishConfiguration
+        let (ci_id, _) = java_read_pkt(&mut s, false).await;
+        assert_eq!(ci_id, configuration::serverbound::CLIENT_INFORMATION);
+        java_write_pkt(&mut s, -1, configuration::clientbound::FINISH_CONFIGURATION, &[]).await;
+        let (fin_id, _) = java_read_pkt(&mut s, false).await;
+        assert_eq!(fin_id, configuration::serverbound::FINISH_CONFIGURATION);
+
+        // Play JoinGame (minimal)
+        let login_pkt = jw::Login {
+            player_id: 42,
+            hardcore: false,
+            levels: vec![Identifier::new("minecraft", "overworld")],
+            max_players: 20,
+            chunk_radius: 8,
+            simulation_distance: 8,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            do_limited_crafting: false,
+            common: jw::CommonPlayerSpawnInfo {
+                dimension_type: 0,
+                dimension: Identifier::new("minecraft", "overworld"),
+                game_type: jw::GameType(0),
+                previous_game_type: None,
+                is_flat: false,
+                last_death_location: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            online_mode: false,
+            enforces_secure_chat: false,
+        };
+        let mut jg = Vec::new();
+        login_pkt.encode(&mut jg);
+        java_write_pkt(&mut s, -1, play::clientbound::LOGIN, &jg).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    // 1. P1-6: Floodgate + OIDC MultiplayerToken over RakNet succeeds when JWKS is supplied!
+    let (oidc_login, jwks, client_sk) =
+        build_oidc_es384_test_login_packet(2225, "OidcE2eUser", "2535400000004242");
+    let oidc_cfg = GeyserConfig {
+        enabled: true,
+        bind: "127.0.0.1:0".to_string(),
+        transport: TransportMode::RakNet,
+        java_backend: java_addr.to_string(),
+        forwarding_mode: JavaForwardingMode::None,
+        auth_type: BedrockAuthType::Floodgate,
+        compression: CompressionAlgo::Zlib,
+        compression_threshold: 64,
+        ..GeyserConfig::default()
+    };
+    let running = RunningGeyser::start_with_jwks(oidc_cfg, Arc::new(JwksCache::from_static(jwks)))
+        .await
+        .unwrap();
+    let raknet_addr = running.raknet_addr.unwrap();
+
+    let mut client = RakNetTestClient::connect(raknet_addr).await.unwrap();
+    let rns = encode_batch(
+        &[encode_request_network_settings(2225)],
+        false,
+        CompressionAlgo::None,
+        0,
+    )
+    .unwrap();
+    client.send_reliable(rns).await.unwrap();
+    let _ns = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+
+    let login_batch = encode_batch(&[oidc_login], true, CompressionAlgo::Zlib, 64).unwrap();
+    client.send_reliable(login_batch).await.unwrap();
+
+    // Complete P-384 ECDH handshake over RakNet
+    let hs_raw = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let hs_pkts = decode_batch(&hs_raw, true).unwrap();
+    assert_eq!(
+        hs_pkts[0].id,
+        beichen_geyser::proto::packets::PKT_SERVER_TO_CLIENT_HANDSHAKE
+    );
+    let hs_jwt =
+        beichen_geyser::proto::packets::decode_server_to_client_handshake(&hs_pkts[0].body)
+            .unwrap();
+    let mut client_cipher =
+        beichen_geyser::crypto::client_complete_handshake(&client_sk, &hs_jwt).unwrap();
+    let c2s_hs = beichen_geyser::proto::batch::encode_batch_with_cipher(
+        &[beichen_geyser::proto::packets::encode_client_to_server_handshake()],
+        true,
+        CompressionAlgo::Zlib,
+        64,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    client.send_reliable(c2s_hs).await.unwrap();
+
+    // Receive ResourcePacksInfo -> HaveAllPacks -> Completed -> backend sees OIDC player!
+    let mut saw_rp_info = false;
+    for _ in 0..4 {
+        let b = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+        for p in beichen_geyser::proto::batch::decode_batch_with_cipher(
+            &b,
+            true,
+            Some(&mut client_cipher),
+        )
+        .unwrap()
+        {
+            if p.id == PKT_RESOURCE_PACKS_INFO {
+                saw_rp_info = true;
+            }
+        }
+        if saw_rp_info {
+            break;
+        }
+    }
+    assert!(saw_rp_info, "OIDC client must complete ECDH and receive ResourcePacksInfo");
+
+    let have_all = beichen_geyser::proto::batch::encode_batch_with_cipher(
+        &[encode_resource_pack_client_response(
+            ResourcePackResponseStatus::HaveAllPacks,
+        )],
+        true,
+        CompressionAlgo::Zlib,
+        64,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    client.send_reliable(have_all).await.unwrap();
+    let _stack = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let done = beichen_geyser::proto::batch::encode_batch_with_cipher(
+        &[encode_resource_pack_client_response(
+            ResourcePackResponseStatus::Completed,
+        )],
+        true,
+        CompressionAlgo::Zlib,
+        64,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    client.send_reliable(done).await.unwrap();
+
+    let (java_name, _) = tokio::time::timeout(Duration::from_secs(3), login_rx.recv())
+        .await
+        .expect("OIDC login timed out reaching backend")
+        .expect("backend channel closed");
+    assert_eq!(java_name, "B_OidcE2eUser");
+
+    client.disconnect().await;
+    running.shutdown().await;
+    let _ = backend.await;
+
+    // 2. P1-7: Offline RakNet login with empty client public key MUST fail closed (Disconnect, no plaintext LoginSuccess)!
+    let offline_cfg = GeyserConfig {
+        enabled: true,
+        bind: "127.0.0.1:0".to_string(),
+        transport: TransportMode::RakNet,
+        java_backend: java_addr.to_string(),
+        forwarding_mode: JavaForwardingMode::None,
+        auth_type: BedrockAuthType::Offline,
+        compression: CompressionAlgo::Zlib,
+        compression_threshold: 64,
+        ..GeyserConfig::default()
+    };
+    let offline_running = RunningGeyser::start(offline_cfg).await.unwrap();
+    let mut bad_client = RakNetTestClient::connect(offline_running.raknet_addr.unwrap())
+        .await
+        .unwrap();
+    let rns2 = encode_batch(
+        &[encode_request_network_settings(2225)],
+        false,
+        CompressionAlgo::None,
+        0,
+    )
+    .unwrap();
+    bad_client.send_reliable(rns2).await.unwrap();
+    let _ns2 = bad_client.recv_payload(Duration::from_secs(2)).await.unwrap();
+
+    let empty_cpk_login =
+        build_test_login_packet(2225, "NoKeyPlayer", "2535400000000001", Uuid::new_v4());
+    let bad_batch = encode_batch(&[empty_cpk_login], true, CompressionAlgo::Zlib, 64).unwrap();
+    bad_client.send_reliable(bad_batch).await.unwrap();
+
+    let reply = bad_client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let pkts = decode_batch(&reply, true).unwrap();
+    assert!(
+        pkts.iter().any(|p| p.id == PKT_DISCONNECT),
+        "empty-CPK RakNet login must fail closed with PKT_DISCONNECT, got {:?}",
+        pkts.iter().map(|p| p.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !pkts.iter().any(|p| p.id == PKT_RESOURCE_PACKS_INFO || p.id == PKT_PLAY_STATUS),
+        "empty-CPK RakNet login must never fall back to plaintext PlayStatus/ResourcePacksInfo"
+    );
+
+    offline_running.shutdown().await;
 }

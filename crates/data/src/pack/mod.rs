@@ -133,13 +133,10 @@ impl PackSource {
             };
             let target = PackFormatVersion::current_data();
             if !meta.is_compatible(target) {
-                tracing::warn!(
-                    "datapack `{id}` declares format {:?}..={:?}, current server data format is {}.{}",
-                    meta.min_format,
-                    meta.max_format,
-                    target.major,
-                    target.minor
-                );
+                return Err(format!(
+                    "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
+                    meta.min_format, meta.max_format, target.major, target.minor
+                ));
             }
             return Ok(Self::Zip {
                 id,
@@ -163,13 +160,10 @@ impl PackSource {
             };
             let target = PackFormatVersion::current_data();
             if !meta.is_compatible(target) {
-                tracing::warn!(
-                    "datapack `{id}` declares format {:?}..={:?}, current server data format is {}.{}",
-                    meta.min_format,
-                    meta.max_format,
-                    target.major,
-                    target.minor
-                );
+                return Err(format!(
+                    "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
+                    meta.min_format, meta.max_format, target.major, target.minor
+                ));
             }
             return Ok(Self::Dir {
                 id,
@@ -192,6 +186,13 @@ impl PackSource {
         } else {
             PackMeta::default()
         };
+        let target = PackFormatVersion::current_data();
+        if !meta.is_compatible(target) {
+            return Err(format!(
+                "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
+                meta.min_format, meta.max_format, target.major, target.minor
+            ));
+        }
         Ok(Self::Zip {
             id,
             path: PathBuf::from(&archive_placeholder_path()),
@@ -347,6 +348,36 @@ impl PackStack {
             }
         }
         Self { packs }
+    }
+
+    /// Open `strict_paths` strictly (failing on the first broken/incompatible
+    /// pack) followed by `lenient_paths` leniently (logging and skipping broken
+    /// or incompatible packs), deduplicating repeated paths while preserving
+    /// order.
+    pub fn open_layered(
+        strict_paths: &[PathBuf],
+        lenient_paths: &[PathBuf],
+    ) -> Result<Self, String> {
+        let mut packs = Vec::with_capacity(strict_paths.len() + lenient_paths.len());
+        let mut seen: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
+        for path in strict_paths {
+            let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            packs.push(PackSource::open(path)?);
+        }
+        for path in lenient_paths {
+            let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            match PackSource::open(path) {
+                Ok(src) => packs.push(src),
+                Err(e) => tracing::error!("Failed to open datapack {}: {e}", path.display()),
+            }
+        }
+        Ok(Self { packs })
     }
 
     pub fn packs(&self) -> &[PackSource] {

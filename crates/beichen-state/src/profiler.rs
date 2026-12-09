@@ -833,6 +833,58 @@ fn mem_total_mb() -> u64 {
         / 1024
 }
 
+/// Parse a Linux cgroup memory limit file (`/sys/fs/cgroup/memory.max` or cgroup v1
+/// `memory.limit_in_bytes`) into MiB. Returns `None` for `"max"`, unparseable text,
+/// `0`, or kernel "unlimited" sentinel values (`>= 1 << 60`).
+pub fn parse_cgroup_memory_limit_mb(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    // Linux cgroup v1 exposes ~2^63-4096 when unconstrained; ignore >= 1 EiB.
+    if bytes == 0 || bytes >= (1u64 << 60) {
+        return None;
+    }
+    let mb = bytes / (1024 * 1024);
+    (mb > 0).then_some(mb)
+}
+
+/// Effective memory ceiling available to this server container/host in MiB.
+///
+/// Precedence:
+/// 1. `BEICHEN_CONTAINER_MEMORY_MB` environment override (when a positive integer).
+/// 2. Linux cgroup v2 (`/sys/fs/cgroup/memory.max`) or cgroup v1
+///    (`/sys/fs/cgroup/memory/memory.limit_in_bytes`), clamped to `/proc/meminfo` `MemTotal`.
+/// 3. Host `/proc/meminfo` `MemTotal` when cgroup is unconstrained (`max`).
+/// 4. `None` when unavailable (e.g. non-Linux hosts without an override).
+pub fn container_memory_limit_mb() -> Option<u64> {
+    if let Ok(raw) = std::env::var("BEICHEN_CONTAINER_MEMORY_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && mb > 0
+    {
+        return Some(mb);
+    }
+    let cgroup_mb = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| parse_cgroup_memory_limit_mb(&s))
+        .or_else(|| {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|s| parse_cgroup_memory_limit_mb(&s))
+        });
+    let host_mb = {
+        let m = mem_total_mb();
+        (m > 0).then_some(m)
+    };
+    match (cgroup_mb, host_mb) {
+        (Some(c), Some(h)) => Some(c.min(h)),
+        (Some(c), None) => Some(c),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }
+}
+
 /// 128 bits of OS randomness for the viewer path token.
 fn rand_token() -> u128 {
     rand::random::<u128>()
@@ -1062,5 +1114,21 @@ pub fn drain_viewer_on(
                 let _ = snapshot_report(core, worlds, players, services, Some(reply));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_limit_tests {
+    use super::parse_cgroup_memory_limit_mb;
+
+    #[test]
+    fn parses_cgroup_v2_and_v1_memory_limits() {
+        assert_eq!(parse_cgroup_memory_limit_mb("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit_mb("0\n"), None);
+        assert_eq!(parse_cgroup_memory_limit_mb("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_memory_limit_mb("3221225472\n"), Some(3072));
+        assert_eq!(parse_cgroup_memory_limit_mb("7516192768\n"), Some(7168));
+        assert_eq!(parse_cgroup_memory_limit_mb("2415919104"), Some(2304));
+        assert_eq!(parse_cgroup_memory_limit_mb("not-a-number"), None);
     }
 }

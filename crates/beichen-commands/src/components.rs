@@ -271,14 +271,14 @@ pub(crate) fn tag_to_component(
             let mut list = Vec::with_capacity(c.len());
             for (k, v) in c.iter() {
                 let full = if k.contains(':') { k.to_string() } else { format!("minecraft:{k}") };
-                let Some(id) = mc_data::synced::entry_id("minecraft:enchantment", &full) else {
+                let Some(id) = mc_rules::enchant::active_registry().id_of(&full) else {
                     return Err(format!("unknown enchantment {k}"));
                 };
                 let lvl = v.as_f64().ok_or_else(|| format!("bad level for {k}"))?;
                 if !(1.0..=255.0).contains(&lvl) {
                     return Err(format!("level {lvl} for {k} is outside 1..255"));
                 }
-                list.push((id as i32, lvl as i32));
+                list.push((id, lvl as i32));
             }
             C::Enchantments(list)
         }

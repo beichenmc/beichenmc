@@ -58,29 +58,49 @@ pub fn biome_entries() -> &'static [&'static str] {
     &[]
 }
 
-/// The datapack overlaid biome registry order (W11), installed once at boot
-/// by a world that has terrain packs (`RegistrySet::biome_names()`). Every
-/// biome id the worldgen produces is an index into this table, so the chunk
+/// The datapack overlaid biome registry order (W11), installed at boot and
+/// updated on `/reload` by a world that has terrain packs (`RegistrySet::biome_names()`).
+/// Every biome id the worldgen produces is an index into this table, so the chunk
 /// container's global width, the NBT biome palettes and the client
 /// `RegistryData` packet must all agree with it.
-static OVERLAID_BIOMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static HAS_OVERLAID_BIOMES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static OVERLAID_BIOMES: std::sync::RwLock<Option<&'static [String]>> =
+    std::sync::RwLock::new(None);
 
-/// Install the overlaid biome registry order (id → name). Must be called
-/// before any chunk is constructed; a second call is ignored (one world per
-/// process).
+/// Install (or update on `/reload`) the overlaid biome registry order (id → name).
+/// No-ops if an identical table is already installed.
 pub fn install_biome_names(names: Vec<String>) {
-    let _ = OVERLAID_BIOMES.set(names);
+    let mut guard = OVERLAID_BIOMES.write().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some_and(|cur| cur == names.as_slice()) {
+        return;
+    }
+    let leaked: &'static [String] = Box::leak(names.into_boxed_slice());
+    *guard = Some(leaked);
+    HAS_OVERLAID_BIOMES.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Clear any overlaid biome registry order, restoring the static vanilla table.
+pub fn clear_biome_names() {
+    let mut guard = OVERLAID_BIOMES.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    HAS_OVERLAID_BIOMES.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// The installed overlaid name table, `None` on the embedded vanilla path.
+#[inline]
 pub fn overlaid_biome_names() -> Option<&'static [String]> {
-    OVERLAID_BIOMES.get().map(Vec::as_slice)
+    if !HAS_OVERLAID_BIOMES.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    *OVERLAID_BIOMES.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Registry name of an (overlaid) synced biome id (`None` when out of
 /// range).
+#[inline]
 pub fn biome_name(id: u16) -> Option<&'static str> {
-    if let Some(names) = OVERLAID_BIOMES.get() {
+    if let Some(names) = overlaid_biome_names() {
         return names.get(id as usize).map(String::as_str);
     }
     biome_entries().get(id as usize).copied()
@@ -100,7 +120,7 @@ pub static BIOME_COUNT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(||
 /// The (overlaid) biome registry size.
 #[inline]
 pub fn biome_count() -> usize {
-    match OVERLAID_BIOMES.get() {
+    match overlaid_biome_names() {
         Some(names) => names.len(),
         None => *BIOME_COUNT,
     }
@@ -119,7 +139,7 @@ pub fn biomes_global_bits() -> u8 {
 /// its synced (or datapack-overlaid) biome id.
 #[inline]
 pub fn biome_id(name: &str) -> Option<u16> {
-    if let Some(names) = OVERLAID_BIOMES.get() {
+    if let Some(names) = overlaid_biome_names() {
         if let Some(pos) = names.iter().position(|n| n == name) {
             return Some(pos as u16);
         }
@@ -145,7 +165,7 @@ pub fn biome_id(name: &str) -> Option<u16> {
 pub fn biome_plains() -> u16 {
     static PLAINS: std::sync::LazyLock<u16> =
         std::sync::LazyLock::new(|| mc_data::synced::biome_id("minecraft:plains").unwrap_or(0));
-    match OVERLAID_BIOMES.get() {
+    match overlaid_biome_names() {
         Some(names) => names
             .iter()
             .position(|n| n == "minecraft:plains")
