@@ -1,9 +1,9 @@
 # beichenmc — architecture contract
 
-A unified Rust implementation of the Minecraft dedicated server and public edge proxy stack (**46 workspace crates** under `crates/` excluding `crates/plugin-fixtures`, plus `xtask` and the standalone 19-target `fuzz/` workspace):
+A unified Rust implementation of the Minecraft dedicated server and public edge proxy stack (**46+ workspace crates** under `crates/` excluding `crates/plugin-fixtures`, plus `xtask` and the standalone 20-target `fuzz/` workspace):
 
-- **Dedicated server (`beichenmc`):** **Minecraft Java 26.3, protocol 777** + optional native **Bedrock Edition (`1.26.66`, protocol `2225`, plus rolling `944`)** dual-protocol crossplay (`[bedrock]` in `server.toml`, `enabled = false` by default) — supports both standalone `online-mode=true` (Mojang `hasJoined` auth + RSA-1024 + AES-128/CFB8 encryption; Bedrock OIDC/ES384 + P-384 ECDH/AES-256-CTR) and proxy-fronted `online-mode=false` Velocity modern forwarding.
-- **Edge proxy (`beichenmc-proxy` & standalone `beichen-geyser`):** Bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** translation (`beichen-via`), native **Bedrock Edition** cross-play (`beichen-geyser`: RakNet v11 + pure-Rust WebRTC/NetherNet via `str0m`), Mojang online-mode auth & AES/CFB8 encryption, Velocity-compatible modern forwarding, Auth/Limbo (`beichen-auth`), Moderation (`beichen-bans`), and Edge Anti-Bot.
+- **Dedicated server (`beichenmc`):** **Minecraft Java 26.4, protocol 778** — supports standalone `online-mode=true` (Mojang `hasJoined` auth + X25519/HKDF-SHA256 + AES-128/CFB8 encryption), proxy-fronted `online-mode=false` Velocity modern forwarding, full native folder & `.zip` datapacks (worldgen, loot tables, predicates, item modifiers, functions/macros, recipes, tags, advancements, enchantments, `pack.mcmeta` overlays & filters), sandboxed WebAssembly plugins (`beichenmc:plugin@0.14.0` + extensions), and an opt-in native C-ABI plugin host (`--features native-plugins`, `[native_plugins]`) powering the optional headless-Paper JVM bridge (`beichen-paper-bridge`) for Paper/Spigot/Bukkit `.jar` plugin compatibility. *(An experimental/beta `[bedrock]` crossplay module also lives in-tree, disabled by default.)*
+- **Edge proxy (`beichenmc-proxy`):** Bidirectional **Java Edition 1.20–26.4 (protocols 763–778)** translation (`beichen-via`), Mojang online-mode auth & AES/CFB8 encryption, Velocity-compatible modern forwarding, Auth/Limbo (`beichen-auth`), Moderation (`beichen-bans`), and Edge Anti-Bot *(plus an experimental/beta `beichen-geyser` Bedrock bridge module)*.
 - **AOT plugin precompiler (`beichen-plugin-compile`):** Offline `.wasm` → `.cwasm` compilation with SHA-256 `manifest.txt` verification for Cranelift-free production servers.
 
 ## Vanilla data & EULA compliance
@@ -29,9 +29,9 @@ The repository houses **47 crates** under `crates/` (**46 workspace crates** exc
 | Crate | Responsibility |
 |---|---|
 | `nbt` (`mc-nbt`) | NBT binary (named root for files, nameless root for network), Java modified-UTF-8 strings, SNBT, JSON→NBT for text components |
-| `vanilla-extract` (`beichen-vanilla-extract`) | EULA-gated local Mojang 26.3 server JAR (`--extract`) and BDS (`extract-bedrock`, `BCBM` v1 `mappings.bin.zlib`) data extractors plus whole-repo `check-eula` compliance auditor |
-| `beichen-bedrock` | Pure-Rust Bedrock Edition core shared by standalone `beichenmc` and `beichenmc-proxy`: RakNet v11 + WebRTC/NetherNet (`str0m`), P-384 ECDH + AES-256-CTR wire encryption, OIDC/ES384 Xbox Live auth, rolling versioned packet codec (`2225` / `944`), `OnceLock` `BCBM` v1 runtime mappings loader, and Bedrock Form builders |
-| `data` (`mc-data`) | Checked-in wire protocol integer constants + runtime `OnceLock` store loaded from `./vanilla-data/` (`mc_data::init` / `init_from_env`): block states + properties, block physics (hardness, collision boxes, …) extracted from the official server JAR, items + default components, entity types, registry protocol IDs, packet IDs, tags |
+| `vanilla-extract` (`beichen-vanilla-extract`) | EULA-gated local Mojang 26.4 server JAR (`--extract`) and experimental BDS (`extract-bedrock`) data extractors plus whole-repo `check-eula` compliance auditor |
+| `beichen-bedrock` | Experimental/beta Bedrock Edition protocol & mapping core (disabled by default) |
+| `data` (`mc-data`) | Checked-in wire protocol integer constants, runtime `OnceLock` store loaded from `./vanilla-data/` (`mc_data::init` / `init_from_env`), and unified `PackStack` datapack reader (`pack/{mod,zip,meta}.rs`: folders + `.zip`, `pack.mcmeta` `overlays` & `filter.block`) |
 | `protocol` (`mc-protocol`) | VarInt/VarLong, `Encode`/`Decode`, frame codec (length prefix + zlib compression threshold), packet structs per state/direction |
 | `world` (`mc-world`) | Chunk model (sections, paletted containers, heightmaps, light), Anvil region I/O, chunk-packet serialization with per-chunk encoded-packet cache |
 | `random` (`mc-random`) | Vanilla RNG ports: `LegacyRandomSource` (48-bit LCG), `SingleThreadedRandomSource`, `Xoroshiro128PlusPlus`/`XoroshiroRandomSource`, `RandomSupport`, `PositionalRandomFactory`, `WorldgenRandom`; plus `GameRng` — the seeded gameplay stream (not a vanilla port) every non-port-exact random draw comes from. The server resolves one base seed (`Config.rng_seed`, entropy when unset) and derives every stream from it (per-level `random`s, mob AI, loot, damage, and plugin RNG draws) |
@@ -43,6 +43,8 @@ The repository houses **47 crates** under `crates/` (**46 workspace crates** exc
 | `beichen-player` | `Player` (`ServerPlayer` subset: position, gamemode, inventory field, outbound `ConnHandle` helpers, move validation, chunk streaming) + non-player `EntityStore`/`EntityTracker` |
 | `server` (`beichen-server`, bin `beichenmc`) | The tick-thread owner: `Server`, tick loop, `impl LevelAccess`, gameplay (`impl Server` + packet handlers), play routing, commands, plugin dispatch, game-mode glue. Facade re-exports keep `crate::{net,world,menu,player,entity,config}` paths working |
 | `plugin-host` (`beichen-plugin-host`) | WASM plugin runtime (`wasmtime`) exposing the `beichenmc:plugin` WIT API (`wit*/`), `O_NOFOLLOW` `.cwasm` manifest verification, alongside `plugin-compile` (offline AOT `.wasm` → `.cwasm` precompiler), `beichen-plugin-bridge` (host dispatch + SSRF-guarded HTTP/UDP workers), `plugin-bindings` (shared MIT WIT guest bindings), `plugin-fmt` (MIT formatting SDK), and `plugin-fixtures` (non-production WASM test fixtures). All deployable WASM plugins live in standalone external repositories. |
+| `beichen-native-abi`, `beichen-native-host` | Opt-in stable C-ABI native plugin interface & host loader (`--features native-plugins`, `[native_plugins]`) powering the optional headless-Paper JVM bridge (`beichen-paper-bridge`) for Paper/Spigot/Bukkit `.jar` plugin compatibility alongside WASM plugins |
+| `loot` (`mc-loot`) | Data-driven vanilla + zero-copy datapack overlay (`LootTables::load_from_stack`) for block/entity/chest/fishing loot tables, runtime `PredicateLookup` (`weather_check`, `time_check`, `entity_scores`), and pack context number providers |
 | `beichen-telemetry` | Linux kernel `TCP_INFO` connection telemetry, HDR latency histograms, noisy-neighbor diagnostics, and Prometheus exporter shared across server and proxy |
 
 ### Companion edge proxy crates
@@ -50,8 +52,8 @@ The repository houses **47 crates** under `crates/` (**46 workspace crates** exc
 | Crate | Responsibility |
 |---|---|
 | `beichen-proxy` (`beichenmc-proxy`, bin) | Velocity-compatible public edge proxy: Mojang online-mode auth & RSA/AES-CFB8 wire encryption, `velocity.toml` + modern forwarding (`velocity:player_info` v1–v4 HMAC-SHA256), HAProxy PROXY v1/v2 (fail-closed CIDR allowlist), Auth/Bot-Verify/Restart Limbo, SkinsRestorer, LuckPerms, Brigadier PlHide, Edge Anti-Bot, Prometheus `/metrics`, `SIGHUP` hot-reload, and embedded `[geyser]` bridge |
-| `beichen-via` | Bidirectional **Java Edition 1.20–26.3 (protocols 763–777)** wire protocol translator (chunks, light, slots/item components, entity metadata, Brigadier commands, particles, text components, synced registries) with zero-copy passthrough when `client_proto == backend_proto` |
-| `beichen-geyser` (`beichen-geyser`, bin) | Native Rust Bedrock Edition (`1.21.120`–`26.10`, protocols `859..=944`) → Java 26.3 bridge: dual-multiplexed RakNet v11 + pure-Rust WebRTC/NetherNet (`str0m` ICE/DTLS/SCTP + RFC 5389 STUN + built-in signaling), ES384 P-384 Xbox Live JWT certificate-chain validation, Floodgate XUID identity mapping, and live chunk/block/item/entity translation |
+| `beichen-via` | Bidirectional **Java Edition 1.20–26.4 (protocols 763–778)** wire protocol translator (chunks, light, slots/item components, entity metadata, Brigadier commands, particles, text components, synced registries) with zero-copy passthrough when `client_proto == backend_proto` |
+| `beichen-geyser` (`beichen-geyser`, bin) | Experimental/beta Bedrock Edition → Java 26.4 bridge (RakNet v11 + WebRTC/NetherNet `str0m`, disabled by default) |
 | `beichen-auth` | 3-in-1 FastLogin + LimboAuth/VeloAuth + AuthMe authentication engine, production database schema compatibility (`authme_fastlogin`, `limboauth`, `authme`, `fastlogin`, `nlogin`), Argon2/BCrypt/PBKDF2/SHA-256 verification, RFC 6238 TOTP 2FA, and `--migrate-auth` |
 | `beichen-bans` | Unified moderation engine with native AdvancedBan (`Punishments` & `PunishmentHistory`) and optional secondary LibertyBans database enforcement, CIDR IP-range bans, ban-evasion detection, `WarnActions`, multi-proxy Redis Pub/Sub sync, and fail-closed `lockdown-on-error` |
 
@@ -115,9 +117,9 @@ The repository houses **47 crates** under `crates/` (**46 workspace crates** exc
 
 See [`SECURITY.md`](SECURITY.md) for the full security policy and [`fuzz/README.md`](fuzz/README.md) for the fuzzing harness:
 
-- **Trust boundary:** `beichenmc` supports both **standalone `online-mode=true`** public hosting (Mojang `hasJoined` auth, RSA-1024, AES-128/CFB8 encryption, per-IP login cooldown, pre-play socket caps, and bounded off-tick-thread RSA/HTTP concurrency) and **proxy-fronted `online-mode=false`** deployments behind `beichenmc-proxy` or Velocity modern forwarding (bound to loopback/private network with `trusted_proxies`). Combining `online-mode=true` with proxy forwarding fails closed at startup. `beichenmc-proxy` adds multi-version Java 1.20–26.3 translation, Bedrock ES384 JWT + RakNet/WebRTC edge bounds, Auth/Limbo, Moderation, and Edge Anti-Bot.
-- **Plugin hardening:** `.cwasm` artifacts are opened via single-handle `O_NOFOLLOW` regular-file verification against SHA-256 `manifest.txt` digests, Cranelift compilation enforces a strict `target_cpu` allowlist, and outbound plugin HTTP enforces SSRF/private-CIDR blocking by default.
-- **19-target `fuzz/` suite:** Standalone nightly `cargo-fuzz` workspace covering **9 server targets** (`frame_decode`, `pre_play_decode`, `velocity_forwarding`, `rcon_frame`, `play_serverbound`, `item_component`, `snbt_parse`, `nbt_network`, `zip_bundle`) and **10 proxy targets** (`haproxy_header`, `java_frame_preplay`, `via_clientbound`, `via_serverbound`, `via_chunks_items_meta`, `auth_parsers`, `geyser_raknet`, `geyser_nethernet`, `geyser_bedrock_batch`, `geyser_bedrock_packets`).
+- **Trust boundary:** `beichenmc` supports both **standalone `online-mode=true`** public hosting (Mojang `hasJoined` auth, X25519 + HKDF-SHA256 / RSA key exchange, AES-128/CFB8 encryption, per-IP login cooldown, pre-play socket caps, and bounded off-tick-thread crypto/HTTP concurrency) and **proxy-fronted `online-mode=false`** deployments behind `beichenmc-proxy` or Velocity modern forwarding (bound to loopback/private network with `trusted_proxies`). Combining `online-mode=true` with proxy forwarding fails closed at startup. `beichenmc-proxy` adds multi-version Java 1.20–26.4 translation, Auth/Limbo, Moderation, and Edge Anti-Bot.
+- **Plugin hardening:** `.cwasm` artifacts are opened via single-handle `O_NOFOLLOW` regular-file verification against SHA-256 `manifest.txt` digests, Cranelift compilation enforces a strict `target_cpu` allowlist, outbound plugin HTTP enforces SSRF/private-CIDR blocking by default, and opt-in native addons (`[native_plugins]`, e.g. the optional Paper JVM bridge) stay disabled until explicitly enabled by the operator.
+- **20-target `fuzz/` suite:** Standalone nightly `cargo-fuzz` workspace covering **10 server targets** (`frame_decode`, `pre_play_decode`, `velocity_forwarding`, `rcon_frame`, `play_serverbound`, `item_component`, `snbt_parse`, `nbt_network`, `zip_bundle`, `datapack_zip`) and **10 proxy targets** (`haproxy_header`, `java_frame_preplay`, `via_clientbound`, `via_serverbound`, `via_chunks_items_meta`, `auth_parsers`, `geyser_raknet`, `geyser_nethernet`, `geyser_bedrock_batch`, `geyser_bedrock_packets`).
 
 ## Profiles and the `[features]` registry
 
@@ -165,7 +167,7 @@ Three tiers, fastest first:
 
 - **`beichen-testkit`** (`crates/testkit`, dev-only): boots a real `Server`
   in-process on a temp copy of the oracle world, drives ticks manually
-  (`tick_once`, no wall-clock pacing), and speaks protocol 777 through the
+  (`tick_once`, no wall-clock pacing), and speaks protocol 778 through the
   real `beichen-net` accept loop over loopback TCP (`127.0.0.1:0`) via
   `FakeClient`. Use it for the common gameplay checks — join/visibility,
   block break/place + drops, fall damage, melee/armor/shield, inventory

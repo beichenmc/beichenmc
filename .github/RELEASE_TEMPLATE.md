@@ -11,7 +11,7 @@ Minecraft: Java Edition 26.4
 
 Pick your OS at **[beichen.uhce.top/downloads](https://beichen.uhce.top/downloads)**, or grab a file directly below:
 
-| Platform | Server (most users) | Optional Edge Proxy (Java 1.20–26.4 + Bedrock) |
+| Platform | Server (most users) | Optional Edge Proxy (Java 1.20–26.4) |
 |---|---|---|
 | **Linux (x86_64, standard)** | `beichenmc-vX.Y.Z-linux-x86_64-v3` | `beichenmc-proxy-vX.Y.Z-linux-x86_64-v3` |
 | **Windows (64-bit)** | `beichenmc-vX.Y.Z-windows-x86_64.exe` | `beichenmc-proxy-vX.Y.Z-windows-x86_64.exe` |

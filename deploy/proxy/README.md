@@ -3,9 +3,9 @@
 This directory contains production configuration templates for deploying
 **`beichenmc-proxy`** in front of **Minecraft 26.4 (protocol 778)**
 [BeichenMC](https://github.com/beichenmc/beichenmc) (or Paper/Purpur) backends
-with native **Java Edition 1.20–26.4** translation (`beichen-via`) and native
-**Bedrock Edition** cross-play (`beichen-geyser`) — **zero JVM, zero Velocity
-JARs, zero ViaVersion JARs, and zero Geyser/Floodgate JARs required**.
+with native **Java Edition 1.20–26.4** translation (`beichen-via`), Auth/Limbo,
+Moderation, and Anti-Bot — **zero JVM, zero Velocity JARs, and zero ViaVersion
+JARs required** (plus an experimental/beta `[geyser]` Bedrock bridge module).
 
 ```mermaid
 flowchart LR

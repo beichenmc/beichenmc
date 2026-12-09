@@ -16,12 +16,12 @@ BeichenMC is an **unofficial** Rust implementation of the Minecraft: Java Editio
      cargo run -p beichen-vanilla-extract -- extract --accept-eula --out ./vanilla-data
      ```
      (Alternatively, set `BEICHEN_ACCEPT_EULA=1` or place `eula=true` in `eula.txt`; pass `--data-dir <dir>` or `--out <dir>` to target another directory.)
-   - **Optional Bedrock crossplay mapping archive (`beichen-bedrock`):** Operators who enable native Bedrock crossplay generate the gitignored `./vanilla-data/bedrock/mappings.bin.zlib` archive locally under the Minecraft EULA from Mojang's official Bedrock Dedicated Server (BDS) release pinned in `versions/bedrock/<id>.toml` (SHA-256 verified):
+   - **Optional Bedrock crossplay mapping archive (`beichen-bedrock`, experimental/beta):** Operators testing the experimental Bedrock bridge generate the gitignored `./vanilla-data/bedrock/mappings.bin.zlib` archive locally under the Minecraft EULA from Mojang's official Bedrock Dedicated Server (BDS) release pinned in `versions/bedrock/<id>.toml` (SHA-256 verified):
      ```bash
      cargo run -p beichen-vanilla-extract -- extract-bedrock --accept-eula --out ./vanilla-data
      # or: cargo xtask extract-bedrock --accept-eula
      ```
-   - **Optional multi-version proxy translation tables (`beichen-via`):** Native Minecraft 26.3 passthrough, Bedrock (`beichen-geyser`), Auth/Limbo, and Moderation work with `./vanilla-data/` alone. Operators who want bidirectional **Java 1.20–26.2** translation in `beichenmc-proxy` generate the gitignored `./vanilla-data/via/mappings.bin.zlib` table locally under the Minecraft EULA from user-supplied official server reports:
+   - **Optional multi-version proxy translation tables (`beichen-via`):** Native Minecraft 26.4 passthrough, Auth/Limbo, and Moderation work with `./vanilla-data/` alone. Operators who want bidirectional **Java 1.20–26.3** translation into 26.4 in `beichenmc-proxy` generate the gitignored `./vanilla-data/via/mappings.bin.zlib` table locally under the Minecraft EULA from user-supplied official server reports:
      ```bash
      python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib
      ```

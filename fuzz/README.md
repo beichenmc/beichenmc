@@ -15,9 +15,9 @@ rustup install nightly          # once
 cargo install cargo-fuzz        # once
 ```
 
-## Targets (19 total: 9 server + 10 proxy/edge)
+## Targets (20 total: 10 server + 10 proxy/edge)
 
-### Server Decoders (9 targets)
+### Server Decoders (10 targets)
 
 | Target | What it fuzzes |
 |---|---|
@@ -25,11 +25,12 @@ cargo install cargo-fuzz        # once
 | `pre_play_decode` | Pre-play serverbound decoders (`handshake`, `status`, `login`, `configuration`) exposed before play state |
 | `velocity_forwarding` | `beichen_net::velocity::verify_and_parse` — HMAC check and signed forwarding payload parser |
 | `rcon_frame` | `beichen_net::rcon::take_frame` — Source RCON framing and length-bound checks |
-| `play_serverbound` | `ServerboundPlay::decode` for every protocol-777 play packet id |
+| `play_serverbound` | `ServerboundPlay::decode` for every protocol-778 play packet id |
 | `item_component` | `Slot::decode_untrusted` / `DataComponentPatch` (creative-click slot wire) |
 | `snbt_parse` | `mc_nbt::snbt::parse` / `parse_compound` (command arguments) |
 | `nbt_network` | `mc_nbt::read_network` / `read_network_limited` (anonymous-tag network form) |
 | `zip_bundle` | `beichen_server::plugins::api::bundle::plan_unpack` — the bundle ZIP reader and name walk behind `unpack_bundle` (in memory, no disk writes; seeds are hand-built zips, see below) |
+| `datapack_zip` | `mc_data::pack::PackSource::from_zip_bytes` & `PackStack::collect_latest` — native `.zip` datapack reader (Zip64, CRC-32, zip-slip, decompression caps, and `pack.mcmeta` parsing) |
 
 ### Proxy, Protocol Translation & Bedrock Edge Decoders (10 targets)
 
@@ -37,8 +38,8 @@ cargo install cargo-fuzz        # once
 |---|---|
 | `haproxy_header` | `beichen_proxy::haproxy::read_proxy_protocol` — HAProxy PROXY protocol v1 (text) & v2 (binary) preface parser |
 | `java_frame_preplay` | `mc_protocol::FrameDecoder` (uncompressed, compressed threshold, split reads), pre-play serverbound decoders, `beichen_proxy::status` text/MiniMessage/host-port parsers, and `plhide` command filtering |
-| `via_clientbound` | `beichen_via::ViaSession::translate_clientbound` across all 15 Java versions (`1.20–26.3`, protocols `763..=777`) and all phases (`Login`, `Configuration`, `Play`) |
-| `via_serverbound` | `beichen_via::ViaSession::translate_serverbound` across all 15 Java versions (`1.20–26.3`, protocols `763..=777`) and all phases — directly untrusted client-to-backend packets |
+| `via_clientbound` | `beichen_via::ViaSession::translate_clientbound` across all 16 Java versions (`1.20–26.4`, protocols `763..=778`) and all phases (`Login`, `Configuration`, `Play`) |
+| `via_serverbound` | `beichen_via::ViaSession::translate_serverbound` across all 16 Java versions (`1.20–26.4`, protocols `763..=778`) and all phases — directly untrusted client-to-backend packets |
 | `via_chunks_items_meta` | Deep structured `beichen_via` translators: chunks, light, block-section updates, slots/item components/hashed slots, legacy 1.20 items, entity metadata, Brigadier commands, particles, and NBT/JSON text components |
 | `auth_parsers` | `beichen_auth` password hash dispatch & verification, TOTP base32/code verification & URI generation, IP/CIDR pattern matching, UUID parsing, and welcome template rendering |
 | `geyser_raknet` | Raw UDP RakNet v11 `decode_frame_set`, `decode_ack_or_nack`, `read_raknet_addr`, and stateful multi-datagram `RakNetPeer::on_datagram` (split fragmentation/reassembly, reliable dedup, ACK/NACK) |

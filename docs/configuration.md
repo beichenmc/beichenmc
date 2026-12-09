@@ -4,8 +4,8 @@ This guide covers BeichenMC's configuration files, gameplay knobs, built-in `/pr
 
 ## Deployment modes
 
-- **Standalone Server (`online-mode=true`, default on first boot):** `beichenmc` ships built-in Mojang `hasJoined` session verification, Minecraft 26.4 X25519 + HKDF-SHA256 key exchange, AES-128/CFB8 wire encryption, optional built-in Bedrock Edition cross-play (`[bedrock]`), signed Mojang skin textures, `prevent-proxy-connections`, per-IP login throttling, pre-play connection caps, and bounded off-tick-thread crypto/HTTPS concurrency.
-- **Proxy-Fronted (`online-mode=false` + modern forwarding):** Pair `beichenmc` (bound to `127.0.0.1` or a private network with `online-mode=false`) with **`beichenmc-proxy`** or **Velocity** for Java 1.20–26.4 (`beichen-via`), Bedrock Edition (`beichen-geyser` / `beichen-bedrock`), multi-server networks, Auth/Limbo, or Edge Anti-Bot. Combining `online-mode=true` with proxy `forwarding` fails closed at startup; never expose an unauthenticated `online-mode=false` server with `forwarding = "none"` to the public internet. See [`deploy/proxy/README.md`](../deploy/proxy/README.md) and [`SECURITY.md`](../SECURITY.md).
+- **Standalone Server (`online-mode=true`, default on first boot):** `beichenmc` ships built-in Mojang `hasJoined` session verification, Minecraft 26.4 X25519 + HKDF-SHA256 key exchange, AES-128/CFB8 wire encryption, signed Mojang skin textures, `prevent-proxy-connections`, per-IP login throttling, pre-play connection caps, and bounded off-tick-thread crypto/HTTPS concurrency.
+- **Proxy-Fronted (`online-mode=false` + modern forwarding):** Pair `beichenmc` (bound to `127.0.0.1` or a private network with `online-mode=false`) with **`beichenmc-proxy`** or **Velocity** for Java 1.20–26.4 (`beichen-via`), multi-server networks, Auth/Limbo, or Edge Anti-Bot. Combining `online-mode=true` with proxy `forwarding` fails closed at startup; never expose an unauthenticated `online-mode=false` server with `forwarding = "none"` to the public internet. See [`deploy/proxy/README.md`](../deploy/proxy/README.md) and [`SECURITY.md`](../SECURITY.md).
 
 ## Configuration files
 
@@ -14,11 +14,11 @@ Each setting has one authoritative file. Placing a key in the wrong file aborts 
 | File | Holds | First boot | Subsequent boots |
 |---|---|---|---|
 | `server.properties` | Vanilla keys (`server-ip`, `server-port`, `online-mode`, `prevent-proxy-connections`, `motd`, `max-players`, `view-distance`, `difficulty`, `level-seed`, `allow-nether`, `spawn-protection`, `white-list`, `enable-rcon`, …). | auto-generated from defaults + profile seed (`online-mode=true` standalone, `false` behind Velocity) | source of truth; `/whitelist` writes back to it |
-| `server.toml` *(optional)* | BeichenMC-only settings: `forwarding`, `profile`, `profiles_dir`, `plugins_dir`, `[rcon] bind`, `[db.<name>]`, `[region_jobs]`. Copy [`server.example.toml`](../server.example.toml). | optional (defaults used if absent) | read at every boot if present |
+| `server.toml` *(optional)* | BeichenMC-only settings: `forwarding`, `profile`, `profiles_dir`, `plugins_dir`, `[native_plugins]`, `[rcon] bind`, `[db.<name>]`, `[region_jobs]`. Copy [`server.example.toml`](../server.example.toml). | optional (defaults used if absent) | read at every boot if present |
 | `beichenmc.yml` | Gameplay knobs: `base`, `paper-world`, `paper-global`, `spigot`, `bukkit`, `purpur`, `beichen`, and `worlds:` per-world overrides. | auto-generated from profile seed | source of truth; profile `.yml` seed ignored |
 | `profiles/<name>.toml` *(optional)* | Custom feature toggles and `[world]` source/dimensions/datapacks (built-in embedded defaults exist for `vanilla`, `vanilla-generate`, and `survival`). | optional | read at every boot when present |
 | `ops.toml` | Server operators. | created on first `/op` | managed by `/op` and `/deop` |
-| `beichenmc-proxy.toml` / `velocity.toml` | Companion proxy routing, Java 1.20–26.4 (`beichen-via`), Bedrock (`[geyser]`), Auth/Limbo, Moderation, Anti-Bot, and modern forwarding settings. | copied from [`deploy/proxy/`](../deploy/proxy/README.md) | read on boot (`SIGHUP` hot-reloads supported fields) |
+| `beichenmc-proxy.toml` / `velocity.toml` | Companion proxy routing, Java 1.20–26.4 (`beichen-via`), Auth/Limbo, Moderation, Anti-Bot, and modern forwarding settings. | copied from [`deploy/proxy/`](../deploy/proxy/README.md) | read on boot (`SIGHUP` hot-reloads supported fields) |
 
 Per-world overrides in `beichenmc.yml` use Bukkit world names (or `<namespace>_<path>` for custom dimensions) under `worlds:`:
 
@@ -48,14 +48,40 @@ ANSI is off unless stdout is a terminal. For non-TTY panel consoles (e.g., Ptero
 
 `beichen.spectators.chunk-loading` (`paper` | `vanilla`, default `paper`) controls whether spectators load and simulate chunks: `paper` keeps spectators loading chunks regardless of `spectators_generate_chunks`, while `vanilla` stops chunk loading for spectators when that gamerule is false.
 
-### Runtime view distance (`/viewdistance`)
+### Datapacks
 
-Use `/viewdistance [chunks]` (op level 2 or permission `beichen.viewdistance`, console/RCON) to inspect or change the server's view distance live without restarting. Changes are **runtime-only** (`server.properties` is not modified, so restarts return to the configured boot value). Expanding sends `SetChunkCacheRadius` (or Bedrock `ChunkRadiusUpdated`) before streaming entering chunks; shrinking drops leaving chunks (`ForgetLevelChunk`) before updating the client cache radius. Each player's own client render-distance slider is always respected as an upper bound.
+Drop standard unpacked folders or `.zip` archives into `<world>/datapacks/` (or list paths under `[world] datapacks = [...]` in a profile). BeichenMC natively loads Minecraft 26.4 datapacks across:
+
+- **Worldgen & registries:** `worldgen/*` (biomes, noise, density functions, features, structures, structure `.nbt` templates), `dimension`, `dimension_type`, and custom enchantments.
+- **Loot, predicates & gameplay data:** `loot_table` (blocks, entities, chests, fishing, nested references, pack context number providers, and inline JSON/SNBT `/loot`), `predicate` (including `weather_check`, `time_check`, and `entity_scores`), `item_modifier`, `function` (including macros and `#minecraft:load` / `#minecraft:tick`), `recipe`, `advancement`, `dialog`, and `tags/*`.
+- **Pack metadata & management:** `pack.mcmeta` `overlays` and `filter.block`, plus live `/datapack list|enable|disable|create` (accepting both `<id>` and `file/<id>`) and `/reload`.
+
+### Paper plugin compatibility (optional JVM bridge)
+
+By default, BeichenMC runs with zero JVM and hosts sandboxed WebAssembly (`.wasm` / `.cwasm`) plugins from `plugins/`. Operators who need existing **Paper / Spigot / Bukkit `.jar` plugins** can opt into the native C-ABI plugin host (`--features native-plugins`, included in prebuilt release binaries) and install the optional **`beichen-paper-bridge`** JVM bridge addon (requires Java 25+):
+
+```toml
+# server.toml
+[native_plugins]
+enabled = true
+# dir = "plugins/native"           # default: <plugins_dir>/native
+# addons = ["beichen_paper_bridge"] # optional filename allowlist (empty = load all in dir)
+```
+
+With the bridge enabled, standard `.jar` plugins load from `paper-plugins/` and run side-by-side with native WebAssembly plugins on the same tick thread. Leave `[native_plugins] enabled = false` (default) for zero JVM overhead.
+
+### Runtime view distance (`/viewdistance`) and mob caps (`/mobcap`)
+
+Use `/viewdistance [chunks]` (op level 2 or permission `beichen.viewdistance`, console/RCON) to inspect or change the server's view distance live without restarting. Changes are **runtime-only** (`server.properties` is not modified, so restarts return to the configured boot value). Expanding sends `SetChunkCacheRadius` before streaming entering chunks; shrinking drops leaving chunks (`ForgetLevelChunk`) before updating the client cache radius. Each player's own client render-distance slider is always respected as an upper bound.
+
+Use `/mobcap [category [limit]]` (op level 2 or permission `beichen.mobcap`, console/RCON) to inspect or adjust live spawn limits per mob category (`monsters`, `animals`, `water_animals`, `water_ambient`, `underground_water`, `axolotls`, `ambient`) on the next tick without restarting.
 
 ```yaml
 beichen:
   view-distance:
     max: 12                          # upper bound for /viewdistance (2..=32); requests above it return an error
+  mob-cap:
+    max: 128                         # upper bound for /mobcap (0..=512)
 ```
 
 ### Built-in pregeneration
@@ -81,14 +107,13 @@ beichen:
 ## Companion edge proxy (`beichenmc-proxy`)
 
 ```bash
-# 1. Build the proxy binary (and optional standalone Bedrock bridge):
+# 1. Build the proxy binary:
 cargo build --profile dist -p beichen-proxy --bin beichenmc-proxy
-cargo build --profile dist -p beichen-geyser --bin beichen-geyser
 
 # 2. One-time runtime data extraction into ./vanilla-data/ (shared with beichenmc):
 ./target/dist/beichenmc-proxy --extract --accept-eula
 
-# 2b. Optional: generate multi-version Java 1.20–26.3 translation tables locally under the Minecraft EULA:
+# 2b. Optional: generate multi-version Java 1.20–26.4 translation tables locally under the Minecraft EULA:
 python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib
 
 # 3. Configure modern forwarding secret, validate fail-closed checks, and start:
@@ -110,7 +135,7 @@ cargo test -p beichen-testkit
 cargo test -p beichen-proxy -p beichen-via -p beichen-geyser -p beichen-auth -p beichen-bans
 cargo test --workspace
 
-# Edge fuzzing (19 ASan libFuzzer targets: 9 server + 10 proxy, requires nightly + cargo-fuzz)
+# Edge fuzzing (20 ASan libFuzzer targets: 10 server + 10 proxy, requires nightly + cargo-fuzz)
 cargo xtask fuzz frame_decode 60
 ```
 
@@ -119,10 +144,10 @@ cargo xtask fuzz frame_decode 60
 ```mermaid
 flowchart LR
     J["Java 1.20–26.4 Clients"] --> P["beichenmc-proxy\n(beichen-via · auth · bans · anti-bot)"]
-    B["Bedrock Clients\n(RakNet + WebRTC)"] --> G["beichen-geyser"] --> P
-    J26["Java 26.4 Direct\n(online-mode=true)"] --> S["beichenmc Server\n(MC 26.4 · Parallel Tick · SIMD Worldgen · Native Bedrock)"]
+    J26["Java 26.4 Direct\n(online-mode=true)"] --> S["beichenmc Server\n(MC 26.4 · Parallel Tick · SIMD Worldgen · Datapacks)"]
     P -->|"Modern Forwarding"| S
     S <-->|"WIT 0.14.0 + Extensions"| W["Sandboxed WASM Plugins\n(Wasmtime · .wasm / .cwasm)"]
+    S <-->|"Opt-in C-ABI (native-plugins)"| N["Optional Paper JVM Bridge\n(Paper / Spigot / Bukkit .jar)"]
     VD["./vanilla-data/\n(User-Extracted EULA Tables)"] -.-> S
     VD -.-> P
 ```
@@ -131,28 +156,28 @@ flowchart LR
 |---|---|
 | `crates/nbt` (`mc-nbt`) | Binary NBT, modified UTF-8, SNBT, JSON→NBT |
 | `crates/vanilla-extract` | EULA-gated local extractor (`--extract`) + `check-eula` git auditor |
-| `crates/data` (`mc-data`) | Runtime data store loaded from `./vanilla-data/` + protocol constants |
+| `crates/data` (`mc-data`) | Runtime data store loaded from `./vanilla-data/`, protocol constants, and unified `PackStack` datapack reader (folders + `.zip`, `overlays`, `filter`) |
 | `crates/protocol` (`mc-protocol`) | VarInt, frame codec + compression, text components, items, entity metadata, protocol 778 packets |
 | `crates/world` (`mc-world`) | Paletted containers, sections, chunks, Anvil region I/O, chunk encoding, vanilla light engine |
 | `crates/physics` (`mc-physics`) | Collision, ray clipping, per-entity kinematics, fluid queries |
 | `crates/rules` (`mc-rules`) | Attributes, enchantments, damage/attack pipeline, effects, food, projectiles, explosions |
-| `crates/loot` (`mc-loot`) | Data-driven vanilla block/entity/chest loot tables |
+| `crates/loot` (`mc-loot`) | Data-driven vanilla + datapack block/entity/chest/fishing loot tables, predicates, and context number providers |
 | `crates/beichen-online-auth` | Online-mode cryptography (X25519/HKDF-SHA256 + RSA) & Mojang `hasJoined` session verification |
 | `crates/beichen-net` | Tokio accept loop, connection state machine, encryption, login throttling, Velocity modern forwarding, RCON |
 | `crates/beichen-world` | Loaded worlds + world simulation generic over `LevelAccess` |
 | `crates/beichen-menu` | Container menus, click engine, recipes, enchanting, `Inventory` |
 | `crates/beichen-player` | `Player` state + non-player `EntityStore` / `EntityTracker` |
-| `crates/server` (`beichen-server`) | Server binary (`beichenmc`): tick loop, gameplay, commands, native Bedrock listener, WASM plugin dispatch |
+| `crates/server` (`beichen-server`) | Server binary (`beichenmc`): tick loop, gameplay, commands, datapack reload pipeline, WASM + optional native plugin dispatch |
 | `crates/plugin-host` | `wasmtime` Component Model runtime (`beichenmc:plugin@0.14.0`), `.cwasm` loader, MIT guest SDK (`plugin-bindings`, `plugin-fmt`) |
 | `crates/plugin-compile` | Offline AOT `.wasm` → `.cwasm` precompiler with SHA-256 `manifest.txt` |
-| `crates/beichen-native-abi`, `crates/beichen-native-host` | Opt-in stable C-ABI native plugin interface & host loader (`--features native-plugins`) |
+| `crates/beichen-native-abi`, `crates/beichen-native-host` | Opt-in stable C-ABI native plugin interface & host loader (`--features native-plugins`, powers the optional Paper JVM bridge) |
 | `crates/beichen-proxy` | Edge proxy (`beichenmc-proxy`): auth, Velocity forwarding, Auth/Limbo, moderation, anti-bot, Prometheus `/metrics` |
 | `crates/beichen-via` | Bidirectional Java 1.20–26.4 wire protocol translator with zero-copy 26.4 passthrough |
-| `crates/beichen-bedrock`, `crates/beichen-geyser` | Native Rust Bedrock → Java 26.4 bridge (RakNet v11 + pure-Rust `str0m` WebRTC/NetherNet) shared by server and proxy |
+| `crates/beichen-bedrock`, `crates/beichen-geyser` | Experimental / beta Bedrock bridge crates (disabled by default) |
 | `crates/beichen-auth` | Multi-hash authentication engine, Limbo login, RFC 6238 TOTP 2FA |
 | `crates/beichen-bans` | Unified moderation engine, CIDR IP bans, multi-proxy Redis sync |
 | `crates/beichen-telemetry` | Connection telemetry, HDR latency histograms, Prometheus exporter |
-| `crates/sim`, `crates/testkit`, `fuzz/` | Deterministic multi-bot simulator, in-process protocol-778 testkit, 19-target ASan `libFuzzer` suite |
+| `crates/sim`, `crates/testkit`, `fuzz/` | Deterministic multi-bot simulator, in-process protocol-778 testkit, 20-target ASan `libFuzzer` suite |
 | `deploy/pterodactyl` | Ready-to-import Pterodactyl & Pelican egg (`egg-beichenmc.json`) |
 | `deploy/proxy`, `deploy/release` | Proxy config templates, 3-tier ISA release matrix (`x86_64-v4`, `x86_64-v3`, `aarch64`), PGO scripts |
 | `tools/bench`, `tools/bots`, `tools/via-gen` | Reproducible benchmarks, Mineflayer 26.4 parity suite, EULA-gated mapping generator |

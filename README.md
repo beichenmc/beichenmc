@@ -23,7 +23,7 @@
   </a>
 </p>
 
-BeichenMC boots a 26.4 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server — with optional built-in Bedrock cross-play, companion edge proxy, and 27 free WebAssembly plugins when you need more.
+BeichenMC boots a 26.4 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server with **full native datapack support**, **Paper plugin compatibility** via an optional JVM bridge, **27 free zero-JVM WebAssembly plugins**, and a companion multi-version edge proxy when you need more.
 
 ## Running
 
@@ -50,9 +50,10 @@ The [docs](https://beichen.uhce.top/docs) cover moving an existing Vanilla/Paper
 
 ## What's included
 
-- **`beichenmc` (Standalone Server)** — Minecraft: Java Edition 26.4 server with built-in Mojang `online-mode=true` auth (X25519 + HKDF-SHA256), optional native **Bedrock Edition** cross-play (`[bedrock]`), multi-core mob ticking, fast `/pregen` world generation, and Paper/Spigot/Purpur gameplay knobs in `beichenmc.yml`.
-- **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.4** support, **Bedrock Edition** cross-play, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
-- **27 Free MIT Plugins** — Java `.jar` plugins don't run without a JVM; instead, plugins compile to sandboxed WebAssembly (`.wasm`) files that drop into `plugins/` (plus an opt-in native C-ABI plugin host when built with `--features native-plugins`). Browse all 27 ready-to-use plugins (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
+- **`beichenmc` (Standalone Server)** — Minecraft: Java Edition 26.4 server with built-in Mojang `online-mode=true` auth (X25519 + HKDF-SHA256), multi-core mob ticking, fast `/pregen` world generation, live `/viewdistance` and `/mobcap` tuning, and Paper/Spigot/Purpur gameplay knobs in `beichenmc.yml`.
+- **Full Native Datapack Support** — Drop standard folder or `.zip` datapacks into `<world>/datapacks/` for custom worldgen (biomes, dimensions, noise, structure templates), loot tables, predicates, item modifiers, functions/macros, recipes, tags, advancements, and enchantments — with `pack.mcmeta` `overlays`, `filter.block`, and live `/datapack` + `/reload`.
+- **Paper Plugin Compatible (Optional JVM Bridge) + 27 Free WebAssembly Plugins** — Want to run existing **Paper / Spigot / Bukkit `.jar` plugins**? Enable the optional JVM bridge (`[native_plugins]` with `beichen-paper-bridge`, requires Java 25+) to run standard Paper `.jar` plugins directly on BeichenMC, even side-by-side with native plugins. Prefer zero-JVM performance? Drop any of our **27 free MIT-licensed WebAssembly (`.wasm`) plugins** (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) into `plugins/` — browse all 27 at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
+- **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.4** multi-version support, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
 
 ## Benchmarks at a glance
 
@@ -76,6 +77,8 @@ cargo build -p beichen-server --release
 ./target/release/beichenmc nogui
 ```
 
+To include the opt-in native plugin host (used by the optional Paper plugin JVM bridge), build with `--features native-plugins` (prebuilt release binaries include it; disabled until `[native_plugins] enabled = true` in `server.toml`).
+
 To build the companion edge proxy or optional offline `.wasm` → `.cwasm` plugin precompiler:
 
 ```sh
@@ -86,8 +89,8 @@ cargo build --release -p beichen-plugin-compile
 ## Documentation
 
 - [Admin Docs (Website)](https://beichen.uhce.top/docs) — setup, moving worlds, `systemd`, Pterodactyl/Pelican egg
-- [`docs/configuration.md`](docs/configuration.md) — `server.properties`, `beichenmc.yml`, `/pregen`, console options, and full crate layout
-- [`deploy/proxy/README.md`](deploy/proxy/README.md) — Java 1.20–26.4 & Bedrock proxy templates
+- [`docs/configuration.md`](docs/configuration.md) — `server.properties`, `beichenmc.yml`, datapacks, Paper plugin JVM bridge, `/pregen`, `/viewdistance`, `/mobcap`, and full crate layout
+- [`deploy/proxy/README.md`](deploy/proxy/README.md) — Java 1.20–26.4 companion edge proxy templates
 - [`docs/plugin-api.md`](docs/plugin-api.md) — WebAssembly Plugin SDK reference
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — tick loop, parallel entity engine, and runtime data model
 - [`SECURITY.md`](SECURITY.md) — security model, fuzzing suite, and vulnerability reporting
@@ -99,6 +102,6 @@ If a mob, farm, redstone circuit, or command behaves differently from vanilla 26
 
 ## License
 
-BeichenMC (`crates/*`, `xtask`, WIT definitions, guest SDK crates, and the built-in proxy/Bedrock crates) is licensed under the [MIT License](LICENSE). Third-party attributions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+BeichenMC (`crates/*`, `xtask`, WIT definitions, guest SDK crates, and the built-in proxy crates) is licensed under the [MIT License](LICENSE). Third-party attributions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 BeichenMC is an unofficial open-source project and is not approved by or associated with Mojang or Microsoft.

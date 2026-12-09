@@ -2,6 +2,8 @@
 
 BeichenMC hosts sandboxed **WebAssembly Component Model (`wasm32-wasip2`)** plugins via `wasmtime`. Plugins compile against the frozen WIT contract in `crates/plugin-host/wit/` using the MIT guest SDK crates (`crates/plugin-bindings` and `crates/plugin-fmt`) and deploy as `<name>.wasm` (or AOT-compiled `<name>.cwasm`) plus an optional `<name>.toml` manifest inside the server's `plugins_dir`.
 
+> Looking to run existing **Paper / Spigot / Bukkit `.jar` plugins** instead of writing a WebAssembly plugin? See [Paper plugin compatibility (optional JVM bridge)](configuration.md#paper-plugin-compatibility-optional-jvm-bridge).
+
 ## Packages and ABI Freeze
 
 ### Core package (`beichenmc:plugin@0.14.0`)
@@ -26,6 +28,7 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:tick-batch@0.1.0` | `crates/plugin-host/wit-tick-batch/` | none | Optional batched per-tick player/world snapshot callback to collapse high-frequency per-player crossings into one WASM call per tick. |
 | `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
 | `beichenmc:item-meta@0.1.0` | `crates/plugin-host/wit-item-meta/` | none | Optional host import for reading item-stack display metadata (`item-meta.get-item-name`) without loading `mc-data` in guest WASM. |
+| `beichenmc:runtime-tuning@0.1.0` | `crates/plugin-host/wit-runtime-tuning/` | none | Optional host import for live view-distance and mob-cap tuning, container memory limit inspection, and zero-generation pregen coverage queries. |
 
 ## Type Conventions
 
@@ -344,8 +347,8 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | `entity.villager-info(id: entity-id) -> option<tuple<string, s32>>` | Query `(profession, level)` of a villager (`none` for non-villagers). |
 | `entity.villager-offers(id: entity-id) -> list<merchant-offer>` | Read a villager's merchant trade offers. |
 | `entity.set-villager-offers(id: entity-id, offers: list<merchant-offer>) -> bool` | Replace a villager's merchant trade offers (including component predicates). |
-| `entity.roll-loot-table(table: string, context: loot-context) -> list<item-stack>` | Evaluate a vanilla loot table with explicit `loot-context`. |
-| `entity.roll-loot-table-for(table: string, origin: vec3, subject: player-id) -> option<list<item-stack>>` | Evaluate a `minecraft:` loot table bound to `origin` and `subject` (`none` if unknown table or offline subject). |
+| `entity.roll-loot-table(table: string, context: loot-context) -> list<item-stack>` | Evaluate a vanilla or datapack loot table with explicit `loot-context`. |
+| `entity.roll-loot-table-for(table: string, origin: vec3, subject: player-id) -> option<list<item-stack>>` | Evaluate a vanilla or datapack loot table bound to `origin` and `subject` (`none` if unknown table or offline subject). |
 | `entity.spawn-hat(player: player-id, kind: string, scale: f64, ageable: bool) -> option<entity-id>` | Spawn a configured cosmetic mob mounted on `player`. |
 | `entity.spawn-text-display(%world: world-id, pos: vec3, text: text, style-flags: s8, billboard: u8) -> option<entity-id>` | Spawn a text display entity with quick style/billboard flags. |
 | `entity.spawn-display(%world: world-id, pos: vec3, spec: display-spec) -> option<entity-id>` | Spawn a block, item, or text display entity with full `display-spec`. |
