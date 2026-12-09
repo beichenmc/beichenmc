@@ -55,6 +55,32 @@ The [docs](https://beichen.uhce.top/docs) cover moving an existing Vanilla/Paper
 - **Paper Plugin Compatible (Optional JVM Bridge) + 27 Free WebAssembly Plugins** — Want to run existing **Paper / Spigot / Bukkit `.jar` plugins**? Enable the optional JVM bridge (`[native_plugins]` with `beichen-paper-bridge`, requires Java 25+) to run standard Paper `.jar` plugins directly on BeichenMC, even side-by-side with native plugins. Prefer zero-JVM performance? Drop any of our **27 free MIT-licensed WebAssembly (`.wasm`) plugins** (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) into `plugins/` — browse all 27 at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
 - **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.4** multi-version support, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
 
+## Plugins: WebAssembly & Paper (`.jar`)
+
+BeichenMC supports **two plugin paths side-by-side** in the same server:
+
+```text
+server/
+├─ beichenmc
+├─ server.toml
+├─ plugins/           ← WebAssembly plugins (.wasm / .cwasm + optional .toml) — zero JVM
+│  └─ native/         ← Optional Paper JVM bridge files (libbeichen_paper_bridge.so/.dll + 2 bridge JARs)
+└─ paper-plugins/     ← Standard Paper / Spigot / Bukkit .jar plugins
+```
+
+- **Zero-JVM WebAssembly plugins (`plugins/`):** Drop any `.wasm` (or precompiled `.cwasm`) plugin + its `.toml` manifest into `plugins/` and start the server — no Java required.
+- **Paper / Spigot / Bukkit `.jar` plugins (`paper-plugins/`):**
+  1. Place the 3 **`beichen-paper-bridge`** files (`libbeichen_paper_bridge.so` on Linux or `beichen_paper_bridge.dll` on Windows, `paper-bridge.jar`, and `paper-bridge-agent.jar`) in `plugins/native/`. *(Prebuilt release binaries already include the native plugin host; if compiling from source, build with `--features native-plugins`.)*
+  2. Enable the native plugin host in `server.toml`:
+     ```toml
+     [native_plugins]
+     enabled = true
+     ```
+  3. Drop your `.jar` plugins into `paper-plugins/` (requires **Java 25+** on the host/container and `eula=true` in `eula.txt`).
+  4. Restart `beichenmc`. On first boot with `.jar` files present, the bridge automatically downloads & patches Paper locally into `paper-bridge-cache/` and loads your `.jar` plugins alongside any `plugins/*.wasm` plugins.
+
+> **Zero overhead when idle:** If `paper-plugins/` has no `.jar` files, `beichen-paper-bridge` automatically skips Paperclip and JVM startup completely (0 MB JVM RAM, 0 ms startup cost) until you drop a `.jar` in and restart. See [`docs/configuration.md`](docs/configuration.md#paper-plugin-compatibility-optional-jvm-bridge) for memory tuning (`paper-bridge.toml`) and 26.3↔26.4 cross-protocol mapping details.
+
 ## Benchmarks at a glance
 
 Measured on bare-metal **AMD Ryzen 9 9900X** (4 pinned Zen 5 cores, AVX-512) against **Purpur 26.3**, **Paper 26.3**, and **Vanilla 26.3** using fair dynamic Java 25 G1GC heaps (`-Xms512M`, zero pre-touch inflation, post-GC verified — full methodology and raw JSON in [`docs/perf/v0.2.4-9900x-benchmarks.md`](docs/perf/v0.2.4-9900x-benchmarks.md)):

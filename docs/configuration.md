@@ -58,17 +58,54 @@ Drop standard unpacked folders or `.zip` archives into `<world>/datapacks/` (or 
 
 ### Paper plugin compatibility (optional JVM bridge)
 
-By default, BeichenMC runs with zero JVM and hosts sandboxed WebAssembly (`.wasm` / `.cwasm`) plugins from `plugins/`. Operators who need existing **Paper / Spigot / Bukkit `.jar` plugins** can opt into the native C-ABI plugin host (`--features native-plugins`, included in prebuilt release binaries) and install the optional **`beichen-paper-bridge`** JVM bridge addon (requires Java 25+):
+By default, BeichenMC runs with zero JVM and hosts sandboxed WebAssembly (`.wasm` / `.cwasm`) plugins from `plugins/`. Operators who need existing **Paper / Spigot / Bukkit `.jar` plugins** can enable the opt-in native C-ABI plugin host (`--features native-plugins`, included in prebuilt release binaries) with **`beichen-paper-bridge`**:
 
-```toml
-# server.toml
-[native_plugins]
-enabled = true
-# dir = "plugins/native"           # default: <plugins_dir>/native
-# addons = ["beichen_paper_bridge"] # optional filename allowlist (empty = load all in dir)
+```text
+server/
+├─ beichenmc
+├─ server.toml
+├─ paper-bridge.toml      ← optional bridge tuning (heap size, paths, etc.)
+├─ plugins/               ← WebAssembly plugins (.wasm / .cwasm + .toml)
+│  └─ native/
+│     ├─ libbeichen_paper_bridge.so   (or beichen_paper_bridge.dll on Windows)
+│     ├─ paper-bridge.jar
+│     └─ paper-bridge-agent.jar
+├─ paper-plugins/         ← drop Paper / Spigot / Bukkit .jar plugins here
+└─ paper-bridge-cache/    ← auto-created on first JVM boot (patched Paper JARs)
 ```
 
-With the bridge enabled, standard `.jar` plugins load from `paper-plugins/` and run side-by-side with native WebAssembly plugins on the same tick thread. Leave `[native_plugins] enabled = false` (default) for zero JVM overhead.
+**Setup steps:**
+
+1. Ensure **Java 25+** is installed in your host/container and `eula=true` is set in `eula.txt`.
+2. Copy `libbeichen_paper_bridge.so` (or `.dll`), `paper-bridge.jar`, and `paper-bridge-agent.jar` into `plugins/native/`.
+3. Enable `[native_plugins]` in `server.toml`:
+   ```toml
+   [native_plugins]
+   enabled = true
+   # dir = "plugins/native"             # default: <plugins_dir>/native
+   # addons = ["beichen_paper_bridge"]  # optional filename allowlist (empty = load all in dir)
+   ```
+4. Drop your `.jar` plugins into `paper-plugins/` and restart `beichenmc`.
+5. **Cross-protocol translation (MC 26.4 hosting Paper 26.3 `.jar`s):** When BeichenMC's protocol differs from the embedded headless Paper version, the bridge automatically enables `beichen-via` translation at the FFI boundary using `./vanilla-data/via/mappings.bin.zlib` (generate with `python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib` if not already present).
+
+**Zero-overhead idle standby:** When `paper-plugins/` contains no `.jar` files, `beichen-paper-bridge` skips `beichen-via`, Paperclip, and JVM startup altogether (0 MB JVM RAM, 0 ms startup cost, 0 event hooks). You can safely leave `[native_plugins] enabled = true` with the bridge installed and only pay JVM memory once you add `.jar` plugins and restart.
+
+**Optional `paper-bridge.toml`** (placed in the server root or `plugins/native/`):
+
+```toml
+plugins_dir = "paper-plugins"
+cache_dir = "paper-bridge-cache"
+start_when_empty = false            # set true to boot headless Paper even with 0 .jar files
+# via_mappings_path = "vanilla-data/via/mappings.bin.zlib"
+jvm_args = [
+  "-Xms512M",
+  "-Xmx1400M",                      # lower this on smaller containers (e.g. 2–3 GB RAM)
+  "-XX:+UseG1GC",
+  "-XX:MaxGCPauseMillis=50",
+  "-XX:+ParallelRefProcEnabled",
+  "-Dpaper.disableChannelLimit=true",
+]
+```
 
 ### Runtime view distance (`/viewdistance`) and mob caps (`/mobcap`)
 
