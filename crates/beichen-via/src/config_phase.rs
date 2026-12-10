@@ -19,6 +19,10 @@ use crate::wire::*;
 pub struct ConfigState {
     /// Whether the client replied with `minecraft:core:<client_ver>` in `SelectKnownPacks`.
     pub client_accepted_core_pack: bool,
+    /// `minecraft:core:<ver>` packs offered by the backend in `ClientboundSelectKnownPacks`,
+    /// echoed back when the client accepts its own `minecraft:core:<client_ver>` pack so the
+    /// backend omits untouched vanilla registry NBT while still sending pack-new/replaced data.
+    pub backend_core_packs: Vec<(String, String, String)>,
     /// Dynamic `backend_id -> client_id` maps for synced registries (notably `worldgen/biome`, `dimension_type`, `damage_type`).
     /// Entries removed in `client_ver` are mapped to a safe semantic fallback ID for Play packets.
     pub dynamic_maps: FxHashMap<String, Vec<i32>>,
@@ -45,6 +49,7 @@ pub struct ConfigState {
 impl ConfigState {
     pub fn reset(&mut self) {
         self.client_accepted_core_pack = false;
+        self.backend_core_packs.clear();
         self.dynamic_maps.clear();
         self.tag_dynamic_maps.clear();
         self.dimension_heights.clear();
@@ -301,15 +306,30 @@ pub fn translate_s2c_select_known_packs(
     out: &mut Vec<u8>,
     client_ver: ProtocolVersion,
 ) -> WireResult<()> {
+    translate_s2c_select_known_packs_inner(r, out, client_ver, None)
+}
+
+fn translate_s2c_select_known_packs_inner(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    client_ver: ProtocolVersion,
+    mut state: Option<&mut ConfigState>,
+) -> WireResult<()> {
     let n = read_count(r, 4096)?;
     let core_vers = core_pack_versions(client_ver);
     let mut packs = Vec::with_capacity(bounded_cap(n, r.len(), 3).max(core_vers.len()));
     let mut saw_core = false;
+    if let Some(st) = state.as_deref_mut() {
+        st.backend_core_packs.clear();
+    }
     for _ in 0..n {
         let ns = read_str(r)?;
         let id = read_str(r)?;
         let ver = read_str(r)?;
         if ns == "minecraft" && id == "core" {
+            if let Some(st) = state.as_deref_mut() {
+                st.backend_core_packs.push((ns, id, ver));
+            }
             if !saw_core {
                 saw_core = true;
                 for &cv in core_vers {
@@ -335,9 +355,9 @@ pub fn translate_s2c_select_known_packs(
 }
 
 /// Translate `ServerboundSelectKnownPacks` (`client -> backend`):
-/// Record whether the client accepted its native `minecraft:core` pack, and reply to the backend
-/// with `minecraft:core:<backend_ver>` stripped (empty pack list) so the backend always sends
-/// full registry entries (including custom server entries) when versions differ.
+/// Record whether the client accepted its native `minecraft:core` pack. When accepted, echo back
+/// the backend's offered `minecraft:core:<backend_ver>` pack(s) so the backend omits untouched
+/// vanilla registry NBT (while still transmitting pack-new and pack-replaced entries).
 pub fn translate_c2s_select_known_packs(
     r: &mut &[u8],
     out: &mut Vec<u8>,
@@ -356,9 +376,99 @@ pub fn translate_c2s_select_known_packs(
         }
     }
     state.client_accepted_core_pack = accepted_core;
-    // Send empty known_packs to backend so it transmits full registry data when cross-version.
-    write_varint(out, 0);
+    if accepted_core && !state.backend_core_packs.is_empty() {
+        write_varint(out, state.backend_core_packs.len() as i32);
+        for (ns, id, ver) in &state.backend_core_packs {
+            write_str(out, ns);
+            write_str(out, id);
+            write_str(out, ver);
+        }
+    } else {
+        // Client did not accept core pack (or backend offered none): request full registry data.
+        write_varint(out, 0);
+    }
     Ok(())
+}
+
+/// Compare a server-sent `NETWORK_CODEC` NBT tag (`btag`) against `beichen-via`'s full JSON-derived
+/// vanilla reference (`vanilla_tag`).
+///
+/// Vanilla's `NETWORK_CODEC` strips server-only fields (e.g., `spawn_conditions`, `natural_mob_spawns`,
+/// `snow_golem_melts`) and uses typed NBT primitives (`Byte`/`Short`/`IntArray`/`Float`) where JSON
+/// stores numbers/arrays. Every field present in `btag` must exist and match numerically/structurally
+/// in `vanilla_tag`; any extra or modified field marks the entry as datapack-replaced.
+fn nbt_matches_vanilla_subset(btag: &Tag, vanilla_tag: &Tag) -> bool {
+    match (btag, vanilla_tag) {
+        (Tag::End, Tag::End) => true,
+        (Tag::String(a), Tag::String(b)) => a == b || canonical_reg_name(a) == canonical_reg_name(b),
+        (
+            Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_),
+            Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_),
+        ) => {
+            if let (Some(ai), Some(bi)) = (tag_as_i64(btag), tag_as_i64(vanilla_tag)) {
+                ai == bi
+            } else if let (Some(af), Some(bf)) = (btag.as_f64(), vanilla_tag.as_f64()) {
+                (af - bf).abs() <= 1e-5 * af.abs().max(bf.abs()).max(1.0)
+            } else {
+                false
+            }
+        }
+        (Tag::Compound(bc), Tag::Compound(vc)) => {
+            for (k, bv) in bc.iter() {
+                let Some(vv) = vc.get(k) else {
+                    return false;
+                };
+                if !nbt_matches_vanilla_subset(bv, vv) {
+                    return false;
+                }
+            }
+            true
+        }
+        (Tag::List(bl), Tag::List(vl)) => {
+            bl.0.len() == vl.0.len()
+                && bl
+                    .0
+                    .iter()
+                    .zip(vl.0.iter())
+                    .all(|(b, v)| nbt_matches_vanilla_subset(b, v))
+        }
+        (Tag::IntArray(ba), Tag::List(vl)) => {
+            ba.len() == vl.0.len()
+                && ba
+                    .iter()
+                    .zip(vl.0.iter())
+                    .all(|(&b, v)| tag_as_i64(v) == Some(i64::from(b)))
+        }
+        (Tag::ByteArray(ba), Tag::List(vl)) => {
+            ba.len() == vl.0.len()
+                && ba
+                    .iter()
+                    .zip(vl.0.iter())
+                    .all(|(&b, v)| tag_as_i64(v) == Some(i64::from(b)))
+        }
+        (Tag::LongArray(ba), Tag::List(vl)) => {
+            ba.len() == vl.0.len()
+                && ba
+                    .iter()
+                    .zip(vl.0.iter())
+                    .all(|(&b, v)| tag_as_i64(v) == Some(b))
+        }
+        (Tag::IntArray(a), Tag::IntArray(b)) => a == b,
+        (Tag::ByteArray(a), Tag::ByteArray(b)) => a == b,
+        (Tag::LongArray(a), Tag::LongArray(b)) => a == b,
+        _ => btag == vanilla_tag,
+    }
+}
+
+#[inline]
+fn tag_as_i64(t: &Tag) -> Option<i64> {
+    match *t {
+        Tag::Byte(v) => Some(i64::from(v)),
+        Tag::Short(v) => Some(i64::from(v)),
+        Tag::Int(v) => Some(i64::from(v)),
+        Tag::Long(v) => Some(v),
+        _ => None,
+    }
 }
 
 /// Translate `ClientboundRegistryData` (`backend -> client`).
@@ -479,7 +589,7 @@ pub fn translate_s2c_registry_data(
             let pack_replaced = backend_nbt.as_ref().is_some_and(|btag| {
                 maps.synced_entry_nbt(backend_ver, &reg_name, key)
                     .as_ref()
-                    .is_none_or(|vanilla_tag| vanilla_tag != btag)
+                    .is_none_or(|vanilla_tag| !nbt_matches_vanilla_subset(btag, vanilla_tag))
             });
             let payload = if pack_replaced {
                 backend_nbt.clone().map(|mut tag| {
@@ -1021,7 +1131,7 @@ pub fn translate_config_clientbound(
     match canon {
         ConfigClientbound::SelectKnownPacks => {
             let mut out = Vec::with_capacity(64);
-            translate_s2c_select_known_packs(&mut r, &mut out, client_ver)?;
+            translate_s2c_select_known_packs_inner(&mut r, &mut out, client_ver, Some(state))?;
             Ok(vec![(dst_id, out)])
         }
         ConfigClientbound::RegistryData => {
@@ -1254,7 +1364,9 @@ pub fn sanitize_registry_entry_nbt(
         "minecraft:cat_variant"
         | "minecraft:chicken_variant"
         | "minecraft:cow_variant"
-        | "minecraft:pig_variant" => {
+        | "minecraft:pig_variant"
+        | "minecraft:frog_variant"
+        | "minecraft:zombie_nautilus_variant" => {
             if dst < ProtocolVersion::V26_1 {
                 root.remove("baby_asset_id");
             } else if !root.contains_key("baby_asset_id")
@@ -2710,5 +2822,105 @@ mod tests {
             legacy_state.dimension_name_to_id.contains_key("custom:sky_realm"),
             "legacy dimension_name_to_id must map custom dimensions"
         );
+    }
+
+    #[test]
+    fn vanilla_26_4_registries_omit_nbt_when_1_21_11_accepts_core_pack() {
+        if std::env::var_os("BEICHEN_DATA_DIR").is_none() {
+            return;
+        }
+        let maps = ViaMappings::global();
+
+        // 1. SelectKnownPacks round-trip: backend offers `minecraft:core:26.4`, client accepts
+        // `minecraft:core:1.21.11`, and proxy echoes `minecraft:core:26.4` back to backend.
+        let mut s2c_in = Vec::new();
+        write_varint(&mut s2c_in, 1);
+        write_str(&mut s2c_in, "minecraft");
+        write_str(&mut s2c_in, "core");
+        write_str(&mut s2c_in, "26.4");
+        let mut s2c_out = Vec::new();
+        let mut state = ConfigState::default();
+        translate_s2c_select_known_packs_inner(
+            &mut s2c_in.as_slice(),
+            &mut s2c_out,
+            ProtocolVersion::V1_21_11,
+            Some(&mut state),
+        )
+        .unwrap();
+        assert_eq!(
+            state.backend_core_packs,
+            vec![("minecraft".to_owned(), "core".to_owned(), "26.4".to_owned())]
+        );
+
+        let mut c2s_in = Vec::new();
+        write_varint(&mut c2s_in, 1);
+        write_str(&mut c2s_in, "minecraft");
+        write_str(&mut c2s_in, "core");
+        write_str(&mut c2s_in, "1.21.11");
+        let mut c2s_out = Vec::new();
+        translate_c2s_select_known_packs(
+            &mut c2s_in.as_slice(),
+            &mut c2s_out,
+            ProtocolVersion::V1_21_11,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.client_accepted_core_pack);
+        let mut cr = c2s_out.as_slice();
+        assert_eq!(read_varint(&mut cr).unwrap(), 1);
+        assert_eq!(read_str(&mut cr).unwrap(), "minecraft");
+        assert_eq!(read_str(&mut cr).unwrap(), "core");
+        assert_eq!(read_str(&mut cr).unwrap(), "26.4");
+
+        // 2. Even if a backend sends full 26.4 NETWORK_CODEC NBT for untouched vanilla entries,
+        // none of the vanilla 26.4 synced entries may be falsely marked `pack_replaced`.
+        for reg in *mc_data::synced::ALL {
+            let mut body = Vec::new();
+            write_str(&mut body, reg.name);
+            write_varint(&mut body, reg.entries.len() as i32);
+            for (k, snbt) in reg.entries.iter().zip(reg.data.iter()) {
+                write_str(&mut body, k);
+                if snbt.is_empty() {
+                    body.push(0);
+                } else {
+                    let bt = mc_nbt::snbt::parse(snbt).unwrap();
+                    body.push(1);
+                    write_nbt(&mut body, &bt);
+                    let vt = maps.synced_entry_nbt(ProtocolVersion::V26_4, reg.name, k);
+                    assert!(
+                        vt.as_ref().is_some_and(|v| nbt_matches_vanilla_subset(&bt, v)),
+                        "vanilla 26.4 entry {}/{k} falsely flagged as pack_replaced",
+                        reg.name
+                    );
+                }
+            }
+            let mut reg_state = ConfigState {
+                client_accepted_core_pack: true,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let fwd = translate_s2c_registry_data(
+                &mut body.as_slice(),
+                &mut out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_11,
+                &mut reg_state,
+            )
+            .unwrap();
+            if fwd {
+                let mut r = out.as_slice();
+                let _ = read_str(&mut r).unwrap();
+                let count = read_varint(&mut r).unwrap();
+                for _ in 0..count {
+                    let k = read_str(&mut r).unwrap();
+                    let has_data = read_bool(&mut r).unwrap();
+                    assert!(
+                        !has_data,
+                        "untouched vanilla {}/{k} must omit NBT when 1.21.11 accepted core pack",
+                        reg.name
+                    );
+                }
+            }
+        }
     }
 }
