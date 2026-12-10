@@ -381,7 +381,7 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
     // scatter-free (keep-inventory or a spectator). A scatter-free death keeps the level, progress and total until the
     // respawn: `restoreFrom` transfers them (`ServerPlayer`).
     {
-        let p = server.players().players.get(&eid).unwrap();
+        let Some(p) = server.players().players.get(&eid) else { return };
         let default_xp = if scatter && !p.experience_consumed { (p.xp_level * 7).min(100) } else { 0 };
         let xp_reward = outcome.dropped_xp.unwrap_or(default_xp).max(0);
         if xp_reward > 0 {
@@ -392,7 +392,7 @@ pub fn die(server: &mut ServerState, eid: i32, source: &DamageSource<'_>) {
     if scatter {
         // The orbs carry the experience now. Clear it before the corpse can
         // be saved or an immediate respawn can retain it as a spectator.
-        let p = server.players_mut().players.get_mut(&eid).unwrap();
+        let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
         p.xp_progress = 0.0;
         p.xp_level = 0;
         p.xp_total = 0;

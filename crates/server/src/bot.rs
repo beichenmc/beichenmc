@@ -1582,4 +1582,57 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bot_death_hook_despawn_does_not_panic_under_keep_inventory() {
+        use beichen_state::hooks::{DeathInfo, DeathOutcome, EventKind, EventMask, GameHooks};
+
+        struct DespawnOnDeathMode;
+        impl GameHooks for DespawnOnDeathMode {
+            fn listens(&self) -> EventMask {
+                EventMask::of(&[EventKind::DeathCtx])
+            }
+            fn on_death_ctx(&mut self, server: &mut dyn HostOps, info: DeathInfo) -> DeathOutcome {
+                assert!(server.bot_despawn(info.victim));
+                DeathOutcome {
+                    suppress_drops: true,
+                    suppress_message: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        for keep_inv in [true, false] {
+            let (mut server, dir) = test_server(if keep_inv { "death_keep" } else { "death_scatter" });
+            server.0.core.gamerules.insert(
+                beichen_world::gamerules::rules::KEEP_INVENTORY.to_string(),
+                if keep_inv { 1 } else { 0 },
+            );
+            server.0.services.listen_mask = EventMask::of(&[EventKind::DeathCtx]);
+            server.0.services.game.set(Box::new(DespawnOnDeathMode));
+
+            let (eid, _) = spawn_bot(
+                &mut server,
+                "DoomedBot".to_string(),
+                None,
+                None,
+                None,
+                LevelId::OVERWORLD,
+                Vec3::new(0.5, 65.0, 0.5),
+                0.0,
+                0.0,
+            )
+            .expect("spawn bot");
+            assert_eq!(server.0.players.bot_count, 1);
+
+            let src = crate::gameplay::health::mk_simple_source("minecraft:player_attack");
+            crate::gameplay::health::die(&mut server.0, eid, &src);
+
+            assert_eq!(server.0.players.bot_count, 0);
+            assert!(!server.0.players.players.contains_key(&eid));
+
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
