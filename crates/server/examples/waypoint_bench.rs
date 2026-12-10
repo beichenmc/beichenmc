@@ -56,6 +56,7 @@ fn main() -> anyhow::Result<()> {
             name: Default::default(),
             out: OutBatch::new(tx),
             protocol: beichen_net::ClientProtocol::Java777,
+            sink: false,
         });
         net.conns.lock().insert(conn_id, handle);
 

@@ -308,6 +308,63 @@ pub struct PluginProfileStats {
     pub by_import: Vec<(String, (u64, u64))>,
 }
 
+/// Snapshot of a player or virtual bot's combat-relevant state for `beichenmc:bot@0.1.0`.
+#[derive(Debug, Clone)]
+pub struct BotCombatState {
+    pub eid: i32,
+    pub uuid: Uuid,
+    pub name: String,
+    pub is_bot: bool,
+    pub world: String,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub absorption: f32,
+    pub food: i32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub in_cobweb: bool,
+    pub is_sprinting: bool,
+    pub is_sneaking: bool,
+    pub is_dead: bool,
+    pub fall_distance: f64,
+    pub fire_ticks: i32,
+    pub hurt_cooldown: i32,
+    pub attack_strength: f32,
+    pub is_using_item: bool,
+    pub using_item: String,
+    pub using_ticks: i32,
+    pub is_blocking_shield: bool,
+    pub shield_cooldown: i32,
+    pub selected_slot: u8,
+    pub main_hand_item: String,
+    pub off_hand_item: String,
+}
+
+/// Snapshot of a nearby player or combat-relevant entity for `beichenmc:bot@0.1.0`.
+#[derive(Debug, Clone)]
+pub struct BotNearbyEntity {
+    pub eid: i32,
+    pub kind: String,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub is_player: bool,
+    pub is_bot: bool,
+    pub uuid: String,
+}
+
+/// Block raycast hit returned by `beichenmc:bot@0.1.0/raycast`.
+#[derive(Debug, Clone)]
+pub struct BotRaycastHit {
+    pub pos: BlockPos,
+    pub face: u8,
+    pub hit: Vec3,
+    pub block_state: String,
+}
+
 /// Type-erased join handle returned by the boot-time WASM plugin prewarm thread
 /// (carries `Option<Box<dyn Any + Send>>` holding a `beichen_plugin_host::PrewarmedBundle`
 /// so `beichen-state` stays decoupled from `wasmtime`).
@@ -694,6 +751,120 @@ pub trait HostOps {
 
     /// Sync a player's open shared team inventory against the backing store.
     fn team_inventory_sync(&mut self, player: i32, refresh: bool);
+
+    // ---- Virtual PvP bot host operations (`beichenmc:bot@0.1.0`) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn bot_spawn(
+        &mut self,
+        _name: String,
+        _uuid_override: Option<Uuid>,
+        _skin_value: Option<String>,
+        _skin_signature: Option<String>,
+        _level: LevelId,
+        _pos: Vec3,
+        _yaw: f32,
+        _pitch: f32,
+    ) -> Option<(i32, Uuid)> {
+        None
+    }
+
+    fn bot_despawn(&mut self, _eid: i32) -> bool {
+        false
+    }
+
+    fn bot_resolve_eid(&self, _who: &str) -> Option<i32> {
+        None
+    }
+
+    fn bot_resolve_any_player_eid(&self, _who: &str) -> Option<i32> {
+        None
+    }
+
+    fn bot_set_input(&mut self, _bot_eid: i32, _input: beichen_player::BotInput) -> bool {
+        false
+    }
+
+    fn bot_attack(&mut self, _bot_eid: i32, _target_eid: i32) -> bool {
+        false
+    }
+
+    fn bot_use_item(&mut self, _bot_eid: i32, _hand: u8) -> bool {
+        false
+    }
+
+    fn bot_release_use_item(&mut self, _bot_eid: i32) -> bool {
+        false
+    }
+
+    fn bot_use_item_on(
+        &mut self,
+        _bot_eid: i32,
+        _pos: BlockPos,
+        _face: u8,
+        _hit: Vec3,
+        _hand: u8,
+    ) -> bool {
+        false
+    }
+
+    fn bot_select_slot(&mut self, _bot_eid: i32, _slot: u8) -> bool {
+        false
+    }
+
+    fn bot_swap_offhand(&mut self, _bot_eid: i32) -> bool {
+        false
+    }
+
+    fn bot_swap_slots(&mut self, _bot_eid: i32, _slot_a: u8, _slot_b: u8) -> bool {
+        false
+    }
+
+    fn bot_combat_state(&self, _eid: i32) -> Option<BotCombatState> {
+        None
+    }
+
+    fn bot_nearby_entities(&self, _level: LevelId, _center: Vec3, _radius: f64) -> Vec<BotNearbyEntity> {
+        Vec::new()
+    }
+
+    fn bot_raycast(
+        &self,
+        _level: LevelId,
+        _origin: Vec3,
+        _dir: Vec3,
+        _max_dist: f64,
+    ) -> Option<BotRaycastHit> {
+        None
+    }
+
+    fn bot_pathfind(
+        &self,
+        _level: LevelId,
+        _from: BlockPos,
+        _to: BlockPos,
+        _max_nodes: u32,
+    ) -> Vec<BlockPos> {
+        Vec::new()
+    }
+
+    fn bot_estimate_explosion_damage(
+        &self,
+        _level: LevelId,
+        _center: Vec3,
+        _power: f32,
+        _target_eid: i32,
+    ) -> f32 {
+        0.0
+    }
+
+    fn bot_set_slot_potion(&mut self, _eid: i32, _slot: u8, _potion_name: &str) -> bool {
+        false
+    }
+
+    fn bot_has_effect(&self, _eid: i32, _effect_name: &str) -> bool {
+        false
+    }
 
     /// Step 2.1 transition escape hatch for `LegacyGameModeAdapter`; plugin bridge
     /// uses typed `HostOps` verbs exclusively and never downcasts to `Server`.

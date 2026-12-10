@@ -1530,9 +1530,20 @@ pub mod fast_batch {
     });
 }
 
+/// Optional companion package (`beichenmc:bot@0.1.0`) for server-side virtual
+/// PvP bots, kept separate from the frozen plugin WIT surface.
+pub mod bot_ext {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-bot",
+        imports: { default: trappable },
+    });
+}
+
 use arena::beichenmc::arena::arena as arena_wit;
 use bedrock::beichenmc::bedrock::host as bedrock_wit;
 use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
+use bot_ext::beichenmc::bot::bot as bot_wit;
 use fast_batch::beichenmc::fast_batch::fast_host as fast_host_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
@@ -1706,6 +1717,7 @@ pub trait PluginCtx:
     + arena_wit::Host
     + bedrock_wit::Host
     + bedrock_types_wit::Host
+    + bot_wit::Host
     + item_meta_wit::Host
     + runtime_tuning_wit::Host
     + team_nametag_wit::Host
@@ -1743,6 +1755,7 @@ impl<T> PluginCtx for T where
         + arena_wit::Host
         + bedrock_wit::Host
         + bedrock_types_wit::Host
+        + bot_wit::Host
         + item_meta_wit::Host
         + runtime_tuning_wit::Host
         + team_nametag_wit::Host
@@ -2394,6 +2407,7 @@ impl<C: PluginCtx> PluginHost<C> {
         arena_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         bedrock_types_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         bedrock_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        bot_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         item_meta_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         runtime_tuning_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -4712,5 +4726,99 @@ mod tests {
         assert_eq!(warm.components.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn bot_wit_extension_links_optionally_and_preserves_compat_key() {
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        struct BotStub;
+        impl bot_wit::Host for BotStub {
+            fn spawn(
+                &mut self,
+                _: bot_wit::BotProfile,
+                _: String,
+                _: bot_wit::Vec3,
+                _: f32,
+                _: f32,
+            ) -> wasmtime::Result<Option<String>> {
+                Ok(None)
+            }
+            fn despawn(&mut self, _: String) -> wasmtime::Result<bool> { Ok(false) }
+            fn is_bot(&mut self, _: String) -> wasmtime::Result<bool> { Ok(false) }
+            fn set_input(&mut self, _: String, _: bot_wit::BotInput) -> wasmtime::Result<bool> { Ok(false) }
+            fn attack(&mut self, _: String, _: i32) -> wasmtime::Result<bool> { Ok(false) }
+            fn use_item(&mut self, _: String, _: u8) -> wasmtime::Result<bool> { Ok(false) }
+            fn release_use_item(&mut self, _: String) -> wasmtime::Result<bool> { Ok(false) }
+            fn use_item_on(
+                &mut self,
+                _: String,
+                _: bot_wit::BlockPos,
+                _: u8,
+                _: bot_wit::Vec3,
+                _: u8,
+            ) -> wasmtime::Result<bool> {
+                Ok(false)
+            }
+            fn select_slot(&mut self, _: String, _: u8) -> wasmtime::Result<bool> { Ok(false) }
+            fn swap_offhand(&mut self, _: String) -> wasmtime::Result<bool> { Ok(false) }
+            fn swap_slots(&mut self, _: String, _: u8, _: u8) -> wasmtime::Result<bool> { Ok(false) }
+            fn get_combat_state(&mut self, _: String) -> wasmtime::Result<Option<bot_wit::CombatState>> {
+                Ok(None)
+            }
+            fn nearby_entities(
+                &mut self,
+                _: String,
+                _: bot_wit::Vec3,
+                _: f64,
+            ) -> wasmtime::Result<Vec<bot_wit::NearbyEntity>> {
+                Ok(Vec::new())
+            }
+            fn raycast(
+                &mut self,
+                _: String,
+                _: bot_wit::Vec3,
+                _: bot_wit::Vec3,
+                _: f64,
+            ) -> wasmtime::Result<Option<bot_wit::RaycastHit>> {
+                Ok(None)
+            }
+            fn pathfind(
+                &mut self,
+                _: String,
+                _: bot_wit::BlockPos,
+                _: bot_wit::BlockPos,
+                _: u32,
+            ) -> wasmtime::Result<Vec<bot_wit::BlockPos>> {
+                Ok(Vec::new())
+            }
+            fn estimate_explosion_damage(
+                &mut self,
+                _: String,
+                _: bot_wit::Vec3,
+                _: f32,
+                _: String,
+            ) -> wasmtime::Result<f32> {
+                Ok(0.0)
+            }
+            fn set_slot_potion(&mut self, _: String, _: u8, _: String) -> wasmtime::Result<bool> {
+                Ok(false)
+            }
+            fn has_effect(&mut self, _: String, _: String) -> wasmtime::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let cfg = compiler_engine_config(&EngineConfigOptions::runtime(false)).unwrap();
+        let engine = Engine::new(&cfg).unwrap();
+        let key_before = compat_key(&engine);
+        let component = Component::new(&engine, EMPTY_COMPONENT).unwrap();
+        let mut linker = Linker::<BotStub>::new(&engine);
+        bot_wit::add_to_linker::<BotStub, HasSelf<BotStub>>(&mut linker, |s| s)
+            .expect("register optional beichenmc:bot@0.1.0 in linker");
+        let mut store = Store::new(&engine, BotStub);
+        // Existing components that do not import `beichenmc:bot@0.1.0` still instantiate cleanly.
+        let _instance = linker.instantiate(&mut store, &component).unwrap();
+        assert_eq!(compat_key(&engine), key_before);
     }
 }

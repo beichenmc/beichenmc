@@ -592,9 +592,32 @@ pub struct ConnHandle {
     pub out: OutBatch,
     /// Wire protocol spoken by this connection (`Java777` or `Bedrock`).
     pub protocol: ClientProtocol,
+    /// True for server-side virtual players (bots) with no TCP socket:
+    /// every outbound send short-circuits before packet encoding or queueing.
+    pub sink: bool,
 }
 
 impl ConnHandle {
+    /// Construct a zero-overhead sink handle for a server-side virtual player
+    /// (bot). No socket or writer task exists; every outbound send is a no-op.
+    pub fn sink(id: ConnId, uuid: Uuid, name: String) -> Arc<Self> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            id,
+            tx: tx.clone(),
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(Some(uuid)),
+            name: Mutex::new(Some(name)),
+            out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
+            sink: true,
+        })
+    }
+
     /// Construct a Bedrock `ConnHandle` backed by a dedicated Tokio Bedrock encoder task.
     pub fn new_bedrock(
         id: ConnId,
@@ -614,6 +637,7 @@ impl ConnHandle {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Bedrock(meta),
+            sink: false,
         }
     }
 
@@ -660,6 +684,9 @@ impl ConnHandle {
     /// writer immediately, after this connection's earlier batch: the
     /// per-connection order the writer sees never changes.
     pub fn queue_frame(&self, frame: &Bytes) {
+        if self.sink {
+            return;
+        }
         if frame.is_empty() {
             self.reject_oversized_frame();
             return;
@@ -679,6 +706,9 @@ impl ConnHandle {
     /// [`Self::queue_frame`]'s exactly; the only difference is that the
     /// immediate path copies the slice into a fresh `Bytes`.
     pub fn queue_frame_slice(&self, frame: &[u8]) {
+        if self.sink {
+            return;
+        }
         if frame.is_empty() {
             self.reject_oversized_frame();
             return;
@@ -694,6 +724,9 @@ impl ConnHandle {
     /// Queue a terminal message (`Disconnect`/`Close`): every frame queued so
     /// far goes out first, so the writer still writes them before closing.
     pub fn queue_msg(&self, msg: OutMsg) {
+        if self.sink {
+            return;
+        }
         if matches!(&msg, OutMsg::Frame(frame) if frame.is_empty()) {
             self.reject_oversized_frame();
             return;
@@ -750,6 +783,9 @@ impl ConnHandle {
 
     /// Hand this connection's batched frames to its writer.
     pub fn flush_out(&self) {
+        if self.sink {
+            return;
+        }
         self.out.flush();
     }
 }
@@ -1420,6 +1456,9 @@ fn freeze_from_slab(slice: &[u8]) -> Bytes {
 /// Build the payload with `fill`, frame it (`id` + compression), and queue
 /// the complete frame on the connection — without per-packet `Vec` allocation.
 pub fn send_framed(conn: &ConnHandle, id: i32, fill: impl FnOnce(&mut Vec<u8>)) {
+    if conn.sink {
+        return;
+    }
     // Sequential (not nested) borrows: build the payload first, release the
     // body scratch, then frame. `encode_frame` has its own inner scratch.
     let body_len = SEND_BODY.with(|b| {
@@ -1486,6 +1525,9 @@ thread_local! {
 /// by `(id, threshold, body pointer, body length)`; it holds the body `Bytes`, so
 /// the allocation cannot be reused for different content while the entry lives.
 pub fn send_shared(conn: &ConnHandle, id: i32, body: Bytes) {
+    if conn.sink {
+        return;
+    }
     if conn.is_bedrock() {
         conn.queue_msg(OutMsg::JavaPacketForBedrock { id, body });
         return;
@@ -1538,6 +1580,9 @@ pub fn frame_fill(
 /// Queue already-framed bytes on one connection (no re-encode, no re-framing
 /// — pair with `frame_one`/`frame_fill` at fan-out sites).
 pub fn send_frame(conn: &ConnHandle, frame: &Bytes) {
+    if conn.sink {
+        return;
+    }
     conn.queue_frame(frame);
 }
 
@@ -1769,6 +1814,7 @@ async fn run_connection_with_edge(
         name: Mutex::new(None),
         out: OutBatch::new(tx.clone()),
         protocol: ClientProtocol::Java777,
+        sink: false,
     });
     shared.conns.lock().insert(id, handle.clone());
     let _ = shared.inbound.send(NetEvent::Connected(id));
@@ -3321,6 +3367,7 @@ mod shared_frame_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         };
         (handle, rx)
     }
@@ -3521,6 +3568,7 @@ mod flush_scope_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         };
         (handle, rx)
     }
@@ -3645,6 +3693,7 @@ mod slice_path_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         };
         (handle, rx)
     }
@@ -3842,6 +3891,7 @@ mod writer_settle_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         }
     }
 
@@ -4179,6 +4229,7 @@ mod writer_burst_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         }
     }
 
@@ -4839,6 +4890,7 @@ mod connection_limit_tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: ClientProtocol::Java777,
+            sink: false,
         }
     }
 
@@ -6478,6 +6530,7 @@ mod writer_bench {
                     name: Mutex::new(None),
                     out: OutBatch::new(tx),
                     protocol: ClientProtocol::Java777,
+                    sink: false,
                 });
                 let counting = CountingTcp { inner: wr, calls: calls.clone() };
                 writers.push(if vectored {
@@ -6583,6 +6636,7 @@ mod writer_bench {
                     name: Mutex::new(None),
                     out: OutBatch::new(tx.clone()),
                     protocol: ClientProtocol::Java777,
+                    sink: false,
                 })
             })
             .collect();

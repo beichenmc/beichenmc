@@ -28,6 +28,7 @@ pub mod anticheat_bridge;
 pub mod bedrock_play;
 pub mod boot;
 pub mod boot_plugins;
+pub mod bot;
 pub mod gameplay;
 pub mod chat;
 mod combat_host;

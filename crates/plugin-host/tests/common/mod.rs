@@ -365,6 +365,91 @@ impl beichen_plugin_host::GuiInstanceLookup for FakeCtx {
     }
 }
 
+impl beichen_plugin_host::bot_ext::beichenmc::bot::bot::Host for FakeCtx {
+    fn spawn(
+        &mut self,
+        _profile: beichen_plugin_host::bot_ext::beichenmc::bot::bot::BotProfile,
+        _world: String,
+        _pos: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _yaw: f32,
+        _pitch: f32,
+    ) -> R<Option<String>> {
+        Ok(None)
+    }
+    fn despawn(&mut self, _bot: String) -> R<bool> { Ok(false) }
+    fn is_bot(&mut self, _player: String) -> R<bool> { Ok(false) }
+    fn set_input(
+        &mut self,
+        _bot: String,
+        _input: beichen_plugin_host::bot_ext::beichenmc::bot::bot::BotInput,
+    ) -> R<bool> {
+        Ok(false)
+    }
+    fn attack(&mut self, _bot: String, _target_eid: i32) -> R<bool> { Ok(false) }
+    fn use_item(&mut self, _bot: String, _hand: u8) -> R<bool> { Ok(false) }
+    fn release_use_item(&mut self, _bot: String) -> R<bool> { Ok(false) }
+    fn use_item_on(
+        &mut self,
+        _bot: String,
+        _pos: beichen_plugin_host::bot_ext::beichenmc::bot::bot::BlockPos,
+        _face: u8,
+        _hit: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _hand: u8,
+    ) -> R<bool> {
+        Ok(false)
+    }
+    fn select_slot(&mut self, _bot: String, _slot: u8) -> R<bool> { Ok(false) }
+    fn swap_offhand(&mut self, _bot: String) -> R<bool> { Ok(false) }
+    fn swap_slots(&mut self, _bot: String, _slot_a: u8, _slot_b: u8) -> R<bool> { Ok(false) }
+    fn get_combat_state(
+        &mut self,
+        _player: String,
+    ) -> R<Option<beichen_plugin_host::bot_ext::beichenmc::bot::bot::CombatState>> {
+        Ok(None)
+    }
+    fn nearby_entities(
+        &mut self,
+        _world: String,
+        _center: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _radius: f64,
+    ) -> R<Vec<beichen_plugin_host::bot_ext::beichenmc::bot::bot::NearbyEntity>> {
+        Ok(Vec::new())
+    }
+    fn raycast(
+        &mut self,
+        _world: String,
+        _origin: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _dir: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _max_dist: f64,
+    ) -> R<Option<beichen_plugin_host::bot_ext::beichenmc::bot::bot::RaycastHit>> {
+        Ok(None)
+    }
+    fn pathfind(
+        &mut self,
+        _world: String,
+        _from: beichen_plugin_host::bot_ext::beichenmc::bot::bot::BlockPos,
+        _to: beichen_plugin_host::bot_ext::beichenmc::bot::bot::BlockPos,
+        _max_nodes: u32,
+    ) -> R<Vec<beichen_plugin_host::bot_ext::beichenmc::bot::bot::BlockPos>> {
+        Ok(Vec::new())
+    }
+    fn estimate_explosion_damage(
+        &mut self,
+        _world: String,
+        _center: beichen_plugin_host::bot_ext::beichenmc::bot::bot::Vec3,
+        _power: f32,
+        _target: String,
+    ) -> R<f32> {
+        Ok(0.0)
+    }
+    fn set_slot_potion(&mut self, _player: String, _slot: u8, _potion: String) -> R<bool> {
+        Ok(false)
+    }
+    fn has_effect(&mut self, _player: String, _effect: String) -> R<bool> {
+        Ok(false)
+    }
+}
+
 type R<T> = wasmtime::Result<T>;
 
 impl wit::server::Host for FakeCtx {

@@ -160,6 +160,9 @@ pub struct ServerCore {
     pub rng_counter: std::cell::Cell<u64>,
     pub sound_seed_counter: std::cell::Cell<u64>,
     pub next_eid: i32,
+    /// Next synthetic `ConnId` for server-side virtual players (bots), high-bit
+    /// separated from `NetShared::next_conn` so ids never collide.
+    pub next_bot_conn: u64,
     pub tnt_this_tick: i32,
     pub player_idle_timeout: i32,
     pub enchantments: Arc<mc_rules::enchant::Enchantments>,
@@ -223,6 +226,9 @@ pub struct PlayerSet {
     pub inventory_baseline: HashMap<i32, Vec<mc_protocol::item::Slot>>,
     pub ender_baseline: HashMap<i32, Vec<mc_protocol::item::Slot>>,
     pub portal_trusted: FxHashSet<i32>,
+    /// Number of currently spawned server-side virtual players (`p.is_bot`),
+    /// kept in sync on spawn/remove so human counts and bot fast-paths are O(1).
+    pub bot_count: usize,
 }
 
 impl PlayerSet {
@@ -474,6 +480,13 @@ impl ServerState {
     pub fn alloc_eid(&mut self) -> i32 {
         let id = self.core.next_eid;
         self.core.next_eid = self.core.next_eid.wrapping_add(1);
+        id
+    }
+
+    #[inline]
+    pub fn alloc_bot_conn_id(&mut self) -> ConnId {
+        let id = self.core.next_bot_conn;
+        self.core.next_bot_conn += 1;
         id
     }
 

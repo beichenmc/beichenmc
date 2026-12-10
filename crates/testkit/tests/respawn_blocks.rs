@@ -94,6 +94,7 @@ fn capture_output(
         uuid: Mutex::new(Some(srv.player(NAME).identity.uuid)),
         name: Mutex::new(Some(NAME.into())),
         protocol: original.protocol.clone(),
+        sink: false,
     });
     srv.player_mut(NAME).conn = intercepted.clone();
     action(srv, client);

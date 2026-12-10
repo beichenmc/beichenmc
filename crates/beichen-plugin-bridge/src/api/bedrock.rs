@@ -167,6 +167,7 @@ mod tests {
             name: Default::default(),
             out: beichen_net::OutBatch::new(tx_j),
             protocol: beichen_net::ClientProtocol::Java777,
+            sink: false,
         };
         assert!(!java_conn.is_bedrock());
         assert!(java_conn.bedrock_meta().is_none());

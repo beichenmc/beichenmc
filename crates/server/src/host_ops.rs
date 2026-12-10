@@ -915,6 +915,124 @@ impl HostOps for Server {
         );
     }
 
+    // ---- Virtual PvP bot host operations (`beichenmc:bot@0.1.0`) ----
+
+    fn bot_spawn(
+        &mut self,
+        name: String,
+        uuid_override: Option<Uuid>,
+        skin_value: Option<String>,
+        skin_signature: Option<String>,
+        level: LevelId,
+        pos: Vec3,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<(i32, Uuid)> {
+        crate::bot::spawn_bot(self, name, uuid_override, skin_value, skin_signature, level, pos, yaw, pitch)
+    }
+
+    fn bot_despawn(&mut self, eid: i32) -> bool {
+        crate::bot::despawn_bot(self, eid)
+    }
+
+    fn bot_resolve_eid(&self, who: &str) -> Option<i32> {
+        crate::bot::resolve_bot_eid(self, who)
+    }
+
+    fn bot_resolve_any_player_eid(&self, who: &str) -> Option<i32> {
+        crate::bot::resolve_any_player_eid(self, who)
+    }
+
+    fn bot_set_input(&mut self, bot_eid: i32, input: beichen_player::BotInput) -> bool {
+        crate::bot::set_bot_input(self, bot_eid, input)
+    }
+
+    fn bot_attack(&mut self, bot_eid: i32, target_eid: i32) -> bool {
+        crate::bot::bot_attack(self, bot_eid, target_eid)
+    }
+
+    fn bot_use_item(&mut self, bot_eid: i32, hand: u8) -> bool {
+        crate::bot::bot_use_item(self, bot_eid, hand)
+    }
+
+    fn bot_release_use_item(&mut self, bot_eid: i32) -> bool {
+        crate::bot::bot_release_use_item(self, bot_eid)
+    }
+
+    fn bot_use_item_on(
+        &mut self,
+        bot_eid: i32,
+        pos: BlockPos,
+        face: u8,
+        hit: Vec3,
+        hand: u8,
+    ) -> bool {
+        crate::bot::bot_use_item_on(self, bot_eid, pos, face, hit, hand)
+    }
+
+    fn bot_select_slot(&mut self, bot_eid: i32, slot: u8) -> bool {
+        crate::bot::bot_select_slot(self, bot_eid, slot)
+    }
+
+    fn bot_swap_offhand(&mut self, bot_eid: i32) -> bool {
+        crate::bot::bot_swap_offhand(self, bot_eid)
+    }
+
+    fn bot_swap_slots(&mut self, bot_eid: i32, slot_a: u8, slot_b: u8) -> bool {
+        crate::bot::bot_swap_slots(self, bot_eid, slot_a, slot_b)
+    }
+
+    fn bot_combat_state(&self, eid: i32) -> Option<beichen_state::hooks::BotCombatState> {
+        crate::bot::combat_state(self, eid)
+    }
+
+    fn bot_nearby_entities(
+        &self,
+        level: LevelId,
+        center: Vec3,
+        radius: f64,
+    ) -> Vec<beichen_state::hooks::BotNearbyEntity> {
+        crate::bot::nearby_entities(self, level, center, radius)
+    }
+
+    fn bot_raycast(
+        &self,
+        level: LevelId,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f64,
+    ) -> Option<beichen_state::hooks::BotRaycastHit> {
+        crate::bot::raycast(self, level, origin, dir, max_dist)
+    }
+
+    fn bot_pathfind(
+        &self,
+        level: LevelId,
+        from: BlockPos,
+        to: BlockPos,
+        max_nodes: u32,
+    ) -> Vec<BlockPos> {
+        crate::bot::pathfind(self, level, from, to, max_nodes)
+    }
+
+    fn bot_estimate_explosion_damage(
+        &self,
+        level: LevelId,
+        center: Vec3,
+        power: f32,
+        target_eid: i32,
+    ) -> f32 {
+        crate::bot::estimate_explosion_damage(self, level, center, power, target_eid)
+    }
+
+    fn bot_set_slot_potion(&mut self, eid: i32, slot: u8, potion_name: &str) -> bool {
+        crate::bot::set_slot_potion(self, eid, slot, potion_name)
+    }
+
+    fn bot_has_effect(&self, eid: i32, effect_name: &str) -> bool {
+        crate::bot::has_effect(self, eid, effect_name)
+    }
+
     #[inline]
     fn as_any(&self) -> &dyn Any {
         self

@@ -245,6 +245,20 @@ pub struct AttributeInputs {
     )>,
 }
 
+/// Per-tick movement & look input for a server-side virtual player (bot).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BotInput {
+    /// Forward (+1.0) / backward (-1.0) movement axis.
+    pub forward: f32,
+    /// Left (+1.0) / right (-1.0) strafe axis (vanilla `xxa`).
+    pub strafe: f32,
+    pub jump: bool,
+    pub sprint: bool,
+    pub sneak: bool,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
 /// Entity-side state for a connected player (keyed by entity id).
 pub struct Player {
     pub conn: Arc<ConnHandle>,
@@ -928,6 +942,13 @@ pub struct Player {
     /// `Entity.tags` / `entityTags()` (`Entity`): the scoreboard tags `/tag` edits,
     /// persisted as the player-data `Tags` list. `Entity.addTag` refuses past 1024 entries.
     pub tags: Vec<String>,
+    /// True when this player is a server-side virtual player (bot) controlled
+    /// in-process or through `beichenmc:bot@0.1.0` rather than a real client socket.
+    pub is_bot: bool,
+    /// Current per-tick movement & look input for a virtual bot player.
+    pub bot_input: BotInput,
+    /// Jump cooldown ticks for a virtual bot player.
+    pub bot_jump_cooldown: i32,
 }
 
 /// `ServerPlayer.RespawnConfig` (`ServerPlayer`): a

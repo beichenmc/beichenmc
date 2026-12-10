@@ -12,6 +12,7 @@
 
 pub mod arena;
 pub mod bedrock;
+pub mod bot;
 pub mod bundle;
 pub mod commands;
 pub mod clock;

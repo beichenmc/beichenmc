@@ -899,6 +899,7 @@ mod tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: beichen_net::ClientProtocol::Java777,
+            sink: false,
         };
         let pos = ChunkPos::new(0, 0);
         let mut sender = ChunkSender::default();
@@ -1232,6 +1233,7 @@ mod tests {
             name: Mutex::new(None),
             out: OutBatch::new(tx),
             protocol: beichen_net::ClientProtocol::Java777,
+            sink: false,
         };
 
         let mut sender = ChunkSender::default();

@@ -59,6 +59,7 @@ fn tick_batching_delivers_the_queued_stream_intact() {
         name: Mutex::new(Some(NAME.into())),
         out: OutBatch::new(tx),
         protocol: original.protocol.clone(),
+        sink: false,
     });
     srv.player_mut(NAME).conn = intercepted.clone();
     // Settle: wait until a tick passes with nothing in flight from before the

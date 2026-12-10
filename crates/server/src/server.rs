@@ -563,6 +563,7 @@ impl Server {
                 rng_counter: std::cell::Cell::new(0),
                 sound_seed_counter: std::cell::Cell::new(0),
                 next_eid: 1,
+                next_bot_conn: 1u64 << 62,
                 tnt_this_tick: 0,
                 player_idle_timeout: 0,
                 enchantments: std::sync::Arc::new(mc_rules::enchant::Enchantments::build(Vec::new()).0),
@@ -620,6 +621,7 @@ impl Server {
                 inventory_baseline: HashMap::new(),
                 ender_baseline: HashMap::new(),
                 portal_trusted: FxHashSet::default(),
+                bot_count: 0,
             },
             services: crate::domains::RuntimeServices {
                 shared_net: net.clone(),
@@ -1551,9 +1553,12 @@ impl Server {
             .players
             .players
             .values()
-            .find(|p| !p.conn.is_bedrock())
+            .find(|p| !p.is_bot && !p.conn.is_bedrock())
             .map(|p| p.conn.threshold())
-            .unwrap_or(None)
+            .unwrap_or_else(|| {
+                (self.0.core.config.compression_threshold >= 0)
+                    .then_some(self.0.core.config.compression_threshold as usize)
+            })
     }
 
     /// Broadcast to an entity's trackers (from `TrackedEntity.seen_by`),
@@ -2562,7 +2567,13 @@ impl Server {
             || save_generation != beichen_world::playerdata::save_generation(&identity.uuid);
         let (playerdata, stats, advancements) =
             if stale { (None, None, None) } else { (playerdata, stats, advancements) };
-        if self.0.players.players.len() as i32 >= self.0.core.config.max_players
+        let human_count = self
+            .0
+            .players
+            .players
+            .len()
+            .saturating_sub(self.0.players.bot_count);
+        if human_count as i32 >= self.0.core.config.max_players
             && !self
                 .0
                 .services
@@ -2917,6 +2928,9 @@ impl Server {
                 .get_list("Tags")
                 .map(|l| l.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
+            is_bot: false,
+            bot_input: Default::default(),
+            bot_jump_cooldown: 0,
         };
         // `Player.readAdditionalSaveData` / `ServerPlayer.readAdditionalSaveData`: the rest of the saved state, before the packets
         // that carry it (the game type and last death location go out on `Login`).
@@ -3303,7 +3317,13 @@ impl Server {
     /// nor the sample: the ping is the same for every client, so it cannot show the player to some and not others.
     pub(crate) fn refresh_status(&self) {
         let mut st = self.0.services.net.status.lock();
-        let visible = || self.0.players.players.values().filter(|p| !self.0.players.hidden_by_default.contains(&p.identity.uuid));
+        let visible = || {
+            self.0
+                .players
+                .players
+                .values()
+                .filter(|p| !p.is_bot && !self.0.players.hidden_by_default.contains(&p.identity.uuid))
+        };
         st.online = visible().count() as i32;
         st.sample = visible().take(12).map(|p| (p.identity.name.clone(), p.identity.uuid)).collect();
     }
@@ -3413,6 +3433,9 @@ impl Server {
     /// write-back depends on the same non-clobbering write).
     pub fn save_player_data(&self, eid: i32) {
         let Some(p) = self.0.players.players.get(&eid) else { return };
+        if p.is_bot {
+            return;
+        }
         let dir = self.overworld().world.dir.clone();
         let Some(view) = self.player_save_root(eid) else { return };
         // A file that cannot be read now is kept as it is: an empty view laid over it would replace the only copy (see `join_player`).
@@ -3622,13 +3645,16 @@ impl Server {
         // player has disconnected, so `dropOrPlaceInInventory`
         // (`AbstractContainerMenu`) drops every stack as an item
         // entity: none of them is in the saved file, so nothing dupes or vanishes.
-        self.save_player_data(eid);
+        let is_bot = self.0.players.players.get(&eid).is_some_and(|p| p.is_bot);
+        if !is_bot {
+            self.save_player_data(eid);
+        }
         self.unload_quitter_entities(eid);
         if let Some(p) = self.0.players.players.get_mut(&eid) {
             p.disconnected = true;
         }
         crate::gameplay::inventory::remove_player_menus(self, eid);
-        if self.0.services.listen_mask.has(crate::gameplay::EventKind::Quit) {
+        if !is_bot && self.0.services.listen_mask.has(crate::gameplay::EventKind::Quit) {
             let mut slot = self.0.services.game.take();
             if let Some(g) = slot.as_mut() {
                 g.on_quit(self, eid);
@@ -3636,6 +3662,9 @@ impl Server {
             self.0.services.game = slot;
         }
         let Some(player) = self.0.players.players.remove(&eid) else { return };
+        if player.is_bot {
+            self.0.players.bot_count = self.0.players.bot_count.saturating_sub(1);
+        }
         self.0.players.inventory_baseline.remove(&eid);
         self.0.players.ender_baseline.remove(&eid);
         self.level_mut(player.level).player_order.shift_remove(&eid);
@@ -3674,7 +3703,11 @@ impl Server {
         self.0.players.entity_sync.remove_viewer(eid);
         self.0.services.region_jobs.forget(uuid);
         self.refresh_status();
-        tracing::info!("{name} left");
+        if is_bot {
+            tracing::debug!("{name} despawned (virtual bot)");
+        } else {
+            tracing::info!("{name} left");
+        }
     }
 
     /// `hide-tab-entry` / `show-tab-entry` (`plugins/api/player.rs`): `viewer` stops getting the
@@ -3740,7 +3773,11 @@ impl Server {
         // Watchdog context: the world shape this tick runs over (four relaxed
         // stores; printed if the tick wedges).
         crate::tick::publish_counts(
-            self.0.players.players.len(),
+            self.0
+                .players
+                .players
+                .len()
+                .saturating_sub(self.0.players.bot_count),
             self.0.worlds.levels.iter().map(|l| l.entities.len()).sum(),
             self.0.worlds.levels.iter().map(|l| l.world.loaded_count()).sum(),
             self.0.worlds.levels
@@ -4575,7 +4612,7 @@ impl Server {
         let idle: Vec<i32> = self
             .players.players
             .iter()
-            .filter(|(_, p)| !p.won_game && p.last_action.elapsed() > limit)
+            .filter(|(_, p)| !p.is_bot && !p.won_game && p.last_action.elapsed() > limit)
             .map(|(eid, _)| *eid)
             .collect();
         for eid in idle {
@@ -5340,17 +5377,15 @@ impl Server {
         // trade reach does too.
         crate::gameplay::containers::close_if_invalid(self, id);
         crate::gameplay::merchant::close_if_invalid(self, id);
-        let (conn, pending_ka, last_ka_ms) = {
+        let (conn, pending_ka, last_ka_ms, is_bot) = {
             let Some(p) = self.0.players.players.get(&id) else { return };
-            (p.conn.clone(), p.keepalive.pending, p.keepalive.sent_ms)
+            (p.conn.clone(), p.keepalive.pending, p.keepalive.sent_ms, p.is_bot)
         };
         // `ServerCommonPacketListenerImpl.keepConnectionAlive`
         // : when `now - keepAliveTime >= 15000`, either disconnect
-        // (a challenge is still pending) or send one. `LATENCY_CHECK_INTERVAL`
-        // is 15000, so BOTH the send cadence and the timeout are 15 s —
-        // the timeout used to be 30 s here, leaving a dead client attached for
-        // twice as long as vanilla.
-        if !pending_ka && self.0.core.tick_count % 300 == 0 {
+        // (a challenge is still pending) or send one. Virtual bots have no
+        // client socket and never time out on keepalive.
+        if !is_bot && !pending_ka && self.0.core.tick_count % 300 == 0 {
             let id_r = self.0.core.tick_count as i64 ^ rand_u64() as i64;
             if let Some(p) = self.0.players.players.get_mut(&id) {
                 p.keepalive.pending_id = id_r;
@@ -5359,7 +5394,7 @@ impl Server {
             }
             conn.send(wp::KeepAlive::ID, &wp::KeepAlive { id: id_r });
         }
-        if pending_ka && now_ms - last_ka_ms >= 15_000 {
+        if !is_bot && pending_ka && now_ms - last_ka_ms >= 15_000 {
             // `TIMEOUT_DISCONNECTION_MESSAGE` (`ServerCommonPacketListenerImpl, 118-130`).
             conn.disconnect_text(Text::translatable("disconnect.timeout"));
             self.remove_player(conn.id, id);
@@ -5502,7 +5537,11 @@ impl Server {
             return;
         }
         if physics {
-            self.player_do_tick_physics(id);
+            if is_bot {
+                crate::bot::bot_physics_tick(self, id);
+            } else {
+                self.player_do_tick_physics(id);
+            }
         }
 
 
@@ -5546,6 +5585,9 @@ impl Server {
         // `ChunkMap.move` re-runs `skipPlayer` every tick (ChunkMap): a spectator that regains chunk
         // loading (a game-mode or `spectators_generate_chunks` change) requests its whole view, as the `addPlayer` in
         // that branch does. A chunk crossing below requests only the chunks it enters.
+        let chunks_sent = if is_bot {
+            0
+        } else {
         let spectators_load = crate::level::spectators_load_chunks(&self.0.core.gamerules, &self.0.core.knobs);
         let loads = beichen_player::chunk_stream::view_loads_chunks(p.gamemode, spectators_load);
         // If a cross-level teleport is already queued for this player this tick,
@@ -5666,7 +5708,7 @@ impl Server {
         // vanilla batch IS the nearest-first prefix) and skips a
         // not-sendable one like vanilla's stale `pendingChunks` entries
         // (`getChunkToSend` null, ChunkMap).
-        let chunks_sent = if pending_cross_level {
+        if pending_cross_level {
             0
         } else if p_conn.is_bedrock() {
             crate::bedrock_play::stream_bedrock_chunks(
@@ -5686,6 +5728,7 @@ impl Server {
                     beichen_world::state::FrameProbe::Unsendable => Probe::Gone,
                 }
             })
+        }
         };
 
         // Per-player synced metadata diff (pose/flags/health changes) —
@@ -7615,6 +7658,18 @@ fn player_chunk(pos: Vec3) -> ChunkPos {
 }
 
 /// `PlayerInfoUpdate` add-player entry for `p`.
+pub(crate) fn player_type_id_pub() -> i32 {
+    player_type_id()
+}
+
+pub(crate) fn info_entry_add_pub(p: &Player) -> wp::PlayerInfoEntry {
+    info_entry_add(p)
+}
+
+pub(crate) fn info_add_actions_pub() -> Vec<wp::PlayerInfoAction> {
+    info_add_actions()
+}
+
 fn info_entry_add(p: &Player) -> wp::PlayerInfoEntry {
     wp::PlayerInfoEntry {
         profile_id: p.identity.uuid,
@@ -7625,7 +7680,7 @@ fn info_entry_add(p: &Player) -> wp::PlayerInfoEntry {
         }),
         chat_session: None,
         game_mode: Some(wp::GameType(p.gamemode)),
-        listed: Some(true),
+        listed: Some(!p.is_bot),
         latency: Some(p.keepalive.latency),
         display_name: Some(p.tablist_name.clone()),
         show_hat: Some(true),

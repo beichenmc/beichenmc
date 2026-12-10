@@ -103,6 +103,7 @@ impl Server {
             name: Default::default(),
             out: crate::net::OutBatch::new(tx),
             protocol: p.conn.protocol.clone(),
+            sink: false,
         };
         p.conn = Arc::new(handle);
         Some(rx)
