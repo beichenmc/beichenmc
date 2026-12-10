@@ -172,6 +172,7 @@ fn case_line(case: &Value) -> Result<String, String> {
         controls: &mut controls,
         actions: &mut actions,
         random: &mut rng,
+        sensing: None,
     };
     let picked = nearest_entity(&ctx, &cond, search_from, candidates.clone(), |_| true);
     let pick = picked.map(|p| p.id - 10).unwrap_or(-1);

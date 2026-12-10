@@ -181,6 +181,7 @@ fn bow(case: &Value) -> Result<String, String> {
                 controls: &mut ai.controls,
                 actions: &mut actions,
                 random: &mut rng,
+                sensing: None,
             };
             if !running {
                 if goal.can_use(&mut ctx) {
@@ -244,6 +245,7 @@ fn swell(case: &Value) -> Result<String, String> {
                 controls: &mut ai.controls,
                 actions: &mut actions,
                 random: &mut rng,
+                sensing: None,
             };
             if !running {
                 if goal.can_use(&mut ctx) {
@@ -284,6 +286,7 @@ fn leap(case: &Value) -> Result<String, String> {
         controls: &mut ai.controls,
         actions: &mut actions,
         random: &mut random,
+        sensing: None,
     };
     if !goal.can_use(&mut ctx) {
         return Err("canUse is false for a leap case".into());
@@ -437,6 +440,7 @@ fn blaze(case: &Value) -> Result<String, String> {
                 controls: &mut ai.controls,
                 actions: &mut actions,
                 random: &mut rng,
+                sensing: None,
             };
             if !running {
                 if goal.can_use(&mut ctx) {
@@ -507,6 +511,7 @@ fn ghast(case: &Value) -> Result<String, String> {
                 controls: &mut ai.controls,
                 actions: &mut actions,
                 random: &mut rng,
+                sensing: None,
             };
             if !running {
                 if goal.can_use(&mut ctx) {

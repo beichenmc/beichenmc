@@ -1306,7 +1306,17 @@ fn decorate_one_staged(
             ),
         )),
         Some(data.clone()),
-        decorated_before.map(|before| before.into_iter().collect()),
+        decorated_before.map(|before| {
+            let mut mask = 0u16;
+            for (cx, cz) in before {
+                let dx = cx - center.0;
+                let dz = cz - center.1;
+                if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+                    mask |= 1u16 << ((dz + 1) * 3 + (dx + 1));
+                }
+            }
+            mask
+        }),
     );
     let OuterMap { entities, .. } = outer;
     for (key, chunk) in region.0 {
@@ -3594,9 +3604,9 @@ fn mob_door_flip(expected: BlockState, actual: BlockState) -> bool {
     {
         return false;
     }
-    ep.iter()
+    ep.into_iter()
         .zip(ap)
-        .all(|(&(ek, ev), &(ak, av))| ek == ak && (ek == "open" || ev == av))
+        .all(|((ek, ev), (ak, av))| ek == ak && (ek == "open" || ev == av))
 }
 
 /// `DoorInteractGoal.canUse` reach: a mob reaches
