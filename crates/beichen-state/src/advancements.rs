@@ -359,6 +359,9 @@ mod tests {
 
     #[test]
     fn recipe_set_handles_vanilla_and_custom_recipes() {
+        if mc_data::resolve_data_dir().is_err() {
+            return;
+        }
         let mut set = RecipeSet::new();
         assert!(set.is_empty());
         assert!(set.insert_str("minecraft:crafting_table"));
