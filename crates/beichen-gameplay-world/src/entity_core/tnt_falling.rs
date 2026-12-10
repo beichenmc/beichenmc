@@ -309,16 +309,22 @@ pub(super) struct ExplosionStack {
 /// left after the merges opens a new collector at `pos`.
 pub(super) fn add_or_append_explosion_stack(
     stacks: &mut Vec<ExplosionStack>,
+    by_item: &mut rustc_hash::FxHashMap<mc_data::item::Item, Vec<usize>>,
     mut stack: mc_protocol::item::ItemStack,
     pos: BlockPos,
 ) {
-    for c in stacks.iter_mut() {
-        try_merge_explosion_stack(c, &mut stack);
-        if stack.is_empty() {
-            return;
+    let item = stack.item;
+    if let Some(indices) = by_item.get(&item) {
+        for &idx in indices {
+            try_merge_explosion_stack(&mut stacks[idx], &mut stack);
+            if stack.is_empty() {
+                return;
+            }
         }
     }
+    let idx = stacks.len();
     stacks.push(ExplosionStack { pos, stack });
+    by_item.entry(item).or_default().push(idx);
 }
 
 /// `StackCollector.tryMerge` (ServerExplosion): `ItemEntity.areMergable(this, input)` (ItemEntity),
@@ -451,20 +457,22 @@ pub fn explode_at_owned_fx(
     let mut blocks: Vec<BlockPos> = {
         let blk_level = level;
         let (min_y, max_y) = (server.level(blk_level).spec.min_y, server.level(blk_level).spec.max_y);
+        let cached = beichen_world::state::CachedWorld4x4::new(&server.level(blk_level).world);
+        let knobs = server.level_knobs(blk_level);
         explosion::calculate_exploded_positions(
             center,
             radius,
             &calc,
-            |pos| server.level(blk_level).world.block_state(pos),
+            |pos| cached.block_state(pos),
             |pos| {
-                let s = server.level(blk_level).world.block_state(pos);
+                let s = cached.block_state(pos);
                 if s.physics().has_fluid { 100.0 } else { 0.0 }
             },
             |pos| explosion_in_world_bounds(pos, min_y, max_y),
             // Paper `ServerExplosion` #9 (`Block` #0):
             // `block.isDestroyable()` joins the gather predicate, so an
             // indestructible block never reaches the block list plugins see.
-            |state| beichen_state::level::is_destroyable(server.level_knobs(blk_level), state.block()),
+            |state| beichen_state::level::is_destroyable(knobs, state.block()),
             &mut rays,
         )
     };
@@ -480,9 +488,7 @@ pub fn explode_at_owned_fx(
     // excludeSourceFromDamage)` clears it and we have no such caller).
     let lk = server.level_knobs(level);
     let paper_filters = lk.base != beichen_paper::KnobBase::Vanilla;
-    // Paper `ServerExplosion` #8 (`environment.optimize-explosions`):
-    // one memo table per explosion, shared by both damage passes.
-    let optimize = paper_filters && lk.paper_world.optimize_explosions;
+    // Deterministic per-explosion exposure memo table shared by both damage passes.
     let mut density_cache = beichen_combat::explosion::DensityCache::new();
     let player_ids: Vec<i32> = server.players().players.keys().copied().collect();
     // `ServerExplosion.hurtEntities` collects the blast's entity list ONCE, before it damages anything
@@ -564,26 +570,23 @@ pub fn explode_at_owned_fx(
         // `getSeenPercent` — `clip` returns `true` when the ray is
         // UNOBSTRUCTED (vanilla `HitResult.MISS`), so `.is_none()`.
         let aabb = beichen_combat::health::player_hitbox(ppos);
-        let world = &server.level(level).world;
+        let cached = beichen_world::state::CachedWorld4x4::new(&server.level(level).world);
         let mut clip = |from: Vec3, to: Vec3| {
             mc_physics::clip_blocks(
                 from,
                 to,
-                &PhysicsWorld { world },
+                &cached,
                 mc_physics::clip::ShapeMode::Collider,
                 mc_physics::clip::FluidMode::None,
             )
             .is_none()
         };
-        let exposure = if optimize {
-            density_cache.get_seen_percent(center, &aabb, &mut clip)
-        } else {
-            explosion::get_seen_percent(center, &aabb, &mut clip)
-        };
+        let exposure = density_cache.get_seen_percent(center, &aabb, &mut clip);
         // `getAttributeValue(EXPLOSION_KNOCKBACK_RESISTANCE)` (`ServerExplosion`):
         // blast protection (`EnchantmentHelper`'s `minecraft:attributes`) lowers the push.
         let kb_resist = server.players().players.get(&pid).map_or(0.0, |p| {
-            p.attributes.value_now("explosion_knockback_resistance")
+            p.attributes
+                .value_of_now(&mc_rules::attributes::EXPLOSION_KNOCKBACK_RESISTANCE)
         });
         let Some(hit) = explosion::hurt_entity(
             center,
@@ -737,10 +740,16 @@ pub fn explode_at_owned_fx(
         explosion::shuffle(&mut blocks, &mut shuffle_random);
         server.put_level_random(level, shuffle_random);
         let indirect = explosion_indirect_source(server, source, owner);
-        let mut stacks: Vec<ExplosionStack> = Vec::new();
-        for pos in &blocks {
-            explosion_block_hit(server, level, *pos, decay, radius, damage_type_name, source, indirect, &mut stacks);
-        }
+        let stacks = explosion_destroy_blocks(
+            server,
+            level,
+            &blocks,
+            decay,
+            radius,
+            damage_type_name,
+            source,
+            indirect,
+        );
         // `ServerExplosion.interactWithBlocks` pops the merged stacks after every block is hit (ServerExplosion).
         for c in stacks {
             spawn_item_at(server, level, block_center(c.pos), c.stack);
@@ -835,6 +844,57 @@ pub(super) fn explosion_indirect_source(server: &beichen_state::ServerState, sou
 /// (`setBlockAndUpdate(pos, AIR)`, no break event), then `wasExploded`. Under `DESTROY_WITH_DECAY` the
 /// drops carry the explosion radius. TNT's `dropFromExplosion` is false (`TntBlock`), so it drops nothing
 /// and its `wasExploded` (`TntBlock`) primes a short-fuse `PrimedTnt`: the chain reaction.
+/// Destroy every block in `blocks` for an explosion, hoisting invariant loot/enchant
+/// tables, source entity info, weather, and an indexed drop-merge table once per blast.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn explosion_destroy_blocks(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    blocks: &[BlockPos],
+    decay: bool,
+    radius: f32,
+    damage_type_name: &str,
+    source: Option<i32>,
+    indirect: Option<i32>,
+) -> Vec<ExplosionStack> {
+    let by_player = indirect.is_some_and(|eid| server.players().players.contains_key(&eid));
+    let this_entity = explosion_source_info(server, source);
+    let tables = std::sync::Arc::clone(&server.core().loot_tables);
+    let enchantments = std::sync::Arc::clone(&server.core().enchantments);
+    let modifiers = server.core().item_modifiers.clone();
+    let predicates = server.core().predicates.clone();
+    let raining = server.core().weather_rain;
+    let thundering = server.core().weather_thunder;
+    let day_time = server.level(level).world.level_dat.time_of_day;
+    let mut stacks: Vec<ExplosionStack> = Vec::new();
+    let mut stacks_by_item: rustc_hash::FxHashMap<mc_data::item::Item, Vec<usize>> =
+        rustc_hash::FxHashMap::default();
+    for &pos in blocks {
+        explosion_block_hit(
+            server,
+            level,
+            pos,
+            decay,
+            radius,
+            damage_type_name,
+            source,
+            indirect,
+            by_player,
+            this_entity.as_ref(),
+            &tables,
+            &enchantments,
+            &modifiers,
+            &predicates,
+            raining,
+            thundering,
+            day_time,
+            &mut stacks,
+            &mut stacks_by_item,
+        );
+    }
+    stacks
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn explosion_block_hit(
     server: &mut beichen_state::ServerState,
@@ -845,7 +905,17 @@ pub(super) fn explosion_block_hit(
     damage_type_name: &str,
     source: Option<i32>,
     indirect: Option<i32>,
+    by_player: bool,
+    this_entity: Option<&mc_loot::EntityInfo<'static>>,
+    tables: &mc_loot::LootTables,
+    enchantments: &mc_rules::enchant::Enchantments,
+    modifiers: &dyn mc_loot::ItemModifierLookup,
+    predicates: &dyn mc_loot::PredicateLookup,
+    raining: bool,
+    thundering: bool,
+    day_time: i64,
     stacks: &mut Vec<ExplosionStack>,
+    stacks_by_item: &mut rustc_hash::FxHashMap<mc_data::item::Item, Vec<usize>>,
 ) {
     let state = server.level(level).world.block_state(pos);
     // `destroy_block_announced` refuses an indestructible block (Paper's knob); it must not drop loot from a block that
@@ -853,23 +923,33 @@ pub(super) fn explosion_block_hit(
     if state.is_air() || !beichen_state::level::is_destroyable(server.level_knobs(level), state.block()) {
         return;
     }
-    if state.block().name() == "minecraft:creaking_heart" {
+    let block_name = state.block().name();
+    if block_name == "minecraft:creaking_heart" {
         let mut damage = beichen_combat::health::mk_simple_source(damage_type_name);
         damage.direct_eid = source;
-        damage.causing_is_player = indirect.is_some_and(|eid| server.players().players.contains_key(&eid));
+        damage.causing_is_player = by_player;
         damage.is_direct = Some(source == indirect);
         server.creaking_heart_on_damaged_removal( level, pos, state, &damage, indirect);
     }
     // `block.dropFromExplosion(explosion)` (`BlockBehaviour`): TNT is the only override that returns false.
-    let drops_from_explosion = state.block().name() != "minecraft:tnt";
+    let drops_from_explosion = block_name != "minecraft:tnt";
     if drops_from_explosion {
         // The block-entity component source (`BlockEntity blockEntity`) for `copy_components` (`container`,
         // `banner_patterns`, `custom_name`, `pot_decorations`) and the sherds of a cracked pot (`minecraft:sherds`,
         // `DecoratedPotBlock`). Read before the removal drops the entry.
-        let comps = beichen_world::update::block_entity_components(&server.level(level).world, pos, state);
+        let has_be = state.block().block_entity_type().is_some();
+        let is_pot = has_be && beichen_world::decorated_pot::is_decorated_pot(block_name);
+        let comps = if has_be {
+            beichen_world::update::block_entity_components(&server.level(level).world, pos, state)
+        } else {
+            Vec::new()
+        };
         let getter = |name: &str| comps.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-        let is_pot = beichen_world::decorated_pot::is_decorated_pot(state.block().name());
-        let sherds = beichen_world::update::sherd_stacks(&server.level(level).world, pos, state);
+        let sherds = if is_pot {
+            beichen_world::update::sherd_stacks(&server.level(level).world, pos, state)
+        } else {
+            Vec::new()
+        };
         let dynamic = |name: &str, out: &mut Vec<mc_protocol::item::ItemStack>| {
             if name == "minecraft:sherds" {
                 out.extend(sherds.iter().cloned());
@@ -883,28 +963,19 @@ pub(super) fn explosion_block_hit(
         // `explosion.getIndirectSourceEntity() instanceof Player`. Every hit block runs it, and only the XP
         // arm reads the flag (`DropExperienceBlock`), so a creeper/TNT/bed blast still leaves an infested
         // block's silverfish behind (`InfestedBlock`).
-        let by_player = indirect.is_some_and(|eid| server.players().players.contains_key(&eid));
         server.level_ctx(level).spawn_after_break(pos, state, None, None, by_player);
-        let this_entity = explosion_source_info(server, source);
-        let tables = server.core().loot_tables.clone();
-        let enchantments = server.core().enchantments.clone();
-        let modifiers = server.core().item_modifiers.clone();
-        let predicates = server.core().predicates.clone();
-        let raining = server.core().weather_rain;
-        let thundering = server.core().weather_thunder;
-        let day_time = server.level(level).world.level_dat.time_of_day;
         let sequence = tables.block_random_sequence(state);
         let mut stream = server.take_loot_stream(level, sequence.as_deref());
         let drops = tables.block_drops_full(
             state,
             None,
             if decay { Some(radius) } else { None },
-            this_entity.as_ref(),
+            this_entity,
             components,
             dynamic_drop,
-            Some(&enchantments),
-            Some(&modifiers),
-            Some(&predicates),
+            Some(enchantments),
+            Some(modifiers),
+            Some(predicates),
             Some(raining),
             Some(thundering),
             Some(day_time),
@@ -914,7 +985,7 @@ pub(super) fn explosion_block_hit(
         );
         server.put_loot_stream(level, stream);
         for d in drops {
-            add_or_append_explosion_stack(stacks, d, pos);
+            add_or_append_explosion_stack(stacks, stacks_by_item, d, pos);
         }
     }
     // `level.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState())`, then `block.wasExploded`.

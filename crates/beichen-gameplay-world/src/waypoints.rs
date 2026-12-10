@@ -923,18 +923,32 @@ fn crouch_modifier() -> attributes::AttributeModifier {
 /// - a team join or leave re-makes the player's connections as transmitter
 ///   (`ServerScoreboard.updatePlayerWaypoint`, `ServerScoreboard`).
 pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
+    const TRANSMIT_BIT: u64 = 1u64 << attributes::WAYPOINT_TRANSMIT_RANGE.index;
     let (receive, transmit, remake) = {
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
-        let inst = p.attributes.ensure(&attributes::WAYPOINT_TRANSMIT_RANGE);
+        if !p.attributes.is_all_materialized(TRANSMIT_BIT) {
+            p.attributes.materialize_of(&attributes::WAYPOINT_TRANSMIT_RANGE);
+        }
+        let has_crouch = p
+            .attributes
+            .get_of(&attributes::WAYPOINT_TRANSMIT_RANGE)
+            .and_then(|inst| inst.get_modifier(CROUCH_MODIFIER))
+            .is_some_and(|m| m.amount == -1.0 && m.operation == attributes::ModifierOp::AddMultipliedTotal);
         if p.input_shift {
-            let already = inst
-                .get_modifier(CROUCH_MODIFIER)
-                .is_some_and(|m| m.amount == -1.0 && m.operation == attributes::ModifierOp::AddMultipliedTotal);
-            if !already {
-                inst.add_or_update_transient_modifier(crouch_modifier());
+            if !has_crouch {
+                p.attributes
+                    .ensure(&attributes::WAYPOINT_TRANSMIT_RANGE)
+                    .add_or_update_transient_modifier(crouch_modifier());
             }
-        } else {
-            inst.remove_modifier(CROUCH_MODIFIER);
+        } else if p
+            .attributes
+            .get_of(&attributes::WAYPOINT_TRANSMIT_RANGE)
+            .and_then(|inst| inst.get_modifier(CROUCH_MODIFIER))
+            .is_some()
+        {
+            p.attributes
+                .ensure(&attributes::WAYPOINT_TRANSMIT_RANGE)
+                .remove_modifier(CROUCH_MODIFIER);
         }
         let dirty = p.attributes.take_pending_update();
         (

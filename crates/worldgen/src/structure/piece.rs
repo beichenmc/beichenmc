@@ -262,7 +262,7 @@ pub fn rotate_state(state: BlockState, rotation: Rotation) -> BlockState {
         return state;
     }
     let mut out = state;
-    for (key, value) in state.properties() {
+    for (key, value) in &state.properties() {
         let new_value: Option<String> = match *key {
             "facing" | "horizontal_facing" | "vertical_direction" => {
                 Direction::from_name(value).map(|d| rotation.rotate_direction(d).name().to_string())
@@ -347,7 +347,7 @@ pub fn mirror_state(state: BlockState, mirror: Mirror) -> BlockState {
         }
     }
     let mut out = state;
-    for (key, value) in state.properties() {
+    for (key, value) in &state.properties() {
         let new_value: Option<String> = match *key {
             "facing" | "horizontal_facing" | "vertical_direction" => {
                 Direction::from_name(value).map(|d| mirror.mirror_direction(d).name().to_string())
@@ -1670,7 +1670,7 @@ mod rotation_table_tests {
     /// Every property outside `changed` must be identical after the transform.
     fn assert_others_unchanged(before: BlockState, after: BlockState, changed: &[&str]) {
         assert_eq!(after.block(), before.block(), "{}", describe(before));
-        for (key, value) in before.properties() {
+        for (key, value) in &before.properties() {
             if changed.contains(key) {
                 continue;
             }

@@ -33,7 +33,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -160,25 +162,99 @@ pub const CATEGORY_SEP: char = ':';
 /// never reads it back — it only keeps the file shaped like vanilla's.
 pub const DATA_VERSION: i32 = 776;
 
+/// Known custom stat ids stored inline in [`ServerStatsCounter`] for zero-alloc
+/// per-tick increments (`TIME_SINCE_DEATH`, `TIME_SINCE_REST`, etc.).
+const STATIC_CUSTOM_STATS: [&str; 9] = [
+    TIME_SINCE_DEATH,
+    TIME_SINCE_REST,
+    TALKED_TO_VILLAGER,
+    TRADED_WITH_VILLAGER,
+    SLEEP_IN_BED,
+    SLEEP_IN_STRAW_BED,
+    RAID_TRIGGER,
+    RAID_WIN,
+    TARGET_HIT,
+];
+
+#[inline]
+fn static_custom_index(stat: &str) -> Option<usize> {
+    match stat {
+        TIME_SINCE_DEATH => Some(0),
+        TIME_SINCE_REST => Some(1),
+        TALKED_TO_VILLAGER => Some(2),
+        TRADED_WITH_VILLAGER => Some(3),
+        SLEEP_IN_BED => Some(4),
+        SLEEP_IN_STRAW_BED => Some(5),
+        RAID_TRIGGER => Some(6),
+        RAID_WIN => Some(7),
+        TARGET_HIT => Some(8),
+        _ => None,
+    }
+}
+
+#[inline]
+fn category_by_id(id: u8) -> Option<StatCategory> {
+    StatCategory::ALL.get(id as usize).copied()
+}
+
+/// Resolve a `(category, entry)` pair to a compact `(cat_id: u8, entry_id: u16)` key
+/// using `mc_data`'s static registry when runtime data is available. Unknown/non-registry
+/// entries return `None` and fall back to the cold string `overflow` map.
+#[inline]
+fn try_index_stat(category: StatCategory, entry: &str) -> Option<(u8, u16)> {
+    static HAS_MC_DATA: OnceLock<bool> = OnceLock::new();
+    let ready = *HAS_MC_DATA.get_or_init(|| {
+        mc_data::is_initialized() || mc_data::resolve_data_dir().is_ok()
+    });
+    if !ready {
+        return None;
+    }
+    let id = mc_data::registry::protocol_id(category.registry, entry)?;
+    let entry_id = u16::try_from(id).ok()?;
+    Some((category.protocol_id as u8, entry_id))
+}
+
+#[inline]
+fn resolve_indexed_name(cat_id: u8, entry_id: u16) -> Option<(StatCategory, &'static str)> {
+    let cat = category_by_id(cat_id)?;
+    let name = mc_data::registry::entry_name(cat.registry, i32::from(entry_id))?;
+    Some((cat, name))
+}
+
 /// One vanilla `ServerStatsCounter`: nine typed counter maps plus the dirty set
 /// `sendStats` drains.
 ///
-/// Equality is the counter maps alone: `dirty` is the `setValue` bookkeeping
-/// `ServerStatsCounter.sendStats` consumes and never survives a
-/// round trip.
+/// Stored compactly with inline fixed slots for hot static custom stats (zero
+/// `String` allocations per tick in [`Self::tick`]), a compact `(u8, u16)`
+/// `FxHashMap` for standard registry entries, and a cold string overflow map
+/// for non-registry / custom entries.
+///
+/// Equality is the counter values alone: `dirty` is the `setValue` bookkeeping
+/// `ServerStatsCounter.sendStats` consumes and never survives a round trip.
 #[derive(Clone, Debug, Default)]
 pub struct ServerStatsCounter {
-    /// `minecraft:custom` — bare stat id (`minecraft:time_since_rest`) → count.
-    custom: BTreeMap<String, i32>,
-    /// Every non-custom category, by `StatCategory::name` → entry id → count.
-    typed: BTreeMap<&'static str, BTreeMap<String, i32>>,
-    /// Dirty markers: a bare custom stat id, or `"<category>:<entry>"`.
-    dirty: BTreeSet<String>,
+    /// Inline counts for [`STATIC_CUSTOM_STATS`] (`0` when unset).
+    static_custom: [i32; STATIC_CUSTOM_STATS.len()],
+    /// Bitmask of which [`STATIC_CUSTOM_STATS`] entries have been set/loaded.
+    static_custom_set: u16,
+    /// Bitmask of which [`STATIC_CUSTOM_STATS`] entries are dirty.
+    static_custom_dirty: u16,
+    /// Compact registry-indexed counters: `(category.protocol_id, registry_entry_id) -> count`.
+    indexed: FxHashMap<(u8, u16), i32>,
+    /// Dirty keys in `indexed`.
+    indexed_dirty: FxHashSet<(u8, u16)>,
+    /// Cold fallback for non-registry / custom string keys: `(category.protocol_id, entry) -> count`.
+    overflow: BTreeMap<(u8, String), i32>,
+    /// Dirty keys in `overflow`.
+    overflow_dirty: BTreeSet<(u8, String)>,
 }
 
 impl PartialEq for ServerStatsCounter {
     fn eq(&self, other: &Self) -> bool {
-        self.custom == other.custom && self.typed == other.typed
+        self.static_custom_set == other.static_custom_set
+            && self.static_custom == other.static_custom
+            && self.indexed == other.indexed
+            && self.overflow == other.overflow
     }
 }
 
@@ -188,16 +264,33 @@ impl ServerStatsCounter {
     /// `StatsCounter.getValue(Stat<?>)` for a `minecraft:custom` stat — 0 for a
     /// counter never awarded.
     pub fn get(&self, stat: &str) -> i32 {
-        self.custom.get(stat).copied().unwrap_or(0)
+        if let Some(idx) = static_custom_index(stat) {
+            return self.static_custom[idx];
+        }
+        if let Some(key) = try_index_stat(StatCategory::CUSTOM, stat) {
+            return self.indexed.get(&key).copied().unwrap_or(0);
+        }
+        self.overflow
+            .iter()
+            .find(|((c, k), _)| *c == StatCategory::CUSTOM.protocol_id as u8 && k == stat)
+            .map(|(_, &v)| v)
+            .unwrap_or(0)
     }
 
     /// `StatsCounter.getValue(Stat<?>)` for any other category — 0 when the
     /// entry was never awarded.
     pub fn get_stat(&self, category: StatCategory, entry: &str) -> i32 {
-        self.typed
-            .get(category.name)
-            .and_then(|m| m.get(entry))
-            .copied()
+        if category == StatCategory::CUSTOM {
+            return self.get(entry);
+        }
+        if let Some(key) = try_index_stat(category, entry) {
+            return self.indexed.get(&key).copied().unwrap_or(0);
+        }
+        let cat_id = category.protocol_id as u8;
+        self.overflow
+            .iter()
+            .find(|((c, k), _)| *c == cat_id && k == entry)
+            .map(|(_, &v)| v)
             .unwrap_or(0)
     }
 
@@ -206,13 +299,40 @@ impl ServerStatsCounter {
         self.get_stat(StatCategory::USED, item)
     }
 
+    #[inline]
+    fn award_static_custom(&mut self, idx: usize, amount: i32) {
+        let bit = 1u16 << idx;
+        self.static_custom[idx] = self.static_custom[idx].saturating_add(amount);
+        self.static_custom_set |= bit;
+        self.static_custom_dirty |= bit;
+    }
+
+    #[inline]
+    fn reset_static_custom(&mut self, idx: usize) {
+        let bit = 1u16 << idx;
+        self.static_custom[idx] = 0;
+        self.static_custom_set |= bit;
+        self.static_custom_dirty |= bit;
+    }
+
     /// `StatsCounter.award(stat, amount)` — `increment` clamps at
     /// `Integer.MAX_VALUE` (`StatsCounter`) and every write goes
     /// through `setValue`, which marks the stat dirty.
     pub fn award(&mut self, stat: &str, amount: i32) {
-        let e = self.custom.entry(stat.to_string()).or_insert(0);
+        if let Some(idx) = static_custom_index(stat) {
+            self.award_static_custom(idx, amount);
+            return;
+        }
+        if let Some(key) = try_index_stat(StatCategory::CUSTOM, stat) {
+            let e = self.indexed.entry(key).or_insert(0);
+            *e = e.saturating_add(amount);
+            self.indexed_dirty.insert(key);
+            return;
+        }
+        let key = (StatCategory::CUSTOM.protocol_id as u8, stat.to_string());
+        let e = self.overflow.entry(key.clone()).or_insert(0);
         *e = e.saturating_add(amount);
-        self.dirty.insert(stat.to_string());
+        self.overflow_dirty.insert(key);
     }
 
     /// `Player.awardStat(StatType.get(value), amount)` for a registry-typed
@@ -222,14 +342,16 @@ impl ServerStatsCounter {
             self.award(entry, amount);
             return;
         }
-        let e = self
-            .typed
-            .entry(category.name)
-            .or_default()
-            .entry(entry.to_string())
-            .or_insert(0);
+        if let Some(key) = try_index_stat(category, entry) {
+            let e = self.indexed.entry(key).or_insert(0);
+            *e = e.saturating_add(amount);
+            self.indexed_dirty.insert(key);
+            return;
+        }
+        let key = (category.protocol_id as u8, entry.to_string());
+        let e = self.overflow.entry(key.clone()).or_insert(0);
         *e = e.saturating_add(amount);
-        self.dirty.insert(format!("{}{CATEGORY_SEP}{entry}", category.name));
+        self.overflow_dirty.insert(key);
     }
 
     /// `Player.awardStat(Stats.ITEM_USED.get(item))` by one
@@ -240,8 +362,18 @@ impl ServerStatsCounter {
 
     /// `Player.resetStat(Stats.CUSTOM.get(stat))`.
     pub fn reset(&mut self, stat: &str) {
-        self.custom.insert(stat.to_string(), 0);
-        self.dirty.insert(stat.to_string());
+        if let Some(idx) = static_custom_index(stat) {
+            self.reset_static_custom(idx);
+            return;
+        }
+        if let Some(key) = try_index_stat(StatCategory::CUSTOM, stat) {
+            self.indexed.insert(key, 0);
+            self.indexed_dirty.insert(key);
+            return;
+        }
+        let key = (StatCategory::CUSTOM.protocol_id as u8, stat.to_string());
+        self.overflow.insert(key.clone(), 0);
+        self.overflow_dirty.insert(key);
     }
 
     /// `ServerStatsCounter.markAllDirty` — `PlayerList.placeNewPlayer`
@@ -251,60 +383,72 @@ impl ServerStatsCounter {
     /// reply rather than sent as 0 (`StatsCounter.getValue` returns the
     /// `defaultReturnValue()` without storing an entry, `StatsCounter`).
     pub fn mark_all_dirty(&mut self) {
-        self.dirty.extend(self.custom.keys().cloned());
-        let keys: Vec<String> = self
-            .typed
-            .iter()
-            .flat_map(|(cat, m)| m.keys().map(move |k| format!("{cat}{CATEGORY_SEP}{k}")))
-            .collect();
-        self.dirty.extend(keys);
+        self.static_custom_dirty |= self.static_custom_set;
+        self.indexed_dirty.extend(self.indexed.keys().copied());
+        self.overflow_dirty.extend(self.overflow.keys().cloned());
     }
 
     /// `ServerStatsCounter.getDirty`: hand out the dirty ids and
     /// clear the set.
     pub fn take_dirty(&mut self) -> Vec<(String, i32)> {
-        let keys: Vec<String> = std::mem::take(&mut self.dirty).into_iter().collect();
-        keys.into_iter()
-            .map(|k| {
-                let v = self.value_of_dirty(&k);
-                (k, v)
-            })
-            .collect()
-    }
-
-    /// The counter behind a dirty id (`"<category>:<entry>"`, or a bare custom id).
-    fn value_of_dirty(&self, key: &str) -> i32 {
-        if let Some((cat, entry)) = key.split_once(CATEGORY_SEP) {
-            if let Some(c) = StatCategory::by_name(cat) {
-                if c != StatCategory::CUSTOM {
-                    return self.get_stat(c, entry);
-                }
+        let mut out = Vec::new();
+        let mut mask = self.static_custom_dirty;
+        self.static_custom_dirty = 0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            out.push((STATIC_CUSTOM_STATS[idx].to_string(), self.static_custom[idx]));
+        }
+        for key @ (cat_id, entry_id) in self.indexed_dirty.drain() {
+            let val = self.indexed.get(&key).copied().unwrap_or(0);
+            if let Some((cat, name)) = resolve_indexed_name(cat_id, entry_id) {
+                let wire_key = if cat == StatCategory::CUSTOM {
+                    name.to_string()
+                } else {
+                    format!("{}{CATEGORY_SEP}{name}", cat.name)
+                };
+                out.push((wire_key, val));
             }
         }
-        self.get(key)
+        for key in std::mem::take(&mut self.overflow_dirty) {
+            let val = self.overflow.get(&key).copied().unwrap_or(0);
+            let (cat_id, entry) = key;
+            let wire_key = match category_by_id(cat_id) {
+                Some(cat) if cat != StatCategory::CUSTOM => {
+                    format!("{}{CATEGORY_SEP}{entry}", cat.name)
+                }
+                _ => entry,
+            };
+            out.push((wire_key, val));
+        }
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// `ServerPlayer.tick` (`ServerPlayer`): `TIME_SINCE_DEATH` while
-    /// alive, `TIME_SINCE_REST` only while awake.
+    /// alive, `TIME_SINCE_REST` only while awake. Zero heap allocations.
+    #[inline]
     pub fn tick(&mut self, alive: bool, sleeping: bool) {
         if alive {
-            self.award(TIME_SINCE_DEATH, 1);
+            self.award_static_custom(0, 1);
         }
         if !sleeping {
-            self.award(TIME_SINCE_REST, 1);
+            self.award_static_custom(1, 1);
         }
     }
 
     /// `ServerPlayer.die` (`ServerPlayer`) and
     /// `Player.die`'s respawn bookkeeping (`Player`).
+    #[inline]
     pub fn reset_on_death(&mut self) {
-        self.reset(TIME_SINCE_DEATH);
-        self.reset(TIME_SINCE_REST);
+        self.reset_static_custom(0);
+        self.reset_static_custom(1);
     }
 
     /// `ServerPlayer.startSleeping` (`ServerPlayer`).
+    #[inline]
     pub fn reset_on_sleep(&mut self) {
-        self.reset(TIME_SINCE_REST);
+        self.reset_static_custom(1);
     }
 
     /// `<world>/players/stats/<uuid>.json` (`ServerStatsCounter::parse`/`save`; the
@@ -345,13 +489,16 @@ impl ServerStatsCounter {
             for (entry, n) in entries {
                 let Some(n) = n.as_i64() else { continue };
                 let n = n.clamp(0, i32::MAX as i64) as i32;
-                if category == StatCategory::CUSTOM {
-                    out.custom.insert(entry.clone(), n);
+                if category == StatCategory::CUSTOM
+                    && let Some(idx) = static_custom_index(entry)
+                {
+                    out.static_custom[idx] = n;
+                    out.static_custom_set |= 1u16 << idx;
+                } else if let Some(key) = try_index_stat(category, entry) {
+                    out.indexed.insert(key, n);
                 } else {
-                    out.typed
-                        .entry(category.name)
-                        .or_default()
-                        .insert(entry.clone(), n);
+                    out.overflow
+                        .insert((category.protocol_id as u8, entry.clone()), n);
                 }
             }
         }
@@ -363,27 +510,41 @@ impl ServerStatsCounter {
     /// *set* counters, so a counter that was never set is absent
     /// (`StatsCounter`).
     pub fn to_json(&self) -> String {
-        let mut stats = Map::new();
-        if !self.custom.is_empty() {
-            let mut customs = Map::new();
-            for (k, v) in &self.custom {
-                customs.insert(k.clone(), Value::from(*v));
+        let mut by_cat: [Map<String, Value>; 9] = std::array::from_fn(|_| Map::new());
+        let mut set_mask = self.static_custom_set;
+        while set_mask != 0 {
+            let idx = set_mask.trailing_zeros() as usize;
+            set_mask &= set_mask - 1;
+            by_cat[StatCategory::CUSTOM.protocol_id as usize].insert(
+                STATIC_CUSTOM_STATS[idx].to_string(),
+                Value::from(self.static_custom[idx]),
+            );
+        }
+        for (&(cat_id, entry_id), &val) in &self.indexed {
+            if let Some((cat, name)) = resolve_indexed_name(cat_id, entry_id) {
+                by_cat[cat.protocol_id as usize].insert(name.to_string(), Value::from(val));
             }
+        }
+        for ((cat_id, entry), &val) in &self.overflow {
+            if let Some(slot) = by_cat.get_mut(*cat_id as usize) {
+                slot.insert(entry.clone(), Value::from(val));
+            }
+        }
+        let mut stats = Map::new();
+        // Keep CUSTOM first when present, followed by the remaining categories in declaration order.
+        let custom_idx = StatCategory::CUSTOM.protocol_id as usize;
+        if !by_cat[custom_idx].is_empty() {
+            let customs = std::mem::take(&mut by_cat[custom_idx]);
             stats.insert(StatCategory::CUSTOM.key(), Value::Object(customs));
         }
         for category in StatCategory::ALL {
             if category == StatCategory::CUSTOM {
                 continue;
             }
-            let Some(m) = self.typed.get(category.name) else { continue };
-            if m.is_empty() {
-                continue;
+            let entries = std::mem::take(&mut by_cat[category.protocol_id as usize]);
+            if !entries.is_empty() {
+                stats.insert(category.key(), Value::Object(entries));
             }
-            let mut entries = Map::new();
-            for (k, v) in m {
-                entries.insert(k.clone(), Value::from(*v));
-            }
-            stats.insert(category.key(), Value::Object(entries));
         }
         let mut root = Map::new();
         root.insert("stats".to_string(), Value::Object(stats));
@@ -531,5 +692,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ServerStatsCounter::read(&dir, &uuid), ServerStatsCounter::default());
         assert_eq!(ServerStatsCounter::from_json("not json"), ServerStatsCounter::default());
+    }
+
+    #[test]
+    fn tick_uses_inline_static_custom_without_map_allocations() {
+        let mut s = ServerStatsCounter::default();
+        for _ in 0..100 {
+            s.tick(true, false);
+        }
+        assert!(s.indexed.is_empty());
+        assert!(s.overflow.is_empty());
+        assert!(s.indexed_dirty.is_empty());
+        assert!(s.overflow_dirty.is_empty());
+        assert_eq!(s.get(TIME_SINCE_DEATH), 100);
+        assert_eq!(s.get(TIME_SINCE_REST), 100);
+        let dirty = s.take_dirty();
+        assert_eq!(
+            dirty,
+            vec![
+                (TIME_SINCE_DEATH.to_string(), 100),
+                (TIME_SINCE_REST.to_string(), 100),
+            ]
+        );
+        assert!(s.take_dirty().is_empty());
     }
 }

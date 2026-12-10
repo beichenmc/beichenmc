@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::layout;
 use crate::model::{Advancement, ParseError};
-use crate::triggers::{Conditions, TriggerInstance};
+use crate::triggers::{Conditions, TriggerInstance, TriggerKind};
 
 /// One advancement in the tree (`AdvancementNode` + its `AdvancementHolder`).
 #[derive(Debug)]
@@ -38,6 +38,15 @@ pub struct AdvancementTree {
     index: Arc<HashMap<String, usize>>,
     roots: Vec<usize>,
     recipe_listeners: HashMap<String, Vec<(usize, usize)>>,
+    /// Immutable per-trigger-kind listener tables shared across all players, in
+    /// ascending `(node_idx, criterion_ord)` order.
+    default_listeners: [Box<[(u32, u32)]>; TriggerKind::COUNT],
+    /// Count of default open listeners per trigger kind (copied into fresh `PlayerAdvancements`).
+    default_listener_counts: [u32; TriggerKind::COUNT],
+    /// Starting bit offset of each node's criteria inside `PlayerAdvancements::done_criteria`.
+    criteria_offsets: Box<[u32]>,
+    /// Total criteria across all nodes in the tree.
+    total_criteria: usize,
 }
 
 static VANILLA: LazyLock<Result<AdvancementTree, ParseError>> = LazyLock::new(|| {
@@ -46,14 +55,19 @@ static VANILLA: LazyLock<Result<AdvancementTree, ParseError>> = LazyLock::new(||
 });
 
 /// Every vanilla advancement, parsed (`ServerAdvancementManager.apply` input).
+///
+/// Streams raw JSON files from disk and drops each text buffer immediately
+/// after parsing so we never permanently leak raw JSON alongside the parsed
+/// [`AdvancementTree`].
 pub fn vanilla_entries() -> Result<Vec<(String, Advancement)>, ParseError> {
-    crate::ADVANCEMENTS
-        .iter()
+    let raw = crate::read_advancement_files()
+        .map_err(|e| ParseError(format!("failed to load advancements runtime data: {e}")))?;
+    raw.into_iter()
         .map(|(id, json)| {
             let v: serde_json::Value =
-                serde_json::from_str(json).map_err(|e| ParseError(format!("{id}: {e}")))?;
+                serde_json::from_str(&json).map_err(|e| ParseError(format!("{id}: {e}")))?;
             let adv = Advancement::from_json(&v).map_err(|e| ParseError(format!("{id}: {e}")))?;
-            Ok(((*id).to_owned(), adv))
+            Ok((id, adv))
         })
         .collect()
 }
@@ -92,7 +106,7 @@ impl AdvancementTree {
         while !pending.is_empty() {
             let before = pending.len();
             let mut rest = Vec::new();
-            for (id, adv) in pending {
+            for (id, mut adv) in pending {
                 let parent = match adv.parent.as_deref() {
                     None => None,
                     Some(p) => match index.get(p) {
@@ -131,6 +145,11 @@ impl AdvancementTree {
                         continue;
                     }
                 };
+                // Raw JSON condition DOMs are completely compiled into typed `triggers`;
+                // drop them immediately so ~2.5-4 MiB of serde_json::Value heap stays freed.
+                for c in adv.criteria.values_mut() {
+                    c.conditions = None;
+                }
                 let i = nodes.len();
                 index.insert(id.clone(), i);
                 nodes.push(AdvancementNode { id, advancement: adv, parent, children: Vec::new(), triggers });
@@ -166,8 +185,18 @@ impl AdvancementTree {
         // declared recipe ids (`RecipeUnlockedTrigger`).
         // Rows are already in listener order: tree index, then criterion name.
         let mut recipe_listeners: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut default_vecs: [Vec<(u32, u32)>; TriggerKind::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        let mut criteria_offsets = Vec::with_capacity(nodes.len());
+        let mut total_criteria: usize = 0;
+
         for (idx, node) in nodes.iter().enumerate() {
+            criteria_offsets.push(total_criteria as u32);
+            total_criteria += node.triggers.len();
             for (ord, (_, trigger)) in node.triggers.iter().enumerate() {
+                if trigger.kind.is_listened() {
+                    default_vecs[trigger.kind.index()].push((idx as u32, ord as u32));
+                }
                 if let Conditions::RecipeUnlocked { recipes, .. } = &trigger.conditions {
                     let row = (idx, ord);
                     for recipe in recipes {
@@ -182,7 +211,20 @@ impl AdvancementTree {
                 }
             }
         }
-        let mut tree = AdvancementTree { nodes, index: Arc::new(index), roots, recipe_listeners };
+        let default_listener_counts: [u32; TriggerKind::COUNT] =
+            std::array::from_fn(|i| default_vecs[i].len() as u32);
+        let default_listeners: [Box<[(u32, u32)]>; TriggerKind::COUNT] =
+            default_vecs.map(Vec::into_boxed_slice);
+        let mut tree = AdvancementTree {
+            nodes,
+            index: Arc::new(index),
+            roots,
+            recipe_listeners,
+            default_listeners,
+            default_listener_counts,
+            criteria_offsets: criteria_offsets.into_boxed_slice(),
+            total_criteria,
+        };
         tree.layout_roots();
         Ok((tree, warnings))
     }
@@ -231,6 +273,26 @@ impl AdvancementTree {
 
     pub(crate) fn recipe_listeners(&self, recipe: &str) -> &[(usize, usize)] {
         self.recipe_listeners.get(recipe).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn default_listeners(&self, kind: TriggerKind) -> &[(u32, u32)] {
+        &self.default_listeners[kind.index()]
+    }
+
+    #[inline]
+    pub(crate) fn default_listener_counts(&self) -> [u32; TriggerKind::COUNT] {
+        self.default_listener_counts
+    }
+
+    #[inline]
+    pub(crate) fn criterion_bit(&self, idx: usize, ord: usize) -> usize {
+        self.criteria_offsets[idx] as usize + ord
+    }
+
+    #[inline]
+    pub(crate) fn total_criteria(&self) -> usize {
+        self.total_criteria
     }
 
     /// `AdvancementTree.roots()` (id order).

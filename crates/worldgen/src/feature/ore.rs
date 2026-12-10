@@ -73,6 +73,15 @@ pub fn place_ore(ctx: &mut FeaturePlaceContext, config: &OreConfiguration) -> bo
     let z_start = origin.z - ceil_f32(spread_xy) - max_radius;
     let size_xz = 2 * (ceil_f32(spread_xy) + max_radius);
     let size_y = 2 * (2 + max_radius);
+    // O(1) upper-bound reject before the up-to-27×27 probe scan (`EG3`).
+    if let Some(max_of) =
+        ctx.level
+            .max_ocean_floor_wg_in_box(x_start, x_start + size_xz, z_start, z_start + size_xz)
+    {
+        if y_start > max_of {
+            return false;
+        }
+    }
     for x_probe in x_start..=x_start + size_xz {
         for z_probe in z_start..=z_start + size_xz {
             if y_start <= ctx.level.get_height(HeightmapType::OceanFloorWg, x_probe, z_probe) {
@@ -417,8 +426,8 @@ pub(crate) fn do_place_region(
     let discard_chance = config.discard_chance_on_air_exposure;
     // Precompute per-target fast-write eligibility (no block entity, no post-processing, no deep trace).
     let no_trace = !crate::feature::trace::deep();
-    let can_inplace_all = no_trace
-        && discard_chance <= 0.0
+    let can_inplace = no_trace
+        && config.target_states.len() <= 8
         && config.target_states.iter().all(|t| {
             !t.state.physics().has_block_entity
                 && crate::feature::blocks::post_process_pos(t.state, BlockPos::new(0, 0, 0)).is_none()
@@ -430,7 +439,11 @@ pub(crate) fn do_place_region(
         }
         m
     };
-    let can_inplace = can_inplace_all && config.target_states.len() <= 8;
+    let all_deterministic = config.target_states.iter().all(|t| t.target.is_deterministic());
+    let all_reject_air = config
+        .target_states
+        .iter()
+        .all(|t| t.target.is_deterministic_false_for_air());
 
     for i in 0..size {
         let base = (i * 4) as usize;
@@ -460,21 +473,44 @@ pub(crate) fn do_place_region(
             let x_off = (x - x_start) as usize;
             let cx = x >> 4;
             let lx = (x & 15) as usize;
+            let interior_x = lx > 0 && lx < 15;
             for y in y_min..=y_max {
                 let yd = (y as f64 + 0.5 - yy) / r;
                 let xy2 = xd2 + yd * yd;
                 if xy2 >= 1.0 {
                     continue;
                 }
+                // Conservative Z-span tightening (`EG3`): widen by 1.0 block so rounding
+                // can never drop a valid `xy2 + zd*zd < 1.0` voxel, verified by exact inner check.
+                let half_z = (1.0 - xy2).sqrt() * r + 1.0;
+                let z_lo = crate::mth::floor(zz - half_z).max(z_min);
+                let z_hi = crate::mth::floor(zz + half_z).min(z_max);
+                if z_lo > z_hi {
+                    continue;
+                }
                 let xy_off = x_off + ((y - y_start) * size_xz) as usize;
                 let sec_idx = ((y - min_wy) >> 4) as usize;
-                let yx_off = (((y as usize) & 15) << 8) | lx;
-                let mut index = xy_off + (z_min - z_start) as usize * stride_z;
-                let mut z = z_min;
-                if can_inplace {
-                    while z <= z_max {
+                let ly = (y as usize) & 15;
+                let yx_off = (ly << 8) | lx;
+                let interior_xy = interior_x && ly > 0 && ly < 15;
+                let mut index = xy_off + (z_lo - z_start) as usize * stride_z;
+                let mut z = z_lo;
+                // 1-entry `(last_raw, target_idx)` cache valid for fixed `y` when targets are deterministic.
+                let mut cached_raw = u16::MAX;
+                let mut cached_ti = u8::MAX;
+                let mut cached_inplace_ok = false;
+
+                if can_inplace && discard_chance <= 0.0 {
+                    while z <= z_hi {
                         let cz = z >> 4;
-                        let chunk_z_end = (((cz + 1) << 4) - 1).min(z_max);
+                        let chunk_z_end = (((cz + 1) << 4) - 1).min(z_hi);
+                        // Lazy unallocated all-air section skip (`EG3` + `FG8`): zero allocation!
+                        if all_reject_air && region.section_in_region_opt(cx, cz, sec_idx).is_none() {
+                            let skip = (chunk_z_end - z + 1) as usize;
+                            z = chunk_z_end + 1;
+                            index += skip * stride_z;
+                            continue;
+                        }
                         let mut slow_write: Option<(BlockPos, BlockState)> = None;
                         {
                             let sec = region.section_in_region_mut(cx, cz, sec_idx);
@@ -486,22 +522,147 @@ pub(crate) fn do_place_region(
                                     if xy2 + zd * zd < 1.0 {
                                         tested[word] |= bit;
                                         let slot = yx_off | (((z & 15) as usize) << 4);
-                                        let block_state = BlockState(sec[slot]);
-                                        let ore_pos = BlockPos::new(x, y, z);
-                                        for (ti, target_state) in config.target_states.iter().enumerate() {
-                                            if target_state.target.test_at(block_state, ore_pos, random) {
-                                                if HeightmapType::opaque_mask(block_state) == target_masks[ti]
-                                                    && !block_state.physics().has_block_entity
-                                                {
-                                                    sec[slot] = target_state.state.0;
+                                        let raw = sec[slot];
+                                        if all_reject_air && raw == 0 {
+                                            z += 1;
+                                            index += stride_z;
+                                            continue;
+                                        }
+                                        if all_deterministic && raw == cached_raw {
+                                            if cached_ti != u8::MAX {
+                                                let state = config.target_states[cached_ti as usize].state;
+                                                if cached_inplace_ok {
+                                                    sec[slot] = state.0;
                                                     placed += 1;
                                                 } else {
-                                                    slow_write = Some((ore_pos, target_state.state));
+                                                    slow_write = Some((BlockPos::new(x, y, z), state));
+                                                    z += 1;
+                                                    index += stride_z;
+                                                    break;
                                                 }
+                                            }
+                                            z += 1;
+                                            index += stride_z;
+                                            continue;
+                                        }
+                                        let block_state = BlockState(raw);
+                                        let ore_pos = BlockPos::new(x, y, z);
+                                        let mut matched_ti = u8::MAX;
+                                        for (ti, target_state) in config.target_states.iter().enumerate() {
+                                            if target_state.target.test_at(block_state, ore_pos, random) {
+                                                matched_ti = ti as u8;
                                                 break;
                                             }
                                         }
-                                        if slow_write.is_some() {
+                                        let inplace_ok = if matched_ti != u8::MAX {
+                                            HeightmapType::opaque_mask(block_state) == target_masks[matched_ti as usize]
+                                                && !block_state.physics().has_block_entity
+                                        } else {
+                                            false
+                                        };
+                                        if all_deterministic {
+                                            cached_raw = raw;
+                                            cached_ti = matched_ti;
+                                            cached_inplace_ok = inplace_ok;
+                                        }
+                                        if matched_ti != u8::MAX {
+                                            let state = config.target_states[matched_ti as usize].state;
+                                            if inplace_ok {
+                                                sec[slot] = state.0;
+                                                placed += 1;
+                                            } else {
+                                                slow_write = Some((ore_pos, state));
+                                                z += 1;
+                                                index += stride_z;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                z += 1;
+                                index += stride_z;
+                            }
+                        }
+                        if let Some((ore_pos, state)) = slow_write {
+                            region.set_block(ore_pos, state, 2);
+                            placed += 1;
+                        }
+                    }
+                } else if can_inplace {
+                    // `discard_chance > 0.0` in-place fast path (`EG3`): interior voxels check
+                    // the 6 neighbors directly in `sec` and write in-place; boundary voxels
+                    // drop `&mut sec` briefly to query `is_adjacent_to_air_direct`.
+                    while z <= z_hi {
+                        let cz = z >> 4;
+                        let chunk_z_end = (((cz + 1) << 4) - 1).min(z_hi);
+                        if all_reject_air && region.section_in_region_opt(cx, cz, sec_idx).is_none() {
+                            let skip = (chunk_z_end - z + 1) as usize;
+                            z = chunk_z_end + 1;
+                            index += skip * stride_z;
+                            continue;
+                        }
+                        let mut boundary_check: Option<(BlockPos, usize, BlockState, usize, bool)> = None;
+                        let mut slow_write: Option<(BlockPos, BlockState)> = None;
+                        {
+                            let sec = region.section_in_region_mut(cx, cz, sec_idx);
+                            while z <= chunk_z_end {
+                                let word = index >> 6;
+                                let bit = 1u64 << (index & 63);
+                                if (tested[word] & bit) == 0 {
+                                    let zd = (z as f64 + 0.5 - zz) / r;
+                                    if xy2 + zd * zd < 1.0 {
+                                        tested[word] |= bit;
+                                        let lz = (z & 15) as usize;
+                                        let slot = yx_off | (lz << 4);
+                                        let raw = sec[slot];
+                                        if all_reject_air && raw == 0 {
+                                            z += 1;
+                                            index += stride_z;
+                                            continue;
+                                        }
+                                        let block_state = BlockState(raw);
+                                        let ore_pos = BlockPos::new(x, y, z);
+                                        let interior = interior_xy && lz > 0 && lz < 15;
+                                        for (ti, target_state) in config.target_states.iter().enumerate() {
+                                            if target_state.target.test_at(block_state, ore_pos, random) {
+                                                if should_skip_air_check(random, discard_chance) {
+                                                    if HeightmapType::opaque_mask(block_state) == target_masks[ti]
+                                                        && !block_state.physics().has_block_entity
+                                                    {
+                                                        sec[slot] = target_state.state.0;
+                                                        placed += 1;
+                                                    } else {
+                                                        slow_write = Some((ore_pos, target_state.state));
+                                                    }
+                                                    break;
+                                                } else if interior {
+                                                    let adj_air = BlockState(sec[slot - 256]).is_air()
+                                                        || BlockState(sec[slot + 256]).is_air()
+                                                        || BlockState(sec[slot - 16]).is_air()
+                                                        || BlockState(sec[slot + 16]).is_air()
+                                                        || BlockState(sec[slot - 1]).is_air()
+                                                        || BlockState(sec[slot + 1]).is_air();
+                                                    if !adj_air {
+                                                        if HeightmapType::opaque_mask(block_state) == target_masks[ti]
+                                                            && !block_state.physics().has_block_entity
+                                                        {
+                                                            sec[slot] = target_state.state.0;
+                                                            placed += 1;
+                                                        } else {
+                                                            slow_write = Some((ore_pos, target_state.state));
+                                                        }
+                                                        break;
+                                                    }
+                                                } else {
+                                                    let inplace_ok = HeightmapType::opaque_mask(block_state)
+                                                        == target_masks[ti]
+                                                        && !block_state.physics().has_block_entity;
+                                                    boundary_check = Some((ore_pos, ti, block_state, slot, inplace_ok));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if slow_write.is_some() || boundary_check.is_some() {
                                             z += 1;
                                             index += stride_z;
                                             break;
@@ -515,12 +676,41 @@ pub(crate) fn do_place_region(
                         if let Some((ore_pos, state)) = slow_write {
                             region.set_block(ore_pos, state, 2);
                             placed += 1;
+                        } else if let Some((ore_pos, start_ti, block_state, slot, inplace_ok)) = boundary_check {
+                            if !region.is_adjacent_to_air_direct(ore_pos) {
+                                let state = config.target_states[start_ti].state;
+                                if inplace_ok {
+                                    region.section_in_region_mut(cx, cz, sec_idx)[slot] = state.0;
+                                } else {
+                                    region.set_block(ore_pos, state, 2);
+                                }
+                                placed += 1;
+                            } else {
+                                // Match vanilla loop: if discarded on `start_ti`, continue testing
+                                // remaining target entries at the same voxel.
+                                for target_state in &config.target_states[start_ti + 1..] {
+                                    if target_state.target.test_at(block_state, ore_pos, random)
+                                        && (should_skip_air_check(random, discard_chance)
+                                            || !region.is_adjacent_to_air_direct(ore_pos))
+                                    {
+                                        region.set_block(ore_pos, target_state.state, 2);
+                                        placed += 1;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
-                    while z <= z_max {
+                    while z <= z_hi {
                         let cz = z >> 4;
-                        let chunk_z_end = (((cz + 1) << 4) - 1).min(z_max);
+                        let chunk_z_end = (((cz + 1) << 4) - 1).min(z_hi);
+                        if all_reject_air && region.section_in_region_opt(cx, cz, sec_idx).is_none() {
+                            let skip = (chunk_z_end - z + 1) as usize;
+                            z = chunk_z_end + 1;
+                            index += skip * stride_z;
+                            continue;
+                        }
                         let mut pending_write: Option<(BlockPos, BlockState)> = None;
                         {
                             let sec = region.section_in_region(cx, cz, sec_idx);
@@ -532,7 +722,13 @@ pub(crate) fn do_place_region(
                                     if xy2 + zd * zd < 1.0 {
                                         tested[word] |= bit;
                                         let lz = (z & 15) as usize;
-                                        let block_state = BlockState(sec[yx_off | (lz << 4)]);
+                                        let raw = sec[yx_off | (lz << 4)];
+                                        if all_reject_air && raw == 0 {
+                                            z += 1;
+                                            index += stride_z;
+                                            continue;
+                                        }
+                                        let block_state = BlockState(raw);
                                         let ore_pos = BlockPos::new(x, y, z);
                                         for target_state in &config.target_states {
                                             if target_state.target.test_at(block_state, ore_pos, random) {

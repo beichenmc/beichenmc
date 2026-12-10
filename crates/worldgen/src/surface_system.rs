@@ -207,6 +207,27 @@ impl SurfaceSystem {
         let (present_biomes, single_biome) = ctx.enable_uniform_biomes();
         rule.specialize_for_biomes(present_biomes, single_biome);
 
+        // `EG7`: batch-evaluate all 256 (16×16) columns of `surface_noise` via 16-wide
+        // AVX-512 / 8-wide AVX2 `get_xz_batch` instead of 256 scalar `NoiseStack::get` calls.
+        let mut xs_256 = [0.0f64; 256];
+        let mut zs_256 = [0.0f64; 256];
+        let mut surf_noise_256 = [0.0f32; 256];
+        for x in 0..16usize {
+            let bx = (min_block_x + x as i32) as f64;
+            for z in 0..16usize {
+                let idx = (x << 4) | z;
+                xs_256[idx] = bx;
+                zs_256[idx] = (min_block_z + z as i32) as f64;
+            }
+        }
+        self.surface_noise
+            .get_xz_batch(&xs_256, 0.0, &zs_256, &mut surf_noise_256);
+
+        let default_block = self.default_block;
+        let default_is_stone = is_stone(default_block);
+        let clear_unmatched = self.clear_unmatched_to_air;
+        let ow_fast = rule.has_overworld_underground_fast();
+
         for x in 0..16i32 {
             for z in 0..16i32 {
                 let block_x = min_block_x + x;
@@ -218,7 +239,8 @@ impl SurfaceSystem {
                 let starting_height = ctx.chunk.world_surface_wg[col];
                 let biome_y = if use_legacy_random { 0 } else { starting_height };
                 let surface_biome = ctx.biome_at(block_x, biome_y, block_z);
-                if surface_biome == eroded_badlands {
+                let is_eroded_badlands = surface_biome == eroded_badlands;
+                if is_eroded_badlands {
                     ctx.system.eroded_badlands_extension(
                         ctx.chunk,
                         block_x,
@@ -228,34 +250,45 @@ impl SurfaceSystem {
                 }
 
                 let height = ctx.chunk.world_surface_wg[col];
-                ctx.update_xz(block_x, block_z);
+                let depth_noise = surf_noise_256[((x as usize) << 4) | (z as usize)] as f64;
+                let mut depth_rng = self.noise_random.at(block_x, 0, block_z);
+                let surface_depth =
+                    (depth_noise * 2.75 + 3.0 + depth_rng.next_double() * 0.25) as i32;
+                ctx.update_xz_with_depth(block_x, block_z, surface_depth);
                 ctx.reset_ceiling_run(col);
                 let mut stone_above_depth = 0;
                 let mut water_height = i32::MIN;
-                let default_block = self.default_block;
-                let default_is_stone = is_stone(default_block);
-                let clear_unmatched = self.clear_unmatched_to_air;
-                let ow_fast = rule.has_overworld_underground_fast();
                 // Only the initial out-of-bounds air (if firstAvailable is
                 // above the top section) is skipped; both counters start empty.
                 let mut y = height.min(last_y);
                 let mut section_y = (y - end_y) >> 4;
-                while y >= end_y {
+                'col_y: while y >= end_y {
                     let bottom = end_y + (section_y << 4);
                     while y >= bottom {
+                        // Once strictly below `min_surface_level`, `y` decreases monotonically
+                        // to `end_y` and `OverworldUndergroundFast` takes over the entire column tail (`EG6`).
+                        if ow_fast
+                            && default_is_stone
+                            && ctx.cached_min_surface_level().is_some_and(|msl| y < msl)
+                        {
+                            rule.apply_overworld_underground_column_tail(
+                                &mut ctx,
+                                col,
+                                y,
+                                end_y,
+                                default_block,
+                                clear_unmatched,
+                                !is_eroded_badlands,
+                            );
+                            break 'col_y;
+                        }
                         // Don't hold the section borrow across a rule: it
                         // may read the chunk and update this block in place.
                         let old = BlockState(ctx.chunk.section(section_y as usize)[column_index(col, y)]);
                         if default_is_stone && old == default_block {
                             stone_above_depth += 1;
-                            let next = if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
-                                ctx.block_y = y;
-                                rule.try_apply_overworld_underground(&mut ctx)
-                            } else {
-                                ctx.update_y_lazy(stone_above_depth, water_height, y);
-                                rule.try_apply(&mut ctx)
-                            };
-                            if let Some(state) = next {
+                            ctx.update_y_lazy(stone_above_depth, water_height, y);
+                            if let Some(state) = rule.try_apply(&mut ctx) {
                                 if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }
@@ -273,14 +306,8 @@ impl SurfaceSystem {
                             ctx.invalidate_ceiling_run();
                         } else {
                             stone_above_depth += 1;
-                            let next = if ow_fast && ctx.cached_min_surface_level().is_some_and(|msl| y < msl) {
-                                ctx.block_y = y;
-                                rule.try_apply_overworld_underground(&mut ctx)
-                            } else {
-                                ctx.update_y_lazy(stone_above_depth, water_height, y);
-                                rule.try_apply(&mut ctx)
-                            };
-                            if let Some(state) = next {
+                            ctx.update_y_lazy(stone_above_depth, water_height, y);
+                            if let Some(state) = rule.try_apply(&mut ctx) {
                                 if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }

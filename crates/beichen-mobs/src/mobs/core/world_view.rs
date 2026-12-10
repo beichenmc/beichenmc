@@ -174,6 +174,10 @@ pub struct MobAiScratch {
     pub push_nearby: Vec<i32>,
     pub push_candidates: Vec<i32>,
     pub push_pushable: Vec<i32>,
+    /// Villager job sites claimed by `>= 2` live villagers in `snapshot_level`
+    /// at `snapshot_tick`, giving `poi_competitor_scan` an O(1) skip for uncontested sites.
+    pub(crate) contested_job_sites: rustc_hash::FxHashSet<(i32, i32, i32)>,
+    pub(crate) job_site_seen: rustc_hash::FxHashSet<(i32, i32, i32)>,
     /// Stage 3 Pass 3B persistent per-worker scratch pool and batch outputs
     /// (zero per-batch heap allocations, 1,200-tick HWM shrink).
     pub(crate) parallel_scratch: crate::mobs::parallel::MobWorkerScratchPool,
@@ -223,6 +227,8 @@ impl Default for MobAiScratch {
             push_nearby: Vec::new(),
             push_candidates: Vec::new(),
             push_pushable: Vec::new(),
+            contested_job_sites: rustc_hash::FxHashSet::default(),
+            job_site_seen: rustc_hash::FxHashSet::default(),
             parallel_scratch: crate::mobs::parallel::MobWorkerScratchPool::new(0),
             parallel_batches: Vec::new(),
             parallel_outputs: Vec::new(),
@@ -961,12 +967,12 @@ pub fn tame_state_of(mob: &MobData) -> Option<(bool, Option<u128>)> {
 }
 
 pub(crate) fn store_mob_entity_ref(e: &NonPlayerEntity, mob: &MobData) -> EntityRef {
+    static INVISIBILITY_ID: std::sync::LazyLock<u16> =
+        std::sync::LazyLock::new(|| health::effect_id("minecraft:invisibility"));
     let (w, h) = mob.dims();
     let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
-    let invisible = mob
-        .living
-        .effects
-        .contains_key(&health::effect_id("minecraft:invisibility"));
+    let invisible = !mob.living.effects.is_empty()
+        && mob.living.effects.contains_key(&*INVISIBILITY_ID);
     EntityRef {
         id: e.eid,
         pos: feet,
@@ -1291,17 +1297,46 @@ pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: Le
     vehicles.clear();
     let mut pushable_vehicles = std::mem::take(&mut server.mob_ai_mut().pushable_vehicles);
     pushable_vehicles.clear();
+    let mut caravan = std::mem::take(&mut server.mob_ai_mut().llama_caravan);
+    caravan.clear();
+    let mut contested_job_sites = std::mem::take(&mut server.mob_ai_mut().contested_job_sites);
+    contested_job_sites.clear();
+    let mut job_site_seen = std::mem::take(&mut server.mob_ai_mut().job_site_seen);
+    job_site_seen.clear();
     // Item entities' registry id, looked up once per rebuild (not per item).
     let item_type_id = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:item").unwrap_or(0) as u16;
     // `Entity.isInWater` for dolphin-item targeting: the item box against the level's water.
-    let physics_world = beichen_player::entity::store::PhysicsWorld { world: &server.level(level_id).world };
+    let physics_world = beichen_world::state::CachedWorld4x4::new(&server.level(level_id).world);
     for e in server.level(level_id).entities.iter() {
         if e.removed {
             continue;
         }
         ally.record_entity(server, e);
         match &e.data {
-            EntData::Mob(mob) => out.push(store_mob_entity_ref(e, mob)),
+            EntData::Mob(mob) => {
+                out.push(store_mob_entity_ref(e, mob));
+                match &mob.variant {
+                    MobVariant::Llama { .. } | MobVariant::TraderLlama { .. } => {
+                        caravan.insert(
+                            e.eid,
+                            mc_ai::world::LlamaCaravanView {
+                                head: mob.ai.state.llama_caravan_head,
+                                has_tail: mob.ai.state.llama_caravan_tail.is_some(),
+                                leashed: mob.leash.as_ref().is_some_and(|l| l.holder.is_some()),
+                            },
+                        );
+                    }
+                    MobVariant::Villager {
+                        job_site: Some(site),
+                        ..
+                    } if !mob.living.dead => {
+                        if !job_site_seen.insert(*site) {
+                            contested_job_sites.insert(*site);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // Boats (`AbstractBoat`) are not mobs: they ride their own list so the mob queries
             // stay mob-only, and `FollowPlayerRiddenEntityGoal` reads them via `vehicles_in_box`.
             EntData::Boat(_) => {
@@ -1376,29 +1411,10 @@ pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: Le
     }
     server.mob_ai_mut().ally = ally;
     server.mob_ai_mut().snapshot = out;
+    server.mob_ai_mut().contested_job_sites = contested_job_sites;
+    server.mob_ai_mut().job_site_seen = job_site_seen;
     server.mob_ai_mut().vehicles = vehicles;
     server.mob_ai_mut().pushable_vehicles = pushable_vehicles;
-    // Llama caravan views (`Llama.inCaravan` / `hasCaravanTail` / `isLeashed`) for the level's
-    // llamas, read by `LlamaFollowCaravanGoal` on other llamas.
-    let mut caravan = std::mem::take(&mut server.mob_ai_mut().llama_caravan);
-    caravan.clear();
-    for e in server.level(level_id).entities.iter() {
-        if e.removed {
-            continue;
-        }
-        if let EntData::Mob(m) = &e.data
-            && matches!(m.type_name(), "minecraft:llama" | "minecraft:trader_llama")
-        {
-            caravan.insert(
-                e.eid,
-                mc_ai::world::LlamaCaravanView {
-                    head: m.ai.state.llama_caravan_head,
-                    has_tail: m.ai.state.llama_caravan_tail.is_some(),
-                    leashed: m.leash.as_ref().is_some_and(|l| l.holder.is_some()),
-                },
-            );
-        }
-    }
     server.mob_ai_mut().llama_caravan = caravan;
     // The query index mirrors this snapshot (mob half) and the level's live
     // players (player half), so every sensor box query reads one structure.

@@ -79,62 +79,41 @@ pub struct BookMeta {
     pub show_notification: bool,
 }
 
-static META: LazyLock<rustc_hash::FxHashMap<&'static str, BookMeta>> = LazyLock::new(|| {
-    let mut map: rustc_hash::FxHashMap<&'static str, BookMeta> = rustc_hash::FxHashMap::default();
+static META: LazyLock<rustc_hash::FxHashMap<Box<str>, BookMeta>> = LazyLock::new(|| {
+    let mut map: rustc_hash::FxHashMap<Box<str>, BookMeta> = rustc_hash::FxHashMap::default();
     fn field(v: &serde_json::Value, name: &str) -> Option<String> {
         v.get(name).and_then(|s| s.as_str()).map(str::to_owned)
     }
-    for v in RECIPE_JSON.iter() {
-        let Some(id) = v.get("_id").and_then(|s| s.as_str()) else { continue };
-        map.insert(
-            id,
-            BookMeta {
-                category: field(v, "category").unwrap_or_else(|| "misc".to_owned()),
-                group: field(v, "group").unwrap_or_default(),
-                show_notification: v.get("show_notification").and_then(|b| b.as_bool()).unwrap_or(true),
-            },
-        );
+    fn parse_json_array(file: &str) -> Vec<serde_json::Value> {
+        let text = crate::read_menu_asset(file)
+            .unwrap_or_else(|e| panic!("failed to load {file}: {e}"));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"))
     }
-    for v in COOKING_JSON.iter() {
-        let Some(id) = v.get("_id").and_then(|s| s.as_str()) else { continue };
-        map.insert(
-            id,
-            BookMeta {
-                category: field(v, "category").unwrap_or_else(|| "misc".to_owned()),
-                group: field(v, "group").unwrap_or_default(),
-                show_notification: v.get("show_notification").and_then(|b| b.as_bool()).unwrap_or(true),
-            },
-        );
+    // Parse each embedded JSON DOM transiently and drop it immediately after
+    // extracting the compact `BookMeta` records (avoids pinning megabytes of
+    // `serde_json::Value` trees for the server's lifetime).
+    for file in ["recipes.json", "cooking.json"] {
+        let rows = parse_json_array(file);
+        for v in &rows {
+            let Some(id) = v.get("_id").and_then(|s| s.as_str()) else { continue };
+            map.insert(
+                id.into(),
+                BookMeta {
+                    category: field(v, "category").unwrap_or_else(|| "misc".to_owned()),
+                    group: field(v, "group").unwrap_or_default(),
+                    show_notification: v.get("show_notification").and_then(|b| b.as_bool()).unwrap_or(true),
+                },
+            );
+        }
     }
-    for v in STONECUTTING_JSON.iter() {
+    for v in &parse_json_array("stonecutting.json") {
         let Some(id) = v.get("_id").and_then(|s| s.as_str()) else { continue };
         map.insert(
-            id,
+            id.into(),
             BookMeta { category: "stonecutter".to_owned(), group: String::new(), show_notification: true },
         );
     }
     map
-});
-
-static RECIPE_JSON: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
-    let text = crate::read_menu_asset("recipes.json")
-        .unwrap_or_else(|e| panic!("failed to load recipes.json: {e}"));
-    serde_json::from_str(&text).expect("recipes.json")
-});
-static COOKING_JSON: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
-    let text = crate::read_menu_asset("cooking.json")
-        .unwrap_or_else(|e| panic!("failed to load cooking.json: {e}"));
-    serde_json::from_str(&text).expect("cooking.json")
-});
-static STONECUTTING_JSON: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
-    let text = crate::read_menu_asset("stonecutting.json")
-        .unwrap_or_else(|e| panic!("failed to load stonecutting.json: {e}"));
-    serde_json::from_str(&text).expect("stonecutting.json")
-});
-static BREWING_JSON: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
-    let text = crate::read_menu_asset("brewing.json")
-        .unwrap_or_else(|e| panic!("failed to load brewing.json: {e}"));
-    serde_json::from_str(&text).expect("brewing.json")
 });
 
 /// `Recipe.getSerializer`-equivalent book metadata for `id`, `None` for a
@@ -900,7 +879,10 @@ static PROPERTY_SETS: LazyLock<Vec<(Identifier, up::RecipePropertySet)>> = LazyL
     // the items matter (`RecipePropertySet.create` flat-maps
     // `Ingredient::items`), so the potion predicates the table carries are
     // irrelevant here.
-    for v in BREWING_JSON.iter() {
+    let brewing_text = crate::read_menu_asset("brewing.json")
+        .unwrap_or_else(|e| panic!("failed to load brewing.json: {e}"));
+    let brewing_rows: Vec<serde_json::Value> = serde_json::from_str(&brewing_text).expect("brewing.json");
+    for v in &brewing_rows {
         if let Some(ing) = v.get("input").and_then(|p| p.get("item")).and_then(recipes::parse_ingredient) {
             sets[7].extend(ing.item_ids().into_iter().map(i32::from));
         }

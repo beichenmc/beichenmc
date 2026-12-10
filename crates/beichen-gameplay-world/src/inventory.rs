@@ -2962,7 +2962,7 @@ pub fn broadcast_open_menu_full(server: &mut beichen_state::ServerState, player_
 /// broadcast of that window synced them. Container 0 itself is diffed by
 /// [`broadcast_inventory`], which drains `dirty` on its own. Returns whether
 /// any flat was dirty.
-fn clear_dirty_covered_by(dirty: &mut std::collections::HashSet<usize>, menu: &Menu) -> bool {
+fn clear_dirty_covered_by(dirty: &mut beichen_menu::SlotDirtyMask, menu: &Menu) -> bool {
     if menu.id == 0 || dirty.is_empty() {
         return false;
     }
@@ -3112,6 +3112,15 @@ mod tests {
     }
 }
 
+#[inline]
+fn slot_eq(a: &mc_protocol::item::Slot, b: &mc_protocol::item::Slot) -> bool {
+    match (&a.0, &b.0) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) => sa.item.0 == sb.item.0 && sa.count == sb.count && sa.patch == sb.patch,
+        _ => false,
+    }
+}
+
 /// `EnderChestChanged` (`ender-chest-changed`): the 27 ender-chest slots of each online player that changed
 /// since the previous tick, one batch per player, ascending. The same baseline contract as
 /// [`notify_inventory_changes`]: kept only while a guest listens (`Server::game_hook_tick` clears it otherwise).
@@ -3122,28 +3131,51 @@ pub fn notify_ender_chest_changes(server: &mut beichen_state::ServerState) {
         let pset = server.players_mut();
         for (&eid, p) in pset.players.iter() {
             let now = &p.ender_items;
-            let Some(before) = pset.ender_baseline.get(&eid) else {
+            let Some(before) = pset.ender_baseline.get_mut(&eid) else {
                 pset.ender_baseline.insert(eid, now.to_vec());
                 continue;
             };
-            let changes: Vec<Change> = (0..now.len())
-                .filter(|&i| before[i] != now[i])
-                .map(|i| (i, before[i].clone(), now[i].clone()))
-                .collect();
+            if before.len() != now.len() {
+                let mut changes = Vec::new();
+                for (i, cur) in now.iter().enumerate() {
+                    let prev = before.get(i).cloned().unwrap_or(mc_protocol::item::Slot(None));
+                    if !slot_eq(&prev, cur) {
+                        changes.push((i, prev, cur.clone()));
+                    }
+                }
+                *before = now.to_vec();
+                if !changes.is_empty() {
+                    batches.push((eid, changes));
+                }
+                continue;
+            }
+            let mut changes: Vec<Change> = Vec::new();
+            for (i, (prev_slot, cur_slot)) in before.iter_mut().zip(now.iter()).enumerate() {
+                if !slot_eq(prev_slot, cur_slot) {
+                    let next = cur_slot.clone();
+                    let prev = std::mem::replace(prev_slot, next.clone());
+                    changes.push((i, prev, next));
+                }
+            }
             if !changes.is_empty() {
-                pset.ender_baseline.insert(eid, now.to_vec());
                 batches.push((eid, changes));
             }
         }
-        pset.ender_baseline.retain(|eid, _| pset.players.contains_key(eid));
+        // `remove_player` prunes `ender_baseline`; only sweep if a test removed a player directly.
+        if pset.ender_baseline.len() > pset.players.len() {
+            pset.ender_baseline.retain(|eid, _| pset.players.contains_key(eid));
+        }
     }
-    for (eid, changes) in batches {
-        let mut g = server.take_game_slot();
-        if let Some(g) = g.as_mut() {
+    if batches.is_empty() {
+        return;
+    }
+    let mut g = server.take_game_slot();
+    if let Some(g) = g.as_mut() {
+        for (eid, changes) in batches {
             g.on_ender_chest_changed(server.as_host_ops_mut(), eid, &changes);
         }
-        let _ = server.swap_game_slot(g);
     }
+    let _ = server.swap_game_slot(g);
 }
 
 /// `GuiClickApplied`: an allowed click on a free GUI has run the click engine, so a guest can diff the
@@ -3178,28 +3210,51 @@ pub fn notify_inventory_changes(server: &mut beichen_state::ServerState) {
         let pset = server.players_mut();
         for (&eid, p) in pset.players.iter() {
             let now = &p.inventory.slots;
-            let Some(before) = pset.inventory_baseline.get(&eid) else {
+            let Some(before) = pset.inventory_baseline.get_mut(&eid) else {
                 pset.inventory_baseline.insert(eid, now.to_vec());
                 continue;
             };
-            let changes: Vec<Change> = (0..now.len())
-                .filter(|&i| before[i] != now[i])
-                .map(|i| (i, before[i].clone(), now[i].clone()))
-                .collect();
+            if before.len() != now.len() {
+                let mut changes = Vec::new();
+                for (i, cur) in now.iter().enumerate() {
+                    let prev = before.get(i).cloned().unwrap_or(mc_protocol::item::Slot(None));
+                    if !slot_eq(&prev, cur) {
+                        changes.push((i, prev, cur.clone()));
+                    }
+                }
+                *before = now.to_vec();
+                if !changes.is_empty() {
+                    batches.push((eid, changes));
+                }
+                continue;
+            }
+            let mut changes: Vec<Change> = Vec::new();
+            for (i, (prev_slot, cur_slot)) in before.iter_mut().zip(now.iter()).enumerate() {
+                if !slot_eq(prev_slot, cur_slot) {
+                    let next = cur_slot.clone();
+                    let prev = std::mem::replace(prev_slot, next.clone());
+                    changes.push((i, prev, next));
+                }
+            }
             if !changes.is_empty() {
-                pset.inventory_baseline.insert(eid, now.to_vec());
                 batches.push((eid, changes));
             }
         }
-        pset.inventory_baseline.retain(|eid, _| pset.players.contains_key(eid));
+        // `remove_player` prunes `inventory_baseline`; only sweep if a test removed a player directly.
+        if pset.inventory_baseline.len() > pset.players.len() {
+            pset.inventory_baseline.retain(|eid, _| pset.players.contains_key(eid));
+        }
     }
-    for (eid, changes) in batches {
-        let mut g = server.take_game_slot();
-        if let Some(g) = g.as_mut() {
+    if batches.is_empty() {
+        return;
+    }
+    let mut g = server.take_game_slot();
+    if let Some(g) = g.as_mut() {
+        for (eid, changes) in batches {
             g.on_inventory_changed(server.as_host_ops_mut(), eid, &changes);
         }
-        let _ = server.swap_game_slot(g);
     }
+    let _ = server.swap_game_slot(g);
 }
 
 /// Map an open [`Menu`] to its exact Bedrock `1.26.65` `ContainerType` byte.

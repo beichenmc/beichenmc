@@ -37,7 +37,9 @@ pub fn tick(server: &mut beichen_state::ServerState) {
         let id = server.worlds().levels[i].id;
         // `Level.tickBlockEntities` runs inside `ServerLevel.tick`'s
         // `emptyTime < 300` gate (`ServerLevel`).
-        if !server.worlds().levels[i].entities_tick() {
+        if !server.worlds().levels[i].entities_tick()
+            || server.worlds().levels[i].world.spawners.is_empty()
+        {
             continue;
         }
         let spawner_rate = server.level_knobs(id).paper_world.tick_rates.mob_spawner;
@@ -366,7 +368,9 @@ pub fn trial_tick(server: &mut beichen_state::ServerState) {
         let id = server.worlds().levels[i].id;
         // `Level.tickBlockEntities` runs inside `ServerLevel.tick`'s
         // `emptyTime < 300` gate (`ServerLevel`).
-        if !server.worlds().levels[i].entities_tick() {
+        if !server.worlds().levels[i].entities_tick()
+            || server.worlds().levels[i].world.trial_spawners.is_empty()
+        {
             continue;
         }
         // `PlayerDetector.NO_CREATIVE_PLAYERS` input snapshot

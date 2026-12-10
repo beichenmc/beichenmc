@@ -238,7 +238,7 @@ fn execute_shape_update(
 ) {
     let current = level.get_block(pos);
     if update_flags & flags::UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
-        && current.block().name() == "minecraft:redstone_wire"
+        && crate::blocks::redstone_wire::is_wire(current)
     {
         return;
     }

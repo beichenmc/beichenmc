@@ -95,6 +95,7 @@ impl MobAi {
         } else {
             let tick_count = mob.tick_count;
             let entity_id = mob.eid;
+            let sensing_cell = std::cell::RefCell::new(std::mem::take(&mut self.sensing));
             {
                 let mut ctx = GoalCtx {
                     mob,
@@ -103,11 +104,13 @@ impl MobAi {
                     controls: &mut self.controls,
                     actions,
                     random,
+                    sensing: Some(&sensing_cell),
                 };
                 // Mob (the target then goal selectors, with the odd-tick cadence).
                 self.targets.server_ai_step(tick_count, entity_id, &mut ctx);
                 self.goals.server_ai_step(tick_count, entity_id, &mut ctx);
             }
+            self.sensing = sensing_cell.into_inner();
             // `PathfinderMob.isPanicking` (`PathfinderMob`) is computed
             // on demand from the goal selector; snapshot it here so goals that
             // filter on it (`BreedGoal`) read the live value.

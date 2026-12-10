@@ -252,7 +252,7 @@ fn clear_copper_on_lightning_strike(server: &mut beichen_state::ServerState, lev
         return;
     }
     if let Some(first) = beichen_world::blocks::misc::weathering_first_name(name).filter(|_| weathering) {
-        set_named_block(server, level, struck, first, state.properties());
+        set_named_block(server, level, struck, first, &state.properties());
     }
     let strikes = server.level_mut(level).world_ticks.random.next_int_bound(3) + 3;
     for _ in 0..strikes {
@@ -283,7 +283,7 @@ fn clean_random_copper_neighbour(server: &mut beichen_state::ServerState, level:
             continue;
         }
         if let Some(previous) = beichen_world::blocks::misc::weathering_previous_name(state.block().name()) {
-            set_named_block(server, level, candidate, previous, state.properties());
+            set_named_block(server, level, candidate, previous, &state.properties());
         }
         server.level_ctx(level).broadcast_level_event_at(3002, candidate, -1);
         return Some(candidate);

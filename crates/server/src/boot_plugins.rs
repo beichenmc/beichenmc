@@ -116,8 +116,12 @@ pub fn replay_uploader() -> Option<Arc<dyn ReplayUploader>> {
     }
 }
 
-/// Background WASM plugin prewarm thread (no-op unless `wasm-plugins` + `wasm-jit`).
-pub fn spawn_prewarm(config: &Config, features: &FeatureSet) -> Option<std::thread::JoinHandle<()>> {
+/// Background WASM plugin prewarm thread (pre-verifies & parallel-deserializes `.cwasm`,
+/// and compiles cache misses when `wasm-jit` is enabled).
+pub fn spawn_prewarm(
+    config: &Config,
+    features: &FeatureSet,
+) -> Option<beichen_state::hooks::PluginPrewarmHandle> {
     #[cfg(feature = "wasm-plugins")]
     {
         beichen_plugin_bridge::spawn_prewarm(config, features)
@@ -228,7 +232,7 @@ pub mod plugins_facade {
     pub fn spawn_prewarm(
         _config: &beichen_net::config::Config,
         _features: &beichen_state::features::FeatureSet,
-    ) -> Option<std::thread::JoinHandle<()>> {
+    ) -> Option<beichen_state::hooks::PluginPrewarmHandle> {
         None
     }
 }

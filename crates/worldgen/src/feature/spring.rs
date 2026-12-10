@@ -1,6 +1,5 @@
 //! `feature/SpringFeature` + `configurations/SpringConfiguration`.
 
-use mc_data::math::BlockPos;
 use serde_json::Value;
 
 use crate::feature::blocks::{set_prop, BlockSet};
@@ -41,34 +40,28 @@ pub fn place_spring(ctx: &mut FeaturePlaceContext, config: &SpringConfiguration)
     if !valid(ctx.get_block_state(origin.above(1))) {
         return false;
     }
-    if config.requires_block_below && !valid(ctx.get_block_state(origin.below(1))) {
+    let below_state = ctx.get_block_state(origin.below(1));
+    if config.requires_block_below && !valid(below_state) {
         return false;
     }
     let current_state = ctx.get_block_state(origin);
     if !current_state.is_air() && !valid(current_state) {
         return false;
     }
+    // Fused single pass over the 5 neighbors, reusing `below_state` (6 reads vs 11, `FG6`).
     let mut rock_count = 0;
-    for dir in [
-        |p: BlockPos| p.west(1),
-        |p: BlockPos| p.east(1),
-        |p: BlockPos| p.north(1),
-        |p: BlockPos| p.south(1),
-        |p: BlockPos| p.below(1),
+    let mut hole_count = 0;
+    for state in [
+        ctx.get_block_state(origin.west(1)),
+        ctx.get_block_state(origin.east(1)),
+        ctx.get_block_state(origin.north(1)),
+        ctx.get_block_state(origin.south(1)),
+        below_state,
     ] {
-        if valid(ctx.get_block_state(dir(origin))) {
+        if valid(state) {
             rock_count += 1;
         }
-    }
-    let mut hole_count = 0;
-    for dir in [
-        |p: BlockPos| p.west(1),
-        |p: BlockPos| p.east(1),
-        |p: BlockPos| p.north(1),
-        |p: BlockPos| p.south(1),
-        |p: BlockPos| p.below(1),
-    ] {
-        if ctx.get_block_state(dir(origin)).is_air() {
+        if state.is_air() {
             hole_count += 1;
         }
     }

@@ -161,8 +161,12 @@ fn select_new_target(server: &mut beichen_state::ServerState, level: LevelId, po
         pos.y as f64 + 1.0 + KILL_RANGE,
         pos.z as f64 + 1.0 + KILL_RANGE,
     );
+    let nearby = server.level_mut(level).entities.nearby_entity_eids_in_order(bb);
     let mut candidates: Vec<i32> = Vec::new();
-    for e in server.level(level).entities.iter() {
+    for eid in nearby {
+        let Some(e) = server.level(level).entities.get(eid) else {
+            continue;
+        };
         if e.removed {
             continue;
         }
@@ -237,29 +241,55 @@ pub fn tick(server: &mut beichen_state::ServerState) {
                     conduit::frame_count(&ctx, pos)
                 };
                 let active = count >= MIN_ACTIVE_SIZE;
-                let was_active = server.worlds().levels[i].world.conduit(pos).is_some_and(|c| c.is_active);
+                let was_active = {
+                    let w = &server.worlds().levels[i].world;
+                    w.conduits
+                        .get(j)
+                        .filter(|(p, _)| *p == pos)
+                        .map(|(_, c)| c)
+                        .or_else(|| w.conduit(pos))
+                        .is_some_and(|c| c.is_active)
+                };
                 if active != was_active {
                     play_sound(server, id, pos, if active { SOUND_ACTIVATE } else { SOUND_DEACTIVATE });
                 }
-                if let Some(c) = server.worlds_mut().levels[i].world.conduit_mut(pos) {
-                    c.is_active = active;
+                {
+                    let w = &mut server.worlds_mut().levels[i].world;
+                    if let Some((_, c)) = w.conduits.get_mut(j).filter(|(p, _)| *p == pos) {
+                        c.is_active = active;
+                    } else if let Some(c) = w.conduit_mut(pos) {
+                        c.is_active = active;
+                    }
                 }
                 if active {
                     apply_effects(server, id, pos, count);
                     update_and_attack_target(server, id, pos, count >= MIN_KILL_SIZE);
                 }
             }
-            if !server.worlds().levels[i].world.conduit(pos).is_some_and(|c| c.is_active) {
+            let (is_active, next) = {
+                let w = &server.worlds().levels[i].world;
+                w.conduits
+                    .get(j)
+                    .filter(|(p, _)| *p == pos)
+                    .map(|(_, c)| (c.is_active, c.next_ambient_sound_activation))
+                    .or_else(|| w.conduit(pos).map(|c| (c.is_active, c.next_ambient_sound_activation)))
+                    .unwrap_or((false, 0))
+            };
+            if !is_active {
                 continue;
             }
             if game_time % 80 == 0 {
                 play_sound(server, id, pos, SOUND_AMBIENT);
             }
-            let next = server.worlds().levels[i].world.conduit(pos).map_or(0, |c| c.next_ambient_sound_activation);
             if game_time > next {
                 let roll = server.level_ctx(id).game_rng().next_int(40) as i64;
-                if let Some(c) = server.worlds_mut().levels[i].world.conduit_mut(pos) {
-                    c.next_ambient_sound_activation = game_time + 60 + roll;
+                {
+                    let w = &mut server.worlds_mut().levels[i].world;
+                    if let Some((_, c)) = w.conduits.get_mut(j).filter(|(p, _)| *p == pos) {
+                        c.next_ambient_sound_activation = game_time + 60 + roll;
+                    } else if let Some(c) = w.conduit_mut(pos) {
+                        c.next_ambient_sound_activation = game_time + 60 + roll;
+                    }
                 }
                 play_sound(server, id, pos, SOUND_AMBIENT_SHORT);
             }

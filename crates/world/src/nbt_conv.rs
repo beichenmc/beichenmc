@@ -155,19 +155,57 @@ fn tag_to_block_state(tag: &Tag, chunk: ChunkPos, sec_y: i32) -> Option<u16> {
 fn nibble_layer(tag: &Compound, key: &str) -> Option<LightData> {
     tag.get_byte_array(key).map(|bytes| {
         if bytes.len() == LAYER_BYTES {
+            let first = bytes[0] as u8;
+            if first == 0 && bytes.iter().all(|&b| b == 0) {
+                return LightData::DataZero;
+            }
+            if first != 0
+                && (first & 0xF) == (first >> 4)
+                && bytes.iter().all(|&b| b as u8 == first)
+            {
+                return LightData::Filled(first & 0xF);
+            }
             let mut arr = Box::new([0u8; LAYER_BYTES]);
             for (d, &b) in arr.iter_mut().zip(bytes.iter()) {
                 *d = b as u8;
             }
-            // A stored array is a real (non-empty-check) DataLayer — even
-            // all-zero arrays ride the data mask, matching
-            // `DataLayer.isEmpty()` (data != null ⇒ not empty).
             LightData::from_bytes(arr)
         } else {
             tracing::warn!("{key} has {} bytes, expected {LAYER_BYTES}", bytes.len());
             LightData::Absent
         }
     })
+}
+
+/// True iff `tag` is the canonical empty structures skeleton `{starts:{}, References:{}}`
+/// (which `chunk_to_nbt` and `write_chunk_nbt_bytes` synthesize automatically on save).
+fn is_empty_structures(tag: &Tag) -> bool {
+    let Tag::Compound(c) = tag else { return false };
+    c.iter().all(|(k, v)| match (k, v) {
+        ("starts" | "References", Tag::Compound(sub)) => sub.is_empty(),
+        _ => false,
+    })
+}
+
+/// Strip the 4 modeled final heightmap keys from a `Heightmaps` tag so `Chunk::extra`
+/// does not duplicate `Chunk::heightmaps` (~2 KiB/chunk). Preserves any non-final keys
+/// (such as `_WG` proto-chunk heightmaps) or non-compound values verbatim.
+fn strip_final_heightmaps(tag: &Tag) -> Option<Tag> {
+    let Tag::Compound(c) = tag else {
+        return Some(tag.clone());
+    };
+    let mut kept = Compound::new();
+    for (k, v) in c.iter() {
+        if HEIGHTMAP_KINDS.iter().any(|kind| kind.nbt_key() == k) {
+            continue;
+        }
+        kept.insert(k, v.clone());
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Tag::Compound(kept))
+    }
 }
 
 /// DataFixer `MergeTerrainChunkStatusFix` (DataVersion 5013, MergeTerrainChunkStatusFix):
@@ -419,7 +457,7 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
                 );
             }
             if let Some(i) = content_idx {
-                chunk.set_section(i, Some(std::sync::Arc::new(Section::new(states, biomes))));
+                chunk.set_section(i, Some(Section::new(states, biomes).into_shared_arc()));
             }
         }
     }
@@ -462,23 +500,30 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
         }
     }
 
-    // Preserve everything we don't model (incl. structures, ticks,
-    // UpgradeData, entities, carving_mask, Heightmaps raw WG types).
+    // Preserve everything we don't model (incl. non-empty structures,
+    // UpgradeData, entities, carving_mask, non-final Heightmaps WG types).
     for (k, v) in tag.iter() {
         match k {
             "DataVersion" | "xPos" | "yPos" | "zPos" | "LastUpdate" | "InhabitedTime"
             | "Status" | "sections" | "isLightOn" | "block_entities" | "PostProcessing" | "blending_data"
             | "block_ticks" | "fluid_ticks" => {}
+            "Heightmaps" => {
+                if let Some(stripped) = strip_final_heightmaps(v) {
+                    chunk.extra.insert("Heightmaps", stripped);
+                }
+            }
+            "structures" if is_empty_structures(v) => {}
             _ => {
                 chunk.extra.insert((*k).to_string(), v.clone());
             }
         }
     }
 
-    // `ChunkAccess.initializeLightSources` (ChunkAccess) — the
-    // per-column sky-source map the sky engine seeds from.
-    let sources = crate::light::SkyLightSources::fill_from_new(&chunk);
-    chunk.sky_sources = sources;
+    // `ChunkAccess.initializeLightSources` (ChunkAccess): defer sky-source scanning
+    // on already-lit (`isLightOn=true`) chunks until the first block/light edit (DM3).
+    if !chunk.light_correct {
+        chunk.ensure_sky_sources();
+    }
 
     Ok(Some(chunk))
 }
@@ -925,7 +970,6 @@ fn write_sections_stream(
     chunk: &Chunk,
     out: &mut Vec<u8>,
     pack: &mut crate::container::PackScratch,
-    light_buf: &mut Vec<u8>,
 ) -> Result<(), mc_nbt::Error> {
     write_ascii_key(out, mc_nbt::tag_id::LIST, "sections");
     let list_hdr_pos = out.len();
@@ -1016,18 +1060,14 @@ fn write_sections_stream(
         }
 
         if has_block_light {
-            light_buf.clear();
-            light.block.write_bytes(light_buf);
             write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "BlockLight");
-            out.extend_from_slice(&(light_buf.len() as i32).to_be_bytes());
-            out.extend_from_slice(light_buf);
+            out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
+            light.block.write_bytes(out);
         }
         if has_sky_light {
-            light_buf.clear();
-            light.sky.write_bytes(light_buf);
             write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "SkyLight");
-            out.extend_from_slice(&(light_buf.len() as i32).to_be_bytes());
-            out.extend_from_slice(light_buf);
+            out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
+            light.sky.write_bytes(out);
         }
 
         write_ascii_key(out, mc_nbt::tag_id::BYTE, "Y");
@@ -1161,18 +1201,9 @@ fn write_empty_structures_stream(out: &mut Vec<u8>) {
     out.push(mc_nbt::tag_id::END);
 }
 
+#[derive(Default)]
 struct ChunkWriteScratch {
     pack: crate::container::PackScratch,
-    light_buf: Vec<u8>,
-}
-
-impl Default for ChunkWriteScratch {
-    fn default() -> Self {
-        Self {
-            pack: crate::container::PackScratch::default(),
-            light_buf: Vec::with_capacity(LAYER_BYTES),
-        }
-    }
 }
 
 thread_local! {
@@ -1189,7 +1220,7 @@ pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_
 
     CHUNK_WRITE_SCRATCH.with(|cell| -> Result<(), mc_nbt::Error> {
         let mut scratch = cell.borrow_mut();
-        let ChunkWriteScratch { pack, light_buf } = &mut *scratch;
+        let pack = &mut scratch.pack;
 
         const F_DATA_VERSION: u32 = 1 << 0;
         const F_BLOCK_TICKS: u32 = 1 << 1;
@@ -1263,7 +1294,7 @@ pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_
                 }
                 "sections" => {
                     emitted |= F_SECTIONS;
-                    write_sections_stream(chunk, out, pack, light_buf)?;
+                    write_sections_stream(chunk, out, pack)?;
                 }
                 "isLightOn" if chunk.light_correct => {
                     emitted |= F_IS_LIGHT_ON;
@@ -1340,7 +1371,7 @@ pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_
             write_ascii_str_payload(out, chunk.status.as_str());
         }
         if (emitted & F_SECTIONS) == 0 {
-            write_sections_stream(chunk, out, pack, light_buf)?;
+            write_sections_stream(chunk, out, pack)?;
         }
         if (emitted & F_IS_LIGHT_ON) == 0 && chunk.light_correct {
             write_ascii_key(out, mc_nbt::tag_id::BYTE, "isLightOn");
@@ -1561,9 +1592,6 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
                 }
             }
             (b"Heightmaps", _) => {
-                // `extra` carries the raw field whatever its type (`Heightmaps`
-                // is NOT in the DOM's preserve-skip list), so materialize and
-                // insert in file order. Only a compound feeds the four known kinds.
                 let value = cur.read_tag(id)?;
                 if let Tag::Compound(c) = &value {
                     heightmaps_present = true;
@@ -1576,7 +1604,9 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
                 } else {
                     heightmaps_present = false;
                 }
-                chunk.extra.insert("Heightmaps", value);
+                if let Some(stripped) = strip_final_heightmaps(&value) {
+                    chunk.extra.insert("Heightmaps", stripped);
+                }
             }
             // Modeled keys with a non-canonical wire type: the DOM accessor
             // reads `None` and the field falls to its default — skip the
@@ -1585,12 +1615,14 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
             (b"DataVersion" | b"xPos" | b"yPos" | b"zPos" | b"LastUpdate" | b"InhabitedTime"
             | b"Status" | b"isLightOn" | b"sections" | b"block_entities" | b"PostProcessing"
             | b"block_ticks" | b"fluid_ticks" | b"blending_data", _) => cur.skip(id)?,
-            // Everything else is preserved verbatim in `extra` (the DOM's
-            // skip-list complement — `Heightmaps` reached its arm above).
+            // Everything else is preserved verbatim in `extra` (except empty
+            // `{starts:{}, References:{}}` structures skeleton, synthesized on save).
             (_, _) => {
                 let owned = mc_nbt::Cursor::decode_key(key)?;
                 let value = cur.read_tag(id)?;
-                chunk.extra.insert(owned, value);
+                if !(owned == "structures" && is_empty_structures(&value)) {
+                    chunk.extra.insert(owned, value);
+                }
             }
         }
     }
@@ -1610,8 +1642,11 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
         chunk.prime_heightmaps();
     }
 
-    // `ChunkAccess.initializeLightSources` (ChunkAccess).
-    chunk.sky_sources = crate::light::SkyLightSources::fill_from_new(&chunk);
+    // `ChunkAccess.initializeLightSources` (ChunkAccess): defer sky-source scanning
+    // on already-lit (`isLightOn=true`) chunks until the first block/light edit (DM3).
+    if !chunk.light_correct {
+        chunk.ensure_sky_sources();
+    }
     Ok(StreamOut::Chunk(chunk))
 }
 
@@ -1687,22 +1722,18 @@ fn stream_section_element(
         );
     }
     if let Some(i) = content_idx {
-        chunk.set_section(i, Some(std::sync::Arc::new(Section::new(states, biomes))));
+        chunk.set_section(i, Some(Section::new(states, biomes).into_shared_arc()));
     }
     Ok(())
 }
 
 /// `nibble_layer` streaming: a `SkyLight`/`BlockLight` byte array of exactly
-/// `LAYER_BYTES` becomes a `Data` layer straight from the input; anything
-/// else warns-and-`Absent` exactly like the DOM.
+/// `LAYER_BYTES` becomes a `Data`/`DataZero`/`Filled` layer straight from the input;
+/// anything else warns-and-`Absent` exactly like the DOM.
 fn stream_nibble_layer(cur: &mut mc_nbt::Cursor<'_>, key: &str) -> Result<LightData, Bail> {
     let bytes = cur.byte_array()?;
     Ok(if bytes.len() == LAYER_BYTES {
-        let mut arr = Box::new([0u8; LAYER_BYTES]);
-        arr.copy_from_slice(bytes);
-        // A stored array is a real DataLayer even when all-zero
-        // (`DataLayer.isEmpty()`, data != null ⇒ not empty).
-        LightData::from_bytes(arr)
+        LightData::from_nibble_slice(bytes)
     } else {
         tracing::warn!("{key} has {} bytes, expected {LAYER_BYTES}", bytes.len());
         LightData::Absent

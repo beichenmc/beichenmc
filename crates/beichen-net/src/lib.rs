@@ -43,11 +43,14 @@ pub use tcp_info::{
 };
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::collections::BTreeSet;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::path::{Path, PathBuf};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
@@ -453,9 +456,11 @@ impl Drop for InCharge {
     }
 }
 
-/// Per-connection batch floor: the next batch starts with room for a few
-/// small frames instead of reallocating on the first push after a flush.
+/// Minimum spare capacity kept in an [`OutBatch`] before refilling a fresh slab.
 const BATCH_RESERVE: usize = 512;
+/// Refill slab size for [`OutBatch`]: a single 4 KiB slab serves multiple ticks
+/// via `split().freeze()` without reallocating on every flush.
+const BATCH_SLAB: usize = 4096;
 
 /// One connection's pending framed bytes (see [`OutBatchInner`]).
 #[derive(Clone)]
@@ -466,7 +471,7 @@ impl OutBatch {
     pub fn new(tx: mpsc::UnboundedSender<OutMsg>) -> Self {
         Self(Arc::new(OutBatchInner {
             tx,
-            bytes: Mutex::new(BytesMut::with_capacity(BATCH_RESERVE)),
+            bytes: Mutex::new(BytesMut::with_capacity(BATCH_SLAB)),
             registered: AtomicBool::new(false),
             gate: OutGate::new(),
         }))
@@ -499,7 +504,9 @@ impl OutBatch {
             return;
         }
         let batch = g.split().freeze();
-        g.reserve(BATCH_RESERVE);
+        if g.capacity() < BATCH_RESERVE {
+            g.reserve(BATCH_SLAB);
+        }
         send_counted(&self.0.tx, &self.0.gate, OutMsg::Frame(batch));
     }
 }
@@ -1390,6 +1397,24 @@ pub fn frame(id: i32, packet: &impl Encode, threshold: Option<usize>) -> Bytes {
 thread_local! {
     static SEND_BODY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(256));
     static SEND_OUT: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(256));
+    /// Reusable slab for `frame_one` / `frame_fill` so shared `Bytes` frames
+    /// split out of one contiguous `BytesMut` instead of allocating a fresh `Vec` per packet.
+    static FRAME_SLAB: std::cell::RefCell<BytesMut> = std::cell::RefCell::new(BytesMut::with_capacity(4096));
+}
+
+#[inline]
+fn freeze_from_slab(slice: &[u8]) -> Bytes {
+    if slice.is_empty() {
+        return Bytes::new();
+    }
+    FRAME_SLAB.with(|cell| {
+        let mut slab = cell.borrow_mut();
+        if slab.capacity() - slab.len() < slice.len() {
+            slab.reserve(slice.len().max(4096));
+        }
+        slab.extend_from_slice(slice);
+        slab.split().freeze()
+    })
 }
 
 /// Build the payload with `fill`, frame it (`id` + compression), and queue
@@ -1435,7 +1460,7 @@ pub fn frame_one(id: i32, body: &[u8], threshold: Option<usize>) -> Bytes {
         out.clear();
         out.reserve(body.len() + 16);
         codec::encode_frame(id, body, threshold, &mut out);
-        Bytes::from(out.clone())
+        freeze_from_slab(&out)
     })
 }
 
@@ -1506,7 +1531,7 @@ pub fn frame_fill(
             let body = b.borrow();
             codec::encode_frame(id, &body, threshold, &mut out);
         });
-        Bytes::from(out.clone())
+        freeze_from_slab(&out)
     })
 }
 
@@ -1605,11 +1630,20 @@ pub async fn serve(
                         };
                         tokio::spawn(async move {
                             let _slot = slot;
-                            // The connection runs in its own task: a panic in it becomes a
-                            // `JoinError` here, so the cleanup below still runs.
-                            let outcome = match tokio::spawn(run_connection_with_edge(socket, addr, id, cfg, shared.clone(), edge)).await {
+                            // Catch any panic inline inside this single task instead of spawning
+                            // a second supervisor task per connection, so cleanup always runs.
+                            let outcome = match CatchUnwind(Box::pin(run_connection_with_edge(
+                                socket,
+                                addr,
+                                id,
+                                cfg,
+                                shared.clone(),
+                                edge,
+                            )))
+                            .await
+                            {
                                 Ok(outcome) => outcome,
-                                Err(e) => Err(anyhow::anyhow!("connection task failed: {e}")),
+                                Err(_) => Err(anyhow::anyhow!("connection task panicked")),
                             };
                             if let Err(e) = outcome {
                                 tracing::debug!("conn {id} ({addr}) ended: {e:#}");
@@ -1775,28 +1809,72 @@ async fn run_connection_with_edge(
     r
 }
 
+/// Inline `catch_unwind` future adapter so each accepted connection uses one
+/// Tokio task instead of a connection task plus an outer supervisor task.
+struct CatchUnwind<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 /// Write one complete buffer, bounding only the gaps between successful
 /// writes. Vanilla queues writes without a timeout (`Connection`);
 /// this no-progress guard exists so a dead peer cannot pin a task forever,
 /// while a slow peer that keeps draining the socket is allowed to finish.
+#[cfg(test)]
 async fn write_with_no_progress<W: AsyncWrite + Unpin>(
     wr: &mut W,
     bytes: &[u8],
 ) -> std::io::Result<()> {
+    let sleep = tokio::time::sleep(WRITE_TIMEOUT);
+    tokio::pin!(sleep);
+    write_with_no_progress_reusing(wr, bytes, &mut sleep).await
+}
+
+/// Zero-timer-wheel fast path for [`write_with_no_progress`]: tries a direct
+/// non-blocking `poll_write` first and only touches `Instant::now()` / Tokio's
+/// timer wheel (`sleep`) when the socket actually returns `Poll::Pending`.
+async fn write_with_no_progress_reusing<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    bytes: &[u8],
+    sleep: &mut Pin<&mut tokio::time::Sleep>,
+) -> std::io::Result<()> {
     let mut written = 0;
-    let mut deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
     while written < bytes.len() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, wr.write(&bytes[written..])).await {
+        let mut armed = false;
+        let res = std::future::poll_fn(|cx| {
+            match Pin::new(&mut *wr).poll_write(cx, &bytes[written..]) {
+                Poll::Ready(r) => Poll::Ready(Ok(r)),
+                Poll::Pending => {
+                    if !armed {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
+                        armed = true;
+                    }
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Ready(()) => Poll::Ready(Err(())),
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            }
+        })
+        .await;
+        match res {
             Ok(Ok(0)) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "zero-byte write"));
             }
             Ok(Ok(n)) => {
                 written += n;
-                deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
             }
             Ok(Err(error)) => return Err(error),
-            Err(_) => {
+            Err(()) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "no socket write progress",
@@ -1814,19 +1892,17 @@ const WRITER_COALESCE_FRAMES: usize = 32;
 /// the backlog refund and the kill check for long.
 const WRITER_COALESCE_BYTES: usize = 256 * 1024;
 
-/// [`write_with_no_progress`] for several frames at once: `write_vectored` hands the kernel the whole list in one
-/// syscall, partial writes resume mid-frame, and the no-progress deadline restarts after every write that moved
-/// bytes. Byte order on the wire is the slice order. Empty frames must not be passed (`queue_*` rejects them).
-async fn write_vectored_with_no_progress<W: AsyncWrite + Unpin>(
+/// [`write_with_no_progress_reusing`] for several frames at once: `write_vectored` hands the kernel the whole
+/// list in one syscall without touching Tokio's timer wheel unless the socket blocks (`Poll::Pending`).
+async fn write_vectored_with_no_progress_reusing<W: AsyncWrite + Unpin>(
     wr: &mut W,
     frames: &[Bytes],
+    sleep: &mut Pin<&mut tokio::time::Sleep>,
 ) -> std::io::Result<()> {
     let mut idx = 0;
     let mut off = 0;
-    let mut deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
     while idx < frames.len() {
         if frames[idx].len() == off {
-            // An empty frame (never produced by `queue_*`) has nothing to write.
             idx += 1;
             off = 0;
             continue;
@@ -1837,8 +1913,24 @@ async fn write_vectored_with_no_progress<W: AsyncWrite + Unpin>(
             iov[k] = std::io::IoSlice::new(if k == 0 { &frame[off..] } else { &frame[..] });
             n += 1;
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, wr.write_vectored(&iov[..n])).await {
+        let mut armed = false;
+        let res = std::future::poll_fn(|cx| {
+            match Pin::new(&mut *wr).poll_write_vectored(cx, &iov[..n]) {
+                Poll::Ready(r) => Poll::Ready(Ok(r)),
+                Poll::Pending => {
+                    if !armed {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
+                        armed = true;
+                    }
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Ready(()) => Poll::Ready(Err(())),
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            }
+        })
+        .await;
+        match res {
             Ok(Ok(0)) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "zero-byte write"));
             }
@@ -1854,10 +1946,9 @@ async fn write_vectored_with_no_progress<W: AsyncWrite + Unpin>(
                         written = 0;
                     }
                 }
-                deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
             }
             Ok(Err(error)) => return Err(error),
-            Err(_) => {
+            Err(()) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no socket write progress"));
             }
         }
@@ -1865,21 +1956,30 @@ async fn write_vectored_with_no_progress<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// The write side of one connection: drains `OutMsg` until the channel
-/// closes or the socket dies. A tick-thread flush point delivers all frames
-/// queued in that tick as ONE `Frame` message; the bytes are unchanged.
-/// `Disconnect` frames honour this connection's compression threshold.
-///
-/// Cancellation never interrupts a frame that is already being written:
-/// vanilla queues the terminal packet behind it
-/// (`ServerCommonPacketListenerImpl`). A frame that makes no
-/// progress for [`WRITE_TIMEOUT`] is abandoned and the stream closes without
-/// appending another frame, because a partial frame cannot be followed by a
-/// decodable Disconnect.
-/// Cap for retaining the reusable per-connection encryption buffer after a
-/// transient chunk burst so idle encrypted connections do not pin large buffers.
-const MAX_RETAINED_ENC_BUF: usize = 512 * 1024;
-const SHRUNK_ENC_BUF: usize = 64 * 1024;
+/// Shared pool of ciphertext scratch buffers for online-mode connections so idle
+/// encrypted writers retain `0 B` of encryption scratch instead of 64–512 KiB each.
+const ENC_BUF_POOL_MAX: usize = 16;
+const ENC_BUF_POOL_RETAIN_CAP: usize = 32 * 1024;
+static ENC_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn take_enc_buf(len: usize) -> Vec<u8> {
+    let mut buf = ENC_BUF_POOL.lock().pop().unwrap_or_default();
+    buf.resize(len, 0);
+    buf
+}
+
+#[inline]
+fn return_enc_buf(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > ENC_BUF_POOL_RETAIN_CAP {
+        buf.shrink_to(ENC_BUF_POOL_RETAIN_CAP);
+    }
+    let mut pool = ENC_BUF_POOL.lock();
+    if pool.len() < ENC_BUF_POOL_MAX {
+        pool.push(buf);
+    }
+}
 
 async fn writer_task<W>(
     mut wr: W,
@@ -1892,10 +1992,11 @@ async fn writer_task<W>(
     // Coalescing scratch: only touched when a burst is waiting, so a connection that never has two messages
     // queued at once never allocates it.
     let mut burst: Vec<Bytes> = Vec::new();
-    // Optional AES-128/CFB8 encryptor + reusable per-connection ciphertext scratch
-    // (never allocated when `online-mode=false`; never mutates shared broadcast `Bytes`).
+    // Optional AES-128/CFB8 encryptor; ciphertext scratch is checked out from
+    // `ENC_BUF_POOL` only during an active write (`0 B` idle per connection).
     let mut enc: Option<beichen_online_auth::Aes128Cfb8Enc> = None;
-    let mut enc_buf: Vec<u8> = Vec::new();
+    let write_sleep = tokio::time::sleep(WRITE_TIMEOUT);
+    tokio::pin!(write_sleep);
     loop {
         let msg = match rx.recv().await {
             Some(msg) => msg,
@@ -1943,9 +2044,9 @@ async fn writer_task<W>(
                     break;
                 }
                 let complete = if let Some(cipher) = enc.as_mut() {
-                    // Encrypt directly into reusable `enc_buf` (zero mutation of shared `Bytes`,
-                    // single coalesced write syscall for bursts).
-                    enc_buf.resize(queued_bytes, 0);
+                    // Encrypt directly into pooled scratch (zero mutation of shared `Bytes`,
+                    // single coalesced write syscall, zero idle per-connection retention).
+                    let mut enc_buf = take_enc_buf(queued_bytes);
                     match &next {
                         Some(frame) => {
                             beichen_online_auth::encrypt_cfb8_b2b(cipher, frame, &mut enc_buf);
@@ -1959,16 +2060,13 @@ async fn writer_task<W>(
                             }
                         }
                     }
-                    let ok = write_with_no_progress(&mut wr, &enc_buf).await.is_ok();
-                    if enc_buf.capacity() > MAX_RETAINED_ENC_BUF {
-                        enc_buf.clear();
-                        enc_buf.shrink_to(SHRUNK_ENC_BUF);
-                    }
+                    let ok = write_with_no_progress_reusing(&mut wr, &enc_buf, &mut write_sleep).await.is_ok();
+                    return_enc_buf(enc_buf);
                     ok
                 } else {
                     match &next {
-                        Some(frame) => write_with_no_progress(&mut wr, frame).await.is_ok(),
-                        None => write_vectored_with_no_progress(&mut wr, &burst).await.is_ok(),
+                        Some(frame) => write_with_no_progress_reusing(&mut wr, frame, &mut write_sleep).await.is_ok(),
+                        None => write_vectored_with_no_progress_reusing(&mut wr, &burst, &mut write_sleep).await.is_ok(),
                     }
                 };
                 gate.queued.fetch_sub(queued_bytes, Ordering::Relaxed);
@@ -2000,7 +2098,7 @@ async fn writer_task<W>(
                 if let Some(cipher) = enc.as_mut() {
                     beichen_online_auth::encrypt_cfb8(cipher, &mut out);
                 }
-                let _ = write_with_no_progress(&mut wr, &out).await;
+                let _ = write_with_no_progress_reusing(&mut wr, &out, &mut write_sleep).await;
                 break;
             }
             Some(OutMsg::Close) => break,
@@ -2046,7 +2144,7 @@ async fn reader_task_with_edge(
         handshake::ServerboundHandshake::Intention(p) => p,
     };
     match intention.intention {
-        handshake::Intention::INTENT_STATUS => return run_status(&mut io, &cfg, &shared).await,
+        handshake::Intention::INTENT_STATUS => return Box::pin(run_status(&mut io, &cfg, &shared)).await,
         handshake::Intention::INTENT_TRANSFER => anyhow::bail!("transfers not supported"),
         handshake::Intention::INTENT_LOGIN => {}
         other => anyhow::bail!("unknown intent {other}"),
@@ -2091,7 +2189,7 @@ async fn reader_task_with_edge(
     io.decoder.reset_max_frame_length();
     let session_id = shared.session_id();
     let access = shared.access();
-    let profile = run_login_with_online(
+    let profile = Box::pin(run_login_with_online(
         &mut io,
         id,
         addr,
@@ -2101,7 +2199,7 @@ async fn reader_task_with_edge(
         &access,
         &shared,
         edge.online.as_deref(),
-    )
+    ))
     .await?;
     // Login is authenticated and acknowledged — release the unauthenticated
     // pre-play slot before entering configuration and play.
@@ -2132,6 +2230,9 @@ struct Io {
     last_read_progress: tokio::time::Instant,
     /// Socket silence that ends the connection (vanilla's 30 s unless the server overrode it).
     read_timeout: Duration,
+    /// Lazily allocated reusable sleep for `read_buf_progress` (zero timer-wheel
+    /// allocations when socket bytes are already ready).
+    read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Io {
@@ -2145,6 +2246,7 @@ impl Io {
             decryptor: None,
             last_read_progress: tokio::time::Instant::now(),
             read_timeout: PRE_PLAY_READ_TIMEOUT,
+            read_sleep: None,
         }
     }
 
@@ -2189,6 +2291,9 @@ impl Io {
                 return Ok(f);
             }
             if let Some(f) = self.decoder.decode_one(&mut self.buf)? {
+                if self.buf.is_empty() && self.buf.capacity() > 32 * 1024 {
+                    self.buf = BytesMut::with_capacity(8192);
+                }
                 return Ok(f);
             }
             if self.read_buf_progress().await? == 0 {
@@ -2201,25 +2306,54 @@ impl Io {
     /// sits before the splitter (`Connection`), so every byte
     /// received resets the deadline even when the frame is incomplete.
     async fn read_buf_progress(&mut self) -> anyhow::Result<usize> {
-        let remaining = self.read_timeout
-            .saturating_sub(self.last_read_progress.elapsed());
+        if self.buf.is_empty() && self.buf.capacity() > 32 * 1024 {
+            self.buf = BytesMut::with_capacity(8192);
+        }
+        if self.buf.capacity() - self.buf.len() < 1024 {
+            self.buf.reserve(4096);
+        }
         let before = self.buf.len();
-        match tokio::time::timeout(remaining, self.rd.read_buf(&mut self.buf)).await {
-            Err(_) => {
+        // Fast path: drain already-buffered kernel bytes without touching Tokio's timer wheel.
+        match self.rd.try_read_buf(&mut self.buf) {
+            Ok(0) => anyhow::bail!("connection closed"),
+            Ok(read) => {
+                if let Some(dec) = self.decryptor.as_mut() {
+                    beichen_online_auth::decrypt_cfb8(dec, &mut self.buf[before..before + read]);
+                }
+                self.last_read_progress = tokio::time::Instant::now();
+                return Ok(read);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => anyhow::bail!("read: {error}"),
+        }
+
+        let deadline = self.last_read_progress + self.read_timeout;
+        let sleep = self
+            .read_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        sleep.as_mut().reset(deadline);
+
+        tokio::select! {
+            biased;
+            res = self.rd.read_buf(&mut self.buf) => {
+                match res {
+                    Ok(0) => anyhow::bail!("connection closed"),
+                    Ok(read) => {
+                        if read > 0 {
+                            if let Some(dec) = self.decryptor.as_mut() {
+                                beichen_online_auth::decrypt_cfb8(dec, &mut self.buf[before..before + read]);
+                            }
+                            self.last_read_progress = tokio::time::Instant::now();
+                        }
+                        Ok(read)
+                    }
+                    Err(error) => anyhow::bail!("read: {error}"),
+                }
+            }
+            _ = sleep.as_mut() => {
                 // Netty's `ReadTimeoutHandler` expiry closes the channel without a packet (`Connection`).
                 anyhow::bail!("no socket read progress for {:?}", self.read_timeout);
             }
-            Ok(Ok(0)) => anyhow::bail!("connection closed"),
-            Ok(Ok(read)) => {
-                if read > 0 {
-                    if let Some(dec) = self.decryptor.as_mut() {
-                        beichen_online_auth::decrypt_cfb8(dec, &mut self.buf[before..before + read]);
-                    }
-                    self.last_read_progress = tokio::time::Instant::now();
-                }
-                Ok(read)
-            }
-            Ok(Err(error)) => anyhow::bail!("read: {error}"),
         }
     }
 
@@ -2884,6 +3018,21 @@ async fn run_configuration(
     profile: Profile,
     handshake: Handshake,
 ) -> anyhow::Result<()> {
+    // Box::pin the cold configuration handshake state machine so all its local
+    // buffers (`our_packs`, `client_info`, `profile`, `handshake`, timers) are
+    // freed as soon as the connection enters steady-state play.
+    Box::pin(run_configuration_handshake(io, conn, &cfg, &shared, profile, handshake)).await?;
+    run_play_loop(io, conn, &shared).await
+}
+
+async fn run_configuration_handshake(
+    io: &mut Io,
+    conn: ConnId,
+    cfg: &Arc<Config>,
+    shared: &Arc<NetShared>,
+    profile: Profile,
+    handshake: Handshake,
+) -> anyhow::Result<()> {
     // A client that answers keepalives without advancing known-pack
     // negotiation must not pin a ConnSlot forever. The resource-pack phase
     // deliberately does not share this deadline (vanilla waits for a terminal
@@ -3024,7 +3173,29 @@ async fn run_configuration(
     }
 
     // Phase 2: PrepareSpawnTask — ask the tick thread to load spawn chunks,
-    // then JoinWorldTask → finish_configuration.
+    // overlapping the `spawn_blocking` disk read of playerdata/stats/advancements
+    // with both `SpawnPrepare` and the `FinishConfiguration` client round-trip.
+    // `save_generation` is captured BEFORE the read starts so any concurrent
+    // save invalidates these preloaded copies cleanly in `join_player` (H1).
+    let world_dir = cfg.world_dir.clone();
+    let uuid = profile.uuid;
+    let save_generation = beichen_world::playerdata::save_generation(&uuid);
+    let saved_task = tokio::task::spawn_blocking(move || {
+        let playerdata = match beichen_world::playerdata::load_player_data(&world_dir, &uuid) {
+            Ok(pd) => Some(pd),
+            Err(e) => {
+                tracing::warn!("playerdata {uuid}: login read failed: {e}");
+                None
+            }
+        };
+        let stats = beichen_world::stats::ServerStatsCounter::read(&world_dir, &uuid);
+        let advancements = beichen_world::fswriter::read_text(&beichen_world::playerdata::advancements_path(
+            &world_dir,
+            &uuid,
+        ));
+        (playerdata, stats, advancements)
+    });
+
     let (reply_tx, reply_rx) = oneshot::channel();
     shared
         .inbound
@@ -3080,33 +3251,7 @@ async fn run_configuration(
     let finish_deadline = tokio::time::Instant::now() + CONFIG_FINISH_TIMEOUT;
     await_finish_configuration(io, &mut ka, &mut client_info, &mut brand, &mut channels, finish_deadline).await?;
 
-    // `PlayerList.load`: the saved player, statistics and advancements are read here, in the login task, so
-    // a cold file never stalls the tick thread. `spawn_blocking` keeps the file reads off the async runtime.
-    // A failed read leaves its field `None`, and the tick thread reads it instead.
-    let world_dir = cfg.world_dir.clone();
-    let uuid = profile.uuid;
-    // Captured BEFORE the reads: a save that lands after this point bumps the generation, and the tick then re-reads the
-    // caches instead of trusting these reads (H1).
-    let save_generation = beichen_world::playerdata::save_generation(&uuid);
-    let saved = tokio::task::spawn_blocking(move || {
-        // A read that fails is `None`: the tick reads the file again and refuses the join if that fails too (`join_player`).
-        let playerdata = match beichen_world::playerdata::load_player_data(&world_dir, &uuid) {
-            Ok(pd) => Some(pd),
-            Err(e) => {
-                tracing::warn!("playerdata {uuid}: login read failed: {e}");
-                None
-            }
-        };
-        let stats = beichen_world::stats::ServerStatsCounter::read(&world_dir, &uuid);
-        let advancements = beichen_world::fswriter::read_text(&beichen_world::playerdata::advancements_path(
-            &world_dir,
-            &uuid,
-        ));
-        (playerdata, stats, advancements)
-    })
-    .await
-    .ok();
-    let (playerdata, stats, advancements) = match saved {
+    let (playerdata, stats, advancements) = match saved_task.await.ok() {
         Some((playerdata, stats, advancements)) => (playerdata, Some(stats), Some(advancements)),
         None => (None, None, None),
     };
@@ -3114,8 +3259,12 @@ async fn run_configuration(
         .inbound
         .send(NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: ClientProtocol::Java777 })
         .map_err(|_| anyhow::anyhow!("tick thread gone"))?;
+    Ok(())
+}
 
-    // Phase 4: play state — forward every packet to the tick thread.
+/// Phase 4: steady-state play packet pump — kept in its own small async frame
+/// once [`run_configuration_handshake`] completes.
+async fn run_play_loop(io: &mut Io, conn: ConnId, shared: &Arc<NetShared>) -> anyhow::Result<()> {
     // Outbound keepalive handling lives in the tick loop (server.rs).
     let mut rate = PacketRate::new(std::time::Instant::now());
     // Inbound backlog gate for this connection's queued `NetEvent::Packet`s. While the tick thread is behind, a

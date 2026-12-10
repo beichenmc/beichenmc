@@ -124,6 +124,8 @@ impl GenDriver {
         let settings = generator.settings.clone();
         let settings_id = data.settings_for_preset(preset);
         let mut rs = RandomState::from_data(&data, &settings_id, cache.seed);
+        rs.prelim_cache = cache.prelim_cache.clone();
+        rs.carver_cache = cache.carver_cache.clone();
         let sampler = Sampler::from_router(rs.router());
         // 26.3 replaced `noise_settings.surface_rule` with `material_rule`
         // (`NoiseGeneratorSettings`), a *reference* to a
@@ -701,7 +703,7 @@ impl GenDriver {
                 for dx in -8..=8 {
                     for dz in -8..=8 {
                         let p = ChunkPos::new(pos.x + dx, pos.z + dz);
-                        if let Some(shell) = self.cache.shell(p) {
+                        if let Some(shell) = self.cache.shell_if_non_empty(p) {
                             sources.push((p, shell));
                         }
                     }
@@ -1308,7 +1310,7 @@ pub const DECO_PHASE_MODULUS: i32 = 4;
 /// `StructureTemplate`) and feature reads reach two chunks from
 /// the centre, so a read of one pass can meet a write of another only at
 /// centre distance ≤ 2 + 1.
-const DECO_CONFLICT_RADIUS: i32 = 3;
+pub const DECO_CONFLICT_RADIUS: i32 = 3;
 
 /// Conservative per-axis cache reach of a future `PhaseOrdered` request:
 /// one chunk to a primary pass, at most 15 strictly descending predecessor
@@ -1542,6 +1544,22 @@ impl RegionChunks for LockedRegion<'_> {
             .core
             .hot_loaded_mut()
             .expect("decoration region chunk below BIOMES")
+    }
+
+    fn direct_3x3_ptrs(&mut self, center_x: i32, center_z: i32) -> Option<[*mut FeatureChunk; 9]> {
+        if center_x - 1 != self.min_x || center_z - 1 != self.min_z {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null_mut::<FeatureChunk>(); 9];
+        for slot in 0..9 {
+            let idx = self.lut[slot];
+            if idx == u8::MAX {
+                return None;
+            }
+            let fc = self.chunks[idx as usize].core.hot_loaded_mut()?;
+            ptrs[slot] = fc as *mut FeatureChunk;
+        }
+        Some(ptrs)
     }
 }
 

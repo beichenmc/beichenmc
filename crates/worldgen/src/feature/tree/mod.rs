@@ -674,29 +674,38 @@ fn update_shape_at_edge_with(
         let neighbor_pos = pos.relative(direction);
         let state = level.get_block_state(pos);
         let neighbor_state = level.get_block_state(neighbor_pos);
-        let new_state = update_shape(
-            level,
-            pos,
-            direction,
-            neighbor_pos,
-            neighbor_state,
-            &mut random,
-            scheduled,
-        );
-        if new_state != state {
-            level.set_block(pos, new_state, 3 & -2);
-        }
-        let new_neighbor_state = update_shape(
-            level,
-            neighbor_pos,
-            direction.opposite(),
-            pos,
-            new_state,
-            &mut random,
-            scheduled,
-        );
-        if new_neighbor_state != neighbor_state {
-            level.set_block(neighbor_pos, new_neighbor_state, 3 & -2);
+        let new_state = if state.is_air() {
+            state
+        } else {
+            let s = update_shape(
+                level,
+                pos,
+                state,
+                direction,
+                neighbor_pos,
+                neighbor_state,
+                &mut random,
+                scheduled,
+            );
+            if s != state {
+                level.set_block(pos, s, 3 & -2);
+            }
+            s
+        };
+        if !neighbor_state.is_air() {
+            let new_neighbor_state = update_shape(
+                level,
+                neighbor_pos,
+                neighbor_state,
+                direction.opposite(),
+                pos,
+                new_state,
+                &mut random,
+                scheduled,
+            );
+            if new_neighbor_state != neighbor_state {
+                level.set_block(neighbor_pos, new_neighbor_state, 3 & -2);
+            }
         }
     });
     for pos in scheduled.drain(..) {
@@ -711,9 +720,11 @@ fn update_shape_at_edge_with(
 /// state-changing `updateShape` (`LeavesBlock` returns the state and merely
 /// schedules a tick). `minecraft:vine`'s
 /// `VineBlock.updateShape` is ported below.
+#[allow(clippy::too_many_arguments)]
 fn update_shape(
     level: &mut dyn FeatureLevel,
     pos: BlockPos,
+    state: BlockState,
     direction: Direction,
     neighbor_pos: BlockPos,
     neighbor_state: BlockState,
@@ -721,10 +732,6 @@ fn update_shape(
     scheduled: &mut Vec<BlockPos>,
 ) -> BlockState {
     let _ = random;
-    let state = level.get_block_state(pos);
-    if state.is_air() {
-        return state;
-    }
     let entry = tree_block_entry(state);
     if entry.is_vine() {
         return vine_update_shape(level, pos, state, direction);

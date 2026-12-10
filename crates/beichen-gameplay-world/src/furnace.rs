@@ -92,8 +92,8 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             if !ctx.world().should_tick_block_entity_at(*pos) {
                 continue;
             }
-            let name = ctx.get_block(*pos).block().name().to_string();
-            let Some(kind) = furnace_kind_of(&name) else {
+            let name = ctx.get_block(*pos).block().name();
+            let Some(kind) = furnace_kind_of(name) else {
                 dead.push(j);
                 continue;
             };

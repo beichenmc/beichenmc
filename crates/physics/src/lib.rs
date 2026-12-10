@@ -102,6 +102,14 @@ pub trait BlockGetter {
         None
     }
 
+    /// Fast-path hint: `false` when the host has zero active moving pistons,
+    /// allowing `BlockCollisions` to skip `shell == 2` edge voxels before calling
+    /// [`Self::block_state`].
+    #[inline]
+    fn has_moving_pistons(&self) -> bool {
+        true
+    }
+
 }
 
 impl<G: BlockGetter + ?Sized> BlockGetter for &G {
@@ -124,6 +132,10 @@ impl<G: BlockGetter + ?Sized> BlockGetter for &G {
     #[inline]
     fn moving_piston_shapes(&self, pos: BlockPos) -> Option<Vec<mc_data::math::Aabb>> {
         (**self).moving_piston_shapes(pos)
+    }
+    #[inline]
+    fn has_moving_pistons(&self) -> bool {
+        (**self).has_moving_pistons()
     }
 }
 

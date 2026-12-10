@@ -830,6 +830,123 @@ impl BehaviorGates {
     };
 }
 
+/// Precomputed `neighborChanged` dispatch route per `Block` id, built once by
+/// [`BlockBehaviors::build`]. Keeps `on_neighbor_changed` at one byte-LUT load
+/// instead of ~25 sequential string/tag comparisons on every 6-face neighbor pulse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum NeighborRoute {
+    None,
+    RedstoneWire,
+    Hopper,
+    Diode,
+    Shelf,
+    BigDripleaf,
+    FrostedIce,
+    RedstoneTorch,
+    CommandBlock,
+    Bell,
+    RedstoneLamp,
+    PistonHead,
+    PistonBase,
+    Sponge,
+    Skull,
+    NoteBlock,
+    Dispenser,
+    Crafter,
+    CopperBulb,
+    Liquid,
+    Tnt,
+    Door,
+    Trapdoor,
+    FenceGate,
+    Rail,
+}
+
+fn neighbor_route_for(block: Block, kind: Kind) -> NeighborRoute {
+    let name = block.name();
+    let default = block.default_state();
+    if name == redstone_wire::NAME {
+        return NeighborRoute::RedstoneWire;
+    }
+    if name == "minecraft:hopper" {
+        return NeighborRoute::Hopper;
+    }
+    if diode::is_diode(default) {
+        return NeighborRoute::Diode;
+    }
+    if crate::shelf::is_shelf(name) {
+        return NeighborRoute::Shelf;
+    }
+    if name == "minecraft:big_dripleaf" {
+        return NeighborRoute::BigDripleaf;
+    }
+    if name == "minecraft:frosted_ice" {
+        return NeighborRoute::FrostedIce;
+    }
+    if misc::is_candle_block(block) {
+        return NeighborRoute::None;
+    }
+    if torch::is_torch(default) {
+        return NeighborRoute::RedstoneTorch;
+    }
+    if crate::command_block::is_command_block_name(name) {
+        return NeighborRoute::CommandBlock;
+    }
+    if name == "minecraft:bell" {
+        return NeighborRoute::Bell;
+    }
+    if lamp::is_lamp(default) {
+        return NeighborRoute::RedstoneLamp;
+    }
+    if matches!(
+        name,
+        "minecraft:chorus_flower"
+            | "minecraft:cave_vines"
+            | "minecraft:cave_vines_plant"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+    ) {
+        return NeighborRoute::None;
+    }
+    if piston::is_piston_head(default) {
+        return NeighborRoute::PistonHead;
+    }
+    if piston::is_piston_base(default) {
+        return NeighborRoute::PistonBase;
+    }
+    if name == "minecraft:sponge" {
+        return NeighborRoute::Sponge;
+    }
+    if name.starts_with("minecraft:")
+        && (name.ends_with("_head") || name.ends_with("_skull"))
+        && block.record().property_keys.contains(&"powered")
+    {
+        return NeighborRoute::Skull;
+    }
+    if name == "minecraft:note_block" {
+        return NeighborRoute::NoteBlock;
+    }
+    if matches!(name, "minecraft:dispenser" | "minecraft:dropper") {
+        return NeighborRoute::Dispenser;
+    }
+    if name == "minecraft:crafter" {
+        return NeighborRoute::Crafter;
+    }
+    if name.ends_with("copper_bulb") {
+        return NeighborRoute::CopperBulb;
+    }
+    match kind {
+        Kind::Liquid => NeighborRoute::Liquid,
+        Kind::Tnt => NeighborRoute::Tnt,
+        Kind::Door => NeighborRoute::Door,
+        Kind::Trapdoor => NeighborRoute::Trapdoor,
+        Kind::FenceGate => NeighborRoute::FenceGate,
+        Kind::Rail => NeighborRoute::Rail,
+        _ => NeighborRoute::None,
+    }
+}
+
 /// Per-`Block` [`Kind`] table computed once at boot by running [`classify`]
 /// over the whole registry and collapsing the kinds whose feature is off to
 /// [`Kind::Plain`]. Replaces every ad-hoc `classify` call on the runtime
@@ -838,6 +955,8 @@ pub struct BlockBehaviors {
     kinds: Box<[Kind]>,
     /// `update_shape` route per block id, built once by [`BlockBehaviors::build`].
     routes: Box<[ShapeRoute]>,
+    /// `neighbor_changed` route per block id, built once by [`BlockBehaviors::build`].
+    neighbor_routes: Box<[NeighborRoute]>,
     /// `BehaviorGates.fluids` — gates `schedule_fluid_tick` (fluid ticks
     /// schedule by `FluidKind`, not by block kind, so the kinds table
     /// alone can't cover it).
@@ -865,9 +984,12 @@ impl BlockBehaviors {
         // applies, else the gated kind (see [`shape_route_for`]).
         let routes: Box<[ShapeRoute]> =
             (0..Block::count()).map(|id| shape_route_for(Block(id as u16), kinds[id])).collect();
+        let neighbor_routes: Box<[NeighborRoute]> =
+            (0..Block::count()).map(|id| neighbor_route_for(Block(id as u16), kinds[id])).collect();
         Self {
             kinds,
             routes,
+            neighbor_routes,
             fluids: gates.fluids,
             scheduled_ticks: gates.scheduled_ticks,
         }
@@ -890,6 +1012,12 @@ impl BlockBehaviors {
     #[inline]
     pub fn shape_route(&self, block: Block) -> ShapeRoute {
         self.routes.get(block.0 as usize).copied().unwrap_or(ShapeRoute::ByKind(Kind::Plain))
+    }
+
+    /// The `neighbor_changed` route of `block` (`NeighborRoute::None` for air and plain blocks).
+    #[inline]
+    pub fn neighbor_route(&self, block: Block) -> NeighborRoute {
+        self.neighbor_routes.get(block.0 as usize).copied().unwrap_or(NeighborRoute::None)
     }
 
     /// Whether the profile runs fluid simulation (gates fluid scheduling).
@@ -2191,6 +2319,11 @@ pub fn on_neighbor_changed(
     neighbor_pos: BlockPos,
     source: Block,
 ) {
+    // O(1) LUT fast-skip before crossing the `dyn LevelAccess` boundary:
+    // air and >90% of solid blocks have no `neighborChanged` hook.
+    if state.is_air() || server.behaviors().neighbor_route(state.block()) == NeighborRoute::None {
+        return;
+    }
     on_neighbor_changed_dyn(server, pos, state, neighbor_pos, source);
 }
 
@@ -2203,203 +2336,41 @@ pub fn on_neighbor_changed_dyn(
     _neighbor_pos: BlockPos,
     source: Block,
 ) {
+    let route = crate::access::ShapeContext::behaviors(server).neighbor_route(state.block());
+    if route == NeighborRoute::None {
+        return;
+    }
     let server = &mut server;
-    // `RedstoneWireBlock.neighborChanged` (`RedstoneWireBlock`).
-    if redstone_wire::is_wire(state) {
-        redstone_wire_power::neighbor_changed(server, pos, state);
-        return;
-    }
-    // `HopperBlock.neighborChanged` → `checkPoweredState` (`HopperBlock`).
-    if state.block().name() == "minecraft:hopper" {
-        check_hopper_powered(server, pos, state);
-        return;
-    }
-    // `DiodeBlock.neighborChanged` (`DiodeBlock`).
-    if diode::is_diode(state) {
-        diode::neighbor_changed(server, pos, state);
-        return;
-    }
-    // `ShelfBlock.neighborChanged` (`ShelfBlock`): the power
-    // follows the neighbour signal; the shelf overrides the no-op default and
-    // has no support-tick arm below.
-    if crate::shelf::is_shelf(state.block().name()) {
-        crate::shelf::neighbor_changed(server, pos, state);
-        return;
-    }
-    // `BigDripleafBlock.neighborChanged` (`BigDripleafBlock`).
-    if state.block().name() == "minecraft:big_dripleaf" {
-        misc::big_dripleaf_neighbor_changed(server, pos, state);
-        return;
-    }
-    // `FrostedIceBlock.neighborChanged` (`FrostedIceBlock`): `block` is the
-    // notifying block (`Level.updateNeighborsAt(pos, sourceBlock)`, `Level`).
-    // Only a frosted-ice source (`block.defaultBlockState().is(this)`) with fewer than two
-    // frosted neighbours melts this cell; `super.neighborChanged` is the no-op default.
-    // Water or any other source leaves frosted ice alone.
-    if state.block().name() == "minecraft:frosted_ice" {
-        if source.name() == "minecraft:frosted_ice" {
-            misc::frosted_ice_neighbor_changed(server, pos);
-        }
-        return;
-    }
-    // `CandleBlock` has no `neighborChanged` override (the
-    // `BlockBehaviour` no-op default): a floating candle never pops or
-    // reticks when its neighbours change.
-    if misc::is_candle_block(state.block()) {
-        return;
-    }
-    // `RedstoneTorchBlock.neighborChanged` (`RedstoneTorchBlock`) arms the LIT flip.
-    // Torch survival is `updateShape` only (`BaseTorchBlock`), so the support path below skips torches.
-    if torch::is_torch(state) {
-        torch::neighbor_changed(server, pos, state);
-    }
-    // `CommandBlock.neighborChanged` (`CommandBlock`): the redstone power drives the block entity's `powered` flag.
-    if crate::command_block::is_command_block_name(state.block().name()) {
-        crate::command_block::neighbor_changed(server, pos, state);
-        return;
-    }
-    // `BellBlock.neighborChanged` (`BellBlock`): the redstone signal toggles `POWERED` and the rising edge rings.
-    if state.block().name() == "minecraft:bell" {
-        bell::neighbor_changed(server, pos, state);
-        return;
-    }
-    // `RedstoneLampBlock.neighborChanged` (`RedstoneLampBlock`).
-    if lamp::is_lamp(state) {
-        lamp::neighbor_changed(server, pos, state);
-    }
-    // `ChorusFlowerBlock`/`GrowingPlantBlock` also keep the no-op
-    // `BlockBehaviour.neighborChanged` default — their survival re-checks
-    // run from `update_shape` (`ChorusFlowerBlock.updateShape`,
-    // `GrowingPlantHeadBlock.updateShape` /
-    // `GrowingPlantBodyBlock.updateShape` schedule the delay-1 tick
-    // themselves), so the generic support-tick arms below must not fire.
-    if matches!(
-        state.block().name(),
-        "minecraft:chorus_flower"
-            | "minecraft:cave_vines"
-            | "minecraft:cave_vines_plant"
-            | "minecraft:kelp"
-            | "minecraft:kelp_plant"
-    ) {
-        return;
-    }
-    // `PistonHeadBlock.neighborChanged` (`PistonHeadBlock`).
-    if piston::is_piston_head(state) {
-        piston::head_neighbor_changed(server, pos, state, source);
-        return;
-    }
-    // `PistonBaseBlock.neighborChanged` (`PistonBaseBlock`): `checkIfExtend`.
-    if piston::is_piston_base(state) {
-        piston::check_if_extend(server, pos, state);
-        return;
-    }
-    // `SpongeBlock.neighborChanged` (`SpongeBlock`) —
-    // `tryAbsorbWater` before the `BlockBehaviour` no-op `super` body.
-    if state.block().name() == "minecraft:sponge" {
-        misc::sponge_try_absorb(server, pos);
-        return;
-    }
-    // `AbstractSkullBlock.neighborChanged` (`AbstractSkullBlock`).
-    let name = state.block().name();
-    if name.starts_with("minecraft:") && (name.ends_with("_head") || name.ends_with("_skull")) && prop(state, "powered").is_some() {
-        redstone::skull_neighbor_changed(server, pos, state);
-        return;
-    }
-    // `NoteBlock.neighborChanged` (`NoteBlock`).
-    if state.block().name() == "minecraft:note_block" {
-        redstone::note_block_neighbor_changed(server, pos, state);
-        return;
-    }
-    // `DispenserBlock.neighborChanged` (`DispenserBlock`); the
-    // dropper inherits it.
-    if matches!(state.block().name(), "minecraft:dispenser" | "minecraft:dropper") {
-        redstone::dispenser_neighbor_changed(server, pos, state);
-        return;
-    }
-    // `CrafterBlock.neighborChanged` (`CrafterBlock`).
-    if state.block().name() == "minecraft:crafter" {
-        redstone::crafter_neighbor_changed(server, pos, state);
-        return;
-    }
-    // `CopperBulbBlock.neighborChanged` (`CopperBulbBlock`) → `checkAndFlip`.
-    if state.block().name().ends_with("copper_bulb") {
-        redstone::copper_bulb_check_and_flip(server, pos, state);
-        return;
-    }
-    match crate::access::ShapeContext::behaviors(server).kind(state.block()) {
-        Liquid => crate::fluid::neighbor_changed(server, pos, state),
-        Tnt => misc::tnt_neighbor_changed(server, pos),
-        // `FallingBlock` has no `neighborChanged` (`FallingBlock` declares none; the `Block` default is a no-op).
-        Falling => {}
-        // `ConcretePowderBlock` has no `neighborChanged` (FallingBlock has none); its fall and hardening come from `updateShape`.
-        ConcretePowder => {}
-        // `ScaffoldingBlock` declares `onPlace` (`ScaffoldingBlock`) and `updateShape` only; a
-        // neighbour change schedules nothing.
-        Scaffold => {}
-        Door => {
-            // `DoorBlock.neighborChanged` (DoorBlock) runs before the shape sync below.
-            redstone::door_neighbor_changed(server, pos, state, source.name());
-        }
-        Trapdoor => redstone::trapdoor_neighbor_changed(server, pos, state),
-        FenceGate => redstone::fence_gate_neighbor_changed(server, pos, state),
-        // Torches are not in this family: `BaseTorchBlock.updateShape`
-        // (`BaseTorchBlock`) and `RedstoneWallTorchBlock.updateShape`
-        // (`RedstoneWallTorchBlock`) return air at once, and
-        // `RedstoneTorchBlock.neighborChanged` has no survival check.
-        // `attach::torch_shape` runs that synchronous pop in the `update_shape` pass.
-        Torch => {}
-        // `FaceAttachedHorizontalDirectionalBlock` subclasses (lever, button,
-        // grindstone, tripwire hook) override no `neighborChanged` (26.3 grep).
-        // Their survival pop is `updateShape` only (`FaceAttachedHorizontalDirectionalBlock`),
-        // which the `update_shape` pass runs through `attach::face_shape`.
-        FaceAttached => {}
-        // `BlockBehaviour.updateShape → !canSurvive → scheduleTick(1)` family
-        // (`SugarCaneBlock`, `CactusBlock`,
-        // `BushBlock` shape pops): the delayed tick re-checks
-        // survival in `tick_scheduled` and destroys with drops.
-        Ladder | Snow | BelowSturdy | Cluster => {
-            // The stems are exempt: `AttachedStemBlock.updateShape`
-            // (`AttachedStemBlock`) converts to the free stem on
-            // fruit removal *without* a survival check (the `trySetValue
-            // (StemBlock.AGE, 7)` return), and vanilla's `neighborChanged`
-            // never pops the stem classes — survival pops happen only in
-            // `updateShape` (`VegetationBlock`), which the
-            // `update_shape` pass runs. A scheduled re-check here would
-            // destroy the freshly converted stem over its support.
-            if misc::stem(state.block().name()).is_some()
-                || misc::attached_stem(state.block().name()).is_some()
-                // `VegetationBlock`/`SaplingBlock` define no `neighborChanged` (26.3 grep);
-                // their survival pop is `updateShape` only (`VegetationBlock`).
-                || misc::is_sapling(state.block().name())
-                // `MangrovePropaguleBlock` extends `SaplingBlock` (`MangrovePropaguleBlock`).
-                || state.block().name() == "minecraft:mangrove_propagule"
-                // `VineBlock`, `LilyPadBlock`, `FrogspawnBlock` and `ChorusPlantBlock`
-                // override no `neighborChanged` (26.3 grep), so `BlockBehaviour.neighborChanged`
-                // (`BlockBehaviour`) is a no-op for them; their survival pop is `updateShape` only.
-                || matches!(
-                    state.block().name(),
-                    "minecraft:vine" | "minecraft:lily_pad" | "minecraft:frogspawn"
-                )
-                // `BasePressurePlateBlock`, `CarpetBlock` and `MossyCarpetBlock` override only
-                // `updateShape` (`BasePressurePlateBlock`, `CarpetBlock`,
-                // `MossyCarpetBlock`); no `neighborChanged`.
-                || misc::is_pressure_plate(state.block())
-                || misc::is_carpet(state.block())
-                || state.block().name() == "minecraft:pale_moss_carpet"
-                // `VegetationBlock` (and so `SeagrassBlock`) overrides only `updateShape`
-                // (`VegetationBlock`, `SeagrassBlock`).
-                || state.block().name() == "minecraft:seagrass"
-            {
-                return;
+    match route {
+        NeighborRoute::None => {}
+        NeighborRoute::RedstoneWire => redstone_wire_power::neighbor_changed(server, pos, state),
+        NeighborRoute::Hopper => check_hopper_powered(server, pos, state),
+        NeighborRoute::Diode => diode::neighbor_changed(server, pos, state),
+        NeighborRoute::Shelf => crate::shelf::neighbor_changed(server, pos, state),
+        NeighborRoute::BigDripleaf => misc::big_dripleaf_neighbor_changed(server, pos, state),
+        NeighborRoute::FrostedIce => {
+            if source == state.block() {
+                misc::frosted_ice_neighbor_changed(server, pos);
             }
-            // The survival tick (`scheduleTick(pos, this, 1)` when `!canSurvive`) is scheduled by each class's
-            // `updateShape` (SugarCaneBlock, CactusBlock, ...), not by `neighborChanged`. None of these
-            // classes overrides `neighborChanged` in 26.3, so a neighbour change schedules nothing here.
         }
-        // `BaseRailBlock.neighborChanged` (`BaseRailBlock`) —
-        // pop when unsupported, else `updateState(state, level, pos, block)` (`BaseRailBlock`).
-        Rail => rails::neighbor_changed_dyn(*server, pos, state, source),
-        _ => {}
+        NeighborRoute::RedstoneTorch => torch::neighbor_changed(server, pos, state),
+        NeighborRoute::CommandBlock => crate::command_block::neighbor_changed(server, pos, state),
+        NeighborRoute::Bell => bell::neighbor_changed(server, pos, state),
+        NeighborRoute::RedstoneLamp => lamp::neighbor_changed(server, pos, state),
+        NeighborRoute::PistonHead => piston::head_neighbor_changed(server, pos, state, source),
+        NeighborRoute::PistonBase => piston::check_if_extend(server, pos, state),
+        NeighborRoute::Sponge => misc::sponge_try_absorb(server, pos),
+        NeighborRoute::Skull => redstone::skull_neighbor_changed(server, pos, state),
+        NeighborRoute::NoteBlock => redstone::note_block_neighbor_changed(server, pos, state),
+        NeighborRoute::Dispenser => redstone::dispenser_neighbor_changed(server, pos, state),
+        NeighborRoute::Crafter => redstone::crafter_neighbor_changed(server, pos, state),
+        NeighborRoute::CopperBulb => redstone::copper_bulb_check_and_flip(server, pos, state),
+        NeighborRoute::Liquid => crate::fluid::neighbor_changed(server, pos, state),
+        NeighborRoute::Tnt => misc::tnt_neighbor_changed(server, pos),
+        NeighborRoute::Door => redstone::door_neighbor_changed(server, pos, state, source.name()),
+        NeighborRoute::Trapdoor => redstone::trapdoor_neighbor_changed(server, pos, state),
+        NeighborRoute::FenceGate => redstone::fence_gate_neighbor_changed(server, pos, state),
+        NeighborRoute::Rail => rails::neighbor_changed_dyn(*server, pos, state, source),
     }
 }
 
@@ -3319,199 +3290,165 @@ pub fn tick_random_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: B
     }
 }
 
+/// Compact 1-byte random-tick dispatch tag indexed by `Block.0` (~1.2 KiB LUT),
+/// eliminating ~30 sequential string comparisons on every random-tick hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RandomTickKind {
+    Behavior = 0,
+    TurtleEgg,
+    DriedGhast,
+    RedstoneOre,
+    NetherPortal,
+    BambooSapling,
+    Vine,
+    Sapling,
+    Mushroom,
+    Nylium,
+    BambooStalk,
+    Crop,
+    Stem,
+    NetherWart,
+    Propagule,
+    PitcherCrop,
+    Eyeblossom,
+    PottedEyeblossom,
+    CopperChest,
+    CopperLantern,
+    WeatheringCopper,
+    BuddingAmethyst,
+    Cactus,
+    SugarCane,
+    SweetBerryBush,
+    ChorusFlower,
+    CaveVines,
+    NetherVinesHead,
+    Kelp,
+    Cocoa,
+    Ice,
+    Snow,
+}
+
+fn random_tick_kind_table() -> &'static [RandomTickKind] {
+    static TABLE: std::sync::OnceLock<Box<[RandomTickKind]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let count = mc_data::block::block_count();
+        let mut table = vec![RandomTickKind::Behavior; count];
+        for id in 0..count {
+            let name = Block(id as u16).name();
+            table[id] = if name == "minecraft:turtle_egg" {
+                RandomTickKind::TurtleEgg
+            } else if name == "minecraft:dried_ghast" {
+                RandomTickKind::DriedGhast
+            } else if redstone::is_redstone_ore(name) {
+                RandomTickKind::RedstoneOre
+            } else if name == "minecraft:nether_portal" {
+                RandomTickKind::NetherPortal
+            } else if name == "minecraft:bamboo_sapling" {
+                RandomTickKind::BambooSapling
+            } else if name == "minecraft:vine" {
+                RandomTickKind::Vine
+            } else if misc::is_sapling(name) {
+                RandomTickKind::Sapling
+            } else if misc::is_mushroom(name) {
+                RandomTickKind::Mushroom
+            } else if misc::is_nylium(name) {
+                RandomTickKind::Nylium
+            } else if name == "minecraft:bamboo" {
+                RandomTickKind::BambooStalk
+            } else if misc::crop(name).is_some() {
+                RandomTickKind::Crop
+            } else if misc::stem(name).is_some() {
+                RandomTickKind::Stem
+            } else if name == "minecraft:nether_wart" {
+                RandomTickKind::NetherWart
+            } else if name == "minecraft:mangrove_propagule" {
+                RandomTickKind::Propagule
+            } else if name == "minecraft:pitcher_crop" {
+                RandomTickKind::PitcherCrop
+            } else if matches!(name, "minecraft:open_eyeblossom" | "minecraft:closed_eyeblossom") {
+                RandomTickKind::Eyeblossom
+            } else if matches!(name, "minecraft:potted_open_eyeblossom" | "minecraft:potted_closed_eyeblossom") {
+                RandomTickKind::PottedEyeblossom
+            } else if misc::copper_chest_stage(name).is_some_and(|(_, waxed)| !waxed) {
+                RandomTickKind::CopperChest
+            } else if misc::copper_lantern_stage(name).is_some_and(|(_, waxed)| !waxed) {
+                RandomTickKind::CopperLantern
+            } else if misc::weathering_stage_of(name).is_some() {
+                RandomTickKind::WeatheringCopper
+            } else if name == "minecraft:budding_amethyst" {
+                RandomTickKind::BuddingAmethyst
+            } else if name == "minecraft:cactus" {
+                RandomTickKind::Cactus
+            } else if name == "minecraft:sugar_cane" {
+                RandomTickKind::SugarCane
+            } else if name == "minecraft:sweet_berry_bush" {
+                RandomTickKind::SweetBerryBush
+            } else if name == "minecraft:chorus_flower" {
+                RandomTickKind::ChorusFlower
+            } else if name == "minecraft:cave_vines" {
+                RandomTickKind::CaveVines
+            } else if matches!(name, "minecraft:twisting_vines" | "minecraft:weeping_vines") {
+                RandomTickKind::NetherVinesHead
+            } else if name == "minecraft:kelp" {
+                RandomTickKind::Kelp
+            } else if name == "minecraft:cocoa" {
+                RandomTickKind::Cocoa
+            } else if name == "minecraft:ice" {
+                RandomTickKind::Ice
+            } else if name == "minecraft:snow" {
+                RandomTickKind::Snow
+            } else {
+                RandomTickKind::Behavior
+            };
+        }
+        table.into_boxed_slice()
+    })
+}
+
 fn tick_random_inner(server: &mut &mut dyn LevelAccess, pos: BlockPos, state: BlockState) {
-    // `TurtleEggBlock.randomTick` (`TurtleEggBlock`).
-    if state.block().name() == "minecraft:turtle_egg" {
-        turtle_egg::random_tick(server, pos, state);
-        return;
-    }
-    // `DriedGhastBlock.randomTick` (`DriedGhastBlock`).
-    if state.block().name() == "minecraft:dried_ghast" {
-        dried_ghast::random_tick(server, pos, state);
-        return;
-    }
-    let name = state.block().name();
-    // `RedStoneOreBlock.randomTick` (`RedStoneOreBlock`).
-    if redstone::is_redstone_ore(name) {
-        redstone::ore_random_tick(server, pos, state);
-        return;
-    }
-    if name == "minecraft:nether_portal" {
-        crate::portal::nether_portal_random_tick(server, pos, state);
-        return;
-    }
-    if name == "minecraft:bamboo_sapling" {
-        misc::bamboo_sapling_random_tick(server, pos);
-        return;
-    }
-    // `VineBlock.randomTick` (`VineBlock`).
-    if name == "minecraft:vine" {
-        misc::vine_random_tick(server, pos, state);
-        return;
-    }
-    // The `SaplingBlock` class: tree growth through the host's live
-    // `FeatureLevel` bridge (`TreeGrower.growTree`).
-    if misc::is_sapling(name) {
-        misc::sapling_random_tick(server, pos, state);
-        return;
-    }
-    if misc::is_mushroom(name) {
-        misc::mushroom_random_tick(server, pos, state);
-        return;
-    }
-    if misc::is_nylium(name) {
-        misc::nylium_random_tick(server, pos);
-        return;
-    }
-    // `BambooStalkBlock.randomTick` (`BambooStalkBlock`).
-    if state.block().name() == "minecraft:bamboo" {
-        misc::bamboo_stalk_random_tick(server, pos, state);
-        return;
-    }
-    if misc::crop(state.block().name()).is_some() {
-        misc::crop_random_tick(server, pos, state);
-        return;
-    }
-    // `StemBlock.randomTick` (`StemBlock`): the growth roll
-    // steps `AGE`, a mature stem plants its fruit and becomes attached.
-    if misc::stem(state.block().name()).is_some() {
-        misc::stem_random_tick(server, pos, state);
-        return;
-    }
-    // `NetherWartBlock.randomTick` (`NetherWartBlock`): the 1/10
-    // age step (no light gate).
-    if state.block().name() == "minecraft:nether_wart" {
-        misc::nether_wart_random_tick(server, pos, state);
-        return;
-    }
-    // `MangrovePropaguleBlock.randomTick` (`MangrovePropaguleBlock`):
-    // hanging grows `AGE` one per tick, standing rolls 1/7 for the tree.
-    if state.block().name() == "minecraft:mangrove_propagule" {
-        misc::propagule_random_tick(server, pos, state);
-        return;
-    }
-    // `PitcherCropBlock.randomTick` (`PitcherCropBlock`): the
-    // `CropBlock.getGrowthSpeed` roll grows one stage.
-    if state.block().name() == "minecraft:pitcher_crop" {
-        misc::pitcher_random_tick(server, pos, state);
-        return;
-    }
-    // `PointedDripstoneBlock.randomTick` (`PointedDripstoneBlock`)
-    // + `SpeleothemBlock.randomTick` growth — dispatched on the
-    // `Speleothem` kind below (`dripstone::speleothem_random_tick`).
-    // `EyeblossomBlock.randomTick` (`EyeblossomBlock`): the flower
-    // follows `EYEBLOSSOM_OPEN`, plays the long switch sound and reschedules
-    // its neighbours (`misc::eyeblossom_random_tick`).
-    if matches!(
-        state.block().name(),
-        "minecraft:open_eyeblossom" | "minecraft:closed_eyeblossom"
-    ) {
-        misc::eyeblossom_random_tick(server, pos, state);
-        return;
-    }
-    // `FlowerPotBlock.randomTick` (`FlowerPotBlock`): the potted
-    // eyeblossoms follow `EYEBLOSSOM_OPEN` (`misc::potted_eyeblossom_random_tick`).
-    if matches!(state.block().name(), "minecraft:potted_open_eyeblossom" | "minecraft:potted_closed_eyeblossom") {
-        misc::potted_eyeblossom_random_tick(server, pos, state);
-        return;
-    }
-    // `WeatheringCopperChestBlock.randomTick` (`WeatheringCopperChestBlock`):
-    // the unwaxed copper chests oxidize over time.
-    if misc::copper_chest_stage(state.block().name()).is_some_and(|(_, waxed)| !waxed) {
-        misc::copper_chest_random_tick(server, pos, state);
-        return;
-    }
-    // `WeatheringLanternBlock.randomTick` (`WeatheringLanternBlock`)
-    // → `ChangeOverTimeBlock.changeOverTime` (`ChangeOverTimeBlock`):
-    // the unwaxed copper lanterns oxidize over time (the same step as the
-    // copper chests, no chest holds).
-    if misc::copper_lantern_stage(state.block().name()).is_some_and(|(_, waxed)| !waxed) {
-        misc::copper_lantern_random_tick(server, pos, state);
-        return;
-    }
-    // `ChangeOverTimeBlock.randomTick` (`ChangeOverTimeBlock`)
-    // for the remaining unwaxed `WeatheringCopper` families
-    // (`WeatheringCopper`: full copper, cut copper, chiseled
-    // copper, the grates).
-    if misc::weathering_stage_of(state.block().name()).is_some() {
-        misc::weathering_random_tick(server, pos, state);
-        return;
-    }
-    // `BuddingAmethystBlock.randomTick` (`BuddingAmethystBlock`).
-    if state.block().name() == "minecraft:budding_amethyst" {
-        misc::budding_amethyst_random_tick(server, pos);
-        return;
-    }
-    // `CactusBlock.randomTick` (`CactusBlock`).
-    if state.block().name() == "minecraft:cactus" {
-        misc::cactus_random_tick(server, pos, state);
-        return;
-    }
-    // `SugarCaneBlock.randomTick` (`SugarCaneBlock`): the
-    // age ladder to the 3-tall column.
-    if state.block().name() == "minecraft:sugar_cane" {
-        misc::sugar_cane_random_tick(server, pos, state);
-        return;
-    }
-    // `TurtleEggBlock.randomTick` (`TurtleEggBlock`): the
-    // hatch-chance roll on a sand base, crack then hatch.
-    if state.block().name() == "minecraft:turtle_egg" {
-        turtle_egg::random_tick(server, pos, state);
-        return;
-    }
-    // `SweetBerryBushBlock.randomTick` (`SweetBerryBushBlock`):
-    // the 1/5 age step under light 9.
-    if state.block().name() == "minecraft:sweet_berry_bush" {
-        misc::sweet_berry_random_tick(server, pos, state);
-        return;
-    }
-    // `ChorusFlowerBlock.randomTick` (`ChorusFlowerBlock`).
-    if state.block().name() == "minecraft:chorus_flower" {
-        misc::chorus_flower_random_tick_dyn(*server, pos, state);
-        return;
-    }
-    // `GrowingPlantHeadBlock.randomTick` (`GrowingPlantHeadBlock`)
-    // — `cave_vines` only (the body has no randomTick).
-    if state.block().name() == "minecraft:cave_vines" {
-        misc::cave_vines_random_tick(server, pos, state);
-        return;
-    }
-    // `GrowingPlantHeadBlock.randomTick` (`GrowingPlantHeadBlock`)
-    // for the nether vine heads (0.1 per tick into air); the bodies have no
-    // randomTick.
-    if matches!(state.block().name(), "minecraft:twisting_vines" | "minecraft:weeping_vines") {
-        misc::nether_vines_head_random_tick(server, pos, state);
-        return;
-    }
-    // `GrowingPlantHeadBlock.randomTick` (`GrowingPlantHeadBlock`)
-    // for `kelp` (`KelpBlock` passes `growPerTickProbability` =
-    // 0.14) — `kelp_plant` has no randomTick.
-    if state.block().name() == "minecraft:kelp" {
-        misc::kelp_random_tick(server, pos, state);
-        return;
-    }
-    // `CocoaBlock.randomTick` (`CocoaBlock`): the 1/5 age step.
-    if state.block().name() == "minecraft:cocoa" {
-        misc::cocoa_random_tick(server, pos, state);
-        return;
-    }
-    // `IceBlock.randomTick` (`IceBlock`): the block-light melt.
-    if state.block().name() == "minecraft:ice" {
-        misc::ice_random_tick(server, pos, state);
-        return;
-    }
-    // `SnowLayerBlock.randomTick` (`SnowLayerBlock`): the block-light melt.
-    if state.block().name() == "minecraft:snow" {
-        misc::snow_random_tick(server, pos, state);
-        return;
-    }
-    match crate::access::ShapeContext::behaviors(server).kind(state.block()) {
-        Leaf => leaves::leaf_random_tick(server, pos, state),
-        Soil => grow::soil_random_tick(server, pos, state),
-        // `PointedDripstoneBlock.randomTick` (`PointedDripstoneBlock`)
-        // + `SpeleothemBlock.randomTick` (`SpeleothemBlock`).
-        Speleothem => dripstone::speleothem_random_tick(server, pos, state),
-        _ => {}
+    let kind = random_tick_kind_table()
+        .get(state.block().0 as usize)
+        .copied()
+        .unwrap_or(RandomTickKind::Behavior);
+    match kind {
+        RandomTickKind::Behavior => match crate::access::ShapeContext::behaviors(server).kind(state.block()) {
+            Leaf => leaves::leaf_random_tick(server, pos, state),
+            Soil => grow::soil_random_tick(server, pos, state),
+            Speleothem => dripstone::speleothem_random_tick(server, pos, state),
+            _ => {}
+        },
+        RandomTickKind::TurtleEgg => turtle_egg::random_tick(server, pos, state),
+        RandomTickKind::DriedGhast => dried_ghast::random_tick(server, pos, state),
+        RandomTickKind::RedstoneOre => redstone::ore_random_tick(server, pos, state),
+        RandomTickKind::NetherPortal => crate::portal::nether_portal_random_tick(server, pos, state),
+        RandomTickKind::BambooSapling => misc::bamboo_sapling_random_tick(server, pos),
+        RandomTickKind::Vine => misc::vine_random_tick(server, pos, state),
+        RandomTickKind::Sapling => misc::sapling_random_tick(server, pos, state),
+        RandomTickKind::Mushroom => misc::mushroom_random_tick(server, pos, state),
+        RandomTickKind::Nylium => misc::nylium_random_tick(server, pos),
+        RandomTickKind::BambooStalk => misc::bamboo_stalk_random_tick(server, pos, state),
+        RandomTickKind::Crop => misc::crop_random_tick(server, pos, state),
+        RandomTickKind::Stem => misc::stem_random_tick(server, pos, state),
+        RandomTickKind::NetherWart => misc::nether_wart_random_tick(server, pos, state),
+        RandomTickKind::Propagule => misc::propagule_random_tick(server, pos, state),
+        RandomTickKind::PitcherCrop => misc::pitcher_random_tick(server, pos, state),
+        RandomTickKind::Eyeblossom => misc::eyeblossom_random_tick(server, pos, state),
+        RandomTickKind::PottedEyeblossom => misc::potted_eyeblossom_random_tick(server, pos, state),
+        RandomTickKind::CopperChest => misc::copper_chest_random_tick(server, pos, state),
+        RandomTickKind::CopperLantern => misc::copper_lantern_random_tick(server, pos, state),
+        RandomTickKind::WeatheringCopper => misc::weathering_random_tick(server, pos, state),
+        RandomTickKind::BuddingAmethyst => misc::budding_amethyst_random_tick(server, pos),
+        RandomTickKind::Cactus => misc::cactus_random_tick(server, pos, state),
+        RandomTickKind::SugarCane => misc::sugar_cane_random_tick(server, pos, state),
+        RandomTickKind::SweetBerryBush => misc::sweet_berry_random_tick(server, pos, state),
+        RandomTickKind::ChorusFlower => misc::chorus_flower_random_tick_dyn(*server, pos, state),
+        RandomTickKind::CaveVines => misc::cave_vines_random_tick(server, pos, state),
+        RandomTickKind::NetherVinesHead => misc::nether_vines_head_random_tick(server, pos, state),
+        RandomTickKind::Kelp => misc::kelp_random_tick(server, pos, state),
+        RandomTickKind::Cocoa => misc::cocoa_random_tick(server, pos, state),
+        RandomTickKind::Ice => misc::ice_random_tick(server, pos, state),
+        RandomTickKind::Snow => misc::snow_random_tick(server, pos, state),
     }
 }
 

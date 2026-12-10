@@ -515,10 +515,68 @@ pub enum LightLayer {
     Block,
 }
 
+/// Packed per-column light section states shared across sky & block engines (M6).
+/// Covers `MIN_LIGHT_SECTION..MIN_LIGHT_SECTION + MAX_LIGHT_SECTIONS` (`-5..=20`,
+/// all 26 Overworld/Nether/End light sections) in a single `[u8; 26]` per chunk
+/// instead of 2 × ~12 `FxHashMap<i64, i8>` entries per chunk, with an overflow map
+/// for any custom out-of-range section Y.
+#[derive(Default)]
+struct ColumnSectionStates {
+    columns: FxHashMap<ChunkPos, [u8; crate::chunk::MAX_LIGHT_SECTIONS]>,
+    overflow: FxHashMap<i64, i8>,
+}
+
+impl ColumnSectionStates {
+    #[inline]
+    fn get(&self, node: i64) -> i8 {
+        let sy = sec_y(node);
+        let idx = sy - crate::chunk::MIN_LIGHT_SECTION;
+        if (0..crate::chunk::MAX_LIGHT_SECTIONS as i32).contains(&idx) {
+            let cp = ChunkPos::new(sec_x(node), sec_z(node));
+            self.columns.get(&cp).map_or(0, |col| col[idx as usize] as i8)
+        } else {
+            self.overflow.get(&node).copied().unwrap_or(0)
+        }
+    }
+
+    /// Update `node` to `state`, returning the previous state (`0` if absent).
+    #[inline]
+    fn set(&mut self, node: i64, state: i8) -> i8 {
+        let sy = sec_y(node);
+        let idx = sy - crate::chunk::MIN_LIGHT_SECTION;
+        if (0..crate::chunk::MAX_LIGHT_SECTIONS as i32).contains(&idx) {
+            let cp = ChunkPos::new(sec_x(node), sec_z(node));
+            let i = idx as usize;
+            if state != 0 {
+                let col = self
+                    .columns
+                    .entry(cp)
+                    .or_insert([0u8; crate::chunk::MAX_LIGHT_SECTIONS]);
+                let old = col[i] as i8;
+                col[i] = state as u8;
+                old
+            } else if let Some(col) = self.columns.get_mut(&cp) {
+                let old = col[i] as i8;
+                col[i] = 0;
+                if col.iter().all(|&b| b == 0) {
+                    self.columns.remove(&cp);
+                }
+                old
+            } else {
+                0
+            }
+        } else if state != 0 {
+            self.overflow.insert(node, state).unwrap_or(0)
+        } else {
+            self.overflow.remove(&node).unwrap_or(0)
+        }
+    }
+}
+
 /// Per-layer engine state (`LayerLightSectionStorage` fields +
-/// `LightEngine` queues). Bookkeeping maps (`section_states`,
-/// `columns_with_sources`, `queued`, `deferred`) are engine-global like
-/// vanilla's; the BFS path itself never touches them.
+/// `LightEngine` queues). Bookkeeping maps (`columns_with_sources`,
+/// `queued`, `deferred`) are engine-global like vanilla's; `section_states`
+/// is shared on [`LevelLightEngine`]; the BFS path itself never touches them.
 pub struct LayerEngine {
     pub layer: LightLayer,
     /// `blockNodesToCheck` — positions to `check_node` on the next run,
@@ -531,9 +589,6 @@ pub struct LayerEngine {
     dec_head: usize,
     inc: Vec<i64>,
     inc_head: usize,
-    /// `sectionStates` (LayerLightSectionStorage): 0 = no entry;
-    /// bit 5 = has-data (non-empty section), low 5 bits = neighbor count.
-    section_states: FxHashMap<i64, i8>,
     /// `columnsWithSources` — zero-node per light-enabled column.
     columns_with_sources: FxHashSet<i64>,
     /// `queuedSections` (LayerLightSectionStorage): stored
@@ -582,6 +637,9 @@ pub struct LayerEngine {
     /// Work counters of the last `run_updates` (profiling only — never
     /// consulted by the engine itself).
     stats: UpdateStats,
+    /// When false (offline batch relight in `pregen.rs`), skip inserting into
+    /// `affected` and `changed` sets that are never drained offline.
+    track_dirty: bool,
 }
 
 /// Work counters for one `run_updates` call — profiling output only.
@@ -602,7 +660,6 @@ impl LayerEngine {
             dec_head: 0,
             inc: Vec::with_capacity(512),
             inc_head: 0,
-            section_states: FxHashMap::default(),
             columns_with_sources: FxHashSet::default(),
             queued: FxHashMap::default(),
             deferred: FxHashMap::default(),
@@ -617,6 +674,7 @@ impl LayerEngine {
             pending_unretain: FxHashSet::default(),
             memo: [(i64::MAX, None), (i64::MAX, None)],
             stats: UpdateStats::default(),
+            track_dirty: true,
         }
     }
 
@@ -687,7 +745,7 @@ impl LayerEngine {
         // either place drops the other, so a parked row can't shadow it.
         self.deferred.remove(&node);
         if let Some(slot) = chunk_slot_mut(world, layer, node) {
-            if slot.exists() || data.exists() {
+            if self.track_dirty && (slot.exists() || data.exists()) {
                 self.changed.insert(node);
             }
             *slot = data;
@@ -713,7 +771,7 @@ impl LayerEngine {
                     LightLayer::Block => &mut light.block,
                 };
                 let taken = std::mem::take(slot);
-                if taken.exists() {
+                if self.track_dirty && taken.exists() {
                     self.changed.insert(node);
                 }
                 taken
@@ -775,7 +833,8 @@ impl LayerEngine {
             && slot.exists()
         {
             let (rx, ry, rz) = (sec_rel(x) as usize, sec_rel(y) as usize, sec_rel(z) as usize);
-            if (!matches!(slot, LightData::Data(_)) || slot.get(rx, ry, rz) != level as u8)
+            if self.track_dirty
+                && (!matches!(slot, LightData::Data(_) | LightData::DataZero) || slot.get(rx, ry, rz) != level as u8)
                 && self.last_changed != Some(sec)
             {
                 self.changed.insert(sec);
@@ -792,13 +851,54 @@ impl LayerEngine {
         // write's neighbourhood is a no-op, so skip it (consecutive BFS writes
         // overwhelmingly share one neighbourhood). The memo is reset whenever
         // `affected` is drained.
-        let key = around_key(node);
-        if self.last_around != Some(key) {
-            around_and_at_block_pos(node, |s| {
-                self.affected.insert(s);
-            });
-            self.last_around = Some(key);
+        if self.track_dirty {
+            let key = around_key(node);
+            if self.last_around != Some(key) {
+                around_and_at_block_pos(node, |s| {
+                    self.affected.insert(s);
+                });
+                self.last_around = Some(key);
+            }
         }
+    }
+
+    /// Write `level` into an already-borrowed owning `chunk` (FT4: avoids
+    /// re-probing `world.chunk_mut` on in-chunk BFS hits). Returns `true` when
+    /// the section slot existed in `chunk`, or `false` if the caller must fall
+    /// back to `set_stored_level` (for a parked `deferred` row).
+    #[inline]
+    fn set_stored_level_in_chunk(&mut self, chunk: &mut Chunk, node: i64, level: i32) -> bool {
+        let (x, y, z) = (node_x(node), node_y(node), node_z(node));
+        let Some(idx) = light_idx(chunk, y >> 4) else {
+            return false;
+        };
+        let slot = match self.layer {
+            LightLayer::Sky => &mut chunk.light[idx].sky,
+            LightLayer::Block => &mut chunk.light[idx].block,
+        };
+        if !slot.exists() {
+            return false;
+        }
+        let sec = sec_node(x >> 4, y >> 4, z >> 4);
+        let (rx, ry, rz) = ((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
+        if self.track_dirty
+            && (!matches!(slot, LightData::Data(_) | LightData::DataZero) || slot.get(rx, ry, rz) != level as u8)
+            && self.last_changed != Some(sec)
+        {
+            self.changed.insert(sec);
+            self.last_changed = Some(sec);
+        }
+        slot.set(rx, ry, rz, level as u8);
+        if self.track_dirty {
+            let key = around_key(node);
+            if self.last_around != Some(key) {
+                around_and_at_block_pos(node, |s| {
+                    self.affected.insert(s);
+                });
+                self.last_around = Some(key);
+            }
+        }
+        true
     }
 
     /// `getDataLayerToWrite` (LayerLightSectionStorage): the layer,
@@ -823,50 +923,9 @@ impl LayerEngine {
     }
 
     // --- Section state bookkeeping (LayerLightSectionStorage) --
-
-    /// `updateSectionStatus(sectionNode, sectionEmpty)` (LayerLightSectionStorage).
-    fn update_section_status<W: LightWorld + ?Sized>(&mut self, world: &mut W, node: i64, empty: bool) {
-        // Vanilla order (LayerLightSectionStorage): compute the
-        // self state, return early if unchanged, else put SELF first, then
-        // bump the 26 neighbors.
-        let state = self.section_states.get(&node).copied().unwrap_or(0);
-        let has_data = !empty;
-        let new_state = if has_data { state | 32 } else { state & !32 };
-        if state == new_state {
-            return;
-        }
-        self.put_section_state(world, node, new_state);
-        let inc: i8 = if empty { -1 } else { 1 };
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if dx == 0 && dy == 0 && dz == 0 {
-                        continue;
-                    }
-                    let n = sec_offset(node, dx, dy, dz);
-                    let ns = self.section_states.get(&n).copied().unwrap_or(0);
-                    let count = (ns & 31) + inc;
-                    debug_assert!((0..=26).contains(&count), "neighbor count {count} out of range");
-                    let clamped = count.clamp(0, 26);
-                    let new_ns = (ns & !31) | (clamped & 31);
-                    if new_ns != ns {
-                        self.put_section_state(world, n, new_ns);
-                    }
-                }
-            }
-        }
-    }
-
-    /// `putSectionState` (LayerLightSectionStorage).
-    fn put_section_state<W: LightWorld + ?Sized>(&mut self, world: &mut W, node: i64, state: i8) {
-        if state != 0 {
-            if self.section_states.insert(node, state).unwrap_or(0) == 0 {
-                self.initialize_section(world, node);
-            }
-        } else if self.section_states.remove(&node).is_some() {
-            self.remove_section(node);
-        }
-    }
+    // `section_states` is shared on `LevelLightEngine` (identical across sky/block);
+    // `LevelLightEngine::update_section_status_node` drives `initialize_section`
+    // and `remove_section` on both engines in one pass.
 
     /// `initializeSection` (LayerLightSectionStorage) — create the
     /// layer (`createDataLayer`) and mark neighbors affected. A pending
@@ -885,11 +944,13 @@ impl LayerEngine {
         }
         self.on_node_added(world, node);
         // markSectionAndNeighborsAsAffected (LayerLightSectionStorage).
-        let (x, y, z) = (sec_x(node), sec_y(node), sec_z(node));
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    self.affected.insert(sec_node(x + dx, y + dy, z + dz));
+        if self.track_dirty {
+            let (x, y, z) = (sec_x(node), sec_y(node), sec_z(node));
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        self.affected.insert(sec_node(x + dx, y + dy, z + dz));
+                    }
                 }
             }
         }
@@ -1044,7 +1105,7 @@ impl LayerEngine {
 /// (bottom, y=0) 128-byte row to all 16 rows — the light a section inherits
 /// from the one above it.
 fn repeat_first_layer(data: &LightData) -> LightData {
-    if data.is_homogeneous() {
+    if data.is_homogeneous() || matches!(data, LightData::DataZero) {
         return data.clone();
     }
     let LightData::Data(d) = data else { return data.clone() };
@@ -1107,9 +1168,52 @@ impl LayerEngine {
             self.inc_head += 2;
             count += 1;
             let target = qentry::from_level(data);
+            let x = node_x(from);
+            let y = node_y(from);
+            let z = node_z(from);
+            let lx = (x & 15) as usize;
+            let ly = (y & 15) as usize;
+            let lz = (z & 15) as usize;
+            let own_pos = ChunkPos { x: x >> 4, z: z >> 4 };
+
+            // Fast path (FT4 + FG4): interior XZ nodes have all 6 neighbours
+            // inside `own_pos` and `empty_below == 0`, so one `chunk_mut` lookup
+            // serves both the read and write phases (and same-section Y nodes
+            // write directly to the materialized nibble slice without repeated
+            // `Arc::make_mut` or `LightWorld` map probes).
+            if lx > 0 && lx < 15 && lz > 0 && lz < 15
+                && let Some(chunk) = world.chunk_mut(own_pos)
+                && let Some(l_idx) = light_idx(chunk, y >> 4)
+                && match self.layer {
+                    LightLayer::Sky => chunk.light[l_idx].sky.exists(),
+                    LightLayer::Block => chunk.light[l_idx].block.exists(),
+                }
+            {
+                let from_level = match self.layer {
+                    LightLayer::Sky => chunk.light[l_idx].sky.get(lx, ly, lz) as i32,
+                    LightLayer::Block => chunk.light[l_idx].block.get(lx, ly, lz) as i32,
+                };
+                if qentry::is_increase_from_emission(data) && from_level < target {
+                    self.set_stored_level_in_chunk(chunk, from, target);
+                    if ly > 0 && ly < 15 {
+                        self.propagate_increase_same_section(chunk, l_idx, x, y, z, data, target);
+                    } else {
+                        self.propagate_increase_in_chunk(chunk, from, data, target);
+                    }
+                } else if from_level == target {
+                    if ly > 0 && ly < 15 {
+                        self.propagate_increase_same_section(chunk, l_idx, x, y, z, data, from_level);
+                    } else {
+                        self.propagate_increase_in_chunk(chunk, from, data, from_level);
+                    }
+                }
+                continue;
+            }
+
+            // General path (chunk borders or absent/deferred chunks):
             // One chunk lookup serves `from`'s own level and (in the common
             // no-write case) the whole neighbour scan.
-            let own = world.chunk(ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 });
+            let own = world.chunk(own_pos);
             let from_level = self.level_in(own, from).unwrap_or(0);
             if qentry::is_increase_from_emission(data) && from_level < target {
                 // Emission seed: raise `from` first (a write), then propagate.
@@ -1125,8 +1229,8 @@ impl LayerEngine {
                 };
                 let hits = self.gather_increase(&*world, own, from, data, from_level);
                 match self.layer {
-                    LightLayer::Sky => self.apply_increase_sky(world, hits, empty_below),
-                    LightLayer::Block => self.apply_increase_block(world, hits),
+                    LightLayer::Sky => self.apply_increase_sky(world, own_pos, hits, empty_below),
+                    LightLayer::Block => self.apply_increase_block(world, own_pos, hits),
                 }
             }
         }
@@ -1193,18 +1297,255 @@ impl LayerEngine {
             self.enqueue_decrease(node, PULL_LIGHT_IN);
         }
         if emission > 0 {
-            self.enqueue_increase(node, qentry::increase_emission(emission, shape::is_empty_shape(state)));
+            self.enqueue_increase(
+                node,
+                qentry::increase_emission(emission, shape::light_props(state).is_empty_shape()),
+            );
         }
     }
 
     /// `getEmission` (BlockLightEngine): emission when the column's
     /// light is enabled, else 0.
+    #[inline]
     fn get_emission(&self, node: i64, state: BlockState) -> i32 {
-        let emission = state.physics().light_emission as i32;
+        let emission = shape::light_props(state).emission() as i32;
         if emission > 0 && self.light_on_in_section(sec_of_block(node)) {
             emission
         } else {
             0
+        }
+    }
+
+    /// Same-section interior increase propagation (`lx, ly, lz in 1..15`):
+    /// disjointly borrows `chunk.sections` (immutable) and `chunk.light[l_idx]`
+    /// (mutable) so all 6 directions read blocks, compare light, materialize at
+    /// most once, and write nibbles directly into `&mut [u8; 2048]`.
+    #[inline]
+    fn propagate_increase_same_section(
+        &mut self,
+        chunk: &mut Chunk,
+        l_idx: usize,
+        x: i32,
+        y: i32,
+        z: i32,
+        data: i64,
+        from_level: i32,
+    ) {
+        let lx = (x & 15) as usize;
+        let ly = (y & 15) as usize;
+        let lz = (z & 15) as usize;
+        let max_new = from_level - 1;
+        let from_empty = qentry::is_from_empty_shape(data);
+        let sec_blocks = chunk
+            .section_index(y)
+            .and_then(|si| chunk.sections[si].as_deref())
+            .filter(|s| !s.has_only_air());
+        let sec_light = match self.layer {
+            LightLayer::Sky => &mut chunk.light[l_idx].sky,
+            LightLayer::Block => &mut chunk.light[l_idx].block,
+        };
+        let sec = sec_node(x >> 4, y >> 4, z >> 4);
+        let mut from_state_props: Option<(BlockState, shape::LightProps)> = None;
+        // Fast path: when `sec_light` is already a uniquely-owned materialized buffer
+        // (the common case for active BFS sections), read & write nibbles directly
+        // without repeated `LightData` dispatch or `Arc::make_mut`.
+        if let LightData::Data(d) = sec_light
+            && let Some(b) = std::sync::Arc::get_mut(d)
+        {
+            for dir in DIRS {
+                if !qentry::should_propagate(data, dir) {
+                    continue;
+                }
+                let (dx, dy, dz) = dir.step();
+                let tx = (lx as i32 + dx) as usize;
+                let ty = (ly as i32 + dy) as usize;
+                let tz = (lz as i32 + dz) as usize;
+                let index = crate::light::layer_index(tx, ty, tz);
+                let to_level = ((b[index >> 1] >> ((index & 1) * 4)) & 0xF) as i32;
+                if max_new <= to_level {
+                    continue;
+                }
+                let (new_level, to_empty) = if let Some(sb) = sec_blocks {
+                    let to_state = sb.get_block(tx, ty, tz);
+                    let tp = shape::light_props(to_state);
+                    let nl = from_level - tp.opacity();
+                    if nl <= to_level {
+                        continue;
+                    }
+                    if from_empty {
+                        if shape::shape_occludes_from_empty(to_state, tp, dir) {
+                            continue;
+                        }
+                    } else {
+                        let (fs, fp) = *from_state_props.get_or_insert_with(|| {
+                            let st = sb.get_block(lx, ly, lz);
+                            (st, shape::light_props(st))
+                        });
+                        if shape::shape_occludes_with_props(fs, fp, to_state, tp, dir) {
+                            continue;
+                        }
+                    }
+                    (nl, tp.is_empty_shape())
+                } else {
+                    (max_new, true)
+                };
+
+                let to = block_node(x + dx, y + dy, z + dz);
+                if self.track_dirty && self.last_changed != Some(sec) {
+                    self.changed.insert(sec);
+                    self.last_changed = Some(sec);
+                }
+                let byte_idx = index >> 1;
+                let shift = (index & 1) * 4;
+                b[byte_idx] = (b[byte_idx] & !(0xF << shift)) | ((new_level as u8 & 0xF) << shift);
+
+                if self.track_dirty {
+                    let key = around_key(to);
+                    if self.last_around != Some(key) {
+                        around_and_at_block_pos(to, |s| {
+                            self.affected.insert(s);
+                        });
+                        self.last_around = Some(key);
+                    }
+                }
+                if new_level > 1 {
+                    self.inc.push(to);
+                    self.inc.push(qentry::increase_skip(new_level, to_empty, dir.opposite()));
+                }
+            }
+            return;
+        }
+
+        for dir in DIRS {
+            if !qentry::should_propagate(data, dir) {
+                continue;
+            }
+            let (dx, dy, dz) = dir.step();
+            let tx = (lx as i32 + dx) as usize;
+            let ty = (ly as i32 + dy) as usize;
+            let tz = (lz as i32 + dz) as usize;
+            let index = crate::light::layer_index(tx, ty, tz);
+            let to_level = sec_light.get_index(index) as i32;
+            if max_new <= to_level {
+                continue;
+            }
+            let (new_level, to_empty) = if let Some(sb) = sec_blocks {
+                let to_state = sb.get_block(tx, ty, tz);
+                let tp = shape::light_props(to_state);
+                let nl = from_level - tp.opacity();
+                if nl <= to_level {
+                    continue;
+                }
+                if from_empty {
+                    if shape::shape_occludes_from_empty(to_state, tp, dir) {
+                        continue;
+                    }
+                } else {
+                    let (fs, fp) = *from_state_props.get_or_insert_with(|| {
+                        let st = sb.get_block(lx, ly, lz);
+                        (st, shape::light_props(st))
+                    });
+                    if shape::shape_occludes_with_props(fs, fp, to_state, tp, dir) {
+                        continue;
+                    }
+                }
+                (nl, tp.is_empty_shape())
+            } else {
+                // Air-only section: opacity = 1, empty occlusion shape; `from` is
+                // also air so neither side can occlude.
+                (max_new, true)
+            };
+
+            let to = block_node(x + dx, y + dy, z + dz);
+            if self.track_dirty && self.last_changed != Some(sec) {
+                self.changed.insert(sec);
+                self.last_changed = Some(sec);
+            }
+            let b = sec_light.materialize();
+            let byte_idx = index >> 1;
+            let shift = (index & 1) * 4;
+            b[byte_idx] = (b[byte_idx] & !(0xF << shift)) | ((new_level as u8 & 0xF) << shift);
+
+            if self.track_dirty {
+                let key = around_key(to);
+                if self.last_around != Some(key) {
+                    around_and_at_block_pos(to, |s| {
+                        self.affected.insert(s);
+                    });
+                    self.last_around = Some(key);
+                }
+            }
+            if new_level > 1 {
+                self.inc.push(to);
+                self.inc.push(qentry::increase_skip(new_level, to_empty, dir.opposite()));
+            }
+        }
+    }
+
+    /// Interior XZ increase propagation crossing section Y boundary (`ly == 0 || ly == 15`):
+    /// all 6 neighbours stay inside `chunk` and `empty_below == 0`.
+    #[inline]
+    fn propagate_increase_in_chunk(&mut self, chunk: &mut Chunk, from: i64, data: i64, from_level: i32) {
+        let mut hits = [None; 6];
+        let mut from_state_props: Option<(BlockState, shape::LightProps)> = None;
+        let from_empty = qentry::is_from_empty_shape(data);
+        let max_new = from_level - 1;
+        for (slot, dir) in hits.iter_mut().zip(DIRS) {
+            if !qentry::should_propagate(data, dir) {
+                continue;
+            }
+            let to = node_offset(from, dir);
+            let Some(to_level) = self.level_in(Some(chunk), to) else {
+                continue;
+            };
+            if max_new <= to_level {
+                continue;
+            }
+            let to_state = state_in(Some(chunk), to);
+            let tp = shape::light_props(to_state);
+            let new_level = from_level - tp.opacity();
+            if new_level <= to_level {
+                continue;
+            }
+            if from_empty {
+                if shape::shape_occludes_from_empty(to_state, tp, dir) {
+                    continue;
+                }
+            } else {
+                let (fs, fp) = *from_state_props.get_or_insert_with(|| {
+                    let st = state_in(Some(chunk), from);
+                    (st, shape::light_props(st))
+                });
+                if shape::shape_occludes_with_props(fs, fp, to_state, tp, dir) {
+                    continue;
+                }
+            }
+            *slot = Some(IncHit { dir, to, new_level, to_empty: tp.is_empty_shape() });
+        }
+        for hit in hits.into_iter().flatten() {
+            if !self.set_stored_level_in_chunk(chunk, hit.to, hit.new_level) {
+                let sec = sec_of_block(hit.to);
+                if let Some(slot) = self.deferred.get_mut(&sec) {
+                    slot.set(
+                        sec_rel(node_x(hit.to)) as usize,
+                        sec_rel(node_y(hit.to)) as usize,
+                        sec_rel(node_z(hit.to)) as usize,
+                        hit.new_level as u8,
+                    );
+                }
+                if self.track_dirty {
+                    let key = around_key(hit.to);
+                    if self.last_around != Some(key) {
+                        around_and_at_block_pos(hit.to, |s| {
+                            self.affected.insert(s);
+                        });
+                        self.last_around = Some(key);
+                    }
+                }
+            }
+            if hit.new_level > 1 {
+                self.enqueue_increase(hit.to, qentry::increase_skip(hit.new_level, hit.to_empty, hit.dir.opposite()));
+            }
         }
     }
 
@@ -1232,7 +1573,9 @@ impl LayerEngine {
     ) -> [Option<IncHit>; 6] {
         let mut hits = [None; 6];
         let own_pos = ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 };
-        let mut from_state = None;
+        let from_empty = qentry::is_from_empty_shape(data);
+        let mut from_state_props: Option<(BlockState, shape::LightProps)> = None;
+        let max_new = from_level - 1;
         for (slot, dir) in hits.iter_mut().zip(DIRS) {
             if !qentry::should_propagate(data, dir) {
                 continue;
@@ -1243,26 +1586,29 @@ impl LayerEngine {
             let Some(to_level) = self.level_in(to_chunk, to) else {
                 continue;
             };
-            let max_new = from_level - 1;
             if max_new <= to_level {
                 continue;
             }
             let to_state = state_in(to_chunk, to);
-            let new_level = from_level - shape::opacity(to_state);
+            let tp = shape::light_props(to_state);
+            let new_level = from_level - tp.opacity();
             if new_level <= to_level {
                 continue;
             }
-            let fs = *from_state.get_or_insert_with(|| {
-                if qentry::is_from_empty_shape(data) {
-                    BlockState::AIR
-                } else {
-                    state_in(own, from)
+            if from_empty {
+                if shape::shape_occludes_from_empty(to_state, tp, dir) {
+                    continue;
                 }
-            });
-            if shape::shape_occludes(fs, to_state, dir) {
-                continue;
+            } else {
+                let (fs, fp) = *from_state_props.get_or_insert_with(|| {
+                    let st = state_in(own, from);
+                    (st, shape::light_props(st))
+                });
+                if shape::shape_occludes_with_props(fs, fp, to_state, tp, dir) {
+                    continue;
+                }
             }
-            *slot = Some(IncHit { dir, to, new_level, to_empty: shape::is_empty_shape(to_state) });
+            *slot = Some(IncHit { dir, to, new_level, to_empty: tp.is_empty_shape() });
         }
         hits
     }
@@ -1300,8 +1646,10 @@ impl LayerEngine {
             let (mut to_emission, mut to_empty) = (0, false);
             if zero && with_emission {
                 let to_state = state_in(to_chunk, to);
-                to_emission = self.get_emission(to, to_state);
-                to_empty = shape::is_empty_shape(to_state);
+                let tp = shape::light_props(to_state);
+                let em = tp.emission() as i32;
+                to_emission = if em > 0 && self.light_on_in_section(sec_of_block(to)) { em } else { 0 };
+                to_empty = tp.is_empty_shape();
             }
             *slot = Some(DecHit { dir, to, to_level, zero, to_emission, to_empty });
         }
@@ -1310,15 +1658,60 @@ impl LayerEngine {
 
     /// `BlockLightEngine.propagateIncrease` (BlockLightEngine).
     fn propagate_increase_block<W: LightWorld + ?Sized>(&mut self, world: &mut W, from: i64, data: i64, from_level: i32) {
-        let own = world.chunk(ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 });
+        let own_pos = ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 };
+        let own = world.chunk(own_pos);
         let hits = self.gather_increase(&*world, own, from, data, from_level);
-        self.apply_increase_block(world, hits);
+        self.apply_increase_block(world, own_pos, hits);
     }
 
     /// Write phase of `propagateIncrease` for the block layer: hits in
     /// direction order.
     #[inline]
-    fn apply_increase_block<W: LightWorld + ?Sized>(&mut self, world: &mut W, hits: [Option<IncHit>; 6]) {
+    fn apply_increase_block<W: LightWorld + ?Sized>(
+        &mut self,
+        world: &mut W,
+        own_pos: ChunkPos,
+        hits: [Option<IncHit>; 6],
+    ) {
+        let mut any = false;
+        let mut any_cross = false;
+        for h in hits.iter().flatten() {
+            any = true;
+            if (node_x(h.to) >> 4) != own_pos.x || (node_z(h.to) >> 4) != own_pos.z {
+                any_cross = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        if !any_cross && let Some(chunk) = world.chunk_mut(own_pos) {
+            for hit in hits.into_iter().flatten() {
+                if !self.set_stored_level_in_chunk(chunk, hit.to, hit.new_level) {
+                    let sec = sec_of_block(hit.to);
+                    if let Some(slot) = self.deferred.get_mut(&sec) {
+                        slot.set(
+                            sec_rel(node_x(hit.to)) as usize,
+                            sec_rel(node_y(hit.to)) as usize,
+                            sec_rel(node_z(hit.to)) as usize,
+                            hit.new_level as u8,
+                        );
+                    }
+                    if self.track_dirty {
+                        let key = around_key(hit.to);
+                        if self.last_around != Some(key) {
+                            around_and_at_block_pos(hit.to, |s| {
+                                self.affected.insert(s);
+                            });
+                            self.last_around = Some(key);
+                        }
+                    }
+                }
+                if hit.new_level > 1 {
+                    self.enqueue_increase(hit.to, qentry::increase_skip(hit.new_level, hit.to_empty, hit.dir.opposite()));
+                }
+            }
+            return;
+        }
         for hit in hits.into_iter().flatten() {
             self.set_stored_level(world, hit.to, hit.new_level);
             if hit.new_level > 1 {
@@ -1329,6 +1722,66 @@ impl LayerEngine {
 
     /// `BlockLightEngine.propagateDecrease` (BlockLightEngine).
     fn propagate_decrease_block<W: LightWorld + ?Sized>(&mut self, world: &mut W, from: i64, data: i64) {
+        let x = node_x(from);
+        let z = node_z(from);
+        let lx = x & 15;
+        let lz = z & 15;
+        let own_pos = ChunkPos { x: x >> 4, z: z >> 4 };
+        if lx > 0 && lx < 15 && lz > 0 && lz < 15
+            && let Some(chunk) = world.chunk_mut(own_pos)
+        {
+            let old_from_level = qentry::from_level(data);
+            let mut hits = [None; 6];
+            for (slot, dir) in hits.iter_mut().zip(DIRS) {
+                if !qentry::should_propagate(data, dir) {
+                    continue;
+                }
+                let to = node_offset(from, dir);
+                let Some(to_level) = self.level_in(Some(chunk), to) else {
+                    continue;
+                };
+                if to_level == 0 {
+                    continue;
+                }
+                let zero = to_level <= old_from_level - 1;
+                let (mut to_emission, mut to_empty) = (0, false);
+                if zero {
+                    let to_state = state_in(Some(chunk), to);
+                    let tp = shape::light_props(to_state);
+                    let em = tp.emission() as i32;
+                    to_emission = if em > 0 && self.light_on_in_section(sec_of_block(to)) { em } else { 0 };
+                    to_empty = tp.is_empty_shape();
+                }
+                *slot = Some(DecHit { dir, to, to_level, zero, to_emission, to_empty });
+            }
+            for hit in hits.into_iter().flatten() {
+                let (to, dir, to_level) = (hit.to, hit.dir, hit.to_level);
+                if hit.zero {
+                    if !self.set_stored_level_in_chunk(chunk, to, 0) {
+                        let sec = sec_of_block(to);
+                        if let Some(slot) = self.deferred.get_mut(&sec) {
+                            slot.set(sec_rel(node_x(to)) as usize, sec_rel(node_y(to)) as usize, sec_rel(node_z(to)) as usize, 0);
+                        }
+                        if self.track_dirty {
+                            let key = around_key(to);
+                            if self.last_around != Some(key) {
+                                around_and_at_block_pos(to, |s| { self.affected.insert(s); });
+                                self.last_around = Some(key);
+                            }
+                        }
+                    }
+                    if hit.to_emission < to_level {
+                        self.enqueue_decrease(to, qentry::decrease_skip(to_level, dir.opposite()));
+                    }
+                    if hit.to_emission > 0 {
+                        self.enqueue_increase(to, qentry::increase_emission(hit.to_emission, hit.to_empty));
+                    }
+                } else {
+                    self.enqueue_increase(to, qentry::increase_only(to_level, false, dir.opposite()));
+                }
+            }
+            return;
+        }
         let hits = self.gather_decrease(&*world, from, data, true);
         for hit in hits.into_iter().flatten() {
             let (to, dir, to_level) = (hit.to, hit.dir, hit.to_level);
@@ -1357,18 +1810,18 @@ impl LayerEngine {
             let Some(sec) = sec else { continue };
             // `findBlocks` → `section.maybeHas` (ChunkAccess): skip
             // the 4096-cell scan when no palette entry can emit.
-            if !sec.maybe_has(|v| BlockState(v).physics().light_emission != 0) {
+            if !sec.maybe_has(|v| shape::light_props(BlockState(v)).emission() != 0) {
                 continue;
             }
             let base_y = (min_section + i as i32) * 16;
             let base_x = pos.x << 4;
             let base_z = pos.z << 4;
             sec.states.for_each_value(|v, x, y, z| {
-                let st = BlockState(v);
-                let emission = st.physics().light_emission as i32;
+                let props = shape::light_props(BlockState(v));
+                let emission = props.emission() as i32;
                 if emission > 0 {
                     let node = block_node(base_x + x as i32, base_y + y as i32, base_z + z as i32);
-                    self.enqueue_increase(node, qentry::increase_emission(emission, shape::is_empty_shape(st)));
+                    self.enqueue_increase(node, qentry::increase_emission(emission, props.is_empty_shape()));
                 }
             });
         }
@@ -1381,7 +1834,7 @@ impl LayerEngine {
         let cx = block_to_sec(x);
         let cz = block_to_sec(z);
         match self.chunk(world, cx, cz) {
-            Some(c) => c.sky_sources.lowest_source_y(sec_rel(x) as usize, sec_rel(z) as usize),
+            Some(c) => SkyLightSources::lowest_source_y_in_chunk(c, sec_rel(x) as usize, sec_rel(z) as usize),
             None => default,
         }
     }
@@ -1491,25 +1944,119 @@ impl LayerEngine {
     /// `SkyLightEngine.propagateIncrease` (SkyLightEngine).
     fn propagate_increase_sky<W: LightWorld + ?Sized>(&mut self, world: &mut W, from: i64, data: i64, from_level: i32) {
         let empty_below = self.count_empty_sections_below_if_at_border(world, from);
-        let own = world.chunk(ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 });
+        let own_pos = ChunkPos { x: node_x(from) >> 4, z: node_z(from) >> 4 };
+        let own = world.chunk(own_pos);
         let hits = self.gather_increase(&*world, own, from, data, from_level);
-        self.apply_increase_sky(world, hits, empty_below);
+        self.apply_increase_sky(world, own_pos, hits, empty_below);
     }
 
     /// Write phase of `propagateIncrease` for the sky layer.
     #[inline]
-    fn apply_increase_sky<W: LightWorld + ?Sized>(&mut self, world: &mut W, hits: [Option<IncHit>; 6], empty_below: i32) {
+    fn apply_increase_sky<W: LightWorld + ?Sized>(
+        &mut self,
+        world: &mut W,
+        own_pos: ChunkPos,
+        hits: [Option<IncHit>; 6],
+        empty_below: i32,
+    ) {
+        let mut any = false;
+        let mut any_cross = false;
+        for h in hits.iter().flatten() {
+            any = true;
+            if (node_x(h.to) >> 4) != own_pos.x || (node_z(h.to) >> 4) != own_pos.z {
+                any_cross = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        if !any_cross && empty_below == 0 && let Some(chunk) = world.chunk_mut(own_pos) {
+            for hit in hits.into_iter().flatten() {
+                if !self.set_stored_level_in_chunk(chunk, hit.to, hit.new_level) {
+                    let sec = sec_of_block(hit.to);
+                    if let Some(slot) = self.deferred.get_mut(&sec) {
+                        slot.set(
+                            sec_rel(node_x(hit.to)) as usize,
+                            sec_rel(node_y(hit.to)) as usize,
+                            sec_rel(node_z(hit.to)) as usize,
+                            hit.new_level as u8,
+                        );
+                    }
+                    if self.track_dirty {
+                        let key = around_key(hit.to);
+                        if self.last_around != Some(key) {
+                            around_and_at_block_pos(hit.to, |s| { self.affected.insert(s); });
+                            self.last_around = Some(key);
+                        }
+                    }
+                }
+                if hit.new_level > 1 {
+                    self.enqueue_increase(hit.to, qentry::increase_skip(hit.new_level, hit.to_empty, hit.dir.opposite()));
+                }
+            }
+            return;
+        }
         for hit in hits.into_iter().flatten() {
             self.set_stored_level(world, hit.to, hit.new_level);
             if hit.new_level > 1 {
                 self.enqueue_increase(hit.to, qentry::increase_skip(hit.new_level, hit.to_empty, hit.dir.opposite()));
             }
-            self.propagate_from_empty_sections(world, hit.to, hit.dir, hit.new_level, true, empty_below);
+            if empty_below != 0 {
+                self.propagate_from_empty_sections(world, hit.to, hit.dir, hit.new_level, true, empty_below);
+            }
         }
     }
 
     /// `SkyLightEngine.propagateDecrease` (SkyLightEngine).
     fn propagate_decrease_sky<W: LightWorld + ?Sized>(&mut self, world: &mut W, from: i64, data: i64) {
+        let x = node_x(from);
+        let z = node_z(from);
+        let lx = x & 15;
+        let lz = z & 15;
+        let own_pos = ChunkPos { x: x >> 4, z: z >> 4 };
+        if lx > 0 && lx < 15 && lz > 0 && lz < 15
+            && let Some(chunk) = world.chunk_mut(own_pos)
+        {
+            // Interior XZ: `empty_below == 0` guaranteed and all 6 neighbours stay in `chunk`.
+            let old_from_level = qentry::from_level(data);
+            let mut hits = [None; 6];
+            for (slot, dir) in hits.iter_mut().zip(DIRS) {
+                if !qentry::should_propagate(data, dir) {
+                    continue;
+                }
+                let to = node_offset(from, dir);
+                let Some(to_level) = self.level_in(Some(chunk), to) else {
+                    continue;
+                };
+                if to_level == 0 {
+                    continue;
+                }
+                let zero = to_level <= old_from_level - 1;
+                *slot = Some(DecHit { dir, to, to_level, zero, to_emission: 0, to_empty: false });
+            }
+            for hit in hits.into_iter().flatten() {
+                let (to, dir, to_level) = (hit.to, hit.dir, hit.to_level);
+                if hit.zero {
+                    if !self.set_stored_level_in_chunk(chunk, to, 0) {
+                        let sec = sec_of_block(to);
+                        if let Some(slot) = self.deferred.get_mut(&sec) {
+                            slot.set(sec_rel(node_x(to)) as usize, sec_rel(node_y(to)) as usize, sec_rel(node_z(to)) as usize, 0);
+                        }
+                        if self.track_dirty {
+                            let key = around_key(to);
+                            if self.last_around != Some(key) {
+                                around_and_at_block_pos(to, |s| { self.affected.insert(s); });
+                                self.last_around = Some(key);
+                            }
+                        }
+                    }
+                    self.enqueue_decrease(to, qentry::decrease_skip(to_level, dir.opposite()));
+                } else {
+                    self.enqueue_increase(to, qentry::increase_only(to_level, false, dir.opposite()));
+                }
+            }
+            return;
+        }
         let empty_below = self.count_empty_sections_below_if_at_border(world, from);
         let hits = self.gather_decrease(&*world, from, data, false);
         for hit in hits.into_iter().flatten() {
@@ -1517,7 +2064,9 @@ impl LayerEngine {
             if hit.zero {
                 self.set_stored_level(world, to, 0);
                 self.enqueue_decrease(to, qentry::decrease_skip(to_level, dir.opposite()));
-                self.propagate_from_empty_sections(world, to, dir, to_level, false, empty_below);
+                if empty_below != 0 {
+                    self.propagate_from_empty_sections(world, to, dir, to_level, false, empty_below);
+                }
             } else {
                 self.enqueue_increase(to, qentry::increase_only(to_level, false, dir.opposite()));
             }
@@ -1599,7 +2148,8 @@ impl LayerEngine {
             return;
         }
         let sources = match world.chunk(pos) {
-            Some(c) => c.sky_sources.clone(),
+            Some(c) if c.sky_sources.is_populated() => c.sky_sources.clone(),
+            Some(c) => SkyLightSources::fill_from_new(c),
             // An all-sentinel map reads `NEG_INF` everywhere, whatever the
             // level range (`emptyChunkSources`).
             None => SkyLightSources::default(),
@@ -1633,7 +2183,7 @@ impl LayerEngine {
                 }
                 empty
             });
-            if filled == Some(true) {
+            if self.track_dirty && filled == Some(true) {
                 self.changed.insert(node);
             }
             sy -= 1;
@@ -1655,7 +2205,13 @@ impl LayerEngine {
         let src = |world: &W, dx: i32, dz: i32| -> SkyLightSources {
             world
                 .chunk(ChunkPos { x: pos.x + dx, z: pos.z + dz })
-                .map(|c| c.sky_sources.clone())
+                .map(|c| {
+                    if c.sky_sources.is_populated() {
+                        c.sky_sources.clone()
+                    } else {
+                        SkyLightSources::fill_from_new(c)
+                    }
+                })
                 .unwrap_or_default()
         };
         let own = src(world, 0, 0);
@@ -1663,6 +2219,12 @@ impl LayerEngine {
         let south = src(world, 0, 1);
         let west = src(world, -1, 0);
         let east = src(world, 1, 0);
+        let own_highest = own.highest_lowest_source_y();
+        let any_neighbor_highest = north
+            .highest_lowest_source_y()
+            .max(south.highest_lowest_source_y())
+            .max(west.highest_lowest_source_y())
+            .max(east.highest_lowest_source_y());
         let mut sy = top - 1;
         while sy >= bottom {
             let sec = sec_node(pos.x, sy, pos.z);
@@ -1699,47 +2261,126 @@ impl LayerEngine {
             };
             // `changed.insert(sec)` is idempotent: once per section.
             let mut changed_marked = false;
-            for z in 0..16usize {
-                for x in 0..16usize {
-                    let lowest = own.lowest_source_y(x, z);
-                    if lowest > section_max_y {
-                        continue;
-                    }
-                    let n_low = if z == 0 { north.lowest_source_y(x, 15) } else { own.lowest_source_y(x, z - 1) };
-                    let s_low = if z == 15 { south.lowest_source_y(x, 0) } else { own.lowest_source_y(x, z + 1) };
-                    let w_low = if x == 0 { west.lowest_source_y(15, z) } else { own.lowest_source_y(x - 1, z) };
-                    let e_low = if x == 15 { east.lowest_source_y(0, z) } else { own.lowest_source_y(x + 1, z) };
-                    let neighbor_lowest = n_low.max(s_low).max(w_low).max(e_low);
-
-                    let mut y = section_max_y;
-                    while y >= section_min_y.max(lowest) {
-                        // dataLayer.set — inside the existing layer.
-                        if let Some(slot) = slot.as_deref_mut() {
-                            if slot_in_chunk
-                                && !changed_marked
-                                && (!matches!(slot, LightData::Data(_)) || slot.get(x, (y & 15) as usize, z) != 15)
-                            {
-                                self.changed.insert(sec);
-                                changed_marked = true;
+            if own_highest <= section_min_y {
+                // O(1) full-sky section fast path (EM8): every column in this chunk has
+                // `lowest_source_y <= section_min_y`, so all 4,096 blocks get level 15.
+                // Share the static `[0xFF; 2048]` `Arc` under `track_dirty` to avoid a
+                // 2 KiB heap allocation + memset per full-sky section while keeping
+                // materialized `LightData::Data` variant and wire bytes bit-exact.
+                if let Some(slot) = slot.as_deref_mut() {
+                    if self.track_dirty {
+                        let full = LightData::full_15_arc();
+                        let already_full_data = match slot {
+                            LightData::Data(d) => {
+                                std::sync::Arc::ptr_eq(d, full) || d.iter().all(|&b| b == 0xFF)
                             }
-                            slot.set(x, (y & 15) as usize, z, 15);
+                            _ => false,
+                        };
+                        if slot_in_chunk && !already_full_data {
+                            self.changed.insert(sec);
+                            changed_marked = true;
                         }
-                        if y == lowest || y < neighbor_lowest {
-                            let node = block_node(section_min_x + x as i32, y, section_min_z + z as i32);
-                            // `enqueue_increase`, on the moved-out queue.
-                            inc.push(node);
-                            inc.push(qentry::sky_source(
-                                y == lowest,
-                                y < n_low,
-                                y < s_low,
-                                y < w_low,
-                                y < e_low,
-                            ));
+                        if !already_full_data {
+                            *slot = LightData::Data(std::sync::Arc::clone(full));
                         }
-                        y -= 1;
+                    } else {
+                        slot.fill(15);
                     }
-                    if lowest < section_min_y {
-                        sources_below = true;
+                }
+                if own_highest < section_min_y && any_neighbor_highest <= section_min_y {
+                    // No own column ends at `section_min_y` and no neighbor column
+                    // can shadow any border block in `[section_min_y, section_max_y]`.
+                    sources_below = true;
+                } else {
+                    for z in 0..16usize {
+                        let z_border = z == 0 || z == 15;
+                        for x in 0..16usize {
+                            let lowest = own.lowest_source_y(x, z);
+                            if lowest < section_min_y {
+                                sources_below = true;
+                            }
+                            if !z_border && x != 0 && x != 15 {
+                                if lowest == section_min_y {
+                                    let node = block_node(
+                                        section_min_x + x as i32,
+                                        section_min_y,
+                                        section_min_z + z as i32,
+                                    );
+                                    inc.push(node);
+                                    inc.push(qentry::sky_source(true, false, false, false, false));
+                                }
+                                continue;
+                            }
+                            let n_low = if z == 0 { north.lowest_source_y(x, 15) } else { own.lowest_source_y(x, z - 1) };
+                            let s_low = if z == 15 { south.lowest_source_y(x, 0) } else { own.lowest_source_y(x, z + 1) };
+                            let w_low = if x == 0 { west.lowest_source_y(15, z) } else { own.lowest_source_y(x - 1, z) };
+                            let e_low = if x == 15 { east.lowest_source_y(0, z) } else { own.lowest_source_y(x + 1, z) };
+                            let neighbor_lowest = n_low.max(s_low).max(w_low).max(e_low);
+                            if neighbor_lowest <= section_min_y && lowest < section_min_y {
+                                continue;
+                            }
+                            let mut y = section_max_y.min(neighbor_lowest - 1).max(section_min_y);
+                            while y >= section_min_y {
+                                if y == lowest || y < neighbor_lowest {
+                                    let node = block_node(section_min_x + x as i32, y, section_min_z + z as i32);
+                                    inc.push(node);
+                                    inc.push(qentry::sky_source(
+                                        y == lowest,
+                                        y < n_low,
+                                        y < s_low,
+                                        y < w_low,
+                                        y < e_low,
+                                    ));
+                                }
+                                y -= 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        let lowest = own.lowest_source_y(x, z);
+                        if lowest > section_max_y {
+                            continue;
+                        }
+                        let n_low = if z == 0 { north.lowest_source_y(x, 15) } else { own.lowest_source_y(x, z - 1) };
+                        let s_low = if z == 15 { south.lowest_source_y(x, 0) } else { own.lowest_source_y(x, z + 1) };
+                        let w_low = if x == 0 { west.lowest_source_y(15, z) } else { own.lowest_source_y(x - 1, z) };
+                        let e_low = if x == 15 { east.lowest_source_y(0, z) } else { own.lowest_source_y(x + 1, z) };
+                        let neighbor_lowest = n_low.max(s_low).max(w_low).max(e_low);
+
+                        let mut y = section_max_y;
+                        while y >= section_min_y.max(lowest) {
+                            // dataLayer.set — inside the existing layer.
+                            if let Some(slot) = slot.as_deref_mut() {
+                                if self.track_dirty
+                                    && slot_in_chunk
+                                    && !changed_marked
+                                    && (!matches!(slot, LightData::Data(_)) || slot.get(x, (y & 15) as usize, z) != 15)
+                                {
+                                    self.changed.insert(sec);
+                                    changed_marked = true;
+                                }
+                                slot.set(x, (y & 15) as usize, z, 15);
+                            }
+                            if y == lowest || y < neighbor_lowest {
+                                let node = block_node(section_min_x + x as i32, y, section_min_z + z as i32);
+                                // `enqueue_increase`, on the moved-out queue.
+                                inc.push(node);
+                                inc.push(qentry::sky_source(
+                                    y == lowest,
+                                    y < n_low,
+                                    y < s_low,
+                                    y < w_low,
+                                    y < e_low,
+                                ));
+                            }
+                            y -= 1;
+                        }
+                        if lowest < section_min_y {
+                            sources_below = true;
+                        }
                     }
                 }
             }
@@ -1787,6 +2428,8 @@ pub struct DirtyLightSection {
 pub struct LevelLightEngine {
     sky: Option<LayerEngine>,
     block: Option<LayerEngine>,
+    /// Shared per-column `sectionStates` (identical across sky and block layers).
+    section_states: ColumnSectionStates,
 }
 
 impl LevelLightEngine {
@@ -1795,6 +2438,72 @@ impl LevelLightEngine {
         Self {
             sky: has_sky.then(|| LayerEngine::new(LightLayer::Sky)),
             block: has_block.then(|| LayerEngine::new(LightLayer::Block)),
+            section_states: ColumnSectionStates::default(),
+        }
+    }
+
+    fn put_section_state<W: LightWorld + ?Sized>(&mut self, world: &mut W, node: i64, state: i8) {
+        let old = self.section_states.set(node, state);
+        if state != 0 {
+            if old == 0 {
+                if let Some(e) = &mut self.block {
+                    e.initialize_section(world, node);
+                }
+                if let Some(e) = &mut self.sky {
+                    e.initialize_section(world, node);
+                }
+            }
+        } else if old != 0 {
+            if let Some(e) = &mut self.block {
+                e.remove_section(node);
+            }
+            if let Some(e) = &mut self.sky {
+                e.remove_section(node);
+            }
+        }
+    }
+
+    fn update_section_status_node<W: LightWorld + ?Sized>(&mut self, world: &mut W, node: i64, empty: bool) {
+        if self.block.is_none() && self.sky.is_none() {
+            return;
+        }
+        let state = self.section_states.get(node);
+        let has_data = !empty;
+        let new_state = if has_data { state | 32 } else { state & !32 };
+        if state == new_state {
+            return;
+        }
+        self.put_section_state(world, node, new_state);
+        let inc: i8 = if empty { -1 } else { 1 };
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let n = sec_offset(node, dx, dy, dz);
+                    let ns = self.section_states.get(n);
+                    let count = (ns & 31) + inc;
+                    debug_assert!((0..=26).contains(&count), "neighbor count {count} out of range");
+                    let clamped = count.clamp(0, 26);
+                    let new_ns = (ns & !31) | (clamped & 31);
+                    if new_ns != ns {
+                        self.put_section_state(world, n, new_ns);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enable or disable dirty-section tracking (`affected` / `changed` sets).
+    /// Offline batch relighting (e.g. `/pregen`) never broadcasts light update
+    /// packets and can set this to `false` to skip millions of hash-set inserts.
+    pub fn set_track_dirty(&mut self, enabled: bool) {
+        if let Some(e) = &mut self.sky {
+            e.track_dirty = enabled;
+        }
+        if let Some(e) = &mut self.block {
+            e.track_dirty = enabled;
         }
     }
 
@@ -1836,6 +2545,7 @@ impl LevelLightEngine {
         if self.sky.is_some() {
             let pos_c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 };
             if let Some(chunk) = world.chunk_mut(pos_c) {
+                chunk.ensure_sky_sources();
                 // In-place update: the `get` closure borrows only the
                 // sections/range fields (disjoint from `sky_sources`), so
                 // `self` stays borrowable — no `mem::take` of a 512-byte
@@ -1870,12 +2580,7 @@ impl LevelLightEngine {
     /// (LevelChunk) — resolves the section containing `pos`.
     pub fn update_section_status<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: BlockPos, section_empty: bool) {
         let node = sec_of_block(block_node(pos.x, pos.y, pos.z));
-        if let Some(e) = &mut self.block {
-            e.update_section_status(world, node, section_empty);
-        }
-        if let Some(e) = &mut self.sky {
-            e.update_section_status(world, node, section_empty);
-        }
+        self.update_section_status_node(world, node, section_empty);
     }
 
     /// Chunk light initialization (`ThreadedLevelLightEngine.initializeLight`
@@ -1978,12 +2683,7 @@ impl LevelLightEngine {
                 continue;
             }
             let node = sec_node(pos.x, sy, pos.z);
-            if let Some(e) = &mut self.block {
-                e.update_section_status(world, node, false);
-            }
-            if let Some(e) = &mut self.sky {
-                e.update_section_status(world, node, false);
-            }
+            self.update_section_status_node(world, node, false);
         }
         // POST_UPDATE: setLightEnabled + retainData(false). Vanilla runs
         // both AFTER the next `runLightUpdates` — `set_light_enabled`
@@ -2004,6 +2704,11 @@ impl LevelLightEngine {
 
         // lightChunk task: propagateLightSources when not already lit.
         if !has_stored_light {
+            if self.sky.is_some()
+                && let Some(c) = world.chunk_mut(pos)
+            {
+                c.ensure_sky_sources();
+            }
             if let Some(e) = &mut self.block {
                 e.propagate_sources_block(world, pos);
             }
@@ -2098,6 +2803,18 @@ impl LevelLightEngine {
     /// carried out with it.
     pub fn unload_chunk<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos) {
         let zero = zero_node_of(pos.x, pos.z);
+        let (min_light_section, light_sections, min_section, section_count) = world
+            .chunk(pos)
+            .map(|c| {
+                let r = c.range;
+                (r.min_light_section(), r.light_sections(), r.min_section(), r.section_count())
+            })
+            .unwrap_or((
+                crate::chunk::MIN_LIGHT_SECTION,
+                crate::chunk::LIGHT_SECTIONS,
+                crate::chunk::MIN_SECTION,
+                crate::chunk::SECTIONS,
+            ));
         for layer in [LightLayer::Sky, LightLayer::Block] {
             let e = match layer {
                 LightLayer::Sky => &mut self.sky,
@@ -2109,26 +2826,21 @@ impl LevelLightEngine {
             // A `retainData(false)` scheduled by a chunk that loaded and
             // unloaded inside one run never ran — drop it with the retain.
             e.pending_unretain.remove(&zero);
-            let (min_light_section, light_sections, min_section, section_count) = world
-                .chunk(pos)
-                .map(|c| {
-                    let r = c.range;
-                    (r.min_light_section(), r.light_sections(), r.min_section(), r.section_count())
-                })
-                .unwrap_or((
-                    crate::chunk::MIN_LIGHT_SECTION,
-                    crate::chunk::LIGHT_SECTIONS,
-                    crate::chunk::MIN_SECTION,
-                    crate::chunk::SECTIONS,
-                ));
             for i in 0..light_sections {
                 let sy = min_light_section + i as i32;
                 e.queued.remove(&sec_node(pos.x, sy, pos.z));
             }
-            for i in 0..section_count {
-                let sy = min_section + i as i32;
-                e.update_section_status(world, sec_node(pos.x, sy, pos.z), true);
-            }
+        }
+        for i in 0..section_count {
+            let sy = min_section + i as i32;
+            self.update_section_status_node(world, sec_node(pos.x, sy, pos.z), true);
+        }
+        for layer in [LightLayer::Sky, LightLayer::Block] {
+            let e = match layer {
+                LightLayer::Sky => &mut self.sky,
+                LightLayer::Block => &mut self.block,
+            };
+            let Some(e) = e else { continue };
             // Drain the chunk's remaining layers into `deferred` — the
             // global-map rows vanilla keeps (LayerLightSectionStorage:
             // 25-26: `updatingSectionData` is not per-chunk). Every existing

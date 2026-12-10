@@ -5,7 +5,9 @@
 //! `Shapes` + `VoxelShape`,
 //! `Direction`.)
 
-use mc_data::block::BlockState;
+use std::mem::MaybeUninit;
+
+use mc_data::block::{BlockState, CollisionClass};
 use mc_data::math::{Aabb, BlockPos, Vec3};
 
 use crate::{AabbExt, BlockGetter, BorderBox, EPS, STEP_EPS};
@@ -116,10 +118,11 @@ const CACHE_PARTS: usize = 32;
 
 /// The block collision groups of one `search` box, scanned once ([`for_each_block_group`] order) and replayed for
 /// every axis sweep and step-up candidate that shares the box.
+/// Uses `MaybeUninit` backing arrays to avoid zeroing ~1.6 KiB on every `collide_dyn` call.
 struct BlockCache {
-    parts: [Aabb; CACHE_PARTS],
+    parts: [MaybeUninit<Aabb>; CACHE_PARTS],
     /// `(first part, part count)` per group, in scan order.
-    groups: [(u8, u8); CACHE_GROUPS],
+    groups: [MaybeUninit<(u8, u8)>; CACHE_GROUPS],
     n_groups: usize,
     n_parts: usize,
     /// False when the scan overflowed the arrays: the cache is then unusable.
@@ -129,8 +132,8 @@ struct BlockCache {
 impl BlockCache {
     fn scan(search: Aabb, getter: &dyn BlockGetter, ctx: Option<EntityCtx>) -> Self {
         let mut c = BlockCache {
-            parts: [Aabb::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); CACHE_PARTS],
-            groups: [(0, 0); CACHE_GROUPS],
+            parts: [const { MaybeUninit::uninit() }; CACHE_PARTS],
+            groups: [const { MaybeUninit::uninit() }; CACHE_GROUPS],
             n_groups: 0,
             n_parts: 0,
             complete: true,
@@ -140,13 +143,30 @@ impl BlockCache {
                 c.complete = false;
                 return false;
             }
-            c.parts[c.n_parts..c.n_parts + shape.len()].copy_from_slice(shape);
-            c.groups[c.n_groups] = (c.n_parts as u8, shape.len() as u8);
+            for (dst, &src) in c.parts[c.n_parts..c.n_parts + shape.len()]
+                .iter_mut()
+                .zip(shape)
+            {
+                dst.write(src);
+            }
+            c.groups[c.n_groups].write((c.n_parts as u8, shape.len() as u8));
             c.n_groups += 1;
             c.n_parts += shape.len();
             true
         });
         c
+    }
+
+    #[inline(always)]
+    fn groups_slice(&self) -> &[(u8, u8)] {
+        // SAFETY: `groups[0..n_groups]` were initialized in `scan`.
+        unsafe { std::slice::from_raw_parts(self.groups.as_ptr().cast(), self.n_groups) }
+    }
+
+    #[inline(always)]
+    fn parts_slice(&self, start: usize, len: usize) -> &[Aabb] {
+        // SAFETY: `parts[start..start+len]` were initialized in `scan`.
+        unsafe { std::slice::from_raw_parts(self.parts.as_ptr().add(start).cast(), len) }
     }
 }
 
@@ -171,8 +191,8 @@ impl<'a> BlockScan<'a> {
     fn for_each_group(&self, mut f: impl FnMut(&[Aabb]) -> bool) {
         let cache = self.cache.get_or_init(|| BlockCache::scan(self.search, self.getter, self.ctx));
         if cache.complete {
-            for &(start, len) in &cache.groups[..cache.n_groups] {
-                if !f(&cache.parts[start as usize..start as usize + len as usize]) {
+            for &(start, len) in cache.groups_slice() {
+                if !f(cache.parts_slice(start as usize, len as usize)) {
                     return;
                 }
             }
@@ -291,6 +311,43 @@ pub fn collide_dyn(
     extra: &[Aabb],
     ctx: Option<EntityCtx>,
 ) -> (Vec3, CollisionFlags) {
+    // Fast path for stationary grounded mobs (`delta.x == 0 && delta.z == 0 && delta.y < 0`):
+    // if `entity_box.min_y` rests on the top face (`by + 1.0`) of any full-cube block under its
+    // footprint, Y travel clamps to 0.0 immediately without allocating/scanning `BlockCache`.
+    if delta.x == 0.0
+        && delta.z == 0.0
+        && delta.y < 0.0
+        && delta.y >= -1.0
+        && extra.is_empty()
+        && entity_box.max_x - entity_box.min_x > EPS * 2.0
+        && entity_box.max_z - entity_box.min_z > EPS * 2.0
+    {
+        let by = (entity_box.min_y - EPS).floor() as i32;
+        let top = (by + 1) as f64;
+        if entity_box.min_y == top {
+            let x0 = (entity_box.min_x + EPS).floor() as i32;
+            let x1 = (entity_box.max_x - EPS).floor() as i32;
+            let z0 = (entity_box.min_z + EPS).floor() as i32;
+            let z1 = (entity_box.max_z - EPS).floor() as i32;
+            if x1 - x0 <= 2 && z1 - z0 <= 2 {
+                let mut supported = false;
+                'support: for bx in x0..=x1 {
+                    for bz in z0..=z1 {
+                        if getter.block_state(BlockPos::new(bx, by, bz)).physics().collision_class
+                            == CollisionClass::FullCube
+                        {
+                            supported = true;
+                            break 'support;
+                        }
+                    }
+                }
+                if supported {
+                    return (Vec3::ZERO, flags_for(delta, Vec3::ZERO));
+                }
+            }
+        }
+    }
+
     let border_shape = getter.collision_border().and_then(|b| border_solids(b, entity_box, delta));
     let border: &[Aabb] = border_shape.as_ref().map_or(&[], |s| s.as_slice());
     let solids = Solids { extra, border };
@@ -927,8 +984,8 @@ fn for_each_block_group_dyn(
     let y1 = (search.max_y + EPS).floor() as i32 + 1;
     let z0 = (search.min_z - EPS).floor() as i32 - 1;
     let z1 = (search.max_z + EPS).floor() as i32 + 1;
-    let special = special_blocks();
-    let mut group = [Aabb::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); VOXEL_MAX_PARTS];
+    let has_pistons = getter.has_moving_pistons();
+    let mut group = [const { MaybeUninit::<Aabb>::uninit() }; VOXEL_MAX_PARTS];
     let mut cont = true;
     for x in x0..=x1 {
         for y in y0..=y1 {
@@ -948,21 +1005,60 @@ fn for_each_block_group_dyn(
                 if z == z0 || z == z1 {
                     shell += 1;
                 }
-                if shell == 3 {
+                if shell == 3 || (shell == 2 && !has_pistons) {
                     continue;
                 }
                 let pos = BlockPos::new(x, y, z);
                 let state: BlockState = getter.block_state(pos);
+                let phys = state.physics();
+                match phys.collision_class {
+                    CollisionClass::Empty => continue,
+                    CollisionClass::FullCube => {
+                        if shell == 2 || (shell == 1 && !phys.has_large_collision_shape) {
+                            continue;
+                        }
+                        let unit = Aabb::new(
+                            x as f64,
+                            y as f64,
+                            z as f64,
+                            x as f64 + 1.0,
+                            y as f64 + 1.0,
+                            z as f64 + 1.0,
+                        );
+                        if search.intersects(&unit) {
+                            cont = f(pos, &[unit]);
+                        }
+                        continue;
+                    }
+                    CollisionClass::StaticShape => {
+                        if shell == 2 || (shell == 1 && !phys.has_large_collision_shape) {
+                            continue;
+                        }
+                        let shapes = state.collision_shape();
+                        assert!(
+                            shapes.len() <= VOXEL_MAX_PARTS,
+                            "collision shape has {} boxes, max {VOXEL_MAX_PARTS}",
+                            shapes.len()
+                        );
+                        for (dst, part) in group[..shapes.len()].iter_mut().zip(shapes) {
+                            dst.write(part.moved(x as f64, y as f64, z as f64));
+                        }
+                        // SAFETY: `group[..shapes.len()]` were just initialized.
+                        let world: &[Aabb] = unsafe {
+                            std::slice::from_raw_parts(group.as_ptr().cast(), shapes.len())
+                        };
+                        if world.iter().any(|b| search.intersects(b)) {
+                            cont = f(pos, world);
+                        }
+                        continue;
+                    }
+                    CollisionClass::Special => {}
+                }
+                let special = special_blocks();
                 let block = Some(state.block());
                 if shell == 2 && block != special.moving_piston {
                     continue;
                 }
-                // Context-dependent collision shapes (`getCollisionShape`
-                // overrides that read the entity context). The extracted
-                // `collision` column holds the `CollisionContext.empty()`
-                // evaluation; these overrides re-evaluate per entity.
-                // `MovingPistonBlock.getCollisionShape` (`MovingPistonBlock`):
-                // the moving-piston entity's boxes, empty without one.
                 let moving: Vec<Aabb> = if block == special.moving_piston {
                     getter.moving_piston_shapes(pos).unwrap_or_default()
                 } else {
@@ -972,13 +1068,6 @@ fn for_each_block_group_dyn(
                     scaffolding_shape(state, pos, ctx)
                 } else if block == special.powder_snow {
                     powder_snow_shape(pos, ctx)
-                // `LiquidBlock.getCollisionShape` (`LiquidBlock`):
-                // a strider (`can_stand_on_lava`) standing on a lava
-                // source gets a half-block standing shape
-                // (`Block.column(16, 0, 8)` — the shape the strider
-                // reports from `getLiquidCollisionShape`); every other
-                // entity (and any strider not above the block) walks
-                // through lava.
                 } else if block == special.lava {
                     lava_standing_shape(state, pos, getter, ctx)
                 } else if block == special.moving_piston {
@@ -989,22 +1078,34 @@ fn for_each_block_group_dyn(
                 if shapes.is_empty() {
                     continue;
                 }
-                if shell == 1 && !is_large_collision_shape(state) {
+                if shell == 1 && !phys.has_large_collision_shape {
                     continue;
                 }
                 if is_full_cube(shapes) {
-                    // `blockShape == Shapes.block()`: the unit cube.
-                    let unit = Aabb::new(x as f64, y as f64, z as f64, x as f64 + 1.0, y as f64 + 1.0, z as f64 + 1.0);
+                    let unit = Aabb::new(
+                        x as f64,
+                        y as f64,
+                        z as f64,
+                        x as f64 + 1.0,
+                        y as f64 + 1.0,
+                        z as f64 + 1.0,
+                    );
                     if search.intersects(&unit) {
                         cont = f(pos, &[unit]);
                     }
                     continue;
                 }
-                assert!(shapes.len() <= VOXEL_MAX_PARTS, "collision shape has {} boxes, max {VOXEL_MAX_PARTS}", shapes.len());
-                let world = &mut group[..shapes.len()];
-                for (dst, part) in world.iter_mut().zip(shapes) {
-                    *dst = part.moved(x as f64, y as f64, z as f64);
+                assert!(
+                    shapes.len() <= VOXEL_MAX_PARTS,
+                    "collision shape has {} boxes, max {VOXEL_MAX_PARTS}",
+                    shapes.len()
+                );
+                for (dst, part) in group[..shapes.len()].iter_mut().zip(shapes) {
+                    dst.write(part.moved(x as f64, y as f64, z as f64));
                 }
+                // SAFETY: `group[..shapes.len()]` were just initialized.
+                let world: &[Aabb] =
+                    unsafe { std::slice::from_raw_parts(group.as_ptr().cast(), shapes.len()) };
                 if world.iter().any(|b| search.intersects(b)) {
                     cont = f(pos, world);
                 }
@@ -1124,6 +1225,7 @@ fn lava_standing_shape(
 
 /// `BlockBehaviour.largeCollisionShape`: any collision-shape bound outside
 /// `[0, 1]` on any axis (fences, walls, …).
+#[allow(dead_code)]
 fn is_large_collision_shape(state: BlockState) -> bool {
     state.collision_shape().iter().any(|b| {
         b.min_x < 0.0 || b.min_y < 0.0 || b.min_z < 0.0 || b.max_x > 1.0 || b.max_y > 1.0 || b.max_z > 1.0

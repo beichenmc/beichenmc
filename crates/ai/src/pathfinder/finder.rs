@@ -238,7 +238,7 @@ impl PathFinder {
                 if walked_distance < max_path_length && (!in_open || tentative < g_now) {
                     let h = self.best_h(eval, neighbor, targets) * FUDGING;
                     let arena = eval.arena_mut();
-                    arena[neighbor].came_from = Some(current);
+                    arena[neighbor].set_came_from(Some(current));
                     arena[neighbor].g = tentative;
                     arena[neighbor].h = h;
                     if in_open {
@@ -321,7 +321,7 @@ fn reconstruct(arena: &[Node], closest: usize, target: BlockPos, reached: bool) 
     let mut nodes = Vec::new();
     let mut node = closest;
     nodes.push(arena[node].clone());
-    while let Some(prev) = arena[node].came_from {
+    while let Some(prev) = arena[node].came_from() {
         node = prev;
         nodes.push(arena[node].clone());
     }

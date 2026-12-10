@@ -13,7 +13,7 @@
 
 use mc_data::block::BlockState;
 use crate::chunk::{Chunk, HeightRange};
-use crate::light::shape::edge_occludes;
+use crate::light::shape::{edge_occludes, edge_occludes_with_props, light_props};
 
 /// `ChunkSkyLightSources.NEGATIVE_INFINITY` — "source extends below world".
 pub const NEG_INF: i32 = i32::MIN;
@@ -21,9 +21,13 @@ pub const NEG_INF: i32 = i32::MIN;
 /// Per-chunk sky-source heightmap. Raw value `min_y` (the level floor - 1)
 /// means "below the world" (→ `NEG_INF` through `lowest_source_y`,
 /// ChunkSkyLightSources).
+///
+/// Stored lazily (`Option<Box<[i16; 256]>>`) so already-lit (`isLightOn=true`)
+/// chunks loaded from disk allocate zero heap bytes until the first block/light
+/// edit or unlit-chunk light pass.
 #[derive(Clone, Debug)]
 pub struct SkyLightSources {
-    data: Box<[i16; 256]>,
+    data: Option<Box<[i16; 256]>>,
     /// `minY = level.getMinY() - 1` (ChunkSkyLightSources).
     min_y: i32,
     /// `level.getMaxY() + 1` — the highest storable edge.
@@ -31,25 +35,47 @@ pub struct SkyLightSources {
 }
 
 impl SkyLightSources {
-    /// `new ChunkSkyLightSources(level)` — fresh storage reads as all
+    /// `new ChunkSkyLightSources(level)` — fresh lazy storage reads as all
     /// `minY` (`SimpleBitStorage` zero-fills; `get(i)` returns `0 + minY`),
-    /// i.e. fully sky-lit columns.
+    /// i.e. fully sky-lit columns, with zero heap allocation until populated.
     pub fn new(range: HeightRange) -> Self {
         let min_y = range.min_y - 1;
-        Self { data: Box::new([min_y as i16; 256]), min_y, max_y: range.max_y() }
+        Self { data: None, min_y, max_y: range.max_y() }
     }
 
-    /// Raw 256-column slice of stored Y values for lossless snapshot serialization.
+    /// True when the 256-column table has been populated from chunk blocks.
     #[inline]
-    pub fn raw_slice(&self) -> &[i16; 256] {
-        &self.data
+    pub fn is_populated(&self) -> bool {
+        self.data.is_some()
     }
 
-    /// Construct directly from a raw 256-column slice previously read via [`Self::raw_slice`].
+    /// Raw 256-column slice of stored Y values for lossless snapshot serialization,
+    /// or `None` if still unpopulated (all columns implicitly `min_y`).
+    #[inline]
+    pub fn raw_slice_opt(&self) -> Option<&[i16; 256]> {
+        self.data.as_deref()
+    }
+
+    /// Raw 256-column array of stored Y values (returning all-`min_y` when unpopulated).
+    #[inline]
+    pub fn to_raw_array(&self) -> [i16; 256] {
+        match &self.data {
+            Some(d) => **d,
+            None => [self.min_y as i16; 256],
+        }
+    }
+
+    /// Construct directly from a raw 256-column slice previously read via [`Self::to_raw_array`].
     pub fn from_raw_slice(range: HeightRange, raw: [i16; 256]) -> Self {
+        let min_y = range.min_y - 1;
+        let data = if raw.iter().all(|&v| v == min_y as i16) {
+            None
+        } else {
+            Some(Box::new(raw))
+        };
         Self {
-            data: Box::new(raw),
-            min_y: range.min_y - 1,
+            data,
+            min_y,
             max_y: range.max_y(),
         }
     }
@@ -62,7 +88,10 @@ impl SkyLightSources {
     /// Raw stored y (no sentinel translation).
     #[inline]
     fn get_raw(&self, x: usize, z: usize) -> i32 {
-        self.data[Self::idx(x, z)] as i32
+        match &self.data {
+            Some(d) => d[Self::idx(x, z)] as i32,
+            None => self.min_y,
+        }
     }
 
     /// `fillFrom` as a constructor (avoids the `&mut`/`&` borrow conflict
@@ -73,10 +102,33 @@ impl SkyLightSources {
         s
     }
 
+    /// Compute the lowest sky-source Y for a single column `(x, z)` directly from
+    /// `chunk` without materializing the full 256-column table.
+    pub fn lowest_source_y_in_chunk(chunk: &Chunk, x: usize, z: usize) -> i32 {
+        if chunk.sky_sources.is_populated() {
+            return chunk.sky_sources.lowest_source_y(x, z);
+        }
+        let min_y = chunk.range.min_y - 1;
+        let top_section_index = (0..chunk.range.section_count())
+            .rev()
+            .find(|&i| chunk.sections[i].as_ref().map_or(false, |s| !s.has_only_air()));
+        let Some(top_idx) = top_section_index else {
+            return NEG_INF;
+        };
+        let s = Self { data: None, min_y, max_y: chunk.range.max_y() };
+        let y = s.find_lowest_source_y(chunk, top_idx, x, z).max(min_y);
+        s.extend(y)
+    }
+
     #[inline]
     fn set_raw(&mut self, x: usize, z: usize, y: i32) {
         debug_assert!(y >= self.min_y && y <= self.max_y);
-        self.data[Self::idx(x, z)] = y as i16;
+        if self.data.is_none() && y == self.min_y {
+            return;
+        }
+        let min_y = self.min_y as i16;
+        let data = self.data.get_or_insert_with(|| Box::new([min_y; 256]));
+        data[Self::idx(x, z)] = y as i16;
     }
 
     /// `extendSourcesBelowWorld` (ChunkSkyLightSources).
@@ -94,11 +146,19 @@ impl SkyLightSources {
     /// `getHighestLowestSourceY` — max raw + sentinel translation
     /// (ChunkSkyLightSources).
     pub fn highest_lowest_source_y(&self) -> i32 {
-        let max = self.data.iter().copied().max().unwrap_or(self.min_y as i16) as i32;
+        let max = match &self.data {
+            Some(d) => d.iter().copied().max().unwrap_or(self.min_y as i16) as i32,
+            None => self.min_y,
+        };
         self.extend(max)
     }
 
     /// `fillFrom(chunk)` (ChunkSkyLightSources).
+    ///
+    /// Processes sections top-down in cache-linear Y-major order using a
+    /// 256-bit `unfinished` column mask with O(1) skips for all-opaque and
+    /// all-sky-transparent sections, stopping as soon as every column hits an
+    /// occluding edge.
     pub fn fill_from(&mut self, chunk: &Chunk) {
         // `getHighestFilledSectionIndex`: highest section that isn't all air.
         let top_section_index = (0..chunk.range.section_count())
@@ -107,16 +167,100 @@ impl SkyLightSources {
 
         let Some(top_idx) = top_section_index else {
             // All-air column → sources reach the world's bottom.
-            self.data.fill(self.min_y as i16);
+            self.data = None;
             return;
         };
 
-        for z in 0..16 {
-            for x in 0..16 {
-                let y = self.find_lowest_source_y(chunk, top_idx, x, z).max(self.min_y);
-                self.set_raw(x, z, y);
+        let min_y_i16 = self.min_y as i16;
+        let mut buf = self.data.take().unwrap_or_else(|| Box::new([min_y_i16; 256]));
+        buf.fill(min_y_i16);
+
+        let min_section = chunk.range.min_section();
+        let air_props = light_props(BlockState::AIR);
+        let mut unfinished = [u64::MAX; 4];
+        let mut all_top_empty = true;
+        let mut top_states = [BlockState::AIR; 256];
+        let mut top_props = [air_props; 256];
+
+        'sections: for section_index in (0..=top_idx).rev() {
+            let sec_base_y = (min_section + section_index as i32) * 16;
+            let Some(section) = chunk.sections[section_index].as_deref() else {
+                if !all_top_empty {
+                    top_states.fill(BlockState::AIR);
+                    top_props.fill(air_props);
+                    all_top_empty = true;
+                }
+                continue;
+            };
+            if section.has_only_air() {
+                if !all_top_empty {
+                    top_states.fill(BlockState::AIR);
+                    top_props.fill(air_props);
+                    all_top_empty = true;
+                }
+                continue;
+            }
+
+            // O(1) palette fast path 1: every state in the section unconditionally
+            // occludes as bottom → every remaining unfinished column terminates at
+            // the top edge of this section.
+            if !section.maybe_has(|id| !light_props(BlockState(id)).edge_occludes_always_as_bottom()) {
+                let top_y = (sec_base_y + 16).max(self.min_y) as i16;
+                for word_idx in 0..4 {
+                    let mut mask = unfinished[word_idx];
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        buf[(word_idx << 6) | bit] = top_y;
+                        mask &= mask - 1;
+                    }
+                }
+                break 'sections;
+            }
+
+            // O(1) palette fast path 2: every incoming top state is empty-shape and
+            // every state in the section is sky-transparent (dampening 0 + empty shape)
+            // → no edge in this section can occlude, and all exiting top states stay empty.
+            if all_top_empty && !section.maybe_has(|id| !light_props(BlockState(id)).is_sky_transparent()) {
+                continue;
+            }
+
+            // Cache-linear Y-major scan over remaining unfinished columns.
+            for y in (0..16usize).rev() {
+                let top_y = (sec_base_y + y as i32 + 1).max(self.min_y) as i16;
+                for word_idx in 0..4 {
+                    let mut mask = unfinished[word_idx];
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let col = (word_idx << 6) | bit;
+                        let x = col & 15;
+                        let z = col >> 4;
+                        let bottom_state = section.get_block(x, y, z);
+                        let bp = light_props(bottom_state);
+                        let occluded = if all_top_empty {
+                            bp.edge_occludes_always_as_bottom()
+                        } else {
+                            edge_occludes_with_props(top_states[col], top_props[col], bottom_state, bp)
+                        };
+                        if occluded {
+                            buf[col] = top_y;
+                            unfinished[word_idx] &= !(1u64 << bit);
+                        } else if !bp.is_empty_shape() {
+                            all_top_empty = false;
+                            top_states[col] = bottom_state;
+                            top_props[col] = bp;
+                        } else if !all_top_empty {
+                            top_states[col] = BlockState::AIR;
+                            top_props[col] = air_props;
+                        }
+                        mask &= mask - 1;
+                    }
+                }
+                if (unfinished[0] | unfinished[1] | unfinished[2] | unfinished[3]) == 0 {
+                    break 'sections;
+                }
             }
         }
+        self.data = Some(buf);
     }
 
     /// `findLowestSourceY` (ChunkSkyLightSources): walk the column
@@ -225,5 +369,65 @@ impl SkyLightSources {
 impl Default for SkyLightSources {
     fn default() -> Self {
         Self::new(HeightRange::OVERWORLD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::block::Block;
+    use mc_data::math::{BlockPos, ChunkPos};
+
+    #[test]
+    fn fill_from_y_major_matches_column_reference_with_shaped_blocks() {
+        let mut chunk = Chunk::new(ChunkPos { x: 0, z: 0 }, HeightRange::OVERWORLD);
+        let stone = Block::from_name("minecraft:stone").unwrap().default_state();
+        let glass = Block::from_name("minecraft:glass").unwrap().default_state();
+        let fence = Block::from_name("minecraft:oak_fence").unwrap().default_state();
+        let slab = Block::from_name("minecraft:oak_slab").unwrap().default_state();
+        let stairs = Block::from_name("minecraft:oak_stairs").unwrap().default_state();
+        let water = Block::from_name("minecraft:water").unwrap().default_state();
+
+        // Solid floor at section y=0 (y=0..15) so all-opaque fast path fires.
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    chunk.set_block(BlockPos { x, y, z }, stone);
+                }
+            }
+        }
+        // Sky-transparent glass section at y=96..111.
+        for z in 0..16 {
+            for x in 0..16 {
+                chunk.set_block(BlockPos { x, y: 100, z }, glass);
+            }
+        }
+        // Mixed shaped blocks in y=64..79 (including section boundary y=64 & y=79)
+        // and y=48..63 (including stacked slabs/fences/water).
+        chunk.set_block(BlockPos { x: 1, y: 64, z: 1 }, slab); // bottom slab on section boundary!
+        chunk.set_block(BlockPos { x: 2, y: 64, z: 2 }, fence);
+        chunk.set_block(BlockPos { x: 2, y: 63, z: 2 }, stairs);
+        chunk.set_block(BlockPos { x: 3, y: 70, z: 3 }, water);
+        chunk.set_block(BlockPos { x: 4, y: 79, z: 4 }, slab);
+        chunk.set_block(BlockPos { x: 5, y: 80, z: 5 }, fence);
+        chunk.set_block(BlockPos { x: 6, y: 65, z: 6 }, stairs);
+        chunk.set_block(BlockPos { x: 6, y: 64, z: 6 }, slab);
+
+        let fast = SkyLightSources::fill_from_new(&chunk);
+        let top_idx = (0..chunk.range.section_count())
+            .rev()
+            .find(|&i| chunk.sections[i].as_ref().map_or(false, |s| !s.has_only_air()))
+            .unwrap();
+        let ref_src = SkyLightSources::new(chunk.range);
+        for z in 0..16 {
+            for x in 0..16 {
+                let expected = ref_src.extend(ref_src.find_lowest_source_y(&chunk, top_idx, x, z).max(ref_src.min_y));
+                assert_eq!(
+                    fast.lowest_source_y(x, z),
+                    expected,
+                    "mismatch at ({x}, {z})"
+                );
+            }
+        }
     }
 }

@@ -350,24 +350,39 @@ impl Api<'_> {
     }
 
     /// `finishRound` dropped-item sweep — remove `minecraft:item` entities
-    /// inside the region.
+    /// inside the region (uses spatial grid index for bounded regions).
     pub fn clear_dropped_items(&mut self, region: BoundingBox) -> usize {
-        let gone: Vec<i32> = self
-            .server
-            .overworld()
-            .entities
-            .iter()
-            .filter(|e| {
-                matches!(e.data, EntData::Item { .. })
-                    && e.pos.x >= region.min.x
-                    && e.pos.x <= region.max.x
-                    && e.pos.y >= region.min.y
-                    && e.pos.y <= region.max.y
-                    && e.pos.z >= region.min.z
-                    && e.pos.z <= region.max.z
-            })
-            .map(|e| e.eid)
-            .collect();
+        let gone: Vec<i32> = {
+            let entities = &mut self.server.overworld_mut().entities;
+            if spatial_region_small(&region) {
+                let aabb = mc_data::math::Aabb::new(
+                    region.min.x,
+                    region.min.y,
+                    region.min.z,
+                    region.max.x,
+                    region.max.y,
+                    region.max.z,
+                );
+                let mut candidates = Vec::new();
+                entities.nearby_item_eids(aabb, &mut candidates);
+                candidates.retain(|&eid| {
+                    entities
+                        .get(eid)
+                        .is_some_and(|e| !e.removed && inside(&region, e.pos))
+                });
+                candidates
+            } else {
+                entities
+                    .iter()
+                    .filter(|e| {
+                        !e.removed
+                            && matches!(e.data, EntData::Item { .. })
+                            && inside(&region, e.pos)
+                    })
+                    .map(|e| e.eid)
+                    .collect()
+            }
+        };
         let count = gone.len();
         for eid in gone {
             self.server.mark_entity_removed(
@@ -1210,6 +1225,10 @@ impl wit::entity::Host for ServerCtx {
         pos: wt::Vec3,
         spec: wit::entity::DisplaySpec,
     ) -> R<Option<wt::EntityId>> {
+        let text_parsed = match spec.content.as_ref() {
+            Some(wit::entity::DisplayContent::Text(t)) => Some(self.json_text_memo(&t.text)),
+            _ => None,
+        };
         let api = self.api()?;
         let Some(level) = level_id_for(api.server, &world) else {
             return Ok(None);
@@ -1218,7 +1237,7 @@ impl wit::entity::Host for ServerCtx {
             return Ok(None);
         };
         let mut data = disp_defaults(content);
-        if !disp_apply(&mut data, &spec) {
+        if !disp_apply(&mut data, &spec, text_parsed) {
             return Ok(None);
         }
         let eid = api.server.spawn_entity(
@@ -1236,17 +1255,45 @@ impl wit::entity::Host for ServerCtx {
     /// `Display` setters: the properties `spec` names change, and only their metadata entries
     /// are queued (`SynchedEntityData` sends the items whose value changed).
     fn set_display(&mut self, id: wt::EntityId, spec: wit::entity::DisplaySpec) -> R<bool> {
+        let text_parsed = match spec.content.as_ref() {
+            Some(wit::entity::DisplayContent::Text(t)) => Some(self.json_text_memo(&t.text)),
+            _ => None,
+        };
         let api = self.api()?;
         let Some(e) = api.server.entity_of_mut(id) else {
             return Ok(false);
         };
         let before = e.full_meta();
-        if !disp_apply(&mut e.data, &spec) {
+        if !disp_apply(&mut e.data, &spec, text_parsed) {
             return Ok(false);
         }
-        for item in e.full_meta() {
-            if before.iter().find(|b| b.index == item.index).map(|b| &b.value) != Some(&item.value) {
-                e.push_meta(item);
+        let after = e.full_meta();
+        if before.len() == after.len()
+            && before
+                .iter()
+                .zip(after.iter())
+                .all(|(b, a)| b.index == a.index)
+        {
+            for (b, a) in before.into_iter().zip(after) {
+                if b.value != a.value {
+                    e.push_meta(a);
+                }
+            }
+        } else {
+            let mut by_idx: [Option<EntityDataValue>; 32] = std::array::from_fn(|_| None);
+            for b in before {
+                if (b.index as usize) < by_idx.len() {
+                    by_idx[b.index as usize] = Some(b.value);
+                }
+            }
+            for item in after {
+                let unchanged = by_idx
+                    .get(item.index as usize)
+                    .and_then(|v| v.as_ref())
+                    .is_some_and(|v| v == &item.value);
+                if !unchanged {
+                    e.push_meta(item);
+                }
             }
         }
         Ok(true)
@@ -1342,8 +1389,8 @@ impl wit::entity::Host for ServerCtx {
         name: Option<wt::Text>,
         visible: bool,
     ) -> R<bool> {
+        let name = name.as_deref().map(|s| self.json_text_memo(s));
         let api = self.api()?;
-        let name = name.as_deref().map(json_text);
         let Some(e) = api.server.entity_of_mut(id) else {
             return Ok(false);
         };
@@ -1433,10 +1480,35 @@ impl wit::entity::Host for ServerCtx {
             return Ok(Vec::new());
         };
         let region = wit_bbox(region);
-        Ok(api
-            .server
-            .level(level)
-            .entities
+        let entities = &mut api.server.level_mut(level).entities;
+        if spatial_region_small(&region) {
+            let aabb = mc_data::math::Aabb::new(
+                region.min.x,
+                region.min.y,
+                region.min.z,
+                region.max.x,
+                region.max.y,
+                region.max.z,
+            );
+            let mut eids = Vec::new();
+            entities.nearby_item_eids(aabb, &mut eids);
+            let mut out = Vec::with_capacity(eids.len());
+            for eid in eids {
+                if let Some(e) = entities.get(eid)
+                    && !e.removed
+                    && inside(&region, e.pos)
+                    && let EntData::Item { stack, .. } = &e.data
+                {
+                    out.push(wit::entity::ItemEntityInfo {
+                        id: e.eid,
+                        pos: wt_vec(e.pos),
+                        stack: stack_to_bytes(stack),
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        Ok(entities
             .iter()
             .filter(|e| !e.removed && inside(&region, e.pos))
             .filter_map(|e| match &e.data {
@@ -1481,16 +1553,39 @@ impl wit::entity::Host for ServerCtx {
             return Ok(0);
         };
         let region = wit_bbox(region);
-        let gone: Vec<i32> = api
-            .server
-            .level(level)
-            .entities
-            .iter()
-            .filter(|e| {
-                !e.removed && kind_matches(e.kind.type_name(), &kind) && inside(&region, e.pos)
-            })
-            .map(|e| e.eid)
-            .collect();
+        let gone: Vec<i32> = {
+            let entities = &mut api.server.level_mut(level).entities;
+            if spatial_region_small(&region) {
+                let aabb = mc_data::math::Aabb::new(
+                    region.min.x,
+                    region.min.y,
+                    region.min.z,
+                    region.max.x,
+                    region.max.y,
+                    region.max.z,
+                );
+                let mut eids = Vec::new();
+                entities.nearby_entity_eids(aabb, &mut eids);
+                eids.retain(|&eid| {
+                    entities.get(eid).is_some_and(|e| {
+                        !e.removed
+                            && kind_matches(e.kind.type_name(), &kind)
+                            && inside(&region, e.pos)
+                    })
+                });
+                eids
+            } else {
+                entities
+                    .iter()
+                    .filter(|e| {
+                        !e.removed
+                            && kind_matches(e.kind.type_name(), &kind)
+                            && inside(&region, e.pos)
+                    })
+                    .map(|e| e.eid)
+                    .collect()
+            }
+        };
         for &eid in &gone {
             api.server.mark_entity_removed(
                 eid,
@@ -1525,6 +1620,10 @@ impl wit::entity::Host for ServerCtx {
         lines: Vec<wt::Text>,
         front: bool,
     ) -> R<bool> {
+        let parsed_lines: Vec<mc_protocol::text::Text> = lines
+            .iter()
+            .map(|line| self.json_text_memo(line))
+            .collect();
         let mut api = self.api()?;
         let Some(level) = level_id_for(api.server, &world) else {
             return Ok(false);
@@ -1552,8 +1651,8 @@ impl wit::entity::Host for ServerCtx {
             _ => Vec::new(),
         };
         messages.resize(4, mc_nbt::Tag::String(String::new()));
-        for (slot, line) in messages.iter_mut().zip(lines) {
-            *slot = mc_protocol::text::Text::to_nbt(&json_text(&line));
+        for (slot, parsed) in messages.iter_mut().zip(&parsed_lines) {
+            *slot = mc_protocol::text::Text::to_nbt(parsed);
         }
         side.insert(
             "messages".to_string(),
@@ -1564,8 +1663,9 @@ impl wit::entity::Host for ServerCtx {
             .level_mut(level)
             .world
             .set_block_entity(pos, tag.clone());
-        if let Some((entity_type, tag)) = api.server.block_entity_update( level, pos, &tag) {
-            api.broadcast(
+        if let Some((entity_type, tag)) = api.server.block_entity_update(level, pos, &tag) {
+            api.broadcast_level(
+                level,
                 mc_protocol::packets::play_clientbound_world::BlockEntityData::ID,
                 &mc_protocol::packets::play_clientbound_world::BlockEntityData { pos, entity_type, tag },
             );
@@ -1821,6 +1921,7 @@ impl wit::entity::Host for ServerCtx {
         style_flags: i8,
         billboard: u8,
     ) -> R<Option<wt::EntityId>> {
+        let text = self.json_text_memo(&text);
         let mut api = self.api()?;
         let Some(level) = level_id_for(api.server, &world) else {
             return Ok(None);
@@ -1828,7 +1929,7 @@ impl wit::entity::Host for ServerCtx {
         Ok(Some(api.spawn_text_display(
             level,
             Vec3::new(pos.x, pos.y, pos.z),
-            json_text(&text),
+            text,
             style_flags,
             billboard,
         )))
@@ -1899,13 +2000,10 @@ fn attribute_def(name: &str) -> Option<&'static mc_rules::attributes::AttributeD
 
 /// `LivingEntity.getAttribute(name).getValue()` — the base value plus
 /// modifiers. `None` when the mob has no such attribute instance.
+#[inline]
 fn attribute_instance(mob: &beichen_player::entity::living::MobData, name: &str) -> Option<f64> {
     let def = attribute_def(name)?;
-    let mut attrs = mob.living.attributes.clone();
-    // `AttributeMap::value` is a base+modifiers read that needs `&mut` for the
-    // dirty bookkeeping, so it runs on a clone — the caller only reads.
-    let _ = def;
-    Some(attrs.value(name))
+    Some(mob.living.attributes.value_of_now(def))
 }
 
 /// Bukkit `EquipmentSlot` name → the port's slot index
@@ -1944,10 +2042,23 @@ fn kind_matches(type_name: &str, kind: &str) -> bool {
     type_name == kind || (!kind.contains(':') && type_name.strip_prefix("minecraft:") == Some(kind))
 }
 
+/// True when a bounding box is compact enough for the 16-block spatial grid
+/// (`nearby_entity_eids` / `nearby_item_eids`) to beat a linear scan.
+#[inline]
+fn spatial_region_small(region: &BoundingBox) -> bool {
+    let dx = region.max.x - region.min.x;
+    let dz = region.max.z - region.min.z;
+    dx.is_finite() && dz.is_finite() && dx >= 0.0 && dz >= 0.0 && dx <= 1024.0 && dz <= 1024.0
+}
+
 /// Dimension id (`namespace:path`) of a level, the form `level_id_for` reads back.
+#[inline]
 fn world_id_of(server: &dyn beichen_state::hooks::HostOps, level: beichen_state::level::LevelId) -> Option<String> {
-    let dimension = &server.worlds().levels.get(level.0 as usize)?.dimension;
-    Some(format!("{}:{}", dimension.namespace, dimension.path))
+    server
+        .worlds()
+        .levels
+        .get(level.0 as usize)
+        .map(|l| l.dimension_name.clone())
 }
 
 fn wt_vec(v: Vec3) -> wt::Vec3 {
@@ -2154,7 +2265,11 @@ fn disp_defaults(content: &wit::entity::DisplayContent) -> EntData {
 /// Writes every property `spec` names onto a display. Changes nothing and returns false when
 /// `data` is not a display, when `spec.content` is another kind than the display's, or when a
 /// block state does not parse.
-fn disp_apply(data: &mut EntData, spec: &wit::entity::DisplaySpec) -> bool {
+fn disp_apply(
+    data: &mut EntData,
+    spec: &wit::entity::DisplaySpec,
+    parsed_text: Option<mc_protocol::text::Text>,
+) -> bool {
     let EntData::Display {
         kind,
         translation,
@@ -2261,7 +2376,7 @@ fn disp_apply(data: &mut EntData, spec: &wit::entity::DisplaySpec) -> bool {
             DisplayKind::Text { text, line_width, background, text_opacity, style_flags },
             Some(wit::entity::DisplayContent::Text(t)),
         ) => {
-            *text = Some(json_text(&t.text));
+            *text = Some(parsed_text.unwrap_or_else(|| json_text(&t.text)));
             *line_width = t.line_width;
             *background = t.background;
             *text_opacity = t.text_opacity;

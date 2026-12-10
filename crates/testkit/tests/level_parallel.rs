@@ -331,7 +331,7 @@ fn hash_level(level: &Level) -> String {
                 }
             }
         }
-        let mut bes = chunk.block_entities.clone();
+        let mut bes = chunk.block_entities.to_vec();
         bes.sort_by_key(|(p, _)| (p.x, p.y, p.z));
         for (pos, tag) in bes {
             h.update(pos.x.to_le_bytes());

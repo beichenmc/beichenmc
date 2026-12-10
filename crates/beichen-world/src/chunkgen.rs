@@ -18,18 +18,21 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_world::heightmap::HEIGHTMAP_KINDS;
+use mc_world::light::{LevelLightEngine, LightWorld};
 use mc_world::section::Section;
 use mc_world::{Chunk, ContainerKind, HeightmapKind, PalettedContainer, SkyLightSources};
 use mc_worldgen::chunkgen::{GenCache, GenDriver};
-use mc_worldgen::chunkgen::cache::{MAINTAIN_BUDGET, MAINTAIN_PERIOD};
+use mc_worldgen::chunkgen::cache::{MAINTAIN_BUDGET, MAINTAIN_PERIOD, PREGEN_MAINTAIN_PERIOD};
 use mc_worldgen::feature::region::FeatureChunk;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 /// One horizontal block stratum of a `minecraft:flat` world
 /// (`FlatLayerInfo` in vanilla `FlatLevelGeneratorSettings`).
@@ -165,8 +168,12 @@ impl FlatGeneratorConfig {
             let slice = &column[base..base + 16];
             let first = slice[0].0;
             let uniform = slice.iter().all(|st| st.0 == first);
-            let blocks = if uniform {
-                PalettedContainer::new(ContainerKind::Blocks, first)
+            if uniform {
+                if first == 0 && biome_id == 0 {
+                    sections.push(None);
+                } else {
+                    sections.push(Some(Section::intern_uniform(first, biome_id)));
+                }
             } else {
                 let mut states = [0u16; 4096];
                 for (ly, st) in slice.iter().enumerate() {
@@ -174,13 +181,9 @@ impl FlatGeneratorConfig {
                     let start = ly << 8;
                     states[start..start + 256].fill(id);
                 }
-                PalettedContainer::from_yzx_slice(ContainerKind::Blocks, 0, &states)
-            };
-            let biomes = PalettedContainer::new(ContainerKind::Biomes, biome_id);
-            if blocks.bits_per_entry() == 0 && biomes.bits_per_entry() == 0 && biome_id == 0 {
-                sections.push(None);
-            } else {
-                sections.push(Some(Arc::new(Section::new(blocks, biomes))));
+                let blocks = PalettedContainer::from_yzx_slice(ContainerKind::Blocks, 0, &states);
+                let biomes = PalettedContainer::new(ContainerKind::Biomes, biome_id);
+                sections.push(Some(Section::new(blocks, biomes).into_shared_arc()));
             }
         }
         let bits_per_entry = mc_world::Heightmap::height_bits(range.height);
@@ -226,10 +229,6 @@ fn generate_flat_chunk(pos: ChunkPos, flat: &ResolvedFlat) -> (Chunk, u16) {
     for (idx, &kind) in HEIGHTMAP_KINDS.iter().enumerate() {
         chunk.set_heightmap_raw(kind, &flat.heightmap_raw[idx]);
     }
-    chunk.extra.insert(
-        "structures",
-        mc_nbt::Tag::Compound(structures_nbt(&FxHashMap::default())),
-    );
     chunk.sky_sources = SkyLightSources::fill_from_new(&chunk);
     chunk.set_dirty(true);
     (chunk, flat.biome_id)
@@ -321,8 +320,13 @@ impl GenerateSpec {
     }
 }
 
-/// `[world] gen_cache_budget_mb` default: 256 MiB of packed proto chunks in memory.
-pub const DEFAULT_CACHE_BUDGET_MB: u64 = 256;
+/// `[world] gen_cache_budget_mb` default: 32 MiB of packed proto chunks in memory during
+/// live play (`EM1`). Bulk `/pregen` and offline `beichen-pregen` expand this automatically to
+/// [`PREGEN_CACHE_BUDGET_MB`] (256 MiB) via [`ChunkGenerator::set_pregen_mode`].
+pub const DEFAULT_CACHE_BUDGET_MB: u64 = 32;
+
+/// Expanded packed-core budget used during active bulk pregeneration (`EM1`).
+pub const PREGEN_CACHE_BUDGET_MB: u64 = 256;
 
 /// The runtime pieces a datapack world shares between worldgen and the
 /// client registry sync (W11).
@@ -389,6 +393,12 @@ impl BatchLatch {
         }
     }
 
+    /// Returns `true` if every item in this batch has completed without blocking.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.remaining.load(Ordering::Acquire) == 0
+    }
+
     /// Block until every item in this batch has completed (or been cancelled).
     pub fn wait(&self) {
         if self.remaining.load(Ordering::Acquire) == 0 {
@@ -409,6 +419,18 @@ impl Drop for LatchGuard {
     }
 }
 
+/// Static dependency-counter DAG for barrier-free `PhaseOrdered` decoration in
+/// offline `beichen-pregen`. Edges strictly follow `deco_phase(u) < deco_phase(v)`
+/// within `DECO_CONFLICT_RADIUS`, guaranteeing deadlock-free, 100% bit-exact
+/// phase ordering without any inter-wave synchronization barriers.
+pub struct DecoDag {
+    positions: Vec<ChunkPos>,
+    in_degree: Vec<std::sync::atomic::AtomicU32>,
+    dependents: Vec<Vec<usize>>,
+    dispatch: Arc<PregenDispatch>,
+    latch: Arc<BatchLatch>,
+}
+
 /// One unit of work for a generator thread.
 pub enum GenReq {
     Generate(ChunkPos),
@@ -416,6 +438,8 @@ pub enum GenReq {
     PrepareCarvers(ChunkPos, Arc<BatchLatch>),
     /// Offline batch pregen helper: run one decoration pass (`GenDriver::decorate_only`) in a phase wave.
     DecoratePass(ChunkPos, Arc<BatchLatch>),
+    /// Offline batch pregen helper: run one decoration node in a barrier-free dependency DAG.
+    DecorateDagNode(usize, Arc<DecoDag>),
     Stop,
 }
 
@@ -429,17 +453,29 @@ pub enum GenResp {
     Failed { pos: ChunkPos, error: String },
 }
 
+struct WorkerPoolState {
+    started: bool,
+    stopped: bool,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
 /// The generator pool handle.
 pub struct ChunkGenerator {
-    req: Sender<GenReq>,
-    /// Empty-server pregeneration requests, admitted by [`PregenDispatch::claim`] so that chunks generating at
-    /// the same time stay [`PREGEN_GUARD_CHUNKS`] apart.
+    /// Unified urgent + pregeneration work dispatcher (`EG1`: single mutex + condvar, zero
+    /// `select_biased!` / `sched_yield` spin-wake churn).
     pregen: Arc<PregenDispatch>,
+    resp_tx: Sender<GenResp>,
     resp: Receiver<GenResp>,
-    workers: Vec<std::thread::JoinHandle<()>>,
-    /// The `gen-cache-maint` thread ([`maintenance_loop`]); stopped by dropping `maint_stop`.
-    maint: Option<std::thread::JoinHandle<()>>,
-    maint_stop: Option<Sender<()>>,
+    /// Resolved pool width (`GenerateSpec::resolve_threads`). Workers spawn lazily on first
+    /// generation request (`EM5`), so idle dimensions (Nether, End, pregenerated worlds) keep
+    /// zero worker threads and zero `GenDriver` allocations.
+    configured_threads: usize,
+    workers_started: AtomicBool,
+    workers: Mutex<WorkerPoolState>,
+    /// Registration inside the single process-wide shared `gen-cache-maint` thread (`EM5`).
+    maint_id: u64,
+    maint_deregistered: Arc<AtomicBool>,
+    maint_round_lock: Arc<Mutex<()>>,
     pub cache: Arc<GenCache>,
     pub generated: AtomicU64,
     pub failed: AtomicU64,
@@ -447,9 +483,9 @@ pub struct ChunkGenerator {
     pub last_error: std::sync::Mutex<Option<String>>,
     /// In-flight requests (`loading`, for the shutdown drain).
     pending: Arc<AtomicU64>,
-    /// Set by `Drop`/`shutdown` before the `Stop` requests are queued: workers skip every `Generate` still
-    /// queued behind it, so shutdown waits only for the chunks already in flight. Skipped chunks are not lost
-    /// data: their terrain is deterministic in the seed and they regenerate on the next start.
+    /// Set by `Drop`/`shutdown` before waking workers: queued `Generate`s are skipped so
+    /// shutdown waits only for the chunks already in flight. Skipped chunks are not lost data:
+    /// their terrain is deterministic in the seed and they regenerate on the next start.
     cancel: Arc<AtomicBool>,
     /// The biome preset and the worldgen data the pool was spawned with; the structure
     /// locator builds its own driver from them.
@@ -584,7 +620,22 @@ impl ChunkGenerator {
 
     /// Spawn the configured threads (`0` = every available core), each owning a
     /// [`GenDriver`] (its `RandomState` compiles once per thread).
+    ///
+    /// Worker OS threads spawn lazily on the first generation request (`EM5`), so idle
+    /// dimensions (Nether, End, pregenerated worlds) pay zero worker thread / TLS memory.
     pub fn spawn(spec: GenerateSpec) -> Self {
+        Self::spawn_inner(spec, true, false)
+    }
+
+    /// Like [`Self::spawn`], but skips constructing the unused locator `GenDriver` on the
+    /// caller thread (for offline `beichen-pregen`, where workers immediately populate the
+    /// shared `StructureState` themselves) and activates pregen cache mode (`EM1`: 256 MiB
+    /// budget, no speculative hot-core deflate).
+    pub fn spawn_for_pregen(spec: GenerateSpec) -> Self {
+        Self::spawn_inner(spec, false, true)
+    }
+
+    fn spawn_inner(spec: GenerateSpec, init_overworld_structures: bool, pregen_mode: bool) -> Self {
         let saved_spec = spec.clone();
         let flat = spec
             .flat
@@ -612,67 +663,31 @@ impl ChunkGenerator {
             idle_budget_bytes,
             ..Default::default()
         });
-        let (req_tx, req_rx) = crossbeam_channel::unbounded::<GenReq>();
+        if pregen_mode {
+            cache.set_pregen_mode(true);
+        }
         let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<GenResp>();
         let cancel = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicU64::new(0));
-        let threads = GenerateSpec::resolve_threads(spec.threads);
-        let mut workers = Vec::with_capacity(threads);
-        let pregen = Arc::new(PregenDispatch::new(threads));
-        for i in 0..threads {
-            let rx: Receiver<GenReq> = req_rx.clone();
-            let pregen = pregen.clone();
-            let tx = resp_tx.clone();
-            let cache = cache.clone();
-            let cancel = cancel.clone();
-            let preset = spec.preset;
-            let data = spec.data.clone();
-            let old_chunks = spec.old_chunks.clone();
-            let flat = flat.clone();
-            let (level_min_y, level_height) = (spec.level_min_y, spec.level_height);
-            workers.push(
-                std::thread::Builder::new()
-                    .name(format!("chunk-gen-{i}"))
-                    .spawn(move || {
-                        beichen_profiler::register_current_thread(&format!("chunk-gen-{i}"));
-                        worker(
-                            cache,
-                            preset,
-                            data,
-                            level_min_y,
-                            level_height,
-                            old_chunks,
-                            flat,
-                            rx,
-                            pregen,
-                            i,
-                            tx,
-                            cancel,
-                        )
-                    })
-                    .expect("spawn chunk-gen"),
-            );
-        }
-        // The maintenance thread (`gen-cache-maint`): packs cold proto cores off the tick thread.
-        let (maint_tx, maint_rx) = crossbeam_channel::bounded::<()>(0);
-        let maint = {
-            let cache = cache.clone();
-            let pending = pending.clone();
-            std::thread::Builder::new()
-                .name("gen-cache-maint".into())
-                .spawn(move || {
-                    beichen_profiler::register_current_thread("gen-cache-maint");
-                    maintenance_loop(cache, pending, maint_rx)
-                })
-                .expect("spawn gen-cache-maint")
-        };
+        let configured_threads = GenerateSpec::resolve_threads(spec.threads);
+        let pregen = Arc::new(PregenDispatch::new(configured_threads));
+        // Register with the single process-wide shared `gen-cache-maint` thread (`EM5`).
+        let (maint_id, maint_deregistered, maint_round_lock) =
+            SharedMaint::global().register(Arc::downgrade(&cache), Arc::downgrade(&pending));
         let this = Self {
-            req: req_tx,
             pregen,
+            resp_tx,
             resp: resp_rx,
-            workers,
-            maint: Some(maint),
-            maint_stop: Some(maint_tx),
+            configured_threads,
+            workers_started: AtomicBool::new(false),
+            workers: Mutex::new(WorkerPoolState {
+                started: false,
+                stopped: false,
+                handles: Vec::new(),
+            }),
+            maint_id,
+            maint_deregistered,
+            maint_round_lock,
             cache,
             generated: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -689,63 +704,36 @@ impl ChunkGenerator {
         };
         // `ChunkGeneratorStructureState` is built with the level (`ServerChunkCache`), before any
         // tick: the ring positions are computed here, so the first eye of ender or cartographer
-        // trade does not pay for them on the tick thread. Superflat worlds skip noise structure rings.
-        if this.flat.is_none() {
+        // trade does not pay for them on the tick thread. Only the overworld has concentric
+        // stronghold rings; Nether/End build their structure state lazily on first generation or `/locate`.
+        if init_overworld_structures && this.flat.is_none() && this.preset == "overworld" {
             this.structure_state();
         }
         this
     }
 
-    /// Like [`Self::spawn`], but skips constructing the unused locator `GenDriver` on the
-    /// caller thread (for offline `beichen-pregen`, where workers immediately populate the
-    /// shared `StructureState` themselves).
-    pub fn spawn_for_pregen(spec: GenerateSpec) -> Self {
-        let saved_spec = spec.clone();
-        let flat = spec
-            .flat
-            .as_ref()
-            .map(|cfg| Arc::new(cfg.resolve(spec.level_min_y, spec.level_height)));
-        let cache = Arc::new(GenCache::new_with(spec.seed, false, spec.deco_order));
-        let idle_after = match std::env::var("BEICHEN_GEN_CACHE_IDLE_SECS").ok().as_deref() {
-            Some("0" | "off" | "none" | "false") => None,
-            Some(s) => s
-                .parse::<u64>()
-                .ok()
-                .map(std::time::Duration::from_secs)
-                .or(Some(mc_worldgen::chunkgen::cache::DEFAULT_IDLE_AFTER)),
-            None => Some(mc_worldgen::chunkgen::cache::DEFAULT_IDLE_AFTER),
-        };
-        let idle_budget_bytes = std::env::var("BEICHEN_GEN_CACHE_IDLE_BUDGET_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|mb| mb.saturating_mul(1024 * 1024))
-            .unwrap_or(mc_worldgen::chunkgen::cache::DEFAULT_IDLE_BUDGET_BYTES);
-        cache.set_memory_policy(mc_worldgen::chunkgen::cache::MemoryPolicy {
-            budget_bytes: spec.cache_budget_bytes,
-            spill_dir: spec.spill_dir.clone(),
-            idle_after,
-            idle_budget_bytes,
-            ..Default::default()
-        });
-        let (req_tx, req_rx) = crossbeam_channel::unbounded::<GenReq>();
-        let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<GenResp>();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicU64::new(0));
-        let threads = GenerateSpec::resolve_threads(spec.threads);
-        let mut workers = Vec::with_capacity(threads);
-        let pregen = Arc::new(PregenDispatch::new(threads));
-        for i in 0..threads {
-            let rx: Receiver<GenReq> = req_rx.clone();
-            let pregen = pregen.clone();
-            let tx = resp_tx.clone();
-            let cache = cache.clone();
-            let cancel = cancel.clone();
-            let preset = spec.preset;
-            let data = spec.data.clone();
-            let old_chunks = spec.old_chunks.clone();
-            let flat = flat.clone();
-            let (level_min_y, level_height) = (spec.level_min_y, spec.level_height);
-            workers.push(
+    /// Spawn worker threads on first generation demand (`EM5`).
+    #[inline]
+    fn ensure_workers_started(&self) {
+        if self.workers_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pool = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.started || pool.stopped {
+            return;
+        }
+        let mut handles = Vec::with_capacity(self.configured_threads);
+        for i in 0..self.configured_threads {
+            let pregen = self.pregen.clone();
+            let tx = self.resp_tx.clone();
+            let cache = self.cache.clone();
+            let cancel = self.cancel.clone();
+            let preset = self.preset;
+            let data = self.data.clone();
+            let old_chunks = self.spec.old_chunks.clone();
+            let flat = self.flat.clone();
+            let (level_min_y, level_height) = (self.level_min_y, self.level_height);
+            handles.push(
                 std::thread::Builder::new()
                     .name(format!("chunk-gen-{i}"))
                     .spawn(move || {
@@ -758,7 +746,6 @@ impl ChunkGenerator {
                             level_height,
                             old_chunks,
                             flat,
-                            rx,
                             pregen,
                             i,
                             tx,
@@ -768,39 +755,27 @@ impl ChunkGenerator {
                     .expect("spawn chunk-gen"),
             );
         }
-        let (maint_tx, maint_rx) = crossbeam_channel::bounded::<()>(0);
-        let maint = {
-            let cache = cache.clone();
-            let pending = pending.clone();
-            std::thread::Builder::new()
-                .name("gen-cache-maint".into())
-                .spawn(move || {
-                    beichen_profiler::register_current_thread("gen-cache-maint");
-                    maintenance_loop(cache, pending, maint_rx)
-                })
-                .expect("spawn gen-cache-maint")
-        };
-        Self {
-            req: req_tx,
-            pregen,
-            resp: resp_rx,
-            workers,
-            maint: Some(maint),
-            maint_stop: Some(maint_tx),
-            cache,
-            generated: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            last_error: std::sync::Mutex::new(None),
-            pending,
-            cancel,
-            preset: spec.preset,
-            level_min_y: spec.level_min_y,
-            level_height: spec.level_height,
-            data: spec.data,
-            locator: Arc::new(std::sync::Mutex::new(None)),
-            flat,
-            spec: saved_spec,
-        }
+        pool.handles = handles;
+        pool.started = true;
+        self.workers_started.store(true, Ordering::Release);
+    }
+
+    /// Whether the worker threads have been spawned yet (`EM5` diagnostics/tests).
+    pub fn workers_started(&self) -> bool {
+        self.workers_started.load(Ordering::Acquire)
+    }
+
+    /// Switch the underlying [`GenCache`] between live-play mode (`false`: 32 MiB budget,
+    /// fast cold-core compression) and bulk pregeneration mode (`true`: 256 MiB budget, skip
+    /// speculative hot-core deflate unless over 3/4 budget, 250 ms maintenance cadence) (`EM1`+`EG1`).
+    pub fn set_pregen_mode(&self, active: bool) {
+        self.cache.set_pregen_mode(active);
+        SharedMaint::global().notify();
+    }
+
+    /// Whether the underlying [`GenCache`] is currently in bulk pregeneration mode.
+    pub fn is_pregen_mode(&self) -> bool {
+        self.cache.is_pregen_mode()
     }
 
     /// Respawn a fresh generator pool using the same seed/threads/preset/height
@@ -929,28 +904,34 @@ impl ChunkGenerator {
     /// Queue one chunk generation on the shared, higher-priority queue: player loads, ring support and occupied-mode
     /// pregeneration. Idempotent at the caller (`World::loading` guards duplicates).
     pub fn request(&self, pos: ChunkPos) {
+        self.ensure_workers_started();
         self.cache.note_activity();
         self.pending.fetch_add(1, Ordering::Relaxed);
-        let _ = self.req.send(GenReq::Generate(pos));
+        self.pregen.push_urgent(GenReq::Generate(pos));
     }
 
     /// Queue one empty-server pregeneration chunk. Workers take these through [`PregenDispatch::claim`], so it runs
     /// only while no other worker generates within [`PREGEN_GUARD_CHUNKS`] of it.
     pub fn request_pregen(&self, pos: ChunkPos) {
+        self.ensure_workers_started();
         self.cache.note_activity();
         self.pending.fetch_add(1, Ordering::Relaxed);
         self.pregen.push(pos);
     }
 
     /// Dispatch a batch of terrain (`ChunkStatus::Carvers`) warm-up jobs across all workers with zero
-    /// `PREGEN_GUARD_CHUNKS` throttling. Used by offline `beichen-pregen` before phase-ordered decoration waves.
+    /// `PREGEN_GUARD_CHUNKS` throttling. Used by offline `beichen-pregen` and live `/pregen` tile warm-up
+    /// before phase-ordered decoration waves.
     pub fn dispatch_carvers(&self, positions: &[ChunkPos]) -> Arc<BatchLatch> {
         let latch = BatchLatch::new(positions.len());
         if !positions.is_empty() {
+            self.ensure_workers_started();
             self.cache.note_activity();
-            for &pos in positions {
-                let _ = self.req.send(GenReq::PrepareCarvers(pos, latch.clone()));
-            }
+            self.pregen.push_urgent_batch(
+                positions
+                    .iter()
+                    .map(|&pos| GenReq::PrepareCarvers(pos, latch.clone())),
+            );
         }
         latch
     }
@@ -961,17 +942,77 @@ impl ChunkGenerator {
     pub fn dispatch_decorate(&self, positions: &[ChunkPos]) -> Arc<BatchLatch> {
         let latch = BatchLatch::new(positions.len());
         if !positions.is_empty() {
+            self.ensure_workers_started();
             self.cache.note_activity();
-            for &pos in positions {
-                let _ = self.req.send(GenReq::DecoratePass(pos, latch.clone()));
+            self.pregen.push_urgent_batch(
+                positions
+                    .iter()
+                    .map(|&pos| GenReq::DecoratePass(pos, latch.clone())),
+            );
+        }
+        latch
+    }
+
+    /// Dispatch a full set of decoration centres through a barrier-free dependency-counter DAG.
+    /// A centre `v` waits only for neighbours `u` within `DECO_CONFLICT_RADIUS` (`±2`) that have
+    /// strictly smaller `deco_phase(u) < deco_phase(v)`, eliminating all 16 sequential wave
+    /// barriers while preserving 100% bit-exact `DecoOrder::PhaseOrdered` determinism.
+    pub fn dispatch_decorate_dag(&self, positions: &[ChunkPos]) -> Arc<BatchLatch> {
+        let n = positions.len();
+        let latch = BatchLatch::new(n);
+        if n == 0 {
+            return latch;
+        }
+        self.ensure_workers_started();
+        self.cache.note_activity();
+        let mut pos_to_idx: FxHashMap<ChunkPos, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (i, &pos) in positions.iter().enumerate() {
+            pos_to_idx.insert(pos, i);
+        }
+        let mut in_deg = vec![0u32; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let r = mc_worldgen::chunkgen::DECO_CONFLICT_RADIUS;
+        for (u, &pos) in positions.iter().enumerate() {
+            let phase_u = mc_worldgen::chunkgen::deco_phase(pos);
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let nb = ChunkPos::new(pos.x + dx, pos.z + dz);
+                    if let Some(&v) = pos_to_idx.get(&nb) {
+                        if mc_worldgen::chunkgen::deco_phase(nb) > phase_u {
+                            dependents[u].push(v);
+                            in_deg[v] += 1;
+                        }
+                    }
+                }
             }
         }
+        let mut roots: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+        // Order initial roots by stride-8 parity so concurrent workers start on disjoint 5×5 footprints.
+        roots.sort_unstable_by_key(|&i| {
+            let c = positions[i];
+            let px = c.x.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
+            let pz = c.z.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
+            (mc_worldgen::chunkgen::deco_phase(c), (px << 1) | pz, c.z, c.x)
+        });
+        let dag = Arc::new(DecoDag {
+            positions: positions.to_vec(),
+            in_degree: in_deg.into_iter().map(std::sync::atomic::AtomicU32::new).collect(),
+            dependents,
+            dispatch: self.pregen.clone(),
+            latch: latch.clone(),
+        });
+        self.pregen
+            .push_urgent_batch(roots.into_iter().map(|u| GenReq::DecorateDagNode(u, dag.clone())));
         latch
     }
 
     /// Actual pool width, including explicit `gen_threads = 0` resolution.
     pub fn threads(&self) -> usize {
-        self.workers.len()
+        self.configured_threads
     }
 
     /// Requests queued but not yet answered.
@@ -983,9 +1024,14 @@ impl ChunkGenerator {
     /// chunk each worker is generating.
     pub fn pregen_dispatch_report(&self) -> String {
         let st = self.pregen.lock();
-        let queued: Vec<String> = st.queued.iter().take(16).map(|p| format!("({},{})", p.x, p.z)).collect();
+        let queued: Vec<String> = st
+            .pregen_queued
+            .iter()
+            .take(16)
+            .map(|p| format!("({},{})", p.x, p.z))
+            .collect();
         let active: Vec<String> = st
-            .active
+            .pregen_active
             .iter()
             .enumerate()
             .map(|(i, a)| match a {
@@ -995,7 +1041,7 @@ impl ChunkGenerator {
             .collect();
         format!(
             "queued={} [{}] active=[{}] gen_pending={}",
-            st.queued.len(),
+            st.pregen_queued.len(),
             queued.join(" "),
             active.join(" "),
             self.pending(),
@@ -1060,17 +1106,21 @@ impl ChunkGenerator {
     }
 
     fn stop_workers(&mut self) {
-        // The maintenance thread first: dropping its sender disconnects it, and it finishes its round (bounded by
-        // `MAINTAIN_BUDGET`, plus the spill step) before the spill file closes below.
-        self.maint_stop.take();
-        if let Some(maint) = self.maint.take() {
-            let _ = maint.join();
-        }
+        // Deregister from the shared maintenance thread first and wait for any active round on
+        // this cache to finish (bounded by `MAINTAIN_BUDGET`, plus spill) before closing spill.
+        self.maint_deregistered.store(true, Ordering::Release);
+        SharedMaint::global().unregister(self.maint_id);
+        let _round_done = self.maint_round_lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_round_done);
+
         self.cancel.store(true, Ordering::Release);
-        for _ in 0..self.workers.len() {
-            let _ = self.req.send(GenReq::Stop);
-        }
-        for w in self.workers.drain(..) {
+        self.pregen.stop();
+        let handles = {
+            let mut pool = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            pool.stopped = true;
+            std::mem::take(&mut pool.handles)
+        };
+        for w in handles {
             let _ = w.join();
         }
         // World close: the spilled cores die with the spill file, and no worker reads them any more.
@@ -1093,35 +1143,46 @@ impl Drop for ChunkGenerator {
 /// starts and waits only on a body already running there.
 pub const PREGEN_GUARD_CHUNKS: i32 = 9;
 
-/// The pregeneration queue shared by the pool's workers. Requests wait here in the order they were made. A worker
-/// claims the first request that keeps [`PREGEN_GUARD_CHUNKS`] from every chunk another worker is generating, so
-/// concurrently generating chunks never work on each other's neighbourhoods (the `ensure_inner` dependency waits of
-/// adjacent frontiers, `docs/perf/worldgen-speed-2026-11-15.md`), and an idle worker takes distant work from anywhere
-/// in the queue instead of parking behind a drained frontier.
+/// Idle duration after which a `chunk-gen-*` worker trims its thread-local allocator once (`EM6`).
+const WORKER_IDLE_TRIM_AFTER: Duration = Duration::from_secs(2);
+
+/// Unified urgent + pregeneration work queue shared by the pool's workers (`EG1`).
+///
+/// Replaces the separate `crossbeam_channel` + `wake_tx`/`select_biased!` loop with a single
+/// `Mutex + Condvar`: urgent requests (`Generate`, `PrepareCarvers`, `DecoratePass`, `DecorateDagNode`)
+/// always take priority over empty-server pregen backlog, pregen wakeups fire ONLY when a queued
+/// chunk can clear [`PREGEN_GUARD_CHUNKS`], and idle workers park cleanly on the OS futex with
+/// zero `sched_yield` spin-polling.
 struct PregenDispatch {
-    state: std::sync::Mutex<PregenQueue>,
-    /// Wake-ups for idle workers: bounded and coalescing, sent when a request is queued and whenever a claim or a
-    /// release may have made another request eligible.
-    wake_tx: Sender<()>,
-    wake_rx: Receiver<()>,
+    state: Mutex<PregenQueue>,
+    cond: Condvar,
 }
 
 struct PregenQueue {
-    queued: VecDeque<ChunkPos>,
-    /// The chunk each worker is generating (`None` while it is idle).
-    active: Vec<Option<ChunkPos>>,
+    urgent: VecDeque<GenReq>,
+    pregen_queued: VecDeque<ChunkPos>,
+    /// The pregen chunk each worker is generating (`None` while idle or running urgent work).
+    pregen_active: Vec<Option<ChunkPos>>,
+    stopped: bool,
+}
+
+enum WorkerAction {
+    Urgent(GenReq),
+    Pregen(ChunkPos),
+    IdleTimeout,
+    Stop,
 }
 
 impl PregenDispatch {
     fn new(threads: usize) -> Self {
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         Self {
-            state: std::sync::Mutex::new(PregenQueue {
-                queued: VecDeque::new(),
-                active: vec![None; threads],
+            state: Mutex::new(PregenQueue {
+                urgent: VecDeque::new(),
+                pregen_queued: VecDeque::new(),
+                pregen_active: vec![None; threads],
+                stopped: false,
             }),
-            wake_tx,
-            wake_rx,
+            cond: Condvar::new(),
         }
     }
 
@@ -1129,35 +1190,149 @@ impl PregenDispatch {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn push_urgent(&self, req: GenReq) {
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        st.urgent.push_back(req);
+        drop(st);
+        self.cond.notify_one();
+    }
+
+    fn push_urgent_batch(&self, reqs: impl IntoIterator<Item = GenReq>) {
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        let before = st.urgent.len();
+        st.urgent.extend(reqs);
+        let added = st.urgent.len() - before;
+        drop(st);
+        if added == 1 {
+            self.cond.notify_one();
+        } else if added > 1 {
+            self.cond.notify_all();
+        }
+    }
+
     fn push(&self, pos: ChunkPos) {
-        self.lock().queued.push_back(pos);
-        self.wake();
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        let eligible_now = st.pregen_active.iter().any(Option::is_none)
+            && st
+                .pregen_active
+                .iter()
+                .all(|slot| slot.is_none_or(|a| chebyshev(a, pos) > PREGEN_GUARD_CHUNKS));
+        st.pregen_queued.push_back(pos);
+        drop(st);
+        if eligible_now {
+            self.cond.notify_one();
+        }
     }
 
     /// Claims the first queued request that keeps the guard band from every other worker's chunk.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn claim(&self, worker: usize) -> Option<ChunkPos> {
         let mut st = self.lock();
-        let PregenQueue { queued, active } = &mut *st;
-        let at = queued.iter().position(|pos| {
-            active.iter().enumerate().all(|(other, slot)| {
+        Self::claim_locked(&mut st, worker)
+    }
+
+    fn claim_locked(st: &mut PregenQueue, worker: usize) -> Option<ChunkPos> {
+        let PregenQueue {
+            pregen_queued,
+            pregen_active,
+            ..
+        } = st;
+        let at = pregen_queued.iter().position(|pos| {
+            pregen_active.iter().enumerate().all(|(other, slot)| {
                 other == worker || slot.is_none_or(|a| chebyshev(a, *pos) > PREGEN_GUARD_CHUNKS)
             })
         })?;
-        let pos = queued.remove(at)?;
-        active[worker] = Some(pos);
-        drop(st);
-        self.wake();
+        let pos = pregen_queued.remove(at)?;
+        pregen_active[worker] = Some(pos);
         Some(pos)
+    }
+
+    fn any_eligible_for_idle(st: &PregenQueue) -> bool {
+        if st.pregen_queued.is_empty() || !st.pregen_active.iter().any(Option::is_none) {
+            return false;
+        }
+        st.pregen_queued.iter().any(|pos| {
+            st.pregen_active
+                .iter()
+                .all(|slot| slot.is_none_or(|a| chebyshev(a, *pos) > PREGEN_GUARD_CHUNKS))
+        })
     }
 
     /// Frees `worker`'s slot once its chunk is answered.
     fn release(&self, worker: usize) {
-        self.lock().active[worker] = None;
-        self.wake();
+        let mut st = self.lock();
+        st.pregen_active[worker] = None;
+        let wake = Self::any_eligible_for_idle(&st);
+        drop(st);
+        if wake {
+            self.cond.notify_all();
+        }
     }
 
-    fn wake(&self) {
-        let _ = self.wake_tx.try_send(());
+    fn stop(&self) {
+        let mut st = self.lock();
+        st.stopped = true;
+        st.urgent.clear();
+        st.pregen_queued.clear();
+        drop(st);
+        self.cond.notify_all();
+    }
+
+    /// Pop urgent work first, else claim an eligible pregen chunk, else park cleanly on the
+    /// condvar (optionally waking once after `idle_timeout` for allocator trim).
+    fn take_work(&self, worker: usize, idle_timeout: Option<Duration>) -> WorkerAction {
+        let mut st = self.lock();
+        loop {
+            if st.stopped {
+                return WorkerAction::Stop;
+            }
+            if let Some(req) = st.urgent.pop_front() {
+                return match req {
+                    GenReq::Stop => WorkerAction::Stop,
+                    other => WorkerAction::Urgent(other),
+                };
+            }
+            if let Some(pos) = Self::claim_locked(&mut st, worker) {
+                return WorkerAction::Pregen(pos);
+            }
+            match idle_timeout {
+                Some(dur) => {
+                    let (guard, res) = self
+                        .cond
+                        .wait_timeout(st, dur)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if res.timed_out() {
+                        // Re-check once after timeout before declaring idle.
+                        if st.stopped {
+                            return WorkerAction::Stop;
+                        }
+                        if let Some(req) = st.urgent.pop_front() {
+                            return match req {
+                                GenReq::Stop => WorkerAction::Stop,
+                                other => WorkerAction::Urgent(other),
+                            };
+                        }
+                        if let Some(pos) = Self::claim_locked(&mut st, worker) {
+                            return WorkerAction::Pregen(pos);
+                        }
+                        return WorkerAction::IdleTimeout;
+                    }
+                }
+                None => {
+                    st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
     }
 }
 
@@ -1174,7 +1349,6 @@ fn worker(
     level_height: i32,
     old_chunks: Option<Arc<dyn mc_worldgen::old_chunks::OldChunkSource>>,
     flat: Option<Arc<ResolvedFlat>>,
-    rx: Receiver<GenReq>,
     pregen: Arc<PregenDispatch>,
     index: usize,
     resp: Sender<GenResp>,
@@ -1185,76 +1359,99 @@ fn worker(
     // worlds and untouched dimensions (e.g. Nether/End) pay zero worker memory
     // and zero startup cost.
     let mut driver: Option<GenDriver> = None;
-    let wake = pregen.wake_rx.clone();
+    let mut trimmed_since_work = true;
     loop {
-        // Join/view/ring work in the shared queue takes precedence over an empty-server pregen backlog after a
-        // player starts logging in: `select_biased!` polls it first.
-        crossbeam_channel::select_biased! {
-            recv(rx) -> req => match req {
-                Ok(GenReq::Stop) | Err(_) => return,
-                Ok(GenReq::Generate(_)) if cancel.load(Ordering::Acquire) => {}
-                Ok(GenReq::PrepareCarvers(pos, latch)) => {
-                    let _guard = LatchGuard(latch);
-                    if !cancel.load(Ordering::Acquire) && flat.is_none() {
-                        let d = ensure_worker_driver(
-                            &mut driver,
-                            &cache,
-                            preset,
-                            &data,
-                            level_min_y,
-                            level_height,
-                            &old_chunks,
-                            seed,
-                        );
-                        let _ = d.ensure(pos, mc_worldgen::chunkgen::ChunkStatus::Carvers);
+        let timeout = if trimmed_since_work {
+            None
+        } else {
+            Some(WORKER_IDLE_TRIM_AFTER)
+        };
+        match pregen.take_work(index, timeout) {
+            WorkerAction::Stop => return,
+            WorkerAction::IdleTimeout => {
+                crate::trim_thread_allocator();
+                trimmed_since_work = true;
+            }
+            WorkerAction::Urgent(req) => {
+                trimmed_since_work = false;
+                match req {
+                    GenReq::Stop => return,
+                    GenReq::Generate(_) if cancel.load(Ordering::Acquire) => {}
+                    GenReq::PrepareCarvers(pos, latch) => {
+                        let _guard = LatchGuard(latch);
+                        if !cancel.load(Ordering::Acquire) && flat.is_none() {
+                            let d = ensure_worker_driver(
+                                &mut driver,
+                                &cache,
+                                preset,
+                                &data,
+                                level_min_y,
+                                level_height,
+                                &old_chunks,
+                                seed,
+                            );
+                            let _ = d.ensure(pos, mc_worldgen::chunkgen::ChunkStatus::Carvers);
+                        }
                     }
-                }
-                Ok(GenReq::DecoratePass(pos, latch)) => {
-                    let _guard = LatchGuard(latch);
-                    if !cancel.load(Ordering::Acquire) && flat.is_none() {
-                        let d = ensure_worker_driver(
-                            &mut driver,
-                            &cache,
-                            preset,
-                            &data,
-                            level_min_y,
-                            level_height,
-                            &old_chunks,
-                            seed,
-                        );
-                        let _ = d.decorate_pass_only(pos);
+                    GenReq::DecoratePass(pos, latch) => {
+                        let _guard = LatchGuard(latch);
+                        if !cancel.load(Ordering::Acquire) && flat.is_none() {
+                            let d = ensure_worker_driver(
+                                &mut driver,
+                                &cache,
+                                preset,
+                                &data,
+                                level_min_y,
+                                level_height,
+                                &old_chunks,
+                                seed,
+                            );
+                            let _ = d.decorate_pass_only(pos);
+                        }
                     }
-                }
-                Ok(GenReq::Generate(pos)) => {
-                    if let Some(ref flat) = flat {
-                        let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
-                        let _ = resp.send(GenResp::Generated {
-                            chunk,
-                            entities: Vec::new(),
-                            spawn_biome,
-                        });
-                    } else {
-                        let d = ensure_worker_driver(
-                            &mut driver,
-                            &cache,
-                            preset,
-                            &data,
-                            level_min_y,
-                            level_height,
-                            &old_chunks,
-                            seed,
-                        );
-                        answer(d, pos, &resp);
+                    GenReq::DecorateDagNode(mut u, dag) => {
+                        // LIFO inline handoff: when finishing node `u` unlocks dependent(s),
+                        // immediately continue executing the first ready dependent on this
+                        // thread (zero lock/condvar round-trip, warm L1/L2 on adjacent 3×3
+                        // chunks) while pushing any additional ready dependents in one batch.
+                        loop {
+                            let _guard = LatchGuard(dag.latch.clone());
+                            let cancelled = cancel.load(Ordering::Acquire);
+                            if !cancelled && flat.is_none() {
+                                let d = ensure_worker_driver(
+                                    &mut driver,
+                                    &cache,
+                                    preset,
+                                    &data,
+                                    level_min_y,
+                                    level_height,
+                                    &old_chunks,
+                                    seed,
+                                );
+                                let _ = d.decorate_pass_only(dag.positions[u]);
+                            }
+                            let mut next_inline: Option<usize> = None;
+                            let mut to_push: SmallVec<[GenReq; 8]> = SmallVec::new();
+                            for &v in &dag.dependents[u] {
+                                if dag.in_degree[v].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    if next_inline.is_none() {
+                                        next_inline = Some(v);
+                                    } else {
+                                        to_push.push(GenReq::DecorateDagNode(v, dag.clone()));
+                                    }
+                                }
+                            }
+                            if !to_push.is_empty() {
+                                dag.dispatch.push_urgent_batch(to_push);
+                            }
+                            if let Some(next_u) = next_inline {
+                                u = next_u;
+                                continue;
+                            }
+                            break;
+                        }
                     }
-                }
-            },
-            recv(wake) -> token => {
-                if token.is_err() {
-                    return;
-                }
-                // One claim per wake-up, so the shared queue is polled again before the next pregen chunk.
-                if let Some(pos) = pregen.claim(index) {
-                    if !cancel.load(Ordering::Acquire) {
+                    GenReq::Generate(pos) => {
                         if let Some(ref flat) = flat {
                             let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
                             let _ = resp.send(GenResp::Generated {
@@ -1276,8 +1473,33 @@ fn worker(
                             answer(d, pos, &resp);
                         }
                     }
-                    pregen.release(index);
                 }
+            }
+            WorkerAction::Pregen(pos) => {
+                trimmed_since_work = false;
+                if !cancel.load(Ordering::Acquire) {
+                    if let Some(ref flat) = flat {
+                        let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
+                        let _ = resp.send(GenResp::Generated {
+                            chunk,
+                            entities: Vec::new(),
+                            spawn_biome,
+                        });
+                    } else {
+                        let d = ensure_worker_driver(
+                            &mut driver,
+                            &cache,
+                            preset,
+                            &data,
+                            level_min_y,
+                            level_height,
+                            &old_chunks,
+                            seed,
+                        );
+                        answer(d, pos, &resp);
+                    }
+                }
+                pregen.release(index);
             }
         }
     }
@@ -1329,20 +1551,241 @@ fn answer(driver: &mut GenDriver, pos: ChunkPos, resp: &Sender<GenResp>) {
     let _ = resp.send(msg);
 }
 
-/// The `gen-cache-maint` thread: one maintenance round per [`MAINTAIN_PERIOD`] until `stop` disconnects. Each round
-/// packs cold cores for at most [`MAINTAIN_BUDGET`]; the tick thread never runs maintenance.
-fn maintenance_loop(cache: Arc<GenCache>, pending: Arc<AtomicU64>, stop: Receiver<()>) {
-    loop {
-        match stop.recv_timeout(MAINTAIN_PERIOD) {
-            Err(RecvTimeoutError::Timeout) => {
+struct SharedMaintEntry {
+    id: u64,
+    cache: Weak<GenCache>,
+    pending: Weak<AtomicU64>,
+    deregistered: Arc<AtomicBool>,
+    round_lock: Arc<Mutex<()>>,
+}
+
+/// Process-wide singleton running the single shared `gen-cache-maint` thread across all
+/// dimensions (`EM5`), avoiding N idle maintenance threads for Overworld/Nether/End/plugin worlds.
+struct SharedMaint {
+    next_id: AtomicU64,
+    entries: Mutex<Vec<SharedMaintEntry>>,
+    cond: Condvar,
+}
+
+impl SharedMaint {
+    fn global() -> &'static Self {
+        static INSTANCE: OnceLock<SharedMaint> = OnceLock::new();
+        static THREAD_STARTED: std::sync::Once = std::sync::Once::new();
+        let maint = INSTANCE.get_or_init(|| SharedMaint {
+            next_id: AtomicU64::new(1),
+            entries: Mutex::new(Vec::new()),
+            cond: Condvar::new(),
+        });
+        THREAD_STARTED.call_once(|| {
+            std::thread::Builder::new()
+                .name("gen-cache-maint".into())
+                .spawn(move || {
+                    beichen_profiler::register_current_thread("gen-cache-maint");
+                    maint.run_loop();
+                })
+                .expect("spawn shared gen-cache-maint");
+        });
+        maint
+    }
+
+    fn register(
+        &self,
+        cache: Weak<GenCache>,
+        pending: Weak<AtomicU64>,
+    ) -> (u64, Arc<AtomicBool>, Arc<Mutex<()>>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let deregistered = Arc::new(AtomicBool::new(false));
+        let round_lock = Arc::new(Mutex::new(()));
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.push(SharedMaintEntry {
+                id,
+                cache,
+                pending,
+                deregistered: deregistered.clone(),
+                round_lock: round_lock.clone(),
+            });
+        }
+        self.cond.notify_all();
+        (id, deregistered, round_lock)
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|e| e.id != id);
+    }
+
+    fn notify(&self) {
+        self.cond.notify_all();
+    }
+
+    fn run_loop(&self) {
+        const IDLE_POLL: Duration = Duration::from_millis(500);
+        let mut did_work_last = false;
+        loop {
+            let snapshot: Vec<(Arc<GenCache>, Arc<AtomicU64>, Arc<AtomicBool>, Arc<Mutex<()>>)> = {
+                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.retain(|e| !e.deregistered.load(Ordering::Acquire) && e.cache.strong_count() > 0);
+                if entries.is_empty() {
+                    if did_work_last {
+                        drop(entries);
+                        crate::trim_thread_allocator();
+                        did_work_last = false;
+                        entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                        if !entries.is_empty() {
+                            continue;
+                        }
+                    }
+                    let _guard = self.cond.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let mut any_pregen = false;
+                let mut any_work = false;
+                let mut live = Vec::with_capacity(entries.len());
+                for e in entries.iter() {
+                    if let (Some(c), Some(p)) = (e.cache.upgrade(), e.pending.upgrade()) {
+                        if c.is_pregen_mode() {
+                            any_pregen = true;
+                        }
+                        let rep = c.memory_report();
+                        if p.load(Ordering::Relaxed) > 0
+                            || rep.hot_cores > 0
+                            || rep.packed_cores > 0
+                            || rep.spilled_cores > 0
+                        {
+                            any_work = true;
+                        }
+                        live.push((c, p, e.deregistered.clone(), e.round_lock.clone()));
+                    }
+                }
+                let period = if any_pregen {
+                    PREGEN_MAINTAIN_PERIOD
+                } else if any_work {
+                    MAINTAIN_PERIOD
+                } else {
+                    IDLE_POLL
+                };
+                if !any_work && did_work_last {
+                    drop(entries);
+                    crate::trim_thread_allocator();
+                    did_work_last = false;
+                    let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self
+                        .cond
+                        .wait_timeout(entries, period)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let _ = self
+                    .cond
+                    .wait_timeout(entries, period)
+                    .unwrap_or_else(|e| e.into_inner());
+                live
+            };
+
+            let poi_total = crate::poi::resident_sections_total();
+            let mut ran_any = false;
+            for (cache, pending, deregistered, round_lock) in snapshot {
+                let _round = round_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if deregistered.load(Ordering::Acquire) {
+                    continue;
+                }
                 if pending.load(Ordering::Relaxed) > 0 {
                     cache.note_activity();
                 }
-                cache.publish_poi_sections(crate::poi::resident_sections_total());
+                let rep = cache.memory_report();
+                if pending.load(Ordering::Relaxed) == 0
+                    && rep.hot_cores == 0
+                    && rep.packed_cores == 0
+                    && rep.spilled_cores == 0
+                {
+                    continue;
+                }
+                cache.publish_poi_sections(poi_total);
                 cache.maintain(usize::MAX, Some(MAINTAIN_BUDGET));
+                ran_any = true;
             }
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            if ran_any {
+                did_work_last = true;
+            }
         }
+    }
+}
+
+/// Compute the deduplicated, phase-strided terrain (`Carvers`, `tile ⊕ 2`) and decoration-centre
+/// (`tile ⊕ 1`) wave lists for a pregeneration tile (`EG4` / `ET3`). Callers can pass these
+/// directly to [`ChunkGenerator::dispatch_carvers`] and [`ChunkGenerator::dispatch_decorate_dag`]
+/// to saturate all workers without `PREGEN_GUARD_CHUNKS` throttling.
+pub fn collect_tile_waves(tile: &[ChunkPos]) -> (Vec<ChunkPos>, Vec<ChunkPos>) {
+    let mut seen_carvers: FxHashSet<ChunkPos> =
+        FxHashSet::with_capacity_and_hasher(tile.len() * 4, Default::default());
+    let mut carvers = Vec::with_capacity(tile.len() * 4);
+    let mut seen_deco: FxHashSet<ChunkPos> =
+        FxHashSet::with_capacity_and_hasher(tile.len() * 2, Default::default());
+    let mut deco = Vec::with_capacity(tile.len() * 2);
+    for &p in tile {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let q = ChunkPos::new(p.x + dx, p.z + dz);
+                if seen_carvers.insert(q) {
+                    carvers.push(q);
+                }
+            }
+        }
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let c = ChunkPos::new(p.x + dx, p.z + dz);
+                if seen_deco.insert(c) {
+                    deco.push(c);
+                }
+            }
+        }
+    }
+    carvers.sort_unstable_by_key(|p| (mc_worldgen::chunkgen::deco_phase(*p), p.z, p.x));
+    (carvers, deco)
+}
+
+struct WindowLightWorld<'a> {
+    chunks: &'a mut FxHashMap<ChunkPos, Chunk>,
+}
+
+impl LightWorld for WindowLightWorld<'_> {
+    fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.chunks.get(&pos)
+    }
+
+    fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
+        self.chunks.get_mut(&pos)
+    }
+}
+
+/// Settle sky + block light across a self-contained window of chunks off the tick thread (`EG4`).
+///
+/// Clears previously settled layers, initializes every present chunk in exact `order` with
+/// `track_dirty = false` (using zero-alloc `LightData::Filled(15)` full-sky shortcuts), runs
+/// `LevelLightEngine` to completion, and marks `chunk.light_correct = true` on every chunk.
+/// 100% bit-exact with vanilla `ThreadedLevelLightEngine`.
+pub fn relight_chunk_window(
+    chunks: &mut FxHashMap<ChunkPos, Chunk>,
+    order: &[ChunkPos],
+    has_sky_light: bool,
+) {
+    for chunk in chunks.values_mut().filter(|c| c.light_correct) {
+        chunk.light.fill_with(Default::default);
+    }
+    let mut world = WindowLightWorld { chunks };
+    let mut light = LevelLightEngine::new(true, has_sky_light);
+    light.set_track_dirty(false);
+    for &pos in order {
+        if world.chunks.contains_key(&pos) {
+            light.initialize_chunk(&mut world, pos, false);
+        }
+    }
+    while light.has_light_work() {
+        light.run_updates(&mut world);
+    }
+    for chunk in world.chunks.values_mut() {
+        chunk.light_correct = true;
     }
 }
 
@@ -1370,17 +1813,29 @@ fn proto_to_chunk_with_references(
     let mut chunk = Chunk::new(pos, range);
     // Sections: `LevelChunkSection`s from the proto's global-id arrays.
     for i in 0..range.section_count() {
-        let states = proto.sections.section(i);
-        let blocks = PalettedContainer::from_yzx_slice(ContainerKind::Blocks, 0, states);
         let biome_src = proto.sections.biome_section(i);
         let biomes = PalettedContainer::from_quart_biomes(biome_src);
+        let sec = match proto.sections.raw_section_opt(i) {
+            Some(states) => Section::from_yzx_slice_fused(states, biomes),
+            None => {
+                // Lazy unallocated proto section (`FG8`): guaranteed all-air (`0`), skip 4,096-u16 scan.
+                if let Some(biome_id) = biomes.single_value() {
+                    if biome_id == 0 {
+                        continue;
+                    }
+                    chunk.set_section(i, Some(Section::intern_uniform(0, biome_id)));
+                    continue;
+                }
+                Section::new(PalettedContainer::new(ContainerKind::Blocks, 0), biomes)
+            }
+        };
         // A `LevelChunkSection` always owns a biome container — an all-air
         // section still carries its biomes (spawn checks, the biome packet,
         // and the stored chunk need them). Skip only a *fully* empty section.
-        if blocks.bits_per_entry() == 0 && biomes.bits_per_entry() == 0 && biome_src[0] == 0 {
+        if sec.states.single_value() == Some(0) && sec.biomes.single_value() == Some(0) {
             continue;
         }
-        chunk.set_section(i, Some(Arc::new(Section::new(blocks, biomes))));
+        chunk.set_section(i, Some(sec.into_shared_arc()));
     }
     // Heightmaps: prime from the proto's live maps, then pack
     // (`Heightmap.setRawData` semantics).
@@ -1456,9 +1911,12 @@ fn proto_to_chunk_with_references(
             priority: 0,
         });
     }
-    // `SerializableChunkData.packStructureData` (SerializableChunkData): the chunk's references.
-    // The starts stay empty: a start record without its pieces is malformed (see `structures_nbt`).
-    chunk.extra.insert("structures", mc_nbt::Tag::Compound(structures_nbt(references)));
+    // `SerializableChunkData.packStructureData`: only materialize `chunk.extra["structures"]`
+    // when this chunk carries non-empty structure references (`EG10`). Both `chunk_to_nbt` and
+    // `write_chunk_nbt_bytes` synthesize the canonical empty `{starts:{}, References:{}}` on save.
+    if references.values().any(|keys| !keys.is_empty()) {
+        chunk.extra.insert("structures", mc_nbt::Tag::Compound(structures_nbt(references)));
+    }
     // `ChunkSkyLightSources.fillFrom(chunk)` (`ChunkStatusTasks.initializeLight`).
     chunk.sky_sources = SkyLightSources::fill_from_new(&chunk);
     // Generated chunks must be saved (vanilla `markUnsaved` on generation).
@@ -1611,6 +2069,91 @@ mod shutdown_tests {
         );
         assert_eq!(void_cfg.biome, "minecraft:the_void");
         assert!(void_cfg.layers.is_empty());
+    }
+
+    #[test]
+    fn lazy_workers_stay_unspawned_until_first_request_and_pregen_mode_toggles() {
+        let generator = ChunkGenerator::spawn(GenerateSpec {
+            seed: 42,
+            threads: 2,
+            preset: "nether",
+            level_min_y: 0,
+            level_height: 256,
+            data: None,
+            deco_order: mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+            old_chunks: None,
+            cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
+            spill_dir: None,
+            flat: Some(FlatGeneratorConfig::classic_default()),
+        });
+        assert_eq!(generator.threads(), 2);
+        assert!(
+            !generator.workers_started(),
+            "idle generator must not spawn OS worker threads"
+        );
+        assert!(!generator.is_pregen_mode());
+        generator.set_pregen_mode(true);
+        assert!(generator.is_pregen_mode());
+        generator.set_pregen_mode(false);
+        assert!(!generator.is_pregen_mode());
+
+        // First request triggers lazy spawn and delivers the flat chunk cleanly.
+        let pos = ChunkPos::new(1, -2);
+        generator.request(pos);
+        assert!(generator.workers_started());
+        let resps = generator.drain_blocking(Duration::from_secs(5));
+        assert_eq!(resps.len(), 1);
+        match &resps[0] {
+            GenResp::Generated { chunk, .. } => {
+                assert_eq!(chunk.pos, pos);
+                assert!(
+                    !chunk.extra.contains_key("structures"),
+                    "empty structures must not allocate chunk.extra entry"
+                );
+                // Saving must still synthesize canonical empty structures on disk.
+                let nbt = mc_world::chunk_to_nbt(chunk);
+                let structures = nbt.get_compound("structures").expect("synthesized structures");
+                assert!(structures.get_compound("starts").is_some_and(|s| s.is_empty()));
+                assert!(structures.get_compound("References").is_some_and(|s| s.is_empty()));
+            }
+            GenResp::Failed { error, .. } => panic!("flat gen failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn lazy_proto_sections_and_tile_waves_preserve_semantics() {
+        let pos = ChunkPos::new(4, -3);
+        let mut proto = FeatureChunk::new(mc_worldgen::chunk::ProtoChunkSections::new(-64, 384, pos.x, pos.z));
+        // Only touch section 4 (y=0); all other 23 sections stay unallocated (`None`).
+        let stone = mc_data::block::Block::from_name("minecraft:stone")
+            .unwrap()
+            .default_state();
+        proto.sections.set(3, 0, 5, stone);
+        let plains = mc_data::synced::biome_id("minecraft:plains").unwrap_or(1);
+        for qy in 0..4 {
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    proto.sections.set_biome_quart(5, qx, qy, qz, plains);
+                }
+            }
+        }
+        assert_eq!(proto.sections.allocated_section_count(), 1);
+
+        let chunk = proto_to_chunk(pos, &proto);
+        assert!(chunk.sections[4].is_some());
+        assert_eq!(chunk.sections[4].as_ref().unwrap().get_block(3, 0, 5), stone);
+        // Unallocated all-air section with non-zero biome uses interned uniform section.
+        let sec5 = chunk.sections[5].as_ref().expect("biome-bearing sky section");
+        assert!(Arc::ptr_eq(sec5, &Section::intern_uniform(0, plains)));
+        // Unallocated all-air section with biome 0 stays `None`.
+        assert!(chunk.sections[6].is_none());
+        assert!(!chunk.extra.contains_key("structures"));
+
+        let (carvers, deco) = collect_tile_waves(&[ChunkPos::new(0, 0)]);
+        assert_eq!(carvers.len(), 25);
+        assert_eq!(deco.len(), 9);
+        let latch = BatchLatch::new(0);
+        assert!(latch.is_done());
     }
 }
 

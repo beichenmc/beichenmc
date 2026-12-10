@@ -240,13 +240,6 @@ pub struct BrewingRecipe {
     output_potion: String,
 }
 
-/// `menu/brewing.json`, loaded at runtime (`gen_recipes.js`).
-static BREWING_JSON: LazyLock<&'static str> = LazyLock::new(|| {
-    let text = crate::read_menu_asset("brewing.json")
-        .unwrap_or_else(|e| panic!("failed to load brewing.json: {e}"));
-    Box::leak(text.into_boxed_str())
-});
-
 /// `BrewingRecipe.MAP_CODEC` over one `brewing.json` row. The
 /// output `ItemStackTemplate` is refused when it has `count` or any component besides
 /// `potion_contents`, since the table models neither.
@@ -289,8 +282,10 @@ impl PotionBrewing {
     /// Loads `assets/brewing.json` (the `RecipeManager` build). The table is a
     /// generated corpus invariant, so a row that does not parse is a generator bug.
     pub fn bootstrap() -> Self {
+        let text = crate::read_menu_asset("brewing.json")
+            .unwrap_or_else(|e| panic!("failed to load brewing.json: {e}"));
         let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&BREWING_JSON).expect("brewing.json is a JSON array");
+            serde_json::from_str(&text).expect("brewing.json is a JSON array");
         let recipes: Vec<BrewingRecipe> = rows
             .iter()
             .map(parse_row)

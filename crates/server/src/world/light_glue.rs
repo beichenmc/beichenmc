@@ -7,7 +7,7 @@
 //! `getDataLayerData`; a present-but-empty layer rides the *empty* mask, a
 //! populated one the data mask + 2048 bytes, an absent one neither bit).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use mc_data::math::ChunkPos;
@@ -37,7 +37,7 @@ pub fn flush_light_updates(server: &mut Server) {
         }
         // indexes (the level's range + 2 border rows: 26 overworld, 18
         // nether/end).
-        let mut per_chunk: HashMap<ChunkPos, (u64, u64)> = HashMap::new();
+        let mut per_chunk: FxHashMap<ChunkPos, (u64, u64)> = FxHashMap::default();
         for d in dirty {
             let cp = ChunkPos::new(sec_x(d.node), sec_z(d.node));
             let Some(idx) = server.worlds.levels[li]
@@ -54,6 +54,15 @@ pub fn flush_light_updates(server: &mut Server) {
             }
         }
         for (cp, (sky_filter, block_filter)) in per_chunk {
+            // Skip encoding 2 KiB light arrays if no player in this level tracks `cp`.
+            if !server
+                .players
+                .players
+                .values()
+                .any(|p| p.level == lid && p.is_chunk_tracked(cp))
+            {
+                continue;
+            }
             let Some(data) = light_update_data(&server.worlds.levels[li].world, cp, sky_filter, block_filter) else {
                 continue;
             };

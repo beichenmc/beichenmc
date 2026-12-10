@@ -2213,6 +2213,7 @@ fn build_item_table(
     let creative_brid = parse_creative_block_runtime_ids(creative_content_blob);
 
     let mut fallback_registry: Vec<BdsItemRegistryEntry> = Vec::new();
+    let mut fallback_by_name: HashMap<String, i16> = HashMap::new();
     let use_captured = !captured_registry.is_empty();
     let mut java_items = vec![
         JavaItemMapping {
@@ -2275,14 +2276,25 @@ fn build_item_table(
                 };
             }
         } else {
-            let rid = item.id as i16;
+            // Deduplicate fallback ItemRegistry entries by Bedrock item name so Java items
+            // sharing a Bedrock identifier (e.g. colored *_bed -> minecraft:bed, *_banner ->
+            // minecraft:banner, 26.4 fallback blocks) reuse one canonical runtime_id instead of
+            // emitting conflicting duplicate names that break reverse lookup and recipe projection.
+            let rid = match fallback_by_name.get(&bedrock_name) {
+                Some(&existing) => existing,
+                None => {
+                    let assigned = item.id as i16;
+                    fallback_by_name.insert(bedrock_name.clone(), assigned);
+                    fallback_registry.push(BdsItemRegistryEntry {
+                        name: bedrock_name.clone(),
+                        runtime_id: assigned,
+                        component_based: false,
+                        version: 2,
+                    });
+                    assigned
+                }
+            };
             matched += 1;
-            fallback_registry.push(BdsItemRegistryEntry {
-                name: bedrock_name.clone(),
-                runtime_id: rid,
-                component_based: false,
-                version: 2,
-            });
             java_items[item.id] = JavaItemMapping {
                 network_id: rid,
                 block_runtime_id: fallback_block_runtime_id,

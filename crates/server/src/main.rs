@@ -28,6 +28,97 @@ fn thp_defrag_is_synchronous(sysfs_content: &str) -> bool {
         .any(|tok| tok == "[always]" || tok == "[madvise]")
 }
 
+/// Returns `true` when a Linux THP / mTHP `enabled` sysfs policy permits
+/// `MADV_HUGEPAGE` (`[always]` or `[madvise]`, i.e., not `[never]`/`[inherit]`-disabled).
+#[allow(dead_code)]
+fn thp_policy_enabled(sysfs_content: &str) -> bool {
+    sysfs_content
+        .split_whitespace()
+        .any(|tok| tok == "[always]" || tok == "[madvise]")
+}
+
+/// Locate the front 2 MiB-aligned subrange (up to 8 MiB) of the current binary's
+/// executable `r-xp` segment in `/proc/self/maps` so `MADV_HUGEPAGE` can back
+/// PGO-ordered hot `.text` with 2 MiB hugepages (reducing iTLB misses without
+/// touching cold sections or shared libraries).
+#[allow(dead_code)]
+fn find_hot_text_hugepage_range(
+    maps_content: &str,
+    exe_path: Option<&str>,
+) -> Option<(usize, usize)> {
+    const TWO_MIB: usize = 2 * 1024 * 1024;
+    const MAX_HOT_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+    for line in maps_content.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next()?;
+        let perms = fields.next()?;
+        if perms != "r-xp" {
+            continue;
+        }
+        // Skip offset, dev, inode to reach optional pathname (handles spaces via splitn).
+        let _offset = fields.next()?;
+        let _dev = fields.next()?;
+        let _inode = fields.next()?;
+        let path = fields.next().unwrap_or("");
+        if path.is_empty() || path.starts_with('[') {
+            continue;
+        }
+        if let Some(exe) = exe_path {
+            if path != exe {
+                continue;
+            }
+        } else if path.contains(".so") {
+            continue;
+        }
+        let (start_hex, end_hex) = range.split_once('-')?;
+        let start = usize::from_str_radix(start_hex, 16).ok()?;
+        let end = usize::from_str_radix(end_hex, 16).ok()?;
+        let aligned_start = start.checked_add(TWO_MIB - 1)? & !(TWO_MIB - 1);
+        let aligned_end = end & !(TWO_MIB - 1);
+        if aligned_end > aligned_start {
+            let len = (aligned_end - aligned_start).min(MAX_HOT_TEXT_BYTES);
+            return Some((aligned_start, len));
+        }
+    }
+    None
+}
+
+/// Best-effort boot-time `madvise(..., MADV_HUGEPAGE)` on the 2 MiB-aligned hot
+/// front of our executable `.text` mapping on Linux (no-op when THP is `[never]`
+/// or the binary was not linked with 2 MiB segment alignment).
+#[cfg(target_os = "linux")]
+fn advise_hot_text_hugepage() {
+    let thp_enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .map(|s| thp_policy_enabled(&s))
+        .unwrap_or(false);
+    if !thp_enabled {
+        return;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    let exe = std::fs::read_link("/proc/self/exe")
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
+    let Some((addr, len)) = find_hot_text_hugepage_range(&maps, exe.as_deref()) else {
+        return;
+    };
+    unsafe extern "C" {
+        fn madvise(
+            addr: *mut std::ffi::c_void,
+            length: usize,
+            advice: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    const MADV_HUGEPAGE: std::ffi::c_int = 14;
+    // SAFETY: `addr..addr+len` is a 2 MiB-aligned subrange of our live `r-xp`
+    // executable mapping; `MADV_HUGEPAGE` is purely advisory.
+    unsafe {
+        let _ = madvise(addr as *mut std::ffi::c_void, len, MADV_HUGEPAGE);
+    }
+}
+
 /// Tune mimalloc defaults before any worker thread spawns while preserving
 /// operator `MIMALLOC_*` environment overrides (`mi_option_set_default`).
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
@@ -37,30 +128,43 @@ fn init_mimalloc_defaults() {
     };
     // Exact `mi_option_e` ordinals verified against `libmimalloc-sys 0.1.49`:
     //   - v2 (`_mi_option_last == 38`): `mi_option_allow_thp == 37`
-    //   - v3 (`_mi_option_last == 47`, default in `mimalloc 0.1.52`): `mi_option_allow_thp == 43`
+    //   - v3 (`_mi_option_last == 47`, default in `mimalloc 0.1.52`):
+    //     `mi_option_page_reclaim_on_free == 36`, `mi_option_page_full_retain == 37`,
+    //     `mi_option_allow_thp == 43`.
     // Both v2 and v3 share identical ordinals 4, 5, 6, 15.
     const MI_OPTION_ARENA_EAGER_COMMIT: mi_option_t = 4;
     const MI_OPTION_PURGE_DECOMMITS: mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+    const MI_OPTION_PAGE_RECLAIM_ON_FREE: mi_option_t = 36;
+    const MI_OPTION_PAGE_FULL_RETAIN: mi_option_t = 37;
     const MI_OPTION_ALLOW_THP: mi_option_t = if _mi_option_last == 47 { 43 } else { 37 };
 
     // Disable mimalloc v3's `MADV_HUGEPAGE` hinting whenever host THP defrag
-    // is synchronous (`[madvise]` / `[always]`) so chunk/mob allocations cannot
-    // trigger multi-millisecond direct-compaction stalls on the tick thread.
-    // Operators with `defrag=defer` keep THP enabled automatically, and
-    // `MIMALLOC_ALLOW_THP=1` always overrides `mi_option_set_default`.
-    let disable_thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+    // is synchronous (`[madvise]` / `[always]`) AND Linux 6.8+ 64 KiB mTHP is
+    // not enabled (64 KiB order-4 folios avoid 2 MiB direct-compaction stalls).
+    // Operators with `defrag=defer` or 64 KiB mTHP keep THP enabled automatically,
+    // and `MIMALLOC_ALLOW_THP=1` always overrides `mi_option_set_default`.
+    let mthp_64k =
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled")
+            .map(|s| thp_policy_enabled(&s))
+            .unwrap_or(false);
+    let sync_defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
         .map(|s| thp_defrag_is_synchronous(&s))
         .unwrap_or(false);
+    let disable_thp = sync_defrag && !mthp_64k;
 
     // SAFETY: called once at the start of `main()` before any worker threads spawn.
     unsafe {
-        // 2000 ms purge delay eliminates sub-second `madvise(MADV_DONTNEED)`
-        // TLB-shootdown churn during steady ticks while still releasing idle RSS.
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 2000);
+        // 1000 ms purge delay reclaims idle RSS promptly without sub-second
+        // `madvise(MADV_DONTNEED)` TLB-shootdown churn during steady ticks.
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 1000);
         mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
         mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
         mi_option_set_default(mi_option_large_os_pages, 0);
+        if _mi_option_last == 47 {
+            mi_option_set_default(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+            mi_option_set_default(MI_OPTION_PAGE_FULL_RETAIN, 1);
+        }
         if disable_thp {
             mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
         }
@@ -148,21 +252,32 @@ where
 }
 
 fn main() {
-    // Windows defaults the main thread to a 1 MiB stack, which `Server::new` can overflow in
-    // unoptimized dev builds; run boot on an 8 MiB stack matching the tick and Tokio threads.
-    let handle = std::thread::Builder::new()
-        .name("beichenmc-main".into())
-        .stack_size(mc_nbt::DECODE_THREAD_STACK)
-        .spawn(run_main)
-        .expect("spawn main boot thread");
-    if let Err(payload) = handle.join() {
-        std::panic::resume_unwind(payload);
+    #[cfg(windows)]
+    {
+        // Windows defaults the main thread to a 1 MiB stack, which `Server::new` can overflow in
+        // unoptimized dev builds; run boot on an 8 MiB stack matching the tick and Tokio threads.
+        let handle = std::thread::Builder::new()
+            .name("beichenmc-main".into())
+            .stack_size(mc_nbt::DECODE_THREAD_STACK)
+            .spawn(run_main)
+            .expect("spawn main boot thread");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux/Unix already gives the main thread an 8 MiB stack; run directly so
+        // no dormant boot-wrapper thread stays parked for the lifetime of the server.
+        run_main();
     }
 }
 
 fn run_main() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     init_mimalloc_defaults();
+    #[cfg(target_os = "linux")]
+    advise_hot_text_hugepage();
     // Panics unwind to their recovery boundaries; anywhere else the hook aborts.
     beichen_fault::install_hook();
     // Install `ring` as the process-level rustls CryptoProvider before any worker
@@ -310,35 +425,36 @@ fn run_main() {
 
     // `beichenmc.yml` sits beside `server.toml`; a missing one is rendered
     // from the profile seed (`<profiles_dir>/<profile>.yml`) over its base.
+    // The console colour comes from `beichen.console.color`; events logged
+    // before this point use `auto`. Reuse the loaded settings when generating
+    // a missing file so boot parses `beichenmc.yml` / `schema.json` once here.
     config.settings_file = Some(cfg_dir.join("beichenmc.yml"));
     let settings_file = config.settings_file.clone().expect("just set");
-    if !settings_file.is_file() {
-        let seed = config.profiles_dir.join(format!("{}.yml", config.profile));
-        match beichen_paper::load_settings(seed.is_file().then_some(seed.as_path()), None)
-            .map(|s| beichen_paper::render_file(&s.tree))
-        {
-            Ok(text) => {
+    let seed = config.profiles_dir.join(format!("{}.yml", config.profile));
+    let color = if !settings_file.is_file() {
+        match beichen_paper::load_settings(seed.is_file().then_some(seed.as_path()), None) {
+            Ok(settings) => {
+                let text = beichen_paper::render_file(&settings.tree);
                 if let Err(e) = std::fs::write(&settings_file, text) {
                     eprintln!("writing {}: {e}", settings_file.display());
                     exit(2);
                 }
+                settings.knobs.beichen.console.color
             }
             Err(e) => {
                 eprintln!("profile seed for {}: {e}", settings_file.display());
                 exit(2);
             }
         }
-    }
-    // The console colour comes from `beichen.console.color`. Events logged
-    // before this point use `auto`. A broken settings file keeps the defaults:
-    // `Server::new` reports it fatally right after.
-    let seed = config.profiles_dir.join(format!("{}.yml", config.profile));
-    let color = beichen_paper::load_settings(
-        seed.is_file().then_some(seed.as_path()),
-        settings_file.is_file().then_some(settings_file.as_path()),
-    )
-    .map(|s| s.knobs.beichen.console.color)
-    .unwrap_or_default();
+    } else {
+        // A broken settings file keeps the defaults here: `Server::new` reports it fatally right after.
+        beichen_paper::load_settings(
+            seed.is_file().then_some(seed.as_path()),
+            Some(settings_file.as_path()),
+        )
+        .map(|s| s.knobs.beichen.console.color)
+        .unwrap_or_default()
+    };
     beichen_server::console_fmt::set_color_preference(color);
 
     // The environment assets (dimension, biome, and timeline tracks) load before the first tick:
@@ -402,11 +518,14 @@ fn run_main() {
             exit(1);
         }
     };
+    // Reclaim temporary boot/config/asset-load heap pages on the exact boot
+    // thread that allocated them before entering the steady-state runtime.
+    beichen_server::trim_allocator();
 
-    // Parse the lazily-built gameplay tables off the tick thread (see `beichen_menu::prewarm`). The vanilla
-    // advancement tree is one of them: its first touch is the first player's join (`on_join`), a 64 ms tick.
+    // Parse the lazily-built vanilla advancement tree off the tick thread
+    // (`beichen_menu::prewarm()` already ran in `init_runtime_asset_subsystems`).
+    // Its first touch would otherwise stall the first player's join (`on_join`).
     let _ = std::thread::Builder::new().name("prewarm".into()).spawn(|| {
-        beichen_server::menu::prewarm();
         beichen_server::gameplay::advancements::tree();
     });
 
@@ -424,26 +543,6 @@ fn run_main() {
             beichen_server::tick::run(server)
         })
         .expect("spawn tick thread");
-
-    // Ctrl-C or SIGTERM (systemd stop, `kill <pid>`) → `stopping` (the tick
-    // thread observes it next tick) and `cancel` (ends the listeners); `main`
-    // then saves the world and drains region I/O.
-    {
-        let stopping = stopping.clone();
-        let cancel = shared.cancel.clone();
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("signal rt")
-                .block_on(async {
-                    shutdown_signal().await;
-                    tracing::info!("stopping…");
-                    stopping.store(true, Ordering::Relaxed);
-                    cancel.cancel();
-                });
-        });
-    }
 
     // Console lines from stdin (Pterodactyl's Stop button writes `stop` here) run like RCON lines.
     beichen_server::console::spawn_stdin_reader(shared.clone());
@@ -485,15 +584,22 @@ fn run_main() {
                     let _ = up.changed().await;
                 }
                 boot::print();
+                // Return temporary boot/worldgen/prewarm heap pages to the OS once startup completes (I5).
+                beichen_server::trim_allocator();
                 // The select below treats the first finished task as the end of the server,
                 // so this one lives until shutdown like the listeners.
                 shared.cancel.cancelled().await;
                 Ok(())
             });
         }
-        // Wait for cancellation or the first task to finish.
+        // Wait for Ctrl-C/SIGTERM, cancellation, or the first listener task to finish.
         let mut listener_failed = false;
         tokio::select! {
+            _ = shutdown_signal() => {
+                tracing::info!("stopping…");
+                stopping.store(true, Ordering::Relaxed);
+                shared.cancel.cancel();
+            }
             _ = shared.cancel.cancelled() => {}
             r = tasks.join_next() => {
                 match r {
@@ -663,5 +769,36 @@ mod eula_tests {
         assert!(!thp_defrag_is_synchronous("always defer [defer+madvise] madvise never\n"));
         assert!(!thp_defrag_is_synchronous("always defer defer+madvise madvise [never]\n"));
         assert!(!thp_defrag_is_synchronous(""));
+    }
+
+    #[test]
+    fn thp_policy_enabled_detects_madvise_and_always() {
+        assert!(thp_policy_enabled("always [madvise] never\n"));
+        assert!(thp_policy_enabled("[always] madvise never\n"));
+        assert!(!thp_policy_enabled("always madvise [never]\n"));
+        assert!(!thp_policy_enabled("always [inherit] madvise never\n"));
+    }
+
+    #[test]
+    fn hot_text_hugepage_range_aligns_and_caps_at_8mib() {
+        let maps = "\
+555555400000-555555500000 r--p 00000000 08:01 100 /usr/local/bin/beichenmc
+555555500000-555556300000 r-xp 00100000 08:01 100 /usr/local/bin/beichenmc
+7f0000000000-7f0000800000 r-xp 00000000 08:01 200 /lib/x86_64-linux-gnu/libc.so.6
+";
+        // 0x555555500000 rounds up to 0x555555600000; 0x555556300000 rounds down to 0x555556200000 (12 MiB -> capped at 8 MiB).
+        assert_eq!(
+            find_hot_text_hugepage_range(maps, Some("/usr/local/bin/beichenmc")),
+            Some((0x5555_5560_0000, 8 * 1024 * 1024))
+        );
+        // Sub-2MiB segment returns None.
+        let small = "555555500000-555555680000 r-xp 00100000 08:01 100 /usr/local/bin/beichenmc\n";
+        assert_eq!(
+            find_hot_text_hugepage_range(small, Some("/usr/local/bin/beichenmc")),
+            None
+        );
+        // Shared libraries are ignored when exe_path is None.
+        let only_so = "7f0000000000-7f0000800000 r-xp 00000000 08:01 200 /lib/libc.so.6\n";
+        assert_eq!(find_hot_text_hugepage_range(only_so, None), None);
     }
 }

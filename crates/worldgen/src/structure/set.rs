@@ -297,7 +297,9 @@ impl StructureState {
         self.has_structure_chunk_in_range_cached(set_id, source_x, source_z, range)
     }
 
-    /// [`Self::has_structure_chunk_in_range`] over cached positions.
+    /// [`Self::has_structure_chunk_in_range`] over cached positions (`FG7`).
+    /// For `RandomSpread`, checks at most `<= 4` spacing-grid cells instead of scanning
+    /// `(2*range + 1)^2` chunks (e.g. 441 chunks for Pillager Outpost exclusion around Villages).
     pub fn has_structure_chunk_in_range_cached(
         &self,
         set_id: &str,
@@ -308,14 +310,79 @@ impl StructureState {
         let Some(set_index) = self.set_index(set_id) else {
             return false;
         };
-        for test_x in source_x - range..=source_x + range {
-            for test_z in source_z - range..=source_z + range {
-                if self.is_structure_chunk_at_cached(set_index, test_x, test_z) {
-                    return true;
+        let min_x = source_x - range;
+        let max_x = source_x + range;
+        let min_z = source_z - range;
+        let max_z = source_z + range;
+        let placement = &self.possible_structure_sets[set_index].set.placement;
+        match placement {
+            StructurePlacement::RandomSpread(p) => {
+                let gx0 = min_x.div_euclid(p.spacing);
+                let gx1 = max_x.div_euclid(p.spacing);
+                let gz0 = min_z.div_euclid(p.spacing);
+                let gz1 = max_z.div_euclid(p.spacing);
+                for gx in gx0..=gx1 {
+                    for gz in gz0..=gz1 {
+                        let cand = p.potential_chunk_in_grid(self.level_seed, gx, gz);
+                        if cand.x >= min_x
+                            && cand.x <= max_x
+                            && cand.z >= min_z
+                            && cand.z <= max_z
+                            && placement.apply_additional_chunk_restrictions(
+                                cand.x,
+                                cand.z,
+                                self.level_seed,
+                            )
+                        {
+                            let excluded = match placement.base().exclusion_zone.as_ref() {
+                                None => false,
+                                Some(zone) => self.has_structure_chunk_in_range_cached(
+                                    &zone.other_set,
+                                    cand.x,
+                                    cand.z,
+                                    zone.chunk_count,
+                                ),
+                            };
+                            if !excluded {
+                                return true;
+                            }
+                        }
+                    }
                 }
+                false
+            }
+            StructurePlacement::ConcentricRings(_) => {
+                let Some(positions) = self.ring_positions.get(set_id) else {
+                    return false;
+                };
+                for &pos in positions {
+                    if pos.x >= min_x
+                        && pos.x <= max_x
+                        && pos.z >= min_z
+                        && pos.z <= max_z
+                        && placement.apply_additional_chunk_restrictions(
+                            pos.x,
+                            pos.z,
+                            self.level_seed,
+                        )
+                    {
+                        let excluded = match placement.base().exclusion_zone.as_ref() {
+                            None => false,
+                            Some(zone) => self.has_structure_chunk_in_range_cached(
+                                &zone.other_set,
+                                pos.x,
+                                pos.z,
+                                zone.chunk_count,
+                            ),
+                        };
+                        if !excluded {
+                            return true;
+                        }
+                    }
+                }
+                false
             }
         }
-        false
     }
 }
 
@@ -559,5 +626,118 @@ impl WeightedSelector {
         let selected = self.options[index];
         self.last = Some(selected);
         Some(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structure::placement::{
+        ExclusionZone, FrequencyReductionMethod, PlacementBase, RandomSpreadStructurePlacement,
+        RandomSpreadType,
+    };
+
+    fn make_set(
+        id: &str,
+        spacing: i32,
+        separation: i32,
+        spread_type: RandomSpreadType,
+        salt: i32,
+        frequency: f32,
+        exclusion_zone: Option<ExclusionZone>,
+    ) -> StructureStateEntry {
+        StructureStateEntry {
+            set: StructureSet {
+                id: id.to_string(),
+                structures: vec![StructureSelectionEntry {
+                    structure: format!("{id}_s"),
+                    weight: 1,
+                }],
+                placement: StructurePlacement::RandomSpread(RandomSpreadStructurePlacement {
+                    base: PlacementBase {
+                        locate_offset: (0, 0, 0),
+                        frequency_reduction_method: FrequencyReductionMethod::Default,
+                        frequency,
+                        salt,
+                        exclusion_zone,
+                    },
+                    spacing,
+                    separation,
+                    spread_type,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn has_structure_chunk_in_range_grid_scan_matches_brute_force() {
+        let state = StructureState {
+            level_seed: 20_260_930,
+            concentric_rings_seed: 20_260_930,
+            possible_structure_sets: vec![
+                make_set(
+                    "minecraft:villages",
+                    34,
+                    8,
+                    RandomSpreadType::Linear,
+                    10387312,
+                    1.0,
+                    None,
+                ),
+                make_set(
+                    "minecraft:pillager_outposts",
+                    32,
+                    8,
+                    RandomSpreadType::Triangular,
+                    165745296,
+                    0.2,
+                    Some(ExclusionZone {
+                        other_set: "minecraft:villages".to_string(),
+                        chunk_count: 10,
+                    }),
+                ),
+                make_set(
+                    "minecraft:small_grid",
+                    5,
+                    1,
+                    RandomSpreadType::Linear,
+                    42,
+                    0.5,
+                    None,
+                ),
+            ],
+            placements_for_structure: FxHashMap::default(),
+            structure_biomes: FxHashMap::default(),
+            ring_positions: RingPositions::default(),
+            has_generated_positions: true,
+        };
+
+        let brute_force = |set_id: &str, sx: i32, sz: i32, range: i32| -> bool {
+            let idx = state.set_index(set_id).unwrap();
+            for x in (sx - range)..=(sx + range) {
+                for z in (sz - range)..=(sz + range) {
+                    if state.is_structure_chunk_at_cached(idx, x, z) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        for (set_id, range) in [
+            ("minecraft:villages", 10),
+            ("minecraft:pillager_outposts", 10),
+            ("minecraft:small_grid", 7),
+        ] {
+            for sx in (-60..=60).step_by(7) {
+                for sz in (-60..=60).step_by(7) {
+                    assert_eq!(
+                        state.has_structure_chunk_in_range_cached(set_id, sx, sz, range),
+                        brute_force(set_id, sx, sz, range),
+                        "mismatch for {set_id} at ({sx},{sz}) r={range}"
+                    );
+                }
+            }
+        }
     }
 }

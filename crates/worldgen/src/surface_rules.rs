@@ -852,6 +852,17 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// `Context.updateXZ` using a pre-computed `surface_depth` (from batched 16×16 SIMD
+    /// `surface_noise` in `SurfaceSystem::build_surface`, `EG7`).
+    #[inline]
+    pub(crate) fn update_xz_with_depth(&mut self, block_x: i32, block_z: i32, surface_depth: i32) {
+        self.last_update_xz += 1;
+        self.last_update_y += 1;
+        self.block_x = block_x;
+        self.block_z = block_z;
+        self.surface_depth = surface_depth;
+    }
+
     /// `Context.updateXZ`.
     pub fn update_xz(&mut self, block_x: i32, block_z: i32) {
         self.last_update_xz += 1;
@@ -1609,6 +1620,127 @@ impl SurfaceRule {
     #[inline(always)]
     pub(crate) fn has_overworld_underground_fast(&self) -> bool {
         self.ow_underground.is_some()
+    }
+
+    /// Bulk 8-block Y-span underground evaluator for Overworld columns strictly below
+    /// `ctx.min_surface_level` (`EG6`): once `y < msl`, `y` monotonically decreases down to
+    /// `end_y` and `try_apply_overworld_underground` never reads biome/depth/water_height.
+    /// Uses `RuntimeOreVeinFast::cell_can_have_vein` once per 8-block cell to skip no-op
+    /// stone cells in O(1) and bulk-convert `default_block -> deepslate` in `[-59, 0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_overworld_underground_column_tail(
+        &mut self,
+        ctx: &mut Context,
+        col: usize,
+        start_y: i32,
+        end_y: i32,
+        default_block: BlockState,
+        clear_unmatched: bool,
+        only_default_stone: bool,
+    ) {
+        let f = self.ow_underground.unwrap();
+        let bx = ctx.block_x;
+        let bz = ctx.block_z;
+        let default_raw = default_block.0;
+        let deepslate_raw = f.deepslate_state.0;
+        let no_op_above_deepslate =
+            f.fallback_state == Some(default_block) || (!clear_unmatched && f.fallback_state.is_none());
+
+        let mut y = start_y;
+        while y >= end_y {
+            let section_y = (y - end_y) >> 4;
+            let sec_bottom = end_y + (section_y << 4);
+            let cell_y0 = y & !7;
+            let span_lo = cell_y0.max(sec_bottom);
+
+            // Fast span 1: strictly above deepslate (`span_lo >= f.deepslate_false_above`) and
+            // strictly above iron/bedrock. Only copper vein can mutate `default_block`.
+            if no_op_above_deepslate
+                && only_default_stone
+                && span_lo >= f.deepslate_false_above
+                && span_lo >= f.bedrock_false_above
+                && span_lo >= f.iron_y_end
+            {
+                let copper_possible = if y >= f.copper_y_start && span_lo < f.copper_y_end {
+                    match &mut self.ops[f.copper_op] {
+                        Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+                if !copper_possible {
+                    y = span_lo - 1;
+                    continue;
+                }
+            }
+
+            // Fast span 2: guaranteed deepslate band (`y <= f.deepslate_true_below && span_lo >= f.bedrock_false_above`)
+            // with no active iron (or copper) vein in `[cell_y0, cell_y0 + 8)`: bulk-convert `default_block -> deepslate`.
+            if y <= f.deepslate_true_below && span_lo >= f.bedrock_false_above && only_default_stone {
+                let iron_possible = if y >= f.iron_y_start && span_lo < f.iron_y_end {
+                    match &mut self.ops[f.iron_op] {
+                        Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+                let copper_possible = if !iron_possible && y >= f.copper_y_start && span_lo < f.copper_y_end {
+                    match &mut self.ops[f.copper_op] {
+                        Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+                if !iron_possible && !copper_possible {
+                    let sec = ctx.chunk.section_mut(section_y as usize);
+                    let mut cy = y;
+                    while cy >= span_lo {
+                        let idx = col | (((cy as usize) & 15) << 8);
+                        if sec[idx] == default_raw {
+                            sec[idx] = deepslate_raw;
+                        }
+                        cy -= 1;
+                    }
+                    y = span_lo - 1;
+                    continue;
+                }
+            }
+
+            // General underground blocks inside `[span_lo..=y]` (bedrock band, deepslate gradient,
+            // active ore vein cell, or eroded-badlands terracotta columns).
+            let mut cy = y;
+            while cy >= span_lo {
+                let idx = col | (((cy as usize) & 15) << 8);
+                let old_raw = ctx.chunk.section(section_y as usize)[idx];
+                if old_raw == default_raw {
+                    ctx.block_y = cy;
+                    if let Some(state) = self.try_apply_overworld_underground(ctx) {
+                        if state.0 != old_raw {
+                            ctx.chunk.section_mut(section_y as usize)[idx] = state.0;
+                        }
+                    } else if clear_unmatched {
+                        ctx.chunk.set_column_block(bx, cy, bz, BlockState::AIR);
+                    }
+                } else {
+                    let old = BlockState(old_raw);
+                    if !old.is_air() && !old.physics().has_fluid {
+                        ctx.block_y = cy;
+                        if let Some(state) = self.try_apply_overworld_underground(ctx) {
+                            if state != old {
+                                ctx.chunk.set_column_block(bx, cy, bz, state);
+                            }
+                        } else if clear_unmatched {
+                            ctx.chunk.set_column_block(bx, cy, bz, BlockState::AIR);
+                        }
+                    }
+                }
+                cy -= 1;
+            }
+            y = span_lo - 1;
+        }
     }
 
     /// Structurally-verified zero-loop underground evaluator for blocks strictly below

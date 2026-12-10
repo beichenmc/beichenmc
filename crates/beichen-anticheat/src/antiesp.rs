@@ -164,11 +164,19 @@ impl EquipmentRedactor {
 pub struct AntiEspTracker {
     impulses: FxHashMap<PlayerId, ActiveImpulse>,
     visible_until: FxHashMap<(PlayerId, PlayerId), u64>,
+    last_prune_tick: u64,
 }
 
 impl AntiEspTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Prune expired `(viewer, target)` grace-window entries so long sessions with
+    /// many roaming pairs do not retain stale `visible_until` entries indefinitely.
+    pub fn prune_expired(&mut self, tick: u64) {
+        self.last_prune_tick = tick;
+        self.visible_until.retain(|_, &mut until| tick <= until);
     }
 
     /// Record an acoustic or combat event for `target` at `pos` on `tick`.
@@ -240,6 +248,15 @@ impl AntiEspTracker {
                 redact_equipment: false,
                 redact_health: false,
             };
+        }
+
+        // Periodically prune expired visibility grace entries to cap map size.
+        if !self.visible_until.is_empty()
+            && (tick.abs_diff(self.last_prune_tick) >= 100 || self.visible_until.len() > 256)
+        {
+            self.prune_expired(tick);
+            self.impulses
+                .retain(|_, imp| tick.saturating_sub(imp.tick) <= cfg.impulse_ttl_ticks);
         }
 
         if !viewer.eye.x.is_finite() || !viewer.eye.y.is_finite() || !viewer.eye.z.is_finite() {
@@ -612,5 +629,40 @@ mod tests {
             VisibilityDecision::Visible { .. }
         ));
         assert_eq!(world.reads.get(), 0, "fresh grace window must skip redundant raycasts");
+    }
+
+    #[test]
+    fn expired_visibility_entries_are_pruned_periodically() {
+        struct EmptyWorld;
+        impl BlockGetter for EmptyWorld {
+            fn block_state(&self, _pos: BlockPos) -> BlockState {
+                BlockState::AIR
+            }
+        }
+        let cfg = AntiEspConfig::default();
+        let mut tracker = AntiEspTracker::new();
+        let viewer = ViewerInfo {
+            id: PlayerId(1),
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            relation: ViewerRelation::Enemy,
+        };
+        // Seed stale entries expiring at tick 10..20.
+        for t in 2u64..12 {
+            tracker.visible_until.insert((PlayerId(1), PlayerId(t)), 20);
+        }
+        assert_eq!(tracker.visible_until.len(), 10);
+        // Evaluate far in the future (tick 250 >= last_prune_tick + 100) with target beyond range.
+        let far_target = TargetInfo {
+            id: PlayerId(99),
+            aabb: player_box(0.5, 64.0, 500.0),
+        };
+        assert_eq!(
+            tracker.evaluate(viewer, far_target, &EmptyWorld, 250, &cfg),
+            VisibilityDecision::Hidden
+        );
+        assert!(
+            tracker.visible_until.is_empty(),
+            "expired visible_until entries must be pruned periodically"
+        );
     }
 }

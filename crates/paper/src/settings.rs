@@ -1890,20 +1890,36 @@ pub static WIRED: &[Wired] = &[
 
 static SCHEMA: OnceLock<Vec<SchemaEntry>> = OnceLock::new();
 
+fn parse_schema() -> Vec<SchemaEntry> {
+    serde_json::from_str(include_str!("../assets/schema.json"))
+        .expect("assets/schema.json is a JSON array of schema entries")
+}
+
+/// Borrow the cached schema if a caller explicitly called [`schema()`], or
+/// parse a temporary `Vec<SchemaEntry>` that is dropped as soon as `f` returns
+/// so boot/reload never pins ~1–2 MiB of JSON DOMs on the heap forever.
+fn with_schema<R>(f: impl FnOnce(&[SchemaEntry]) -> R) -> R {
+    if let Some(cached) = SCHEMA.get() {
+        f(cached.as_slice())
+    } else {
+        let parsed = parse_schema();
+        f(parsed.as_slice())
+    }
+}
+
 /// The committed `assets/schema.json`, parsed once.
 pub fn schema() -> &'static [SchemaEntry] {
-    SCHEMA
-        .get_or_init(|| {
-            serde_json::from_str(include_str!("../assets/schema.json"))
-                .expect("assets/schema.json is a JSON array of schema entries")
-        })
-        .as_slice()
+    SCHEMA.get_or_init(parse_schema).as_slice()
 }
 
 /// A schema leaf looked up by section + segments. `path` is the full
 /// segment list, exactly as `schema.json` stores it.
-fn schema_leaf<P: AsRef<str>>(section: &str, path: &[P]) -> Option<&'static SchemaEntry> {
-    schema().iter().find(|e| {
+fn schema_leaf<'a, P: AsRef<str>>(
+    entries: &'a [SchemaEntry],
+    section: &str,
+    path: &[P],
+) -> Option<&'a SchemaEntry> {
+    entries.iter().find(|e| {
         e.section == section
             && e.path.len() == path.len()
             && e.path
@@ -1914,8 +1930,8 @@ fn schema_leaf<P: AsRef<str>>(section: &str, path: &[P]) -> Option<&'static Sche
 }
 
 /// The schema type of a wired path, when the schema carries it.
-fn wired_schema_kind(w: &Wired) -> Option<LeafType> {
-    schema_leaf(w.path.0, w.path.1).map(|e| LeafType::of(&e.kind))
+fn wired_schema_kind(entries: &[SchemaEntry], w: &Wired) -> Option<LeafType> {
+    schema_leaf(entries, w.path.0, w.path.1).map(|e| LeafType::of(&e.kind))
 }
 
 // ---------------------------------------------------------------------------
@@ -2174,9 +2190,13 @@ fn json_eq_yaml(json: &serde_json::Value, yaml: &Value) -> bool {
 /// the path contributes the subtree of its default (a data key of a
 /// data-keyed mapping has a known default without a schema leaf of its
 /// own). `None` = the schema does not know the key.
-fn schema_default_at(section: &str, path: &[String]) -> Option<serde_json::Value> {
+fn schema_default_at(
+    entries: &[SchemaEntry],
+    section: &str,
+    path: &[String],
+) -> Option<serde_json::Value> {
     for len in (1..=path.len()).rev() {
-        match schema_leaf(section, &path[..len]) {
+        match schema_leaf(entries, section, &path[..len]) {
             Some(e) if len == path.len() => return Some(e.default.clone()),
             Some(e) if e.kind == "map" => {
                 let mut sub = e.default.get(path[len].as_str())?.clone();
@@ -2195,17 +2215,14 @@ fn schema_default_at(section: &str, path: &[String]) -> Option<serde_json::Value
 // Knobs -> tree
 // ---------------------------------------------------------------------------
 
-/// The `Knobs` tree for `base`: every schema default, every wired path
-/// overwritten from [`Knobs::base`], plus the `beichen` section (which the
-/// schema does not carry).
-pub fn default_tree(base: KnobBase) -> Mapping {
+fn default_tree_with(entries: &[SchemaEntry], base: KnobBase) -> Mapping {
     let knobs = Knobs::base(base);
     let mut tree = Mapping::new();
     tree.insert(Value::String("config-version".to_string()), int(1));
     tree.insert(Value::String("base".to_string()), string(base.name()));
     for section in SECTIONS {
         let mut root = Mapping::new();
-        for entry in schema().iter().filter(|e| e.section == section) {
+        for entry in entries.iter().filter(|e| e.section == section) {
             let path: Vec<&str> = entry.path.iter().map(String::as_str).collect();
             if let Some(v) = json_to_yaml(&entry.default) {
                 set_path(&mut root, &path, v);
@@ -2215,6 +2232,13 @@ pub fn default_tree(base: KnobBase) -> Mapping {
     }
     tree_from_knobs_into(&knobs, &mut tree);
     tree
+}
+
+/// The `Knobs` tree for `base`: every schema default, every wired path
+/// overwritten from [`Knobs::base`], plus the `beichen` section (which the
+/// schema does not carry).
+pub fn default_tree(base: KnobBase) -> Mapping {
+    with_schema(|entries| default_tree_with(entries, base))
 }
 
 /// The whole `beichenmc.yml` tree for a `Knobs`: the default tree of its
@@ -2326,7 +2350,7 @@ impl Settings {
         };
         let mut knobs = self.knobs.clone();
         let mut warnings = Vec::new();
-        apply_world_doc(&mut knobs, doc, name, &mut warnings)?;
+        with_schema(|entries| apply_world_doc(entries, &mut knobs, doc, name, &mut warnings))?;
         Ok(std::borrow::Cow::Owned(knobs))
     }
 }
@@ -2341,6 +2365,7 @@ impl Settings {
 /// `server-properties`, `base`) and any other key is rejected at the
 /// `worlds:` parse, never here.
 fn apply_world_doc(
+    entries: &[SchemaEntry],
     knobs: &mut Knobs,
     doc: &BTreeMap<String, Mapping>,
     name: &str,
@@ -2369,7 +2394,7 @@ fn apply_world_doc(
             Value::Mapping(Mapping::new()),
         );
         let label = format!("worlds.{name}");
-        apply_section(knobs, &mut tree, section, &wrapped, &label, warnings)?;
+        apply_section(entries, knobs, &mut tree, section, &wrapped, &label, warnings)?;
     }
     validate_knobs(knobs, &format!("worlds.{name}"), warnings);
     Ok(())
@@ -2511,6 +2536,14 @@ fn kind_of(v: &Value) -> &'static str {
 /// [`Settings::worlds`]; a non-world-scoped section inside `worlds` and a
 /// bad leaf type are `Err`.
 pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Settings, String> {
+    with_schema(|entries| load_settings_with(entries, seed, file))
+}
+
+fn load_settings_with(
+    entries: &[SchemaEntry],
+    seed: Option<&Path>,
+    file: Option<&Path>,
+) -> Result<Settings, String> {
     let (doc, is_file, label) = match (file, seed) {
         (Some(f), _) if f.exists() => (read_yaml(f)?, true, f.display().to_string()),
         (Some(f), _) => {
@@ -2535,7 +2568,7 @@ pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Setting
     let mut knobs = Knobs::base(base);
     let mut warnings = Vec::new();
     let mut server_props_seed = BTreeMap::new();
-    let mut tree = default_tree(base);
+    let mut tree = default_tree_with(entries, base);
 
     // `server-properties:` is seed-only. The eight wired keys also apply
     // to `knobs.server`; the whole map is
@@ -2606,6 +2639,7 @@ pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Setting
             )
         })?;
         apply_section(
+            entries,
             &mut knobs,
             &mut tree,
             section,
@@ -2621,6 +2655,7 @@ pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Setting
                 format!("{label}: beichen must be a mapping, found {}", kind_of(sec))
             })?;
             apply_section(
+                entries,
                 &mut knobs,
                 &mut tree,
                 "beichen",
@@ -2685,7 +2720,7 @@ pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Setting
         }
         let mut scratch = Knobs::base(base);
         for (name, doc) in &worlds {
-            apply_world_doc(&mut scratch, doc, name, &mut warnings)
+            apply_world_doc(entries, &mut scratch, doc, name, &mut warnings)
                 .map_err(|e| format!("{label}: {e}"))?;
         }
     }
@@ -2726,6 +2761,7 @@ pub fn load_settings(seed: Option<&Path>, file: Option<&Path>) -> Result<Setting
 /// type-checked and written, everything else is either an unknown-key
 /// warning or (when the schema carries it) a not-wired warning.
 fn apply_section(
+    entries: &[SchemaEntry],
     knobs: &mut Knobs,
     tree: &mut Mapping,
     section: &str,
@@ -2736,7 +2772,7 @@ fn apply_section(
     // Walk the document's leaves in file order; a mapping whose keys are
     // config options recurses, a data-keyed mapping is one leaf.
     let mut leaves: Vec<(Vec<String>, Value)> = Vec::new();
-    collect_leaves(section, doc, &mut Vec::new(), &mut leaves);
+    collect_leaves(entries, section, doc, &mut Vec::new(), &mut leaves);
 
     let Some(sec_map) = tree
         .get_mut(Value::String(section.to_string()))
@@ -2762,7 +2798,7 @@ fn apply_section(
         if let Some(w) = wired {
             let expected = match w.kind {
                 LeafType::IntOrDefault | LeafType::BoolOrDefault => w.kind,
-                _ => wired_schema_kind(w).unwrap_or(w.kind),
+                _ => wired_schema_kind(entries, w).unwrap_or(w.kind),
             };
             check_kind(&value, expected, &dotted(section, &segs), label)?;
             (w.set)(knobs, &value).map_err(|e| format!("{label}: {e}"))?;
@@ -2774,7 +2810,7 @@ fn apply_section(
         // its default warns that the value has no effect; a key the schema
         // does not know warns as unknown. Either way the value stays in
         // the tree so `render_file` keeps it.
-        let default = schema_default_at(section, &path);
+        let default = schema_default_at(entries, section, &path);
         let differs = match &default {
             Some(d) => !json_eq_yaml(d, &value),
             None => true,
@@ -2822,6 +2858,7 @@ fn parse_server_prop(value: &str, kind: LeafType) -> Result<Value, String> {
 /// keys are config options recurses; a mapping under a data-keyed schema
 /// path (or with data keys) is one leaf.
 fn collect_leaves(
+    entries: &[SchemaEntry],
     section: &str,
     doc: &Mapping,
     prefix: &mut Vec<String>,
@@ -2837,18 +2874,24 @@ fn collect_leaves(
             _ => continue,
         };
         prefix.push(key);
-        push_leaf(section, v, prefix, out);
+        push_leaf(entries, section, v, prefix, out);
         prefix.pop();
     }
 }
 
-fn push_leaf(section: &str, v: &Value, prefix: &[String], out: &mut Vec<(Vec<String>, Value)>) {
+fn push_leaf(
+    entries: &[SchemaEntry],
+    section: &str,
+    v: &Value,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Value)>,
+) {
     match v {
         // A tag wraps the real value; flatten it so the leaf checks see
         // the scalar or mapping inside.
-        Value::Tagged(t) => push_leaf(section, &t.value, prefix, out),
-        Value::Mapping(m) if !is_leaf_mapping(section, prefix, m) => {
-            collect_leaves(section, m, &mut prefix.to_vec(), out);
+        Value::Tagged(t) => push_leaf(entries, section, &t.value, prefix, out),
+        Value::Mapping(m) if !is_leaf_mapping(entries, section, prefix, m) => {
+            collect_leaves(entries, section, m, &mut prefix.to_vec(), out);
         }
         _ => out.push((prefix.to_vec(), v.clone())),
     }
@@ -2861,7 +2904,12 @@ fn push_leaf(section: &str, v: &Value, prefix: &[String], out: &mut Vec<(Vec<Str
 /// `spigot/settings/attribute` holds `maxHealth/max`,
 /// `purpur/…/mobs` holds `squid/immune-to-EAR`) is always walked so the
 /// wired leaf is reached.
-fn is_leaf_mapping(section: &str, prefix: &[String], m: &Mapping) -> bool {
+fn is_leaf_mapping(
+    entries: &[SchemaEntry],
+    section: &str,
+    prefix: &[String],
+    m: &Mapping,
+) -> bool {
     if m.is_empty() {
         // Nothing to descend into; the leaf is the mapping itself.
         return true;
@@ -2869,7 +2917,7 @@ fn is_leaf_mapping(section: &str, prefix: &[String], m: &Mapping) -> bool {
     if strictly_wired_below(section, prefix) {
         return false;
     }
-    if schema_leaf(section, prefix).is_some() {
+    if schema_leaf(entries, section, prefix).is_some() {
         return true;
     }
     m.keys().any(|k| {
@@ -3160,4 +3208,21 @@ fn plain_safe(s: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn load_settings_and_default_tree_do_not_pin_global_schema() {
+        let settings = load_settings(None, None).expect("default settings load");
+        assert!(settings.warnings.is_empty());
+        let tree = default_tree(KnobBase::Purpur);
+        assert!(!tree.is_empty());
+        assert!(
+            SCHEMA.get().is_none(),
+            "load_settings / default_tree must parse locally and drop schema instead of pinning OnceLock"
+        );
+    }
 }

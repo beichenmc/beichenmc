@@ -25,7 +25,7 @@ pub mod click;
 pub mod cooking;
 pub mod defaults;
 pub mod inventory;
-pub use inventory::Inventory;
+pub use inventory::{Inventory, SlotDirtyMask};
 pub mod lectern;
 pub mod beacon;
 pub mod bedrock_stack;
@@ -139,6 +139,9 @@ pub fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
 pub fn same_item_same_components(a: &ItemStack, b: &ItemStack) -> bool {
     if a.item != b.item {
         return false;
+    }
+    if a.patch.is_empty() && b.patch.is_empty() {
+        return true;
     }
     a.patch.added().len() == b.patch.added().len()
         && a.patch.added().iter().all(|entry| b.patch.added().contains(entry))
@@ -448,7 +451,8 @@ pub enum RemoteSlot {
     /// Server-forced stack (`force`): exact `ItemStack.matches` compare.
     Stack(ItemStack),
     /// Client-claimed hash (`receive`); `matches` via CRC32C component hash.
-    Hashed(HashedStack),
+    /// Boxed so `RemoteSlot` stays compact (64 B instead of 80+ B across 46 slots/player).
+    Hashed(Box<HashedStack>),
 }
 
 impl Default for RemoteSlot {
@@ -469,7 +473,7 @@ impl RemoteSlot {
 
     /// `RemoteSlot.receive` — store the client's hashed claim.
     pub fn receive(&mut self, hash: &HashedStack) {
-        *self = RemoteSlot::Hashed(hash.clone());
+        *self = RemoteSlot::Hashed(Box::new(hash.clone()));
     }
 
     /// `RemoteSlot.Synchronized.matches`: exact when

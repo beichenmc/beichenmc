@@ -42,6 +42,12 @@ pub fn registry(registry_name: &str) -> Option<&'static [(&'static str, &'static
         .map(|i| all[i].tags)
 }
 
+/// True iff a datapack tag overlay is currently active.
+#[inline]
+pub fn has_overlay() -> bool {
+    HAS_TAG_OVERLAY.load(Ordering::Relaxed)
+}
+
 /// Ids in `registry_name/tag_name`, in vanilla/overlaid tag order (for Update Tags).
 /// Accepts names with or without the "minecraft:" prefix.
 #[inline]

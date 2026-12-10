@@ -693,22 +693,20 @@ impl Scoreboard {
 
     /// `Scoreboard.getOrCreatePlayerScore` without the packets: the score, and whether it was created.
     fn score_or_create(&mut self, holder: &str, objective: &str) -> (&mut Score, bool) {
-        let created = !self
-            .scores
-            .get(holder)
-            .is_some_and(|v| v.iter().any(|(o, _)| o == objective));
-        if created {
+        if self.scores.contains_key(holder) {
+            let entries = self.scores.get_mut(holder).expect("holder checked above");
+            if let Some(idx) = entries.iter().position(|(o, _)| o == objective) {
+                return (&mut entries[idx].1, false);
+            }
             self.dirty = true;
-        }
-        let entries = self.scores.entry(holder.to_string()).or_default();
-        if created {
             entries.push((objective.to_string(), Score::default()));
+            let last = entries.len() - 1;
+            return (&mut entries[last].1, true);
         }
-        let idx = entries
-            .iter()
-            .position(|(o, _)| o == objective)
-            .expect("score inserted above");
-        (&mut entries[idx].1, created)
+        self.dirty = true;
+        let entries = self.scores.entry(holder.to_string()).or_default();
+        entries.push((objective.to_string(), Score::default()));
+        (&mut entries[0].1, true)
     }
 
     /// `Scoreboard.Objective` model insert (the caller checks the name is free).
@@ -973,21 +971,37 @@ pub fn edit_score(
     objective: &str,
     edit: impl FnOnce(&mut Score),
 ) {
-    let (before, created, after) = {
+    let tracked = players.scoreboard.is_tracked(objective);
+    let packet = {
         let (score, created) = players.scoreboard.score_or_create(holder, objective);
-        let before = score.clone();
-        edit(score);
-        (before, created, score.clone())
+        // Fast path for the 99.9% numeric-only scores (no custom display / number_format):
+        // avoids cloning `Score` twice when the score is unchanged or untracked.
+        let (changed, wire_changed) = if score.display.is_none() && score.number_format.is_none() {
+            let old_val = score.value;
+            let old_locked = score.locked;
+            edit(score);
+            let wire_changed = score.value != old_val
+                || score.display.is_some()
+                || score.number_format.is_some();
+            (wire_changed || score.locked != old_locked, wire_changed)
+        } else {
+            let before = score.clone();
+            edit(score);
+            let wire_changed = !score.same_on_wire(&before);
+            (wire_changed || score.locked != before.locked, wire_changed)
+        };
+        let pkt = if (created || wire_changed) && tracked {
+            Some(score_packet(holder, objective, score))
+        } else {
+            None
+        };
+        (changed, pkt)
     };
-    if after != before {
+    if packet.0 {
         players.scoreboard.dirty = true;
     }
-    if (created || !after.same_on_wire(&before)) && players.scoreboard.is_tracked(objective) {
-        broadcast(
-            players,
-            cbui::SetScore::ID,
-            &score_packet(holder, objective, &after),
-        );
+    if let Some(pkt) = packet.1 {
+        broadcast(players, cbui::SetScore::ID, &pkt);
     }
 }
 
@@ -1038,6 +1052,9 @@ pub fn for_each_criteria(
     holder: &str,
     mut edit: impl FnMut(&mut Score),
 ) {
+    if !players.scoreboard.objectives().iter().any(|o| o.criteria == criteria) {
+        return;
+    }
     let names: Vec<String> = players
         .scoreboard
         .objectives()
@@ -1067,6 +1084,14 @@ pub fn set_stat_criteria(
     entry: &str,
     value: i32,
 ) {
+    if !players
+        .scoreboard
+        .objectives()
+        .iter()
+        .any(|o| matches!(o.criteria, Criteria::Stat(c, e) if c == category && e.as_str() == entry))
+    {
+        return;
+    }
     let names: Vec<String> = players
         .scoreboard
         .objectives()
@@ -1249,12 +1274,17 @@ pub fn tick_player_criteria(players: &mut PlayerSet) {
     {
         return;
     }
-    let eids: Vec<i32> = players.players.keys().copied().collect();
-    for eid in eids {
+    let mut eids = std::mem::take(&mut players.player_ids_scratch);
+    eids.clear();
+    eids.extend(players.players.keys().copied());
+    for &eid in &eids {
         let Some(p) = players.players.get_mut(&eid) else {
             continue;
         };
-        let armor = p.attributes.value("armor").floor() as i32;
+        let armor = p
+            .attributes
+            .value_of_now(&mc_rules::attributes::ARMOR)
+            .floor() as i32;
         let now = Recorded {
             health: p.health + p.absorption,
             food: p.food,
@@ -1264,26 +1294,33 @@ pub fn tick_player_criteria(players: &mut PlayerSet) {
             armor,
         };
         let prev = players.scoreboard.recorded.insert(eid, now);
-        let mut writes: Vec<(Criteria, i32)> = Vec::new();
+        let mut writes = [(Criteria::Health, 0i32); 6];
+        let mut write_len = 0usize;
         if prev.map_or(true, |r| r.health != now.health) {
-            writes.push((Criteria::Health, now.health.ceil() as i32));
+            writes[write_len] = (Criteria::Health, now.health.ceil() as i32);
+            write_len += 1;
         }
         if prev.map_or(true, |r| r.food != now.food) {
-            writes.push((Criteria::Food, now.food));
+            writes[write_len] = (Criteria::Food, now.food);
+            write_len += 1;
         }
         if prev.map_or(true, |r| r.air != now.air) {
-            writes.push((Criteria::Air, now.air));
+            writes[write_len] = (Criteria::Air, now.air);
+            write_len += 1;
         }
         if prev.map_or(true, |r| r.xp != now.xp) {
-            writes.push((Criteria::Experience, now.xp));
+            writes[write_len] = (Criteria::Experience, now.xp);
+            write_len += 1;
         }
         if prev.map_or(true, |r| r.armor != now.armor) {
-            writes.push((Criteria::Armor, now.armor));
+            writes[write_len] = (Criteria::Armor, now.armor);
+            write_len += 1;
         }
         if prev.map_or(true, |r| r.level != now.level) {
-            writes.push((Criteria::Level, now.level));
+            writes[write_len] = (Criteria::Level, now.level);
+            write_len += 1;
         }
-        if writes.is_empty() {
+        if write_len == 0 {
             continue;
         }
         let name = players
@@ -1291,10 +1328,11 @@ pub fn tick_player_criteria(players: &mut PlayerSet) {
             .get(&eid)
             .map(|p| p.identity.name.clone())
             .unwrap_or_default();
-        for (criteria, value) in writes {
+        for &(criteria, value) in &writes[..write_len] {
             for_each_criteria(players, criteria, &name, |s| s.value = value);
         }
     }
+    players.player_ids_scratch = eids;
 }
 
 /// `ServerPlayer.die` → `forAllObjectives(DEATH_COUNT, this, increment)`.

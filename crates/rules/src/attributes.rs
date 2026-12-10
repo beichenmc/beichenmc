@@ -644,16 +644,58 @@ impl AttributeInstance {
     }
 }
 
+/// Shared read-only default `AttributeInstance` for every attribute in [`ALL`],
+/// allowing sparse [`AttributeMap`]s to serve `get(name)` for unmodified
+/// supplier attributes with zero per-mob heap allocation.
+static DEFAULT_INSTANCES: std::sync::LazyLock<Box<[AttributeInstance]>> =
+    std::sync::LazyLock::new(|| ALL.iter().map(|def| AttributeInstance::new(def)).collect());
+
+/// Precomputed bitmask of attributes registered by [`AttributeMap::living`].
+const LIVING_DECLARED_MASK: u64 = (1u64 << MAX_HEALTH.index)
+    | (1u64 << KNOCKBACK_RESISTANCE.index)
+    | (1u64 << MOVEMENT_SPEED.index)
+    | (1u64 << ARMOR.index)
+    | (1u64 << ARMOR_TOUGHNESS.index)
+    | (1u64 << MAX_ABSORPTION.index)
+    | (1u64 << STEP_HEIGHT.index)
+    | (1u64 << SCALE.index)
+    | (1u64 << GRAVITY.index)
+    | (1u64 << SAFE_FALL_DISTANCE.index)
+    | (1u64 << FALL_DAMAGE_MULTIPLIER.index)
+    | (1u64 << JUMP_STRENGTH.index)
+    | (1u64 << ENTITY_INTERACTION_RANGE.index)
+    | (1u64 << OXYGEN_BONUS.index)
+    | (1u64 << BURNING_TIME.index)
+    | (1u64 << EXPLOSION_KNOCKBACK_RESISTANCE.index)
+    | (1u64 << WATER_MOVEMENT_EFFICIENCY.index)
+    | (1u64 << MOVEMENT_EFFICIENCY.index)
+    | (1u64 << BOUNCINESS.index)
+    | (1u64 << AIR_DRAG_MODIFIER.index)
+    | (1u64 << FRICTION_MODIFIER.index)
+    | (1u64 << NAME_TAG_DISTANCE.index)
+    | (1u64 << BELOW_NAME_DISTANCE.index);
+
 /// `AttributeMap` (`AttributeMap`) — a map from `AttributeDef` to
 /// `AttributeInstance`, with all-player/all-living builders.
+///
+/// Unmodified default supplier attributes live only in `declared_mask` (zero
+/// heap allocation for `AttributeMap::living()`), and are materialized lazily
+/// into `instances` on first override/modifier/materialization.
 #[derive(Clone, Debug)]
 pub struct AttributeMap {
-    /// Insertion-ordered instances: vanilla's serialisation and packet order. Private, because `slots` must
-    /// match it; structural changes go through the methods below.
+    /// Sparse insertion-ordered instances (overridden, modified, or materialized).
     instances: Vec<AttributeInstance>,
     /// Registry index → position in `instances`, or [`ABSENT`]. A lookup by attribute is one index, not a scan
-    /// over the map's ~35 entries.
+    /// over the map's entries.
     slots: [u8; REGISTRY_LEN],
+    /// Bitmask of registry indices declared on this entity type's supplier.
+    declared_mask: u64,
+    /// Bitmask of registry indices materialized (`inst.materialized == true`).
+    materialized_mask: u64,
+    /// Conservative superset bitmask of registry indices that may have `inst.pending == true`.
+    pending_sync_mask: u64,
+    /// Conservative superset bitmask of registry indices that may have `inst.pending_update == true`.
+    pending_update_mask: u64,
     /// Spigot attribute caps in effect (`Attributes` #0-#2):
     /// instances created through this map stamp the capped maximum and
     /// [`AttributeMap::set_limits`] re-stamps existing ones. `VANILLA` keeps
@@ -664,16 +706,41 @@ pub struct AttributeMap {
 impl AttributeMap {
     /// An empty map with vanilla limits. Entries come from [`AttributeMap::push_instance`].
     fn empty() -> Self {
-        AttributeMap { instances: Vec::new(), slots: [ABSENT; REGISTRY_LEN], limits: AttributeLimits::VANILLA }
+        const { assert!(REGISTRY_LEN <= 64, "declared_mask requires REGISTRY_LEN <= 64") };
+        AttributeMap {
+            instances: Vec::new(),
+            slots: [ABSENT; REGISTRY_LEN],
+            declared_mask: 0,
+            materialized_mask: 0,
+            pending_sync_mask: 0,
+            pending_update_mask: 0,
+            limits: AttributeLimits::VANILLA,
+        }
     }
 
     /// Append `inst`, whose definition must not be in the map yet; returns its position.
     fn push_instance(&mut self, inst: AttributeInstance) -> usize {
         let pos = self.instances.len();
         debug_assert!(pos < ABSENT as usize, "more instances than registry entries");
+        let bit = 1u64 << inst.def.index;
+        self.declared_mask |= bit;
+        if inst.materialized {
+            self.materialized_mask |= bit;
+        }
+        if inst.pending {
+            self.pending_sync_mask |= bit;
+        }
+        if inst.pending_update {
+            self.pending_update_mask |= bit;
+        }
         self.slots[inst.def.index] = pos as u8;
         self.instances.push(inst);
         pos
+    }
+
+    #[inline]
+    fn is_declared(&self, index: usize) -> bool {
+        (self.declared_mask & (1u64 << index)) != 0
     }
 
     /// Position in `instances` of the entry for registry index `index`.
@@ -698,6 +765,9 @@ impl AttributeMap {
 
     /// Mutable access to each instance's state. Instances cannot be added, removed or reordered through it.
     pub fn instances_mut(&mut self) -> &mut [AttributeInstance] {
+        // Callers may mutate any instance's dirty/materialized flags directly.
+        self.pending_sync_mask = self.declared_mask;
+        self.pending_update_mask = self.declared_mask;
         &mut self.instances
     }
 
@@ -707,7 +777,25 @@ impl AttributeMap {
     /// FRICTION_MODIFIER, NAME_TAG_DISTANCE, BELOW_NAME_DISTANCE).
     pub fn living() -> Self {
         let mut map = AttributeMap::empty();
-        for inst in [
+        map.declared_mask = LIVING_DECLARED_MASK;
+        map
+    }
+
+    /// [`AttributeMap::living`] with the Spigot attribute caps applied
+    /// (`Attributes` #0-#2).
+    pub fn living_with_limits(limits: AttributeLimits) -> Self {
+        let mut map = Self::living();
+        map.set_limits(limits);
+        map
+    }
+
+    /// `Player.createAttributes` (`Player`): dense living template plus the
+    /// player-specific entries, preserving vanilla's exact `Attributes` order
+    /// for player pairing/save packets (only players use this; mobs use the
+    /// zero-allocation sparse [`AttributeMap::living`]).
+    pub fn player() -> Self {
+        let mut map = AttributeMap::empty();
+        for def in [
             &MAX_HEALTH,
             &KNOCKBACK_RESISTANCE,
             &MOVEMENT_SPEED,
@@ -724,45 +812,17 @@ impl AttributeMap {
             &OXYGEN_BONUS,
             &BURNING_TIME,
             &EXPLOSION_KNOCKBACK_RESISTANCE,
-            // `LivingEntity.createLivingAttributes` registers these two here
-            // (`LivingEntity`), between EXPLOSION_KNOCKBACK_
-            // RESISTANCE and ATTACK_KNOCKBACK. They were missing from the
-            // port's set, so a player had no `water_movement_efficiency` entry
-            // at all and the attribute never reached a client — vanilla syncs it
-            // with its 0.0 default (`Attributes`).
             &WATER_MOVEMENT_EFFICIENCY,
             &MOVEMENT_EFFICIENCY,
-            // 26.2 (`LivingEntity`) — registry defaults.
             &BOUNCINESS,
             &AIR_DRAG_MODIFIER,
             &FRICTION_MODIFIER,
             &NAME_TAG_DISTANCE,
             &BELOW_NAME_DISTANCE,
-        ]
-        .into_iter()
-        .map(AttributeInstance::new)
-        {
-            map.push_instance(inst);
+        ] {
+            map.push_instance(AttributeInstance::new(def));
         }
         map.mark_supplier_bases();
-        map
-    }
-
-    /// [`AttributeMap::living`] with the Spigot attribute caps applied
-    /// (`Attributes` #0-#2).
-    pub fn living_with_limits(limits: AttributeLimits) -> Self {
-        let mut map = Self::living();
-        map.set_limits(limits);
-        map
-    }
-
-    /// `Player.createAttributes` (`Player`): the living template plus the
-    /// player-specific entries, all as `AttributeSupplier.Builder.add` calls — a
-    /// fresh entity's `AttributeMap` holds NONE of them until `getInstance`
-    /// materializes one (`AttributeMap`), so this uses
-    /// [`AttributeMap::supplier_add`].
-    pub fn player() -> Self {
-        let mut map = Self::living();
         map.supplier_add(&ATTACK_DAMAGE, 1.0);
         map.supplier_add(&MOVEMENT_SPEED, 0.10000000149011612);
         map.supplier_add(&ATTACK_SPEED, ATTACK_SPEED.default);
@@ -799,6 +859,20 @@ impl AttributeMap {
                 inst.set_max_override(max);
             }
         }
+        // Materialize any declared default attribute whose Spigot cap is below its default.
+        let mut mask = self.declared_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.slots[idx] == ABSENT {
+                let def = &ALL[idx];
+                if let Some(max) = limits.max_for(def) {
+                    let mut inst = AttributeInstance::new(def);
+                    inst.set_max_override(max);
+                    self.push_instance(inst);
+                }
+            }
+        }
     }
 
     /// `getInstance`/`createAttribute` — fetch or create at registry default.
@@ -817,6 +891,9 @@ impl AttributeMap {
                 self.push_instance(inst)
             }
         };
+        let bit = 1u64 << def.index;
+        self.pending_sync_mask |= bit;
+        self.pending_update_mask |= bit;
         &mut self.instances[pos]
     }
 
@@ -846,10 +923,48 @@ impl AttributeMap {
     /// (`LivingEntity`) materializes without writing. `false` when the
     /// map has no such entry (a dense port map always has it for a declared one).
     pub fn materialize(&mut self, name: &str) -> bool {
-        let Some(pos) = self.slot_of_name(name) else {
+        let Some(idx) = index_by_name(name) else {
             return false;
         };
-        self.instances[pos].materialize();
+        self.materialize_index(idx)
+    }
+
+    /// Definition-addressed [`AttributeMap::materialize`] (zero name-hash lookup).
+    #[inline]
+    pub fn materialize_of(&mut self, def: &'static AttributeDef) -> bool {
+        self.materialize_index(def.index)
+    }
+
+    /// Whether every registry index bit in `mask` is already materialized.
+    #[inline]
+    pub fn is_all_materialized(&self, mask: u64) -> bool {
+        (self.materialized_mask & mask) == mask
+    }
+
+    fn materialize_index(&mut self, idx: usize) -> bool {
+        let bit = 1u64 << idx;
+        if (self.materialized_mask & bit) != 0 {
+            return true;
+        }
+        let pos = match self.slot(idx) {
+            Some(pos) => pos,
+            None if self.is_declared(idx) => {
+                let def = &ALL[idx];
+                let mut inst = AttributeInstance::new(def);
+                if let Some(max) = self.limits.max_for(def) {
+                    inst.set_max_override(max);
+                }
+                self.push_instance(inst)
+            }
+            None => return false,
+        };
+        let inst = &mut self.instances[pos];
+        if !inst.materialized {
+            inst.materialize();
+            self.pending_sync_mask |= bit;
+            self.pending_update_mask |= bit;
+        }
+        self.materialized_mask |= bit;
         true
     }
 
@@ -864,6 +979,22 @@ impl AttributeMap {
     /// `AttributeMap.getAttributesToUpdate` + the `clear()` that `LivingEntity.refreshDirtyAttributes` runs
     /// (`LivingEntity`): every instance modified since the last call, syncable or not, in registry order.
     pub fn take_pending_update(&mut self) -> Vec<&'static str> {
+        if self.pending_update_mask == 0 {
+            return Vec::new();
+        }
+        let mask = self.pending_update_mask;
+        self.pending_update_mask = 0;
+        if mask.is_power_of_two() {
+            let idx = mask.trailing_zeros() as usize;
+            if let Some(pos) = self.slot(idx) {
+                let inst = &mut self.instances[pos];
+                if inst.pending_update {
+                    inst.pending_update = false;
+                    return vec![inst.def.name];
+                }
+            }
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for inst in self.instances.iter_mut() {
             if inst.pending_update {
@@ -878,6 +1009,24 @@ impl AttributeMap {
     /// (`ServerEntity.sendDirtyEntityData`, `ServerEntity`): the
     /// client-syncable instances modified since the last call, drained here.
     pub fn take_pending_sync(&mut self) -> Vec<&'static str> {
+        if self.pending_sync_mask == 0 {
+            return Vec::new();
+        }
+        let mask = self.pending_sync_mask;
+        self.pending_sync_mask = 0;
+        if mask.is_power_of_two() {
+            let idx = mask.trailing_zeros() as usize;
+            if let Some(pos) = self.slot(idx) {
+                let inst = &mut self.instances[pos];
+                if inst.pending {
+                    inst.clear_pending_sync();
+                    if inst.def.syncable {
+                        return vec![inst.def.name];
+                    }
+                }
+            }
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for inst in self.instances.iter_mut() {
             if !inst.pending {
@@ -894,13 +1043,31 @@ impl AttributeMap {
     /// `attributesToSync` non-empty, without draining it — the per-tick `sendChanges` pass
     /// tests it before paying for a packet (`ServerEntity.sendDirtyEntityData`,
     /// `ServerEntity`).
+    #[inline]
     pub fn has_pending_sync(&self) -> bool {
-        self.instances.iter().any(|i| i.pending)
+        let mut mask = self.pending_sync_mask;
+        if mask == 0 {
+            return false;
+        }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(pos) = self.slot(idx)
+                && self.instances[pos].pending
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// `attributes.clear()` for the sends that ship the whole syncable set (Paper
     /// `PlayerList.sendAllPlayerInfo`): nothing stays pending after it.
     pub fn clear_pending_sync(&mut self) {
+        if self.pending_sync_mask == 0 {
+            return;
+        }
+        self.pending_sync_mask = 0;
         for inst in self.instances.iter_mut() {
             inst.clear_pending_sync();
         }
@@ -916,6 +1083,7 @@ impl AttributeMap {
         for inst in self.instances.iter_mut() {
             if inst.materialized {
                 inst.mark_pending_sync();
+                self.pending_sync_mask |= 1u64 << inst.def.index;
             }
         }
     }
@@ -950,9 +1118,27 @@ impl AttributeMap {
         true
     }
 
-    /// Fetch an existing instance by attribute name.
+    /// Fetch an existing instance by attribute name (returns the shared
+    /// default instance for unmodified declared supplier attributes).
     pub fn get(&self, name: &str) -> Option<&AttributeInstance> {
-        self.slot_of_name(name).map(|pos| &self.instances[pos])
+        let idx = index_by_name(name)?;
+        match self.slot(idx) {
+            Some(pos) => Some(&self.instances[pos]),
+            None if self.is_declared(idx) => Some(&DEFAULT_INSTANCES[idx]),
+            None => None,
+        }
+    }
+
+    /// Fetch an existing instance by static definition (O(1) slot lookup, zero
+    /// string hashing, never mutates dirty masks).
+    #[inline]
+    pub fn get_of(&self, def: &AttributeDef) -> Option<&AttributeInstance> {
+        let idx = def.index;
+        match self.slot(idx) {
+            Some(pos) => Some(&self.instances[pos]),
+            None if self.is_declared(idx) => Some(&DEFAULT_INSTANCES[idx]),
+            None => None,
+        }
     }
 
     /// `getAttributeValue(name)` → sanitized current value, or the attribute's
@@ -973,10 +1159,18 @@ impl AttributeMap {
     /// `AttributeMap.resetBaseValue` (AttributeMap): restores the supplier base of an
     /// attribute the entity type declares. `false` when the type has no such attribute.
     pub fn reset_base_value(&mut self, def: &'static AttributeDef) -> bool {
-        let Some(pos) = self.slot(def.index) else { return false };
-        let base = self.instances[pos].supplier_base;
-        self.instances[pos].set_base_value(base);
-        true
+        match self.slot(def.index) {
+            Some(pos) => {
+                let base = self.instances[pos].supplier_base;
+                self.instances[pos].set_base_value(base);
+                let bit = 1u64 << def.index;
+                self.materialized_mask |= bit;
+                self.pending_sync_mask |= bit;
+                self.pending_update_mask |= bit;
+                true
+            }
+            None => self.is_declared(def.index),
+        }
     }
 
     /// Snapshot each instance's current base as its supplier base. Called once at the end of an
@@ -999,6 +1193,8 @@ impl AttributeMap {
             inst.materialized = false;
             inst.pending = false;
         }
+        self.materialized_mask = 0;
+        self.pending_sync_mask = 0;
     }
 
     /// `getAttributeValue(name)` with the same lazy cache for shared-borrow
@@ -1548,6 +1744,20 @@ mod tests {
         assert_eq!(map.instances().len(), order.len() + 1);
     }
 
+    #[test]
+    fn living_is_sparse_with_zero_heap_alloc_and_full_read_parity() {
+        let mut map = AttributeMap::living();
+        assert_eq!(map.instances().len(), 0);
+        assert_eq!(map.instances.capacity(), 0);
+        assert_eq!(map.value_now("max_health"), MAX_HEALTH.default);
+        assert_eq!(map.value_of_now(&GRAVITY), GRAVITY.default);
+        assert_eq!(map.get("movement_speed").unwrap().base_value(), MOVEMENT_SPEED.default);
+        assert!(map.reset_base_value(&GRAVITY));
+        assert!(map.materialize("max_health"));
+        assert_eq!(map.instances().len(), 1);
+        assert_eq!(map.syncable_instances().count(), 1);
+    }
+
     /// A Spigot `settings.attribute.*.max` reaches the `RangedAttribute` maximum unvalidated
     /// (`SpigotConfig.attributeMaxes`, `SpigotConfig`; the constructor's range
     /// checks are bypassed by the field write, `RangedAttribute`). `Mth.clamp`
@@ -1585,5 +1795,32 @@ mod tests {
         assert_eq!(map.value_now("max_health"), 25.0);
         assert_eq!(map.value_of_now(&ARMOR), 4.0);
         assert!(!map.restore_persisted("minecraft:nope", 1.0, &[]));
+    }
+
+    #[test]
+    fn pending_and_materialized_bitmasks_track_mutations() {
+        let mut map = AttributeMap::player();
+        assert!(!map.has_pending_sync());
+        assert!(map.take_pending_sync().is_empty());
+        assert!(map.take_pending_update().is_empty());
+        assert!(!map.is_all_materialized(1u64 << ARMOR.index));
+
+        assert!(map.materialize_of(&ARMOR));
+        assert!(map.is_all_materialized(1u64 << ARMOR.index));
+        assert!(map.has_pending_sync());
+        assert_eq!(map.take_pending_sync(), vec![ARMOR.name]);
+        assert!(!map.has_pending_sync());
+        assert_eq!(map.take_pending_update(), vec![ARMOR.name]);
+        assert!(map.take_pending_update().is_empty());
+
+        // Read-only `ensure` without mutation must not cause false-positive `has_pending_sync`.
+        let _ = map.ensure(&ARMOR).base_value();
+        assert!(!map.has_pending_sync());
+
+        // Real mutation through `ensure` sets both sync and update.
+        map.ensure(&MAX_HEALTH).set_base_value(24.0);
+        assert!(map.has_pending_sync());
+        assert_eq!(map.take_pending_sync(), vec![MAX_HEALTH.name]);
+        assert_eq!(map.take_pending_update(), vec![MAX_HEALTH.name]);
     }
 }

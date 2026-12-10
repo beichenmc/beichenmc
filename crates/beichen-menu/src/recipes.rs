@@ -15,8 +15,8 @@
 //! `ArmorDyeRecipe`/`crafting_special_repairitem` (RepairItemRecipe).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mc_data::item::Item;
 use mc_protocol::item::{DataComponent, ItemStack, WrittenBookContent};
@@ -700,15 +700,10 @@ fn ingredient_eq(a: &Ingredient, b: &Ingredient) -> bool {
 // The recipe table
 // ---------------------------------------------------------------------------
 
-/// The runtime-loaded vanilla recipe subset (shared by every table derived from it).
-static RECIPES_JSON: LazyLock<&'static str> = LazyLock::new(|| {
+static RECIPES: LazyLock<Vec<Recipe>> = LazyLock::new(|| {
     let text = crate::read_menu_asset("recipes.json")
         .unwrap_or_else(|e| panic!("failed to load recipes.json: {e}"));
-    Box::leak(text.into_boxed_str())
-});
-
-static RECIPES: LazyLock<Vec<Recipe>> = LazyLock::new(|| {
-    let json: Vec<serde_json::Value> = serde_json::from_str(&RECIPES_JSON).expect("recipes.json");
+    let json: Vec<serde_json::Value> = serde_json::from_str(&text).expect("recipes.json");
     let mut out = Vec::with_capacity(json.len());
     for v in &json {
         match parse_recipe(v) {
@@ -729,15 +724,152 @@ pub fn recipes() -> &'static [Recipe] {
     &RECIPES
 }
 
+/// Pre-indexed vanilla crafting buckets preserving exact `RECIPES` first-match order.
+struct VanillaCraftIndex {
+    /// Direct O(1) index into `RECIPES` for 1-item crafts (`count == 1`), indexed by `Item.0`.
+    single_item_lut: Box<[Option<u16>]>,
+    /// Candidate `RECIPES` indices in strictly ascending order, bucketed by
+    /// `shape_idx = (width - 1) * 3 + (height - 1)` (`0..9`) and `ingredient_count` (`0..=9`).
+    buckets: [[Box<[u16]>; 10]; 9],
+}
+
+static VANILLA_CRAFT_INDEX: LazyLock<VanillaCraftIndex> = LazyLock::new(|| {
+    let all = recipes();
+    let mut raw: [[Vec<u16>; 10]; 9] = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
+    for (idx, r) in all.iter().enumerate() {
+        let idx16 = idx as u16;
+        match r {
+            Recipe::Shaped { width, height, ingredient_count, .. } => {
+                if (1..=3).contains(width) && (1..=3).contains(height) && (1..=9).contains(ingredient_count) {
+                    let s = (*width - 1) * 3 + (*height - 1);
+                    raw[s][*ingredient_count].push(idx16);
+                }
+            }
+            Recipe::Shapeless { ingredients, .. } => {
+                let c = ingredients.len();
+                if (1..=9).contains(&c) {
+                    for s in 0..9 {
+                        let w = s / 3 + 1;
+                        let h = s % 3 + 1;
+                        if c <= w * h {
+                            raw[s][c].push(idx16);
+                        }
+                    }
+                }
+            }
+            Recipe::Transmute { material_min, material_max, .. } => {
+                let lo = (*material_min + 1).clamp(1, 9) as usize;
+                let hi = (*material_max + 1).clamp(1, 9) as usize;
+                for c in lo..=hi {
+                    for s in 0..9 {
+                        let w = s / 3 + 1;
+                        let h = s % 3 + 1;
+                        if c <= w * h {
+                            raw[s][c].push(idx16);
+                        }
+                    }
+                }
+            }
+            Recipe::Repair { .. } | Recipe::ShieldDecoration { .. } | Recipe::BannerDuplicate { .. } => {
+                for s in 0..9 {
+                    let w = s / 3 + 1;
+                    let h = s % 3 + 1;
+                    if 2 <= w * h {
+                        raw[s][2].push(idx16);
+                    }
+                }
+            }
+            Recipe::Imbue { .. } | Recipe::MapExtending { .. } => {
+                // Full 3×3 grid (`s = (3-1)*3 + (3-1) = 8`, `c = 9`).
+                raw[8][9].push(idx16);
+            }
+            Recipe::DecoratedPot { .. } => {
+                // Trimmed bounding box of (1,0),(0,1),(2,1),(1,2) is always 3×3 (`s = 8`, `c = 4`).
+                raw[8][4].push(idx16);
+            }
+            Recipe::Dye { .. }
+            | Recipe::BookCloning { .. }
+            | Recipe::FireworkRocket { .. }
+            | Recipe::FireworkStar { .. }
+            | Recipe::FireworkStarFade { .. } => {
+                for c in 2..=9 {
+                    for s in 0..9 {
+                        let w = s / 3 + 1;
+                        let h = s % 3 + 1;
+                        if c <= w * h {
+                            raw[s][c].push(idx16);
+                        }
+                    }
+                }
+            }
+            Recipe::SmithingTransform { .. } | Recipe::SmithingTrim { .. } => {}
+        }
+    }
+    // Build O(1) `single_item_lut` over the `1x1, count=1` bucket (only Shaped(1x1) & Shapeless(1)).
+    let item_count = Item::count();
+    let mut single = vec![None; item_count];
+    for &idx16 in &raw[0][1] {
+        let ing = match &all[idx16 as usize] {
+            Recipe::Shaped { ingredients, .. } => ingredients.first().and_then(Option::as_ref),
+            Recipe::Shapeless { ingredients, .. } => ingredients.first(),
+            _ => None,
+        };
+        if let Some(ing) = ing {
+            for id in ing.item_ids() {
+                if let Some(slot) = single.get_mut(id as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some(idx16);
+                }
+            }
+        }
+    }
+    let buckets = raw.map(|row| row.map(|v| v.into_boxed_slice()));
+    VanillaCraftIndex { single_item_lut: single.into_boxed_slice(), buckets }
+});
+
+/// Dedicated slice of vanilla smithing recipe indices into `RECIPES`.
+static SMITHING_INDICES: LazyLock<Box<[u16]>> = LazyLock::new(|| {
+    recipes()
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, Recipe::SmithingTransform { .. } | Recipe::SmithingTrim { .. }))
+        .map(|(i, _)| i as u16)
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+});
+
+/// `1` = `BannerDuplicate`, `2` = `BookCloning` (O(1) lookup for [`grid_keeps`]).
+static GRID_KEEP_KINDS: LazyLock<rustc_hash::FxHashMap<&'static str, u8>> = LazyLock::new(|| {
+    let mut map = rustc_hash::FxHashMap::default();
+    for r in recipes() {
+        match r {
+            Recipe::BannerDuplicate { id, .. } => {
+                map.insert(id.as_str(), 1u8);
+            }
+            Recipe::BookCloning { id, .. } => {
+                map.insert(id.as_str(), 2u8);
+            }
+            _ => {}
+        }
+    }
+    map
+});
+
 // ---------------------------------------------------------------------------
 // Runtime custom recipes (the UHC plugin's `GameRecipes`)
 // ---------------------------------------------------------------------------
+
+/// Fast lock-free check when no custom recipes are registered.
+static HAS_CUSTOM_RECIPES: AtomicBool = AtomicBool::new(false);
 
 /// Custom recipes registered at runtime by scenarios/items (the
 /// Java plugin's `ShapedRecipeBuilder`/`ShapelessRecipeBuilder`
 /// + `RegistryManager.registerAll`). Checked BEFORE the vanilla
 /// table so a custom recipe can shadow a vanilla one.
-static CUSTOM_RECIPES: RwLock<Vec<Recipe>> = RwLock::new(Vec::new());
+/// Stored in `Arc<Vec<Recipe>>` so `find_crafting_in` clones only the `Arc` pointer.
+static CUSTOM_RECIPES: LazyLock<RwLock<Arc<Vec<Recipe>>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Vec::new())));
 
 /// Bumped by every runtime mutation of the two tables ([`add_recipe`],
 /// [`remove_recipe`], [`disable_vanilla`], [`enable_vanilla`],
@@ -761,26 +893,33 @@ fn bump() {
 
 /// Register a custom crafting recipe (`Bukkit.addRecipe`).
 pub fn add_recipe(recipe: Recipe) {
-    CUSTOM_RECIPES
+    let mut guard = CUSTOM_RECIPES
         .write()
-        .expect("custom recipe lock poisoned")
-        .push(recipe);
+        .expect("custom recipe lock poisoned");
+    Arc::make_mut(&mut *guard).push(recipe);
+    HAS_CUSTOM_RECIPES.store(true, Ordering::Release);
+    drop(guard);
     bump();
 }
 
 /// Remove every custom recipe with this id.
 pub fn remove_recipe(id: &str) {
-    let mut recipes = CUSTOM_RECIPES
+    let mut guard = CUSTOM_RECIPES
         .write()
         .expect("custom recipe lock poisoned");
-    let before = recipes.len();
-    recipes.retain(|r| r.id() != id);
-    let changed = recipes.len() != before;
-    drop(recipes);
+    let vec = Arc::make_mut(&mut *guard);
+    let before = vec.len();
+    vec.retain(|r| r.id() != id);
+    let changed = vec.len() != before;
+    HAS_CUSTOM_RECIPES.store(!vec.is_empty(), Ordering::Release);
+    drop(guard);
     if changed {
         bump();
     }
 }
+
+/// Fast lock-free flag tracking whether `DISABLED_VANILLA` is non-empty.
+static HAS_DISABLED_VANILLA: AtomicBool = AtomicBool::new(false);
 
 /// Vanilla recipe ids a scenario hides at runtime (`Bukkit.removeRecipe` on a
 /// vanilla key, `RecipeManager.removeRecipe(NamespacedKey.minecraft(...))`). A disabled id is skipped by [`find_crafting`]'s
@@ -792,13 +931,11 @@ static DISABLED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// Datapack-loaded crafting/smithing recipes (`data/<ns>/recipe/**/*.json`).
-static HAS_DATAPACK_RECIPES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static HAS_DATAPACK_RECIPES: AtomicBool = AtomicBool::new(false);
 static DATAPACK_RECIPES: RwLock<Vec<&'static Recipe>> = RwLock::new(Vec::new());
 
 /// Vanilla recipe ids overridden or `filter.block`-masked by active datapacks.
-static HAS_DATAPACK_MASKED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static HAS_DATAPACK_MASKED: AtomicBool = AtomicBool::new(false);
 static DATAPACK_MASKED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
@@ -806,10 +943,14 @@ static DATAPACK_MASKED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
 /// leaves the recipe book. Disabling an unknown or already-disabled id is a
 /// no-op.
 pub fn disable_vanilla(id: &str) {
-    let inserted = DISABLED_VANILLA
+    let mut guard = DISABLED_VANILLA
         .write()
-        .expect("disabled recipe lock poisoned")
-        .insert(id.to_string());
+        .expect("disabled recipe lock poisoned");
+    let inserted = guard.insert(id.to_string());
+    if inserted {
+        HAS_DISABLED_VANILLA.store(true, Ordering::Release);
+    }
+    drop(guard);
     if inserted {
         bump();
     }
@@ -817,10 +958,14 @@ pub fn disable_vanilla(id: &str) {
 
 /// `Bukkit.addRecipe(original)` — the restore half of [`disable_vanilla`].
 pub fn enable_vanilla(id: &str) {
-    let removed = DISABLED_VANILLA
+    let mut guard = DISABLED_VANILLA
         .write()
-        .expect("disabled recipe lock poisoned")
-        .remove(id);
+        .expect("disabled recipe lock poisoned");
+    let removed = guard.remove(id);
+    if removed {
+        HAS_DISABLED_VANILLA.store(!guard.is_empty(), Ordering::Release);
+    }
+    drop(guard);
     if removed {
         bump();
     }
@@ -836,6 +981,9 @@ pub fn is_vanilla_disabled(id: &str) -> bool {
     {
         return true;
     }
+    if !HAS_DISABLED_VANILLA.load(Ordering::Relaxed) {
+        return false;
+    }
     DISABLED_VANILLA
         .read()
         .expect("disabled recipe lock poisoned")
@@ -843,14 +991,10 @@ pub fn is_vanilla_disabled(id: &str) -> bool {
 }
 
 /// Whether any vanilla recipe is hidden right now — the craft path's cheap
-/// guard: with nothing hidden (the normal case) it never takes the read lock
-/// per recipe.
+/// guard: with nothing hidden (the normal case) it never takes any lock.
+#[inline]
 pub fn has_disabled_vanilla() -> bool {
-    HAS_DATAPACK_MASKED.load(Ordering::Relaxed)
-        || !DISABLED_VANILLA
-            .read()
-            .expect("disabled recipe lock poisoned")
-            .is_empty()
+    HAS_DATAPACK_MASKED.load(Ordering::Relaxed) || HAS_DISABLED_VANILLA.load(Ordering::Relaxed)
 }
 
 /// Snapshot of active datapack crafting/smithing recipes.
@@ -978,27 +1122,45 @@ pub fn disabled_vanilla() -> Vec<String> {
 /// every hidden vanilla recipe (a per-match reset never leaves the table
 /// shadowed between games).
 pub fn clear_custom_recipes() {
-    let custom = std::mem::take(
-        &mut *CUSTOM_RECIPES
-            .write()
-            .expect("custom recipe lock poisoned"),
-    );
-    let disabled = std::mem::take(
-        &mut *DISABLED_VANILLA
-            .write()
-            .expect("disabled recipe lock poisoned"),
-    );
-    if !custom.is_empty() || !disabled.is_empty() {
+    let mut custom_guard = CUSTOM_RECIPES
+        .write()
+        .expect("custom recipe lock poisoned");
+    let had_custom = !custom_guard.is_empty();
+    if had_custom {
+        *custom_guard = Arc::new(Vec::new());
+        HAS_CUSTOM_RECIPES.store(false, Ordering::Release);
+    }
+    drop(custom_guard);
+    let mut disabled_guard = DISABLED_VANILLA
+        .write()
+        .expect("disabled recipe lock poisoned");
+    let had_disabled = !disabled_guard.is_empty();
+    if had_disabled {
+        disabled_guard.clear();
+        HAS_DISABLED_VANILLA.store(false, Ordering::Release);
+    }
+    drop(disabled_guard);
+    if had_custom || had_disabled {
         bump();
     }
 }
 
+/// Zero-copy `Arc` handle to the active custom recipes.
+#[inline]
+fn custom_recipes_arc() -> Option<Arc<Vec<Recipe>>> {
+    if !HAS_CUSTOM_RECIPES.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(Arc::clone(
+        &CUSTOM_RECIPES
+            .read()
+            .expect("custom recipe lock poisoned"),
+    ))
+}
+
 /// The custom recipes (snapshot).
 pub fn custom_recipes() -> Vec<Recipe> {
-    CUSTOM_RECIPES
-        .read()
-        .expect("custom recipe lock poisoned")
-        .clone()
+    custom_recipes_arc().map(|a| (*a).clone()).unwrap_or_default()
 }
 
 /// `SuspiciousStewEffects` (`SuspiciousStewEffects.Entry.STREAM_CODEC`):
@@ -1025,7 +1187,9 @@ pub fn suspicious_stew_component(entries: &[(String, i32)]) -> Option<mc_protoco
 /// is not the bowl or the mushroom tag (`#minecraft:mushrooms`, the 26.3 data form).
 pub fn suspicious_effects(item: &str) -> Option<&'static [(String, i32)]> {
     static HOLDERS: LazyLock<rustc_hash::FxHashMap<String, Vec<(String, i32)>>> = LazyLock::new(|| {
-        let json: Vec<serde_json::Value> = serde_json::from_str(&RECIPES_JSON).expect("recipes.json");
+        let text = crate::read_menu_asset("recipes.json")
+            .unwrap_or_else(|e| panic!("failed to load recipes.json: {e}"));
+        let json: Vec<serde_json::Value> = serde_json::from_str(&text).expect("recipes.json");
         let mut out = rustc_hash::FxHashMap::default();
         for v in &json {
             let Some(result) = v.get("result") else { continue };
@@ -1194,58 +1358,91 @@ fn shapeless_matches(input: &CraftInput, ingredients: &[Ingredient]) -> bool {
     if input.items.len() == 1 && ingredients.len() == 1 {
         return ingredients[0].test(&input.items[0]);
     }
-    // Bipartite: ingredient i can take any slot whose item it accepts.
-    // Slots are identical units → greedy + backtrack is overkill; each slot
-    // supplies 1 unit of its item type and an ingredient needs 1 unit.
-    // Standard augmenting-path matching over slots.
     let n = ingredients.len();
-    let m = input.items.iter().filter(|s| !s.is_empty()).count();
-    let mut slot_of_item: Vec<usize> = Vec::with_capacity(m);
-    let mut slot_stacks: Vec<&ItemStack> = Vec::with_capacity(m);
-    for (i, s) in input.items.iter().enumerate() {
-        if !s.is_empty() {
-            slot_of_item.push(i);
-            slot_stacks.push(s);
+    // Zero-allocation stack path for all 2×2 and 3×3 crafting grids (`n <= 9`).
+    if n <= 9 {
+        let mut slot_stacks: [&ItemStack; 9] = [&input.items[0]; 9];
+        let mut m = 0usize;
+        for s in &input.items {
+            if !s.is_empty() {
+                if m >= 9 {
+                    return false;
+                }
+                slot_stacks[m] = s;
+                m += 1;
+            }
         }
-    }
-    // match_ing[ingredient] = slot index or usize::MAX
-    let mut match_ing = vec![usize::MAX; n];
-    for ing_idx in 0..n {
-        let mut seen_slots = vec![false; m];
-        fn try_assign(
+        if m != n {
+            return false;
+        }
+        let mut match_slot = [u8::MAX; 9];
+        fn try_assign_small(
             ing_idx: usize,
             ingredients: &[Ingredient],
             slot_stacks: &[&ItemStack],
-            match_ing: &mut [usize],
-            match_slot: &mut [usize],
-            seen_slots: &mut [bool],
+            match_slot: &mut [u8; 9],
+            seen_mask: &mut u16,
         ) -> bool {
             for s in 0..slot_stacks.len() {
-                if seen_slots[s] || !ingredients[ing_idx].test(slot_stacks[s]) {
+                let bit = 1u16 << s;
+                if (*seen_mask & bit) != 0 || !ingredients[ing_idx].test(slot_stacks[s]) {
                     continue;
                 }
-                seen_slots[s] = true;
-                if match_slot[s] == usize::MAX
-                    || try_assign(match_slot[s], ingredients, slot_stacks, match_ing, match_slot, seen_slots)
+                *seen_mask |= bit;
+                let prev = match_slot[s];
+                if prev == u8::MAX
+                    || try_assign_small(prev as usize, ingredients, slot_stacks, match_slot, seen_mask)
                 {
-                    match_ing[ing_idx] = s;
-                    match_slot[s] = ing_idx;
+                    match_slot[s] = ing_idx as u8;
                     return true;
                 }
             }
             false
         }
-        let mut match_slot = vec![usize::MAX; m];
-        for (s, &ing) in match_ing.iter().enumerate() {
-            if ing != usize::MAX {
-                match_slot[ing] = s;
+        for ing_idx in 0..n {
+            let mut seen_mask = 0u16;
+            if !try_assign_small(ing_idx, ingredients, &slot_stacks[..m], &mut match_slot, &mut seen_mask) {
+                return false;
             }
         }
-        if !try_assign(ing_idx, ingredients, &slot_stacks, &mut match_ing, &mut match_slot, &mut seen_slots) {
+        return true;
+    }
+
+    // Fallback for oversized grids (> 9 slots).
+    let slot_stacks: Vec<&ItemStack> = input.items.iter().filter(|s| !s.is_empty()).collect();
+    let m = slot_stacks.len();
+    if m != n {
+        return false;
+    }
+    let mut match_slot = vec![usize::MAX; m];
+    fn try_assign(
+        ing_idx: usize,
+        ingredients: &[Ingredient],
+        slot_stacks: &[&ItemStack],
+        match_slot: &mut [usize],
+        seen_slots: &mut [bool],
+    ) -> bool {
+        for s in 0..slot_stacks.len() {
+            if seen_slots[s] || !ingredients[ing_idx].test(slot_stacks[s]) {
+                continue;
+            }
+            seen_slots[s] = true;
+            if match_slot[s] == usize::MAX
+                || try_assign(match_slot[s], ingredients, slot_stacks, match_slot, seen_slots)
+            {
+                match_slot[s] = ing_idx;
+                return true;
+            }
+        }
+        false
+    }
+    let mut seen_slots = vec![false; m];
+    for ing_idx in 0..n {
+        seen_slots.fill(false);
+        if !try_assign(ing_idx, ingredients, &slot_stacks, &mut match_slot, &mut seen_slots) {
             return false;
         }
     }
-    let _ = slot_of_item;
     true
 }
 
@@ -1824,11 +2021,12 @@ fn find_crafting_in<M: MapSource + ?Sized>(input: &CraftInput, mut maps: Option<
         return None;
     }
     // Custom plugin recipes first (`Bukkit.addRecipe` recipes take
-    // precedence over datapack and vanilla tables).
-    let customs = custom_recipes();
-    for r in customs.iter() {
-        if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
-            return Some((r.id().to_string(), stack));
+    // precedence over datapack and vanilla tables). Zero clone via `Arc`.
+    if let Some(customs) = custom_recipes_arc() {
+        for r in customs.iter() {
+            if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
+                return Some((r.id().to_string(), stack));
+            }
         }
     }
     // Datapack crafting recipes next.
@@ -1840,12 +2038,42 @@ fn find_crafting_in<M: MapSource + ?Sized>(input: &CraftInput, mut maps: Option<
             }
         }
     }
-    // Vanilla recipes a scenario removed at runtime (`Bukkit.removeRecipe`)
-    // are gone from `RecipeManager`, so `getRecipeFor` never sees them. The
-    // emptiness check keeps the normal case allocation- and lock-free per
-    // recipe.
+    let all = recipes();
     let any_disabled = has_disabled_vanilla();
-    for r in recipes() {
+    // O(1) direct LUT for 1-item crafts (`count == 1`, no disabled vanilla).
+    if input.ingredient_count == 1 && !any_disabled && input.items.len() == 1 {
+        let item = input.items[0].item;
+        if let Some(idx) = VANILLA_CRAFT_INDEX
+            .single_item_lut
+            .get(item.0 as usize)
+            .copied()
+            .flatten()
+        {
+            let r = &all[idx as usize];
+            if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
+                return Some((r.id().to_string(), stack));
+            }
+        }
+        return None;
+    }
+    // Indexed `(width, height, ingredient_count)` bucket scan preserving exact vanilla order.
+    if (1..=3).contains(&input.width)
+        && (1..=3).contains(&input.height)
+        && (1..=9).contains(&input.ingredient_count)
+    {
+        let shape_idx = (input.width - 1) * 3 + (input.height - 1);
+        for &idx in VANILLA_CRAFT_INDEX.buckets[shape_idx][input.ingredient_count].iter() {
+            let r = &all[idx as usize];
+            if any_disabled && is_vanilla_disabled(r.id()) {
+                continue;
+            }
+            if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
+                return Some((r.id().to_string(), stack));
+            }
+        }
+        return None;
+    }
+    for r in all {
         if any_disabled && is_vanilla_disabled(r.id()) {
             continue;
         }
@@ -2092,9 +2320,9 @@ pub fn slot_remainder(stack: &ItemStack, keeps_in_grid: &dyn Fn(&ItemStack) -> b
 /// `BannerDuplicateRecipe.getRemainingItems` keeps a patterned banner (the
 /// source; `BookCloningRecipe` keeps the written book); every other recipe consumes its stacks.
 pub fn grid_keeps(recipe_id: &str, stack: &ItemStack) -> bool {
-    match recipes().iter().find(|r| r.id() == recipe_id) {
-        Some(Recipe::BannerDuplicate { .. }) => banner_patterns(stack).is_some_and(|layers| !layers.is_empty()),
-        Some(Recipe::BookCloning { .. }) => written_book(stack).is_some(),
+    match GRID_KEEP_KINDS.get(recipe_id).copied() {
+        Some(1) => banner_patterns(stack).is_some_and(|layers| !layers.is_empty()),
+        Some(2) => written_book(stack).is_some(),
         _ => false,
     }
 }
@@ -2151,8 +2379,10 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
             }
         }
     }
+    let all = recipes();
     let any_disabled = has_disabled_vanilla();
-    for r in recipes() {
+    for &idx in SMITHING_INDICES.iter() {
+        let r = &all[idx as usize];
         if any_disabled && is_vanilla_disabled(r.id()) {
             continue;
         }
@@ -3267,5 +3497,35 @@ mod repair_and_pick_all_26_3_tests {
         // `LoomMenu` declares no override, so `AbstractContainerMenu`'s default `true` applies to its result.
         let loom = crate::menus::loom_menu(pos, 1);
         assert!(crate::menus::can_take_for_pick_all(&loom, 3));
+    }
+
+    #[test]
+    fn indexed_crafting_matches_linear_scan_across_single_and_multi_item_inputs() {
+        // 1) Exhaustive 1-item parity across every vanilla item.
+        for id in 0..Item::count() {
+            let s = ItemStack { item: Item(id as u16), count: 1, patch: Default::default() };
+            let Some(inp) = positioned_input(1, 1, &[s]) else { continue };
+            let fast = find_crafting(&inp, None).map(|(id, st)| (id, st.item, st.count));
+            let slow = recipes()
+                .iter()
+                .find_map(|r| matches(r, &inp).map(|st| (r.id().to_string(), st.item, st.count)));
+            assert_eq!(fast, slow, "1-item mismatch for {}", Item(id as u16).name());
+        }
+        // 2) Multi-item shaped/shapeless/repair spot checks.
+        let plank = ItemStack { item: Item::from_name("minecraft:oak_planks").unwrap(), count: 1, patch: Default::default() };
+        let stick = ItemStack { item: Item::from_name("minecraft:stick").unwrap(), count: 1, patch: Default::default() };
+        let empty = ItemStack { item: Item::AIR, count: 0, patch: Default::default() };
+        let pickaxe_grid = [
+            plank.clone(), plank.clone(), plank.clone(),
+            empty.clone(), stick.clone(), empty.clone(),
+            empty.clone(), stick.clone(), empty.clone(),
+        ];
+        let inp = positioned_input(3, 3, &pickaxe_grid).unwrap();
+        let fast = find_crafting(&inp, None).map(|(id, st)| (id, st.item, st.count));
+        let slow = recipes()
+            .iter()
+            .find_map(|r| matches(r, &inp).map(|st| (r.id().to_string(), st.item, st.count)));
+        assert_eq!(fast, slow);
+        assert_eq!(fast.as_ref().unwrap().1, Item::from_name("minecraft:wooden_pickaxe").unwrap());
     }
 }

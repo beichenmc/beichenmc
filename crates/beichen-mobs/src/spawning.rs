@@ -63,7 +63,7 @@ use mc_worldgen::mob_spawns::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
-use beichen_player::entity::store::{EntData, PhysicsWorld};
+use beichen_player::entity::store::EntData;
 use beichen_world::poi::Occupancy;
 
 use beichen_state::features::Feature;
@@ -471,6 +471,26 @@ impl LocalMobCapCalculator {
         false
     }
 
+    /// Fast bitmask-accelerated read-only `canSpawn(category, pos)` when the caller
+    /// already computed the exact `u128` bitmask of players within 128 blocks of `pos`.
+    #[inline]
+    pub fn can_spawn_readonly_masked(
+        &self,
+        category: MobCategory,
+        mut near_mask: u128,
+    ) -> bool {
+        let limit = category.max_instances_per_chunk();
+        let cat_idx = category.index();
+        while near_mask != 0 {
+            let idx = near_mask.trailing_zeros() as usize;
+            near_mask &= near_mask - 1;
+            if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Read-only `canSpawn(category, pos)` for Tier 2 parallel candidate filtering.
     /// Uses cached chunk membership when present, otherwise checks `players` directly
     /// with zero heap allocation or mutation.
@@ -652,15 +672,30 @@ static SPAWNABLE_CHUNK_MEMO: LazyLock<Mutex<FxHashMap<LevelId, (bool, Vec<ChunkP
 /// `|cx - chunk(x)| <= 8`.
 ///
 /// The result is sorted by (x, z), as before, so the vanilla shuffle that follows draws the same permutation.
-fn collect_spawning_chunks<V>(
+/// Reusable scratch map for `collect_spawning_chunks_masked` (zero per-tick HashMap alloc).
+static SPAWN_CHUNKS_SEEN: LazyLock<Mutex<FxHashMap<ChunkPos, u128>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+/// Collect resident chunks with at least one player close enough for spawning,
+/// paired with a `u128` bitmask of players within `SPAWN_CHUNK_RANGE_SQR` (when
+/// `mask_valid == true`, i.e. `players.len() <= 128` and every player has effective
+/// spawn radius `>= SPAWN_DISTANCE_CHUNK`).
+fn collect_spawning_chunks_masked<V>(
     loaded: &beichen_world::chunk_map::ChunkMap<V>,
     players: &[PlayerSnapshot],
     mob_spawn_range: i32,
-) -> Vec<ChunkPos> {
-    let mut seen: FxHashSet<ChunkPos> = FxHashSet::default();
-    let mut out = Vec::new();
-    for p in players {
-        // The squared radius and bounding box are per PLAYER (`reduced_range_sqr` folds in view distance).
+) -> (Vec<(ChunkPos, u128)>, bool) {
+    if players.is_empty() {
+        return (Vec::new(), true);
+    }
+    let mask_valid = players.len() <= 128
+        && players
+            .iter()
+            .all(|p| mob_spawn_range.min(p.view_distance) >= SPAWN_DISTANCE_CHUNK);
+    let mut seen = SPAWN_CHUNKS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.clear();
+    let mut out: Vec<(ChunkPos, u128)> = Vec::new();
+    for (p_idx, p) in players.iter().enumerate() {
         let r = mob_spawn_range.min(p.view_distance).min(SPAWN_DISTANCE_CHUNK);
         if r <= 0 {
             continue;
@@ -669,18 +704,49 @@ fn collect_spawning_chunks<V>(
         let range_sqr = blocks * blocks;
         let home_x = (p.pos.x.floor() as i32) >> 4;
         let home_z = (p.pos.z.floor() as i32) >> 4;
+        let bit = if mask_valid { 1u128 << p_idx } else { 0 };
         for dx in -r..=r {
+            let cx = home_x + dx;
+            let dx_b = ((cx << 4) as f64 + 8.0) - p.pos.x;
+            let dx_sq = dx_b * dx_b;
+            if dx_sq >= range_sqr {
+                continue;
+            }
+            let max_dz_sq = range_sqr - dx_sq;
             for dz in -r..=r {
-                let cp = ChunkPos::new(home_x + dx, home_z + dz);
-                // One set lookup per accepted candidate; a chunk is taken once even when several boxes cover it.
-                if player_close_enough_for_spawning(p, cp, range_sqr) && seen.insert(cp) && loaded.contains_key(&cp) {
-                    out.push(cp);
+                let cz = home_z + dz;
+                let dz_b = ((cz << 4) as f64 + 8.0) - p.pos.z;
+                if dz_b * dz_b >= max_dz_sq {
+                    continue;
+                }
+                let cp = ChunkPos::new(cx, cz);
+                if let Some(m) = seen.get_mut(&cp) {
+                    *m |= bit;
+                } else if loaded.contains_key(&cp) {
+                    seen.insert(cp, bit);
                 }
             }
         }
     }
-    out.sort_unstable_by_key(|c| (c.x, c.z));
-    out
+    out.reserve(seen.len());
+    for (&cp, &mask) in seen.iter() {
+        out.push((cp, mask));
+    }
+    out.sort_unstable_by_key(|&(c, _)| (c.x, c.z));
+    (out, mask_valid)
+}
+
+#[allow(dead_code)]
+fn collect_spawning_chunks<V>(
+    loaded: &beichen_world::chunk_map::ChunkMap<V>,
+    players: &[PlayerSnapshot],
+    mob_spawn_range: i32,
+) -> Vec<ChunkPos> {
+    collect_spawning_chunks_masked(loaded, players, mob_spawn_range)
+        .0
+        .into_iter()
+        .map(|(cp, _)| cp)
+        .collect()
 }
 
 /// `Util.shuffle(list, random)` = `Collections.shuffle`:
@@ -711,6 +777,9 @@ pub struct SpawnState {
     /// Per-player mode only: the per-player counts built by `createState`
     /// (Paper `ServerPlayer.mobCounts`).
     player_mob_counts: FxHashMap<i32, [i32; MOB_CATEGORY_COUNT]>,
+    /// Dense mirror of `player_mob_counts` indexed by `players` slice index (`0..players.len()`),
+    /// eliminating per-chunk HashMap probes in the hot spawn loop (`EE9`).
+    player_mob_counts_dense: Vec<[i32; MOB_CATEGORY_COUNT]>,
 }
 
 impl SpawnState {
@@ -753,10 +822,10 @@ impl SpawnState {
         } else {
             Some(LocalMobCapCalculator::default())
         };
-        let mut player_mob_counts: FxHashMap<i32, [i32; MOB_CATEGORY_COUNT]> = if per_player {
-            players.iter().map(|p| (p.eid, [0; MOB_CATEGORY_COUNT])).collect()
+        let mut player_mob_counts_dense: Vec<[i32; MOB_CATEGORY_COUNT]> = if per_player {
+            vec![[0; MOB_CATEGORY_COUNT]; players.len()]
         } else {
-            FxHashMap::default()
+            Vec::new()
         };
         let mut chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> = FxHashMap::default();
         let types = &*SPAWN_TYPE_DATA;
@@ -771,10 +840,11 @@ impl SpawnState {
                 chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]>,
                 charges: Vec<(BlockPos, f64)>,
             }
-            let num_slices = entries.len().div_ceil(256);
+            let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
+            let slice_len = entries.len().div_ceil(num_slices);
             let slices: Vec<CensusSlice> = pool.map_indexed(num_slices, |si| {
-                let start = si * 256;
-                let slice = &entries[start..(start + 256).min(entries.len())];
+                let start = si * slice_len;
+                let slice = &entries[start..(start + slice_len).min(entries.len())];
                 let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
                 let mut local_chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> =
                     FxHashMap::default();
@@ -908,7 +978,7 @@ impl SpawnState {
                 // counts players at the corners that vanilla does not.
                 let cx = (cp.x << 4) as f64 + 8.0;
                 let cz = (cp.z << 4) as f64 + 8.0;
-                for p in players {
+                for (p_idx, p) in players.iter().enumerate() {
                     let dx = cx - p.pos.x;
                     if dx.abs() >= 128.0 {
                         continue;
@@ -918,7 +988,7 @@ impl SpawnState {
                         continue;
                     }
                     if dx * dx + dz * dz < SPAWN_CHUNK_RANGE_SQR {
-                        let target = player_mob_counts.get_mut(&p.eid).expect("snapshot player");
+                        let target = &mut player_mob_counts_dense[p_idx];
                         for (target, count) in target.iter_mut().zip(counts) {
                             *target += count;
                         }
@@ -926,6 +996,15 @@ impl SpawnState {
                 }
             }
         }
+        let player_mob_counts: FxHashMap<i32, [i32; MOB_CATEGORY_COUNT]> = if per_player {
+            players
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.eid, player_mob_counts_dense[i]))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
 
         SpawnState {
             spawnable_chunk_count,
@@ -936,6 +1015,7 @@ impl SpawnState {
             last_checked_type: None,
             last_charge: 0.0,
             player_mob_counts,
+            player_mob_counts_dense,
         }
     }
 
@@ -967,6 +1047,46 @@ impl SpawnState {
     }
 
     /// Read-only local/per-player capacity check for Tier 2 parallel chunk pre-filtering.
+    #[inline]
+    fn chunk_cap_readonly_masked(
+        &self,
+        category: MobCategory,
+        cp: ChunkPos,
+        near_mask: u128,
+        mask_valid: bool,
+        knobs: &SpawnKnobs,
+        players: &[PlayerSnapshot],
+    ) -> (bool, i32) {
+        if !mask_valid {
+            return self.chunk_cap_readonly(category, cp, knobs, players);
+        }
+        if knobs.per_player_mob_spawns {
+            let limit = knobs.spawn_limits[category.index()];
+            let cat = category.index();
+            let mut min_diff = i32::MAX;
+            let mut m = near_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let count = self
+                    .player_mob_counts_dense
+                    .get(idx)
+                    .map(|c| c[cat])
+                    .unwrap_or(0);
+                min_diff = min_diff.min(limit - count);
+            }
+            let max = if min_diff == i32::MAX { 0 } else { min_diff };
+            (max > 0, max)
+        } else {
+            let can = self
+                .local_mob_cap_calculator
+                .as_ref()
+                .map(|l| l.can_spawn_readonly_masked(category, near_mask))
+                .unwrap_or(true);
+            (can, i32::MAX)
+        }
+    }
+
     fn chunk_cap_readonly(
         &self,
         category: MobCategory,
@@ -976,13 +1096,14 @@ impl SpawnState {
     ) -> (bool, i32) {
         if knobs.per_player_mob_spawns {
             let limit = knobs.spawn_limits[category.index()];
+            let cat = category.index();
             let mut min_diff = i32::MAX;
-            for p in players {
+            for (idx, p) in players.iter().enumerate() {
                 if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
                     let count = self
-                        .player_mob_counts
-                        .get(&p.eid)
-                        .map(|c| c[category.index()])
+                        .player_mob_counts_dense
+                        .get(idx)
+                        .map(|c| c[cat])
                         .unwrap_or(0);
                     min_diff = min_diff.min(limit - count);
                 }
@@ -1048,8 +1169,11 @@ impl SpawnState {
             // same pass see the reduced capacity (`limit - mobCounts`). Left
             // out, a pass kept reading the census from the tick's start and
             // could add up to `maxSpawns` in every chunk of the spawn set.
-            for p in players {
+            for (idx, p) in players.iter().enumerate() {
                 if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
+                    if let Some(counts) = self.player_mob_counts_dense.get_mut(idx) {
+                        counts[category.index()] += 1;
+                    }
                     if let Some(counts) = self.player_mob_counts.get_mut(&p.eid) {
                         counts[category.index()] += 1;
                     }
@@ -1979,7 +2103,8 @@ fn tick_level(
         return;
     }
 
-    let mut chunks = collect_spawning_chunks(&server.level(level_id).world.chunks, &players, knobs.mob_spawn_range);
+    let (mut chunks, mask_valid) =
+        collect_spawning_chunks_masked(&server.level(level_id).world.chunks, &players, knobs.mob_spawn_range);
     // Paper skips the shuffle in per-player mode
     // (Paper per-player mob spawns); the vanilla path shuffles every tick.
     if !per_player {
@@ -1992,6 +2117,7 @@ fn tick_level(
             server,
             level_id,
             &chunks,
+            mask_valid,
             &mut state,
             &categories,
             knobs,
@@ -2001,7 +2127,7 @@ fn tick_level(
         );
         return;
     }
-    for cp in chunks {
+    for (cp, _) in chunks {
         if !can_spawn_entities_in_chunk(server, level_id, cp) {
             continue;
         }
@@ -2144,7 +2270,8 @@ struct ParallelSpawnBatch {
 fn tick_level_parallel(
     server: &mut beichen_state::ServerState,
     level_id: LevelId,
-    chunks: &[ChunkPos],
+    chunks: &[(ChunkPos, u128)],
+    mask_valid: bool,
     state: &mut SpawnState,
     categories: &[MobCategory],
     knobs: &SpawnKnobs,
@@ -2168,8 +2295,9 @@ fn tick_level_parallel(
         pool.map_indexed(num_batches, |batch_idx| {
             let base_chunk_idx = batch_idx * 64;
             let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
+            let cached = beichen_world::state::CachedWorld4x4::new(&env.level.world);
             let mut out = ParallelSpawnBatch::default();
-                    for (local_idx, &cp) in batch.iter().enumerate() {
+                    for (local_idx, &(cp, near_mask)) in batch.iter().enumerate() {
                         if !can_spawn_entities_in_chunk(&env, level_id, cp) {
                             continue;
                         }
@@ -2181,8 +2309,9 @@ fn tick_level_parallel(
                         let mut chunk_rng = LegacyRandomSource::new(chunk_seed);
 
                         for &category in categories {
-                            let (can_spawn, max_spawns) =
-                                state_ref.chunk_cap_readonly(category, cp, knobs, players);
+                            let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_masked(
+                                category, cp, near_mask, mask_valid, knobs, players,
+                            );
                             if !can_spawn {
                                 continue;
                             }
@@ -2193,7 +2322,7 @@ fn tick_level_parallel(
                             if start.y < level_min_y + 1 {
                                 continue;
                             }
-                            if env.level.world.block_state(start).physics().is_redstone_conductor {
+                            if cached.block_state(start).physics().is_redstone_conductor {
                                 continue;
                             }
                             let y_start = start.y;
@@ -2212,8 +2341,10 @@ fn tick_level_parallel(
                                     out.candidates_tried += 1;
                                     let xx = x as f64 + 0.5;
                                     let zz = z as f64 + 0.5;
-                                    let Some(nearest) = nearest_player_distance_sqr(
+                                    let Some(nearest) = nearest_player_distance_sqr_masked(
                                         players,
+                                        near_mask,
+                                        mask_valid,
                                         xx,
                                         y_start as f64,
                                         zz,
@@ -2256,7 +2387,7 @@ fn tick_level_parallel(
                                         continue;
                                     }
                                     out.passed_validity += 1;
-                                    if env.level.world.chunk(cp).is_none() {
+                                    if cached.chunk(cp).is_none() {
                                         continue;
                                     }
                                     if !state_ref.can_spawn_readonly(data.type_id, pos, env.level) {
@@ -2342,13 +2473,14 @@ fn tick_level_parallel(
                 group_stopped = false;
                 let (ok, max_spawns) = if knobs.per_player_mob_spawns {
                     let limit = knobs.spawn_limits[cand.category.index()];
+                    let cat = cand.category.index();
                     let mut min_diff = i32::MAX;
-                    for p in players {
+                    for (idx, p) in players.iter().enumerate() {
                         if player_close_enough_for_spawning(p, cand.cp, SPAWN_CHUNK_RANGE_SQR) {
                             let count = state
-                                .player_mob_counts
-                                .get(&p.eid)
-                                .map(|c| c[cand.category.index()])
+                                .player_mob_counts_dense
+                                .get(idx)
+                                .map(|c| c[cat])
                                 .unwrap_or(0);
                             min_diff = min_diff.min(limit - count);
                         }
@@ -2520,13 +2652,14 @@ fn spawn_for_chunk(
         // used up.
         let (can_spawn, max_spawns) = if knobs.per_player_mob_spawns {
             let limit = knobs.spawn_limits[category.index()];
+            let cat = category.index();
             let mut min_diff = i32::MAX;
-            for p in players {
+            for (idx, p) in players.iter().enumerate() {
                 if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
                     let count = state
-                        .player_mob_counts
-                        .get(&p.eid)
-                        .map(|c| c[category.index()])
+                        .player_mob_counts_dense
+                        .get(idx)
+                        .map(|c| c[cat])
                         .unwrap_or(0);
                     min_diff = min_diff.min(limit - count);
                 }
@@ -3099,6 +3232,7 @@ pub fn contains_any_liquid(server: &beichen_state::ServerState, level_id: LevelI
 }
 
 fn contains_any_liquid_in_world(world: &World, box_: Aabb) -> bool {
+    let cached = beichen_world::state::CachedWorld4x4::new(world);
     let min = BlockPos::new(
         box_.min_x.floor() as i32,
         box_.min_y.floor() as i32,
@@ -3112,7 +3246,7 @@ fn contains_any_liquid_in_world(world: &World, box_: Aabb) -> bool {
     for x in min.x..=max.x {
         for y in min.y..=max.y {
             for z in min.z..=max.z {
-                if world.block_state(BlockPos::new(x, y, z)).physics().has_fluid {
+                if cached.block_state(BlockPos::new(x, y, z)).physics().has_fluid {
                     return true;
                 }
             }
@@ -3161,7 +3295,8 @@ pub fn no_collision(server: &beichen_state::ServerState, level_id: LevelId, box_
 
 /// [`no_collision`] over one level's world, for callers that hold a `LevelCtx` rather than the `Server`.
 pub fn no_collision_in_world(world: &beichen_world::World, box_: Aabb) -> bool {
-    !mc_physics::box_collides(box_, &PhysicsWorld { world }, &[], None)
+    let cached = beichen_world::state::CachedWorld4x4::new(world);
+    !mc_physics::box_collides(box_, &cached, &[], None)
 }
 
 /// `EntityType.getSpawnAABB(x, y, z)` (`EntityType`).
@@ -3181,6 +3316,43 @@ pub fn spawn_aabb(type_id: u16, x: f64, y: f64, z: f64) -> Aabb {
 /// `Entity.getBoundingBox()` for a spawned entity at `pos` (feet).
 fn entity_aabb(type_id: u16, pos: Vec3) -> Aabb {
     spawn_aabb(type_id, pos.x, pos.y, pos.z)
+}
+
+/// Fast bitmask-narrowed nearest player distance²: scans only the 1–2 players
+/// in `near_mask` (within 128 blocks of chunk center). By triangle inequality, if
+/// the closest masked player is within `96` blocks (`96² = 9216`), no unmasked
+/// player (`>= 128` blocks from chunk center, `>= 96` blocks from any group walk
+/// offset <= 32) can possibly be closer; otherwise falls back to the full scan.
+#[inline]
+fn nearest_player_distance_sqr_masked(
+    players: &[PlayerSnapshot],
+    mut near_mask: u128,
+    mask_valid: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<f64> {
+    if !mask_valid || near_mask == 0 {
+        return nearest_player_distance_sqr(players, x, y, z);
+    }
+    let mut best = f64::INFINITY;
+    while near_mask != 0 {
+        let idx = near_mask.trailing_zeros() as usize;
+        near_mask &= near_mask - 1;
+        let p = &players[idx];
+        let dx = p.pos.x - x;
+        let dy = p.pos.y - y;
+        let dz = p.pos.z - z;
+        let d = dx * dx + dy * dy + dz * dz;
+        if d < best {
+            best = d;
+        }
+    }
+    if best < 96.0 * 96.0 {
+        Some(best)
+    } else {
+        nearest_player_distance_sqr(players, x, y, z)
+    }
 }
 
 /// The nearest non-spectator player's squared distance

@@ -764,14 +764,19 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 p.received_position_this_tick = false;
             }
             if server.listens(crate::gameplay::EventKind::CombatTelemetry) {
-                let batch = server
+                let (want_batch, want_sync) = server
                     .services
                     .game
                     .as_deref()
-                    .is_some_and(|g| g.supports_tick_batch() && !g.has_unbatched_client_tick_end_handler());
-                if batch {
+                    .map_or((false, true), |g| {
+                        let b = g.supports_tick_batch();
+                        let s = !b || g.has_unbatched_client_tick_end_handler();
+                        (b, s)
+                    });
+                if want_batch {
                     server.0.effects.client_tick_ends.push(eid);
-                } else {
+                }
+                if want_sync {
                     let mut g = server.0.services.game.take();
                     if let Some(g) = g.as_mut() {
                         g.on_client_tick_end(server, eid);
@@ -1062,14 +1067,19 @@ pub(crate) fn move_player(
     // guests keep immediate synchronous `on_move_allowed` delivery.
     let mut batch_move = false;
     if server.listens(crate::gameplay::EventKind::MoveAllowed) {
-        let can_batch = server
+        let (want_batch, want_sync) = server
             .services
             .game
             .as_deref()
-            .is_some_and(|g| g.supports_tick_batch() && !g.has_unbatched_move_handler());
-        if can_batch {
+            .map_or((false, true), |g| {
+                let b = g.supports_tick_batch();
+                let s = !b || g.has_unbatched_move_handler();
+                (b, s)
+            });
+        if want_batch {
             batch_move = true;
-        } else {
+        }
+        if want_sync {
             let mut g = server.0.services.game.take();
             let allow = g
                 .as_mut()
@@ -1121,16 +1131,19 @@ pub(crate) fn move_player(
     // (`ServerGamePacketListenerImpl`, `LivingEntity`): a move inside the post-impulse
     // grace window is exempt from the moved-wrongly set-back — the impulse (mace smash, wind charge, enchantment
     // impulse) is server-side velocity the client's claim cannot predict, so a clip against a wall is accepted.
-    let (cur_pos, cur_on_ground, gamemode, is_flying, pose_id, in_impulse_grace, bypass) = {
+    let (cur_pos, cur_on_ground, gamemode, is_flying, orig_pose, pose_id, in_impulse_grace, bypass, is_bedrock, last_good) = {
         let p = server.0.players.players.get(&eid).unwrap();
         (
             p.pos,
             p.on_ground,
             p.gamemode,
             p.is_flying,
+            p.pose,
             trial_pose_for_validation.unwrap_or(p.pose),
             p.impulse_grace > 0,
             server.0.players.movement_bypass_players.contains(&p.identity.uuid),
+            p.conn.is_bedrock(),
+            p.last_good,
         )
     };
     // `noPhysics`: spectator (`Player.tick` sets `noPhysics = isSpectator()`,
@@ -1144,7 +1157,6 @@ pub(crate) fn move_player(
     // (chunk-scan cost scales with its volume — a teleport-stale anchor
     // wedges the tick). Clamp the sim delta to the same per-tick budget:
     // legit moves pass through untouched, only the wedge path is cut.
-    let last_good = server.0.players.players.get(&eid).unwrap().last_good;
     let mut delta_claim = Vec3::new(target.x - last_good.x, target.y - last_good.y, target.z - last_good.z);
     if !delta_claim.x.is_finite() || !delta_claim.y.is_finite() || !delta_claim.z.is_finite() {
         let back = server.0.players.players.get(&eid).unwrap().pos;
@@ -1163,39 +1175,48 @@ pub(crate) fn move_player(
         delta_claim.y *= k;
         delta_claim.z *= k;
     }
+    let exempt = movement::moved_wrongly_exempt(gamemode) || in_impulse_grace;
+    // Zero-delta fast path for `MovePlayerRot` / `MovePlayerStatusOnly` when
+    // stationary (`pos.is_none()`, anchor == current pos, and pose unchanged):
+    // `collide(box, ZERO)` returns `ZERO`, residual is `0.0` (`fail == false`),
+    // and `collides_with_anything_new(old_box, old_box)` is vacuously `false`.
+    let zero_delta_stationary =
+        pos.is_none() && target == last_good && target == cur_pos && pose_id == orig_pose;
     // `player.move(MoverType.PLAYER, delta)`: sneak edge backoff (players
     // only) + `collide` with the step-height attribute. Skipped for
-    // spectator/no-physics and sleeping ( short-circuits there).
+    // spectator/no-physics and sleeping (short-circuits there).
     let mut collided: Option<(Vec3, Vec3)> = None;
-    let (simulated, old_collides, anything_new) = if no_physics || sleeping {
-        (target, false, false)
+    let accepted = if no_physics || sleeping {
+        true
+    } else if zero_delta_stationary {
+        if let Some(p) = server.0.players.players.get_mut(&eid) {
+            p.stuck_speed_multiplier = Vec3::ZERO;
+        }
+        collided = Some((Vec3::ZERO, Vec3::ZERO));
+        true
     } else {
         // `Entity.move` (`Entity`): a pending
         // `stuckSpeedMultiplier` (`makeStuckInBlock`,
         // `Entity` — powder snow, cobwebs, sweet berries)
         // scales this move's delta and clears — taken here, at move entry.
-        let stuck = server
-            .players.players
+        let (stuck, sneaking, step, fall_dist, walk_powder) = server
+            .0
+            .players
+            .players
             .get_mut(&eid)
             .map(|p| {
                 let m = p.stuck_speed_multiplier;
                 p.stuck_speed_multiplier = Vec3::ZERO;
-                m
+                (
+                    m,
+                    p.input_shift,
+                    movement::step_height_for(p),
+                    p.fall_distance,
+                    crate::player::can_walk_on_powder_snow(p),
+                )
             })
-            .unwrap_or(Vec3::ZERO);
+            .unwrap_or((Vec3::ZERO, false, movement::STEP_HEIGHT, 0.0, false));
         let old_box = movement::player_box(pose_id, cur_pos);
-        let (sneaking, step, fall_dist, walk_powder) = {
-            let p = server.0.players.players.get(&eid);
-            let p_ref = p.as_ref();
-            let sneaking = p_ref.map(|p| p.input_shift).unwrap_or(false);
-            let step = p.map(movement::step_height_for).unwrap_or(movement::STEP_HEIGHT);
-            let (fall, powder) = server
-                .players.players
-                .get(&eid)
-                .map(|p| (p.fall_distance, crate::player::can_walk_on_powder_snow(p)))
-                .unwrap_or((0.0, false));
-            (sneaking, step, fall, powder)
-        };
         // `Entity.collide` (`Entity`) and the post-move checks read the entity colliders of the swept box
         // (`EntityGetter.getEntityCollisions`, `EntityGetter`). The sweep is the claimed move, reaching the
         // target too, grown by the step-up reach (`aabb.expandTowards(movement).expandTowards(0, maxUpStep, 0)`).
@@ -1204,10 +1225,14 @@ pub(crate) fn move_player(
             .expanded_towards_vec(delta_claim)
             .expanded_towards_vec(to_target)
             .expanded_towards(0.0, step as f64, 0.0);
-        let level = server.player_level(eid);
-        let mut colliders: Vec<mc_data::math::Aabb> = Vec::new();
-        crate::gameplay::mobs::player_entity_colliders(server, level, eid, sweep, &mut colliders);
-        let getter = crate::entity::store::PhysicsWorld { world: &server.level(level).world };
+        thread_local! {
+            static MOVE_COLLIDERS: std::cell::RefCell<Vec<mc_data::math::Aabb>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut colliders = MOVE_COLLIDERS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        colliders.clear();
+        crate::gameplay::mobs::player_entity_colliders(server, p_level, eid, sweep, &mut colliders);
+        let getter = beichen_world::state::CachedWorld4x4::new(&server.level(p_level).world);
         // `Player.maybeBackOffFromEdge` (Player): only when
         // sneaking, not moving upward, and above ground. Creative flyers are
         // exempt via `abilities.flying`; approximate with the gamemode.
@@ -1216,12 +1241,6 @@ pub(crate) fn move_player(
         // the `new EntityCollisionContext(entity, false, false)` branch):
         // `entityBottom` = the pre-move `entity.getY()` (feet), `descending`
         // = `isShiftKeyDown`. Scaffolding + powder snow read this.
-        let is_bedrock = server
-            .0
-            .players
-            .players
-            .get(&eid)
-            .is_some_and(|p| p.conn.is_bedrock());
         let mut ctx = mc_physics::EntityCtx::moving(cur_pos.y, sneaking);
         ctx.fall_distance = fall_dist;
         ctx.can_walk_on_powder_snow = walk_powder;
@@ -1238,11 +1257,16 @@ pub(crate) fn move_player(
         let (movement, _) = mc_physics::collide(start_box, d, step, cur_on_ground, &getter, &colliders, Some(ctx));
         collided = Some((d, movement));
         let sim = Vec3::new(cur_pos.x + movement.x, cur_pos.y + movement.y, cur_pos.z + movement.z);
-        // `level.noCollision(player, oldAABB)` (`ServerGamePacketListenerImpl`): the PRE-move box against
-        // blocks, entities and the border shape (`CollisionGetter.noCollision`, `CollisionGetter`). Vanilla
-        // accepts a moved-wrongly claim only when that box already collides, so `old_collides` is `!noCollision`.
-        let old_collides = mc_physics::box_collides(old_box, &getter, &colliders, Some(ctx))
-            || mc_physics::collide::box_hits_border(old_box, &getter);
+        // `moved wrongly` residual + fail bit (`ServerGamePacketListenerImpl`).
+        // For Bedrock clients, use BDS's `movement-correction-threshold` (`0.5` blocks -> `0.25` sq)
+        // to absorb step-height (`0.5625` vs `0.6`) and water-acceleration differences without rubber-banding.
+        let mc = movement::validate_move(target, sim);
+        let moved_wrongly = if is_bedrock {
+            mc.residual_sq > 0.25
+        } else {
+            mc.fail
+        };
+        let fail = moved_wrongly && !exempt;
         // `isEntityCollidingWithAnythingNew(level, player, oldAABB, target)`.
         // Bedrock transmits `PlayerAuthInput` in `f32`, whose ULP quantization (~1e-4 at large coords)
         // can graze a floor or adjacent wall by a fraction of a millimeter; shrink `new_box` by 1 mm
@@ -1260,29 +1284,24 @@ pub(crate) fn move_player(
             );
         }
         let any_new = mc_physics::collides_with_anything_new(old_box, new_box, &getter, &colliders, Some(ctx));
-        (sim, old_collides, any_new)
+        // Defer `level.noCollision(player, oldAABB)` lazily: `accept_move` only reads
+        // `old_collides` when `fail && !any_new` (<0.1% of moves).
+        let old_collides = if fail && !any_new {
+            mc_physics::box_collides(old_box, &getter, &colliders, Some(ctx))
+                || mc_physics::collide::box_hits_border(old_box, &getter)
+        } else {
+            false
+        };
+        colliders.clear();
+        MOVE_COLLIDERS.with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.capacity() < colliders.capacity() {
+                *slot = colliders;
+            }
+        });
+        movement::accept_move(fail, old_collides, any_new, no_physics, sleeping)
     };
-    let is_bedrock = server
-        .0
-        .players
-        .players
-        .get(&eid)
-        .is_some_and(|p| p.conn.is_bedrock());
-    // `moved wrongly` residual + fail bit (`ServerGamePacketListenerImpl`). Exemptions: creative,
-    // spectator, sleeping, a dimension change and `isInPostImpulseGraceTime()` — the grace window
-    // after a wind charge, mace smash or enchantment impulse (`LivingEntity, 1829-1831`), because the
-    // client cannot predict a server-side impulse and its claim clips where the server's delta does not.
-    // For Bedrock clients, use BDS's `movement-correction-threshold` (`0.5` blocks -> `0.25` sq)
-    // to absorb step-height (`0.5625` vs `0.6`) and water-acceleration differences without rubber-banding.
-    let mc = movement::validate_move(target, simulated);
-    let exempt = movement::moved_wrongly_exempt(gamemode) || in_impulse_grace;
-    let moved_wrongly = if is_bedrock {
-        mc.residual_sq > 0.25
-    } else {
-        mc.fail
-    };
-    let fail = moved_wrongly && !exempt;
-    if !movement::accept_move(fail, old_collides, anything_new, no_physics, sleeping) {
+    if !accepted {
         // `player.move(MoverType.PLAYER, …)` runs before the validation (`ServerGamePacketListenerImpl`), so the
         // simulated collision has already set the flags on a rejected claim: `verticalCollisionBelow` refreshes on-ground
         // when the delta has a vertical part, and `horizontalCollision` always refreshes (`Entity`). The
@@ -1333,66 +1352,66 @@ pub(crate) fn move_player(
         return;
     }
     // Accept: `absSnapTo(target)` + ground/fall/stats.
-    // `Entity.updateInWaterStateAndDoFluidPushing`: touching water resets the
-    // fall distance, and `checkFallDamage` doesn't accumulate while in water —
-    // landing in water is never a fall-damage landing.
-    let in_water = {
-        let getter = crate::entity::store::PhysicsWorld { world: &server.level(server.player_level(eid)).world };
-        let aabb = mc_data::math::Aabb::new(
-            target.x - 0.3, target.y, target.z - 0.3,
-            target.x + 0.3, target.y + 1.8, target.z + 0.3,
-        );
-        mc_physics::is_in_water(aabb, &getter)
-    };
+    // Fuse water, lava, cobweb, climbable, and flight-check inputs over a single
+    // `CachedWorld4x4` pass (instead of 4 separate AABB world scans per move).
     server.mob_ai_players_changed();
+    let delta = Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z };
+    let server_allows_flight = server.0.core.config.allow_flight;
+    let (in_water, in_liquid, in_cobweb, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
+        Some(p0) => {
+            let world = &server.level(p0.level).world;
+            let cached = beichen_world::state::CachedWorld4x4::new(world);
+            // Cobweb only clears `fall_distance`/`last_fall_distance` or skips `delta.y < 0` accumulation.
+            let need_cobweb = p0.fall_distance > 0.0 || p0.last_fall_distance > 0.0 || delta.y < 0.0;
+            let (in_water, in_lava, in_cobweb) =
+                scan_player_fluid_and_cobweb(&cached, target, need_cobweb);
+            let in_liquid = in_water || in_lava;
+            let landed_in_liquid = in_liquid && p0.delta.y < 9.999999747378752E-6;
+            let spectator = p0.gamemode == crate::player::GAMEMODE_SPECTATOR;
+            let fall_flying = crate::gameplay::glide::player_is_fall_flying(p0);
+            let spin = p0.auto_spin_attack_ticks > 0;
+            let reset = if on_ground || landed_in_liquid || spectator || fall_flying || spin {
+                true
+            } else {
+                let feet = mc_data::math::BlockPos::new(
+                    target.x.floor() as i32,
+                    target.y.floor() as i32,
+                    target.z.floor() as i32,
+                );
+                crate::gameplay::vehicle::living_on_climbable(world, feet, spectator, fall_flying)
+            };
+            let oy_dist = delta.y as f32;
+            static LEVITATION_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+            let levitation_id = *LEVITATION_ID
+                .get_or_init(|| crate::gameplay::health::effect_id("minecraft:levitation"));
+            let levitating = !p0.effects.is_empty() && p0.effects.contains_key(&levitation_id);
+            let mayfly = p0.may_fly.unwrap_or(
+                p0.gamemode == crate::player::GAMEMODE_CREATIVE
+                    || p0.gamemode == crate::player::GAMEMODE_SPECTATOR,
+            );
+            let may_be_floating = oy_dist >= -0.03125
+                && !on_ground
+                && !spectator
+                && !server_allows_flight
+                && !mayfly
+                && !levitating
+                && !fall_flying
+                && !spin;
+            (in_water, in_liquid, in_cobweb, reset, may_be_floating)
+        }
+        None => (false, false, false, false, false),
+    };
+    // Gate `no_blocks_around_player` on the exact flight-check predicate (>98% skipped!).
+    let no_blocks = if may_be_floating {
+        crate::gameplay::vehicle::no_blocks_around_player(server, eid, pose_id, target)
+    } else {
+        false
+    };
     // `ServerPlayer.resetFallDistance`'s trigger input — taken
     // inside the borrow below, fired after it ends.
     let mut fall_from_height_start: Option<Vec3> = None;
     // `ServerPlayer.trackStartFallingPosition`'s FALL_AFTER_EXPLOSION input.
     let mut explosion_fall: Option<(Vec3, Option<beichen_player::ExplosionCause>)> = None;
-    // Inputs the floating-flag block needs that borrow `&Server` (hoisted
-    // above the `&mut Player` borrow below).
-    let server_allows_flight = server.0.core.config.allow_flight;
-    let no_blocks = crate::gameplay::vehicle::no_blocks_around_player(
-        server,
-        eid,
-        pose_id,
-        target,
-    );
-    // `ServerGamePacketListenerImpl` (26.3): the accepted claim calls
-    // `tryResetCurrentImpulseContext()` when it is on the ground, has landed in a liquid
-    // (`LivingEntity.hasLandedInLiquid`, `LivingEntity`), is on a climbable,
-    // is a spectator, is gliding or is spinning. Inputs are read from the post-move box and
-    // the pre-move delta, before the `&mut Player` borrow.
-    let (in_liquid, impulse_reset) = match server.0.players.players.get(&eid) {
-        Some(p0) => {
-            let world = &server.level(p0.level).world;
-            let getter = crate::entity::store::PhysicsWorld { world };
-            let aabb = mc_data::math::Aabb::new(
-                target.x - 0.3,
-                target.y,
-                target.z - 0.3,
-                target.x + 0.3,
-                target.y + 1.8,
-                target.z + 0.3,
-            );
-            let in_liquid = mc_physics::is_in_water(aabb, &getter) || mc_physics::is_in_lava(aabb, &getter);
-            let landed_in_liquid = in_liquid && p0.delta.y < 9.999999747378752E-6;
-            let spectator = p0.gamemode == crate::player::GAMEMODE_SPECTATOR;
-            let fall_flying = crate::gameplay::glide::player_is_fall_flying(p0);
-            let feet = mc_data::math::BlockPos::new(
-                target.x.floor() as i32,
-                target.y.floor() as i32,
-                target.z.floor() as i32,
-            );
-            let on_climbable =
-                crate::gameplay::vehicle::living_on_climbable(world, feet, spectator, fall_flying);
-            let reset =
-                on_ground || landed_in_liquid || on_climbable || spectator || fall_flying || p0.auto_spin_attack_ticks > 0;
-            (in_liquid, reset)
-        }
-        None => (false, false),
-    };
     // `Entity.move` → `recordMovement(moverType, movement)` (Entity, 787-789, 26.3): a PLAYER
     // move feeds the player's stepped tracker as predicted movement (`applyPredictedMovement`). The
     // physics branch records the resolved movement when it is non-trivial (Entity); the
@@ -1403,10 +1422,12 @@ pub(crate) fn move_player(
             let d_len = d.x * d.x + d.y * d.y + d.z * d.z;
             (m_len > 1.0e-7 || d_len - m_len < 1.0e-7).then_some(m)
         }
-        None if no_physics => Some(Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z }),
+        None if no_physics => Some(delta),
         None => None,
     };
-    if let (Some(m), Some(tr)) = (recorded, server.0.players.tracker.tracked.get_mut(&eid)) {
+    if let (Some(m), Some(tr)) = (recorded, server.0.players.tracker.tracked.get_mut(&eid))
+        && (m.x != 0.0 || m.y != 0.0 || m.z != 0.0)
+    {
         tr.record_movement(m);
     }
     // A knockback folded into the delta and not yet sent: `hurt_marked` (`Entity.syncVelocity`) leaves on the tracker
@@ -1421,87 +1442,18 @@ pub(crate) fn move_player(
     // the exhaustion lands after the position write below.
     let was_on_ground = p.on_ground;
     let sprinting = p.input_sprint;
-    let jumping = was_on_ground && !on_ground && target.y - start.y > 0.0;
+    let jumping = was_on_ground && !on_ground && delta.y > 0.0;
     // `player.absSnapTo(targetX, targetY, targetZ, yRot, xRot)` — the claim
     // becomes authoritative (the sim only gates, never rewrites).
-    let delta = Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z };
     p.pos = target;
     p.y_rot = y_rot;
     p.x_rot = x_rot;
     p.on_ground = on_ground;
     p.horizontal_collision = horizontal_collision;
-    // `this.clientIsFloating = oyDist >= -0.03125 && !playerStandsOnSomething
-    // && !spectator && !allowFlight && !mayfly && !levitation && !isFallFlying
-    // && !isAutoSpinAttack && noBlocksAround(player)`
-    // (`ServerGamePacketListenerImpl`), where `oyDist` is the
-    // claimed Y delta. This is the flag the per-tick kick counts.
-    {
-        let oy_dist = (target.y - start.y) as f32;
-        let levitating = p
-            .effects
-            .contains_key(&crate::gameplay::health::effect_id("minecraft:levitation"));
-        // `this.player.getAbilities().mayfly` (`ServerGamePacketListenerImpl`): the abilities flag, which a
-        // plugin can grant outside creative (`GameType.updatePlayerAbilities` re-derives it on a mode change).
-        let mayfly = p.may_fly.unwrap_or(p.gamemode == crate::player::GAMEMODE_CREATIVE
-            || p.gamemode == crate::player::GAMEMODE_SPECTATOR);
-        let spectator = p.gamemode == crate::player::GAMEMODE_SPECTATOR;
-        let fall_flying = crate::gameplay::glide::player_is_fall_flying(p);
-        let spin = p.auto_spin_attack_ticks > 0;
-        // `playerStandsOnSomething`: the claim is on the ground (the client's
-        // own `onGround` claim is the server's only signal for it).
-        // `no_blocks_around` needs `&Server`, which the open `&mut Player`
-        // borrow forbids, so the read is hoisted above it.
-        p.client_is_floating = oy_dist >= -0.03125
-            && !on_ground
-            && !spectator
-            && !server_allows_flight
-            && !mayfly
-            && !levitating
-            && !fall_flying
-            && !spin
-            && no_blocks;
-        if !p.client_is_floating {
-            p.above_ground_tick_count = 0;
-        }
+    p.client_is_floating = may_be_floating && no_blocks;
+    if !p.client_is_floating {
+        p.above_ground_tick_count = 0;
     }
-    // `Entity.checkFallDamage` (26.1): the move's downward delta is added
-    // FIRST (also on the landing move), then landing banks the accumulated
-    // distance for `health::tick_fall`, which consumes and clears it; later
-    // on-ground packets in the same tick must not overwrite it with 0.
-    // Check whether the player's deflated hitbox overlaps a cobweb at `target`
-    // so `fall_distance` is cleared immediately during `move_player` (preventing
-    // same-tick Attack packets from landing critical hits inside cobwebs before
-    // `tick_env` runs).
-    let in_cobweb = {
-        let lvl = server.player_level(eid);
-        let hitbox = crate::gameplay::health::player_hitbox(target);
-        let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
-        let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
-        let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
-        let y1 = (hitbox.max_y - 1.0e-5).floor() as i32;
-        let z0 = (hitbox.min_z + 1.0e-5).floor() as i32;
-        let z1 = (hitbox.max_z - 1.0e-5).floor() as i32;
-        let mut hit = false;
-        'web_move: for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    if server
-                        .level(lvl)
-                        .world
-                        .block_state(mc_data::math::BlockPos::new(x, y, z))
-                        .block()
-                        .name()
-                        == "minecraft:cobweb"
-                    {
-                        hit = true;
-                        break 'web_move;
-                    }
-                }
-            }
-        }
-        hit
-    };
-    let p = server.0.players.players.get_mut(&eid).unwrap();
     if in_water || in_cobweb {
         p.fall_distance = 0.0;
         p.last_fall_distance = 0.0;
@@ -1510,7 +1462,9 @@ pub(crate) fn move_player(
         // `LivingEntity.travelInAir` (`LivingEntity`): while the player is falling (`deltaMovement.y <= 0`) under
         // `SLOW_FALLING`, `resetFallDistance()` runs every tick, so only this move's own descent is ever banked and a
         // slow-falling landing never reaches the fall damage threshold. An effect that ends mid-fall accumulates again.
-        let slow_falling = p.effects.contains_key(&crate::gameplay::health::effect_id("minecraft:slow_falling"));
+        static SLOW_FALLING_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        let slow_falling_id = *SLOW_FALLING_ID.get_or_init(|| crate::gameplay::health::effect_id("minecraft:slow_falling"));
+        let slow_falling = !p.effects.is_empty() && p.effects.contains_key(&slow_falling_id);
         let banked = if slow_falling { 0.0 } else { p.fall_distance };
         p.fall_distance = mc_rules::fall::accumulate_fall_distance(banked, delta.y, false);
     }
@@ -1622,13 +1576,16 @@ pub(crate) fn move_player(
             cause.as_ref(),
         );
     }
-    server.check_chunk_crossing(eid);
+    server.check_move_tracking(eid, start, target);
     // `Entity.move`'s side-effect tail (`Entity`): the
     // `checkFallDamage` ground-branch `gameEvent(HIT_GROUND)`
-    //  and `applyMovementEmissionAndPlaySound`'s
+    // and `applyMovementEmissionAndPlaySound`'s
     // `gameEvent(STEP)` — both skipped on the `noPhysics`
     // early branch (`collided = None`) and, for STEP, on riders
     // (`!isPassenger()`).
+    // ET4: advance `StepTracker` directly via pure `step_movement_deferred` and
+    // only construct `LevelCtx` (O(P) probe snapshot) when a vibration actually
+    // triggers AND `world.game_event_listeners` is non-empty!
     {
         let level = server.player_level(eid);
         let effect_pos = crate::gameplay::entities::block_pos_of(Vec3 {
@@ -1636,8 +1593,11 @@ pub(crate) fn move_player(
             y: target.y - 0.20000000298023224,
             z: target.z,
         });
-        let effect = server.level(level).world.block_state(effect_pos);
-        if landed_with_fall {
+        let (effect, has_listeners) = {
+            let world = &server.level(level).world;
+            (world.block_state(effect_pos), !world.game_event_listeners.is_empty())
+        };
+        if landed_with_fall && has_listeners {
             // `gameEvent(HIT_GROUND, this.position, Context.of(this,
             // onState))` (`Entity`) — `onState` is the
             // `getOnPosLegacy` state.
@@ -1649,15 +1609,15 @@ pub(crate) fn move_player(
             );
         }
         if let Some(clipped) = step_clipped {
-            let mut tracker = server.0.players.players.get(&eid).map(|p| p.step).unwrap_or_default();
-            let crouching = server.0.players.players.get(&eid).map(|p| p.input_shift).unwrap_or(false);
-            // `Entity.emitsSounds()` for a player: every player but a spectator (`Entity`).
-            let emits_sounds = server.0.players.players.get(&eid).map(|p| p.gamemode != crate::player::GAMEMODE_SPECTATOR).unwrap_or(true);
-            let sounds = beichen_world::game_event::step_movement(
-                &mut server.level_ctx(level),
+            let (mut tracker, crouching, emits_sounds) = server
+                .0
+                .players
+                .players
+                .get(&eid)
+                .map(|p| (p.step, p.input_shift, p.gamemode != crate::player::GAMEMODE_SPECTATOR))
+                .unwrap_or((Default::default(), false, true));
+            let step_out = beichen_world::game_event::step_movement_deferred(
                 &mut tracker,
-                eid,
-                target,
                 clipped,
                 effect,
                 beichen_world::game_event::StepFlags {
@@ -1674,6 +1634,39 @@ pub(crate) fn move_player(
             if let Some(p) = server.0.players.players.get_mut(&eid) {
                 p.step = tracker;
             }
+            if has_listeners && (step_out.splash || step_out.flap || step_out.step || step_out.swim) {
+                use beichen_world::LevelAccess as _;
+                let mut ctx = server.level_ctx(level);
+                if step_out.splash {
+                    ctx.game_event(
+                        beichen_world::game_event::GameEvent::SPLASH,
+                        target,
+                        beichen_world::game_event::GameEventCtx::of_source(Some(eid)),
+                    );
+                }
+                if step_out.flap {
+                    ctx.game_event(
+                        beichen_world::game_event::GameEvent::FLAP,
+                        target,
+                        beichen_world::game_event::GameEventCtx::of_source(Some(eid)),
+                    );
+                }
+                if step_out.step {
+                    ctx.game_event(
+                        beichen_world::game_event::GameEvent::STEP,
+                        target,
+                        beichen_world::game_event::GameEventCtx::of(Some(eid), Some(effect)),
+                    );
+                }
+                if step_out.swim {
+                    ctx.game_event(
+                        beichen_world::game_event::GameEvent::SWIM,
+                        target,
+                        beichen_world::game_event::GameEventCtx::of_source(Some(eid)),
+                    );
+                }
+            }
+            let sounds = step_out.sounds;
             // The sounds reach the other players only (`Player.playSound`, `Player`).
             if sounds.splash {
                 crate::gameplay::mobs::step_sounds::play_player_splash_sound(server, eid, target);
@@ -1755,7 +1748,14 @@ pub(crate) fn move_player(
     // moved player re-evaluates its own waypoint connections and, as a
     // transmitter, refreshes the others (`ServerChunkCache.move`,
     // `ServerChunkCache`).
-    crate::gameplay::waypoints::on_move(server, eid);
+    // `Entity.setPos` → `levelCallback.onMove` (`Entity`): re-evaluate waypoints
+    // only on block crossings (sub-block motion never changes block/chunk/azimuth waypoints).
+    if start.x.floor() as i32 != target.x.floor() as i32
+        || start.y.floor() as i32 != target.y.floor() as i32
+        || start.z.floor() as i32 != target.z.floor() as i32
+    {
+        crate::gameplay::waypoints::on_move(server, eid);
+    }
     if let Some(back) = crate::anticheat_bridge::check_move(server, eid, start, target, y_rot, x_rot, on_ground) {
         if is_bedrock {
             if let Some(p) = server.0.players.players.get_mut(&eid) {
@@ -1765,7 +1765,7 @@ pub(crate) fn move_player(
                 p.delta = Vec3::default();
             }
             server.0.services.anticheat.engine.push_teleport(beichen_anticheat::PlayerId(eid as u64), back);
-            server.check_chunk_crossing(eid);
+            server.check_move_tracking(eid, start, target);
         } else {
             server.send_connection_teleport(eid, back, y_rot, x_rot);
         }
@@ -1774,16 +1774,122 @@ pub(crate) fn move_player(
     }
 }
 
+/// Single-pass `CachedWorld4x4` check for `is_in_water`, `is_in_lava`, and `in_cobweb`
+/// around a player standing box at `target`, bit-exact with `mc_physics::is_in_water` +
+/// `mc_physics::is_in_lava` + `player_hitbox` cobweb overlap.
+fn scan_player_fluid_and_cobweb(
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    target: Vec3,
+    check_cobweb: bool,
+) -> (bool, bool, bool) {
+    use mc_physics::{AabbExt as _, BlockGetter as _};
+    static COBWEB_BLOCK: std::sync::OnceLock<mc_data::block::Block> = std::sync::OnceLock::new();
+    let cobweb_block = *COBWEB_BLOCK.get_or_init(|| {
+        mc_data::block::Block::from_name("minecraft:cobweb").expect("minecraft:cobweb exists")
+    });
+    let aabb = mc_data::math::Aabb::new(
+        target.x - 0.3,
+        target.y,
+        target.z - 0.3,
+        target.x + 0.3,
+        target.y + 1.8,
+        target.z + 0.3,
+    );
+    let shrunk = aabb.deflated(0.001, 0.001, 0.001);
+    let fx0 = shrunk.min_x.floor() as i32;
+    let fy0 = shrunk.min_y.floor() as i32;
+    let fz0 = shrunk.min_z.floor() as i32;
+    let fx1 = shrunk.max_x.ceil() as i32 - 1;
+    let fy1 = shrunk.max_y.ceil() as i32 - 1;
+    let fz1 = shrunk.max_z.ceil() as i32 - 1;
+
+    let (wx0, wy0, wz0, wx1, wy1, wz1) = if check_cobweb {
+        let hitbox = crate::gameplay::health::player_hitbox(target);
+        (
+            (hitbox.min_x + 1.0e-5).floor() as i32,
+            (hitbox.min_y + 1.0e-5).floor() as i32,
+            (hitbox.min_z + 1.0e-5).floor() as i32,
+            (hitbox.max_x - 1.0e-5).floor() as i32,
+            (hitbox.max_y - 1.0e-5).floor() as i32,
+            (hitbox.max_z - 1.0e-5).floor() as i32,
+        )
+    } else {
+        (fx0, fy0, fz0, fx1, fy1, fz1)
+    };
+
+    let x0 = fx0.min(wx0);
+    let y0 = fy0.min(wy0);
+    let z0 = fz0.min(wz0);
+    let x1 = fx1.max(wx1);
+    let y1 = fy1.max(wy1);
+    let z1 = fz1.max(wz1);
+
+    let mut in_water = false;
+    let mut in_lava = false;
+    let mut in_cobweb = false;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let pos = mc_data::math::BlockPos::new(x, y, z);
+                let state = cached.block_state(pos);
+                if state.is_air() {
+                    continue;
+                }
+                if check_cobweb
+                    && !in_cobweb
+                    && state.block() == cobweb_block
+                    && x >= wx0
+                    && x <= wx1
+                    && y >= wy0
+                    && y <= wy1
+                    && z >= wz0
+                    && z <= wz1
+                {
+                    in_cobweb = true;
+                }
+                if (!in_water || !in_lava)
+                    && x >= fx0
+                    && x <= fx1
+                    && y >= fy0
+                    && y <= fy1
+                    && z >= fz0
+                    && z <= fz1
+                {
+                    let phys = state.physics();
+                    if phys.has_fluid {
+                        let ft = phys.fluid_type;
+                        if (ft == 1 && !in_water) || (ft == 2 && !in_lava) {
+                            let h = cached.fluid_height_at(pos);
+                            let top = y as f64 + h;
+                            if top >= shrunk.min_y && top > aabb.min_y {
+                                if ft == 1 {
+                                    in_water = true;
+                                } else {
+                                    in_lava = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if in_water && in_lava && (!check_cobweb || in_cobweb) {
+                    return (in_water, in_lava, in_cobweb);
+                }
+            }
+        }
+    }
+    (in_water, in_lava, in_cobweb)
+}
+
 /// `Player.maybeBackOffFromEdge` (Player): while sneaking, trim
 /// the horizontal delta in 0.05 steps so the player can't walk off a ledge.
 /// `max_down_step` = `maxUpStep()` (step-height attribute). Each probe asks
 /// whether the trimmed box could fall `minHeight` — vanilla's `canFallAtLeast`
 /// (Player): `noCollision(shrunk box lowered by minHeight)`.
-fn sneak_backoff(
+fn sneak_backoff<G: mc_physics::BlockGetter>(
     delta: Vec3,
     max_down_step: f32,
     box_now: &mc_data::math::Aabb,
-    getter: &crate::entity::store::PhysicsWorld<'_>,
+    getter: &G,
     colliders: &[mc_data::math::Aabb],
     ctx: mc_physics::EntityCtx,
 ) -> Vec3 {
@@ -1842,12 +1948,12 @@ fn sneak_backoff(
 }
 
 /// `Player.canFallAtLeast` (Player).
-fn can_fall_at_least(
+fn can_fall_at_least<G: mc_physics::BlockGetter>(
     box_now: &mc_data::math::Aabb,
     dx: f64,
     dz: f64,
     min_height: f64,
-    getter: &crate::entity::store::PhysicsWorld<'_>,
+    getter: &G,
     colliders: &[mc_data::math::Aabb],
     ctx: mc_physics::EntityCtx,
 ) -> bool {

@@ -236,79 +236,63 @@ fn set_speed(state: &mut mc_ai::PathMob, speed: f32) {
 /// Reads the goal-written direction/speed fields and drives the shared body:
 /// yaw rotation, `setSpeed`/`zza`, and the jump-delay countdown that fires
 /// `getJumpControl().jump()` plus the jump sound.
-pub fn move_control_step(server: &mut beichen_state::ServerState, eid: i32) {
-    // The control writes the shared body and reports the optional jump sound
-    // so the borrow ends before the sound broadcast.
-    let mut jump_sound_play: Option<(&'static str, Vec3, f32, f32, SoundSource)> = None;
-    {
-        let Some(e) = server.entity_of_mut(eid) else { return };
-        let EntData::Mob(mob) = &mut e.data else { return };
-        // `AbstractCubeMob`'s move-control rolls are `this.random`
-        // (`AbstractCubeMob`) — the cube's own `Entity.random`
-        // stream (split borrow: `e.random` beside `e.data`).
-        let rng = &mut e.random;
-        let Some(kind) = CubeKind::of(mob.type_name()) else { return };
-        if kind == CubeKind::SulfurCube && has_body_item(mob) {
-            // `SulfurCubeMobMoveControl.tick` (`SulfurCube`).
-            return;
-        }
-        let size = mob.ai.state.slime_size;
-
-        // `this.mob.setYRot(this.rotlerp(this.mob.getYRot(), this.yRot, 90.0F));
-        //  this.mob.yHeadRot = this.mob.getYRot();
-        //  this.mob.yBodyRot = this.mob.getYRot();`
-        let y = MoveControl::rotlerp(e.y_rot, mob.ai.state.slime_dir_rot, 90.0);
-        e.y_rot = y;
-        mob.ai.state.y_rot = y;
-        mob.ai.state.y_head_rot = y;
-        mob.ai.state.y_body_rot = y;
-
-        if !mob.ai.state.slime_move_to {
-            // `this.mob.setZza(0.0F)`.
-            mob.ai.state.zza = 0.0;
-            return;
-        }
-        // `this.operation = MoveControl.Operation.WAIT`.
-        mob.ai.state.slime_move_to = false;
-        let wanted =
-            (mob.ai.state.slime_speed_modifier * mob.ai.state.movement_speed) as f32;
-        if e.on_ground {
-            set_speed(&mut mob.ai.state, wanted);
-            // `if (this.jumpDelay-- <= 0)` — the test reads the pre-decrement
-            // value, and the counter always ticks down.
-            let ready = mob.ai.state.slime_jump_delay <= 0;
-            mob.ai.state.slime_jump_delay -= 1;
-            if ready {
-                let mut delay = kind.jump_delay(rng);
-                if mob.ai.state.slime_aggressive {
-                    delay /= 3;
-                }
-                mob.ai.state.slime_jump_delay = delay;
-                // `this.slime.getJumpControl().jump()` → `jumping`, resolved
-                // by the `aiStep` jump block in `travel`
-                // (`AbstractCubeMob.jumpFromGround`'s `getJumpPower()` is the
-                // same).
-                mob.ai.state.jumping = true;
-                // `if (this.slime.doPlayJumpSound())` — `getSize() > 0` always.
-                let pitch = CubeKind::sound_pitch(size, rng);
-                jump_sound_play = Some((
-                    kind.jump_sound(size),
-                    Vec3::new(e.pos.x, e.pos.y - mob.dims().1 as f64 / 2.0, e.pos.z),
-                    CubeKind::sound_volume(size),
-                    pitch,
-                    kind.sound_source(),
-                ));
-            } else {
-                // `this.slime.xxa = 0.0F; this.slime.zza = 0.0F;
-                //  this.mob.setSpeed(0.0F);`
-                mob.ai.state.xxa = 0.0;
-                mob.ai.state.zza = 0.0;
-                mob.ai.state.speed = 0.0;
-            }
-        } else {
-            set_speed(&mut mob.ai.state, wanted);
-        }
+/// Pure per-entity core of [`move_control_step`] shared by serial and parallel travel.
+pub(crate) fn move_control_step_entity(
+    e: &mut beichen_player::entity::store::NonPlayerEntity,
+) -> Option<(&'static str, Vec3, f32, f32, SoundSource)> {
+    let EntData::Mob(mob) = &mut e.data else { return None };
+    let rng = &mut e.random;
+    let kind = CubeKind::of(mob.type_name())?;
+    if kind == CubeKind::SulfurCube && has_body_item(mob) {
+        return None;
     }
+    let size = mob.ai.state.slime_size;
+
+    let y = MoveControl::rotlerp(e.y_rot, mob.ai.state.slime_dir_rot, 90.0);
+    e.y_rot = y;
+    mob.ai.state.y_rot = y;
+    mob.ai.state.y_head_rot = y;
+    mob.ai.state.y_body_rot = y;
+
+    if !mob.ai.state.slime_move_to {
+        mob.ai.state.zza = 0.0;
+        return None;
+    }
+    mob.ai.state.slime_move_to = false;
+    let wanted = (mob.ai.state.slime_speed_modifier * mob.ai.state.movement_speed) as f32;
+    if e.on_ground {
+        set_speed(&mut mob.ai.state, wanted);
+        let ready = mob.ai.state.slime_jump_delay <= 0;
+        mob.ai.state.slime_jump_delay -= 1;
+        if ready {
+            let mut delay = kind.jump_delay(rng);
+            if mob.ai.state.slime_aggressive {
+                delay /= 3;
+            }
+            mob.ai.state.slime_jump_delay = delay;
+            mob.ai.state.jumping = true;
+            let pitch = CubeKind::sound_pitch(size, rng);
+            return Some((
+                kind.jump_sound(size),
+                Vec3::new(e.pos.x, e.pos.y - mob.dims().1 as f64 / 2.0, e.pos.z),
+                CubeKind::sound_volume(size),
+                pitch,
+                kind.sound_source(),
+            ));
+        }
+        mob.ai.state.xxa = 0.0;
+        mob.ai.state.zza = 0.0;
+        mob.ai.state.speed = 0.0;
+    } else {
+        set_speed(&mut mob.ai.state, wanted);
+    }
+    None
+}
+
+pub fn move_control_step(server: &mut beichen_state::ServerState, eid: i32) {
+    let jump_sound_play = server
+        .entity_of_mut(eid)
+        .and_then(move_control_step_entity);
     if let Some((name, pos, volume, pitch, source)) = jump_sound_play {
         broadcast_sound(server, server.entity_level(eid), name, pos, source, volume, pitch);
     }

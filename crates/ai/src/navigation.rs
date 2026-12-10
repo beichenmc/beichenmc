@@ -8,7 +8,7 @@ use mc_data::math::{BlockPos, Vec3};
 use crate::control::Controls;
 use crate::mth;
 use crate::pathfinder::{
-    FlyNodeEvaluator, Path, PathFinder, PathType, SwimNodeEvaluator,
+    AmphibiousNodeEvaluator, FlyNodeEvaluator, Path, PathFinder, PathType, SwimNodeEvaluator,
     WalkNodeEvaluator,
 };
 use crate::world::{EntityRef, MobWorld, PathMob};
@@ -16,6 +16,8 @@ use crate::world::{EntityRef, MobWorld, PathMob};
 struct PathScratch {
     walk: WalkNodeEvaluator,
     fly: FlyNodeEvaluator,
+    amphibious: AmphibiousNodeEvaluator,
+    swim: SwimNodeEvaluator,
     finder: PathFinder,
 }
 
@@ -24,13 +26,25 @@ impl PathScratch {
         Self {
             walk: WalkNodeEvaluator::new(),
             fly: FlyNodeEvaluator::new(),
+            amphibious: AmphibiousNodeEvaluator::new(false),
+            swim: SwimNodeEvaluator::new(false),
             finder: PathFinder::new(1),
         }
     }
 }
 
 thread_local! {
-    static PATH_SCRATCH: RefCell<PathScratch> = RefCell::new(PathScratch::new());
+    static PATH_SCRATCH: RefCell<Option<Box<PathScratch>>> = const { RefCell::new(None) };
+}
+
+fn with_path_scratch<R>(f: impl FnOnce(&mut PathScratch) -> R) -> R {
+    PATH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => {
+            let s = slot.get_or_insert_with(|| Box::new(PathScratch::new()));
+            f(s)
+        }
+        Err(_) => f(&mut PathScratch::new()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -46,7 +60,7 @@ fn run_walk_path(
     reach_range: i32,
     max_visited_nodes_multiplier: f32,
 ) -> Option<Path> {
-    let exec = |s: &mut PathScratch| {
+    with_path_scratch(|s| {
         s.walk.base.can_float = can_float;
         s.walk.base.can_open_doors = can_open_doors;
         s.walk.base.can_walk_over_fences = can_walk_over_fences;
@@ -60,10 +74,6 @@ fn run_walk_path(
             reach_range,
             max_visited_nodes_multiplier,
         )
-    };
-    PATH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut guard) => exec(&mut guard),
-        Err(_) => exec(&mut PathScratch::new()),
     })
 }
 
@@ -78,7 +88,7 @@ fn run_fly_path(
     reach_range: i32,
     max_visited_nodes_multiplier: f32,
 ) -> Option<Path> {
-    let exec = |s: &mut PathScratch| {
+    with_path_scratch(|s| {
         s.fly.walk.base.can_float = can_float;
         s.finder.set_max_visited_nodes(max_visited_nodes);
         s.finder.find_path(
@@ -90,10 +100,58 @@ fn run_fly_path(
             reach_range,
             max_visited_nodes_multiplier,
         )
-    };
-    PATH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut guard) => exec(&mut guard),
-        Err(_) => exec(&mut PathScratch::new()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_amphibious_path(
+    prefers_shallow_swimming: bool,
+    max_visited_nodes: i32,
+    world: &dyn MobWorld,
+    mob: &PathMob,
+    targets: &[BlockPos],
+    max_len: f32,
+    reach_range: i32,
+    max_visited_nodes_multiplier: f32,
+) -> Option<Path> {
+    with_path_scratch(|s| {
+        s.amphibious.set_prefers_shallow_swimming(prefers_shallow_swimming);
+        s.finder.set_max_visited_nodes(max_visited_nodes);
+        s.finder.find_path(
+            &mut s.amphibious,
+            world,
+            mob,
+            targets,
+            max_len,
+            reach_range,
+            max_visited_nodes_multiplier,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_swim_path(
+    allow_breaching: bool,
+    max_visited_nodes: i32,
+    world: &dyn MobWorld,
+    mob: &PathMob,
+    dest: BlockPos,
+    max_len: f32,
+    reach_range: i32,
+    max_visited_nodes_multiplier: f32,
+) -> Option<Path> {
+    with_path_scratch(|s| {
+        s.swim.set_allow_breaching(allow_breaching);
+        s.finder.set_max_visited_nodes(max_visited_nodes);
+        s.finder.find_path(
+            &mut s.swim,
+            world,
+            mob,
+            &[dest],
+            max_len,
+            reach_range,
+            max_visited_nodes_multiplier,
+        )
     })
 }
 

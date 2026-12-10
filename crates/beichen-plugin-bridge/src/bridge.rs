@@ -56,6 +56,11 @@ pub struct PluginGame {
     /// the next [`GameMode::on_tick`], which lights the frame only if the guest
     /// allows.
     pending_portal_create: Vec<(LevelId, BlockPos, String)>,
+    /// ET6: reusable `on_tick_batch` scratch buffers + cached `eid -> (uuid, hyphenated_str)`
+    /// avoiding per-move UUID formatting and Vec reallocations.
+    batch_moves_scratch: Vec<beichen_plugin_host::MoveBatchItem>,
+    batch_tick_ends_scratch: Vec<String>,
+    pid_cache: rustc_hash::FxHashMap<i32, (uuid::Uuid, String)>,
 }
 
 /// Wire `(ContainerInput, button)` → the Bukkit `ClickType` the plugin
@@ -370,9 +375,9 @@ mod advancement_owner_tests {
 }
 
 /// The dimension id (`namespace:path`) of a level, as `world-id` names it.
+#[inline]
 fn world_of(server: &dyn HostOps, level: LevelId) -> String {
-    let d = &server.level(level).dimension;
-    format!("{}:{}", d.namespace, d.path)
+    server.level(level).dimension_name.clone()
 }
 
 /// The `game-mode` of a vanilla `GameType` ordinal.
@@ -603,16 +608,146 @@ fn apply_offer(dst: &mut Option<MerchantOffer>, guest: &Option<Vec<u8>>) {
     }
 }
 
+thread_local! {
+    /// Reusable wire-encoding scratch buffer for zero-alloc post-dispatch mutation checks.
+    static CMP_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn stack_matches_bytes(stack: &ItemStack, bytes: &[u8]) -> bool {
+    if stack.count <= 0 {
+        return bytes.is_empty();
+    }
+    CMP_SCRATCH.with_borrow_mut(|buf| {
+        buf.clear();
+        stack.encode(buf);
+        buf.as_slice() == bytes
+    })
+}
+
+#[inline]
+fn opt_stack_matches_bytes(stack: &Option<ItemStack>, bytes: &Option<Vec<u8>>) -> bool {
+    match (stack, bytes) {
+        (None, None) => true,
+        (Some(s), Some(b)) if s.count > 0 => stack_matches_bytes(s, b),
+        _ => false,
+    }
+}
+
+#[inline]
+fn stacks_match_bytes(stacks: &[ItemStack], bytes: &[Vec<u8>]) -> bool {
+    stacks.len() == bytes.len()
+        && stacks
+            .iter()
+            .zip(bytes.iter())
+            .all(|(s, b)| stack_matches_bytes(s, b))
+}
+
+#[inline]
+fn enchants_match(offers: &[EnchantOffer], guest: &[(String, i32)]) -> bool {
+    offers.len() == guest.len()
+        && offers
+            .iter()
+            .zip(guest.iter())
+            .all(|(o, (name, level))| o.name == *name && o.level == *level)
+}
+
+#[inline]
+fn blocks_match(blocks: &[BlockPos], guest: &[wit::types::BlockPos]) -> bool {
+    blocks.len() == guest.len()
+        && blocks
+            .iter()
+            .zip(guest.iter())
+            .all(|(a, b)| a.x == b.x && a.y == b.y && a.z == b.z)
+}
+
+#[inline]
+fn offer_matches_bytes(offer: &Option<MerchantOffer>, guest: &Option<Vec<u8>>) -> bool {
+    match (offer, guest) {
+        (None, None) => true,
+        (Some(o), Some(b)) => CMP_SCRATCH.with_borrow_mut(|buf| {
+            buf.clear();
+            o.encode(buf);
+            buf.as_slice() == b.as_slice()
+        }),
+        _ => false,
+    }
+}
+
+#[inline]
+fn opt_effect_matches(
+    effect: Option<&MobEffectInstance>,
+    guest: &Option<wit::types::EffectSpec>,
+) -> bool {
+    match (effect, guest) {
+        (None, None) => true,
+        (Some(inst), Some(spec)) => {
+            let expected_name = MobEffect::from_id(inst.effect)
+                .map(|d| d.name.strip_prefix("minecraft:").unwrap_or(d.name))
+                .unwrap_or("");
+            spec.effect == expected_name
+                && spec.duration_ticks == inst.duration
+                && spec.amplifier == inst.amplifier
+                && spec.ambient == inst.ambient
+                && spec.show_particles == inst.visible
+                && spec.show_icon == inst.show_icon
+        }
+        _ => false,
+    }
+}
+
 impl PluginGame {
     pub fn new(inner: Option<Box<dyn GameHooks>>, mut plugins: Plugins) -> Self {
         // The compiled mode's mask is fixed for the game's life; the guests' kinds are added on top (`Plugins::listen_mask`).
-        plugins.listen_base = inner.as_ref().map_or(EventMask::EMPTY, |g| g.listens());
+        plugins.set_listen_base(inner.as_ref().map_or(EventMask::EMPTY, |g| g.listens()));
         Self {
             inner,
             plugins,
             xp_suppressed_by_guest: false,
             pending_leaves_decay: Vec::new(),
             pending_portal_create: Vec::new(),
+            batch_moves_scratch: Vec::new(),
+            batch_tick_ends_scratch: Vec::new(),
+            pid_cache: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// Cached hyphenated UUID string lookup for `eid` (`ET6`), eliminating repeated
+    /// `Uuid::to_string()` formatting across all event dispatches.
+    #[inline]
+    fn pid_cached_ref(&mut self, server: &dyn HostOps, eid: i32) -> &str {
+        let Some(p) = server.players().players.get(&eid) else {
+            return "";
+        };
+        let uuid = p.identity.uuid;
+        let hit = self
+            .pid_cache
+            .get(&eid)
+            .is_some_and(|(cached_u, _)| *cached_u == uuid);
+        if !hit {
+            let mut buf = [0u8; 36];
+            let s = uuid.hyphenated().encode_lower(&mut buf).to_owned();
+            if self.pid_cache.len() > server.players().players.len().saturating_mul(2).saturating_add(16) {
+                self.pid_cache.clear();
+            }
+            self.pid_cache.insert(eid, (uuid, s));
+        }
+        self.pid_cache.get(&eid).map_or("", |(_, s)| s.as_str())
+    }
+
+    #[inline]
+    fn pid_cached(&mut self, server: &dyn HostOps, eid: i32) -> String {
+        self.pid_cached_ref(server, eid).to_owned()
+    }
+
+    /// Resolve an eid to an `entity-ref` (cached player uuid or plain entity id).
+    #[inline]
+    fn eref_cached(&mut self, server: &dyn HostOps, eid: i32) -> ev::EntityRef {
+        if server.players().players.contains_key(&eid) {
+            ev::EntityRef::Player(self.pid_cached(server, eid))
+        } else {
+            ev::EntityRef::Entity(eid)
         }
     }
 
@@ -641,7 +776,7 @@ impl PluginGame {
             loot_table: info.table.to_string(),
             killer: killer
                 .filter(|k| unsafe { sp.unwrap().as_ref() }.players().players.contains_key(k))
-                .map(|k| Self::pid(unsafe { sp.unwrap().as_ref() }, k)),
+                .map(|k| self.pid_cached(unsafe { sp.unwrap().as_ref() }, k)),
             tool: info.tool.map(super::ctx::stack_to_bytes),
             killed_by_lightning: info.killed_by_lightning,
             // R84: `Ageable.isBaby()` of the killed entity, read at the death;
@@ -689,32 +824,6 @@ impl PluginGame {
             _ => true,
         }
     }
-
-    /// Format a UUID as a lowercase hyphenated string without `std::fmt` overhead.
-    #[inline]
-    fn uuid_string(u: uuid::Uuid) -> String {
-        let mut buf = [0u8; 36];
-        u.as_hyphenated().encode_lower(&mut buf).to_owned()
-    }
-
-    /// The player's `player-id` (uuid) for an event record.
-    #[inline]
-    fn pid(server: &dyn HostOps, eid: i32) -> String {
-        server
-            .players().players
-            .get(&eid)
-            .map(|p| Self::uuid_string(p.identity.uuid))
-            .unwrap_or_default()
-    }
-
-    /// Resolve an eid to an `entity-ref` (player uuid or plain entity id).
-    #[inline]
-    fn eref(server: &dyn HostOps, eid: i32) -> ev::EntityRef {
-        match server.players().players.get(&eid) {
-            Some(p) => ev::EntityRef::Player(Self::uuid_string(p.identity.uuid)),
-            None => ev::EntityRef::Entity(eid),
-        }
-    }
 }
 
 /// `GameMode` for the plugin bridge. Hooks not in the A2 event table are
@@ -743,7 +852,7 @@ impl GameHooks for PluginGame {
         self.plugins.replay_join(server, player);
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerJoin(ev::PlayerJoinEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
         });
         self.plugins.dispatch(sp, event, |_| {
             let server = unsafe { sp.unwrap().as_mut() };
@@ -755,18 +864,23 @@ impl GameHooks for PluginGame {
 
     fn on_quit(&mut self, host: &mut dyn HostOps, player: i32) {
         let server = host;
-        if let Some(uuid) = server.players().players.get(&player).map(|p| p.identity.uuid) {
+        let uuid = server.players().players.get(&player).map(|p| p.identity.uuid);
+        if let Some(uuid) = uuid {
             self.plugins.forget_personal_sidebar(uuid);
         }
         if !self.plugins.has_enabled_handler(WitKind::PlayerQuit) {
             if let Some(g) = self.inner.as_mut() {
                 g.on_quit(server, player);
             }
+            self.pid_cache.remove(&player);
+            if let Some(uuid) = uuid {
+                self.plugins.on_player_quit(uuid);
+            }
             return;
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerQuit(ev::PlayerQuitEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
         });
         self.plugins.dispatch(sp, event, |_| {
             let server = unsafe { sp.unwrap().as_mut() };
@@ -774,6 +888,10 @@ impl GameHooks for PluginGame {
                 g.on_quit(server, player);
             }
         });
+        self.pid_cache.remove(&player);
+        if let Some(uuid) = uuid {
+            self.plugins.on_player_quit(uuid);
+        }
     }
 
     fn on_chat(&mut self, host: &mut dyn HostOps, player: i32, message: &mut String) -> bool {
@@ -787,7 +905,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::AsyncChat(ev::AsyncChatEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             message: message.clone(),
             cancelled: false,
         });
@@ -832,7 +950,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerCommandPreprocess(ev::PlayerCommandPreprocessEvent {
-            player: player.map(|p| Self::pid(unsafe { sp.unwrap().as_ref() }, p)),
+            player: player.map(|p| self.pid_cached(unsafe { sp.unwrap().as_ref() }, p)),
             name: name.clone(),
             args: args.clone(),
             cancelled: false,
@@ -870,9 +988,9 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::EntityDamage(ev::EntityDamageEvent {
-            victim: ev::EntityRef::Player(Self::pid(unsafe { sp.unwrap().as_ref() }, info.victim)),
+            victim: ev::EntityRef::Player(self.pid_cached(unsafe { sp.unwrap().as_ref() }, info.victim)),
             entity_type: "minecraft:player".to_string(),
-            damager: info.attacker.map(|a| Self::eref(unsafe { sp.unwrap().as_ref() }, a)),
+            damager: info.attacker.map(|a| self.eref_cached(unsafe { sp.unwrap().as_ref() }, a)),
             // R80: `source.getDirectEntity()` on the player-victim path too —
             // the projectile that landed (`DamageInfo.direct_eid`), none for
             // melee/fall/fire.
@@ -930,9 +1048,9 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::EntityDamage(ev::EntityDamageEvent {
-            victim: Self::eref(unsafe { sp.unwrap().as_ref() }, eid),
+            victim: self.eref_cached(unsafe { sp.unwrap().as_ref() }, eid),
             entity_type: entity_type.to_string(),
-            damager: damager.map(|d| Self::eref(unsafe { sp.unwrap().as_ref() }, d)),
+            damager: damager.map(|d| self.eref_cached(unsafe { sp.unwrap().as_ref() }, d)),
             direct,
             cause: damage_type.to_string(),
             amount: *amount,
@@ -1058,7 +1176,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::BlockBreak(ev::BlockBreakEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             pos: wit::types::BlockPos {
                 x: pos.x,
                 y: pos.y,
@@ -1100,7 +1218,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::BlockPlace(ev::BlockPlaceEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             pos: wit::types::BlockPos {
                 x: pos.x,
                 y: pos.y,
@@ -1152,7 +1270,7 @@ impl GameHooks for PluginGame {
         // the reported item and the hand.
         let hand = if hand == 1 { 1u8 } else { 0u8 };
         let event = Event::PlayerInteract(ev::PlayerInteractEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             action: ev::InteractAction::RightClickBlock,
             pos: Some(wit::types::BlockPos {
                 x: pos.x,
@@ -1192,7 +1310,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerInteract(ev::PlayerInteractEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             action: ev::InteractAction::LeftClickBlock,
             pos: Some(wit::types::BlockPos { x: pos.x, y: pos.y, z: pos.z }),
             face: Some(block_face(face)),
@@ -1241,7 +1359,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerInteract(ev::PlayerInteractEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             action: ev::InteractAction::RightClickAir,
             pos: None,
             face: None,
@@ -1281,7 +1399,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerAnimation(ev::PlayerAnimationEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             item: stack_to_bytes(stack),
         });
         self.plugins.dispatch(sp, event, |_| {
@@ -1303,7 +1421,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerItemConsume(ev::PlayerItemConsumeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             item_name: item_name.to_string(),
             item: Vec::new(),
             cancelled: false,
@@ -1340,7 +1458,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerItemConsume(ev::PlayerItemConsumeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             item_name: stack.item.name().to_string(),
             item: stack_to_bytes(stack),
             cancelled: false,
@@ -1372,7 +1490,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerTeleport(ev::PlayerTeleportEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             to: wit::types::Vec3 {
                 x: to.x,
                 y: to.y,
@@ -1406,7 +1524,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::TeleportDenied(ev::TeleportDeniedEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
         });
         self.plugins.dispatch(sp, event, |_| {
             let server = unsafe { sp.unwrap().as_mut() };
@@ -1418,7 +1536,13 @@ impl GameHooks for PluginGame {
 
     fn on_move_allowed(&mut self, host: &mut dyn HostOps, player: i32, to: Vec3) -> bool {
         let server = host;
-        if !self.plugins.has_enabled_handler(WitKind::PlayerMove) {
+        let hybrid = self.plugins.supports_tick_batch();
+        let has_sync = if hybrid {
+            self.plugins.has_unbatched_handler(WitKind::PlayerMove)
+        } else {
+            self.plugins.has_enabled_handler(WitKind::PlayerMove)
+        };
+        if !has_sync {
             return self
                 .inner
                 .as_mut()
@@ -1427,7 +1551,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerMove(ev::PlayerMoveEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             to: wit::types::Vec3 {
                 x: to.x,
                 y: to.y,
@@ -1435,7 +1559,7 @@ impl GameHooks for PluginGame {
             },
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
+        let inner_cb = |e: &mut Event| {
             if let Event::PlayerMove(ev) = e {
                 let server = unsafe { sp.unwrap().as_mut() };
                 if let Some(g) = self.inner.as_mut() {
@@ -1444,7 +1568,12 @@ impl GameHooks for PluginGame {
                     }
                 }
             }
-        });
+        };
+        let event = if hybrid {
+            self.plugins.dispatch_unbatched_only(sp, event, inner_cb)
+        } else {
+            self.plugins.dispatch(sp, event, inner_cb)
+        };
         if let Event::PlayerMove(ev) = event {
             return !ev.cancelled;
         }
@@ -1462,7 +1591,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerPortal(ev::PlayerPortalEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             portal: portal_kind_wit(portal),
             cancelled: false,
         });
@@ -1556,7 +1685,7 @@ impl GameHooks for PluginGame {
         }
         let event = match action {
             A::Leash { player, entity, holder, hand } => Event::PlayerLeashEntity(ev::PlayerLeashEntityEvent {
-                player: Self::pid(server, player), entity, holder, hand: hand_of(hand), cancelled: false,
+                player: self.pid_cached(server, player), entity, holder, hand: hand_of(hand), cancelled: false,
             }),
             A::Mount { entity, vehicle } => Event::EntityMount(ev::EntityMountEvent { entity, vehicle, cancelled: false }),
             A::Pickup { entity, item, stack } => Event::EntityPickupItem(ev::EntityPickupItemEvent {
@@ -1636,23 +1765,21 @@ impl GameHooks for PluginGame {
             return;
         }
         let event = Event::ContainerOpen(ev::ContainerOpenEvent {
-            opener: Self::pid(server, opener),
+            opener: self.pid_cached(server, opener),
             dimension: world_of(server, level),
             pos: block_pos_wit(pos),
             container: container.to_string(),
-            viewers: viewers.iter().map(|&eid| Self::pid(server, eid)).collect(),
+            viewers: viewers.iter().map(|&eid| self.pid_cached(server, eid)).collect(),
             silent: false,
         });
         let sp: HostPtr = host_ptr(server);
-        if let Event::ContainerOpen(answer) = self.plugins.dispatch(sp, event, |_| {}) {
+        if let Event::ContainerOpen(answer) = self.plugins.dispatch_no_inner(sp, event) {
             // The guests name players by id: keep the candidates they left in the list.
             let server = unsafe { sp.unwrap().as_ref() };
-            let kept: Vec<i32> = viewers
-                .iter()
-                .copied()
-                .filter(|&eid| answer.viewers.contains(&Self::pid(server, eid)))
-                .collect();
-            *viewers = kept;
+            viewers.retain(|&eid| {
+                let pid = self.pid_cached_ref(server, eid);
+                answer.viewers.iter().any(|v| v == pid)
+            });
             *silent = answer.silent;
         }
     }
@@ -1668,7 +1795,7 @@ impl GameHooks for PluginGame {
             return;
         }
         let event = Event::InventoryChanged(ev::InventoryChangedEvent {
-            player: Self::pid(server, player),
+            player: self.pid_cached(server, player),
             changes: changes
                 .iter()
                 .map(|(slot, before, after)| ev::InventorySlotChange {
@@ -1693,7 +1820,7 @@ impl GameHooks for PluginGame {
             return;
         }
         let event = Event::EnderChestChanged(ev::EnderChestChangedEvent {
-            player: Self::pid(server, player),
+            player: self.pid_cached(server, player),
             changes: changes
                 .iter()
                 .map(|(slot, before, after)| ev::InventorySlotChange {
@@ -1714,7 +1841,7 @@ impl GameHooks for PluginGame {
         }
         let Some((menu, owner)) = open_plugin_gui(server, player) else { return };
         let items = free_gui_items(menu);
-        let pid = Self::pid(server, player);
+        let pid = self.pid_cached(server, player);
         let sp: HostPtr = host_ptr(server);
         let event = Event::GuiClickApplied(ev::GuiClickAppliedEvent {
             player: pid,
@@ -1853,7 +1980,7 @@ impl GameHooks for PluginGame {
             None => (ev::MenuKind::Player, Vec::new()),
         };
         let event = Event::InventoryClick(ev::InventoryClickEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             slot,
             player_inventory,
             click_type,
@@ -1865,37 +1992,49 @@ impl GameHooks for PluginGame {
             menu,
             grid,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::InventoryClick(ev) = e {
-                // `event.setCurrentItem` / `setCursor` from a LOW-band
-                // handler land in the live hand-off BEFORE the compiled mode
-                // reads the stacks (Bukkit mutates one shared `ItemStack`).
-                *current = ev.current.as_deref().and_then(stack_from_bytes);
-                *cursor = ev.cursor.as_deref().and_then(stack_from_bytes);
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_inventory_click_ctx(
-                        server,
-                        player,
-                        slot,
-                        player_inventory,
-                        input,
-                        button,
-                        current,
-                        cursor,
-                    ) {
-                        ev.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::InventoryClick(ev) = e {
+                    // `event.setCurrentItem` / `setCursor` from a LOW-band
+                    // handler land in the live hand-off BEFORE the compiled mode
+                    // reads the stacks (Bukkit mutates one shared `ItemStack`).
+                    if !opt_stack_matches_bytes(current, &ev.current) {
+                        *current = ev.current.as_deref().and_then(stack_from_bytes);
                     }
+                    if !opt_stack_matches_bytes(cursor, &ev.cursor) {
+                        *cursor = ev.cursor.as_deref().and_then(stack_from_bytes);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_inventory_click_ctx(
+                            server,
+                            player,
+                            slot,
+                            player_inventory,
+                            input,
+                            button,
+                            current,
+                            cursor,
+                        ) {
+                            ev.cancelled = true;
+                        }
+                    }
+                    ev.current = current.as_ref().map(stack_to_bytes);
+                    ev.cursor = cursor.as_ref().map(stack_to_bytes);
                 }
-                ev.current = current.as_ref().map(stack_to_bytes);
-                ev.cursor = cursor.as_ref().map(stack_to_bytes);
-            }
-        });
+            })
+        };
         if let Event::InventoryClick(ev) = event {
             // R85: adopt the guest's rewrite of the clicked slot and cursor
             // (the hosts's merge_mutable copies `current`/`cursor`).
-            *current = ev.current.as_deref().and_then(stack_from_bytes);
-            *cursor = ev.cursor.as_deref().and_then(stack_from_bytes);
+            if !opt_stack_matches_bytes(current, &ev.current) {
+                *current = ev.current.as_deref().and_then(stack_from_bytes);
+            }
+            if !opt_stack_matches_bytes(cursor, &ev.cursor) {
+                *cursor = ev.cursor.as_deref().and_then(stack_from_bytes);
+            }
             return !ev.cancelled;
         }
         true
@@ -1927,7 +2066,7 @@ impl GameHooks for PluginGame {
         };
         let sp: HostPtr = host_ptr(server);
         let event = Event::GuiClick(ev::GuiClickEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             slot,
             input,
             button,
@@ -1971,7 +2110,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerRespawn(ev::PlayerRespawnEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             respawn: ev::RespawnChoice::Default,
         });
         let event = self.plugins.dispatch(sp, event, |e| {
@@ -2012,7 +2151,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::DuelRespawn(ev::DuelRespawnEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
         });
         self.plugins.dispatch(sp, event, |_| {
             let server = unsafe { sp.unwrap().as_mut() };
@@ -2032,7 +2171,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::HealthScore(ev::HealthScoreEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             score,
         });
         self.plugins.dispatch(sp, event, |_| {
@@ -2160,7 +2299,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::GameModeChange(ev::GameModeChangeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             mode: game_mode_wit(mode),
         });
         self.plugins.dispatch(sp, event, |_| {
@@ -2250,7 +2389,7 @@ impl GameHooks for PluginGame {
                 })
                 .unwrap_or_default();
             let event = Event::DialogResponse(ev::DialogResponseEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
                 action_id: id.to_string(),
                 // The wire action carries no button index; the plugin routes
                 // on the action id alone.
@@ -2270,7 +2409,7 @@ impl GameHooks for PluginGame {
             let sp: HostPtr = host_ptr(server);
             if let Some(status) = resource_pack_status(action) {
                 let event = Event::ResourcePackStatus(ev::ResourcePackStatusEvent {
-                    player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                    player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
                     id: id.to_string(),
                     status,
                 });
@@ -2287,7 +2426,7 @@ impl GameHooks for PluginGame {
         if self.plugins.channel_listened(channel) && self.plugins.has_enabled_handler(WitKind::PluginMessage) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::PluginMessage(ev::PluginMessageEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
                 channel: channel.to_owned(),
                 data: data.to_vec(),
             });
@@ -2309,7 +2448,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::RegainHealth(ev::RegainHealthEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             amount,
             cancelled: false,
         });
@@ -2341,7 +2480,7 @@ impl GameHooks for PluginGame {
         let sp: HostPtr = host_ptr(server);
         let base = *level;
         let event = Event::FoodLevelChange(ev::FoodLevelChangeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             level: base,
             cancelled: false,
         });
@@ -2384,31 +2523,34 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = effect.as_deref().map(effect_spec_of);
         let event = Event::PotionEffect(ev::PotionEffectEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             action: potion_action(action),
-            effect: base.clone(),
+            effect: effect.as_deref().map(effect_spec_of),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::PotionEffect(r) = e {
-                if r.effect != base {
-                    if let (Some(inst), Some(spec)) = (effect.as_deref_mut(), r.effect.as_ref()) {
-                        apply_effect_spec(inst, spec);
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::PotionEffect(r) = e {
+                    if !opt_effect_matches(effect.as_deref(), &r.effect) {
+                        if let (Some(inst), Some(spec)) = (effect.as_deref_mut(), r.effect.as_ref()) {
+                            apply_effect_spec(inst, spec);
+                        }
                     }
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_potion_effect(server, player, action, effect.as_deref_mut()) {
-                        r.cancelled = true;
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_potion_effect(server, player, action, effect.as_deref_mut()) {
+                            r.cancelled = true;
+                        }
                     }
+                    r.effect = effect.as_deref().map(effect_spec_of);
                 }
-                r.effect = effect.as_deref().map(effect_spec_of);
-            }
-        });
+            })
+        };
         if let Event::PotionEffect(r) = event {
-            if r.effect != effect.as_deref().map(effect_spec_of) {
+            if !opt_effect_matches(effect.as_deref(), &r.effect) {
                 if let (Some(inst), Some(spec)) = (effect.as_deref_mut(), r.effect.as_ref()) {
                     apply_effect_spec(inst, spec);
                 }
@@ -2428,28 +2570,31 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = stack_to_bytes(result);
         let event = Event::CraftItem(ev::CraftItemEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
-            result: base.clone(),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
+            result: stack_to_bytes(result),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::CraftItem(r) = e {
-                if r.result != base {
-                    apply_stack(result, &r.result);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_craft_item(server, player, result) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::CraftItem(r) = e {
+                    if !stack_matches_bytes(result, &r.result) {
+                        apply_stack(result, &r.result);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_craft_item(server, player, result) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.result = stack_to_bytes(result);
                 }
-                r.result = stack_to_bytes(result);
-            }
-        });
+            })
+        };
         if let Event::CraftItem(r) = event {
-            if r.result != stack_to_bytes(result) {
+            if !stack_matches_bytes(result, &r.result) {
                 apply_stack(result, &r.result);
             }
             return !r.cancelled;
@@ -2475,31 +2620,34 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = enchants_view(enchants);
         let event = Event::EnchantItem(ev::EnchantItemEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             table: block_pos_wit(table),
             cost,
             button,
-            enchants: base.clone(),
+            enchants: enchants_view(enchants),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::EnchantItem(r) = e {
-                if r.enchants != base {
-                    apply_enchants(enchants, &r.enchants);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_enchant_item(server, player, table, cost, button, enchants) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::EnchantItem(r) = e {
+                    if !enchants_match(enchants, &r.enchants) {
+                        apply_enchants(enchants, &r.enchants);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_enchant_item(server, player, table, cost, button, enchants) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.enchants = enchants_view(enchants);
                 }
-                r.enchants = enchants_view(enchants);
-            }
-        });
+            })
+        };
         if let Event::EnchantItem(r) = event {
-            if r.enchants != enchants_view(enchants) {
+            if !enchants_match(enchants, &r.enchants) {
                 apply_enchants(enchants, &r.enchants);
             }
             return !r.cancelled;
@@ -2537,26 +2685,29 @@ impl GameHooks for PluginGame {
                     .collect()
             })
             .unwrap_or_default();
-        let base = opt_stack_view(result);
         let event = Event::PrepareAnvil(ev::PrepareAnvilEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
-            result: base.clone(),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
+            result: opt_stack_view(result),
             inputs,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::PrepareAnvil(r) = e {
-                if r.result != base {
-                    apply_opt_stack(result, &r.result);
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::PrepareAnvil(r) = e {
+                    if !opt_stack_matches_bytes(result, &r.result) {
+                        apply_opt_stack(result, &r.result);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        g.on_prepare_anvil(server, player, result);
+                    }
+                    r.result = opt_stack_view(result);
                 }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    g.on_prepare_anvil(server, player, result);
-                }
-                r.result = opt_stack_view(result);
-            }
-        });
+            })
+        };
         if let Event::PrepareAnvil(r) = event {
-            if r.result != opt_stack_view(result) {
+            if !opt_stack_matches_bytes(result, &r.result) {
                 apply_opt_stack(result, &r.result);
             }
         }
@@ -2578,29 +2729,32 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = stack_to_bytes(stack);
         let event = Event::PickupItem(ev::PickupItemEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             item,
-            stack: base.clone(),
+            stack: stack_to_bytes(stack),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::PickupItem(r) = e {
-                if r.stack != base {
-                    apply_stack(stack, &r.stack);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_pickup_item(server, player, item, stack) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::PickupItem(r) = e {
+                    if !stack_matches_bytes(stack, &r.stack) {
+                        apply_stack(stack, &r.stack);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_pickup_item(server, player, item, stack) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.stack = stack_to_bytes(stack);
                 }
-                r.stack = stack_to_bytes(stack);
-            }
-        });
+            })
+        };
         if let Event::PickupItem(r) = event {
-            if r.stack != stack_to_bytes(stack) {
+            if !stack_matches_bytes(stack, &r.stack) {
                 apply_stack(stack, &r.stack);
             }
             return !r.cancelled;
@@ -2615,7 +2769,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::PlayerPickupArrow(ev::PlayerPickupArrowEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             arrow,
             cancelled: false,
         });
@@ -2646,7 +2800,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::DropItem(ev::DropItemEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             cancelled: false,
         });
         let event = self.plugins.dispatch(sp, event, |e| {
@@ -2681,29 +2835,32 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = blocks_view(blocks);
         let event = Event::Explode(ev::ExplodeEvent {
             center: vec3_wit(center),
             source,
-            blocks: base.clone(),
+            blocks: blocks_view(blocks),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::Explode(r) = e {
-                if r.blocks != base {
-                    apply_blocks(blocks, &r.blocks);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_explode(server, center, source, blocks) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::Explode(r) = e {
+                    if !blocks_match(blocks, &r.blocks) {
+                        apply_blocks(blocks, &r.blocks);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_explode(server, center, source, blocks) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.blocks = blocks_view(blocks);
                 }
-                r.blocks = blocks_view(blocks);
-            }
-        });
+            })
+        };
         if let Event::Explode(r) = event {
-            if r.blocks != blocks_view(blocks) {
+            if !blocks_match(blocks, &r.blocks) {
                 apply_blocks(blocks, &r.blocks);
             }
             return !r.cancelled;
@@ -2753,7 +2910,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::ItemHeld(ev::ItemHeldEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             slot,
             cancelled: false,
         });
@@ -2782,7 +2939,7 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::HotbarPacket) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::HotbarPacket(ev::HotbarPacketEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             });
             if let Some(g) = self.inner.as_mut() {
                 self.plugins.dispatch(sp, event, |_| g.on_hotbar_packet(unsafe { sp.unwrap().as_mut() }, player));
@@ -2798,13 +2955,26 @@ impl GameHooks for PluginGame {
 
     fn on_client_tick_end(&mut self, host: &mut dyn HostOps, player: i32) {
         let server = host;
-        if self.plugins.has_enabled_handler(WitKind::ClientTickEnd) {
+        let hybrid = self.plugins.supports_tick_batch();
+        let has_sync = if hybrid {
+            self.plugins.has_unbatched_handler(WitKind::ClientTickEnd)
+        } else {
+            self.plugins.has_enabled_handler(WitKind::ClientTickEnd)
+        };
+        if has_sync {
             let sp: HostPtr = host_ptr(server);
             let event = Event::ClientTickEnd(ev::ClientTickEndEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             });
             if let Some(g) = self.inner.as_mut() {
-                self.plugins.dispatch(sp, event, |_| g.on_client_tick_end(unsafe { sp.unwrap().as_mut() }, player));
+                let inner_cb = |_: &mut Event| g.on_client_tick_end(unsafe { sp.unwrap().as_mut() }, player);
+                if hybrid {
+                    self.plugins.dispatch_unbatched_only(sp, event, inner_cb);
+                } else {
+                    self.plugins.dispatch(sp, event, inner_cb);
+                }
+            } else if hybrid {
+                self.plugins.dispatch_no_inner_unbatched_only(sp, event);
             } else {
                 self.plugins.dispatch_no_inner(sp, event);
             }
@@ -2820,7 +2990,7 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::AttackPacket) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::AttackPacket(ev::AttackPacketEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             });
             if let Some(g) = self.inner.as_mut() {
                 self.plugins.dispatch(sp, event, |_| g.on_attack_packet(unsafe { sp.unwrap().as_mut() }, player));
@@ -2839,7 +3009,7 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::AppliedSlotChange) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::AppliedSlotChange(ev::AppliedSlotChangeEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
                 from,
                 to,
             });
@@ -2860,8 +3030,8 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::PvpHit) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::PvpHit(ev::PvpHitEvent {
-                attacker: Self::pid(unsafe { sp.unwrap().as_ref() }, attacker),
-                victim: Self::pid(unsafe { sp.unwrap().as_ref() }, victim),
+                attacker: self.pid_cached(unsafe { sp.unwrap().as_ref() }, attacker),
+                victim: self.pid_cached(unsafe { sp.unwrap().as_ref() }, victim),
             });
             if let Some(g) = self.inner.as_mut() {
                 self.plugins.dispatch(sp, event, |_| g.on_pvp_hit(unsafe { sp.unwrap().as_mut() }, attacker, victim));
@@ -2880,8 +3050,8 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::ShieldDisarm) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::ShieldDisarm(ev::ShieldDisarmEvent {
-                attacker: Self::pid(unsafe { sp.unwrap().as_ref() }, attacker),
-                victim: Self::pid(unsafe { sp.unwrap().as_ref() }, victim),
+                attacker: self.pid_cached(unsafe { sp.unwrap().as_ref() }, attacker),
+                victim: self.pid_cached(unsafe { sp.unwrap().as_ref() }, victim),
             });
             if let Some(g) = self.inner.as_mut() {
                 self.plugins.dispatch(sp, event, |_| g.on_shield_disarm(unsafe { sp.unwrap().as_mut() }, attacker, victim));
@@ -2909,7 +3079,7 @@ impl GameHooks for PluginGame {
         if self.plugins.has_enabled_handler(WitKind::MeleeHit) {
             let sp: HostPtr = host_ptr(server);
             let event = Event::MeleeHit(ev::MeleeHitEvent {
-                attacker: Self::pid(unsafe { sp.unwrap().as_ref() }, attacker),
+                attacker: self.pid_cached(unsafe { sp.unwrap().as_ref() }, attacker),
                 target,
                 critical,
                 final_damage,
@@ -3062,26 +3232,29 @@ impl GameHooks for PluginGame {
             return;
         }
         let sp: HostPtr = host_ptr(server);
-        let base = stack_to_bytes(stack);
         let event = Event::ItemSpawn(ev::ItemSpawnEvent {
             world: world_of(unsafe { sp.unwrap().as_ref() }, level),
             pos: vec3_wit(pos),
-            stack: base.clone(),
+            stack: stack_to_bytes(stack),
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::ItemSpawn(r) = e {
-                if r.stack != base {
-                    apply_stack(stack, &r.stack);
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::ItemSpawn(r) = e {
+                    if !stack_matches_bytes(stack, &r.stack) {
+                        apply_stack(stack, &r.stack);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        g.on_item_spawn(server, level, pos, stack);
+                    }
+                    r.stack = stack_to_bytes(stack);
                 }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    g.on_item_spawn(server, level, pos, stack);
-                }
-                r.stack = stack_to_bytes(stack);
-            }
-        });
+            })
+        };
         if let Event::ItemSpawn(r) = event {
-            if r.stack != stack_to_bytes(stack) {
+            if !stack_matches_bytes(stack, &r.stack) {
                 apply_stack(stack, &r.stack);
             }
         }
@@ -3104,7 +3277,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::ItemDamage(ev::ItemDamageEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             item_name: item_name.to_string(),
             amount,
             cancelled: false,
@@ -3157,10 +3330,9 @@ impl GameHooks for PluginGame {
                 .unwrap_or(Vec3::ZERO);
             let killer_pid = killer
                 .filter(|k| server.players().players.contains_key(k))
-                .map(|k| Self::pid(server, k));
+                .map(|k| self.pid_cached(server, k));
             (pos, killer_pid)
         };
-        let base = stacks_view(drops);
         let event = Event::EntityDeath(ev::EntityDeathEvent {
             victim: eid,
             entity_type: entity_type.to_string(),
@@ -3173,24 +3345,28 @@ impl GameHooks for PluginGame {
                 z: pos.z,
             },
             dropped_experience: ENTITY_DEATH_XP_UNROLLED,
-            drops: base.clone(),
+            drops: stacks_view(drops),
         });
         // Guests in the early bands run before the compiled hook, which appends its scenario
         // drops after any replacement; late-band guests see the compiled hook's result.
-        let out = self.plugins.dispatch(sp, event, |e| {
-            if let Event::EntityDeath(r) = e {
-                if r.drops != base {
-                    apply_stacks(drops, &r.drops);
+        let out = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::EntityDeath(r) = e {
+                    if !stacks_match_bytes(drops, &r.drops) {
+                        apply_stacks(drops, &r.drops);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        g.on_mob_death(server, eid, entity_type, killer, drops);
+                    }
+                    r.drops = stacks_view(drops);
                 }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    g.on_mob_death(server, eid, entity_type, killer, drops);
-                }
-                r.drops = stacks_view(drops);
-            }
-        });
+            })
+        };
         if let Event::EntityDeath(r) = out {
-            if r.drops != stacks_view(drops) {
+            if !stacks_match_bytes(drops, &r.drops) {
                 apply_stacks(drops, &r.drops);
             }
             self.xp_suppressed_by_guest = r.dropped_experience == 0;
@@ -3227,30 +3403,33 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = stacks_view(drops);
         let event = Event::BlockDropItem(ev::BlockDropItemEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             pos: block_pos_wit(pos),
             state: block_state_string(state),
-            drops: base.clone(),
+            drops: stacks_view(drops),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::BlockDropItem(r) = e {
-                if r.drops != base {
-                    apply_stacks(drops, &r.drops);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_block_drop_item(server, player, pos, state, drops) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::BlockDropItem(r) = e {
+                    if !stacks_match_bytes(drops, &r.drops) {
+                        apply_stacks(drops, &r.drops);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_block_drop_item(server, player, pos, state, drops) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.drops = stacks_view(drops);
                 }
-                r.drops = stacks_view(drops);
-            }
-        });
+            })
+        };
         if let Event::BlockDropItem(r) = event {
-            if r.drops != stacks_view(drops) {
+            if !stacks_match_bytes(drops, &r.drops) {
                 apply_stacks(drops, &r.drops);
             }
             return !r.cancelled;
@@ -3277,7 +3456,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::BlockBreakExp(ev::BlockBreakExpEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             pos: block_pos_wit(pos),
             state: block_state_string(state),
             xp: None,
@@ -3351,7 +3530,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::Advancement(ev::AdvancementEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             advancement: advancement.to_string(),
         });
         self.plugins.dispatch(sp, event, |_| {
@@ -3408,7 +3587,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::VillagerInteract(ev::VillagerInteractEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             villager,
             cancelled: false,
         });
@@ -3438,7 +3617,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::Trade(ev::TradeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
         });
         self.plugins.dispatch(sp, event, |_| {
             if let Some(g) = self.inner.as_mut() {
@@ -3466,35 +3645,38 @@ impl GameHooks for PluginGame {
             return;
         }
         let sp: HostPtr = host_ptr(server);
-        let base = offer_view(info.offer);
         let event = Event::VillagerAcquireTrade(ev::VillagerAcquireTradeEvent {
             villager,
             profession: info.profession.to_string(),
             villager_level: info.villager_level,
-            offer: base.clone(),
+            offer: offer_view(info.offer),
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::VillagerAcquireTrade(r) = e {
-                if r.offer != base {
-                    apply_offer(info.offer, &r.offer);
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::VillagerAcquireTrade(r) = e {
+                    if !offer_matches_bytes(info.offer, &r.offer) {
+                        apply_offer(info.offer, &r.offer);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        g.on_villager_acquire_trade(
+                            server,
+                            villager,
+                            AcquireTradeInfo {
+                                profession: info.profession,
+                                villager_level: info.villager_level,
+                                offer: &mut *info.offer,
+                            },
+                        );
+                    }
+                    r.offer = offer_view(info.offer);
                 }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    g.on_villager_acquire_trade(
-                        server,
-                        villager,
-                        AcquireTradeInfo {
-                            profession: info.profession,
-                            villager_level: info.villager_level,
-                            offer: &mut *info.offer,
-                        },
-                    );
-                }
-                r.offer = offer_view(info.offer);
-            }
-        });
+            })
+        };
         if let Event::VillagerAcquireTrade(r) = event {
-            if r.offer != offer_view(info.offer) {
+            if !offer_matches_bytes(info.offer, &r.offer) {
                 apply_offer(info.offer, &r.offer);
             }
         }
@@ -3515,26 +3697,29 @@ impl GameHooks for PluginGame {
             return;
         }
         let sp: HostPtr = host_ptr(server);
-        let base = opt_stack_view(result);
         let event = Event::PrepareItemCraft(ev::PrepareItemCraftEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             matrix: stacks_view(matrix),
-            result: base.clone(),
+            result: opt_stack_view(result),
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::PrepareItemCraft(r) = e {
-                if r.result != base {
-                    apply_opt_stack(result, &r.result);
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::PrepareItemCraft(r) = e {
+                    if !opt_stack_matches_bytes(result, &r.result) {
+                        apply_opt_stack(result, &r.result);
+                    }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        g.on_prepare_item_craft(server, player, matrix, result);
+                    }
+                    r.result = opt_stack_view(result);
                 }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    g.on_prepare_item_craft(server, player, matrix, result);
-                }
-                r.result = opt_stack_view(result);
-            }
-        });
+            })
+        };
         if let Event::PrepareItemCraft(r) = event {
-            if r.result != opt_stack_view(result) {
+            if !opt_stack_matches_bytes(result, &r.result) {
                 apply_opt_stack(result, &r.result);
             }
         }
@@ -3550,7 +3735,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::Sneak(ev::SneakEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             sneaking,
         });
         self.plugins.dispatch(sp, event, |_| {
@@ -3577,7 +3762,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::EntityInteract(ev::EntityInteractEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             entity: entity_id,
             hand: hand_of(hand),
             cancelled: false,
@@ -3609,7 +3794,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::SpectateStart(ev::SpectateStartEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             target,
             cancelled: false,
         });
@@ -3647,29 +3832,32 @@ impl GameHooks for PluginGame {
                 .unwrap_or(true);
         }
         let sp: HostPtr = host_ptr(server);
-        let base = opt_stack_view(caught);
         let event = Event::Fish(ev::FishEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             state: state.to_string(),
-            caught: base.clone(),
+            caught: opt_stack_view(caught),
             cancelled: false,
         });
-        let event = self.plugins.dispatch(sp, event, |e| {
-            if let Event::Fish(r) = e {
-                if r.caught != base {
-                    apply_opt_stack(caught, &r.caught);
-                }
-                let server = unsafe { sp.unwrap().as_mut() };
-                if let Some(g) = self.inner.as_mut() {
-                    if !g.on_fish(server, player, state, caught) {
-                        r.cancelled = true;
+        let event = if self.inner.is_none() {
+            self.plugins.dispatch_no_inner(sp, event)
+        } else {
+            self.plugins.dispatch(sp, event, |e| {
+                if let Event::Fish(r) = e {
+                    if !opt_stack_matches_bytes(caught, &r.caught) {
+                        apply_opt_stack(caught, &r.caught);
                     }
+                    let server = unsafe { sp.unwrap().as_mut() };
+                    if let Some(g) = self.inner.as_mut() {
+                        if !g.on_fish(server, player, state, caught) {
+                            r.cancelled = true;
+                        }
+                    }
+                    r.caught = opt_stack_view(caught);
                 }
-                r.caught = opt_stack_view(caught);
-            }
-        });
+            })
+        };
         if let Event::Fish(r) = event {
-            if r.caught != opt_stack_view(caught) {
+            if !opt_stack_matches_bytes(caught, &r.caught) {
                 apply_opt_stack(caught, &r.caught);
             }
             return !r.cancelled;
@@ -3753,7 +3941,7 @@ impl GameHooks for PluginGame {
         }
         let sp: HostPtr = host_ptr(server);
         let event = Event::DimensionChange(ev::DimensionChangeEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             from: world_of(unsafe { sp.unwrap().as_ref() }, from),
             to: world_of(unsafe { sp.unwrap().as_ref() }, to),
         });
@@ -3782,7 +3970,7 @@ impl GameHooks for PluginGame {
         let owner = open_plugin_gui(server, player).map(|(_, owner)| owner);
         let sp: HostPtr = host_ptr(server);
         let event = Event::InventoryDrag(ev::InventoryDragEvent {
-            player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+            player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
             menu: menu_kind_wit(menu_kind),
             old_cursor: old_cursor.map(stack_to_bytes),
             new_items: new_items.iter().map(|(slot, stack)| (*slot, stack_to_bytes(stack))).collect(),
@@ -3920,17 +4108,18 @@ impl GameHooks for PluginGame {
         if trimmed.starts_with(char::is_whitespace) {
             return None;
         }
-        let label = trimmed.split_whitespace().next()?.to_string();
+        // ET6/FT7: check plugin ownership BEFORE allocating `label` or `args`.
+        let label = trimmed.split_whitespace().next()?;
+        let owner = self.plugins.owner_of(label)?.to_string();
         let rest = &trimmed[label.len()..];
         let trailing_blank = rest.ends_with(|c: char| c.is_whitespace());
         let mut args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
         if trailing_blank {
             args.push(String::new());
         }
-        let owner = self.plugins.owner_of(&label)?.to_string();
         let sp: HostPtr = host_ptr(server);
         let sender = super::player_sender(player, unsafe { sp.unwrap().as_ref() });
-        let out = self.plugins.tab_complete_to(sp, &owner, &sender, &label, &args);
+        let out = self.plugins.tab_complete_to(sp, &owner, &sender, label, &args);
         (!out.is_empty()).then_some(out)
     }
 
@@ -4021,10 +4210,14 @@ impl GameHooks for PluginGame {
             return vec![true; moves.len()];
         }
         let sp: HostPtr = host_ptr(host);
-        let wit_moves: Vec<MoveBatchItem> = moves
-            .iter()
-            .map(|&(eid, from, to)| MoveBatchItem {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, eid),
+        let server_ref = unsafe { sp.unwrap().as_ref() };
+        let mut wit_moves = std::mem::take(&mut self.batch_moves_scratch);
+        wit_moves.clear();
+        wit_moves.reserve(moves.len());
+        for &(eid, from, to) in moves {
+            let player = self.pid_cached(server_ref, eid);
+            wit_moves.push(MoveBatchItem {
+                player,
                 from: TickBatchVec3 {
                     x: from.x,
                     y: from.y,
@@ -4035,13 +4228,19 @@ impl GameHooks for PluginGame {
                     y: to.y,
                     z: to.z,
                 },
-            })
-            .collect();
-        let wit_tick_ends: Vec<String> = tick_ends
-            .iter()
-            .map(|&eid| Self::pid(unsafe { sp.unwrap().as_ref() }, eid))
-            .collect();
+            });
+        }
+        let mut wit_tick_ends = std::mem::take(&mut self.batch_tick_ends_scratch);
+        wit_tick_ends.clear();
+        wit_tick_ends.reserve(tick_ends.len());
+        for &eid in tick_ends {
+            wit_tick_ends.push(self.pid_cached(server_ref, eid));
+        }
         let verdicts = self.plugins.dispatch_tick_batch(sp, &wit_moves, &wit_tick_ends);
+        wit_moves.clear();
+        wit_tick_ends.clear();
+        self.batch_moves_scratch = wit_moves;
+        self.batch_tick_ends_scratch = wit_tick_ends;
         let mut allow = vec![true; moves.len()];
         for v in verdicts {
             if let Some(slot) = allow.get_mut(v.index as usize)
@@ -4085,7 +4284,7 @@ impl PluginGame {
             let kind = if owner.is_some() { gui_kind_of(menu) } else { ev::GuiKind::Other };
             let items = if kind == ev::GuiKind::Free { free_gui_items(menu) } else { Vec::new() };
             let event = Event::MenuClose(ev::MenuCloseEvent {
-                player: Self::pid(unsafe { sp.unwrap().as_ref() }, player),
+                player: self.pid_cached(unsafe { sp.unwrap().as_ref() }, player),
                 kind,
                 items,
             });

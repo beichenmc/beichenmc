@@ -367,6 +367,11 @@ impl Default for TicketLevels {
 
 impl TicketLevels {
     #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
     fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {

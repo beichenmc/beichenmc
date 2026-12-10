@@ -208,6 +208,11 @@ fn spreading_can_propagate(server: &impl LevelAccess, state: BlockState, pos: Bl
     spreading_can_stay_alive(server, state, pos) && !crate::fluid::is_water_fluid_at(server, above)
 }
 
+fn cached_dirt_state() -> Option<BlockState> {
+    static DIRT: std::sync::OnceLock<Option<BlockState>> = std::sync::OnceLock::new();
+    *DIRT.get_or_init(|| Block::from_name("minecraft:dirt").map(|b| b.default_state()))
+}
+
 /// `SpreadingSnowyBlock.randomTick` (`SpreadingSnowyBlock`) for grass, mycelium and podzol (the base block
 /// is dirt): a failed `canStayAlive` turns the block into dirt with `setBlockAndUpdate`; with at least 9 raw brightness
 /// above, four random cells in `±1, -3..+1, ±1` that are dirt and can propagate become the same block, with `snowy`
@@ -217,7 +222,7 @@ pub fn grass_random_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Bl
     if !matches!(name, "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol") {
         return;
     }
-    let Some(dirt) = Block::from_name("minecraft:dirt").map(|b| b.default_state()) else { return };
+    let Some(dirt) = cached_dirt_state() else { return };
     if !spreading_can_stay_alive(server, state, pos) {
         server.set_block(pos, dirt, 3);
         return;
@@ -226,7 +231,7 @@ pub fn grass_random_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Bl
     if crate::blocks::misc::max_local_raw_brightness(&*server, above) < 9 {
         return;
     }
-    let Some(target_default) = Block::from_name(name).map(|b| b.default_state()) else { return };
+    let target_default = state.block().default_state();
     for _ in 0..4 {
         let rng = &mut server.world_ticks_mut().random;
         let dx = rng.next_int_bound(3) - 1;

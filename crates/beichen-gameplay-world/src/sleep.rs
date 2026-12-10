@@ -573,8 +573,12 @@ fn announce_sleep_status(server: &mut beichen_state::ServerState, level: LevelId
             ],
         )
     };
+    use mc_protocol::Encode as _;
+    let mut buf = Vec::new();
+    SetActionBarText { text }.encode(&mut buf);
+    let body = bytes::Bytes::from(buf);
     for p in server.players().players.values().filter(|p| p.level == level) {
-        p.conn.send(SetActionBarText::ID, &SetActionBarText { text: text.clone() });
+        p.conn.send_shared(SetActionBarText::ID, body.clone());
     }
 }
 

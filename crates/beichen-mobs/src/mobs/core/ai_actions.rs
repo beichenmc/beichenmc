@@ -788,7 +788,7 @@ pub fn convert_mob(
 /// The part of `ConversionType.SINGLE` / `convertCommon` (`ConversionType`) that lives in the mob body,
 /// read off the old body before it is replaced.
 pub(crate) struct ConversionCarry {
-    equipment: [ItemStack; 8],
+    equipment: beichen_player::entity::living::LazyEquipment,
     drop_chances: [f32; 8],
     can_pick_up_loot: bool,
     absorption: f32,
@@ -827,12 +827,12 @@ impl ConversionCarry {
     /// Writes the carried state onto the fresh body (`ConversionType`, `convertCommon`). The effects need
     /// the server (attribute modifiers, client data) and are re-added by the caller afterwards.
     fn apply(self, to: &mut MobData, keep_equipment: bool, preserve_can_pick_up_loot: bool) -> Vec<mc_rules::effects::MobEffectInstance> {
-        if keep_equipment {
+        if keep_equipment && !self.equipment.is_unallocated() {
             // `to.setItemSlot(slot, copyAndClear())` + `to.setDropChance(slot, from.getDropChances().byEquipment(slot))`
             // for every non-empty slot.
-            for (slot, stack) in self.equipment.into_iter().enumerate() {
+            for (slot, stack) in self.equipment.iter().enumerate() {
                 if !stack.is_empty() {
-                    to.living.equipment[slot] = stack;
+                    to.living.equipment.set_slot(slot, stack.clone());
                     to.living.drop_chances[slot] = self.drop_chances[slot];
                 }
             }

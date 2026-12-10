@@ -93,6 +93,51 @@ pub const AQUIFER_FIELDS: &[&str] = &[
     "surface_level",
 ];
 
+/// 64-shard preliminary-surface-level cache shared across worker threads (`EG1` + `FG3`).
+/// Eliminates global `Mutex` contention during `/pregen` and aquifer initialization.
+#[derive(Debug)]
+pub struct PrelimCache {
+    shards: Box<[parking_lot::Mutex<FxHashMap<i64, i32>>; 64]>,
+}
+
+impl PrelimCache {
+    const SHARD_CAP: usize = 1 << 12; // 4,096 per shard = 262,144 total
+
+    pub fn new() -> Self {
+        let v: Vec<parking_lot::Mutex<FxHashMap<i64, i32>>> = (0..64)
+            .map(|_| parking_lot::Mutex::new(FxHashMap::default()))
+            .collect();
+        Self {
+            shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+        }
+    }
+
+    #[inline(always)]
+    fn shard_idx(qx: i32, qz: i32) -> usize {
+        (((qx >> 2).wrapping_mul(31) ^ (qz >> 2).wrapping_mul(131)) as usize) & 63
+    }
+
+    #[inline]
+    pub fn get(&self, qx: i32, qz: i32, key: i64) -> Option<i32> {
+        self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied()
+    }
+
+    #[inline]
+    pub fn insert(&self, qx: i32, qz: i32, key: i64, val: i32) {
+        let mut map = self.shards[Self::shard_idx(qx, qz)].lock();
+        if map.len() >= Self::SHARD_CAP {
+            map.clear();
+        }
+        map.insert(key, val);
+    }
+}
+
+impl Default for PrelimCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Vanilla `RandomState` for one `noise_settings` + world seed.
 pub struct RandomState {
     pub positional: PositionalRandomFactory,
@@ -114,7 +159,9 @@ pub struct RandomState {
     /// equivalent at 26.2; vanilla's aquifer holds one caching sampler set for
     /// the whole `RandomState`, so the preliminary-surface scan is paid once
     /// per quart column, not once per `NoiseChunk`).
-    pub prelim_cache: std::sync::Arc<parking_lot::Mutex<FxHashMap<i64, i32>>>,
+    pub prelim_cache: std::sync::Arc<PrelimCache>,
+    /// Shared 64-shard carver plan cache (`EG8`), shared across workers via `GenCache`.
+    pub carver_cache: std::sync::Arc<crate::carver::CarverCache>,
     /// The router is compiled on first use: `--test noise` only needs the
     /// `Noise` instances, so building the density graph eagerly would make
     /// every noise check depend on the density parser.
@@ -534,7 +581,8 @@ impl RandomState {
             settings_json,
             noise263_cache: FxHashMap::default(),
             positional_randoms: FxHashMap::default(),
-            prelim_cache: std::sync::Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
+            prelim_cache: std::sync::Arc::new(PrelimCache::new()),
+            carver_cache: std::sync::Arc::new(crate::carver::CarverCache::new()),
             router: std::sync::OnceLock::new(),
             #[cfg(feature = "vanilla-aot")]
             is_vanilla_overworld: false,

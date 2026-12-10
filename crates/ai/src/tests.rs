@@ -301,6 +301,7 @@ fn goal_selector_priority_and_flags() {
         controls: &mut controls,
         actions: &mut actions,
         random: &mut rng,
+        sensing: None,
     };
     sel.tick(&mut ctx);
     assert!(sel.is_running(low_id), "low MOVE starts — GoalSelector");
@@ -373,6 +374,7 @@ fn goal_tick_rate_every_other_tick() {
         controls: &mut controls,
         actions: &mut actions,
         random: &mut rng,
+        sensing: None,
     };
     // tick_count=0, id=1 → tick_count>1 is false → full tick(): the goal starts and runs.
     sel.server_ai_step(0, 1, &mut ctx);

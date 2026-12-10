@@ -216,19 +216,148 @@ pub enum TilingMode {
     MirroredRepeat,
 }
 
-/// `CubicSpline<SplineFunction.Coordinate>` (`SplineFunction`).
+/// Contiguous arena representation of `CubicSpline<SplineFunction.Coordinate>`
+/// (`FG5`: eliminates hundreds of nested `Box<Spline>` + `Vec` pointer chases per
+/// evaluation while preserving exact IEEE-754 binary-search and Hermite arithmetic).
 #[derive(Clone, Debug)]
-pub(crate) struct Spline {
+pub(crate) struct FlatSplineHeader {
     pub coordinate: u32,
-    pub locations: Vec<f32>,
-    pub values: Vec<SplineValue>,
-    pub derivatives: Vec<f32>,
+    pub offset: u32,
+    pub len: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FlatSplineVal {
+    Constant(f32),
+    SubSpline(u32),
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum SplineValue {
-    Constant(f32),
-    Multi(Box<Spline>),
+pub(crate) struct FlatSpline {
+    pub headers: Box<[FlatSplineHeader]>,
+    pub locations: Box<[f32]>,
+    pub derivatives: Box<[f32]>,
+    pub values: Box<[FlatSplineVal]>,
+}
+
+impl FlatSpline {
+    #[inline]
+    pub(crate) fn eval(&self, get_coord: &mut (impl FnMut(u32) -> f32 + ?Sized)) -> f32 {
+        self.eval_node(0, get_coord)
+    }
+
+    #[inline]
+    fn eval_node(&self, hdr_idx: u32, get_coord: &mut (impl FnMut(u32) -> f32 + ?Sized)) -> f32 {
+        let hdr = &self.headers[hdr_idx as usize];
+        let input = get_coord(hdr.coordinate);
+        let off = hdr.offset as usize;
+        let len = hdr.len as usize;
+        let locs = &self.locations[off..off + len];
+        let ders = &self.derivatives[off..off + len];
+        let vals = &self.values[off..off + len];
+        let start = mth::binary_search(0, len as i32, |i| input < locs[i as usize]) - 1;
+        let last = len as i32 - 1;
+        if start < 0 {
+            let base = match vals[0] {
+                FlatSplineVal::Constant(c) => c,
+                FlatSplineVal::SubSpline(sub) => self.eval_node(sub, get_coord),
+            };
+            let d = ders[0];
+            return if d == 0.0 { base } else { base + d * (input - locs[0]) };
+        }
+        if start == last {
+            let li = last as usize;
+            let base = match vals[li] {
+                FlatSplineVal::Constant(c) => c,
+                FlatSplineVal::SubSpline(sub) => self.eval_node(sub, get_coord),
+            };
+            let d = ders[li];
+            return if d == 0.0 { base } else { base + d * (input - locs[li]) };
+        }
+        let si = start as usize;
+        let x1 = locs[si];
+        let x2 = locs[si + 1];
+        let t = (input - x1) / (x2 - x1);
+        let y1 = match vals[si] {
+            FlatSplineVal::Constant(c) => c,
+            FlatSplineVal::SubSpline(sub) => self.eval_node(sub, get_coord),
+        };
+        let y2 = match vals[si + 1] {
+            FlatSplineVal::Constant(c) => c,
+            FlatSplineVal::SubSpline(sub) => self.eval_node(sub, get_coord),
+        };
+        let d1 = ders[si];
+        let d2 = ders[si + 1];
+        let a = d1 * (x2 - x1) - (y2 - y1);
+        let b = -d2 * (x2 - x1) + (y2 - y1);
+        mth::lerp_f32(t, y1, y2) + t * (1.0 - t) * mth::lerp_f32(t, a, b)
+    }
+
+    /// Evaluate directly against a precomputed table of node values (zero closure overhead).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn eval_from_slice(&self, node_vals: &[f32]) -> f32 {
+        self.eval_node_from_slice(0, node_vals)
+    }
+
+    #[inline]
+    fn eval_node_from_slice(&self, hdr_idx: u32, node_vals: &[f32]) -> f32 {
+        let hdr = &self.headers[hdr_idx as usize];
+        let input = node_vals[hdr.coordinate as usize];
+        let off = hdr.offset as usize;
+        let len = hdr.len as usize;
+        let locs = &self.locations[off..off + len];
+        let ders = &self.derivatives[off..off + len];
+        let vals = &self.values[off..off + len];
+        let start = mth::binary_search(0, len as i32, |i| input < locs[i as usize]) - 1;
+        let last = len as i32 - 1;
+        if start < 0 {
+            let base = match vals[0] {
+                FlatSplineVal::Constant(c) => c,
+                FlatSplineVal::SubSpline(sub) => self.eval_node_from_slice(sub, node_vals),
+            };
+            let d = ders[0];
+            return if d == 0.0 { base } else { base + d * (input - locs[0]) };
+        }
+        if start == last {
+            let li = last as usize;
+            let base = match vals[li] {
+                FlatSplineVal::Constant(c) => c,
+                FlatSplineVal::SubSpline(sub) => self.eval_node_from_slice(sub, node_vals),
+            };
+            let d = ders[li];
+            return if d == 0.0 { base } else { base + d * (input - locs[li]) };
+        }
+        let si = start as usize;
+        let x1 = locs[si];
+        let x2 = locs[si + 1];
+        let t = (input - x1) / (x2 - x1);
+        let y1 = match vals[si] {
+            FlatSplineVal::Constant(c) => c,
+            FlatSplineVal::SubSpline(sub) => self.eval_node_from_slice(sub, node_vals),
+        };
+        let y2 = match vals[si + 1] {
+            FlatSplineVal::Constant(c) => c,
+            FlatSplineVal::SubSpline(sub) => self.eval_node_from_slice(sub, node_vals),
+        };
+        let d1 = ders[si];
+        let d2 = ders[si + 1];
+        let a = d1 * (x2 - x1) - (y2 - y1);
+        let b = -d2 * (x2 - x1) + (y2 - y1);
+        mth::lerp_f32(t, y1, y2) + t * (1.0 - t) * mth::lerp_f32(t, a, b)
+    }
+
+    pub(crate) fn bounds(&self) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for v in self.values.iter() {
+            if let FlatSplineVal::Constant(c) = *v {
+                lo = lo.min(c);
+                hi = hi.max(c);
+            }
+        }
+        (lo, hi)
+    }
 }
 
 /// One AST node.
@@ -309,7 +438,7 @@ pub(crate) enum Node {
         functions: Vec<u32>,
     },
     /// `SplineFunction` (`SplineFunction`).
-    Spline(Box<Spline>),
+    Spline(FlatSpline),
     /// `CacheFunction` (`CacheFunction`): a pass-through here; the
     /// marker survives for `NoiseChunk`'s cache assignment.
     Cache(u32),
@@ -423,18 +552,8 @@ impl DensityFunction {
     /// True iff this density function's value never depends on `ctx.y` (2D XZ-only field).
     /// Conservative: returns `false` for any node that may observe `ctx.y`.
     pub fn is_y_independent(&self) -> bool {
-        fn spline_y_indep(sp: &Spline, nodes: &[Node], memo: &mut [u8]) -> bool {
-            if !node_y_indep(sp.coordinate, nodes, memo) {
-                return false;
-            }
-            for v in &sp.values {
-                if let SplineValue::Multi(sub) = v {
-                    if !spline_y_indep(sub, nodes, memo) {
-                        return false;
-                    }
-                }
-            }
-            true
+        fn spline_y_indep(sp: &FlatSpline, nodes: &[Node], memo: &mut [u8]) -> bool {
+            sp.headers.iter().all(|h| node_y_indep(h.coordinate, nodes, memo))
         }
         fn node_y_indep(idx: u32, nodes: &[Node], memo: &mut [u8]) -> bool {
             let i = idx as usize;
@@ -489,6 +608,447 @@ impl DensityFunction {
         node_y_indep(self.root, &self.nodes, &mut memo)
     }
 
+    /// True iff subgraph rooted at `root` never depends on `ctx.y`.
+    pub(crate) fn is_node_y_independent(&self, root: u32) -> bool {
+        fn node_y_indep(idx: u32, nodes: &[Node], memo: &mut [u8]) -> bool {
+            let i = idx as usize;
+            if memo[i] != 0 {
+                return memo[i] == 2;
+            }
+            let ok = match &nodes[i] {
+                Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
+                Node::Unary(_, a)
+                | Node::BinaryConst(_, a, _, _)
+                | Node::Clamp { input: a, .. }
+                | Node::BlendDensity(a)
+                | Node::Cache(a) => node_y_indep(*a, nodes, memo),
+                Node::Binary(_, a, b)
+                | Node::Round { input: a, multiple: b, .. }
+                | Node::Pow { base: a, exponent: b } => {
+                    node_y_indep(*a, nodes, memo) && node_y_indep(*b, nodes, memo)
+                }
+                Node::Lerp { alpha, first, second } => {
+                    node_y_indep(*alpha, nodes, memo)
+                        && node_y_indep(*first, nodes, memo)
+                        && node_y_indep(*second, nodes, memo)
+                }
+                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                    node_y_indep(*input, nodes, memo)
+                        && node_y_indep(*when_in_range, nodes, memo)
+                        && node_y_indep(*when_out_of_range, nodes, memo)
+                }
+                Node::IntervalSelect { input, functions, .. } => {
+                    node_y_indep(*input, nodes, memo)
+                        && functions.iter().all(|&f| node_y_indep(f, nodes, memo))
+                }
+                Node::Gradient { axis, .. } => *axis != Axis::Y,
+                Node::Slice { axis, input, .. } => *axis == Axis::Y || node_y_indep(*input, nodes, memo),
+                Node::Noise { y_scale, shift_x, shift_z, .. } => {
+                    *y_scale == 0.0
+                        && shift_x.map_or(true, |s| node_y_indep(s, nodes, memo))
+                        && shift_z.map_or(true, |s| node_y_indep(s, nodes, memo))
+                }
+                Node::Shift { kind, .. } => matches!(kind, ShiftKind::ShiftA | ShiftKind::ShiftB),
+                Node::Spline(sp) => sp.headers.iter().all(|h| node_y_indep(h.coordinate, nodes, memo)),
+                Node::Beardifier
+                | Node::Interpolated { .. }
+                | Node::FindTopSurface { .. }
+                | Node::OldBlendedNoise(_)
+                | Node::DistanceToPoint { .. } => false,
+            };
+            memo[i] = if ok { 2 } else { 1 };
+            ok
+        }
+        let mut memo = vec![0u8; self.nodes.len()];
+        node_y_indep(root, &self.nodes, &mut memo)
+    }
+
+    /// Match `Add(Gradient(Y), y_inv)` or `Add(y_inv, Gradient(Y))` (peeling `Cache`),
+    /// returning `(tiling, from_c, to_c, from_v, to_v, y_inv_node, grad_is_left)`.
+    /// Used by `PaletteSampler` (`EG7`) to batch Overworld `depth` across 16 quart columns.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn match_y_gradient_plus_yinv(
+        &self,
+    ) -> Option<(TilingMode, i32, i32, f32, f32, u32, bool)> {
+        let peel = |mut idx: u32| -> u32 {
+            while let Node::Cache(inner) = self.nodes[idx as usize] {
+                idx = inner;
+            }
+            idx
+        };
+        let Node::Binary(BinaryKind::Add, a, b) = self.nodes[peel(self.root) as usize] else {
+            return None;
+        };
+        let a_p = peel(a);
+        let b_p = peel(b);
+        if let Node::Gradient {
+            axis: Axis::Y,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } = self.nodes[a_p as usize]
+        {
+            if self.is_node_y_independent(b_p) {
+                return Some((tiling, from_coordinate, to_coordinate, from_value, to_value, b_p, true));
+            }
+        }
+        if let Node::Gradient {
+            axis: Axis::Y,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } = self.nodes[b_p as usize]
+        {
+            if self.is_node_y_independent(a_p) {
+                return Some((tiling, from_coordinate, to_coordinate, from_value, to_value, a_p, false));
+            }
+        }
+        None
+    }
+
+    /// Batch-evaluate subgraph `root` at 16 `(xs[k], y0, zs[k])` points in one bottom-up
+    /// topological pass, using 16-wide AVX-512 / 8-wide AVX2 `NoiseStack::get_xz_batch` (`EG7`).
+    /// Returns `true` if all reachable nodes are supported; otherwise leaves `out` untouched
+    /// and returns `false` so callers fall back cleanly to scalar evaluation.
+    pub(crate) fn try_eval_node_batch16(
+        &self,
+        root: u32,
+        xs: &[i32; 16],
+        y0: i32,
+        zs: &[i32; 16],
+        out: &mut [f32; 16],
+    ) -> bool {
+        let len = (root as usize) + 1;
+        if len > self.nodes.len() {
+            return false;
+        }
+        // Mark reachable nodes from `root` (top-down over topological order `child < parent`).
+        let mut live_stack = [false; 128];
+        let mut live_vec = Vec::new();
+        let live: &mut [bool] = if len <= 128 {
+            &mut live_stack[..len]
+        } else {
+            live_vec.resize(len, false);
+            &mut live_vec[..]
+        };
+        live[root as usize] = true;
+        for idx in (0..len).rev() {
+            if !live[idx] {
+                continue;
+            }
+            match &self.nodes[idx] {
+                Node::Constant(_)
+                | Node::BlendAlpha
+                | Node::BlendOffset
+                | Node::Gradient { .. }
+                | Node::Shift { .. } => {}
+                Node::Unary(_, a)
+                | Node::BinaryConst(_, a, _, _)
+                | Node::Clamp { input: a, .. }
+                | Node::BlendDensity(a)
+                | Node::Cache(a) => {
+                    live[*a as usize] = true;
+                }
+                Node::Binary(_, a, b)
+                | Node::Round { input: a, multiple: b, .. }
+                | Node::Pow { base: a, exponent: b } => {
+                    live[*a as usize] = true;
+                    live[*b as usize] = true;
+                }
+                Node::Lerp { alpha, first, second } => {
+                    live[*alpha as usize] = true;
+                    live[*first as usize] = true;
+                    live[*second as usize] = true;
+                }
+                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                    live[*input as usize] = true;
+                    live[*when_in_range as usize] = true;
+                    live[*when_out_of_range as usize] = true;
+                }
+                Node::IntervalSelect { input, functions, .. } => {
+                    live[*input as usize] = true;
+                    for &f in functions {
+                        live[f as usize] = true;
+                    }
+                }
+                Node::Noise { shift_x, shift_z, .. } => {
+                    if let Some(sx) = *shift_x {
+                        live[sx as usize] = true;
+                    }
+                    if let Some(sz) = *shift_z {
+                        live[sz as usize] = true;
+                    }
+                }
+                Node::Spline(sp) => {
+                    for h in &sp.headers {
+                        live[h.coordinate as usize] = true;
+                    }
+                }
+                Node::Slice { .. }
+                | Node::Beardifier
+                | Node::Interpolated { .. }
+                | Node::FindTopSurface { .. }
+                | Node::OldBlendedNoise(_)
+                | Node::EndIsland(_)
+                | Node::DistanceToPoint { .. } => return false,
+            }
+        }
+
+        thread_local! {
+            static BATCH16_SCRATCH: std::cell::RefCell<Vec<[f32; 16]>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        BATCH16_SCRATCH.with(|cell| {
+            let mut vals = cell.borrow_mut();
+            if vals.len() < len {
+                vals.resize(len, [0.0f32; 16]);
+            }
+            let mut x_buf = [0.0f64; 16];
+            let mut z_buf = [0.0f64; 16];
+            for idx in 0..len {
+                if !live[idx] {
+                    continue;
+                }
+                let row: [f32; 16] = match &self.nodes[idx] {
+                    Node::Constant(c) => [*c; 16],
+                    Node::BlendAlpha => [1.0f32; 16],
+                    Node::BlendOffset => [0.0f32; 16],
+                    Node::Cache(a) | Node::BlendDensity(a) => vals[*a as usize],
+                    Node::Unary(kind, a) => {
+                        let src = vals[*a as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = kind.apply(src[k]);
+                        }
+                        r
+                    }
+                    Node::Binary(kind, a, b) => {
+                        let va = vals[*a as usize];
+                        let vb = vals[*b as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = binary(*kind, va[k], || vb[k]);
+                        }
+                        r
+                    }
+                    Node::BinaryConst(kind, a, c, const_is_left) => {
+                        let va = vals[*a as usize];
+                        let mut r = [0.0f32; 16];
+                        if *const_is_left {
+                            for k in 0..16 {
+                                r[k] = binary(*kind, *c, || va[k]);
+                            }
+                        } else {
+                            for k in 0..16 {
+                                r[k] = binary(*kind, va[k], || *c);
+                            }
+                        }
+                        r
+                    }
+                    Node::Clamp { input, min, max } => {
+                        let src = vals[*input as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = mth::clamp_f32(src[k], *min, *max);
+                        }
+                        r
+                    }
+                    Node::Round { kind, input, multiple } => {
+                        let vi = vals[*input as usize];
+                        let vm = vals[*multiple as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = if vm[k] == 0.0 {
+                                vi[k]
+                            } else {
+                                kind.round_to_integer(vi[k] / vm[k]) * vm[k]
+                            };
+                        }
+                        r
+                    }
+                    Node::Pow { base, exponent } => {
+                        let vb = vals[*base as usize];
+                        let ve = vals[*exponent as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = (vb[k] as f64).powf(ve[k] as f64) as f32;
+                        }
+                        r
+                    }
+                    Node::Lerp { alpha, first, second } => {
+                        let va = vals[*alpha as usize];
+                        let vf = vals[*first as usize];
+                        let vs = vals[*second as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            let a = va[k];
+                            r[k] = if a == 0.0 {
+                                vf[k]
+                            } else if a == 1.0 {
+                                vs[k]
+                            } else {
+                                mth::lerp_f32(a, vf[k], vs[k])
+                            };
+                        }
+                        r
+                    }
+                    Node::Gradient {
+                        axis,
+                        tiling,
+                        from_coordinate,
+                        to_coordinate,
+                        from_value,
+                        to_value,
+                    } => {
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = gradient_at(
+                                *axis,
+                                *tiling,
+                                *from_coordinate,
+                                *to_coordinate,
+                                *from_value,
+                                *to_value,
+                                FunctionContext::new(xs[k], y0, zs[k]),
+                            );
+                        }
+                        r
+                    }
+                    Node::RangeChoice {
+                        input,
+                        min_inclusive,
+                        max_exclusive,
+                        when_in_range,
+                        when_out_of_range,
+                    } => {
+                        let vi = vals[*input as usize];
+                        let vin = vals[*when_in_range as usize];
+                        let vout = vals[*when_out_of_range as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            let v = vi[k];
+                            r[k] = if v >= *min_inclusive && v < *max_exclusive {
+                                vin[k]
+                            } else {
+                                vout[k]
+                            };
+                        }
+                        r
+                    }
+                    Node::IntervalSelect { input, thresholds, functions } => {
+                        let vi = vals[*input as usize];
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            let v = vi[k];
+                            let fi = thresholds.iter().position(|t| v < *t).unwrap_or(thresholds.len());
+                            r[k] = vals[functions[fi] as usize][k];
+                        }
+                        r
+                    }
+                    Node::Noise { noise, xz_scale, y_scale, shift_x, shift_z } => {
+                        match (*shift_x, *shift_z) {
+                            (Some(sx), Some(sz)) => {
+                                let vsx = vals[sx as usize];
+                                let vsz = vals[sz as usize];
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * *xz_scale + vsx[k] as f64;
+                                    z_buf[k] = zs[k] as f64 * *xz_scale + vsz[k] as f64;
+                                }
+                            }
+                            (Some(sx), None) => {
+                                let vsx = vals[sx as usize];
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * *xz_scale + vsx[k] as f64;
+                                    z_buf[k] = zs[k] as f64 * *xz_scale;
+                                }
+                            }
+                            (None, Some(sz)) => {
+                                let vsz = vals[sz as usize];
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * *xz_scale;
+                                    z_buf[k] = zs[k] as f64 * *xz_scale + vsz[k] as f64;
+                                }
+                            }
+                            (None, None) => {
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * *xz_scale;
+                                    z_buf[k] = zs[k] as f64 * *xz_scale;
+                                }
+                            }
+                        }
+                        let mut r = [0.0f32; 16];
+                        self.noises[*noise as usize].get_xz_batch(
+                            &x_buf,
+                            y0 as f64 * *y_scale,
+                            &z_buf,
+                            &mut r,
+                        );
+                        r
+                    }
+                    Node::Shift { kind, noise } => {
+                        let n = &self.noises[*noise as usize];
+                        let mut r = [0.0f32; 16];
+                        match kind {
+                            ShiftKind::Shift => {
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * 0.25;
+                                    z_buf[k] = zs[k] as f64 * 0.25;
+                                }
+                                n.get_xz_batch(&x_buf, y0 as f64 * 0.25, &z_buf, &mut r);
+                                for v in &mut r {
+                                    *v *= 4.0;
+                                }
+                            }
+                            ShiftKind::ShiftA => {
+                                for k in 0..16 {
+                                    x_buf[k] = xs[k] as f64 * 0.25;
+                                    z_buf[k] = zs[k] as f64 * 0.25;
+                                }
+                                n.get_xz_batch(&x_buf, 0.0, &z_buf, &mut r);
+                                for v in &mut r {
+                                    *v *= 4.0;
+                                }
+                            }
+                            ShiftKind::ShiftB => {
+                                for k in 0..16 {
+                                    r[k] = 4.0 * n.get(zs[k] as f64 * 0.25, xs[k] as f64 * 0.25, 0.0);
+                                }
+                            }
+                        }
+                        r
+                    }
+                    Node::Spline(sp) => {
+                        let mut r = [0.0f32; 16];
+                        for k in 0..16 {
+                            r[k] = sp.eval(&mut |coord| vals[coord as usize][k]);
+                        }
+                        r
+                    }
+                    _ => unreachable!(),
+                };
+                vals[idx] = row;
+            }
+            *out = vals[root as usize];
+        });
+        true
+    }
+
+    /// Convenience wrapper over [`Self::try_eval_node_batch16`] at `self.root`.
+    #[inline]
+    pub(crate) fn try_eval_batch16(
+        &self,
+        xs: &[i32; 16],
+        y0: i32,
+        zs: &[i32; 16],
+        out: &mut [f32; 16],
+    ) -> bool {
+        self.try_eval_node_batch16(self.root, xs, y0, zs, out)
+    }
+
     /// The root's interpolated layer `(cell_size_xz, cell_size_y)` (`layer_of`, the node under `squeeze`/`min`/`add`
     /// that the fill interpolates). `None` when no `interpolated` node is reached.
     pub fn interpolated_cell_size(&self) -> Option<(i32, i32)> {
@@ -503,8 +1063,28 @@ impl DensityFunction {
     }
 
     /// The noise stack a `Noise` node samples (`NoiseFunction`'s table index).
+    #[inline(always)]
     pub(crate) fn noise_stack(&self, noise: u32) -> &NoiseStack {
         &self.noises[noise as usize]
+    }
+
+    /// The `BlendedNoise` + `FbmSet` pair an `OldBlendedNoise` node samples.
+    #[inline(always)]
+    pub(crate) fn blended_noise(&self, idx: u32) -> &(BlendedNoise, FbmSet) {
+        &self.blended[idx as usize]
+    }
+
+    /// True when peeling `Interpolated`/`Cache` wrappers from `root` lands on a
+    /// `Node::FindTopSurface` (which always returns an exact integer `f32` value).
+    pub(crate) fn is_find_top_surface_inner(&self) -> bool {
+        let mut idx = self.root;
+        loop {
+            match self.nodes[idx as usize] {
+                Node::Cache(inner) | Node::Interpolated { input: inner, .. } => idx = inner,
+                Node::FindTopSurface { .. } => return true,
+                _ => return false,
+            }
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -818,6 +1398,9 @@ impl DensityFunction {
                 return self.noises[*noise as usize].add_to_volume(x, y, z, *xz_scale, *y_scale, 1.0)
             }
             Node::Interpolated { input, .. } => return self.eval_volume_with(*input, x, y, z, blend),
+            Node::FindTopSurface { .. } => {
+                return self.eval_find_top_surface_memo(idx, x, y, z, blend, true);
+            }
             Node::BlendAlpha => {
                 if let Some(b) = blend {
                     return b.alpha(x, z);
@@ -848,6 +1431,9 @@ impl DensityFunction {
     /// The point evaluator with the blender's samples (see [`Self::eval_volume_with`]).
     fn eval_with(&self, idx: u32, ctx: FunctionContext, blend: Option<&dyn BlendSamples>) -> f32 {
         match &self.nodes[idx as usize] {
+            Node::FindTopSurface { .. } => {
+                return self.eval_find_top_surface_memo(idx, ctx.x, ctx.y, ctx.z, blend, false);
+            }
             Node::BlendAlpha => {
                 if let Some(b) = blend {
                     return b.alpha(ctx.x, ctx.z);
@@ -867,6 +1453,79 @@ impl DensityFunction {
             _ => {}
         }
         self.eval_node(idx, ctx, &mut |cidx, cctx| self.eval_with(cidx, cctx, blend))
+    }
+
+    /// Evaluate a `Node::FindTopSurface` with a TLS `y_inv` stamp memo so all Y-invariant
+    /// subtrees (`shift_x/z`, `continents`, `erosion`, `ridges`, `offset`/`factor` splines)
+    /// are computed at most once across `upper_bound` and all `probe_y` iterations (`FG3`).
+    fn eval_find_top_surface_memo(
+        &self,
+        idx: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        blend: Option<&dyn BlendSamples>,
+        volume_mode: bool,
+    ) -> f32 {
+        YINV_COL_MEMO.with(|cell| {
+            let Ok(mut memo) = cell.try_borrow_mut() else {
+                return self.eval_node(idx, FunctionContext::new(x, y, z), &mut |cidx, cctx| {
+                    if volume_mode {
+                        self.eval_volume_with(cidx, cctx.x, cctx.y, cctx.z, blend)
+                    } else {
+                        self.eval_with(cidx, cctx, blend)
+                    }
+                });
+            };
+            memo.begin(self.nodes.len());
+            self.eval_memo_node(idx, FunctionContext::new(x, y, z), x, z, blend, volume_mode, &mut memo)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_memo_node(
+        &self,
+        idx: u32,
+        ctx: FunctionContext,
+        col_x: i32,
+        col_z: i32,
+        blend: Option<&dyn BlendSamples>,
+        volume_mode: bool,
+        memo: &mut YInvColMemo,
+    ) -> f32 {
+        let i = idx as usize;
+        let cacheable = ctx.x == col_x && ctx.z == col_z && self.y_inv[i];
+        if cacheable && memo.stamps[i] == memo.stamp {
+            return memo.values[i];
+        }
+        let val = match &self.nodes[i] {
+            Node::Noise {
+                noise,
+                xz_scale,
+                y_scale,
+                shift_x: None,
+                shift_z: None,
+            } if volume_mode => {
+                self.noises[*noise as usize].add_to_volume(ctx.x, ctx.y, ctx.z, *xz_scale, *y_scale, 1.0)
+            }
+            Node::Interpolated { input, .. } if volume_mode => {
+                self.eval_memo_node(*input, ctx, col_x, col_z, blend, volume_mode, memo)
+            }
+            Node::BlendAlpha => blend.map_or(1.0, |b| b.alpha(ctx.x, ctx.z)),
+            Node::BlendOffset => blend.map_or(0.0, |b| b.offset(ctx.x, ctx.z)),
+            Node::BlendDensity(inner) => {
+                let v = self.eval_memo_node(*inner, ctx, col_x, col_z, blend, volume_mode, memo);
+                blend.map_or(v, |b| b.density(ctx.x, ctx.y, ctx.z, v))
+            }
+            _ => self.eval_node(idx, ctx, &mut |cidx, cctx| {
+                self.eval_memo_node(cidx, cctx, col_x, col_z, blend, volume_mode, memo)
+            }),
+        };
+        if cacheable {
+            memo.stamps[i] = memo.stamp;
+            memo.values[i] = val;
+        }
+        val
     }
 
     /// Evaluate node `idx`; children go through `intercept` so `NoiseChunk` can
@@ -1030,7 +1689,7 @@ impl DensityFunction {
                     .unwrap_or(thresholds.len());
                 intercept(functions[i], ctx)
             }
-            Node::Spline(s) => spline_apply(s, intercept, ctx),
+            Node::Spline(s) => s.eval(&mut |coord| intercept(coord, ctx)),
             // `CacheFunction` is a compile-time dedup marker and samples as its
             // input. `InterpolatedFunction.Sampler.sampleValue`
             // (`InterpolatedFunction`) is NOT the identity at a
@@ -1092,6 +1751,82 @@ impl DensityFunction {
                 let top_y = mth::floor_f32(upper / *cell_height as f32) * *cell_height;
                 if top_y <= *lower_bound {
                     return *lower_bound as f32;
+                }
+                // Zero-asset runtime algebraic fast path (`FG3`): match
+                // `c_outer * QuarterNegative((gradient_y + offset_yinv) * factor_yinv)`
+                // (standard Overworld `initial_density_without_jaggedness`), hoisting
+                // `offset` and `factor` out of the `probe_y` loop and jumping directly
+                // to the linear crossing verified in exact `f32`.
+                if let Some(pat) = self.match_find_top_surface_linear(*density) {
+                    let probe_ctx = FunctionContext::new(ctx.x, top_y, ctx.z);
+                    let off = intercept(pat.offset_node, probe_ctx);
+                    let fac = intercept(pat.factor_node, probe_ctx);
+                    let eval_y = |py: i32| -> f32 {
+                        let g = gradient_at(
+                            Axis::Y,
+                            TilingMode::ClampToEdge,
+                            pat.from_c,
+                            pat.to_c,
+                            pat.from_v,
+                            pat.to_v,
+                            FunctionContext::new(ctx.x, py, ctx.z),
+                        );
+                        let sum = if pat.grad_is_left { g + off } else { off + g };
+                        let prod = if pat.sum_is_left {
+                            binary(BinaryKind::Mul, sum, || fac)
+                        } else {
+                            binary(BinaryKind::Mul, fac, || sum)
+                        };
+                        let q = UnaryKind::QuarterNegative.apply(prod);
+                        if pat.c_is_left {
+                            binary(BinaryKind::Mul, pat.c_outer, || q)
+                        } else {
+                            binary(BinaryKind::Mul, q, || pat.c_outer)
+                        }
+                    };
+                    let step = *cell_height;
+                    let lo_y = *lower_bound;
+                    // Monotone decreasing gradient (`to_v < from_v`, `from_c < to_c`, `fac > 0`, `c_outer > 0`):
+                    // compute linear crossing and verify exact f32 boundary (`probe_y + step <= 0 && probe_y > 0`).
+                    if fac > 0.0
+                        && pat.c_outer > 0.0
+                        && pat.from_c < pat.to_c
+                        && pat.to_v < pat.from_v
+                        && step > 0
+                        && off.is_finite()
+                        && fac.is_finite()
+                    {
+                        let slope = (pat.to_v - pat.from_v) / (pat.to_c - pat.from_c) as f32;
+                        let y_cross = pat.from_c as f32 + (-off - pat.from_v) / slope;
+                        if y_cross.is_finite() {
+                            // Align `cand` to `top_y - k * step` just above `y_cross`.
+                            let raw_start = (y_cross.ceil() as i32).saturating_add(step);
+                            let mut probe_y = if raw_start >= top_y {
+                                top_y
+                            } else {
+                                let rem = (top_y - raw_start).rem_euclid(step);
+                                (raw_start + rem).min(top_y)
+                            };
+                            // Verify we didn't jump below an already-positive step.
+                            if probe_y >= top_y || eval_y(probe_y) <= 0.0 {
+                                while probe_y >= lo_y {
+                                    if eval_y(probe_y) > 0.0 {
+                                        return probe_y as f32;
+                                    }
+                                    probe_y -= step;
+                                }
+                                return lo_y as f32;
+                            }
+                        }
+                    }
+                    let mut probe_y = top_y;
+                    while probe_y >= lo_y {
+                        if eval_y(probe_y) > 0.0 {
+                            return probe_y as f32;
+                        }
+                        probe_y -= step;
+                    }
+                    return lo_y as f32;
                 }
                 let mut probe_y = top_y;
                 while probe_y >= *lower_bound {
@@ -1184,95 +1919,250 @@ pub(crate) fn gradient_at(
     }
 }
 
-/// `CubicSpline.apply` (`CubicSpline`) with a density-function
-/// coordinate (`SplineFunction.Sampler`).
-fn spline_apply(
-    s: &Spline,
-    intercept: &mut (impl FnMut(u32, FunctionContext) -> f32 + ?Sized),
-    ctx: FunctionContext,
-) -> f32 {
-    let input = intercept(s.coordinate, ctx);
-    let start =
-        mth::binary_search(0, s.locations.len() as i32, |i| input < s.locations[i as usize]) - 1;
-    let last = s.locations.len() as i32 - 1;
-    if start < 0 {
-        return linear_extend(input, s, &s.values[0], 0, intercept, ctx);
-    }
-    if start == last {
-        return linear_extend(input, s, &s.values[last as usize], last as usize, intercept, ctx);
-    }
-    let x1 = s.locations[start as usize];
-    let x2 = s.locations[start as usize + 1];
-    let t = (input - x1) / (x2 - x1);
-    let y1 = spline_value(&s.values[start as usize], intercept, ctx);
-    let y2 = spline_value(&s.values[start as usize + 1], intercept, ctx);
-    let d1 = s.derivatives[start as usize];
-    let d2 = s.derivatives[start as usize + 1];
-    let a = d1 * (x2 - x1) - (y2 - y1);
-    let b = -d2 * (x2 - x1) + (y2 - y1);
-    mth::lerp_f32(t, y1, y2) + t * (1.0 - t) * mth::lerp_f32(t, a, b)
+/// Per-thread stamp buffer for Y-invariant node memoization inside `FindTopSurface`.
+struct YInvColMemo {
+    stamp: u32,
+    stamps: Vec<u32>,
+    values: Vec<f32>,
 }
 
-fn spline_value(
-    v: &SplineValue,
-    intercept: &mut (impl FnMut(u32, FunctionContext) -> f32 + ?Sized),
-    ctx: FunctionContext,
-) -> f32 {
-    match v {
-        SplineValue::Constant(c) => *c,
-        SplineValue::Multi(s) => spline_apply(s, intercept, ctx),
-    }
-}
-
-/// `CubicSpline.linearExtend` (`CubicSpline`): the boundary point
-/// value plus its derivative times the distance past the boundary.
-fn linear_extend(
-    input: f32,
-    s: &Spline,
-    value: &SplineValue,
-    index: usize,
-    intercept: &mut (impl FnMut(u32, FunctionContext) -> f32 + ?Sized),
-    ctx: FunctionContext,
-) -> f32 {
-    let base = spline_value(value, intercept, ctx);
-    let d = s.derivatives[index];
-    if d == 0.0 {
-        base
-    } else {
-        base + d * (input - s.locations[index])
-    }
-}
-
-/// `EndIslandFunction.getHeightValue` (`EndIslandFunction`).
-fn end_height(island: &SimplexNoise, section_x: i32, section_z: i32) -> f32 {
-    let chunk_x = section_x / 2;
-    let chunk_z = section_z / 2;
-    let sub_x = section_x % 2;
-    let sub_z = section_z % 2;
-    let mut doffs = -100.0f32;
-    for xo in -12..=12i32 {
-        for zo in -12..=12i32 {
-            let total_x = chunk_x as i64 + xo as i64;
-            let total_z = chunk_z as i64 + zo as i64;
-            if total_x * total_x + total_z * total_z > 4096
-                && island.get_2d(total_x as f64, total_z as f64) < -0.9
-            {
-                let island_size = (mth::abs_f32(total_x as f32) * 3439.0
-                    + mth::abs_f32(total_z as f32) * 147.0)
-                    % 13.0
-                    + 9.0;
-                let xd = sub_x as f32 - xo as f32 * 2.0;
-                let zd = sub_z as f32 - zo as f32 * 2.0;
-                let new_doffs = mth::clamp_f32(
-                    100.0 - mth::sqrt_f32(xd * xd + zd * zd) * island_size,
-                    -100.0,
-                    80.0,
-                );
-                doffs = mth::java_max_f32(doffs, new_doffs);
-            }
+impl YInvColMemo {
+    fn new() -> Self {
+        Self {
+            stamp: 0,
+            stamps: Vec::new(),
+            values: Vec::new(),
         }
     }
-    doffs
+
+    #[inline]
+    fn begin(&mut self, node_count: usize) {
+        if self.stamps.len() < node_count {
+            self.stamps.resize(node_count, 0);
+            self.values.resize(node_count, 0.0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamps.fill(0);
+            self.stamp = 1;
+        }
+    }
+}
+
+thread_local! {
+    static YINV_COL_MEMO: std::cell::RefCell<YInvColMemo> =
+        std::cell::RefCell::new(YInvColMemo::new());
+}
+
+struct FindTopSurfaceLinear {
+    c_outer: f32,
+    c_is_left: bool,
+    from_c: i32,
+    to_c: i32,
+    from_v: f32,
+    to_v: f32,
+    offset_node: u32,
+    factor_node: u32,
+    grad_is_left: bool,
+    sum_is_left: bool,
+}
+
+impl DensityFunction {
+    #[inline]
+    fn peel_cache_idx(&self, mut idx: u32) -> u32 {
+        while let Node::Cache(inner) = self.nodes[idx as usize] {
+            idx = inner;
+        }
+        idx
+    }
+
+    fn match_find_top_surface_linear(&self, root: u32) -> Option<FindTopSurfaceLinear> {
+        let Node::BinaryConst(BinaryKind::Mul, q_node, c_outer, c_is_left) =
+            self.nodes[self.peel_cache_idx(root) as usize]
+        else {
+            return None;
+        };
+        let Node::Unary(UnaryKind::QuarterNegative, prod_node) =
+            self.nodes[self.peel_cache_idx(q_node) as usize]
+        else {
+            return None;
+        };
+        let Node::Binary(BinaryKind::Mul, ma, mb) =
+            self.nodes[self.peel_cache_idx(prod_node) as usize]
+        else {
+            return None;
+        };
+        let (sum_node, factor_node, sum_is_left) = if self.y_inv[mb as usize] {
+            (ma, mb, true)
+        } else if self.y_inv[ma as usize] {
+            (mb, ma, false)
+        } else {
+            return None;
+        };
+        let Node::Binary(BinaryKind::Add, aa, ab) =
+            self.nodes[self.peel_cache_idx(sum_node) as usize]
+        else {
+            return None;
+        };
+        let match_grad = |idx: u32| -> Option<(i32, i32, f32, f32)> {
+            match self.nodes[self.peel_cache_idx(idx) as usize] {
+                Node::Gradient {
+                    axis: Axis::Y,
+                    tiling: TilingMode::ClampToEdge,
+                    from_coordinate,
+                    to_coordinate,
+                    from_value,
+                    to_value,
+                } => Some((from_coordinate, to_coordinate, from_value, to_value)),
+                _ => None,
+            }
+        };
+        if let Some((from_c, to_c, from_v, to_v)) = match_grad(aa)
+            && self.y_inv[ab as usize]
+        {
+            return Some(FindTopSurfaceLinear {
+                c_outer,
+                c_is_left,
+                from_c,
+                to_c,
+                from_v,
+                to_v,
+                offset_node: ab,
+                factor_node,
+                grad_is_left: true,
+                sum_is_left,
+            });
+        }
+        if let Some((from_c, to_c, from_v, to_v)) = match_grad(ab)
+            && self.y_inv[aa as usize]
+        {
+            return Some(FindTopSurfaceLinear {
+                c_outer,
+                c_is_left,
+                from_c,
+                to_c,
+                from_v,
+                to_v,
+                offset_node: aa,
+                factor_node,
+                grad_is_left: false,
+                sum_is_left,
+            });
+        }
+        None
+    }
+}
+
+/// ABA-safe identity fingerprint of a `SimplexNoise` for TLS caching (`FG9`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct IslandKey {
+    perms_head: u64,
+    offset_x: u64,
+    offset_y: u64,
+}
+
+impl IslandKey {
+    #[inline]
+    fn of(island: &SimplexNoise) -> Self {
+        let head = u64::from_le_bytes([
+            island.base.perms[0],
+            island.base.perms[1],
+            island.base.perms[2],
+            island.base.perms[3],
+            island.base.perms[4],
+            island.base.perms[5],
+            island.base.perms[6],
+            island.base.perms[7],
+        ]);
+        Self {
+            perms_head: head,
+            offset_x: island.base.offset_x.to_bits(),
+            offset_y: island.base.offset_y.to_bits(),
+        }
+    }
+}
+
+const END_HEIGHT_CACHE_LEN: usize = 128;
+const END_THRESH_CACHE_LEN: usize = 1024;
+
+struct EndIslandTlsCache {
+    height_keys: [(IslandKey, i32, i32, bool); END_HEIGHT_CACHE_LEN],
+    height_vals: [f32; END_HEIGHT_CACHE_LEN],
+    thresh_keys: [(IslandKey, i64, i64, bool); END_THRESH_CACHE_LEN],
+    thresh_vals: [bool; END_THRESH_CACHE_LEN],
+}
+
+impl EndIslandTlsCache {
+    fn new() -> Self {
+        Self {
+            height_keys: [(IslandKey::default(), 0, 0, false); END_HEIGHT_CACHE_LEN],
+            height_vals: [0.0; END_HEIGHT_CACHE_LEN],
+            thresh_keys: [(IslandKey::default(), 0, 0, false); END_THRESH_CACHE_LEN],
+            thresh_vals: [false; END_THRESH_CACHE_LEN],
+        }
+    }
+}
+
+thread_local! {
+    static END_ISLAND_CACHE: std::cell::RefCell<EndIslandTlsCache> =
+        std::cell::RefCell::new(EndIslandTlsCache::new());
+}
+
+/// `EndIslandFunction.getHeightValue` (`EndIslandFunction`) with ABA-safe TLS caching
+/// of both `(section_x, section_z)` results and `island.get_2d(tx, tz) < -0.9` tiles (`FG9`).
+fn end_height(island: &SimplexNoise, section_x: i32, section_z: i32) -> f32 {
+    let key = IslandKey::of(island);
+    let h_slot = ((section_x.wrapping_mul(31) ^ section_z.wrapping_mul(131)) as usize)
+        & (END_HEIGHT_CACHE_LEN - 1);
+    END_ISLAND_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.height_keys[h_slot];
+        if entry.3 && entry.0 == key && entry.1 == section_x && entry.2 == section_z {
+            return cache.height_vals[h_slot];
+        }
+        let chunk_x = section_x / 2;
+        let chunk_z = section_z / 2;
+        let sub_x = section_x % 2;
+        let sub_z = section_z % 2;
+        let mut doffs = -100.0f32;
+        for xo in -12..=12i32 {
+            for zo in -12..=12i32 {
+                let total_x = chunk_x as i64 + xo as i64;
+                let total_z = chunk_z as i64 + zo as i64;
+                if total_x * total_x + total_z * total_z > 4096 {
+                    let t_slot = (((total_x as usize).wrapping_mul(73856093))
+                        ^ ((total_z as usize).wrapping_mul(19349663)))
+                        & (END_THRESH_CACHE_LEN - 1);
+                    let te = cache.thresh_keys[t_slot];
+                    let has_island = if te.3 && te.0 == key && te.1 == total_x && te.2 == total_z {
+                        cache.thresh_vals[t_slot]
+                    } else {
+                        let v = island.get_2d(total_x as f64, total_z as f64) < -0.9;
+                        cache.thresh_keys[t_slot] = (key, total_x, total_z, true);
+                        cache.thresh_vals[t_slot] = v;
+                        v
+                    };
+                    if has_island {
+                        let island_size = (mth::abs_f32(total_x as f32) * 3439.0
+                            + mth::abs_f32(total_z as f32) * 147.0)
+                            % 13.0
+                            + 9.0;
+                        let xd = sub_x as f32 - xo as f32 * 2.0;
+                        let zd = sub_z as f32 - zo as f32 * 2.0;
+                        let new_doffs = mth::clamp_f32(
+                            100.0 - mth::sqrt_f32(xd * xd + zd * zd) * island_size,
+                            -100.0,
+                            80.0,
+                        );
+                        doffs = mth::java_max_f32(doffs, new_doffs);
+                    }
+                }
+            }
+        }
+        cache.height_keys[h_slot] = (key, section_x, section_z, true);
+        cache.height_vals[h_slot] = doffs;
+        doffs
+    })
 }
 
 fn ty_name(s: &str) -> &str {
@@ -1396,12 +2286,8 @@ fn pure_node_key(node: &Node) -> Option<PureNodeKey> {
     })
 }
 
-fn spline_y_inv(spline: &Spline, y_inv: &[bool]) -> bool {
-    y_inv[spline.coordinate as usize]
-        && spline.values.iter().all(|v| match v {
-            SplineValue::Constant(_) => true,
-            SplineValue::Multi(inner) => spline_y_inv(inner, y_inv),
-        })
+fn spline_y_inv(spline: &FlatSpline, y_inv: &[bool]) -> bool {
+    spline.headers.iter().all(|h| y_inv[h.coordinate as usize])
 }
 
 /// Compiles one density document into a [`DensityFunction`].
@@ -1752,8 +2638,8 @@ impl<'a> Compiler<'a> {
                 })
             }
             "spline" => {
-                let spline = self.compile_spline(&v["spline"]);
-                self.push(Node::Spline(Box::new(spline)))
+                let spline = self.compile_flat_spline(&v["spline"]);
+                self.push(Node::Spline(spline))
             }
             "old_blended_noise" => {
                 let blended = BlendedNoise::from_json(v);
@@ -1902,27 +2788,59 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn compile_spline(&mut self, v: &Value) -> Spline {
-        let coord = self.compile_value(&v["coordinate"]);
+    fn compile_flat_spline(&mut self, v: &Value) -> FlatSpline {
+        let mut headers = Vec::new();
         let mut locations = Vec::new();
-        let mut values = Vec::new();
         let mut derivatives = Vec::new();
-        for p in v["points"].as_array().unwrap() {
+        let mut values = Vec::new();
+        self.compile_flat_spline_into(v, &mut headers, &mut locations, &mut derivatives, &mut values);
+        FlatSpline {
+            headers: headers.into_boxed_slice(),
+            locations: locations.into_boxed_slice(),
+            derivatives: derivatives.into_boxed_slice(),
+            values: values.into_boxed_slice(),
+        }
+    }
+
+    fn compile_flat_spline_into(
+        &mut self,
+        v: &Value,
+        headers: &mut Vec<FlatSplineHeader>,
+        locations: &mut Vec<f32>,
+        derivatives: &mut Vec<f32>,
+        values: &mut Vec<FlatSplineVal>,
+    ) -> u32 {
+        let coord = self.compile_value(&v["coordinate"]);
+        let points = v["points"].as_array().unwrap();
+        let hdr_idx = headers.len() as u32;
+        let off = locations.len() as u32;
+        let len = points.len();
+        headers.push(FlatSplineHeader {
+            coordinate: coord,
+            offset: off,
+            len: len as u16,
+        });
+        locations.reserve(len);
+        derivatives.reserve(len);
+        values.reserve(len);
+        // Reserve contiguous slots for this spline's points BEFORE recursing into sub-splines
+        // so `[off..off + len]` stays contiguous for binary search.
+        let base_idx = values.len();
+        for p in points {
             locations.push(p["location"].as_f64().unwrap() as f32);
             derivatives.push(p["derivative"].as_f64().unwrap() as f32);
+            values.push(FlatSplineVal::Constant(0.0));
+        }
+        for (k, p) in points.iter().enumerate() {
             let value = &p["value"];
             if value.is_object() && value.get("coordinate").is_some() {
-                values.push(SplineValue::Multi(Box::new(self.compile_spline(value))));
+                let sub = self.compile_flat_spline_into(value, headers, locations, derivatives, values);
+                values[base_idx + k] = FlatSplineVal::SubSpline(sub);
             } else {
-                values.push(SplineValue::Constant(value.as_f64().unwrap() as f32));
+                values[base_idx + k] = FlatSplineVal::Constant(value.as_f64().unwrap() as f32);
             }
         }
-        Spline {
-            coordinate: coord,
-            locations,
-            values,
-            derivatives,
-        }
+        hdr_idx
     }
 
     /// `DensityFunction.CompileContext.createNoiseSampler`
@@ -2059,7 +2977,7 @@ fn node_bounds(
                 .map(|f| max_v[*f as usize])
                 .fold(f32::NEG_INFINITY, f32::max),
         ),
-        Node::Spline(s) => spline_bounds(s),
+        Node::Spline(s) => s.bounds(),
         Node::Cache(input) | Node::Interpolated { input, .. } => {
             (min_v[*input as usize], max_v[*input as usize])
         }
@@ -2074,20 +2992,6 @@ fn node_bounds(
         // (`DistanceToPointFunction`).
         Node::DistanceToPoint { .. } => (0.0, inf),
     }
-}
-
-fn spline_bounds(s: &Spline) -> (f32, f32) {
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for v in &s.values {
-        let (a, b) = match v {
-            SplineValue::Constant(c) => (*c, *c),
-            SplineValue::Multi(inner) => spline_bounds(inner),
-        };
-        lo = lo.min(a);
-        hi = hi.max(b);
-    }
-    (lo, hi)
 }
 
 fn unary_bounds(kind: UnaryKind, lo: f32, hi: f32) -> (f32, f32) {

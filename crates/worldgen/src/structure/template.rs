@@ -455,7 +455,18 @@ impl StructureTemplate {
     /// Load one template from raw `.nbt` bytes — the datapack-overlay
     /// twin of [`Self::load`] (`RegistrySet::template_nbt`). Same
     /// gzip sniffing (`NbtIo.readCompressed`, `NbtIo`).
+    ///
+    /// Uses a zero-DOM streaming binary NBT parser (`EG10`) so the ~99.5% of
+    /// template blocks without block-entity NBT allocate zero `IndexMap`/`String`s,
+    /// falling back to the full DOM loader on any non-standard NBT layout.
     pub fn load_bytes(id: &str, bytes: &[u8]) -> Result<Self, String> {
+        if let Some(template) = try_load_template_streaming(id, bytes) {
+            return Ok(template);
+        }
+        Self::load_bytes_dom(id, bytes)
+    }
+
+    fn load_bytes_dom(id: &str, bytes: &[u8]) -> Result<Self, String> {
         let (name, tag) = if bytes.starts_with(&[0x1f, 0x8b]) {
             mc_nbt::binary::read_gzip_named_with(bytes, &mut mc_nbt::Accounter::unlimited())
         } else {
@@ -2418,4 +2429,502 @@ mod tests {
         assert_eq!(template_piece.marked, vec![position]);
     }
 
+    /// `EG10` parity: streaming binary NBT template loader matches the full DOM loader
+    /// bit-for-bit across diverse real embedded templates (multi-palette, BEs, entities).
+    #[test]
+    fn streaming_template_loader_matches_dom_loader() {
+        let mut tested = 0usize;
+        let ids: Vec<&str> = crate::structure::assets::structure_nbt_ids()
+            .into_iter()
+            .take(80)
+            .collect();
+        for id in ids {
+            let bytes = crate::structure::assets::structure_nbt(id).expect("embedded bytes");
+            let dom = StructureTemplate::load_bytes_dom(id, bytes).expect("dom load");
+            let stream = try_load_template_streaming(id, bytes)
+                .unwrap_or_else(|| panic!("streaming parser fell back on vanilla template {id}"));
+            assert_eq!(stream.size, dom.size, "{id} size");
+            assert_eq!(stream.palettes.len(), dom.palettes.len(), "{id} palettes.len");
+            for (pi, (sp, dp)) in stream.palettes.iter().zip(dom.palettes.iter()).enumerate() {
+                assert_eq!(sp.blocks, dp.blocks, "{id} palette {pi} blocks");
+            }
+            assert_eq!(stream.entities.len(), dom.entities.len(), "{id} entities.len");
+            for (ei, (se, de)) in stream.entities.iter().zip(dom.entities.iter()).enumerate() {
+                assert_eq!(se.pos.x.to_bits(), de.pos.x.to_bits(), "{id} entity {ei} x");
+                assert_eq!(se.pos.y.to_bits(), de.pos.y.to_bits(), "{id} entity {ei} y");
+                assert_eq!(se.pos.z.to_bits(), de.pos.z.to_bits(), "{id} entity {ei} z");
+                assert_eq!(se.block_pos, de.block_pos, "{id} entity {ei} block_pos");
+                assert_eq!(se.nbt, de.nbt, "{id} entity {ei} nbt");
+            }
+            tested += 1;
+        }
+        assert!(tested >= 50, "expected >= 50 embedded templates tested, got {tested}");
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// EG10: Zero-DOM streaming binary NBT reader for StructureTemplate
+// ---------------------------------------------------------------------------
+
+struct NbtCursor<'a> {
+    cur: &'a [u8],
+}
+
+impl<'a> NbtCursor<'a> {
+    #[inline]
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.cur.len() < n {
+            return None;
+        }
+        let (head, tail) = self.cur.split_at(n);
+        self.cur = tail;
+        Some(head)
+    }
+
+    #[inline]
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    #[inline]
+    fn i32(&mut self) -> Option<i32> {
+        let b = self.take(4)?;
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn f64(&mut self) -> Option<f64> {
+        let b = self.take(8)?;
+        Some(f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    /// Zero-copy ASCII MUTF-8 string reader; returns `None` on non-ASCII so caller
+    /// falls back cleanly to full MUTF-8 DOM decoding.
+    #[inline]
+    fn ascii_utf(&mut self) -> Option<&'a str> {
+        let len = self.u16()? as usize;
+        let bytes = self.take(len)?;
+        if bytes.iter().all(|&b| b != 0 && b < 0x80) {
+            // SAFETY: all bytes are 1..=127, valid UTF-8.
+            Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+        } else {
+            None
+        }
+    }
+
+    fn skip_payload(&mut self, tag_id: u8, depth: u32) -> Option<()> {
+        if depth > 512 {
+            return None;
+        }
+        const FIXED: [usize; 7] = [0, 1, 2, 4, 8, 4, 8];
+        match tag_id {
+            1..=6 => {
+                self.take(FIXED[tag_id as usize])?;
+            }
+            7 | 11 | 12 => {
+                let n = usize::try_from(self.i32()?).ok()?;
+                let width = match tag_id {
+                    7 => 1,
+                    11 => 4,
+                    _ => 8,
+                };
+                self.take(n.checked_mul(width)?)?;
+            }
+            8 => {
+                let len = self.u16()? as usize;
+                self.take(len)?;
+            }
+            9 => {
+                let elem = self.u8()?;
+                let n = usize::try_from(self.i32()?).ok()?;
+                if n > 0 {
+                    match elem {
+                        0 => return None,
+                        1..=6 => {
+                            self.take(n.checked_mul(FIXED[elem as usize])?)?;
+                        }
+                        _ => {
+                            for _ in 0..n {
+                                self.skip_payload(elem, depth + 1)?;
+                            }
+                        }
+                    }
+                }
+            }
+            10 => loop {
+                let eid = self.u8()?;
+                if eid == 0 {
+                    break;
+                }
+                let klen = self.u16()? as usize;
+                self.take(klen)?;
+                self.skip_payload(eid, depth + 1)?;
+            },
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn read_int_list3(&mut self) -> Option<[i32; 3]> {
+        let elem = self.u8()?;
+        let count = usize::try_from(self.i32()?).ok()?;
+        let mut out = [0i32; 3];
+        if count == 0 {
+            return Some(out);
+        }
+        if elem != 3 {
+            return None;
+        }
+        for i in 0..count {
+            let v = self.i32()?;
+            if i < 3 {
+                out[i] = v;
+            }
+        }
+        Some(out)
+    }
+
+    fn read_double_list3(&mut self) -> Option<[f64; 3]> {
+        let elem = self.u8()?;
+        let count = usize::try_from(self.i32()?).ok()?;
+        let mut out = [0.0f64; 3];
+        if count == 0 {
+            return Some(out);
+        }
+        if elem != 6 {
+            return None;
+        }
+        for i in 0..count {
+            let v = self.f64()?;
+            if i < 3 {
+                out[i] = v;
+            }
+        }
+        Some(out)
+    }
+
+    fn read_block_state_compound(&mut self) -> Option<BlockState> {
+        let mut name_id: Option<&'a str> = None;
+        let mut name_legacy: Option<&'a str> = None;
+        let mut props_slice: Option<&'a [u8]> = None;
+        let mut props_legacy: Option<&'a [u8]> = None;
+        loop {
+            let eid = self.u8()?;
+            if eid == 0 {
+                break;
+            }
+            let key = self.ascii_utf()?;
+            match (key, eid) {
+                ("id", 8) => name_id = Some(self.ascii_utf()?),
+                ("Name", 8) => name_legacy = Some(self.ascii_utf()?),
+                ("properties", 10) => {
+                    props_slice = Some(self.cur);
+                    self.skip_payload(10, 1)?;
+                }
+                ("Properties", 10) => {
+                    props_legacy = Some(self.cur);
+                    self.skip_payload(10, 1)?;
+                }
+                _ => self.skip_payload(eid, 1)?,
+            }
+        }
+        let raw_name = name_id.or(name_legacy)?;
+        let owned;
+        let name = if raw_name.contains(':') {
+            raw_name
+        } else {
+            owned = format!("minecraft:{raw_name}");
+            &owned
+        };
+        let mut state = Block::from_name(name)?.default_state();
+        if let Some(pbytes) = props_slice.or(props_legacy) {
+            let mut pc = NbtCursor { cur: pbytes };
+            loop {
+                let peid = pc.u8()?;
+                if peid == 0 {
+                    break;
+                }
+                let pk = pc.ascii_utf()?;
+                if peid == 8 {
+                    let pv = pc.ascii_utf()?;
+                    if let Some(s) = state.with_property(pk, pv) {
+                        state = s;
+                    }
+                } else {
+                    pc.skip_payload(peid, 2)?;
+                }
+            }
+        }
+        Some(state)
+    }
+
+    fn read_palette_list(&mut self) -> Option<Vec<BlockState>> {
+        let elem = self.u8()?;
+        let count = usize::try_from(self.i32()?).ok()?;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if elem != 10 {
+            return None;
+        }
+        let mut states = Vec::with_capacity(count);
+        for _ in 0..count {
+            // `nbt_block_state` returns `None` for unknown block names -> `BlockState::AIR`.
+            // Our `read_block_state_compound` may return `None` on non-ASCII or unknown block;
+            // fall back cleanly on `None` so unknown blocks still match DOM exactly.
+            states.push(self.read_block_state_compound()?);
+        }
+        Some(states)
+    }
+
+    fn read_named_compound_at(&mut self, entry_start: &'a [u8]) -> Option<Compound> {
+        let mut sub = entry_start;
+        let (_, tag) = mc_nbt::binary::read_named_from(&mut sub).ok()?;
+        self.cur = sub;
+        match tag {
+            Tag::Compound(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+fn build_palette_from_raw(
+    states: &[BlockState],
+    raw_blocks: &[(BlockPos, i32, Option<Box<Compound>>)],
+) -> Palette {
+    let mut full_block_list = Vec::with_capacity(raw_blocks.len());
+    let mut block_entities_list = Vec::new();
+    let mut other_blocks_list = Vec::new();
+    for (pos, index, nbt) in raw_blocks {
+        let state = usize::try_from(*index)
+            .ok()
+            .and_then(|u| states.get(u))
+            .copied()
+            .unwrap_or(BlockState::AIR);
+        let info = StructureBlockInfo {
+            pos: *pos,
+            state,
+            nbt: nbt.clone(),
+        };
+        if info.nbt.is_some() {
+            block_entities_list.push(info);
+        } else if info.state.physics().is_collision_shape_full_block {
+            full_block_list.push(info);
+        } else {
+            other_blocks_list.push(info);
+        }
+    }
+    let key = |b: &StructureBlockInfo| (b.pos.y, b.pos.x, b.pos.z);
+    full_block_list.sort_by_key(key);
+    other_blocks_list.sort_by_key(key);
+    block_entities_list.sort_by_key(key);
+    let mut blocks = full_block_list;
+    blocks.extend(other_blocks_list);
+    blocks.extend(block_entities_list);
+    Palette {
+        blocks,
+        cached_jigsaws: OnceLock::new(),
+    }
+}
+
+fn build_palette_from_raw_owned(
+    states: &[BlockState],
+    raw_blocks: Vec<(BlockPos, i32, Option<Box<Compound>>)>,
+) -> Palette {
+    let mut full_block_list = Vec::with_capacity(raw_blocks.len());
+    let mut block_entities_list = Vec::new();
+    let mut other_blocks_list = Vec::new();
+    for (pos, index, nbt) in raw_blocks {
+        let state = usize::try_from(index)
+            .ok()
+            .and_then(|u| states.get(u))
+            .copied()
+            .unwrap_or(BlockState::AIR);
+        let info = StructureBlockInfo { pos, state, nbt };
+        if info.nbt.is_some() {
+            block_entities_list.push(info);
+        } else if info.state.physics().is_collision_shape_full_block {
+            full_block_list.push(info);
+        } else {
+            other_blocks_list.push(info);
+        }
+    }
+    let key = |b: &StructureBlockInfo| (b.pos.y, b.pos.x, b.pos.z);
+    full_block_list.sort_by_key(key);
+    other_blocks_list.sort_by_key(key);
+    block_entities_list.sort_by_key(key);
+    let mut blocks = full_block_list;
+    blocks.extend(other_blocks_list);
+    blocks.extend(block_entities_list);
+    Palette {
+        blocks,
+        cached_jigsaws: OnceLock::new(),
+    }
+}
+
+fn try_load_template_streaming(id: &str, bytes: &[u8]) -> Option<StructureTemplate> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        thread_local! {
+            static GZIP_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        GZIP_BUF.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            raw.clear();
+            let mut dec = flate2::read::GzDecoder::new(bytes);
+            std::io::Read::read_to_end(&mut dec, &mut raw).ok()?;
+            let res = parse_template_nbt_streaming(id, &raw);
+            if raw.capacity() > 1024 * 1024 {
+                *raw = Vec::new();
+            }
+            res
+        })
+    } else {
+        parse_template_nbt_streaming(id, bytes)
+    }
+}
+
+fn parse_template_nbt_streaming(id: &str, raw: &[u8]) -> Option<StructureTemplate> {
+    let mut c = NbtCursor { cur: raw };
+    if c.u8()? != 10 {
+        return None;
+    }
+    let root_name_len = c.u16()? as usize;
+    c.take(root_name_len)?;
+
+    let mut size = (0i32, 0i32, 0i32);
+    let mut single_palette: Option<Vec<BlockState>> = None;
+    let mut multi_palettes: Option<Vec<Vec<BlockState>>> = None;
+    let mut raw_blocks: Vec<(BlockPos, i32, Option<Box<Compound>>)> = Vec::new();
+    let mut entities: Vec<StructureEntityInfo> = Vec::new();
+
+    loop {
+        let eid = c.u8()?;
+        if eid == 0 {
+            break;
+        }
+        let key = c.ascii_utf()?;
+        match (key, eid) {
+            ("size", 9) => {
+                let s = c.read_int_list3()?;
+                size = (s[0], s[1], s[2]);
+            }
+            ("palette", 9) => {
+                single_palette = Some(c.read_palette_list()?);
+            }
+            ("palettes", 9) => {
+                let elem = c.u8()?;
+                let count = usize::try_from(c.i32()?).ok()?;
+                let mut plist = Vec::with_capacity(count);
+                if count > 0 {
+                    if elem != 9 {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        plist.push(c.read_palette_list()?);
+                    }
+                }
+                multi_palettes = Some(plist);
+            }
+            ("blocks", 9) => {
+                let elem = c.u8()?;
+                let count = usize::try_from(c.i32()?).ok()?;
+                raw_blocks.clear();
+                if count > 0 {
+                    if elem != 10 {
+                        return None;
+                    }
+                    raw_blocks.reserve(count);
+                    for _ in 0..count {
+                        let mut pos = BlockPos::ZERO;
+                        let mut state_idx = 0i32;
+                        let mut nbt: Option<Box<Compound>> = None;
+                        loop {
+                            let entry_start = c.cur;
+                            let bid = c.u8()?;
+                            if bid == 0 {
+                                break;
+                            }
+                            let bk = c.ascii_utf()?;
+                            match (bk, bid) {
+                                ("pos", 9) => {
+                                    let p = c.read_int_list3()?;
+                                    pos = BlockPos::new(p[0], p[1], p[2]);
+                                }
+                                ("state", 3) => state_idx = c.i32()?,
+                                ("nbt", 10) => {
+                                    nbt = Some(Box::new(c.read_named_compound_at(entry_start)?));
+                                }
+                                _ => c.skip_payload(bid, 2)?,
+                            }
+                        }
+                        raw_blocks.push((pos, state_idx, nbt));
+                    }
+                }
+            }
+            ("entities", 9) => {
+                let elem = c.u8()?;
+                let count = usize::try_from(c.i32()?).ok()?;
+                entities.clear();
+                if count > 0 {
+                    if elem != 10 {
+                        return None;
+                    }
+                    entities.reserve(count);
+                    for _ in 0..count {
+                        let mut pos = [0.0f64; 3];
+                        let mut bpos = [0i32; 3];
+                        let mut nbt: Option<Compound> = None;
+                        loop {
+                            let entry_start = c.cur;
+                            let fid = c.u8()?;
+                            if fid == 0 {
+                                break;
+                            }
+                            let fk = c.ascii_utf()?;
+                            match (fk, fid) {
+                                ("pos", 9) => pos = c.read_double_list3()?,
+                                ("blockPos", 9) => bpos = c.read_int_list3()?,
+                                ("nbt", 10) => {
+                                    nbt = Some(c.read_named_compound_at(entry_start)?);
+                                }
+                                _ => c.skip_payload(fid, 2)?,
+                            }
+                        }
+                        if let Some(nbt) = nbt {
+                            entities.push(StructureEntityInfo {
+                                pos: Vec3::new(pos[0], pos[1], pos[2]),
+                                block_pos: BlockPos::new(bpos[0], bpos[1], bpos[2]),
+                                nbt,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => c.skip_payload(eid, 1)?,
+        }
+    }
+
+    let palettes = if let Some(multi) = multi_palettes {
+        multi
+            .iter()
+            .map(|states| build_palette_from_raw(states, &raw_blocks))
+            .collect()
+    } else {
+        let states = single_palette.unwrap_or_default();
+        vec![build_palette_from_raw_owned(&states, raw_blocks)]
+    };
+
+    Some(StructureTemplate {
+        id: id.to_string(),
+        size,
+        palettes,
+        entities,
+    })
 }

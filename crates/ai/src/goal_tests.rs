@@ -117,6 +117,7 @@ impl Harness {
             controls: &mut self.ai.controls,
             actions: &mut self.actions,
             random: &mut self.rng,
+            sensing: None,
         }
     }
 
@@ -951,6 +952,7 @@ fn defend_village_target_goal_resets_stale_potential_target() {
             controls: &mut controls,
             actions: &mut actions,
             random: &mut rng,
+            sensing: None,
         };
         assert!(goal.can_use(&mut ctx), "golem acquires offender at rep -120");
         goal.start(&mut ctx);
@@ -969,6 +971,7 @@ fn defend_village_target_goal_resets_stale_potential_target() {
             controls: &mut controls,
             actions: &mut actions,
             random: &mut rng,
+            sensing: None,
         };
         assert!(
             !goal.can_use(&mut ctx),
@@ -1452,6 +1455,7 @@ fn h6_selector_preserves_cadence_and_rng_draw_order() {
             let mut ctx = GoalCtx {
                 mob: &mut mob, world: &world, nav: &mut nav,
                 controls: &mut controls, actions: &mut actions, random: &mut rng,
+                sensing: None,
             };
             selector.server_ai_step(tick, entity_id, &mut ctx);
             assert_eq!(&rng.0[before..], if full { &[5, 13][..] } else { &[][..] });
@@ -1485,6 +1489,7 @@ fn h6_selector_lock_indices_preserve_replacement_and_cleanup() {
     let mut ctx = GoalCtx {
         mob: &mut mob, world: &world, nav: &mut nav,
         controls: &mut controls, actions: &mut actions, random: &mut rng,
+        sensing: None,
     };
     selector.tick(&mut ctx);
     assert!(selector.is_running(low));
@@ -1561,6 +1566,7 @@ fn h6_player_search_preserves_targeting_without_entity_queries() {
     let mut ctx = GoalCtx {
         mob: &mut mob, world: &world, nav: &mut nav,
         controls: &mut controls, actions: &mut actions, random: &mut rng,
+        sensing: None,
     };
     let cond = TargetingConditions::for_non_combat().ignore_line_of_sight().range(10.0);
     let has_food = |p: &EntityRef| p.main_hand == wheat || p.off_hand == wheat;

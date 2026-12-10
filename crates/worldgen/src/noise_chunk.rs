@@ -11,7 +11,7 @@ use crate::aquifer::{
 use crate::blender::{BlendOutput, Blender, CarvingFilter};
 use crate::density::{BinaryKind, BlendSamples, DensityFunction, FunctionContext, Node, UnaryKind};
 use crate::mth;
-use crate::random_state::RandomState;
+use crate::random_state::{PrelimCache, RandomState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WrapKind {
@@ -49,9 +49,30 @@ fn fill_cell_value(ip: &NoiseInterpolator, in_x: i32, in_y: i32, in_z: i32, xz_i
     value
 }
 
-/// 4×8 specialization of [`fill_interpolated_cell`], vectorized across the 4 contiguous `z` lanes.
+/// 4×8 specialization of [`fill_interpolated_cell`], vectorized 16-wide (AVX-512)
+/// or 8-wide (AVX2) across the 16 `(x, z)` lanes of each Y-slice. Strictly non-FMA
+/// (`mul` + `add`) and preserves `-0.0` via `v_0 + step * 0.0` for bit-exact parity.
 #[inline(always)]
 fn fill_interpolated_cell_4x8(ip: &mut NoiseInterpolator) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            unsafe { fill_interpolated_cell_4x8_avx512(ip) };
+            return;
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { fill_interpolated_cell_4x8_avx2(ip) };
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { fill_interpolated_cell_4x8_avx2(ip) };
+                return;
+            }
+        }
+    }
     let dst = &mut ip.cell_values[..128];
     const AZ: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
     let mut v00 = [0.0f32; 4];
@@ -90,6 +111,94 @@ fn fill_interpolated_cell_4x8(ip: &mut NoiseInterpolator) {
                 val[z] += step[z];
             }
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn fill_interpolated_cell_4x8_avx512(ip: &mut NoiseInterpolator) {
+    use std::arch::x86_64::*;
+    let dst = ip.cell_values.as_mut_ptr();
+    // 16 lanes = [x=0 z=0..3, x=1 z=0..3, x=2 z=0..3, x=3 z=0..3].
+    let az = _mm512_setr_ps(
+        0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75,
+        0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75,
+    );
+    let ax = _mm512_setr_ps(
+        0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25,
+        0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 0.75,
+    );
+    let n000 = _mm512_set1_ps(ip.noise000);
+    let n010 = _mm512_set1_ps(ip.noise010);
+    let n100 = _mm512_set1_ps(ip.noise100);
+    let n110 = _mm512_set1_ps(ip.noise110);
+    let d00 = _mm512_set1_ps(ip.noise001 - ip.noise000);
+    let d01 = _mm512_set1_ps(ip.noise011 - ip.noise010);
+    let d10 = _mm512_set1_ps(ip.noise101 - ip.noise100);
+    let d11 = _mm512_set1_ps(ip.noise111 - ip.noise110);
+
+    let v00 = _mm512_add_ps(n000, _mm512_mul_ps(az, d00));
+    let v01 = _mm512_add_ps(n010, _mm512_mul_ps(az, d01));
+    let v10 = _mm512_add_ps(n100, _mm512_mul_ps(az, d10));
+    let v11 = _mm512_add_ps(n110, _mm512_mul_ps(az, d11));
+
+    let v_0 = _mm512_add_ps(v00, _mm512_mul_ps(ax, _mm512_sub_ps(v10, v00)));
+    let v_1 = _mm512_add_ps(v01, _mm512_mul_ps(ax, _mm512_sub_ps(v11, v01)));
+    let step = _mm512_mul_ps(_mm512_sub_ps(v_1, v_0), _mm512_set1_ps(0.125));
+    let mut val = _mm512_add_ps(v_0, _mm512_mul_ps(step, _mm512_setzero_ps()));
+
+    for y in 0..8usize {
+        unsafe { _mm512_storeu_ps(dst.add((7 - y) * 16), val) };
+        val = _mm512_add_ps(val, step);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_interpolated_cell_4x8_avx2(ip: &mut NoiseInterpolator) {
+    use std::arch::x86_64::*;
+    let dst = ip.cell_values.as_mut_ptr();
+    let az = _mm256_setr_ps(0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75);
+    let ax_lo = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25);
+    let ax_hi = _mm256_setr_ps(0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 0.75);
+    let n000 = _mm256_set1_ps(ip.noise000);
+    let n010 = _mm256_set1_ps(ip.noise010);
+    let n100 = _mm256_set1_ps(ip.noise100);
+    let n110 = _mm256_set1_ps(ip.noise110);
+    let d00 = _mm256_set1_ps(ip.noise001 - ip.noise000);
+    let d01 = _mm256_set1_ps(ip.noise011 - ip.noise010);
+    let d10 = _mm256_set1_ps(ip.noise101 - ip.noise100);
+    let d11 = _mm256_set1_ps(ip.noise111 - ip.noise110);
+
+    let v00 = _mm256_add_ps(n000, _mm256_mul_ps(az, d00));
+    let v01 = _mm256_add_ps(n010, _mm256_mul_ps(az, d01));
+    let v10 = _mm256_add_ps(n100, _mm256_mul_ps(az, d10));
+    let v11 = _mm256_add_ps(n110, _mm256_mul_ps(az, d11));
+    let dv0 = _mm256_sub_ps(v10, v00);
+    let dv1 = _mm256_sub_ps(v11, v01);
+    let c125 = _mm256_set1_ps(0.125);
+    let zero = _mm256_setzero_ps();
+
+    let v_0_lo = _mm256_add_ps(v00, _mm256_mul_ps(ax_lo, dv0));
+    let v_1_lo = _mm256_add_ps(v01, _mm256_mul_ps(ax_lo, dv1));
+    let step_lo = _mm256_mul_ps(_mm256_sub_ps(v_1_lo, v_0_lo), c125);
+    let mut val_lo = _mm256_add_ps(v_0_lo, _mm256_mul_ps(step_lo, zero));
+
+    let v_0_hi = _mm256_add_ps(v00, _mm256_mul_ps(ax_hi, dv0));
+    let v_1_hi = _mm256_add_ps(v01, _mm256_mul_ps(ax_hi, dv1));
+    let step_hi = _mm256_mul_ps(_mm256_sub_ps(v_1_hi, v_0_hi), c125);
+    let mut val_hi = _mm256_add_ps(v_0_hi, _mm256_mul_ps(step_hi, zero));
+
+    for y in 0..8usize {
+        let row = (7 - y) * 16;
+        unsafe {
+            _mm256_storeu_ps(dst.add(row), val_lo);
+            _mm256_storeu_ps(dst.add(row + 8), val_hi);
+        }
+        val_lo = _mm256_add_ps(val_lo, step_lo);
+        val_hi = _mm256_add_ps(val_hi, step_hi);
     }
 }
 
@@ -145,10 +254,32 @@ struct CacheOnce {
     last_array_counter: i64,
     last_value: f32,
     last_array: Vec<f32>,
+    /// Bitmask of Y-indices populated in `last_array` for `last_array_counter` (`EG2`).
+    cached_mask: u64,
 }
 
 struct UniformY {
     last: Option<((i32, i32), f32)>,
+    /// Precomputed 5×5 chunk-corner grid (`FG5`: `x_idx * 5 + z_idx`) when unblended `cell_count_xz == 4`.
+    grid: Option<([f32; 25], i32, i32, i32)>,
+}
+
+/// Zero-asset runtime `RangeChoice` interpolator pruning plan (`FG2`):
+/// when `final_density` gates a set of interpolators (`guarded_mask`, e.g., Overworld
+/// noodle cave thickness/ridge_a/ridge_b) strictly inside `when_out_of_range` of a
+/// `RangeChoice(ip_toggle, min_inc..max_exc, const, ...)` whose `when_in_range` uses
+/// no interpolators, we pre-evaluate `ip_toggle`'s 5×5×ny grid once and skip computing
+/// all dead corners of the guarded interpolators (and skip their `fill_interpolated_cell`).
+struct RangeGuardPlan {
+    toggle_ip: usize,
+    min_inc: f32,
+    max_exc: f32,
+    guarded_mask: u64,
+    toggle_grid: Vec<f32>,
+    nx: usize,
+    nz: usize,
+    ny: usize,
+    populated: bool,
 }
 
 struct CacheAllInCell {
@@ -201,6 +332,11 @@ struct NoiseInterp {
     prelim_local: FxHashMap<i64, i32>,
     /// The in-cell offsets of a cell's points in `select_cell_yz`'s order ([`cell_point_order`]).
     cell_points: std::borrow::Cow<'static, [[i32; 3]]>,
+    /// Per-column hoisted 3D `NoiseStackColumn` & `BlendedNoiseColumn` caches for runtime
+    /// point-evaluated nodes (`Min`/`Max`/`Mul`/`fill_directly`), reset when `(x, z)` changes.
+    col_cache_xz: (i32, i32),
+    col_noises: Vec<((u32, u64), crate::synth263::NoiseStackColumn)>,
+    col_blended: Vec<(u32, crate::synth263::BlendedNoiseColumn)>,
 }
 
 /// `NoiseChunk` (`NoiseChunk`).
@@ -228,7 +364,11 @@ pub struct NoiseChunk {
     /// Direct `(fn_i, noise_idx, xz_scale, y_scale)` bindings for pure unshifted
     /// `Node::Noise` aquifer channels `[Barrier, Floodedness, Spread, Lava]`.
     direct_aquifer_noises: [Option<(usize, u32, f64, f64)>; 4],
-    prelim_cache: std::sync::Arc<parking_lot::Mutex<FxHashMap<i64, i32>>>,
+    prelim_cache: std::sync::Arc<PrelimCache>,
+    /// Optional zero-asset runtime `RangeChoice` interpolator pruning plan (`FG2`).
+    range_guard: Option<RangeGuardPlan>,
+    /// Whether the 25-corner 2D `y_inv` pre-pass (`FG5`) has populated `final_fn`'s `UniformY` grids.
+    yinv_prepassed: bool,
     /// The chunk's block box (`NoiseChunk.volume()`).
     volume: SampleVolume,
     /// `MaterialRuleContext.preliminarySurfaceBuffer` (`MaterialRuleContext`):
@@ -280,6 +420,55 @@ fn eval_unwrapped(
             return v;
         }
     }
+    // Hoist 3D `Noise` and `OldBlendedNoise` XZ column state across Y evaluations in the same
+    // `(ctx.x, ctx.z)` column (matches `vanilla-aot`'s `ncols` / `blended_col` hoisting).
+    match df.node(idx) {
+        Node::Noise {
+            noise,
+            xz_scale,
+            y_scale,
+            shift_x: None,
+            shift_z: None,
+        } if *y_scale != 0.0 => {
+            if parts.col_cache_xz != (ctx.x, ctx.z) {
+                parts.col_cache_xz = (ctx.x, ctx.z);
+                parts.col_noises.clear();
+                parts.col_blended.clear();
+            }
+            let key = (*noise, xz_scale.to_bits());
+            let stack = df.noise_stack(*noise);
+            let pos = match parts.col_noises.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    let i = parts.col_noises.len();
+                    parts.col_noises.push((
+                        key,
+                        stack.column(ctx.x as f64 * *xz_scale + 0.0, ctx.z as f64 * *xz_scale + 0.0),
+                    ));
+                    i
+                }
+            };
+            return stack.get_in_column(&parts.col_noises[pos].1, ctx.y as f64 * *y_scale);
+        }
+        Node::OldBlendedNoise(b_idx) => {
+            if parts.col_cache_xz != (ctx.x, ctx.z) {
+                parts.col_cache_xz = (ctx.x, ctx.z);
+                parts.col_noises.clear();
+                parts.col_blended.clear();
+            }
+            let (blended, fbm) = df.blended_noise(*b_idx);
+            let pos = match parts.col_blended.iter().position(|(k, _)| *k == *b_idx) {
+                Some(i) => i,
+                None => {
+                    let i = parts.col_blended.len();
+                    parts.col_blended.push((*b_idx, blended.column(fbm, ctx.x, ctx.z)));
+                    i
+                }
+            };
+            return blended.compute_in_column(fbm, &mut parts.col_blended[pos].1, ctx.y);
+        }
+        _ => {}
+    }
     df.eval_node(idx, ctx, &mut |child, point| eval_wrapped(parts, df, wraps, child, point))
 }
 
@@ -295,6 +484,18 @@ fn uniform_y_compute(
     idx: u32,
     ctx: FunctionContext,
 ) -> f32 {
+    if let Some((ref grid, ox, oz, step)) = parts.uniform_y[slot].grid {
+        let dx = ctx.x - ox;
+        let dz = ctx.z - oz;
+        let mask = step - 1;
+        if (dx | dz) >= 0 && ((dx | dz) & mask) == 0 {
+            let gx = (dx / step) as usize;
+            let gz = (dz / step) as usize;
+            if gx < 5 && gz < 5 {
+                return grid[gx * 5 + gz];
+            }
+        }
+    }
     let key = (ctx.x, ctx.z);
     if let Some((last, value)) = parts.uniform_y[slot].last {
         if last == key && !value.is_nan() {
@@ -377,6 +578,16 @@ fn fill_directly(parts: &mut NoiseInterp, df: &DensityFunction, wraps: &[WrapKin
     }
 }
 
+const ALL_64_YS: [u8; 64] = {
+    let mut a = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        a[i] = i as u8;
+        i += 1;
+    }
+    a
+};
+
 fn fill_wrapped(
     parts: &mut NoiseInterp,
     df: &DensityFunction,
@@ -384,6 +595,10 @@ fn fill_wrapped(
     idx: u32,
     out: &mut [f32],
 ) {
+    if out.len() <= 64 {
+        fill_wrapped_masked(parts, df, wraps, idx, &ALL_64_YS[..out.len()], out);
+        return;
+    }
     match wraps[idx as usize] {
         WrapKind::Identity => fill_identity(parts, df, wraps, idx, out),
         WrapKind::UniformY(i) => {
@@ -392,8 +607,6 @@ fn fill_wrapped(
             out.fill(value);
         }
         WrapKind::Interpolator(i) => {
-            // NoiseInterpolator.fillArray: if fillingCell, fillAllDirectly (lerp3);
-            // else wrapped().fillArray (`NoiseChunk`).
             if parts.filling_cell {
                 fill_directly(parts, df, wraps, idx, out);
             } else {
@@ -406,6 +619,7 @@ fn fill_wrapped(
             let cache = &parts.cache_once[i];
             if cache.last_array_counter == parts.array_interpolation_counter
                 && cache.last_array.len() == out.len()
+                && cache.cached_mask == u64::MAX
             {
                 out.copy_from_slice(&cache.last_array);
                 return;
@@ -416,6 +630,614 @@ fn fill_wrapped(
             cache.last_array.clear();
             cache.last_array.extend_from_slice(out);
             cache.last_array_counter = parts.array_interpolation_counter;
+            cache.cached_mask = u64::MAX;
+        }
+    }
+}
+
+/// Masked column-SIMD evaluator (`EG2`): evaluates `idx` ONLY at the active Y indices
+/// in `active` (`out.len() <= 64`), propagating active Y-subsets through `Min`, `Max`,
+/// `Mul`, `Div`, `RangeChoice`, `IntervalSelect`, `Lerp`, and `CacheOnce` (`u64` bitmask)
+/// so every nested 3D `Noise` and `OldBlendedNoise` stays in 16-wide AVX-512 / 8-wide AVX2
+/// SoA kernels instead of falling back to point-by-point `eval_unwrapped`.
+fn fill_wrapped_masked(
+    parts: &mut NoiseInterp,
+    df: &DensityFunction,
+    wraps: &[WrapKind],
+    idx: u32,
+    active: &[u8],
+    out: &mut [f32],
+) {
+    if active.is_empty() {
+        return;
+    }
+    match wraps[idx as usize] {
+        WrapKind::Identity => fill_identity_masked(parts, df, wraps, idx, active, out),
+        WrapKind::UniformY(i) => {
+            let ctx = parts.ctx();
+            let value = uniform_y_compute(parts, df, wraps, i as usize, idx, ctx);
+            if active.len() == out.len() {
+                out.fill(value);
+            } else {
+                for &y in active {
+                    out[y as usize] = value;
+                }
+            }
+        }
+        WrapKind::Interpolator(i) => {
+            if parts.filling_cell {
+                for &y in active {
+                    let ctx = slice_for_index(parts, y as i32);
+                    out[y as usize] = eval_wrapped(parts, df, wraps, idx, ctx);
+                }
+            } else {
+                let inner = parts.interpolators[i as usize].inner;
+                fill_wrapped_masked(parts, df, wraps, inner, active, out);
+            }
+        }
+        WrapKind::CacheOnce(i) => {
+            let i = i as usize;
+            let len = out.len();
+            let counter = parts.array_interpolation_counter;
+            if parts.cache_once[i].last_array_counter != counter
+                || parts.cache_once[i].last_array.len() != len
+            {
+                parts.cache_once[i].last_array.resize(len, 0.0);
+                parts.cache_once[i].cached_mask = 0;
+                parts.cache_once[i].last_array_counter = counter;
+            }
+            let mask = parts.cache_once[i].cached_mask;
+            let mut missing = [0u8; 64];
+            let mut mlen = 0usize;
+            for &y in active {
+                if ((mask >> y) & 1) == 0 {
+                    missing[mlen] = y;
+                    mlen += 1;
+                }
+            }
+            if mlen > 0 {
+                let inner = parts.cache_once[i].inner;
+                let mut arr = std::mem::take(&mut parts.cache_once[i].last_array);
+                fill_wrapped_masked(parts, df, wraps, inner, &missing[..mlen], &mut arr);
+                let mut added_mask = 0u64;
+                for &y in &missing[..mlen] {
+                    added_mask |= 1u64 << y;
+                }
+                let cache = &mut parts.cache_once[i];
+                cache.last_array = arr;
+                cache.cached_mask |= added_mask;
+            }
+            let arr = &parts.cache_once[i].last_array;
+            if active.len() == len {
+                out.copy_from_slice(arr);
+            } else {
+                for &y in active {
+                    out[y as usize] = arr[y as usize];
+                }
+            }
+        }
+    }
+}
+
+fn fill_identity_masked(
+    parts: &mut NoiseInterp,
+    df: &DensityFunction,
+    wraps: &[WrapKind],
+    idx: u32,
+    active: &[u8],
+    out: &mut [f32],
+) {
+    if parts.blend.is_some() {
+        match df.node(idx) {
+            Node::BlendAlpha | Node::BlendOffset => {
+                for &y in active {
+                    let ctx = slice_for_index(parts, y as i32);
+                    out[y as usize] = blend_point(parts, df, wraps, idx, ctx).unwrap_or(0.0);
+                }
+                return;
+            }
+            Node::BlendDensity(inner) => {
+                let inner = *inner;
+                fill_wrapped_masked(parts, df, wraps, inner, active, out);
+                for &y in active {
+                    let ctx = slice_for_index(parts, y as i32);
+                    if let Some(st) = parts.blend.as_deref() {
+                        out[y as usize] = st.blender.blend_density(ctx.x, ctx.y, ctx.z, out[y as usize]);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    let full = active.len() == out.len();
+    match df.node(idx) {
+        Node::Constant(v) => {
+            if full {
+                out.fill(*v);
+            } else {
+                for &y in active {
+                    out[y as usize] = *v;
+                }
+            }
+        }
+        Node::BlendAlpha => {
+            if full {
+                out.fill(1.0);
+            } else {
+                for &y in active {
+                    out[y as usize] = 1.0;
+                }
+            }
+        }
+        Node::BlendOffset => {
+            if full {
+                out.fill(0.0);
+            } else {
+                for &y in active {
+                    out[y as usize] = 0.0;
+                }
+            }
+        }
+        Node::Beardifier => match df.beardifier() {
+            None => {
+                if full {
+                    out.fill(0.0);
+                } else {
+                    for &y in active {
+                        out[y as usize] = 0.0;
+                    }
+                }
+            }
+            Some(b) => {
+                let bx = parts.cell_start_block_x + parts.in_cell_x;
+                let bz = parts.cell_start_block_z + parts.in_cell_z;
+                let min_y = (active[0] as i32 + parts.cell_noise_min_y) * parts.cell_height;
+                let max_y = (*active.last().unwrap() as i32 + parts.cell_noise_min_y) * parts.cell_height;
+                if !b.overlaps_box(bx, min_y, bz, bx, max_y, bz) {
+                    if full {
+                        out.fill(0.0);
+                    } else {
+                        for &y in active {
+                            out[y as usize] = 0.0;
+                        }
+                    }
+                } else {
+                    for &y in active {
+                        let by = (y as i32 + parts.cell_noise_min_y) * parts.cell_height;
+                        out[y as usize] = b.compute(bx, by, bz) as f32;
+                    }
+                }
+            }
+        },
+        Node::Gradient {
+            axis,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } => {
+            let (axis, tiling, from_c, to_c, from_v, to_v) = (
+                *axis,
+                *tiling,
+                *from_coordinate,
+                *to_coordinate,
+                *from_value,
+                *to_value,
+            );
+            let bx = parts.cell_start_block_x + parts.in_cell_x;
+            let bz = parts.cell_start_block_z + parts.in_cell_z;
+            let (min_y, ch) = (parts.cell_noise_min_y, parts.cell_height);
+            for &y in active {
+                let by = (y as i32 + min_y) * ch;
+                out[y as usize] = crate::density::gradient_at(
+                    axis,
+                    tiling,
+                    from_c,
+                    to_c,
+                    from_v,
+                    to_v,
+                    FunctionContext::new(bx, by, bz),
+                );
+            }
+        }
+        Node::Binary(kind, a, b) => {
+            let (kind, a, b) = (*kind, *a, *b);
+            fill_wrapped_masked(parts, df, wraps, a, active, out);
+            match kind {
+                BinaryKind::Add | BinaryKind::Sub => {
+                    let mut rhs = take_scratch(parts, out.len());
+                    fill_wrapped_masked(parts, df, wraps, b, active, &mut rhs);
+                    if kind == BinaryKind::Add {
+                        if full {
+                            for (o, &r) in out.iter_mut().zip(&rhs) {
+                                *o += r;
+                            }
+                        } else {
+                            for &y in active {
+                                out[y as usize] += rhs[y as usize];
+                            }
+                        }
+                    } else if full {
+                        for (o, &r) in out.iter_mut().zip(&rhs) {
+                            *o -= r;
+                        }
+                    } else {
+                        for &y in active {
+                            out[y as usize] -= rhs[y as usize];
+                        }
+                    }
+                    give_back(parts, rhs);
+                }
+                BinaryKind::Min => {
+                    let min_b = df.min_value(b);
+                    let mut rhs_act = [0u8; 64];
+                    let mut rlen = 0usize;
+                    for &y in active {
+                        if out[y as usize] > min_b {
+                            rhs_act[rlen] = y;
+                            rlen += 1;
+                        }
+                    }
+                    if rlen > 0 {
+                        let mut rhs = [0.0f32; 64];
+                        fill_wrapped_masked(parts, df, wraps, b, &rhs_act[..rlen], &mut rhs[..out.len()]);
+                        for &y in &rhs_act[..rlen] {
+                            let yi = y as usize;
+                            out[yi] = out[yi].min(rhs[yi]);
+                        }
+                    }
+                }
+                BinaryKind::Max => {
+                    let max_b = df.max_value(b);
+                    let mut rhs_act = [0u8; 64];
+                    let mut rlen = 0usize;
+                    for &y in active {
+                        if out[y as usize] < max_b {
+                            rhs_act[rlen] = y;
+                            rlen += 1;
+                        }
+                    }
+                    if rlen > 0 {
+                        let mut rhs = [0.0f32; 64];
+                        fill_wrapped_masked(parts, df, wraps, b, &rhs_act[..rlen], &mut rhs[..out.len()]);
+                        for &y in &rhs_act[..rlen] {
+                            let yi = y as usize;
+                            out[yi] = out[yi].max(rhs[yi]);
+                        }
+                    }
+                }
+                BinaryKind::Mul | BinaryKind::Div => {
+                    let mut rhs_act = [0u8; 64];
+                    let mut rlen = 0usize;
+                    for &y in active {
+                        let yi = y as usize;
+                        if out[yi] == 0.0 {
+                            out[yi] = 0.0;
+                        } else {
+                            rhs_act[rlen] = y;
+                            rlen += 1;
+                        }
+                    }
+                    if rlen > 0 {
+                        let mut rhs = [0.0f32; 64];
+                        fill_wrapped_masked(parts, df, wraps, b, &rhs_act[..rlen], &mut rhs[..out.len()]);
+                        if kind == BinaryKind::Mul {
+                            for &y in &rhs_act[..rlen] {
+                                let yi = y as usize;
+                                out[yi] *= rhs[yi];
+                            }
+                        } else {
+                            for &y in &rhs_act[..rlen] {
+                                let yi = y as usize;
+                                out[yi] /= rhs[yi];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Node::BinaryConst(kind, other, c, value_is_left) => {
+            let (kind, other, c, value_is_left) = (*kind, *other, *c, *value_is_left);
+            fill_wrapped_masked(parts, df, wraps, other, active, out);
+            match (kind, value_is_left) {
+                (BinaryKind::Add, true) => {
+                    for &y in active {
+                        out[y as usize] = c + out[y as usize];
+                    }
+                }
+                (BinaryKind::Add, false) => {
+                    for &y in active {
+                        out[y as usize] += c;
+                    }
+                }
+                (BinaryKind::Sub, true) => {
+                    for &y in active {
+                        out[y as usize] = c - out[y as usize];
+                    }
+                }
+                (BinaryKind::Sub, false) => {
+                    for &y in active {
+                        out[y as usize] -= c;
+                    }
+                }
+                (BinaryKind::Mul, true) => {
+                    if c == 0.0 {
+                        for &y in active {
+                            out[y as usize] = 0.0;
+                        }
+                    } else {
+                        for &y in active {
+                            out[y as usize] = c * out[y as usize];
+                        }
+                    }
+                }
+                (BinaryKind::Mul, false) => {
+                    for &y in active {
+                        let yi = y as usize;
+                        let v = out[yi];
+                        out[yi] = if v == 0.0 { 0.0 } else { v * c };
+                    }
+                }
+                (BinaryKind::Div, true) => {
+                    if c == 0.0 {
+                        for &y in active {
+                            out[y as usize] = 0.0;
+                        }
+                    } else {
+                        for &y in active {
+                            out[y as usize] = c / out[y as usize];
+                        }
+                    }
+                }
+                (BinaryKind::Div, false) => {
+                    for &y in active {
+                        let yi = y as usize;
+                        let v = out[yi];
+                        out[yi] = if v == 0.0 { 0.0 } else { v / c };
+                    }
+                }
+                (BinaryKind::Min, true) => {
+                    for &y in active {
+                        out[y as usize] = c.min(out[y as usize]);
+                    }
+                }
+                (BinaryKind::Min, false) => {
+                    for &y in active {
+                        out[y as usize] = out[y as usize].min(c);
+                    }
+                }
+                (BinaryKind::Max, true) => {
+                    for &y in active {
+                        out[y as usize] = c.max(out[y as usize]);
+                    }
+                }
+                (BinaryKind::Max, false) => {
+                    for &y in active {
+                        out[y as usize] = out[y as usize].max(c);
+                    }
+                }
+            }
+        }
+        Node::Unary(kind, a) => {
+            let (kind, a) = (*kind, *a);
+            fill_wrapped_masked(parts, df, wraps, a, active, out);
+            for &y in active {
+                out[y as usize] = kind.apply(out[y as usize]);
+            }
+        }
+        Node::Clamp { input, min, max } => {
+            let (input, min, max) = (*input, *min, *max);
+            fill_wrapped_masked(parts, df, wraps, input, active, out);
+            for &y in active {
+                out[y as usize] = mth::clamp_f32(out[y as usize], min, max);
+            }
+        }
+        Node::Round { kind, input, multiple } => {
+            let (kind, input, multiple) = (*kind, *input, *multiple);
+            fill_wrapped_masked(parts, df, wraps, input, active, out);
+            let mut mbuf = [0.0f32; 64];
+            fill_wrapped_masked(parts, df, wraps, multiple, active, &mut mbuf[..out.len()]);
+            for &y in active {
+                let yi = y as usize;
+                let m = mbuf[yi];
+                if m != 0.0 {
+                    out[yi] = kind.round_to_integer(out[yi] / m) * m;
+                }
+            }
+        }
+        Node::Lerp { alpha, first, second } => {
+            let (alpha, first, second) = (*alpha, *first, *second);
+            let mut abuf = [0.0f32; 64];
+            fill_wrapped_masked(parts, df, wraps, alpha, active, &mut abuf[..out.len()]);
+            let mut act1 = [0u8; 64];
+            let mut len1 = 0usize;
+            let mut act2 = [0u8; 64];
+            let mut len2 = 0usize;
+            for &y in active {
+                let a = abuf[y as usize];
+                if a != 1.0 {
+                    act1[len1] = y;
+                    len1 += 1;
+                }
+                if a != 0.0 {
+                    act2[len2] = y;
+                    len2 += 1;
+                }
+            }
+            if len1 > 0 {
+                fill_wrapped_masked(parts, df, wraps, first, &act1[..len1], out);
+            }
+            if len2 > 0 {
+                let mut sbuf = [0.0f32; 64];
+                fill_wrapped_masked(parts, df, wraps, second, &act2[..len2], &mut sbuf[..out.len()]);
+                for &y in &act2[..len2] {
+                    let yi = y as usize;
+                    let a = abuf[yi];
+                    out[yi] = if a == 1.0 {
+                        sbuf[yi]
+                    } else {
+                        mth::lerp_f32(a, out[yi], sbuf[yi])
+                    };
+                }
+            }
+        }
+        Node::BlendDensity(inner) | Node::Cache(inner) | Node::Interpolated { input: inner, .. } => {
+            let inner = *inner;
+            fill_wrapped_masked(parts, df, wraps, inner, active, out);
+        }
+        Node::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } => {
+            let (input, min, max, in_range, out_range) = (
+                *input,
+                *min_inclusive,
+                *max_exclusive,
+                *when_in_range,
+                *when_out_of_range,
+            );
+            let mut sel = [0.0f32; 64];
+            fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+            let mut in_act = [0u8; 64];
+            let mut in_len = 0usize;
+            let mut out_act = [0u8; 64];
+            let mut out_len = 0usize;
+            for &y in active {
+                let v = sel[y as usize];
+                if v >= min && v < max {
+                    in_act[in_len] = y;
+                    in_len += 1;
+                } else {
+                    out_act[out_len] = y;
+                    out_len += 1;
+                }
+            }
+            if in_len > 0 {
+                fill_wrapped_masked(parts, df, wraps, in_range, &in_act[..in_len], out);
+            }
+            if out_len > 0 {
+                fill_wrapped_masked(parts, df, wraps, out_range, &out_act[..out_len], out);
+            }
+        }
+        Node::IntervalSelect {
+            input,
+            thresholds,
+            functions,
+        } => {
+            let input = *input;
+            let mut sel = [0.0f32; 64];
+            fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+            let n_fn = functions.len();
+            if n_fn <= 16 {
+                let mut branch_ids = [0u8; 64];
+                let mut used_mask = 0u16;
+                for &y in active {
+                    let v = sel[y as usize];
+                    let b = thresholds.iter().position(|t| v < *t).unwrap_or(thresholds.len());
+                    branch_ids[y as usize] = b as u8;
+                    used_mask |= 1u16 << b;
+                }
+                for (bi, &func) in functions.iter().enumerate() {
+                    if (used_mask >> bi) & 1 == 0 {
+                        continue;
+                    }
+                    let mut b_act = [0u8; 64];
+                    let mut b_len = 0usize;
+                    for &y in active {
+                        if branch_ids[y as usize] == bi as u8 {
+                            b_act[b_len] = y;
+                            b_len += 1;
+                        }
+                    }
+                    fill_wrapped_masked(parts, df, wraps, func, &b_act[..b_len], out);
+                }
+            } else {
+                for &y in active {
+                    let v = sel[y as usize];
+                    let ctx = slice_for_index(parts, y as i32);
+                    let b = thresholds.iter().position(|t| v < *t).unwrap_or(thresholds.len());
+                    out[y as usize] = eval_wrapped(parts, df, wraps, functions[b], ctx);
+                }
+            }
+        }
+        Node::Noise {
+            noise,
+            xz_scale,
+            y_scale,
+            shift_x,
+            shift_z,
+        } => {
+            let (noise, xz_scale, y_scale, shift_x, shift_z) =
+                (*noise, *xz_scale, *y_scale, *shift_x, *shift_z);
+            let shifts_yinv = shift_x.is_none_or(|s| df.is_y_invariant_node(s))
+                && shift_z.is_none_or(|s| df.is_y_invariant_node(s));
+            if shifts_yinv {
+                let bx = parts.cell_start_block_x + parts.in_cell_x;
+                let bz = parts.cell_start_block_z + parts.in_cell_z;
+                let base_ctx = FunctionContext::new(bx, 0, bz);
+                let sx = shift_x.map_or(0.0, |s| eval_wrapped(parts, df, wraps, s, base_ctx) as f64);
+                let sz = shift_z.map_or(0.0, |s| eval_wrapped(parts, df, wraps, s, base_ctx) as f64);
+                let x = bx as f64 * xz_scale + sx;
+                let z = bz as f64 * xz_scale + sz;
+                let (min_y, ch) = (parts.cell_noise_min_y, parts.cell_height);
+                let stack = df.noise_stack(noise);
+                if y_scale == 0.0 {
+                    let v = stack.get(x, 0.0, z);
+                    for &y in active {
+                        out[y as usize] = v;
+                    }
+                } else if active.len() >= 4 {
+                    let mut ys = [0.0f64; 64];
+                    let mut tmp = [0.0f32; 64];
+                    let len = active.len();
+                    for k in 0..len {
+                        ys[k] = ((active[k] as i32 + min_y) * ch) as f64 * y_scale;
+                    }
+                    stack.get_column_ys(x, z, &ys[..len], &mut tmp[..len]);
+                    for k in 0..len {
+                        out[active[k] as usize] = tmp[k];
+                    }
+                } else {
+                    let col = stack.column(x, z);
+                    for &y in active {
+                        let yf = ((y as i32 + min_y) * ch) as f64 * y_scale;
+                        out[y as usize] = stack.get_in_column(&col, yf);
+                    }
+                }
+            } else {
+                for &y in active {
+                    let ctx = slice_for_index(parts, y as i32);
+                    out[y as usize] = eval_unwrapped(parts, df, wraps, idx, ctx);
+                }
+            }
+        }
+        Node::OldBlendedNoise(b_idx) => {
+            let b_idx = *b_idx;
+            let bx = parts.cell_start_block_x + parts.in_cell_x;
+            let bz = parts.cell_start_block_z + parts.in_cell_z;
+            let (min_y, ch) = (parts.cell_noise_min_y, parts.cell_height);
+            let (blended, fbm) = df.blended_noise(b_idx);
+            let len = active.len();
+            let mut ys = [0i32; 64];
+            let mut tmp = [0.0f32; 64];
+            for k in 0..len {
+                ys[k] = (active[k] as i32 + min_y) * ch;
+            }
+            blended.compute_ys(fbm, bx, bz, &ys[..len], &mut tmp[..len]);
+            for k in 0..len {
+                out[active[k] as usize] = tmp[k];
+            }
+        }
+        _ => {
+            for &y in active {
+                let ctx = slice_for_index(parts, y as i32);
+                out[y as usize] = eval_unwrapped(parts, df, wraps, idx, ctx);
+            }
         }
     }
 }
@@ -558,6 +1380,62 @@ fn fill_identity(
             let max = *max_exclusive;
             let in_range = *when_in_range;
             let out_range = *when_out_of_range;
+            // Fast path: `RangeChoice(Y-gradient, [y_min, y_max), affine(unshifted Noise), const)`
+            // (Overworld noodle caves `ip1..ip4`): batch-evaluate `[lo..hi]` via `NoiseStack::get_column`
+            // SoA SIMD instead of point-by-point `eval_wrapped`!
+            if let Some((y_min, y_max, noise_id, xz_scale, y_scale, mul_c, add_c, out_const)) =
+                match_runtime_range_noise_column(df, wraps, input, min, max, in_range, out_range)
+            {
+                let len = out.len();
+                let (min_y_cell, cell_h) = (parts.cell_noise_min_y, parts.cell_height);
+                let y_of = |i: usize| (i as i32 + min_y_cell) * cell_h;
+                let lo = (0..len)
+                    .position(|i| {
+                        let y = y_of(i);
+                        y >= y_min && y < y_max
+                    })
+                    .unwrap_or(len);
+                let hi = (lo..len)
+                    .position(|i| {
+                        let y = y_of(i);
+                        !(y >= y_min && y < y_max)
+                    })
+                    .map_or(len, |d| lo + d);
+                out[..lo].fill(out_const);
+                out[hi..].fill(out_const);
+                for i in 0..len {
+                    slice_for_index(parts, i as i32);
+                }
+                if lo < hi {
+                    let here = parts.ctx();
+                    let x = here.x as f64 * xz_scale + 0.0;
+                    let z = here.z as f64 * xz_scale + 0.0;
+                    let ys = |j: usize| ((lo + j) as i32 + min_y_cell) as f64 * cell_h as f64 * y_scale;
+                    df.noise_stack(noise_id).get_column(x, z, ys, &mut out[lo..hi]);
+                    match (mul_c, add_c) {
+                        (Some(m), Some(a)) => {
+                            for v in &mut out[lo..hi] {
+                                let l = *v;
+                                let p = if l == 0.0 { 0.0 } else { l * m };
+                                *v = p + a;
+                            }
+                        }
+                        (Some(m), None) => {
+                            for v in &mut out[lo..hi] {
+                                let l = *v;
+                                *v = if l == 0.0 { 0.0 } else { l * m };
+                            }
+                        }
+                        (None, Some(a)) => {
+                            for v in &mut out[lo..hi] {
+                                *v += a;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                return;
+            }
             fill_wrapped(parts, df, wraps, input, out);
             for i in 0..out.len() {
                 let v = out[i];
@@ -613,8 +1491,95 @@ fn fill_identity(
             let ys = |i: usize| ((i as i32 + min_y) * height) as f64 * y_scale;
             df.noise_stack(noise).get_column(x, z, ys, out);
         }
+        Node::OldBlendedNoise(b_idx) => {
+            let b_idx = *b_idx;
+            let here = parts.ctx();
+            for i in 0..out.len() {
+                slice_for_index(parts, i as i32);
+            }
+            let (min_y, height) = (parts.cell_noise_min_y, parts.cell_height);
+            let (blended, fbm) = df.blended_noise(b_idx);
+            blended.compute_column(fbm, here.x, here.z, |i| (i as i32 + min_y) * height, out);
+        }
         _ => fill_directly(parts, df, wraps, idx, out),
     }
+}
+
+/// Match `RangeChoice(Y-gradient, [min_inc, max_exc), affine(unshifted Noise), const)` at runtime
+/// (mirrors `worldgen-vanilla-aot/build.rs::match_range_noise_column` with zero build-time assets).
+#[allow(clippy::too_many_arguments)]
+fn match_runtime_range_noise_column(
+    df: &DensityFunction,
+    wraps: &[WrapKind],
+    input: u32,
+    min_inclusive: f32,
+    max_exclusive: f32,
+    when_in_range: u32,
+    when_out_of_range: u32,
+) -> Option<(i32, i32, u32, f64, f64, Option<f32>, Option<f32>, f32)> {
+    use crate::density::{Axis, TilingMode};
+    if !matches!(wraps[input as usize], WrapKind::Identity)
+        || !matches!(wraps[when_out_of_range as usize], WrapKind::Identity)
+    {
+        return None;
+    }
+    let Node::Gradient {
+        axis: Axis::Y,
+        tiling: TilingMode::ClampToEdge,
+        from_coordinate,
+        to_coordinate,
+        from_value,
+        to_value,
+    } = *df.node(input)
+    else {
+        return None;
+    };
+    if from_value != from_coordinate as f32
+        || to_value != to_coordinate as f32
+        || min_inclusive < from_value
+        || max_exclusive > to_value
+    {
+        return None;
+    }
+    let Node::Constant(out_const) = *df.node(when_out_of_range) else {
+        return None;
+    };
+    let (mut cur, mut add_c, mut mul_c) = (when_in_range, None, None);
+    if matches!(wraps[cur as usize], WrapKind::Identity) {
+        if let Node::BinaryConst(BinaryKind::Add, other, c, false) = *df.node(cur) {
+            add_c = Some(c);
+            cur = other;
+        }
+    }
+    if matches!(wraps[cur as usize], WrapKind::Identity) {
+        if let Node::BinaryConst(BinaryKind::Mul, other, c, false) = *df.node(cur) {
+            mul_c = Some(c);
+            cur = other;
+        }
+    }
+    if !matches!(wraps[cur as usize], WrapKind::Identity) {
+        return None;
+    }
+    let Node::Noise {
+        noise,
+        xz_scale,
+        y_scale,
+        shift_x: None,
+        shift_z: None,
+    } = *df.node(cur)
+    else {
+        return None;
+    };
+    Some((
+        min_inclusive.ceil() as i32,
+        max_exclusive.ceil() as i32,
+        noise,
+        xz_scale,
+        y_scale,
+        mul_c,
+        add_c,
+        out_const,
+    ))
 }
 
 fn interp_compute(parts: &NoiseInterp, i: usize) -> f32 {
@@ -640,7 +1605,11 @@ fn cache_once_compute(
 ) -> f32 {
     let cache = &parts.cache_once[i];
     if cache.last_array_counter == parts.array_interpolation_counter {
-        if let Some(&v) = cache.last_array.get(parts.array_index as usize) {
+        let ai = parts.array_index;
+        if ai >= 0
+            && (cache.cached_mask == u64::MAX || ((ai as u32) < 64 && ((cache.cached_mask >> ai) & 1) != 0))
+            && let Some(&v) = cache.last_array.get(ai as usize)
+        {
             return v;
         }
     }
@@ -907,6 +1876,18 @@ fn fill_cell_node(
         }
         Node::Beardifier => match df.beardifier() {
             None => out.fill(0.0),
+            Some(b)
+                if !b.overlaps_box(
+                    sx,
+                    sy,
+                    sz,
+                    sx + parts.cell_width - 1,
+                    sy + parts.cell_height - 1,
+                    sz + parts.cell_width - 1,
+                ) =>
+            {
+                out.fill(0.0);
+            }
             Some(b) => {
                 for (o, p) in out.iter_mut().zip(points) {
                     *o = b.compute(sx + p[0], sy + p[1], sz + p[2]) as f32;
@@ -1193,7 +2174,7 @@ fn wrap_df(parts: &mut NoiseInterp, df: DensityFunction, fn_i: usize) -> Wrapped
             && crate::density_sampler::y_invariant(&df, i as u32)
         {
             let id = parts.uniform_y.len() as u16;
-            parts.uniform_y.push(UniformY { last: None });
+            parts.uniform_y.push(UniformY { last: None, grid: None });
             wraps[i] = WrapKind::UniformY(id);
         } else if let Some(input) = df.cache_input(i as u32) {
             let id = parts.cache_once.len() as u16;
@@ -1204,6 +2185,7 @@ fn wrap_df(parts: &mut NoiseInterp, df: DensityFunction, fn_i: usize) -> Wrapped
                 last_array_counter: i64::MIN,
                 last_value: 0.0f32,
                 last_array: Vec::new(),
+                cached_mask: 0,
             });
             wraps[i] = WrapKind::CacheOnce(id);
         } else if let Some((_cell_xz, _cell_y, inner)) = df.interpolated(i as u32) {
@@ -1227,6 +2209,502 @@ fn wrap_df(parts: &mut NoiseInterp, df: DensityFunction, fn_i: usize) -> Wrapped
         }
     }
     WrappedFn { df, wraps, root }
+}
+
+/// Structurally detect a `RangeChoice(ip_toggle, min_inc..max_exc, no_interp_in, has_interp_out)`
+/// in `final_w` at runtime (zero build-time assets, `FG2`): returns a `RangeGuardPlan` listing
+/// all interpolators reachable ONLY inside `when_out_of_range` (never outside that `RangeChoice`
+/// and never inside `ip_toggle`'s own inner expression).
+fn detect_range_guard(
+    final_w: &WrappedFn,
+    interpolators: &[NoiseInterpolator],
+    nx: usize,
+    nz: usize,
+    ny: usize,
+) -> Option<RangeGuardPlan> {
+    let df = &final_w.df;
+    let wraps = &final_w.wraps;
+
+    fn peel_cache(df: &DensityFunction, wraps: &[WrapKind], mut idx: u32) -> u32 {
+        loop {
+            if matches!(wraps[idx as usize], WrapKind::Interpolator(_)) {
+                return idx;
+            }
+            match df.node(idx) {
+                Node::Cache(inner) | Node::BlendDensity(inner) => idx = *inner,
+                _ => return idx,
+            }
+        }
+    }
+
+    fn collect_ips(df: &DensityFunction, wraps: &[WrapKind], idx: u32, skip_node: Option<u32>, mask: &mut u64) {
+        if skip_node == Some(idx) {
+            return;
+        }
+        if let WrapKind::Interpolator(id) = wraps[idx as usize] {
+            *mask |= 1u64 << id;
+            return;
+        }
+        match df.node(idx) {
+            Node::Constant(_)
+            | Node::BlendAlpha
+            | Node::BlendOffset
+            | Node::Beardifier
+            | Node::Gradient { .. }
+            | Node::Shift { .. }
+            | Node::OldBlendedNoise(_)
+            | Node::EndIsland(_)
+            | Node::DistanceToPoint { .. } => {}
+            Node::Unary(_, a)
+            | Node::BinaryConst(_, a, _, _)
+            | Node::Clamp { input: a, .. }
+            | Node::Slice { input: a, .. }
+            | Node::BlendDensity(a)
+            | Node::Cache(a)
+            | Node::Interpolated { input: a, .. } => collect_ips(df, wraps, *a, skip_node, mask),
+            Node::Binary(_, a, b)
+            | Node::Round { input: a, multiple: b, .. }
+            | Node::Pow { base: a, exponent: b } => {
+                collect_ips(df, wraps, *a, skip_node, mask);
+                collect_ips(df, wraps, *b, skip_node, mask);
+            }
+            Node::Lerp { alpha, first, second } => {
+                collect_ips(df, wraps, *alpha, skip_node, mask);
+                collect_ips(df, wraps, *first, skip_node, mask);
+                collect_ips(df, wraps, *second, skip_node, mask);
+            }
+            Node::RangeChoice {
+                input,
+                when_in_range,
+                when_out_of_range,
+                ..
+            } => {
+                collect_ips(df, wraps, *input, skip_node, mask);
+                collect_ips(df, wraps, *when_in_range, skip_node, mask);
+                collect_ips(df, wraps, *when_out_of_range, skip_node, mask);
+            }
+            Node::IntervalSelect { input, functions, .. } => {
+                collect_ips(df, wraps, *input, skip_node, mask);
+                for &f in functions {
+                    collect_ips(df, wraps, f, skip_node, mask);
+                }
+            }
+            Node::Noise { shift_x, shift_z, .. } => {
+                if let Some(s) = shift_x {
+                    collect_ips(df, wraps, *s, skip_node, mask);
+                }
+                if let Some(s) = shift_z {
+                    collect_ips(df, wraps, *s, skip_node, mask);
+                }
+            }
+            Node::Spline(sp) => {
+                for h in sp.headers.iter() {
+                    collect_ips(df, wraps, h.coordinate, skip_node, mask);
+                }
+            }
+            Node::FindTopSurface { density, upper_bound, .. } => {
+                collect_ips(df, wraps, *density, skip_node, mask);
+                collect_ips(df, wraps, *upper_bound, skip_node, mask);
+            }
+        }
+    }
+
+    // Search all `RangeChoice` nodes in `final_w` for one gating interpolators.
+    let mut best: Option<(usize, f32, f32, u64)> = None;
+    for rc_idx in 0..df.node_count() as u32 {
+        let Node::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } = *df.node(rc_idx)
+        else {
+            continue;
+        };
+        if !(min_inclusive.is_finite() && max_exclusive.is_finite() && max_exclusive - min_inclusive > 1e-2) {
+            continue;
+        }
+        let in_peeled = peel_cache(df, wraps, input);
+        let WrapKind::Interpolator(toggle_id) = wraps[in_peeled as usize] else {
+            continue;
+        };
+        let mut in_ips = 0u64;
+        collect_ips(df, wraps, when_in_range, None, &mut in_ips);
+        if in_ips != 0 {
+            continue;
+        }
+        let mut out_ips = 0u64;
+        collect_ips(df, wraps, when_out_of_range, None, &mut out_ips);
+        out_ips &= !(1u64 << toggle_id);
+        if out_ips == 0 {
+            continue;
+        }
+        // Exclude any interpolator reachable outside `rc_idx` or inside `toggle_ip.inner`.
+        let mut outside_ips = 0u64;
+        collect_ips(df, wraps, final_w.root, Some(rc_idx), &mut outside_ips);
+        collect_ips(df, wraps, interpolators[toggle_id as usize].inner, None, &mut outside_ips);
+        // Also exclude any interpolator reachable inside another unguarded interpolator's inner subtree.
+        for (other_i, ip) in interpolators.iter().enumerate() {
+            if other_i != toggle_id as usize && ((out_ips >> other_i) & 1) == 0 {
+                collect_ips(df, wraps, ip.inner, None, &mut outside_ips);
+            }
+        }
+        let guarded = out_ips & !outside_ips;
+        if guarded != 0
+            && best.map_or(true, |(_, _, _, b_mask)| guarded.count_ones() > b_mask.count_ones())
+        {
+            best = Some((toggle_id as usize, min_inclusive, max_exclusive, guarded));
+        }
+    }
+
+    let (toggle_ip, min_inc, max_exc, guarded_mask) = best?;
+    Some(RangeGuardPlan {
+        toggle_ip,
+        min_inc,
+        max_exc,
+        guarded_mask,
+        toggle_grid: vec![0.0f32; nx * nz * ny],
+        nx,
+        nz,
+        ny,
+        populated: false,
+    })
+}
+
+/// Zero-asset 25-corner 2D `y_inv` pre-pass (`FG5`): evaluates all batchable Y-invariant
+/// `UniformY` subtrees of `final_w` across all 25 `(5 × 5)` chunk cell corners in
+/// bottom-up topological order, dispatching every 2D `Noise` / `ShiftA` stack through
+/// 16-wide AVX-512 / 8-wide AVX2 `NoiseStack::get_xz_batch` and every `FlatSpline`
+/// directly over `[f32; 25]` tables.
+fn prepass_2d_yinv_for_chunk(parts: &mut NoiseInterp, final_w: &WrappedFn) {
+    use crate::density::{Axis, ShiftKind};
+    let df = &final_w.df;
+    let wraps = &final_w.wraps;
+    let n = df.node_count();
+    if n == 0 {
+        return;
+    }
+
+    // 1. Mark batchable Y-invariant nodes bottom-up (every child < parent).
+    let mut batchable = vec![false; n];
+    for i in 0..n {
+        if !df.is_y_invariant_node(i as u32) {
+            continue;
+        }
+        batchable[i] = match df.node(i as u32) {
+            Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
+            Node::Gradient { axis, .. } => !matches!(axis, Axis::Y),
+            Node::Slice { axis: Axis::Y, input, .. } => batchable[*input as usize],
+            Node::Slice { .. } => false,
+            Node::Cache(a) | Node::BlendDensity(a) | Node::Unary(_, a) | Node::BinaryConst(_, a, _, _)
+            | Node::Clamp { input: a, .. } => batchable[*a as usize],
+            Node::Binary(_, a, b) | Node::Pow { base: a, exponent: b }
+            | Node::Round { input: a, multiple: b, .. } => {
+                batchable[*a as usize] && batchable[*b as usize]
+            }
+            Node::Lerp { alpha, first, second } => {
+                batchable[*alpha as usize] && batchable[*first as usize] && batchable[*second as usize]
+            }
+            Node::Noise { y_scale, shift_x, shift_z, .. } => {
+                *y_scale == 0.0
+                    && shift_x.is_none_or(|s| batchable[s as usize])
+                    && shift_z.is_none_or(|s| batchable[s as usize])
+            }
+            Node::Shift { kind, .. } => matches!(kind, ShiftKind::ShiftA | ShiftKind::ShiftB),
+            Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                batchable[*input as usize]
+                    && batchable[*when_in_range as usize]
+                    && batchable[*when_out_of_range as usize]
+            }
+            Node::IntervalSelect { input, functions, .. } => {
+                batchable[*input as usize] && functions.iter().all(|&f| batchable[f as usize])
+            }
+            Node::Spline(sp) => sp.headers.iter().all(|h| batchable[h.coordinate as usize]),
+            _ => false,
+        };
+    }
+
+    // 2. Mark only nodes reachable from batchable `UniformY` roots.
+    let mut needed = vec![false; n];
+    let mut any_needed = false;
+    for i in (0..n).rev() {
+        if matches!(wraps[i], WrapKind::UniformY(_)) && batchable[i] {
+            needed[i] = true;
+            any_needed = true;
+        }
+        if !needed[i] {
+            continue;
+        }
+        match df.node(i as u32) {
+            Node::Slice { input: a, .. }
+            | Node::Cache(a)
+            | Node::BlendDensity(a)
+            | Node::Unary(_, a)
+            | Node::BinaryConst(_, a, _, _)
+            | Node::Clamp { input: a, .. } => needed[*a as usize] = true,
+            Node::Binary(_, a, b)
+            | Node::Pow { base: a, exponent: b }
+            | Node::Round { input: a, multiple: b, .. } => {
+                needed[*a as usize] = true;
+                needed[*b as usize] = true;
+            }
+            Node::Lerp { alpha, first, second } => {
+                needed[*alpha as usize] = true;
+                needed[*first as usize] = true;
+                needed[*second as usize] = true;
+            }
+            Node::Noise { shift_x, shift_z, .. } => {
+                if let Some(s) = shift_x {
+                    needed[*s as usize] = true;
+                }
+                if let Some(s) = shift_z {
+                    needed[*s as usize] = true;
+                }
+            }
+            Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                needed[*input as usize] = true;
+                needed[*when_in_range as usize] = true;
+                needed[*when_out_of_range as usize] = true;
+            }
+            Node::IntervalSelect { input, functions, .. } => {
+                needed[*input as usize] = true;
+                for &f in functions {
+                    needed[f as usize] = true;
+                }
+            }
+            Node::Spline(sp) => {
+                for h in sp.headers.iter() {
+                    needed[h.coordinate as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any_needed {
+        return;
+    }
+
+    // 3. Assign compact slots and compute the 25 `(x, z)` chunk cell corners.
+    let mut slot_of = vec![u16::MAX; n];
+    let mut total_slots = 0usize;
+    for i in 0..n {
+        if needed[i] {
+            slot_of[i] = total_slots as u16;
+            total_slots += 1;
+        }
+    }
+    let step = parts.cell_width;
+    let ox = parts.first_cell_x * step;
+    let oz = parts.first_cell_z * step;
+    let mut xs_i32 = [0i32; 25];
+    let mut zs_i32 = [0i32; 25];
+    for gx in 0..5 {
+        let bx = ox + gx as i32 * step;
+        for gz in 0..5 {
+            let k = gx * 5 + gz;
+            xs_i32[k] = bx;
+            zs_i32[k] = oz + gz as i32 * step;
+        }
+    }
+    let mut vals = vec![[0.0f32; 25]; total_slots];
+    let mut xs_f64 = [0.0f64; 25];
+    let mut zs_f64 = [0.0f64; 25];
+
+    // 4. Evaluate bottom-up in topological order.
+    for i in 0..n {
+        if !needed[i] {
+            continue;
+        }
+        let dst_slot = slot_of[i] as usize;
+        let mut out = [0.0f32; 25];
+        match df.node(i as u32) {
+            Node::Constant(c) => out = [*c; 25],
+            Node::BlendAlpha => out = [1.0; 25],
+            Node::BlendOffset => out = [0.0; 25],
+            Node::Cache(a) | Node::BlendDensity(a) | Node::Slice { input: a, .. } => {
+                out = vals[slot_of[*a as usize] as usize];
+            }
+            Node::Gradient {
+                axis,
+                tiling,
+                from_coordinate,
+                to_coordinate,
+                from_value,
+                to_value,
+            } => {
+                for k in 0..25 {
+                    out[k] = crate::density::gradient_at(
+                        *axis,
+                        *tiling,
+                        *from_coordinate,
+                        *to_coordinate,
+                        *from_value,
+                        *to_value,
+                        FunctionContext::new(xs_i32[k], 0, zs_i32[k]),
+                    );
+                }
+            }
+            Node::Shift { kind: ShiftKind::ShiftA, noise } => {
+                for k in 0..25 {
+                    xs_f64[k] = xs_i32[k] as f64 * 0.25;
+                    zs_f64[k] = zs_i32[k] as f64 * 0.25;
+                }
+                df.noise_stack(*noise).get_xz_batch(&xs_f64, 0.0, &zs_f64, &mut out);
+                for v in &mut out {
+                    *v *= 4.0;
+                }
+            }
+            Node::Shift { kind: ShiftKind::ShiftB, noise } => {
+                let stack = df.noise_stack(*noise);
+                for k in 0..25 {
+                    out[k] = 4.0 * stack.get(zs_i32[k] as f64 * 0.25, xs_i32[k] as f64 * 0.25, 0.0);
+                }
+            }
+            Node::Noise { noise, xz_scale, shift_x, shift_z, .. } => {
+                match (shift_x, shift_z) {
+                    (Some(sx), Some(sz)) => {
+                        let sxa = &vals[slot_of[*sx as usize] as usize];
+                        let sza = &vals[slot_of[*sz as usize] as usize];
+                        for k in 0..25 {
+                            xs_f64[k] = xs_i32[k] as f64 * *xz_scale + sxa[k] as f64;
+                            zs_f64[k] = zs_i32[k] as f64 * *xz_scale + sza[k] as f64;
+                        }
+                    }
+                    (Some(sx), None) => {
+                        let sxa = &vals[slot_of[*sx as usize] as usize];
+                        for k in 0..25 {
+                            xs_f64[k] = xs_i32[k] as f64 * *xz_scale + sxa[k] as f64;
+                            zs_f64[k] = zs_i32[k] as f64 * *xz_scale;
+                        }
+                    }
+                    (None, Some(sz)) => {
+                        let sza = &vals[slot_of[*sz as usize] as usize];
+                        for k in 0..25 {
+                            xs_f64[k] = xs_i32[k] as f64 * *xz_scale;
+                            zs_f64[k] = zs_i32[k] as f64 * *xz_scale + sza[k] as f64;
+                        }
+                    }
+                    (None, None) => {
+                        for k in 0..25 {
+                            xs_f64[k] = xs_i32[k] as f64 * *xz_scale;
+                            zs_f64[k] = zs_i32[k] as f64 * *xz_scale;
+                        }
+                    }
+                }
+                df.noise_stack(*noise).get_xz_batch(&xs_f64, 0.0, &zs_f64, &mut out);
+            }
+            Node::Spline(sp) => {
+                for k in 0..25 {
+                    out[k] = sp.eval(&mut |coord| vals[slot_of[coord as usize] as usize][k]);
+                }
+            }
+            Node::Unary(kind, a) => {
+                let src = &vals[slot_of[*a as usize] as usize];
+                for k in 0..25 {
+                    out[k] = kind.apply(src[k]);
+                }
+            }
+            Node::Binary(kind, a, b) => {
+                let va = &vals[slot_of[*a as usize] as usize];
+                let vb = &vals[slot_of[*b as usize] as usize];
+                let min_b = df.min_value(*b);
+                let max_b = df.max_value(*b);
+                for k in 0..25 {
+                    let l = va[k];
+                    out[k] = match kind {
+                        BinaryKind::Add => l + vb[k],
+                        BinaryKind::Sub => l - vb[k],
+                        BinaryKind::Mul => if l == 0.0 { 0.0 } else { l * vb[k] },
+                        BinaryKind::Div => if l == 0.0 { 0.0 } else { l / vb[k] },
+                        BinaryKind::Min => if l <= min_b { l } else { l.min(vb[k]) },
+                        BinaryKind::Max => if l >= max_b { l } else { l.max(vb[k]) },
+                    };
+                }
+            }
+            Node::BinaryConst(kind, other, c, value_is_left) => {
+                let v = &vals[slot_of[*other as usize] as usize];
+                let c = *c;
+                for k in 0..25 {
+                    let (l, r) = if *value_is_left { (c, v[k]) } else { (v[k], c) };
+                    out[k] = crate::density::binary(*kind, l, || r);
+                }
+            }
+            Node::Clamp { input, min, max } => {
+                let v = &vals[slot_of[*input as usize] as usize];
+                for k in 0..25 {
+                    out[k] = mth::clamp_f32(v[k], *min, *max);
+                }
+            }
+            Node::Round { kind, input, multiple } => {
+                let vi = &vals[slot_of[*input as usize] as usize];
+                let vm = &vals[slot_of[*multiple as usize] as usize];
+                for k in 0..25 {
+                    let m = vm[k];
+                    out[k] = if m == 0.0 { vi[k] } else { kind.round_to_integer(vi[k] / m) * m };
+                }
+            }
+            Node::Pow { base, exponent } => {
+                let vb = &vals[slot_of[*base as usize] as usize];
+                let ve = &vals[slot_of[*exponent as usize] as usize];
+                for k in 0..25 {
+                    out[k] = (vb[k] as f64).powf(ve[k] as f64) as f32;
+                }
+            }
+            Node::Lerp { alpha, first, second } => {
+                let va = &vals[slot_of[*alpha as usize] as usize];
+                let v1 = &vals[slot_of[*first as usize] as usize];
+                let v2 = &vals[slot_of[*second as usize] as usize];
+                for k in 0..25 {
+                    let a = va[k];
+                    out[k] = if a == 0.0 {
+                        v1[k]
+                    } else if a == 1.0 {
+                        v2[k]
+                    } else {
+                        mth::lerp_f32(a, v1[k], v2[k])
+                    };
+                }
+            }
+            Node::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let vs = &vals[slot_of[*input as usize] as usize];
+                let vi = &vals[slot_of[*when_in_range as usize] as usize];
+                let vo = &vals[slot_of[*when_out_of_range as usize] as usize];
+                for k in 0..25 {
+                    let s = vs[k];
+                    out[k] = if s >= *min_inclusive && s < *max_exclusive { vi[k] } else { vo[k] };
+                }
+            }
+            Node::IntervalSelect { input, thresholds, functions } => {
+                let vs = &vals[slot_of[*input as usize] as usize];
+                for k in 0..25 {
+                    let s = vs[k];
+                    let sel = thresholds.iter().position(|t| s < *t).unwrap_or(thresholds.len());
+                    out[k] = vals[slot_of[functions[sel] as usize] as usize][k];
+                }
+            }
+            Node::EndIsland(_) => {
+                for k in 0..25 {
+                    out[k] = df.eval_node(
+                        i as u32,
+                        FunctionContext::new(xs_i32[k], 0, zs_i32[k]),
+                        &mut |_, _| unreachable!(),
+                    );
+                }
+            }
+            _ => unreachable!("non-batchable node marked needed"),
+        }
+        vals[dst_slot] = out;
+        if let WrapKind::UniformY(u_slot) = wraps[i] {
+            parts.uniform_y[u_slot as usize].grid = Some((out, ox, oz, step));
+        }
+    }
 }
 
 impl NoiseChunk {
@@ -1379,6 +2857,9 @@ impl NoiseChunk {
             first_cell_z,
             prelim_local: FxHashMap::default(),
             cell_points: cell_point_order(cell_width, cell_height),
+            col_cache_xz: (i32::MIN, i32::MIN),
+            col_noises: Vec::with_capacity(8),
+            col_blended: Vec::with_capacity(2),
         };
 
         let mut fns = Vec::new();
@@ -1426,7 +2907,7 @@ impl NoiseChunk {
                 let output = blender.blend_offset_and_factor_volume(volume.min_x, volume.max_x, volume.min_z, volume.max_z);
                 (
                     Some(Box::new(BlendState { blender, output })),
-                    std::sync::Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
+                    std::sync::Arc::new(PrelimCache::new()),
                 )
             }
             None => (None, rs.prelim_cache.clone()),
@@ -1510,6 +2991,24 @@ impl NoiseChunk {
             ([None; 4], None, false)
         };
 
+        let range_guard = if !has_blend
+            && interp.cell_caches.len() == 1
+            && interp.interpolators.len() >= 2
+            && interp.interpolators.len() <= 64
+            && (cell_count_y + 1) <= 64
+            && interp.interpolators.iter().all(|ip| ip.fn_i == final_fn)
+        {
+            detect_range_guard(
+                &fns[final_fn],
+                &interp.interpolators,
+                (cell_count_xz + 1) as usize,
+                (cell_count_xz + 1) as usize,
+                (cell_count_y + 1) as usize,
+            )
+        } else {
+            None
+        };
+
         let mut this = Self {
             interp,
             fns,
@@ -1524,6 +3023,8 @@ impl NoiseChunk {
             aquifer: Aquifer::Disabled(picker),
             full_cache,
             prelim_cache,
+            range_guard,
+            yinv_prepassed: false,
             volume,
             surface_levels: None,
             last_density: 0.0,
@@ -1717,12 +3218,60 @@ impl NoiseChunk {
             return self.prelim_df.compute_with(FunctionContext::new(block_x, 0, block_z), blend);
         }
         if self.surface_levels.is_none() {
-            let view = self.interp.blend.as_deref().map(BlendView);
-            let blend = view.as_ref().map(|b| b as &dyn BlendSamples);
-            let df = &self.prelim_df;
-            let xs: Vec<i32> = (v.min_x..=v.max_x).collect();
-            let zs: Vec<i32> = (v.min_z..=v.max_z).collect();
-            self.surface_levels = Some(df.sample_cell_column_with(df.layer_of(df.root()), &xs, &[0], &zs, blend));
+            if self.interp.blend.is_none()
+                && (v.min_x & 15) == 0
+                && (v.min_z & 15) == 0
+                && v.max_x == v.min_x + 15
+                && v.max_z == v.min_z + 15
+                && matches!(self.prelim_df.interpolated(self.prelim_df.root()), Some((16, 1, _)))
+            {
+                // Fast 4-corner bilinear fill for unblended 16×1 `chunk_surface_level`:
+                // evaluates only the 4 chunk corners through `prelim_cached`/AOT (shared across
+                // 4 adjacent chunks) instead of running `sample_cell_column_with` from scratch.
+                let x0 = v.min_x;
+                let z0 = v.min_z;
+                let exact_int_prelim = self.prelim_df.is_find_top_surface_inner();
+                let c00 = if exact_int_prelim {
+                    self.preliminary_surface_level(x0, z0) as f32
+                } else {
+                    self.prelim_df.compute_volume_with(FunctionContext::new(x0, 0, z0), None)
+                };
+                let c10 = if exact_int_prelim {
+                    self.preliminary_surface_level(x0 + 16, z0) as f32
+                } else {
+                    self.prelim_df.compute_volume_with(FunctionContext::new(x0 + 16, 0, z0), None)
+                };
+                let c01 = if exact_int_prelim {
+                    self.preliminary_surface_level(x0, z0 + 16) as f32
+                } else {
+                    self.prelim_df.compute_volume_with(FunctionContext::new(x0, 0, z0 + 16), None)
+                };
+                let c11 = if exact_int_prelim {
+                    self.preliminary_surface_level(x0 + 16, z0 + 16) as f32
+                } else {
+                    self.prelim_df.compute_volume_with(FunctionContext::new(x0 + 16, 0, z0 + 16), None)
+                };
+                let mut out = vec![0.0f32; 256];
+                for z in 0..16usize {
+                    let az = z as f32 * (1.0f32 / 16.0f32);
+                    let v0_ = mth::lerp_f32(az, c00, c01);
+                    let v1_ = mth::lerp_f32(az, c10, c11);
+                    let row = z * 16;
+                    for x in 0..16usize {
+                        let ax = x as f32 * (1.0f32 / 16.0f32);
+                        out[row + x] = mth::lerp_f32(ax, v0_, v1_);
+                    }
+                }
+                self.surface_levels = Some(out);
+            } else {
+                let view = self.interp.blend.as_deref().map(BlendView);
+                let blend = view.as_ref().map(|b| b as &dyn BlendSamples);
+                let df = &self.prelim_df;
+                let xs: Vec<i32> = (v.min_x..=v.max_x).collect();
+                let zs: Vec<i32> = (v.min_z..=v.max_z).collect();
+                self.surface_levels =
+                    Some(df.sample_cell_column_with(df.layer_of(df.root()), &xs, &[0], &zs, blend));
+            }
         }
         let width = (v.max_x - v.min_x + 1) as usize;
         let index = (block_z - v.min_z) as usize * width + (block_x - v.min_x) as usize;
@@ -1740,6 +3289,44 @@ impl NoiseChunk {
         }
         self.interp.interpolating = true;
         self.interp.interpolation_counter = 0;
+        // `FG5`: batch-evaluate all 25 `(cx, cz)` chunk corners of every batchable 2D
+        // `UniformY` node in `final_fn` via 16-wide AVX-512 `get_xz_batch` + `FlatSpline`.
+        if !self.yinv_prepassed && self.interp.blend.is_none() && self.interp.cell_count_xz == 4 {
+            let final_fn = self.final_field.0;
+            prepass_2d_yinv_for_chunk(&mut self.interp, &self.fns[final_fn]);
+            self.yinv_prepassed = true;
+        }
+        // `FG2`: pre-evaluate the gating toggle interpolator (e.g. Overworld `noodle_toggle`)
+        // across all `nx × nz × ny` corners so `fill_slice` can prune ~75% of dead noodle corners.
+        if let Some(mut rg) = self.range_guard.take() {
+            if !rg.populated {
+                let ip = &self.interp.interpolators[rg.toggle_ip];
+                let (fn_i, inner) = (ip.fn_i, ip.inner);
+                let stride = rg.ny;
+                let x_stride = rg.nz * stride;
+                for x_idx in 0..rg.nx {
+                    let cell_x = self.interp.first_cell_x + x_idx as i32;
+                    self.interp.cell_start_block_x = cell_x * self.interp.cell_width;
+                    self.interp.in_cell_x = 0;
+                    for z_idx in 0..rg.nz {
+                        let cell_z = self.interp.first_cell_z + z_idx as i32;
+                        self.interp.cell_start_block_z = cell_z * self.interp.cell_width;
+                        self.interp.in_cell_z = 0;
+                        self.interp.array_interpolation_counter += 1;
+                        let off = x_idx * x_stride + z_idx * stride;
+                        fill_wrapped(
+                            &mut self.interp,
+                            &self.fns[fn_i].df,
+                            &self.fns[fn_i].wraps,
+                            inner,
+                            &mut rg.toggle_grid[off..off + stride],
+                        );
+                    }
+                }
+                rg.populated = true;
+            }
+            self.range_guard = Some(rg);
+        }
         self.fill_slice(true, self.interp.first_cell_x);
     }
 
@@ -1818,6 +3405,21 @@ impl NoiseChunk {
             self.interp.array_interpolation_counter += 1;
             return;
         }
+        let x_idx_opt = self.range_guard.as_ref().and_then(|rg| {
+            let dx = cell_x - self.interp.first_cell_x;
+            (rg.populated && dx >= 0 && (dx as usize) < rg.nx).then_some(dx as usize)
+        });
+        if let (Some(rg), Some(x_idx)) = (self.range_guard.as_ref(), x_idx_opt) {
+            // Fast copy of pre-evaluated toggle slice.
+            let x_stride = rg.nz * stride;
+            let src = &rg.toggle_grid[x_idx * x_stride..(x_idx + 1) * x_stride];
+            let ip = &mut self.interp.interpolators[rg.toggle_ip];
+            if slice0 {
+                ip.slice0[..x_stride].copy_from_slice(src);
+            } else {
+                ip.slice1[..x_stride].copy_from_slice(src);
+            }
+        }
         for cell_z_index in 0..=self.interp.cell_count_xz {
             let cell_z = self.interp.first_cell_z + cell_z_index;
             self.interp.cell_start_block_z = cell_z * self.interp.cell_width;
@@ -1825,7 +3427,57 @@ impl NoiseChunk {
             self.interp.array_interpolation_counter += 1;
             let start = cell_z_index as usize * stride;
             let n_interp = self.interp.interpolators.len();
+
+            // Compute active Y indices for `range_guard`-gated interpolators at `(x_idx, z_idx)`.
+            let mut guarded_act = [0u8; 64];
+            let mut guarded_len: Option<usize> = None;
+            let (toggle_ip_opt, guarded_mask) = match (self.range_guard.as_ref(), x_idx_opt) {
+                (Some(rg), Some(x_idx)) => {
+                    let z_idx = cell_z_index as usize;
+                    let mut len = 0usize;
+                    let x_lo = x_idx.saturating_sub(1);
+                    let x_hi = (x_idx + 1).min(rg.nx - 1);
+                    let z_lo = z_idx.saturating_sub(1);
+                    let z_hi = (z_idx + 1).min(rg.nz - 1);
+                    let safe_min = rg.min_inc + 1e-4f32;
+                    let safe_max = rg.max_exc - 1e-4f32;
+                    let x_stride = rg.nz * rg.ny;
+                    for y_idx in 0..rg.ny {
+                        let y_lo = y_idx.saturating_sub(1);
+                        let y_hi = (y_idx + 1).min(rg.ny - 1);
+                        let mut active = false;
+                        'nbr: for nx_i in x_lo..=x_hi {
+                            let xb = nx_i * x_stride;
+                            for nz_i in z_lo..=z_hi {
+                                let zb = xb + nz_i * rg.ny;
+                                for ny_i in y_lo..=y_hi {
+                                    let v = rg.toggle_grid[zb + ny_i];
+                                    if !(v >= safe_min && v <= safe_max) {
+                                        active = true;
+                                        break 'nbr;
+                                    }
+                                }
+                            }
+                        }
+                        if active {
+                            guarded_act[len] = y_idx as u8;
+                            len += 1;
+                        }
+                    }
+                    guarded_len = Some(len);
+                    (Some(rg.toggle_ip), rg.guarded_mask)
+                }
+                _ => (None, 0),
+            };
+
             for i in 0..n_interp {
+                if toggle_ip_opt == Some(i) {
+                    continue;
+                }
+                let is_guarded = ((guarded_mask >> i) & 1) != 0;
+                if is_guarded && guarded_len == Some(0) {
+                    continue;
+                }
                 let ip = &mut self.interp.interpolators[i];
                 let (fn_i, inner) = (ip.fn_i, ip.inner);
                 // Array evaluation can read the interpolator's current
@@ -1835,13 +3487,24 @@ impl NoiseChunk {
                 } else {
                     std::mem::take(&mut ip.slice1)
                 };
-                fill_wrapped(
-                    &mut self.interp,
-                    &self.fns[fn_i].df,
-                    &self.fns[fn_i].wraps,
-                    inner,
-                    &mut slice[start..start + stride],
-                );
+                if is_guarded && let Some(glen) = guarded_len {
+                    fill_wrapped_masked(
+                        &mut self.interp,
+                        &self.fns[fn_i].df,
+                        &self.fns[fn_i].wraps,
+                        inner,
+                        &guarded_act[..glen],
+                        &mut slice[start..start + stride],
+                    );
+                } else {
+                    fill_wrapped(
+                        &mut self.interp,
+                        &self.fns[fn_i].df,
+                        &self.fns[fn_i].wraps,
+                        inner,
+                        &mut slice[start..start + stride],
+                    );
+                }
                 let ip = &mut self.interp.interpolators[i];
                 if slice0 {
                     ip.slice0 = slice;
@@ -1858,7 +3521,32 @@ impl NoiseChunk {
         let stride = (self.interp.cell_count_y + 1) as usize;
         let z0 = cell_z_index as usize * stride + cell_y_index as usize;
         let z1 = z0 + stride;
-        for ip in &mut self.interp.interpolators {
+        let skip_mask = if let Some(rg) = self.range_guard.as_ref() {
+            let ip = &self.interp.interpolators[rg.toggle_ip];
+            let safe_min = rg.min_inc + 1e-4f32;
+            let safe_max = rg.max_exc - 1e-4f32;
+            let corners = [
+                ip.slice0[z0],
+                ip.slice0[z1],
+                ip.slice1[z0],
+                ip.slice1[z1],
+                ip.slice0[z0 + 1],
+                ip.slice0[z1 + 1],
+                ip.slice1[z0 + 1],
+                ip.slice1[z1 + 1],
+            ];
+            if corners.iter().all(|&v| v >= safe_min && v <= safe_max) {
+                rg.guarded_mask
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        for (i, ip) in self.interp.interpolators.iter_mut().enumerate() {
+            if ((skip_mask >> i) & 1) != 0 {
+                continue;
+            }
             ip.noise000 = ip.slice0[z0];
             ip.noise001 = ip.slice0[z1];
             ip.noise100 = ip.slice1[z0];
@@ -2264,6 +3952,11 @@ impl NoiseChunk {
         enum UniformFluid {
             Global(FluidPicker),
             Fixed(crate::aquifer::FluidStatus),
+            SplitY {
+                split_y: i32,
+                lo: crate::aquifer::FluidStatus,
+                hi: crate::aquifer::FluidStatus,
+            },
             Lava(BlockState),
         }
         impl UniformFluid {
@@ -2272,6 +3965,9 @@ impl NoiseChunk {
                 match *self {
                     UniformFluid::Global(fp) => fp.compute_fluid(0, pos_y, 0).at(pos_y, air),
                     UniformFluid::Fixed(s) => s.at(pos_y, air),
+                    UniformFluid::SplitY { split_y, lo, hi } => {
+                        (if pos_y < split_y { lo } else { hi }).at(pos_y, air)
+                    }
                     UniformFluid::Lava(lava) => lava,
                 }
             }
@@ -2306,7 +4002,12 @@ impl NoiseChunk {
                         h,
                         &mut host,
                     )
-                    .map(UniformFluid::Fixed)
+                    .map(|u| match u {
+                        crate::aquifer::UniformCellStatus::Uniform(s) => UniformFluid::Fixed(s),
+                        crate::aquifer::UniformCellStatus::SplitY { split_y, lo, hi } => {
+                            UniformFluid::SplitY { split_y, lo, hi }
+                        }
+                    })
                 }
             }
         };
@@ -2624,18 +4325,11 @@ impl BlendSamples for BlendView<'_> {
     }
 }
 
-/// Entries before the shared `prelim_cache` is cleared. The values are pure,
-/// so a clear only costs recomputation.
-const PRELIM_CACHE_CAP: usize = 1 << 18;
-
 /// `NoiseChunk.preliminarySurfaceLevel` (`NoiseChunk`) through
-/// the two-level cache. The chunk's own map is checked first without a lock.
-/// Then the shared map is checked under one short lock. A miss computes
-/// `prelim_eval` with no lock held and inserts under one lock. Every hit is
-/// copied into the chunk's own map.
+/// the two-level cache (chunk-local front + 64-shard `PrelimCache`, `EG1` + `FG3`).
 fn prelim_cached(
     interp: &mut NoiseInterp,
-    shared: &parking_lot::Mutex<FxHashMap<i64, i32>>,
+    shared: &PrelimCache,
     prelim_df: &DensityFunction,
     #[cfg(feature = "vanilla-aot")]
     aot_overworld: Option<&crate::random_state::OverworldAotNoises>,
@@ -2646,8 +4340,7 @@ fn prelim_cached(
     if let Some(&v) = interp.prelim_local.get(&key) {
         return v;
     }
-    let cached = shared.lock().get(&key).copied();
-    let v = match cached {
+    let v = match shared.get(qx, qz, key) {
         Some(v) => v,
         None => {
             let v = prelim_eval(
@@ -2658,11 +4351,7 @@ fn prelim_cached(
                 qx,
                 qz,
             );
-            let mut map = shared.lock();
-            if map.len() >= PRELIM_CACHE_CAP {
-                map.clear();
-            }
-            map.insert(key, v);
+            shared.insert(qx, qz, key, v);
             v
         }
     };
@@ -2681,7 +4370,7 @@ struct AquiferHost<'a> {
     prelim_df: &'a DensityFunction,
     #[cfg(feature = "vanilla-aot")]
     aot_overworld: Option<&'a crate::random_state::OverworldAotNoises>,
-    prelim_cache: &'a std::sync::Arc<parking_lot::Mutex<FxHashMap<i64, i32>>>,
+    prelim_cache: &'a std::sync::Arc<PrelimCache>,
 }
 
 impl AquiferSampler for AquiferHost<'_> {
@@ -3066,6 +4755,74 @@ mod tests {
                 }
                 aot.stop_interpolation();
                 dyn_nc.stop_interpolation();
+            }
+        }
+    }
+
+    #[test]
+    fn wave_ef_masked_range_guard_and_2d_prepass_match_baseline_bit_exact() {
+        for (dim, min_y, height, cw, ch, cy_count) in [
+            ("minecraft:overworld", -64, 384, 4, 8, 48),
+            ("minecraft:nether", 0, 128, 4, 8, 16),
+            ("minecraft:end", 0, 128, 8, 4, 32),
+        ] {
+            let rs = RandomState::create(dim, 332303982);
+            let mut fast = NoiseChunk::new(
+                &rs, 3, -5, min_y, height, cw, ch, dim == "minecraft:overworld",
+                FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+            );
+            let mut baseline = NoiseChunk::new(
+                &rs, 3, -5, min_y, height, cw, ch, dim == "minecraft:overworld",
+                FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+            );
+            if dim == "minecraft:overworld" {
+                assert!(
+                    fast.range_guard.as_ref().is_some_and(|rg| rg.guarded_mask.count_ones() >= 3),
+                    "expected runtime RangeGuardPlan to guard Overworld noodle interpolators"
+                );
+            }
+            // Disable Wave E+F range_guard and 2D pre-pass on baseline to cross-check exact bits.
+            baseline.range_guard = None;
+            baseline.yinv_prepassed = true;
+
+            fast.initialize_for_first_cell_x();
+            baseline.initialize_for_first_cell_x();
+            let cx_count = 16 / cw;
+            for x in 0..cx_count {
+                fast.advance_cell_x(x);
+                baseline.advance_cell_x(x);
+                for z in 0..cx_count {
+                    for y in 0..cy_count {
+                        fast.select_cell_yz(y, z);
+                        baseline.select_cell_yz(y, z);
+                        let fv = &fast.interp.cell_caches[fast.full_cache].values;
+                        let bv = &baseline.interp.cell_caches[baseline.full_cache].values;
+                        for k in 0..fv.len() {
+                            assert_eq!(
+                                fv[k].to_bits(),
+                                bv[k].to_bits(),
+                                "{dim} mismatch cell=({x},{y},{z}) k={k}: fast={} base={}",
+                                fv[k], bv[k]
+                            );
+                        }
+                    }
+                }
+                fast.swap_slices();
+                baseline.swap_slices();
+            }
+            fast.stop_interpolation();
+            baseline.stop_interpolation();
+            if dim == "minecraft:overworld" {
+                // Verify chunk_surface_level 4-corner prelim_cache matches raw compute_volume_with.
+                for z in (-5 * 16)..(-5 * 16 + 16) {
+                    for x in (3 * 16)..(3 * 16 + 16) {
+                        assert_eq!(
+                            fast.chunk_surface_level(x, z).to_bits(),
+                            baseline.chunk_surface_level(x, z).to_bits(),
+                            "chunk_surface_level mismatch at ({x},{z})"
+                        );
+                    }
+                }
             }
         }
     }

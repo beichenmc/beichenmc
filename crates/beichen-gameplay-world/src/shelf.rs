@@ -211,7 +211,7 @@ pub fn shelf_set_changed(server: &mut beichen_state::ServerState, level: LevelId
 /// carries no components, so it posts the event.
 fn use_effects_event(stack: &ItemStack) -> Option<GameEvent> {
     let has_use_effects = !stack.is_empty()
-        && beichen_menu::defaults::for_item(stack.item).patch.get("minecraft:use_effects").is_some();
+        && beichen_menu::has_component_id(stack, mc_data::components::USE_EFFECTS);
     if has_use_effects && !beichen_combat::health::cause_use_vibration(stack) {
         None
     } else {

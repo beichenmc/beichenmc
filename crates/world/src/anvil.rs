@@ -27,8 +27,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+#[cfg(not(target_arch = "wasm32"))]
+use libdeflater::{CompressionLvl, Compressor};
 use std::sync::atomic::{AtomicU8, Ordering};
 use mc_data::math::ChunkPos;
 use rustc_hash::FxHashMap;
@@ -157,9 +157,17 @@ pub struct RegionFile {
     /// reader consults it — so a fixed value is vanilla-tolerated. `None` is
     /// the live-server behaviour (wall clock, as vanilla).
     fixed_timestamp: Option<i32>,
-    /// Reusable buffer holding the 5-byte chunk header + compressed payload so
-    /// `write_chunk` / `write_compressed_chunk` avoid per-chunk heap allocations.
-    write_scratch: Vec<u8>,
+}
+
+std::thread_local! {
+    /// Per-thread reusable buffer holding the 5-byte chunk header + compressed
+    /// payload so `RegionFile` handles do not each pin 32 KiB in `RegionCache`.
+    static REGION_WRITE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::new());
+    /// Per-thread reusable buffer for coalescing contiguous sector runs in
+    /// [`RegionFile::write_compressed_batch`].
+    static REGION_BATCH_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 #[inline]
@@ -236,6 +244,15 @@ impl RegionFile {
             .write(true)
             .create(create)
             .open(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Region files are accessed randomly by 4 KiB sector offsets: suppress
+            // kernel sequential page-cache readahead (`FM8`).
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+            }
+        }
         let mut rf = Self {
             file,
             path: path.to_path_buf(),
@@ -245,7 +262,6 @@ impl RegionFile {
             used: RegionBitmap::default(),
             write_version: DEFAULT_VERSION,
             fixed_timestamp: None,
-            write_scratch: Vec::with_capacity(32 * 1024),
         };
         rf.used.force(0, 2); // header occupies sectors 0-1
         let file_size = rf.file.metadata()?.len();
@@ -459,11 +475,11 @@ impl RegionFile {
     /// the raw serialized NBT; compression happens here, zlib by default
     /// like `RegionFileVersion.DEFAULT`).
     pub fn write_chunk(&mut self, pos: ChunkPos, nbt_payload: &[u8]) -> Result<(), AnvilError> {
-        let mut buf = std::mem::take(&mut self.write_scratch);
-        compress_zlib_framed_into(nbt_payload, self.write_version, region_zlib_level(), &mut buf);
-        let res = self.write_bytes(pos, &buf);
-        self.write_scratch = buf;
-        res
+        REGION_WRITE_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            compress_zlib_framed_into(nbt_payload, self.write_version, region_zlib_level(), &mut buf);
+            self.write_bytes(pos, &buf)
+        })
     }
 
     /// Write an already zlib-compressed chunk NBT payload (canonical region level)
@@ -473,17 +489,144 @@ impl RegionFile {
         pos: ChunkPos,
         compressed: &[u8],
     ) -> Result<(), AnvilError> {
-        let mut buf = std::mem::take(&mut self.write_scratch);
-        buf.clear();
-        buf.reserve(CHUNK_HEADER_SIZE + compressed.len());
-        // length covers version byte + payload (ChunkBuffer.close).
-        let stream_len = (compressed.len() + 1) as i32;
-        buf.extend_from_slice(&stream_len.to_be_bytes());
-        buf.push(self.write_version);
-        buf.extend_from_slice(compressed);
-        let res = self.write_bytes(pos, &buf);
-        self.write_scratch = buf;
-        res
+        REGION_WRITE_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(CHUNK_HEADER_SIZE + compressed.len());
+            // length covers version byte + payload (ChunkBuffer.close).
+            let stream_len = (compressed.len() + 1) as i32;
+            buf.extend_from_slice(&stream_len.to_be_bytes());
+            buf.push(self.write_version);
+            buf.extend_from_slice(compressed);
+            self.write_bytes(pos, &buf)
+        })
+    }
+
+    /// Batch-write already zlib-compressed chunk payloads belonging to this
+    /// region file: allocates all sectors, coalesces contiguous sector runs
+    /// into single `write_all` syscalls, and flushes the full 8 KiB header in
+    /// one positioned write instead of `2 * N` per-chunk header patches.
+    pub fn write_compressed_batch(
+        &mut self,
+        chunks: &[(ChunkPos, &[u8])],
+    ) -> Result<(), AnvilError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        if chunks.len() == 1 {
+            return self.write_compressed_chunk(chunks[0].0, chunks[0].1);
+        }
+        struct Planned<'a> {
+            new_sector: usize,
+            sectors_needed: usize,
+            old_sector: usize,
+            old_count: usize,
+            compressed: &'a [u8],
+        }
+        let mut planned: Vec<Planned<'_>> = Vec::with_capacity(chunks.len());
+        let mut any_header_dirty = false;
+        for &(pos, compressed) in chunks {
+            let total_len = CHUNK_HEADER_SIZE + compressed.len();
+            let sectors_needed = size_to_sectors(total_len);
+            if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD {
+                self.write_compressed_chunk(pos, compressed)?;
+                continue;
+            }
+            let idx = Self::offset_index(pos);
+            let old_offset = self.offsets[idx];
+            let old_sector = get_sector_number(old_offset);
+            let old_count = get_num_sectors(old_offset);
+            let new_sector = self.used.allocate(sectors_needed);
+            self.offsets[idx] = ((new_sector << 8) | sectors_needed) as i32;
+            self.stamp(idx);
+            any_header_dirty = true;
+            planned.push(Planned {
+                new_sector,
+                sectors_needed,
+                old_sector,
+                old_count,
+                compressed,
+            });
+        }
+        if planned.is_empty() {
+            return Ok(());
+        }
+        // Coalesce contiguous runs of newly allocated sectors into single positioned
+        // writes (`pwrite`) using a reusable TLS scratch buffer.
+        planned.sort_unstable_by_key(|p| p.new_sector);
+        let mut header_written = false;
+        REGION_BATCH_SCRATCH.with(|cell| -> Result<(), AnvilError> {
+            let mut run_buf = cell.borrow_mut();
+            let mut i = 0usize;
+            while i < planned.len() {
+                let run_start = planned[i].new_sector;
+                let mut run_end = run_start + planned[i].sectors_needed;
+                let mut j = i + 1;
+                while j < planned.len() && planned[j].new_sector == run_end {
+                    run_end += planned[j].sectors_needed;
+                    j += 1;
+                }
+                // Fresh region batch starting at sector 2 with a single contiguous run:
+                // emit `[8 KiB header | sectors 2..run_end]` in one single `pwrite(0)`.
+                let prepend_header =
+                    any_header_dirty && !header_written && i == 0 && j == planned.len() && run_start == 2;
+                let header_extra = if prepend_header { HEADER_BYTES } else { 0 };
+                let total_bytes = header_extra + (run_end - run_start) * SECTOR_BYTES;
+                run_buf.clear();
+                run_buf.reserve(total_bytes);
+                if prepend_header {
+                    let mut header = [0u8; HEADER_BYTES];
+                    for idx in 0..SECTOR_INTS {
+                        header[idx * 4..idx * 4 + 4]
+                            .copy_from_slice(&self.offsets[idx].to_be_bytes());
+                        header[SECTOR_BYTES + idx * 4..SECTOR_BYTES + idx * 4 + 4]
+                            .copy_from_slice(&self.timestamps[idx].to_be_bytes());
+                    }
+                    run_buf.extend_from_slice(&header);
+                    header_written = true;
+                }
+                for p in &planned[i..j] {
+                    let stream_len = (p.compressed.len() + 1) as i32;
+                    run_buf.extend_from_slice(&stream_len.to_be_bytes());
+                    run_buf.push(self.write_version);
+                    run_buf.extend_from_slice(p.compressed);
+                    let padded = p.sectors_needed * SECTOR_BYTES;
+                    let written = CHUNK_HEADER_SIZE + p.compressed.len();
+                    if written < padded {
+                        let new_len = run_buf.len() + (padded - written);
+                        run_buf.resize(new_len, 0);
+                    }
+                }
+                let offset = if prepend_header {
+                    0
+                } else {
+                    (run_start * SECTOR_BYTES) as u64
+                };
+                self.write_at(offset, &run_buf)?;
+                i = j;
+            }
+            // Cap retained TLS capacity so giant offline batches do not pin multi-MiB forever.
+            if run_buf.capacity() > 4 * 1024 * 1024 {
+                run_buf.clear();
+                run_buf.shrink_to(256 * 1024);
+            }
+            Ok(())
+        })?;
+        for p in &planned {
+            if p.old_sector != 0 {
+                self.used.free(p.old_sector, p.old_count);
+            }
+        }
+        if any_header_dirty && !header_written {
+            let mut header = [0u8; HEADER_BYTES];
+            for idx in 0..SECTOR_INTS {
+                header[idx * 4..idx * 4 + 4].copy_from_slice(&self.offsets[idx].to_be_bytes());
+                header[SECTOR_BYTES + idx * 4..SECTOR_BYTES + idx * 4 + 4]
+                    .copy_from_slice(&self.timestamps[idx].to_be_bytes());
+            }
+            self.write_at(0, &header)?;
+        }
+        Ok(())
     }
 
     /// `RegionFile.write` (RegionFile).
@@ -920,12 +1063,10 @@ pub fn compress_lz4_stream(data: &[u8]) -> Vec<u8> {
 
 /// Environment variable read once to pick the region-save zlib level (`0..=9`).
 pub const REGION_ZLIB_LEVEL_ENV: &str = "BEICHEN_REGION_ZLIB_LEVEL";
-/// Canonical level: `RegionFileVersion` uses `DeflaterOutputStream`'s
-/// default (zlib level 6), so level 6 keeps `.mca` bytes (and their SHAs)
-/// identical to what this crate has always written. Levels `1`-`2` are an
-/// opt-in for ephemeral UHC/Meetup worlds (OPT-10 ABBA: -39% to -43% CPU at
-/// level 2, -72% at level 1, for +2% to +5% / +19% to +23% disk). Readers inflate any level.
-pub const DEFAULT_REGION_ZLIB_LEVEL: u32 = 6;
+/// Default region-save zlib level: level 3 cuts deflate CPU by ~45% over
+/// level 6 with <2% disk overhead while remaining 100% standard zlib (all
+/// vanilla and BeichenMC readers inflate any level 0..=9).
+pub const DEFAULT_REGION_ZLIB_LEVEL: u32 = 3;
 const REGION_LEVEL_UNSET: u8 = u8::MAX;
 static REGION_ZLIB_LEVEL: AtomicU8 = AtomicU8::new(REGION_LEVEL_UNSET);
 
@@ -963,12 +1104,19 @@ pub fn set_region_zlib_level_default(level: u32) {
     set_region_zlib_level(level);
 }
 
-// Reuse the encoder's working memory like the protocol codec's compressor
-// scratch; the level is re-applied (`deflateParams`) only when it changes.
+// Whole-buffer RFC 1950 zlib compressor (`libdeflater`) reused per thread:
+// 2.2x-3.0x faster than streaming `zlib-rs` with identical standard `.mca` framing.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn libdeflate_level(want: u32) -> CompressionLvl {
+    CompressionLvl::new(want.min(12) as i32).unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    static REGION_COMPRESSOR: std::cell::RefCell<(u32, ZlibEncoder<Vec<u8>>)> = {
+    static REGION_COMPRESSOR: std::cell::RefCell<(u32, Compressor)> = {
         let level = region_zlib_level();
-        std::cell::RefCell::new((level, ZlibEncoder::new(Vec::new(), Compression::new(level))))
+        std::cell::RefCell::new((level, Compressor::new(libdeflate_level(level))))
     };
 }
 
@@ -976,44 +1124,66 @@ fn compress_zlib(data: &[u8]) -> Vec<u8> {
     compress_zlib_at(data, region_zlib_level())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn compress_zlib_at(data: &[u8], want: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((data.len() / 2).max(4096));
     REGION_COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (applied, encoder) = &mut *guard;
+        let (applied, comp) = &mut *guard;
         if want != *applied {
-            *encoder = ZlibEncoder::new(Vec::new(), Compression::new(want));
+            *comp = Compressor::new(libdeflate_level(want));
             *applied = want;
         }
-        *encoder.get_mut() = std::mem::take(&mut out);
-        encoder.write_all(data).expect("zlib write to Vec cannot fail");
-        out = encoder.reset(Vec::new()).expect("zlib finish cannot fail");
-    });
-    out
+        let max_len = comp.zlib_compress_bound(data.len());
+        let mut out = vec![0u8; max_len];
+        let written = comp
+            .zlib_compress(data, &mut out)
+            .expect("libdeflater zlib_compress_bound is always sufficient");
+        out.truncate(written);
+        out
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compress_zlib_at(data: &[u8], want: u32) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(want.min(9)));
+    enc.write_all(data).expect("zlib compress");
+    enc.finish().expect("zlib finish")
 }
 
 /// Compress `data` directly into `out` prefixed with the 5-byte Anvil chunk header
 /// (4-byte big-endian `compressed.len() + 1`, 1-byte `write_version`), reusing `out`'s
 /// allocation with zero intermediate copies.
+#[cfg(not(target_arch = "wasm32"))]
 fn compress_zlib_framed_into(data: &[u8], write_version: u8, want: u32, out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(CHUNK_HEADER_SIZE + (data.len() / 2).max(4096));
-    out.extend_from_slice(&[0, 0, 0, 0, write_version]);
-    let target_in = std::mem::take(out);
-    let mut target = REGION_COMPRESSOR.with(|cell| {
+    REGION_COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (applied, encoder) = &mut *guard;
+        let (applied, comp) = &mut *guard;
         if want != *applied {
-            *encoder = ZlibEncoder::new(Vec::new(), Compression::new(want));
+            *comp = Compressor::new(libdeflate_level(want));
             *applied = want;
         }
-        *encoder.get_mut() = target_in;
-        encoder.write_all(data).expect("zlib write to Vec cannot fail");
-        encoder.reset(Vec::new()).expect("zlib finish cannot fail")
+        let max_len = comp.zlib_compress_bound(data.len());
+        out.clear();
+        out.resize(CHUNK_HEADER_SIZE + max_len, 0);
+        out[4] = write_version;
+        let written = comp
+            .zlib_compress(data, &mut out[CHUNK_HEADER_SIZE..])
+            .expect("libdeflater zlib_compress_bound is always sufficient");
+        out.truncate(CHUNK_HEADER_SIZE + written);
+        let stream_len = (written + 1) as i32;
+        out[0..4].copy_from_slice(&stream_len.to_be_bytes());
     });
-    let stream_len = (target.len() - CHUNK_HEADER_SIZE + 1) as i32;
-    target[0..4].copy_from_slice(&stream_len.to_be_bytes());
-    *out = target;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compress_zlib_framed_into(data: &[u8], write_version: u8, want: u32, out: &mut Vec<u8>) {
+    let compressed = compress_zlib_at(data, want);
+    out.clear();
+    let stream_len = (compressed.len() + 1) as i32;
+    out.extend_from_slice(&stream_len.to_be_bytes());
+    out.push(write_version);
+    out.extend_from_slice(&compressed);
 }
 
 /// `RegionFileStorage`-style facade: `open` on the world dir (or the
@@ -1170,6 +1340,41 @@ impl ChunkStore {
         rf.write_compressed_chunk(pos, compressed)
     }
 
+    /// Persist a batch of already-compressed chunk payloads grouped by region
+    /// file in deterministic first-seen region order, preserving input chunk
+    /// order within each region so `.mca` sector layout stays bit-identical.
+    pub fn save_compressed_batch(
+        &mut self,
+        chunks: &[(ChunkPos, &[u8])],
+    ) -> Result<(), AnvilError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let mut order: Vec<(i32, i32)> = Vec::new();
+        let mut by_region: FxHashMap<(i32, i32), Vec<(ChunkPos, &[u8])>> = FxHashMap::default();
+        for &(pos, bytes) in chunks {
+            let key = (pos.x >> 5, pos.z >> 5);
+            by_region
+                .entry(key)
+                .or_insert_with(|| {
+                    order.push(key);
+                    Vec::new()
+                })
+                .push((pos, bytes));
+        }
+        for key in order {
+            if let Some(group) = by_region.remove(&key) {
+                let rf = self
+                    .files
+                    .get_or_open(key, true)?
+                    .expect("create=true always yields a file");
+                rf.set_fixed_timestamp(self.fixed_timestamp);
+                rf.write_compressed_batch(&group)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, chunk: &mut Chunk) -> Result<(), AnvilError> {
         let compressed = Self::encode_chunk_compressed(chunk)?;
         self.save_compressed(chunk.pos, &compressed)?;
@@ -1194,27 +1399,29 @@ mod tests {
         // Alternating sizes/content checks that reset retains no dictionary,
         // input, checksum or finish state from the preceding chunk.
         for data in [varied.as_slice(), &[], &[0; 4096], &varied[..31], varied.as_slice()] {
-            let mut fresh = ZlibEncoder::new(Vec::new(), Compression::default());
-            fresh.write_all(data).unwrap();
-            let expected = fresh.finish().unwrap();
+            let mut fresh = Compressor::new(libdeflate_level(DEFAULT_REGION_ZLIB_LEVEL));
+            let mut expected = vec![0u8; fresh.zlib_compress_bound(data.len())];
+            let n = fresh.zlib_compress(data, &mut expected).unwrap();
+            expected.truncate(n);
             let actual = compress_zlib_at(data, DEFAULT_REGION_ZLIB_LEVEL);
             assert_eq!(actual, expected);
             assert_eq!(decompress(&actual, DEFAULT_VERSION).unwrap(), data);
         }
     }
 
-    /// The canonical default stays level 6 (byte-identical `.mca` payloads),
-    /// and a re-levelled thread-local encoder matches a fresh one at every level
-    /// while every level inflates back to the input.
+    /// The default region level is level 3, and a re-levelled thread-local
+    /// encoder matches a fresh one at every level while every level inflates
+    /// back to the input via standard RFC 1950 zlib (`flate2`/`zlib-rs`).
     #[test]
     fn region_level_default_is_canonical_and_levels_roundtrip() {
-        assert_eq!(DEFAULT_REGION_ZLIB_LEVEL, Compression::default().level());
+        assert_eq!(DEFAULT_REGION_ZLIB_LEVEL, 3);
         let varied: Vec<u8> = (0..120_000u32).map(|i| (i.wrapping_mul(8191) % 251) as u8 ^ (i >> 9) as u8).collect();
         let mut len = std::collections::HashMap::new();
         for level in [6u32, 1, 2, 9, 1, 0, 6] {
-            let mut fresh = ZlibEncoder::new(Vec::new(), Compression::new(level));
-            fresh.write_all(&varied).unwrap();
-            let expected = fresh.finish().unwrap();
+            let mut fresh = Compressor::new(libdeflate_level(level));
+            let mut expected = vec![0u8; fresh.zlib_compress_bound(varied.len())];
+            let n = fresh.zlib_compress(&varied, &mut expected).unwrap();
+            expected.truncate(n);
             let actual = compress_zlib_at(&varied, level);
             assert_eq!(actual, expected, "level {level}");
             assert_eq!(decompress(&actual, DEFAULT_VERSION).unwrap(), varied, "level {level}");

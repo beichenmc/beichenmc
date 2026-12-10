@@ -42,6 +42,82 @@ pub fn empty_stack() -> ItemStack {
     }
 }
 
+static EMPTY_EQUIPMENT: std::sync::LazyLock<[ItemStack; 8]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| empty_stack()));
+
+/// Lazily heap-allocated 8-slot mob equipment array (`Option<Box<[ItemStack; 8]>>`).
+///
+/// Saves 440 bytes inline per field (880 bytes per `LivingState` across `equipment`
+/// + `last_equipment`) for unequipped mobs (95%+ of passive/ambient/hostile mobs)
+/// while preserving `Deref`/`DerefMut`/`Index`/`IndexMut` source compatibility.
+#[derive(Clone, Debug, Default)]
+pub struct LazyEquipment(Option<Box<[ItemStack; 8]>>);
+
+impl LazyEquipment {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(None)
+    }
+
+    /// True when no equipment array has been allocated yet (all 8 slots are empty).
+    #[inline]
+    pub fn is_unallocated(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Write `stack` into `idx`, avoiding allocation when writing an empty stack
+    /// into an unallocated array.
+    #[inline]
+    pub fn set_slot(&mut self, idx: usize, stack: ItemStack) {
+        if self.0.is_none() && stack.is_empty() {
+            return;
+        }
+        self.0
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| empty_stack())))[idx] = stack;
+    }
+
+    /// O(1) equality fast-path for `(equipment, last_equipment)` diffing: two
+    /// unallocated arrays are immediately equal without touching memory.
+    #[inline]
+    pub fn eq_pair(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => a.iter().all(ItemStack::is_empty),
+            (None, Some(b)) => b.iter().all(ItemStack::is_empty),
+        }
+    }
+}
+
+impl PartialEq for LazyEquipment {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_pair(other)
+    }
+}
+
+impl Eq for LazyEquipment {}
+
+impl std::ops::Deref for LazyEquipment {
+    type Target = [ItemStack; 8];
+
+    #[inline]
+    fn deref(&self) -> &[ItemStack; 8] {
+        match &self.0 {
+            Some(arr) => arr,
+            None => &EMPTY_EQUIPMENT,
+        }
+    }
+}
+
+impl std::ops::DerefMut for LazyEquipment {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [ItemStack; 8] {
+        self.0
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| empty_stack())))
+    }
+}
+
 /// `LivingEntity.arrowCount`/`stingerCount` and the countdowns `LivingEntity.tick` decays them with
 /// (`LivingEntity`, the setters, the decay). Players and mobs both hold one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,7 +181,7 @@ pub struct LivingState {
     /// `None` = nothing sent yet, which compares equal to the empty state. Shadow for `push_effect_meta`.
     pub effect_meta_shadow: Option<(Vec<i32>, bool, bool, bool)>,
     /// `equipment` (`LivingEntity`) in `EquipmentSlot.VALUES` order.
-    pub equipment: [ItemStack; 8],
+    pub equipment: LazyEquipment,
     /// `swingState` (`LivingEntity`): the current swing's duration and
     /// tick count. `baseTick` ticks it (`LivingEntity`); `swing` posts the
     /// broadcast only when `startIfAble` accepts (`LivingEntity`).
@@ -159,7 +235,7 @@ pub struct LivingState {
     /// (`gameplay::mobs::mob_equipment_attributes`) diffs against it so each
     /// changed slot's `ItemAttributeModifiers` land in `attributes` exactly
     /// once, as vanilla's `collectEquipmentChanges` does.
-    pub last_equipment: [ItemStack; 8],
+    pub last_equipment: LazyEquipment,
     /// Arrows and stingers stuck in this entity, with their decay countdowns.
     pub stuck: StuckCounts,
     /// `LivingEntity.DATA_LIVING_ENTITY_FLAGS` (`LivingEntity`,
@@ -187,7 +263,7 @@ impl LivingState {
     }
     /// `getMaxHealth()`.
     pub fn max_health(&mut self) -> f32 {
-        self.attributes.value("max_health") as f32
+        self.attributes.value_of_now(&attr::MAX_HEALTH) as f32
     }
 
     /// `isDeadOrDying()` (`LivingEntity`): health at or below zero
@@ -1387,10 +1463,15 @@ pub struct AttrIdx {
     follow_range: u8,
     flying_speed: u8,
     step_height: u8,
+    gravity: u8,
+    jump_strength: u8,
+    water_movement_efficiency: u8,
+    friction_modifier: u8,
+    air_drag_modifier: u8,
 }
 
 impl AttrIdx {
-    /// Resolve the four indices for a freshly built `AttributeMap`
+    /// Resolve the hot-path attribute indices for a freshly built `AttributeMap`
     /// (called from the mob constructor, before the map is stored).
     pub fn from_map(attrs: &AttributeMap) -> Self {
         Self {
@@ -1398,27 +1479,66 @@ impl AttrIdx {
             follow_range: idx_or_none(attrs, &attr::FOLLOW_RANGE),
             flying_speed: idx_or_none(attrs, &attr::FLYING_SPEED),
             step_height: idx_or_none(attrs, &attr::STEP_HEIGHT),
+            gravity: idx_or_none(attrs, &attr::GRAVITY),
+            jump_strength: idx_or_none(attrs, &attr::JUMP_STRENGTH),
+            water_movement_efficiency: idx_or_none(attrs, &attr::WATER_MOVEMENT_EFFICIENCY),
+            friction_modifier: idx_or_none(attrs, &attr::FRICTION_MODIFIER),
+            air_drag_modifier: idx_or_none(attrs, &attr::AIR_DRAG_MODIFIER),
         }
     }
 
     /// `AttributeMap::value_now("movement_speed")` through the cached index.
+    #[inline]
     pub fn movement_speed(&self, attrs: &AttributeMap) -> f64 {
         read_attr(attrs, self.movement_speed, &attr::MOVEMENT_SPEED)
     }
 
     /// `AttributeMap::value_now("follow_range")` through the cached index.
+    #[inline]
     pub fn follow_range(&self, attrs: &AttributeMap) -> f64 {
         read_attr(attrs, self.follow_range, &attr::FOLLOW_RANGE)
     }
 
     /// `AttributeMap::value_now("flying_speed")` through the cached index.
+    #[inline]
     pub fn flying_speed(&self, attrs: &AttributeMap) -> f64 {
         read_attr(attrs, self.flying_speed, &attr::FLYING_SPEED)
     }
 
     /// `AttributeMap::value_now("step_height")` through the cached index.
+    #[inline]
     pub fn step_height(&self, attrs: &AttributeMap) -> f64 {
         read_attr(attrs, self.step_height, &attr::STEP_HEIGHT)
+    }
+
+    /// `AttributeMap::value_now("gravity")` through the cached index.
+    #[inline]
+    pub fn gravity(&self, attrs: &AttributeMap) -> f64 {
+        read_attr(attrs, self.gravity, &attr::GRAVITY)
+    }
+
+    /// `AttributeMap::value_now("jump_strength")` through the cached index.
+    #[inline]
+    pub fn jump_strength(&self, attrs: &AttributeMap) -> f64 {
+        read_attr(attrs, self.jump_strength, &attr::JUMP_STRENGTH)
+    }
+
+    /// `AttributeMap::value_now("water_movement_efficiency")` through the cached index.
+    #[inline]
+    pub fn water_movement_efficiency(&self, attrs: &AttributeMap) -> f64 {
+        read_attr(attrs, self.water_movement_efficiency, &attr::WATER_MOVEMENT_EFFICIENCY)
+    }
+
+    /// `AttributeMap::value_now("friction_modifier")` through the cached index.
+    #[inline]
+    pub fn friction_modifier(&self, attrs: &AttributeMap) -> f64 {
+        read_attr(attrs, self.friction_modifier, &attr::FRICTION_MODIFIER)
+    }
+
+    /// `AttributeMap::value_now("air_drag_modifier")` through the cached index.
+    #[inline]
+    pub fn air_drag_modifier(&self, attrs: &AttributeMap) -> f64 {
+        read_attr(attrs, self.air_drag_modifier, &attr::AIR_DRAG_MODIFIER)
     }
 }
 
@@ -3414,7 +3534,7 @@ impl MobData {
                 attributes: attrs,
                 effects: EffectMap::new(),
                 effect_meta_shadow: None,
-                equipment: std::array::from_fn(|_| empty_stack()),
+                equipment: LazyEquipment::empty(),
                 swing_state: Default::default(),
                 hurt_time: 0,
                 damage_cooldown_time: 0,
@@ -3430,7 +3550,7 @@ impl MobData {
                 drop_chances: [0.085; 8],
                 fall_fly_ticks: 0,
                 fall_flying: false,
-                last_equipment: std::array::from_fn(|_| empty_stack()),
+                last_equipment: LazyEquipment::empty(),
                 stuck: StuckCounts::default(),
                 living_flags: 0,
             },
@@ -7446,5 +7566,28 @@ mod mob_attribute_save_tests {
         assert!(!attack.has_modifier("minecraft:effect.weakness"));
         assert!(attack.has_modifier("minecraft:command.boost"));
         assert_eq!(attack.modifiers().count(), 1);
+    }
+
+    #[test]
+    fn lazy_equipment_stays_unallocated_and_matches_array_semantics() {
+        assert_eq!(std::mem::size_of::<LazyEquipment>(), std::mem::size_of::<Option<Box<[ItemStack; 8]>>>());
+        let mut a = LazyEquipment::empty();
+        let mut b = LazyEquipment::empty();
+        assert!(a.is_unallocated());
+        assert!(a.eq_pair(&b));
+        assert!(a[SLOT_MAINHAND].is_empty());
+        assert!(a.is_unallocated(), "reading must not allocate");
+        a.set_slot(SLOT_MAINHAND, empty_stack());
+        assert!(a.is_unallocated(), "writing empty stack must not allocate");
+        let sword = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:iron_sword").unwrap(),
+            count: 1,
+            patch: Default::default(),
+        };
+        a[SLOT_MAINHAND] = sword.clone();
+        assert!(!a.is_unallocated());
+        assert!(!a.eq_pair(&b));
+        b.set_slot(SLOT_MAINHAND, sword);
+        assert!(a.eq_pair(&b));
     }
 }

@@ -569,7 +569,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
             return stack;
         }
         let mut produced: Vec<ItemStack> = Vec::new();
-        let mut leaves: Vec<Leaf<'e>> = Vec::new();
+        let mut leaves: smallvec::SmallVec<[Leaf<'e>; 4]> = smallvec::SmallVec::new();
         for entry in entries {
             self.expand(entry, &mut leaves);
         }

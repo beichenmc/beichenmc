@@ -5,9 +5,53 @@
 //! Block access is via a `Fn(BlockPos) -> BlockState` closure — the world
 //! layer supplies the chunk lookup. Determinism: the caller feeds `random`.
 
+use std::cell::RefCell;
+
 use mc_data::block::BlockState;
 use mc_data::math::{Aabb, BlockPos, Vec3};
 use mc_data::tags;
+use rustc_hash::FxHashSet;
+
+const CACHE_DIM: i32 = 24;
+const CACHE_HALF: i32 = CACHE_DIM / 2;
+const CACHE_VOL: usize = (CACHE_DIM as usize) * (CACHE_DIM as usize) * (CACHE_DIM as usize);
+const SEEN_WORDS: usize = CACHE_VOL.div_ceil(64);
+
+const FLAG_IN_BOUNDS: u8 = 1 << 0;
+const FLAG_HAS_RESISTANCE: u8 = 1 << 1;
+const FLAG_CAN_EXPLODE: u8 = 1 << 2;
+
+struct ExplosionRayScratch {
+    epoch: u32,
+    stamp: Box<[u32; CACHE_VOL]>,
+    drain: Box<[f32; CACHE_VOL]>,
+    flags: Box<[u8; CACHE_VOL]>,
+}
+
+impl ExplosionRayScratch {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            stamp: vec![0u32; CACHE_VOL].into_boxed_slice().try_into().expect("CACHE_VOL"),
+            drain: vec![0.0f32; CACHE_VOL].into_boxed_slice().try_into().expect("CACHE_VOL"),
+            flags: vec![0u8; CACHE_VOL].into_boxed_slice().try_into().expect("CACHE_VOL"),
+        }
+    }
+
+    #[inline]
+    fn next_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
+
+thread_local! {
+    static EXPLOSION_RAY_SCRATCH: RefCell<ExplosionRayScratch> = RefCell::new(ExplosionRayScratch::new());
+}
 
 /// `ServerExplosion` ray-cast loop bound — 16³ shell rays
 /// (`ServerExplosion`).
@@ -344,71 +388,148 @@ where
     D: Fn(BlockState) -> bool,
 {
     let mut out = Vec::new();
-    // `Set<BlockPos>` semantics — dedupe via sort at end? Vanilla uses a HashSet
-    // with no order guarantee; we keep insertion order + dedupe via a linear
-    // check is too slow — use a `std::collections::HashSet` for membership and
-    // keep vanilla's `new ObjectArrayList(set)` (unspecified order — sort for
-    // determinism; the caller re-sorts before writing).
-    let mut seen = std::collections::HashSet::new();
     let is_air_and_empty = |s: BlockState, fluid: f32| s.is_air() && fluid == 0.0;
 
-    for xx in 0..RAY_COUNT {
-        for yy in 0..RAY_COUNT {
-            for zz in 0..RAY_COUNT {
-                // shell only
-                if xx != 0 && xx != RAY_COUNT - 1 && yy != 0 && yy != RAY_COUNT - 1 && zz != 0 && zz != RAY_COUNT - 1 {
-                    continue;
+    let origin_x = center.x.floor() as i32 - CACHE_HALF;
+    let origin_y = center.y.floor() as i32 - CACHE_HALF;
+    let origin_z = center.z.floor() as i32 - CACHE_HALF;
+
+    // Fast stack bitset for `seen` inside the 24x24x24 window around `center`
+    // (covers all vanilla explosions up to radius ~6.8 with zero hashing);
+    // oversized custom explosions spill overflow coordinates into `seen_overflow`.
+    let mut seen_bits = [0u64; SEEN_WORDS];
+    let mut seen_overflow: Option<FxHashSet<BlockPos>> = None;
+
+    EXPLOSION_RAY_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let epoch = scratch.next_epoch();
+        let ExplosionRayScratch { stamp, drain: drain_tbl, flags: flags_tbl, .. } = &mut *scratch;
+
+        let mut eval_cell = |pos: BlockPos| -> (u8, f32) {
+            if !is_in_world_bounds(pos) {
+                return (0, 0.0);
+            }
+            let block = get_block(pos);
+            let fluid_res = get_fluid_resistance(pos);
+            let resistance = calculator.block_explosion_resistance(
+                pos,
+                block,
+                fluid_res,
+                is_air_and_empty(block, fluid_res),
+                || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)),
+            );
+            let mut f = FLAG_IN_BOUNDS;
+            let drain = match resistance {
+                Some(r) => {
+                    f |= FLAG_HAS_RESISTANCE;
+                    (r + RESISTANCE_BIAS) * 0.3
                 }
-                // `ServerExplosion.calculateExplodedPositions` (`ServerExplosion`) builds each component as float
-                // (`xx / 15.0F * 2.0F - 1.0F`) and widens it to the double `xd`; the f64 form differs in the last bits.
-                let mut xd = f64::from(xx as f32 / 15.0 * 2.0 - 1.0);
-                let mut yd = f64::from(yy as f32 / 15.0 * 2.0 - 1.0);
-                let mut zd = f64::from(zz as f32 / 15.0 * 2.0 - 1.0);
-                let d = (xd * xd + yd * yd + zd * zd).sqrt();
-                xd /= d;
-                yd /= d;
-                zd /= d;
-                let mut remaining = radius * (RAY_POWER_MIN + random.next_float() * RAY_POWER_RANGE);
-                let mut xp = center.x;
-                let mut yp = center.y;
-                let mut zp = center.z;
-                while remaining > 0.0 {
-                    let pos = BlockPos::new(
-                        xp.floor() as i32,
-                        yp.floor() as i32,
-                        zp.floor() as i32,
-                    );
-                    let block = get_block(pos);
-                    let fluid_res = get_fluid_resistance(pos);
-                    if !is_in_world_bounds(pos) {
-                        break;
+                None => 0.0,
+            };
+            if is_destroyable(block)
+                && calculator.should_block_explode(block, || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)))
+            {
+                f |= FLAG_CAN_EXPLODE;
+            }
+            (f, drain)
+        };
+
+        for xx in 0..RAY_COUNT {
+            for yy in 0..RAY_COUNT {
+                for zz in 0..RAY_COUNT {
+                    // shell only
+                    if xx != 0 && xx != RAY_COUNT - 1 && yy != 0 && yy != RAY_COUNT - 1 && zz != 0 && zz != RAY_COUNT - 1 {
+                        continue;
                     }
-                    let resistance = calculator.block_explosion_resistance(
-                        pos,
-                        block,
-                        fluid_res,
-                        is_air_and_empty(block, fluid_res),
-                        || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)),
-                    );
-                    if let Some(resistance) = resistance {
-                        remaining -= (resistance + RESISTANCE_BIAS) * 0.3;
-                    }
-                    if remaining > 0.0
-                        && is_destroyable(block)
-                        && calculator.should_block_explode(block, || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)))
-                    {
-                        if seen.insert(pos) {
-                            out.push(pos);
+                    // `ServerExplosion.calculateExplodedPositions` (`ServerExplosion`) builds each component as float
+                    // (`xx / 15.0F * 2.0F - 1.0F`) and widens it to the double `xd`; the f64 form differs in the last bits.
+                    let mut xd = f64::from(xx as f32 / 15.0 * 2.0 - 1.0);
+                    let mut yd = f64::from(yy as f32 / 15.0 * 2.0 - 1.0);
+                    let mut zd = f64::from(zz as f32 / 15.0 * 2.0 - 1.0);
+                    let d = (xd * xd + yd * yd + zd * zd).sqrt();
+                    xd /= d;
+                    yd /= d;
+                    zd /= d;
+                    let step_x = xd * RAY_STEP;
+                    let step_y = yd * RAY_STEP;
+                    let step_z = zd * RAY_STEP;
+                    let mut remaining = radius * (RAY_POWER_MIN + random.next_float() * RAY_POWER_RANGE);
+                    let mut xp = center.x;
+                    let mut yp = center.y;
+                    let mut zp = center.z;
+
+                    // Last-voxel register cache: consecutive 0.3-block steps stay in the
+                    // same voxel 3-4x in a row, avoiding even the L1 cache lookup.
+                    let mut last_pos = BlockPos::new(i32::MIN, i32::MIN, i32::MIN);
+                    let mut last_flags = 0u8;
+                    let mut last_drain = 0.0f32;
+                    let mut last_idx = usize::MAX;
+
+                    while remaining > 0.0 {
+                        let pos = BlockPos::new(
+                            xp.floor() as i32,
+                            yp.floor() as i32,
+                            zp.floor() as i32,
+                        );
+                        let (cell_flags, cell_drain, cache_idx) = if pos == last_pos {
+                            (last_flags, last_drain, last_idx)
+                        } else {
+                            let rx = pos.x.wrapping_sub(origin_x);
+                            let ry = pos.y.wrapping_sub(origin_y);
+                            let rz = pos.z.wrapping_sub(origin_z);
+                            let (f, dr, idx) = if (rx as u32) < (CACHE_DIM as u32)
+                                && (ry as u32) < (CACHE_DIM as u32)
+                                && (rz as u32) < (CACHE_DIM as u32)
+                            {
+                                let idx = ((ry as usize * CACHE_DIM as usize) + rz as usize) * CACHE_DIM as usize
+                                    + rx as usize;
+                                if stamp[idx] == epoch {
+                                    (flags_tbl[idx], drain_tbl[idx], idx)
+                                } else {
+                                    let (f, dr) = eval_cell(pos);
+                                    stamp[idx] = epoch;
+                                    flags_tbl[idx] = f;
+                                    drain_tbl[idx] = dr;
+                                    (f, dr, idx)
+                                }
+                            } else {
+                                let (f, dr) = eval_cell(pos);
+                                (f, dr, usize::MAX)
+                            };
+                            last_pos = pos;
+                            last_flags = f;
+                            last_drain = dr;
+                            last_idx = idx;
+                            (f, dr, idx)
+                        };
+
+                        if (cell_flags & FLAG_IN_BOUNDS) == 0 {
+                            break;
                         }
+                        if (cell_flags & FLAG_HAS_RESISTANCE) != 0 {
+                            remaining -= cell_drain;
+                        }
+                        if remaining > 0.0 && (cell_flags & FLAG_CAN_EXPLODE) != 0 {
+                            if cache_idx != usize::MAX {
+                                let word = cache_idx >> 6;
+                                let bit = 1u64 << (cache_idx & 63);
+                                if (seen_bits[word] & bit) == 0 {
+                                    seen_bits[word] |= bit;
+                                    out.push(pos);
+                                }
+                            } else if seen_overflow.get_or_insert_with(FxHashSet::default).insert(pos) {
+                                out.push(pos);
+                            }
+                        }
+                        xp += step_x;
+                        yp += step_y;
+                        zp += step_z;
+                        remaining -= RAY_DECAY;
                     }
-                    xp += xd * RAY_STEP;
-                    yp += yd * RAY_STEP;
-                    zp += zd * RAY_STEP;
-                    remaining -= RAY_DECAY;
                 }
             }
         }
-    }
+    });
     // `new ObjectArrayList(toBlowSet)`: the blast list is the HashSet's iteration order (ServerExplosion).
     mc_data::javahash::hash_set_order(&out)
 }
@@ -793,6 +914,111 @@ mod tests {
         assert_eq!(TNT_MINECART_POWER_BASE, 4.0);
         assert_eq!(TNT_MINECART_FUSE, 80);
         assert_eq!(TNT_MINECART_SPEED_CAP, 5.0);
+    }
+
+    #[test]
+    fn cached_raycast_bit_exact_with_uncached_reference() {
+        fn uncached_reference<G, F, B, D>(
+            center: Vec3,
+            radius: f32,
+            calculator: &ExplosionDamageCalculator,
+            mut get_block: G,
+            mut get_fluid_resistance: F,
+            is_in_world_bounds: B,
+            is_destroyable: D,
+            random: &mut mc_random::LegacyRandomSource,
+        ) -> Vec<BlockPos>
+        where
+            G: FnMut(BlockPos) -> BlockState,
+            F: FnMut(BlockPos) -> f32,
+            B: Fn(BlockPos) -> bool,
+            D: Fn(BlockState) -> bool,
+        {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let is_air_and_empty = |s: BlockState, fluid: f32| s.is_air() && fluid == 0.0;
+            for xx in 0..RAY_COUNT {
+                for yy in 0..RAY_COUNT {
+                    for zz in 0..RAY_COUNT {
+                        if xx != 0 && xx != RAY_COUNT - 1 && yy != 0 && yy != RAY_COUNT - 1 && zz != 0 && zz != RAY_COUNT - 1 {
+                            continue;
+                        }
+                        let mut xd = f64::from(xx as f32 / 15.0 * 2.0 - 1.0);
+                        let mut yd = f64::from(yy as f32 / 15.0 * 2.0 - 1.0);
+                        let mut zd = f64::from(zz as f32 / 15.0 * 2.0 - 1.0);
+                        let d = (xd * xd + yd * yd + zd * zd).sqrt();
+                        xd /= d;
+                        yd /= d;
+                        zd /= d;
+                        let mut remaining = radius * (RAY_POWER_MIN + random.next_float() * RAY_POWER_RANGE);
+                        let mut xp = center.x;
+                        let mut yp = center.y;
+                        let mut zp = center.z;
+                        while remaining > 0.0 {
+                            let pos = BlockPos::new(xp.floor() as i32, yp.floor() as i32, zp.floor() as i32);
+                            if !is_in_world_bounds(pos) {
+                                break;
+                            }
+                            let block = get_block(pos);
+                            let fluid_res = get_fluid_resistance(pos);
+                            let resistance = calculator.block_explosion_resistance(
+                                pos,
+                                block,
+                                fluid_res,
+                                is_air_and_empty(block, fluid_res),
+                                || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)),
+                            );
+                            if let Some(r) = resistance {
+                                remaining -= (r + RESISTANCE_BIAS) * 0.3;
+                            }
+                            if remaining > 0.0
+                                && is_destroyable(block)
+                                && calculator.should_block_explode(block, || get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)))
+                                && seen.insert(pos)
+                            {
+                                out.push(pos);
+                            }
+                            xp += xd * RAY_STEP;
+                            yp += yd * RAY_STEP;
+                            zp += zd * RAY_STEP;
+                            remaining -= RAY_DECAY;
+                        }
+                    }
+                }
+            }
+            mc_data::javahash::hash_set_order(&out)
+        }
+
+        let stone = stone_state();
+        let dirt = mc_data::block::Block::from_name("minecraft:dirt").unwrap().default_state();
+        let rail = mc_data::block::Block::from_name("minecraft:rail").unwrap().default_state();
+        let world_fn = |pos: BlockPos| {
+            if pos.y == 63 && pos.x == 0 && pos.z == 0 {
+                rail
+            } else if pos.y <= 62 {
+                if (pos.x + pos.z) & 1 == 0 { stone } else { dirt }
+            } else if pos.x >= 2 && pos.y <= 65 {
+                stone
+            } else {
+                BlockState::AIR
+            }
+        };
+        let fluid_fn = |pos: BlockPos| if pos.x == -2 && pos.y == 63 { 100.0 } else { 0.0 };
+
+        for (radius, calc, seed) in [
+            (4.0, DEFAULT_DAMAGE_CALCULATOR, 42i64),
+            (6.0, DEFAULT_DAMAGE_CALCULATOR, 99i64),
+            (10.0, DEFAULT_DAMAGE_CALCULATOR, 7i64), // exercises overflow beyond 24^3 window
+            (4.0, ExplosionDamageCalculator { block_hook: BlockHook::PrimedMinecartTnt, ..DEFAULT_DAMAGE_CALCULATOR }, 123i64),
+            (1.2, WIND_CHARGE_CALCULATOR, 55i64),
+        ] {
+            let center = Vec3::new(0.5, 63.5, 0.5);
+            let mut r1 = mc_random::LegacyRandomSource::new(seed);
+            let mut r2 = mc_random::LegacyRandomSource::new(seed);
+            let fast = calculate_exploded_positions(center, radius, &calc, world_fn, fluid_fn, in_bounds, |_| true, &mut r1);
+            let slow = uncached_reference(center, radius, &calc, world_fn, fluid_fn, in_bounds, |_| true, &mut r2);
+            assert_eq!(fast, slow, "mismatch for radius={radius} seed={seed}");
+        }
     }
 }
 

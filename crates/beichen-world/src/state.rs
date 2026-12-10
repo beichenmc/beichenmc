@@ -250,8 +250,10 @@ impl WeatherData {
 
 /// The loaded world (overworld only).
 /// Default maximum number of framed chunk packets retained per `World` LRU
-/// (~6 MiB typical at ~12 KiB/chunk vs unbounded per-chunk retention).
-pub const DEFAULT_FRAMED_CHUNK_CACHE_CAP: usize = 512;
+/// (~12 MiB typical at ~12 KiB/chunk vs unbounded per-chunk retention).
+pub const DEFAULT_FRAMED_CHUNK_CACHE_CAP: usize = 1024;
+/// Upper cap for automatic player-scaled framed-chunk LRU growth (~32–48 MiB).
+const MAX_AUTO_FRAMED_CHUNK_CACHE_CAP: usize = 4096;
 
 struct FramedLruNode {
     pos: ChunkPos,
@@ -292,6 +294,18 @@ impl FramedChunkCache {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_FRAMED_CHUNK_CACHE_CAP);
         Self::new(cap)
+    }
+
+    /// Grow the LRU capacity up to `min_cap` (clamped to [`MAX_AUTO_FRAMED_CHUNK_CACHE_CAP`])
+    /// unless the user explicitly pinned `BEICHEN_FRAMED_CHUNK_CACHE_CAP` to 0.
+    fn ensure_cap(&mut self, min_cap: usize) {
+        if self.cap == 0 {
+            return;
+        }
+        let target = min_cap.min(MAX_AUTO_FRAMED_CHUNK_CACHE_CAP);
+        if target > self.cap {
+            self.cap = target;
+        }
     }
 
     #[inline]
@@ -626,14 +640,23 @@ pub struct World {
     /// Chunks promoted by [`World::take_post_process_ready`] whose ticking
     /// half (packet body, frame, block-entity registration, held entity
     /// payload) has not been handed to the host yet. Drained by
-    /// [`World::take_promoted_ready_budgeted`] once the replay has run.
-    promoted_pending: Vec<ChunkPos>,
+    /// [`World::take_promoted_ready_budgeted`] once the replay has run (`VecDeque`
+    /// for O(1) front pop during join storms and `/pregen`).
+    promoted_pending: VecDeque<ChunkPos>,
+    /// Last active player chunk positions + simulation distance observed by
+    /// [`World::refresh_tickets`], used by the budgeted `ColdChunkStore` sweep
+    /// to freeze clean chunks strictly outside Chebyshev `sd + 3`.
+    cold_guard_players: Vec<ChunkPos>,
+    cold_guard_sim_dist: i32,
     /// Ring support only: chunks loaded because a ticking chunk's 3×3 needs
     /// them (vanilla's holders beyond the ticket radius, which exist at
     /// generation status `FULL` but never tick). A halo chunk is resident and
     /// decorated, but it is never promoted or sent until a view or ticket
     /// requests it ([`World::request_load`] clears the mark).
     halo: FxHashSet<ChunkPos>,
+    /// Lossless LZ4-compressed cold-chunk tier (M8) for frozen non-ticking
+    /// halo/view-only chunks.
+    pub cold_chunks: crate::cold_chunk::ColdChunkStore,
     /// `/pregen` pregeneration probes ([`World::pregen_probe`]) whose region read is still in flight. Their answer
     /// is never installed as a resident chunk, and the POI reads skip them (`backlog_loaded_positions`).
     pregen_probes: FxHashSet<ChunkPos>,
@@ -671,6 +694,19 @@ pub struct World {
     /// profile `random-ticks` measured 21.9% of the tick at 50 players with
     /// filters running over ~2.5k candidate positions).
     pub random_tick_chunks: Vec<ChunkPos>,
+    /// True when `random_tick_chunks` must be rebuilt from `tickets.entity_ticking()`
+    /// (invalidated on ticket refresh, chunk install/promote/unload, or halo flip).
+    pub random_tick_chunks_dirty: bool,
+    /// Monotone counter incremented whenever the set of block-tickable chunks
+    /// (`is_ticking(cp) && should_tick_blocks_at(cp)`) may have changed.
+    /// Used by [`crate::ticks::TickQueues`] to park untickable view-only chunks
+    /// with past scheduled ticks out of `due_heap` until residency or tickets change.
+    pub tickable_epoch: u64,
+    /// Deferred unviewed-chunk aging ticks accumulated by `tick_fast` and flushed
+    /// every 20 ticks (or on full housekeeping pass) so quiet ticks stay O(1).
+    housekeeping_age_accum: u32,
+    /// Upper bound on `unviewed_ticks` across non-pinned chunks from the last sweep.
+    max_unviewed_ticks: u32,
     /// Per-level ticking brewing-stand list (`BrewingStandBlockEntity`).
     /// Insertion order matches vanilla's ticking-BE iteration.
     pub brewing_stands: Vec<(BlockPos, crate::brewing::BrewingStand)>,
@@ -682,11 +718,15 @@ pub struct World {
     pub shulker_boxes: Vec<(BlockPos, crate::shulker::ShulkerBox)>,
     /// Per-level ticking moving-piston list (`PistonMovingBlockEntity`, `piston_moving.rs`).
     pub(crate) moving_pistons: Vec<(BlockPos, crate::piston_moving::MovingPiston)>,
+    /// O(1) position index into [`Self::moving_pistons`].
+    pub(crate) moving_piston_index: FxHashMap<BlockPos, usize>,
     /// Per-entity `pistonDeltas` (`Entity`), keyed by eid; a stale game time
     /// reads as zero (`limitPistonMovement`), and entries are pruned each piston tick.
     pub piston_deltas: FxHashMap<crate::update::EntityId, crate::piston_push::PistonDeltas>,
     /// Queued block events (`ServerLevel.blockEvents`, `block_event.rs`).
     pub(crate) block_event_queue: VecDeque<crate::block_event::BlockEvent>,
+    /// O(1) deduplication set mirroring [`Self::block_event_queue`].
+    pub(crate) block_event_set: FxHashSet<crate::block_event::BlockEvent>,
     /// Positions where a direct [`World::set_block`]/[`World::set_blocks`] write replaced a block
     /// entity (the identity in [`Chunk::block_entity_id`] changed). The host drains this at the next
     /// `level_ctx`/container operation and forgets the position's `ContainerOpenersCounter` state;
@@ -719,6 +759,9 @@ pub struct World {
     /// Idle hoppers currently asleep (cooldown 0, no transfer on last tick,
     /// woken immediately on any adjacent block/container/entity change).
     pub hopper_sleeping: FxHashSet<BlockPos>,
+    /// Per-chunk count of sleeping hoppers so `wake_hoppers_for_entities` skips
+    /// item/cart entities in chunks with zero sleeping hoppers in O(1).
+    pub hopper_sleeping_chunks: FxHashMap<ChunkPos, u32>,
     /// In-memory `HopperBlockEntity.tickedGameTime` (never serialized into NBT
     /// on idle ticks, avoiding per-tick chunk dirtying and compound clones).
     pub hopper_ticked_time: FxHashMap<BlockPos, i64>,
@@ -1226,7 +1269,11 @@ impl World {
                 level_dat.seed_hash = obfuscate_seed(spec.seed);
             }
         }
-        let io = ChunkIo::spawn(dir.clone(), io_threads.max(1), range);
+        let io = if load_level_dat {
+            ChunkIo::spawn(dir.clone(), io_threads.max(1), range)
+        } else {
+            ChunkIo::spawn_lazy(dir.clone(), io_threads.max(1), range)
+        };
         let region_presence = crate::chunkio::RegionPresenceIndex::new(io.region_dir.clone());
         let generator = generate.map(crate::chunkgen::ChunkGenerator::spawn);
         // `Level.canHaveWeather` before the world opens (the field is set here and never
@@ -1280,6 +1327,7 @@ impl World {
             portal_tickets: crate::tickets::TimedTickets::portal(),
             ender_pearl_tickets: crate::tickets::TimedTickets::ender_pearl(),
             halo: FxHashSet::default(),
+            cold_chunks: crate::cold_chunk::ColdChunkStore::new(),
             pregen_probes: FxHashSet::default(),
             poi_probes: FxHashSet::default(),
             poi_probe_misses: FxHashSet::default(),
@@ -1288,16 +1336,24 @@ impl World {
             pregen_stored: Vec::new(),
             tickets: crate::tickets::TicketLevels::default(),
             random_tick_chunks: Vec::new(),
+            random_tick_chunks_dirty: true,
+            tickable_epoch: 1,
+            housekeeping_age_accum: 0,
+            max_unviewed_ticks: 0,
             post_process_pending: std::collections::BTreeSet::new(),
             gen_backlog: VecDeque::new(),
-            promoted_pending: Vec::new(),
+            promoted_pending: VecDeque::new(),
+            cold_guard_players: Vec::new(),
+            cold_guard_sim_dist: 10,
             brewing_stands: Vec::new(),
             furnaces: Vec::new(),
             campfires: Vec::new(),
             shulker_boxes: Vec::new(),
             moving_pistons: Vec::new(),
+            moving_piston_index: FxHashMap::default(),
             piston_deltas: FxHashMap::default(),
             block_event_queue: VecDeque::new(),
+            block_event_set: FxHashSet::default(),
             replaced_block_entities: Vec::new(),
             handling_tick: false,
             spawners: Vec::new(),
@@ -1311,6 +1367,7 @@ impl World {
             daylight_detectors: Vec::new(),
             hoppers: Vec::new(),
             hopper_sleeping: FxHashSet::default(),
+            hopper_sleeping_chunks: FxHashMap::default(),
             hopper_ticked_time: FxHashMap::default(),
             crafters: Vec::new(),
             command_blocks: Vec::new(),
@@ -1418,6 +1475,7 @@ impl World {
             portal_tickets: crate::tickets::TimedTickets::portal(),
             ender_pearl_tickets: crate::tickets::TimedTickets::ender_pearl(),
             halo: FxHashSet::default(),
+            cold_chunks: crate::cold_chunk::ColdChunkStore::new(),
             pregen_probes: FxHashSet::default(),
             poi_probes: FxHashSet::default(),
             poi_probe_misses: FxHashSet::default(),
@@ -1426,16 +1484,24 @@ impl World {
             pregen_stored: Vec::new(),
             tickets: crate::tickets::TicketLevels::default(),
             random_tick_chunks: Vec::new(),
+            random_tick_chunks_dirty: true,
+            tickable_epoch: 1,
+            housekeeping_age_accum: 0,
+            max_unviewed_ticks: 0,
             post_process_pending: std::collections::BTreeSet::new(),
             gen_backlog: VecDeque::new(),
-            promoted_pending: Vec::new(),
+            promoted_pending: VecDeque::new(),
+            cold_guard_players: Vec::new(),
+            cold_guard_sim_dist: 10,
             brewing_stands: Vec::new(),
             furnaces: Vec::new(),
             campfires: Vec::new(),
             shulker_boxes: Vec::new(),
             moving_pistons: Vec::new(),
+            moving_piston_index: FxHashMap::default(),
             piston_deltas: FxHashMap::default(),
             block_event_queue: VecDeque::new(),
+            block_event_set: FxHashSet::default(),
             replaced_block_entities: Vec::new(),
             handling_tick: false,
             spawners: Vec::new(),
@@ -1449,6 +1515,7 @@ impl World {
             daylight_detectors: Vec::new(),
             hoppers: Vec::new(),
             hopper_sleeping: FxHashSet::default(),
+            hopper_sleeping_chunks: FxHashMap::default(),
             hopper_ticked_time: FxHashMap::default(),
             crafters: Vec::new(),
             command_blocks: Vec::new(),
@@ -1535,6 +1602,12 @@ impl World {
     /// Release the spawn-prepare hold (see [`World::set_spawn_hold`]).
     pub fn clear_spawn_hold(&mut self) {
         self.spawn_hold.clear();
+    }
+
+    /// Whether a spawn-prepare hold is currently installed.
+    #[inline]
+    pub fn has_spawn_hold(&self) -> bool {
+        !self.spawn_hold.is_empty()
     }
 
     /// `addTicketWithRadius(TicketType.DRAGON, center, radius)`: every chunk
@@ -1696,6 +1769,10 @@ impl World {
         players: impl Iterator<Item = ChunkPos>,
         simulation_distance: i32,
     ) {
+        self.cold_guard_players.clear();
+        self.cold_guard_players.extend(players);
+        self.cold_guard_sim_dist = simulation_distance;
+        let prev_gen = self.tickets.generation();
         let src = crate::tickets::TicketSources {
             forced: &self.force_loaded,
             plugin: &self.force_loaded_mode,
@@ -1704,7 +1781,41 @@ impl World {
             portal: &self.portal_tickets,
             ender_pearl: &self.ender_pearl_tickets,
         };
-        self.tickets.refresh(&src, players, simulation_distance);
+        self.tickets
+            .refresh(&src, self.cold_guard_players.iter().copied(), simulation_distance);
+        if self.tickets.generation() != prev_gen {
+            self.invalidate_ticking_chunks();
+        }
+        // Proactive thaw barrier (EM3): ensure every chunk within Chebyshev
+        // `sd + 2` of any player, or covered by any residency/simulation ticket,
+        // is hot in `self.chunks` before `&self` physics/mob/random-tick readers run.
+        if !self.cold_chunks.is_empty() {
+            let thaw_r = simulation_distance.max(0) + 2;
+            let to_thaw: Vec<ChunkPos> = self
+                .cold_chunks
+                .positions()
+                .filter(|&pos| {
+                    self.tickets.holds(pos)
+                        || self.force_loaded.contains(&pos)
+                        || self.force_loaded_mode.contains(&pos)
+                        || self.spawn_hold.contains(&pos)
+                        || self.dragon_ticket.contains(&pos)
+                        || self.timed_tickets_cover(pos)
+                        || self.cold_guard_players.iter().any(|&p| {
+                            (pos.x - p.x).abs().max((pos.z - p.z).abs()) <= thaw_r
+                        })
+                })
+                .collect();
+            for pos in to_thaw {
+                self.thaw_cold_chunk(pos);
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_ticking_chunks(&mut self) {
+        self.random_tick_chunks_dirty = true;
+        self.tickable_epoch = self.tickable_epoch.wrapping_add(1);
     }
 
     /// Queue a chunk load if neither resident nor already in-flight. The
@@ -1716,9 +1827,13 @@ impl World {
     /// Mark `pos` as ring support (`halo`) and set `LoadedChunk::in_halo` if resident.
     #[inline]
     fn mark_halo(&mut self, pos: ChunkPos) {
-        self.halo.insert(pos);
+        if self.halo.insert(pos) {
+            self.invalidate_ticking_chunks();
+        }
         if let Some(lc) = self.chunks.get_mut(&pos) {
             lc.in_halo = true;
+        } else if let Some(cold) = self.cold_chunks.get_mut(pos) {
+            cold.in_halo = true;
         }
     }
 
@@ -1726,10 +1841,13 @@ impl World {
     #[inline]
     fn unmark_halo(&mut self, pos: ChunkPos) -> bool {
         let was_halo = self.halo.remove(&pos);
-        if was_halo
-            && let Some(lc) = self.chunks.get_mut(&pos)
-        {
-            lc.in_halo = false;
+        if was_halo {
+            self.invalidate_ticking_chunks();
+            if let Some(lc) = self.chunks.get_mut(&pos) {
+                lc.in_halo = false;
+            } else if let Some(cold) = self.cold_chunks.get_mut(pos) {
+                cold.in_halo = false;
+            }
         }
         was_halo
     }
@@ -1738,13 +1856,16 @@ impl World {
         // A view, ticket or spawn-area request makes the chunk ticking, not
         // ring support (see [`World::halo`]).
         let was_halo = self.unmark_halo(pos);
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         // A chunk installed as ring support at `Full` status never took the
         // ticking half (no packet body, no frame, block entities not
         // registered, entity payload held back). Now that a view wants it, it
         // does — in the next `take_promoted_ready_budgeted` drain. (A decorated halo
         // chunk takes it when its replay promotes it.)
         if was_halo && self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full) {
-            self.promoted_pending.push(pos);
+            self.promoted_pending.push_back(pos);
         }
         self.load_chunk(pos);
     }
@@ -1755,6 +1876,10 @@ impl World {
     /// stored installs nothing. A chunk that is resident or already loading is left alone. The caller tells the
     /// outcomes apart with [`Self::chunk`] and [`Self::is_loading`].
     pub fn request_stored_load(&mut self, pos: ChunkPos) {
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+            return;
+        }
         // A chunk whose probe already missed is not stored: asking again would only repeat the region read.
         if self.chunks.contains_key(&pos) || self.poi_probe_misses.contains(&pos) || !self.loading.insert(pos) {
             return;
@@ -1774,6 +1899,8 @@ impl World {
     pub fn hold_unviewed(&mut self, pos: ChunkPos) {
         if let Some(lc) = self.chunks.get_mut(&pos) {
             lc.unviewed_ticks = 0;
+        } else if let Some(cold) = self.cold_chunks.get_mut(pos) {
+            cold.unviewed_ticks = 0;
         }
     }
 
@@ -1784,7 +1911,7 @@ impl World {
         // so a miss is generated instead of dropped.
         self.poi_probes.remove(&pos);
         self.request_entities(pos);
-        if self.chunks.contains_key(&pos) || !self.loading.insert(pos) {
+        if self.chunks.contains_key(&pos) || self.cold_chunks.contains(pos) || !self.loading.insert(pos) {
             return;
         }
         if self.ephemeral_void {
@@ -1819,8 +1946,11 @@ impl World {
         // A pregeneration request wants a real chunk, not ring support: clear the mark as `request_load` does, and
         // queue a resident `Full` halo for its ticking half.
         let was_halo = self.unmark_halo(pos);
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         if was_halo && self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full) {
-            self.promoted_pending.push(pos);
+            self.promoted_pending.push_back(pos);
         }
         // The walk asked for this chunk: it is owed the post-processing
         // replay and its own 3×3 ring (see [`World::pregen_generated`]),
@@ -1852,6 +1982,9 @@ impl World {
     /// [`Self::pregen_probe`] claims on the request, and `pregen_cmds::advance` re-claims every resident in-flight
     /// chunk each tick, so a claim that a later eviction or request drops is restored while the walk still waits.
     pub fn pregen_keep(&mut self, pos: ChunkPos, fast: bool) {
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         if let Some(lc) = self.chunks.get_mut(&pos) {
             lc.unviewed_ticks = 0;
         }
@@ -1901,7 +2034,7 @@ impl World {
             for cz in min_cz..=max_cz {
                 total_chunks += 1;
                 let pos = ChunkPos::new(cx, cz);
-                if self.chunks.contains_key(&pos) || !self.region_presence.is_definitely_absent(pos) {
+                if self.is_loaded(pos) || !self.region_presence.is_definitely_absent(pos) {
                     present_chunks += 1;
                 }
             }
@@ -1926,6 +2059,9 @@ impl World {
     /// this to write every chunk it generated: a chunk that was never modified after generation is not dirty, so
     /// the unload sweep would not write it. Returns `false` when the chunk is not resident.
     pub fn save_chunk(&mut self, pos: ChunkPos, ticks: &WorldTicks) -> bool {
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         let Some(lc) = self.chunks.get_mut(&pos) else { return false };
         queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks);
         self.generated_fresh.remove(&pos);
@@ -1955,6 +2091,9 @@ impl World {
     /// Y coordinate is outside the loaded level.
     pub fn set_biome(&mut self, pos: BlockPos, biome: u16) -> bool {
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if self.cold_chunks.contains(cp) {
+            self.thaw_cold_chunk(cp);
+        }
         let Some(lc) = self.chunks.get_mut(&cp) else { return false };
         let chunk = &mut lc.chunk;
         let Some(idx) = chunk.section_index(pos.y) else { return false };
@@ -2519,6 +2658,18 @@ impl World {
         self.chunks.get(&pos)
     }
 
+    /// True if `pos` is currently resident in either the hot map or [`Self::cold_chunks`].
+    #[inline]
+    pub fn is_loaded(&self, pos: ChunkPos) -> bool {
+        self.chunks.contains_key(&pos) || self.cold_chunks.contains(pos)
+    }
+
+    /// Total loaded chunk count across both hot [`Self::chunks`] and LZ4 [`Self::cold_chunks`].
+    #[inline]
+    pub fn loaded_count(&self) -> usize {
+        self.chunks.len() + self.cold_chunks.len()
+    }
+
     /// `LevelChunkTicks.hasScheduledTick` includes saved ticks before unpack
     /// (`LevelChunkTicks`).
     pub fn has_saved_block_tick(&self, pos: BlockPos, block: mc_data::block::Block) -> bool {
@@ -2619,6 +2770,7 @@ impl World {
         self.index_pending_tick_keys(pos, &chunk);
         let in_halo = self.halo.contains(&pos);
         self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status, in_halo });
+        self.invalidate_ticking_chunks();
         self.register_moving_pistons_in_chunk(pos);
         // `ThreadedLevelLightEngine.initializeLight/lightChunk` +
         // `runLightUpdates`: seed engine layers (creating `Empty` rows where
@@ -2628,13 +2780,16 @@ impl World {
         // `ThreadedLevelLightEngine.lightChunk` sets `isLightCorrect` once its light task has run
         // (ThreadedLevelLightEngine). The layers are settled here, so the chunk is light-correct:
         // saved as `isLightOn` (SerializableChunkData) and trusted on the next load.
+        let defer_promote = status == ChunkStatus::Decorated || self.halo.contains(&pos);
         if let Some(loaded) = self.chunks.get_mut(&pos) {
             loaded.chunk.light_correct = true;
-            // Fold uniform light arrays produced by `run_light_init` and release
-            // transient palette write maps before steady-state residency.
-            loaded.chunk.compact();
+            // Only compact here for deferred/halo chunks; non-halo `Full` chunks
+            // run `promote_subject` immediately below which compacts once.
+            if defer_promote {
+                loaded.chunk.compact();
+            }
         }
-        if status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+        if defer_promote {
             // Vanilla installs a chunk at `FULL` generation status but it is
             // not *ticking* until `prepareTickingChunk` ran
             // (`ChunkMap`): the packet body is not encoded, no
@@ -2672,6 +2827,9 @@ impl World {
     /// over its entity payload. A send attempt that arrives before the frame
     /// lands just stays pending.
     pub fn on_promoted(&mut self, pos: ChunkPos) -> Option<ReadyChunk> {
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         self.chunks.get(&pos)?;
         Some(self.promote_subject(pos, None))
     }
@@ -2806,6 +2964,157 @@ impl World {
         self.halo.contains(&pos)
     }
 
+    /// Freeze a clean, settled, block-entity-free resident chunk into
+    /// [`Self::cold_chunks`] (EM3 LZ4 cold tier), releasing its uncompressed
+    /// sections/light/heightmaps. Returns `true` if the chunk was frozen.
+    pub fn freeze_cold_chunk(&mut self, pos: ChunkPos) -> bool {
+        let can_freeze = self.chunks.get(&pos).is_some_and(|lc| {
+            !lc.chunk.is_dirty()
+                && lc.chunk.light_correct
+                && lc.status == ChunkStatus::Full
+                && !lc.chunk.has_post_processing()
+                && lc.chunk.block_entities.is_empty()
+        });
+        if !can_freeze {
+            return false;
+        }
+        let Some(lc) = self.chunks.remove(&pos) else {
+            return false;
+        };
+        if self.cold_chunks.insert_frozen(&lc).is_err() {
+            // Re-insert on unexpected codec error so no chunk is ever lost.
+            self.chunks.insert(pos, lc);
+            return false;
+        }
+        self.invalidate_ticking_chunks();
+        true
+    }
+
+    /// Transparently rehydrate a frozen chunk from [`Self::cold_chunks`] back
+    /// into [`Self::chunks`]. Returns `true` if a frozen chunk was thawed.
+    pub fn thaw_cold_chunk(&mut self, pos: ChunkPos) -> bool {
+        let Ok(Some(lc)) = self.cold_chunks.take_thawed(pos) else {
+            return false;
+        };
+        self.chunks.insert(pos, lc);
+        self.invalidate_ticking_chunks();
+        true
+    }
+
+    /// Thaw any cold chunk in the 3×3 neighborhood of `pos` (light init / border write barrier).
+    fn thaw_cold_3x3(&mut self, pos: ChunkPos) {
+        if self.cold_chunks.is_empty() {
+            return;
+        }
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let n = ChunkPos::new(pos.x + dx, pos.z + dz);
+                if self.cold_chunks.contains(n) {
+                    self.thaw_cold_chunk(n);
+                }
+            }
+        }
+    }
+
+    /// Sweep up to `max_count` clean, settled, unpinned chunks strictly outside
+    /// Chebyshev `sim_dist + 3` of every active player into [`Self::cold_chunks`].
+    /// Returns the number of chunks frozen.
+    pub fn sweep_cold_chunks(&mut self, max_count: usize) -> usize {
+        if max_count == 0 || self.chunks.is_empty() || self.light.has_light_work() {
+            return 0;
+        }
+        let guard_r = self.cold_guard_sim_dist.max(0) + 3;
+        let mut candidates: Vec<ChunkPos> = Vec::with_capacity(max_count);
+        for (&pos, lc) in self.chunks.iter() {
+            if candidates.len() >= max_count {
+                break;
+            }
+            if lc.chunk.is_dirty()
+                || !lc.chunk.light_correct
+                || lc.status != ChunkStatus::Full
+                || lc.chunk.has_post_processing()
+                || !lc.chunk.block_entities.is_empty()
+                || self.force_loaded.contains(&pos)
+                || self.force_loaded_mode.contains(&pos)
+                || self.spawn_hold.contains(&pos)
+                || self.dragon_ticket.contains(&pos)
+                || self.tickets.holds(pos)
+                || self.timed_tickets_cover(pos)
+                || self.pregen_generated.contains(&pos)
+                || self.pregen_targets.contains(&pos)
+            {
+                continue;
+            }
+            if self
+                .cold_guard_players
+                .iter()
+                .any(|&p| (pos.x - p.x).abs().max((pos.z - p.z).abs()) <= guard_r)
+            {
+                continue;
+            }
+            let mut ring_settled = true;
+            'ring: for dx in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let n = ChunkPos::new(pos.x + dx, pos.z + dz);
+                    if self.loading.contains(&n) {
+                        ring_settled = false;
+                        break 'ring;
+                    }
+                    if let Some(nlc) = self.chunks.get(&n)
+                        && (nlc.status != ChunkStatus::Full || !nlc.chunk.light_correct)
+                    {
+                        ring_settled = false;
+                        break 'ring;
+                    }
+                }
+            }
+            if ring_settled {
+                candidates.push(pos);
+            }
+        }
+        let mut frozen = 0usize;
+        for pos in candidates {
+            if self.freeze_cold_chunk(pos) {
+                frozen += 1;
+            }
+        }
+        frozen
+    }
+
+    /// Sweep up to `max_count` clean non-ticking halo chunks into
+    /// [`Self::cold_chunks`]. Returns the number of chunks frozen.
+    pub fn freeze_cold_halo_chunks(&mut self, max_count: usize) -> usize {
+        if max_count == 0 || self.halo.is_empty() {
+            return 0;
+        }
+        let candidates: Vec<ChunkPos> = self
+            .halo
+            .iter()
+            .copied()
+            .filter(|pos| {
+                self.chunks.get(pos).is_some_and(|lc| {
+                    !lc.is_ticking()
+                        && !lc.chunk.is_dirty()
+                        && lc.chunk.light_correct
+                        && lc.status == ChunkStatus::Full
+                        && !lc.chunk.has_post_processing()
+                        && lc.chunk.block_entities.is_empty()
+                })
+            })
+            .take(max_count)
+            .collect();
+        let mut frozen = 0usize;
+        for pos in candidates {
+            if self.freeze_cold_chunk(pos) {
+                frozen += 1;
+            }
+        }
+        frozen
+    }
+
     /// Mark `pos` as ring support, for hosts that build the halo set by hand
     /// (offline tests): production only ever learns it from
     /// `request_missing_ring`'s 3×3 walk.
@@ -2881,6 +3190,9 @@ impl World {
 
     #[inline]
     pub fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut LoadedChunk> {
+        if !self.chunks.contains_key(&pos) && self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
         self.chunks.get_mut(&pos)
     }
 
@@ -2967,11 +3279,12 @@ impl World {
                 lc.status = ChunkStatus::Full;
                 lc.in_halo = is_halo;
             }
+            self.invalidate_ticking_chunks();
             // A `/pregen`-generated chunk is halo on purpose: it gets the
             // replay but never the ticking half (no packet body, no frame —
             // `prepareTickingChunk` without `startTickingChunk`).
             if !is_halo {
-                self.promoted_pending.push(pos);
+                self.promoted_pending.push_back(pos);
             }
             ready.push(pos);
         }
@@ -2989,7 +3302,9 @@ impl World {
         let mut out = Vec::new();
         while !self.promoted_pending.is_empty() && budget.allows(cost) {
             budget.spend(cost);
-            let pos = self.promoted_pending.remove(0);
+            let Some(pos) = self.promoted_pending.pop_front() else {
+                break;
+            };
             if let Some(rc) = self.on_promoted(pos) {
                 out.push(rc);
             }
@@ -3004,6 +3319,9 @@ impl World {
         for dx in -1..=1 {
             for dz in -1..=1 {
                 let n = ChunkPos::new(pos.x + dx, pos.z + dz);
+                if self.cold_chunks.contains(n) {
+                    self.thaw_cold_chunk(n);
+                }
                 if self.chunks.contains_key(&n) {
                     continue;
                 }
@@ -3030,6 +3348,7 @@ impl World {
         // Offline hosts run the replay explicitly (`OfflineLevel::promote_all`),
         // so the chunk is promoted from the start.
         self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: self.halo.contains(&pos) });
+        self.invalidate_ticking_chunks();
     }
 
     /// `ThreadedLevelLightEngine.initializeLight` + `lightChunk` over every
@@ -3189,10 +3508,16 @@ impl World {
         if !self.range.contains_y(pos.y) {
             return BlockState::AIR;
         }
-        let Some(lc) = self.chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else {
-            return BlockState::AIR;
-        };
-        lc.chunk.get_block(pos)
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if let Some(lc) = self.chunks.get(&cp) {
+            return lc.chunk.get_block(pos);
+        }
+        if !self.cold_chunks.is_empty()
+            && let Some(cold) = self.cold_chunks.get(cp)
+        {
+            return cold.read_block(pos);
+        }
+        BlockState::AIR
     }
 
     /// Write a block and synchronize its block entity without running the
@@ -3208,6 +3533,10 @@ impl World {
     /// the next `tick_light` is identical: `checkNode` reads post-write
     /// states and propagation is monotone.
     pub fn set_block(&mut self, pos: BlockPos, state: BlockState) -> bool {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if !self.chunks.contains_key(&cp) && self.cold_chunks.contains(cp) {
+            self.thaw_cold_chunk(cp);
+        }
         let previous_id = self.block_entity_id(pos);
         let Some(old) = self.write_block(pos, state, false) else { return false };
         self.sync_be_lists(pos, old, state, previous_id);
@@ -3225,6 +3554,18 @@ impl World {
         if !self.range.contains_y(pos.y) {
             return None;
         }
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if !self.chunks.contains_key(&cp) && self.cold_chunks.contains(cp) {
+            self.thaw_cold_chunk(cp);
+        }
+        if !self.cold_chunks.is_empty() {
+            let lx = pos.x & 15;
+            let lz = pos.z & 15;
+            if lx == 0 { self.thaw_cold_chunk(ChunkPos::new(cp.x - 1, cp.z)); }
+            if lx == 15 { self.thaw_cold_chunk(ChunkPos::new(cp.x + 1, cp.z)); }
+            if lz == 0 { self.thaw_cold_chunk(ChunkPos::new(cp.x, cp.z - 1)); }
+            if lz == 15 { self.thaw_cold_chunk(ChunkPos::new(cp.x, cp.z + 1)); }
+        }
         // Arena block journal (meetups cell reuse): snapshot the first write
         // to each position so the round's leftovers can be undone when the
         // cell is consumed. One region test + one map probe per write while
@@ -3235,7 +3576,6 @@ impl World {
             let be = self.block_entity(pos).cloned();
             self.journal.record(pos, old, be);
         }
-        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
         let (old, now_empty) = {
             let lc = self.chunks.get_mut(&cp)?;
             let old = if defer_block_entity {
@@ -3313,72 +3653,271 @@ impl World {
         journaled: bool,
     ) -> Vec<BlockPos> {
         let journal_active = journaled && self.journal.active();
-        // Positions that actually changed → (pos, old, new) for the BE
-        // sync pass that runs after all writes + light queueing.
-        let mut changed: Vec<(BlockPos, BlockState, BlockState, Option<u64>)> = Vec::new();
-        // Stage the journal probes for positions the journal wants — one
-        // pass, before any write, so the recorded "old" state is the
-        // pre-batch state (journal semantics are per-position first write;
-        // a position appearing twice in one batch is still recorded once,
-        // with its true original).
-        let mut staged: Vec<(BlockPos, BlockState, Option<u64>)> = Vec::new();
+        let range = self.range;
+        let mut raw_ops: Vec<(BlockPos, BlockState)> = Vec::new();
         for (pos, state) in ops {
-            if !self.range.contains_y(pos.y) {
+            if !range.contains_y(pos.y) {
                 continue;
             }
             if journal_active && self.journal.wants(pos) {
+                let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+                if !self.chunks.contains_key(&cp) && self.cold_chunks.contains(cp) {
+                    self.thaw_cold_chunk(cp);
+                }
                 self.persist_live_block_entity(pos);
                 let old = self.block_state(pos);
                 let be = self.block_entity(pos).cloned();
                 self.journal.record(pos, old, be);
             }
-            staged.push((pos, state, self.block_entity_id(pos)));
+            raw_ops.push((pos, state));
         }
-        for (pos, state, previous_id) in staged.iter().copied() {
+        if raw_ops.is_empty() {
+            return Vec::new();
+        }
+
+        // Group ops by chunk (preserving per-chunk relative order and original
+        // index for exact input-order return), eliminating per-block chunk map
+        // lookups, redundant heightmap rescans, and redundant cache invalidations.
+        let mut chunk_order: Vec<ChunkPos> = Vec::new();
+        let mut by_chunk: FxHashMap<ChunkPos, Vec<(usize, BlockPos, BlockState)>> = FxHashMap::default();
+        let mut last_cp: Option<ChunkPos> = None;
+        for (orig_idx, (pos, state)) in raw_ops.into_iter().enumerate() {
             let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-            let (old, now_empty) = match self.chunks.get_mut(&cp) {
-                Some(lc) => match lc.chunk.set_block(pos, state) {
-                    Some(old) => {
-                        let now_empty = lc
-                            .chunk
-                            .section_index(pos.y)
-                            .and_then(|i| lc.chunk.sections[i].as_ref())
-                            .is_none_or(|s| s.has_only_air());
-                        (old, now_empty)
-                    }
-                    None => continue,
-                },
-                None => continue,
-            };
-            let now_nonempty = !now_empty;
-            let delta: i32 = (!state.is_air()) as i32 - (!old.is_air()) as i32;
-            let was_empty = (now_nonempty as i32 - delta) == 0;
-            if old != state {
-                self.wake_hoppers_near(pos);
-                if self.replay_deltas.active() {
-                    if !is_replay_visual_noop(old, state) {
-                        self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
-                    }
-                } else if !self.pre_match_modified_chunks.contains(&cp)
-                    && self.pre_match_modified_chunks.len() < 4_096
-                {
-                    self.pre_match_modified_chunks.insert(cp);
+            if last_cp != Some(cp) {
+                last_cp = Some(cp);
+                if !by_chunk.contains_key(&cp) {
+                    chunk_order.push(cp);
                 }
             }
-            changed.push((pos, old, state, previous_id));
-            let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
-            let mut world = EngineWorld { chunks };
-            light.on_block_change(&mut world, pos, old, state);
-            if was_empty != now_empty {
-                light.update_section_status(&mut world, pos, now_empty);
+            by_chunk.entry(cp).or_default().push((orig_idx, pos, state));
+        }
+
+        let mut changed_all: Vec<(usize, BlockPos, BlockState, BlockState, Option<u64>)> = Vec::new();
+        let mut be_sync_list: Vec<(BlockPos, BlockState, BlockState, Option<u64>)> = Vec::new();
+        let mut section_status_flips: Vec<(BlockPos, bool)> = Vec::new();
+        let has_hoppers = !self.hopper_sleeping.is_empty();
+        let replay_active = self.replay_deltas.active();
+        let min_sec = range.min_section();
+        let sec_count = range.section_count();
+
+        for cp in chunk_order {
+            let Some(chunk_ops) = by_chunk.remove(&cp) else {
+                continue;
+            };
+            if !self.chunks.contains_key(&cp) && self.cold_chunks.contains(cp) {
+                self.thaw_cold_chunk(cp);
+            }
+            if !self.cold_chunks.is_empty() {
+                self.thaw_cold_3x3(cp);
+            }
+            let Some(lc) = self.chunks.get_mut(&cp) else {
+                continue;
+            };
+            let chunk = &mut lc.chunk;
+            let chunk_had_bes = !chunk.block_entities.is_empty();
+            let mut before_empty_mask = 0u64;
+            for s_idx in 0..sec_count.min(64) {
+                if chunk.sections[s_idx].as_deref().is_none_or(|s| s.has_only_air()) {
+                    before_empty_mask |= 1u64 << s_idx;
+                }
+            }
+
+            let mut dirty_cols = [0u64; 4];
+            let mut col_lo = [i32::MAX; 256];
+            let mut col_hi = [i32::MIN; 256];
+            let mut dirty_sections = 0u64;
+            let mut any_changed = false;
+
+            for (orig_idx, pos, state) in chunk_ops {
+                let Some(s_idx) = chunk.section_index(pos.y) else {
+                    continue;
+                };
+                let lx = (pos.x & 15) as usize;
+                let ly = (pos.y & 15) as usize;
+                let lz = (pos.z & 15) as usize;
+
+                let cur_state = match chunk.sections[s_idx].as_deref() {
+                    None => {
+                        if state.is_air() {
+                            continue;
+                        }
+                        BlockState::AIR
+                    }
+                    Some(sec) => {
+                        if sec.has_only_air() && state.is_air() {
+                            continue;
+                        }
+                        let cur = sec.get_block(lx, ly, lz);
+                        if cur == state {
+                            continue;
+                        }
+                        cur
+                    }
+                };
+
+                let involves_be = chunk_had_bes
+                    || cur_state.physics().has_block_entity
+                    || state.physics().has_block_entity;
+                let previous_id = if involves_be { chunk.block_entity_id(pos) } else { None };
+
+                let old = if cur_state.physics().has_block_entity || state.physics().has_block_entity {
+                    let Some(o) = chunk.set_block(pos, state) else {
+                        continue;
+                    };
+                    o
+                } else {
+                    let section = chunk.ensure_section_mut(s_idx);
+                    let o = section.set_block(lx, ly, lz, state);
+                    if o == state {
+                        continue;
+                    }
+                    o
+                };
+
+                any_changed = true;
+                if s_idx < 64 {
+                    dirty_sections |= 1u64 << s_idx;
+                }
+                let col_idx = (lz << 4) | lx;
+                dirty_cols[col_idx >> 6] |= 1u64 << (col_idx & 63);
+                if pos.y < col_lo[col_idx] {
+                    col_lo[col_idx] = pos.y;
+                }
+                if pos.y > col_hi[col_idx] {
+                    col_hi[col_idx] = pos.y;
+                }
+
+                changed_all.push((orig_idx, pos, old, state, previous_id));
+                if involves_be || previous_id.is_some() {
+                    be_sync_list.push((pos, old, state, previous_id));
+                }
+            }
+
+            if !any_changed {
+                continue;
+            }
+
+            let mut sm = dirty_sections;
+            while sm != 0 {
+                let s_idx = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                if s_idx < 32 {
+                    let ticking = chunk.sections[s_idx]
+                        .as_deref()
+                        .is_some_and(|s| s.is_randomly_ticking());
+                    if ticking {
+                        chunk.random_tick_section_mask |= 1u32 << s_idx;
+                    } else {
+                        chunk.random_tick_section_mask &= !(1u32 << s_idx);
+                    }
+                }
+                let was_empty = ((before_empty_mask >> s_idx) & 1) != 0;
+                let now_empty = chunk.sections[s_idx]
+                    .as_deref()
+                    .is_none_or(|s| s.has_only_air());
+                if was_empty != now_empty {
+                    section_status_flips.push((
+                        BlockPos::new(cp.x << 4, (min_sec + s_idx as i32) << 4, cp.z << 4),
+                        now_empty,
+                    ));
+                }
+            }
+
+            let mut maps = std::mem::take(&mut chunk.heightmaps);
+            for (word_idx, &word_val) in dirty_cols.iter().enumerate() {
+                let mut w = word_val;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let col_idx = (word_idx << 6) | bit;
+                    let lx = col_idx & 15;
+                    let lz = col_idx >> 4;
+                    let hi = col_hi[col_idx];
+                    let lo = col_lo[col_idx];
+                    for (m, &kind) in maps.iter_mut().zip(mc_world::heightmap::HEIGHTMAP_KINDS.iter()) {
+                        let fa = m.first_available(lx, lz);
+                        if hi < fa - 1 {
+                            continue;
+                        }
+                        if hi >= fa {
+                            let mut raised = false;
+                            for sy in (fa..=hi).rev() {
+                                let st = chunk.get_block(BlockPos::new(lx as i32, sy, lz as i32));
+                                if kind.counts_block(st) {
+                                    m.update(lx, sy, lz, st, kind, |x, y, z| {
+                                        chunk.get_block(BlockPos::new(x, y, z))
+                                    });
+                                    raised = true;
+                                    break;
+                                }
+                            }
+                            if !raised && lo <= fa - 1 && fa > range.min_y {
+                                let st = chunk.get_block(BlockPos::new(lx as i32, fa - 1, lz as i32));
+                                if !kind.counts_block(st) {
+                                    m.update(lx, fa - 1, lz, st, kind, |x, y, z| {
+                                        chunk.get_block(BlockPos::new(x, y, z))
+                                    });
+                                }
+                            }
+                        } else if lo <= fa - 1 && fa > range.min_y {
+                            let st = chunk.get_block(BlockPos::new(lx as i32, fa - 1, lz as i32));
+                            if !kind.counts_block(st) {
+                                m.update(lx, fa - 1, lz, st, kind, |x, y, z| {
+                                    chunk.get_block(BlockPos::new(x, y, z))
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            chunk.heightmaps = maps;
+            chunk.invalidate_cache();
+
+            if !replay_active
+                && !self.pre_match_modified_chunks.contains(&cp)
+                && self.pre_match_modified_chunks.len() < 4_096
+            {
+                self.pre_match_modified_chunks.insert(cp);
             }
         }
-        let mut positions = Vec::with_capacity(changed.len());
-        for (pos, old, state, previous_id) in changed {
-            self.sync_be_lists(pos, old, state, previous_id);
-            positions.push(pos);
+
+        if changed_all.is_empty() {
+            return Vec::new();
         }
-        positions
+
+        if changed_all.len() > 1 {
+            changed_all.sort_unstable_by_key(|e| e.0);
+        }
+
+        if has_hoppers || replay_active {
+            for &(_, pos, old, state, _) in &changed_all {
+                if old != state {
+                    if has_hoppers {
+                        self.wake_hoppers_near(pos);
+                    }
+                    if replay_active && !is_replay_visual_noop(old, state) {
+                        self.replay_deltas.record(pos.x, pos.y, pos.z, old.0, state.0);
+                    }
+                }
+            }
+        }
+
+        {
+            let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
+            let mut world = EngineWorld { chunks };
+            for &(sec_pos, now_empty) in &section_status_flips {
+                light.update_section_status(&mut world, sec_pos, now_empty);
+            }
+            for &(_, pos, old, state, _) in &changed_all {
+                light.on_block_change(&mut world, pos, old, state);
+            }
+        }
+
+        for (pos, old, state, previous_id) in be_sync_list {
+            self.sync_be_lists(pos, old, state, previous_id);
+        }
+
+        changed_all.into_iter().map(|(_, pos, _, _, _)| pos).collect()
     }
 
     /// Arm the arena block journal for `region` — see [`crate::journal`].
@@ -3563,6 +4102,30 @@ impl World {
         }
     }
 
+    /// Put hopper `pos` to sleep and bump its chunk's sleeping counter.
+    #[inline]
+    pub fn sleep_hopper(&mut self, pos: BlockPos) {
+        if self.hopper_sleeping.insert(pos) {
+            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+            *self.hopper_sleeping_chunks.entry(cp).or_insert(0) += 1;
+        }
+    }
+
+    /// Wake hopper `pos` (if sleeping) and decrement its chunk's sleeping counter.
+    #[inline]
+    pub fn wake_hopper(&mut self, pos: BlockPos) {
+        if self.hopper_sleeping.remove(&pos) {
+            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+            if let Some(cnt) = self.hopper_sleeping_chunks.get_mut(&cp) {
+                if *cnt <= 1 {
+                    self.hopper_sleeping_chunks.remove(&cp);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
     /// Wake any sleeping hopper that reads from, writes to, or sits at `pos`
     /// (including hoppers adjacent to a double-chest partner of `pos`).
     /// Called on block writes, block-entity updates, and typed-container mutations.
@@ -3587,8 +4150,7 @@ impl World {
             (0, 0, -1),
         ];
         for (dx, dy, dz) in NEIGHBORS {
-            self.hopper_sleeping
-                .remove(&BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz));
+            self.wake_hopper(BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz));
         }
         // Double chests span two adjacent horizontal blocks; wake any hopper
         // touching an adjacent horizontal neighbor so partner chest writes
@@ -3596,8 +4158,7 @@ impl World {
         for (hx, hz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let p2 = BlockPos::new(pos.x + hx, pos.y, pos.z + hz);
             for (dx, dy, dz) in NEIGHBORS {
-                self.hopper_sleeping
-                    .remove(&BlockPos::new(p2.x + dx, p2.y + dy, p2.z + dz));
+                self.wake_hopper(BlockPos::new(p2.x + dx, p2.y + dy, p2.z + dz));
             }
         }
     }
@@ -3606,12 +4167,12 @@ impl World {
         if !self.hoppers.contains(&pos) {
             self.hoppers.push(pos);
         }
-        self.hopper_sleeping.remove(&pos);
+        self.wake_hopper(pos);
     }
 
     pub fn remove_hopper(&mut self, pos: BlockPos) {
         self.hoppers.retain(|p| *p != pos);
-        self.hopper_sleeping.remove(&pos);
+        self.wake_hopper(pos);
         self.hopper_ticked_time.remove(&pos);
     }
 
@@ -3651,6 +4212,7 @@ impl World {
         self.hoppers.retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
         self.hopper_sleeping
             .retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
+        self.hopper_sleeping_chunks.remove(&chunk);
         self.hopper_ticked_time
             .retain(|p, _| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
         self.crafters.retain(|p| ChunkPos::new(p.x >> 4, p.z >> 4) != chunk);
@@ -3684,6 +4246,9 @@ impl World {
     /// Runs against `EngineWorld` (all loaded chunks) so cross-chunk bumps
     /// resolve like vanilla's global `DataLayerStorageMap`.
     fn run_light_init(&mut self, pos: ChunkPos, lighted: bool) {
+        // Proactive thaw barrier (EM3): ensure all 3×3 neighbors are hot so
+        // light init sees neighboring blocks and light layers seamlessly.
+        self.thaw_cold_3x3(pos);
         let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
         let mut world = EngineWorld { chunks };
         light.initialize_chunk(&mut world, pos, lighted);
@@ -3809,14 +4374,22 @@ impl World {
     /// ChunkMap) — but the port frames off-thread, so a
     /// pending chunk can be sendable-but-unframed.
     pub fn framed_probe(&mut self, pos: ChunkPos, threshold: Option<usize>) -> FrameProbe {
-        // Vanilla sends a chunk only after `prepareTickingChunk` ran its
-        // post-processing (ChunkMap): a pending chunk waits. A
-        // ring (`halo`) chunk is a holder beyond the ticket radius — it is at
-        // generation status `FULL` but below `FullChunkStatus.FULL`, so it is
-        // not sendable either (`ChunkLevel`). A chunk that is not
-        // resident at all (still loading from disk or generating) is the
-        // same `Unsendable` case: it must NOT hold a batch the way an
-        // in-flight frame does.
+        // Cold-chunk cache-first barrier (EM3): serve `framed_cache` hits
+        // directly without thawing when the frozen chunk is sendable and its
+        // cached generation matches; otherwise thaw on demand.
+        if !self.chunks.contains_key(&pos)
+            && let Some(cold) = self.cold_chunks.get(pos)
+        {
+            if cold.status != ChunkStatus::Full || cold.in_halo {
+                return FrameProbe::Unsendable;
+            }
+            let cold_gen = cold.cache_generation;
+            if let Some(b) = self.framed_cache.get(pos, threshold, cold_gen) {
+                self.frame_jobs.remove(&(pos, threshold));
+                return FrameProbe::Ready(b);
+            }
+            self.thaw_cold_chunk(pos);
+        }
         let Some(lc) = self.chunks.get_mut(&pos) else { return FrameProbe::Unsendable };
         if !lc.is_ticking() {
             return FrameProbe::Unsendable;
@@ -3899,6 +4472,11 @@ impl World {
         })
     }
 
+    /// Auto-scale the framed chunk LRU cache for active player count (`max(2048, players * 64)`).
+    pub fn ensure_framed_cache_cap(&mut self, min_cap: usize) {
+        self.framed_cache.ensure_cap(min_cap);
+    }
+
     /// Current entry count of the bounded framed-packet LRU cache.
     pub fn framed_cache_len(&self) -> usize {
         self.framed_cache.len()
@@ -3917,6 +4495,19 @@ impl World {
         dimension: i32,
         mapper: &std::sync::Arc<dyn mc_world::BedrockWorldMapper>,
     ) -> FrameProbe {
+        if !self.chunks.contains_key(&pos)
+            && let Some(cold) = self.cold_chunks.get(pos)
+        {
+            if cold.status != ChunkStatus::Full || cold.in_halo {
+                return FrameProbe::Unsendable;
+            }
+            let cold_gen = cold.cache_generation;
+            if let Some(b) = self.bedrock_framed_cache.get(pos, None, cold_gen) {
+                self.bedrock_frame_jobs.remove(&pos);
+                return FrameProbe::Ready(b);
+            }
+            self.thaw_cold_chunk(pos);
+        }
         let Some(lc) = self.chunks.get(&pos) else {
             return FrameProbe::Unsendable;
         };
@@ -4252,28 +4843,33 @@ impl World {
             return true;
         }
         let trigger = unload_grace_ticks.saturating_sub(1);
-        // Pinned (`force_loaded`) chunks never unload — they must not pin
-        // the server to the full pass once aged (Meetups pins round cells).
-        // The same applies while a spawn prepare holds its area.
-        self.chunks.iter().any(|(pos, lc)| {
-            lc.unviewed_ticks >= trigger
+        let eff_trigger = trigger.saturating_sub(self.housekeeping_age_accum);
+        let hot_due = self.chunks.iter().any(|(pos, lc)| {
+            lc.unviewed_ticks >= eff_trigger
                 && !self.force_loaded_mode.contains(pos)
                 && !self.force_loaded.contains(pos)
                 && !self.spawn_hold.contains(pos)
                 && !self.dragon_ticket.contains(pos)
+                && !self.tickets.holds(*pos)
                 && !self.timed_tickets_cover(*pos)
-        })
+        });
+        hot_due
+            || self.cold_chunks.iter().any(|(pos, cold)| {
+                cold.unviewed_ticks >= eff_trigger
+                    && !self.force_loaded_mode.contains(pos)
+                    && !self.force_loaded.contains(pos)
+                    && !self.spawn_hold.contains(pos)
+                    && !self.dragon_ticket.contains(pos)
+                    && !self.tickets.holds(*pos)
+                    && !self.timed_tickets_cover(*pos)
+            })
     }
 
     /// Countdown-only tick for quiet ticks (no autosave due, nothing near
     /// unload age): equivalent to `tick` without the viewed-set walk.
     ///
-    /// `spawn_hold` positions do not age here either — `tick` resets them to
-    /// 0 and this is meant to be equivalent. Ageing them anyway was the
-    /// spawn-hold gap: held chunks sat at `unviewed_ticks = 201` (the
-    /// exemption kept `wants_housekeeping` false, so `tick` never ran to
-    /// reset them), and the first housekeeping pass after the hold released
-    /// evicted them all mid-join.
+    /// Accumulates unviewed age in O(1) and flushes into chunk counters once every
+    /// 20 ticks (or on the next full housekeeping pass).
     pub fn tick_fast(&mut self, ticks: &WorldTicks) {
         self.autosave_ticks = self.autosave_ticks.saturating_sub(1);
         if self.autosave_ticks == 0 {
@@ -4284,16 +4880,48 @@ impl World {
             }
         }
         self.drain_autosave(ticks);
-        if self.spawn_hold.is_empty() {
-            for lc in self.chunks.values_mut() {
-                lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(1).min(201);
-            }
-        } else {
-            for (pos, lc) in self.chunks.iter_mut() {
-                if !self.spawn_hold.contains(pos) {
-                    lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(1).min(201);
+        self.housekeeping_age_accum = self.housekeeping_age_accum.saturating_add(1);
+        if self.housekeeping_age_accum < 20 {
+            return;
+        }
+        let delta = std::mem::take(&mut self.housekeeping_age_accum);
+        let mut max_unpinned_age = 0u32;
+        for (pos, lc) in self.chunks.iter_mut() {
+            let pinned = self.spawn_hold.contains(pos)
+                || self.force_loaded.contains(pos)
+                || self.force_loaded_mode.contains(pos)
+                || self.dragon_ticket.contains(pos)
+                || self.tickets.holds(*pos)
+                || self.portal_tickets.covers(*pos)
+                || self.ender_pearl_tickets.covers(*pos);
+            if !pinned {
+                lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(delta).min(201);
+                if lc.unviewed_ticks > max_unpinned_age {
+                    max_unpinned_age = lc.unviewed_ticks;
                 }
             }
+        }
+        for (pos, cold) in self.cold_chunks.iter_mut() {
+            let pinned = self.spawn_hold.contains(pos)
+                || self.force_loaded.contains(pos)
+                || self.force_loaded_mode.contains(pos)
+                || self.dragon_ticket.contains(pos)
+                || self.tickets.holds(*pos)
+                || self.portal_tickets.covers(*pos)
+                || self.ender_pearl_tickets.covers(*pos);
+            if !pinned {
+                cold.unviewed_ticks = cold.unviewed_ticks.saturating_add(delta).min(201);
+                if cold.unviewed_ticks > max_unpinned_age {
+                    max_unpinned_age = cold.unviewed_ticks;
+                }
+            }
+        }
+        self.max_unviewed_ticks = max_unpinned_age;
+        // EM3: even when all resident chunks are viewed (so `tick_with_unload_limits`
+        // stays skipped), freeze up to 16 settled chunks strictly outside `sd + 3`
+        // every 20 ticks so outer view-distance rings reclaim RAM during steady play.
+        if !self.no_save && !self.ephemeral_void {
+            self.sweep_cold_chunks(16);
         }
     }
 
@@ -4360,7 +4988,10 @@ impl World {
                     .map(|c| (c, crate::tickets::ENDER_PEARL_TICKET_RADIUS)),
             )
             .collect();
+        let age_step = std::mem::take(&mut self.housekeeping_age_accum).saturating_add(1);
+        let mut max_age = 0u32;
         let mut unload = Vec::new();
+        let mut cold_unload = Vec::new();
         for (pos, lc) in self.chunks.iter_mut() {
             if viewed.contains(pos)
                 || self.force_loaded.contains(pos)
@@ -4376,29 +5007,64 @@ impl World {
             {
                 lc.unviewed_ticks = 0;
             } else {
-                lc.unviewed_ticks += 1;
+                lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(age_step);
                 if lc.unviewed_ticks > unload_grace_ticks {
                     unload.push(*pos);
+                } else if lc.unviewed_ticks > max_age {
+                    max_age = lc.unviewed_ticks;
                 }
             }
         }
-        // `ChunkMap.processUnloads(haveTime)` (ChunkMap) only runs
-        // unload tasks while the tick has time left. The tick budget here is a
-        // count: a whole arena (hundreds of chunks aged in lockstep) evicting in
-        // one tick put its `chunk_to_nbt` saves on a single 60-140 ms tick. The
-        // rest keep `unviewed_ticks > 200` and go on the following ticks.
+        // Age cold chunks in-place without thawing; collect expired ones for direct cold unload (EM3).
+        for (pos, cold) in self.cold_chunks.iter_mut() {
+            if viewed.contains(pos)
+                || self.force_loaded.contains(pos)
+                || self.force_loaded_mode.contains(pos)
+                || self.spawn_hold.contains(pos)
+                || self.dragon_ticket.contains(pos)
+                || self.tickets.holds(*pos)
+                || timed
+                    .iter()
+                    .any(|&(c, r)| (pos.x - c.x).abs().max((pos.z - c.z).abs()) <= r)
+            {
+                cold.unviewed_ticks = 0;
+            } else {
+                cold.unviewed_ticks = cold.unviewed_ticks.saturating_add(age_step);
+                if cold.unviewed_ticks > unload_grace_ticks {
+                    cold_unload.push(*pos);
+                } else if cold.unviewed_ticks > max_age {
+                    max_age = cold.unviewed_ticks;
+                }
+            }
+        }
         let mut dirty_left = dirty_limit;
         let mut clean_left = clean_limit;
+        let mut any_deferred_expired = false;
         unload.retain(|pos| {
             let dirty = self.chunks.get(pos).is_some_and(|lc| lc.chunk.is_dirty());
             let left = if dirty { &mut dirty_left } else { &mut clean_left };
             if *left == 0 {
+                any_deferred_expired = true;
                 return false;
             }
             *left -= 1;
             true
         });
-        let mut out = Vec::with_capacity(unload.len());
+        cold_unload.retain(|_| {
+            if clean_left == 0 {
+                any_deferred_expired = true;
+                return false;
+            }
+            clean_left -= 1;
+            true
+        });
+        self.max_unviewed_ticks = if any_deferred_expired {
+            unload_grace_ticks.saturating_add(1)
+        } else {
+            max_age
+        };
+
+        let mut out = Vec::with_capacity(unload.len() + cold_unload.len());
         for pos in unload {
             if self.unload_journal.len() >= UNLOAD_JOURNAL_CAP {
                 self.unload_journal.pop_front();
@@ -4411,37 +5077,39 @@ impl World {
             if !self.promoted_pending.is_empty() {
                 self.promoted_pending.retain(|p| *p != pos);
             }
-            // `ChunkMap.scheduleUnload` saves the chunk before `level.unload`
-            // and `lightEngine.updateChunkStatus` (`ChunkMap`).
-            // Our light unload moves the section layers out of the chunk, so
-            // the save snapshot must be queued first or `isLightOn` would be
-            // written without the arrays it promises.
-            if !self.ephemeral_void
-                && let Some(lc) = self.chunks.get_mut(&pos)
+            // Zero-clone owned chunk save on unload (ET5): clone only the O(1) CoW
+            // `Arc` light-layer slice before `light.unload_chunk` drains `chunk.light`
+            // into `deferred`, then move the owned `Chunk` straight into `io.save_owned`.
+            let saved_light = if !self.ephemeral_void
+                && let Some(lc) = self.chunks.get(&pos)
                 && lc.chunk.is_dirty()
+                && !lc.chunk.replaceable
             {
-                queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks);
-            }
-            // `ChunkMap.updateChunkStatus(pos, true)` for the light engine
-            // (ThreadedLevelLightEngine) BEFORE the chunk leaves
-            // the map: `unload_chunk` needs it resident to drain its light
-            // layers into `deferred` — vanilla's global `updatingSectionData`
-            // keeps every stored layer of a border section whose state stays
-            // > 0, where per-chunk slots would drop them with the removal.
+                Some(lc.chunk.light.clone())
+            } else {
+                None
+            };
             {
                 let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
                 let mut world = EngineWorld { chunks };
                 light.unload_chunk(&mut world, pos);
             }
-            self.chunks.remove(&pos);
+            if let Some(mut lc) = self.chunks.remove(&pos)
+                && let Some(light_layers) = saved_light
+            {
+                lc.chunk.light = light_layers;
+                self.region_presence.mark_present(pos);
+                lc.chunk.set_dirty(false);
+                ticks.append_saved_ticks_into(
+                    pos,
+                    &mut lc.chunk.block_ticks,
+                    &mut lc.chunk.fluid_ticks,
+                );
+                self.io.save_owned(pos, Box::new(lc.chunk));
+            }
+            self.invalidate_ticking_chunks();
             self.pending_tick_keys.remove(&pos);
-            // The chunk's stored entity entry (or its absence) is now on
-            // disk, so a later reload's entity read is authoritative again.
             self.generated_fresh.remove(&pos);
-            // In-flight frame jobs for an evicted chunk must not be able to
-            // install into a *future* chunk instance that reuses the
-            // position (their generations can coincide); dropping the slots
-            // makes the late `Framed` response a no-op.
             if !self.frame_jobs.is_empty() {
                 self.frame_jobs.retain(|(p, _), _| *p != pos);
             }
@@ -4450,15 +5118,6 @@ impl World {
                 self.bedrock_frame_jobs.remove(&pos);
             }
             self.bedrock_framed_cache.remove(pos);
-            // `processChunkUnload` stores the chunk while its load status is
-            // still LOADED, and removes the status only after the store
-            // succeeded (`PersistentEntitySectionManager`). The
-            // read payload is handed over here, but the slot stays LOADED, so
-            // the host's store writes it without a second read;
-            // `Level::unload_entity_chunk` forgets the slot once the store
-            // has succeeded. Forgetting it here instead made every store of
-            // an entity-bearing chunk defer behind a fresh read, and the
-            // read's stale answer was then instantiated on the next load.
             let entities = match self.entity_chunks.get(&pos) {
                 Some(EntityChunkState::Loaded(_)) => self.take_entities(pos),
                 _ => {
@@ -4467,6 +5126,52 @@ impl World {
                 }
             };
             out.push(UnloadedChunk { pos, entities });
+        }
+
+        // Direct cold-chunk unload (EM3): drop clean expired LZ4 chunks without
+        // thawing while still clearing light engine status and caches.
+        for pos in cold_unload {
+            if self.unload_journal.len() >= UNLOAD_JOURNAL_CAP {
+                self.unload_journal.pop_front();
+            }
+            self.unload_journal.push_back(pos);
+            self.unmark_halo(pos);
+            self.pregen_generated.remove(&pos);
+            self.pregen_targets.remove(&pos);
+            if !self.promoted_pending.is_empty() {
+                self.promoted_pending.retain(|p| *p != pos);
+            }
+            self.cold_chunks.remove(pos);
+            {
+                let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
+                let mut world = EngineWorld { chunks };
+                light.unload_chunk(&mut world, pos);
+            }
+            self.invalidate_ticking_chunks();
+            self.pending_tick_keys.remove(&pos);
+            self.generated_fresh.remove(&pos);
+            if !self.frame_jobs.is_empty() {
+                self.frame_jobs.retain(|(p, _), _| *p != pos);
+            }
+            self.framed_cache.remove(pos);
+            if !self.bedrock_frame_jobs.is_empty() {
+                self.bedrock_frame_jobs.remove(&pos);
+            }
+            self.bedrock_framed_cache.remove(pos);
+            let entities = match self.entity_chunks.get(&pos) {
+                Some(EntityChunkState::Loaded(_)) => self.take_entities(pos),
+                _ => {
+                    self.forget_entities(pos);
+                    None
+                }
+            };
+            out.push(UnloadedChunk { pos, entities });
+        }
+
+        // Budgeted live cold-chunk freeze sweep (EM3, <= 16/tick): freeze clean,
+        // settled, BE-free chunks strictly outside Chebyshev `sd + 3` of players.
+        if !self.cold_guard_players.is_empty() && self.chunks.len() > 256 {
+            self.sweep_cold_chunks(16);
         }
         out
     }
@@ -8527,6 +9232,177 @@ mod security_tests {
         assert!(full.complete);
 
         drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_chunk_lifecycle_freeze_thaw_barriers_and_direct_unload() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-cold-em3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w = World::open_at(
+            dir.clone(),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .expect("open_at");
+        let stone = mc_data::block::Block::from_name("minecraft:stone")
+            .unwrap()
+            .default_state();
+        let far = ChunkPos::new(14, 0);
+        let far_neighbor = ChunkPos::new(15, 0);
+        let unload_pos = ChunkPos::new(25, 0);
+
+        for pos in [far, far_neighbor, unload_pos] {
+            let mut c = Chunk::new(pos, mc_world::chunk::HeightRange::OVERWORLD);
+            c.set_block(BlockPos::new(pos.x * 16 + 2, 64, pos.z * 16 + 2), stone);
+            c.light_correct = true;
+            c.set_dirty(false);
+            w.chunks.insert(pos, LoadedChunk {
+                chunk: c,
+                unviewed_ticks: 0,
+                status: ChunkStatus::Full,
+                in_halo: false,
+            });
+        }
+
+        // Player at (0, 0) with sd = 4 -> guard radius = 7; (10, 0), (11, 0), (20, 0) are outside.
+        w.refresh_tickets([ChunkPos::new(0, 0)].into_iter(), 4);
+        assert_eq!(w.sweep_cold_chunks(16), 3);
+        assert_eq!(w.cold_chunks.len(), 3);
+        assert_eq!(w.chunks.len(), 0);
+        assert!(w.is_loaded(far));
+        assert_eq!(w.loaded_count(), 3);
+
+        // Safe `&self` block_state read still sees stone in cold chunk.
+        assert_eq!(w.block_state(BlockPos::new(far.x * 16 + 2, 64, 2)), stone);
+
+        // 1) `framed_probe` cache hit serves directly WITHOUT thawing!
+        let cold_gen = w.cold_chunks.get(far).unwrap().cache_generation;
+        w.framed_cache
+            .insert(far, None, cold_gen, bytes::Bytes::from_static(b"cached-cold"));
+        match w.framed_probe(far, None) {
+            FrameProbe::Ready(b) => assert_eq!(&b[..], b"cached-cold"),
+            _ => panic!("expected cache hit on cold chunk without thaw"),
+        }
+        assert!(w.cold_chunks.contains(far), "cache hit must not thaw cold chunk");
+
+        // 2) `refresh_tickets` moving player close thaws `far` proactively.
+        w.refresh_tickets([ChunkPos::new(8, 0)].into_iter(), 4);
+        assert!(!w.cold_chunks.contains(far), "refresh_tickets must thaw chunk inside sd+2");
+        assert!(w.chunks.contains_key(&far));
+
+        // 3) `run_light_init` on adjacent chunk thaws cold 3×3 neighbor `far_neighbor`.
+        assert!(w.cold_chunks.contains(far_neighbor));
+        w.run_light_init(far, true);
+        assert!(
+            !w.cold_chunks.contains(far_neighbor) && w.chunks.contains_key(&far_neighbor),
+            "run_light_init must thaw 3x3 cold neighbors"
+        );
+
+        // 4) Direct cold unload drops `unload_pos` without thawing into `chunks`.
+        assert!(w.cold_chunks.contains(unload_pos));
+        w.cold_chunks.get_mut(unload_pos).unwrap().unviewed_ticks = 205;
+        let unloaded = w.tick(&FxHashSet::default(), &no_ticks());
+        assert!(unloaded.iter().any(|u| u.pos == unload_pos), "cold chunk must unload cleanly");
+        assert!(!w.is_loaded(unload_pos));
+
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_set_blocks_matches_single_set_block_heightmaps_and_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-ft4-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w_single = World::open_at(
+            dir.join("single"),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .unwrap();
+        let mut w_batch = World::open_at(
+            dir.join("batch"),
+            true,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            true,
+        )
+        .unwrap();
+
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let leaves = mc_data::block::Block::from_name("minecraft:oak_leaves").unwrap().default_state();
+        let chest = mc_data::block::Block::from_name("minecraft:chest").unwrap().default_state();
+        let glass = mc_data::block::Block::from_name("minecraft:glass").unwrap().default_state();
+
+        for cp in [ChunkPos::new(0, 0), ChunkPos::new(1, 0)] {
+            w_single.insert_offline_chunk(Chunk::new(cp, mc_world::chunk::HeightRange::OVERWORLD));
+            w_batch.insert_offline_chunk(Chunk::new(cp, mc_world::chunk::HeightRange::OVERWORLD));
+        }
+
+        let mut ops = Vec::new();
+        for x in 0..20 {
+            for z in 0..4 {
+                for y in 60..70 {
+                    ops.push((BlockPos::new(x, y, z), stone));
+                }
+                ops.push((BlockPos::new(x, 75, z), leaves));
+            }
+        }
+        ops.push((BlockPos::new(2, 75, 1), BlockState::AIR));
+        ops.push((BlockPos::new(2, 69, 1), BlockState::AIR));
+        ops.push((BlockPos::new(2, 68, 1), BlockState::AIR));
+        ops.push((BlockPos::new(5, 70, 2), chest));
+        ops.push((BlockPos::new(17, 72, 1), glass));
+        ops.push((BlockPos::new(17, 72, 1), glass));
+
+        let mut single_changed = Vec::new();
+        for &(p, s) in &ops {
+            if w_single.set_block(p, s) {
+                single_changed.push(p);
+            }
+        }
+        let batch_changed = w_batch.set_blocks(ops.iter().copied());
+        assert_eq!(batch_changed, single_changed, "changed position order must match");
+
+        for cp in [ChunkPos::new(0, 0), ChunkPos::new(1, 0)] {
+            let cs = &w_single.chunk(cp).unwrap().chunk;
+            let cb = &w_batch.chunk(cp).unwrap().chunk;
+            for (k, (hs, hb)) in cs.heightmaps.iter().zip(cb.heightmaps.iter()).enumerate() {
+                assert_eq!(hs.raw(), hb.raw(), "heightmap {k} diverged in {cp:?}");
+            }
+            assert_eq!(cs.random_tick_section_mask, cb.random_tick_section_mask);
+            assert_eq!(cs.block_entities.len(), cb.block_entities.len());
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 58..78 {
+                        let p = BlockPos::new(cp.x * 16 + x, y, cp.z * 16 + z);
+                        assert_eq!(w_single.block_state(p), w_batch.block_state(p), "state mismatch at {p:?}");
+                    }
+                }
+            }
+        }
+
+        drop(w_single);
+        drop(w_batch);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

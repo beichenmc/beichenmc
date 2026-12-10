@@ -823,6 +823,31 @@ pub trait FeatureLevel {
         None
     }
 
+    /// Upper bound on `OCEAN_FLOOR_WG` across `[x_min..=x_max, z_min..=z_max]` when all
+    /// overlapping chunks are resident in the region (`EG3`). `None` falls back to probes.
+    fn max_ocean_floor_wg_in_box(
+        &self,
+        _x_min: i32,
+        _x_max: i32,
+        _z_min: i32,
+        _z_max: i32,
+    ) -> Option<i32> {
+        None
+    }
+
+    /// Returns `true` when `SnowAndFreezeFeature` can be proven a complete no-op for the
+    /// 16×16 chunk starting at `origin` (`FG6`): every biome in the 3×3 neighborhood is
+    /// non-frozen and remains strictly warm enough to rain even at the highest `MotionBlocking`
+    /// column in the center chunk.
+    fn can_skip_freeze_top_layer(
+        &mut self,
+        _origin: BlockPos,
+        _climates: &[crate::biome_source::BiomeClimate],
+        _sea_level: i32,
+    ) -> bool {
+        false
+    }
+
     /// `LevelReader.getBlockState` (`WorldGenRegion`): chunks
     /// outside the region are not readable.
     fn get_block_state(&self, pos: BlockPos) -> BlockState;

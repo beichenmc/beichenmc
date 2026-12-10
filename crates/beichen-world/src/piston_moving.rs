@@ -148,24 +148,17 @@ impl MovingPiston {
 
 /// `Blocks.PISTON_HEAD` with `facing` from `direction`, `short`, and the type of `base`
 /// (`PistonMovingBlockEntity` default type; the sticky type is kept from the moved base).
+#[inline]
 fn head_for(base: BlockState, short: bool) -> BlockState {
     let facing = crate::blocks::piston::facing(base);
-    let sticky = base.block().name() == "minecraft:sticky_piston";
-    let st = set(named_head(), "facing", dir::name(facing));
-    let st = set(st, "short", if short { "true" } else { "false" });
-    set(st, "type", if sticky { "sticky" } else { "normal" })
+    let sticky = crate::blocks::piston::is_sticky_base(base);
+    crate::blocks::piston::head_state_with_short(facing, sticky, short)
 }
 
 /// Head with the entity's `direction` (`PistonMovingBlockEntity`), default type.
+#[inline]
 fn head_for_direction(direction: u8, short: bool) -> BlockState {
-    let st = set(named_head(), "facing", dir::name(direction));
-    set(st, "short", if short { "true" } else { "false" })
-}
-
-fn named_head() -> BlockState {
-    mc_data::block::Block::from_name("minecraft:piston_head")
-        .expect("piston_head is registered")
-        .default_state()
+    crate::blocks::piston::head_state_with_short(direction, false, short)
 }
 
 /// `PistonMovingBlockEntity.finalTick` (`PistonMovingBlockEntity`): finish the move now when the cell still holds a moving piston.
@@ -246,27 +239,38 @@ fn chunk_of(pos: BlockPos) -> ChunkPos {
 impl World {
     /// `MovingPistonBlock.getBlockEntity` (`MovingPistonBlock`): the live
     /// `PistonMovingBlockEntity` entry at `pos`, `None` when the cell holds none.
+    #[inline]
     pub fn moving_piston(&self, pos: BlockPos) -> Option<&MovingPiston> {
-        self.moving_pistons.iter().find(|(p, _)| *p == pos).map(|(_, m)| m)
+        let &idx = self.moving_piston_index.get(&pos)?;
+        self.moving_pistons.get(idx).map(|(_, m)| m)
     }
 
+    #[inline]
     pub fn moving_piston_mut(&mut self, pos: BlockPos) -> Option<&mut MovingPiston> {
-        self.moving_pistons.iter_mut().find(|(p, _)| *p == pos).map(|(_, m)| m)
+        let &idx = self.moving_piston_index.get(&pos)?;
+        self.moving_pistons.get_mut(idx).map(|(_, m)| m)
     }
 
     /// Replace the entry at `pos`, or add one (`Level.setBlockEntity` for a moving piston).
     pub fn set_moving_piston(&mut self, pos: BlockPos, m: MovingPiston) {
-        match self.moving_pistons.iter_mut().find(|(p, _)| *p == pos) {
-            Some((_, slot)) => *slot = m,
-            None => self.moving_pistons.push((pos, m)),
+        if let Some(&idx) = self.moving_piston_index.get(&pos) {
+            self.moving_pistons[idx].1 = m;
+        } else {
+            let idx = self.moving_pistons.len();
+            self.moving_pistons.push((pos, m));
+            self.moving_piston_index.insert(pos, idx);
         }
     }
 
     /// Drop the entry at `pos` and its stored piston block entity (`removeBlockEntity`).
     /// Only a `minecraft:piston` entry is removed from the chunk, so other block entities survive.
     pub fn remove_moving_piston(&mut self, pos: BlockPos) -> Option<MovingPiston> {
-        let idx = self.moving_pistons.iter().position(|(p, _)| *p == pos)?;
+        let idx = self.moving_piston_index.remove(&pos)?;
         let (_, m) = self.moving_pistons.remove(idx);
+        // Preserve insertion order while keeping `moving_piston_index` exact.
+        for (i, (p, _)) in self.moving_pistons.iter().enumerate().skip(idx) {
+            self.moving_piston_index.insert(*p, i);
+        }
         if let Some(lc) = self.chunks.get_mut(&chunk_of(pos)) {
             let is_piston = lc.chunk.block_entity(pos).and_then(|t| t.get_str("id")) == Some(ID);
             if is_piston {
@@ -292,8 +296,10 @@ impl World {
             })
             .unwrap_or_default();
         for (pos, m) in found {
-            if self.moving_pistons.iter().all(|(p, _)| *p != pos) {
+            if !self.moving_piston_index.contains_key(&pos) {
+                let idx = self.moving_pistons.len();
                 self.moving_pistons.push((pos, m));
+                self.moving_piston_index.insert(pos, idx);
             }
         }
     }
@@ -303,7 +309,7 @@ impl World {
     /// (`PistonMovingBlockEntity.saveAdditional`, `PistonMovingBlockEntity`);
     /// the autosave persists it per entry through the queued `BePersist` sweep.
     pub fn persist_moving_piston(&mut self, pos: BlockPos) {
-        if let Some((_, m)) = self.moving_pistons.iter().find(|(p, _)| *p == pos).cloned() {
+        if let Some(m) = self.moving_piston(pos).cloned() {
             self.set_block_entity(pos, m.to_nbt(pos));
         }
     }
@@ -312,9 +318,16 @@ impl World {
     pub fn unload_moving_pistons_in_chunk(&mut self, chunk: ChunkPos) {
         let inside: Vec<(BlockPos, MovingPiston)> =
             self.moving_pistons.iter().filter(|(p, _)| chunk_of(*p) == chunk).cloned().collect();
+        if inside.is_empty() {
+            return;
+        }
         for (pos, m) in inside {
             self.set_block_entity(pos, m.to_nbt(pos));
         }
         self.moving_pistons.retain(|(p, _)| chunk_of(*p) != chunk);
+        self.moving_piston_index.clear();
+        for (i, (p, _)) in self.moving_pistons.iter().enumerate() {
+            self.moving_piston_index.insert(*p, i);
+        }
     }
 }

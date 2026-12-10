@@ -444,7 +444,7 @@ fn trapped_on_enable_leaves_no_handlers_or_tasks() {
 
     // Misattribution: a later plugin takes the freed index (1) and must
     // not inherit the trapped plugin's timer (its id space is its own).
-    host.load_file(plugin_wasm("handlers")).unwrap();
+    host.load_file(plugin_wasm("mutator")).unwrap();
     for _ in 0..3 {
         host.run_due_tasks();
     }

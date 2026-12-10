@@ -6,11 +6,13 @@
 //! of living on the block instance. The experimental evaluator (`REDSTONE_EXPERIMENTS`)
 //! is not ported.
 
+use std::sync::LazyLock;
+
 use super::connect::offset;
-use super::misc;
-use super::{dir, prop, set, sturdy};
+use super::redstone::{self, rkind};
+use super::{dir, set, sturdy};
 use crate::access::{LevelAccess, ShapeContext};
-use mc_data::block::{Block, BlockState};
+use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
 
 /// `Blocks.REDSTONE_WIRE` registry name.
@@ -47,35 +49,115 @@ pub(super) type Sides = [Side; 6];
 /// `Direction.Plane.HORIZONTAL` order.
 pub(super) const HORIZONTAL: [u8; 4] = [dir::NORTH, dir::EAST, dir::SOUTH, dir::WEST];
 
-/// `state.is(REDSTONE_WIRE)`.
-pub fn is_wire(state: BlockState) -> bool {
-    state.block().name() == NAME
-}
-
-/// `POWER` property (0..=15).
-pub(super) fn power(state: BlockState) -> i32 {
-    prop(state, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
-}
-
-fn facing(state: BlockState) -> Option<u8> {
-    prop(state, "facing").and_then(dir::from_name)
-}
-
-/// The four horizontal `NONE`/`SIDE`/`UP` properties.
-pub(super) fn sides_of(state: BlockState) -> Sides {
-    let mut sides = [Side::Off; 6];
-    for d in HORIZONTAL {
-        sides[d as usize] = match prop(state, dir::name(d)) {
-            Some("side") => Side::Side,
-            Some("up") => Side::Up,
-            _ => Side::Off,
-        };
+/// Precomputed `[shape_idx (0..81)][power (0..16)]` -> `BlockState` LUT for
+/// `minecraft:redstone_wire` (2.5 KiB total). Replaces 4× `with_property`
+/// string lookups in `with_sides` and `wire_with_power` with 1 array load.
+static WIRE_STATE_LUT: LazyLock<Box<[[BlockState; 16]; 81]>> = LazyLock::new(|| {
+    let mut lut = Box::new([[BlockState::AIR; 16]; 81]);
+    let Some(block) = redstone::wire_block() else {
+        return lut;
+    };
+    let default = block.default_state();
+    for id in 0..BlockState::count() {
+        let st = BlockState(id as u16);
+        if st.block() != block {
+            continue;
+        }
+        let m = redstone::meta(st);
+        let p = (m.own() as usize).min(15);
+        let idx = shape_index_from_packed(m.aux);
+        lut[idx][p] = st;
     }
+    // Sanity fallback if any slot remained AIR.
+    for row in lut.iter_mut() {
+        for cell in row.iter_mut() {
+            if *cell == BlockState::AIR {
+                *cell = default;
+            }
+        }
+    }
+    lut
+});
+
+#[inline(always)]
+fn side_from_bits(bits: u8) -> Side {
+    match bits & 3 {
+        1 => Side::Side,
+        2 => Side::Up,
+        _ => Side::Off,
+    }
+}
+
+#[inline(always)]
+fn side_to_idx(s: Side) -> usize {
+    match s {
+        Side::Off => 0,
+        Side::Side => 1,
+        Side::Up => 2,
+    }
+}
+
+#[inline(always)]
+fn shape_index_from_packed(packed: u8) -> usize {
+    let n = (packed & 3) as usize;
+    let e = ((packed >> 2) & 3) as usize;
+    let s = ((packed >> 4) & 3) as usize;
+    let w = ((packed >> 6) & 3) as usize;
+    ((n * 3 + e) * 3 + s) * 3 + w
+}
+
+/// `state.is(REDSTONE_WIRE)`.
+#[inline(always)]
+pub fn is_wire(state: BlockState) -> bool {
+    redstone::wire_block() == Some(state.block())
+}
+
+/// `POWER` property (0..=15) via O(1) `RedstoneMeta` LUT.
+#[inline(always)]
+pub(super) fn power(state: BlockState) -> i32 {
+    redstone::meta(state).own()
+}
+
+/// Fast `set(state, "power", target)` via 2.5 KiB `WIRE_STATE_LUT`.
+#[inline(always)]
+pub(super) fn wire_with_power_fast(state: BlockState, target: usize) -> BlockState {
+    let m = redstone::meta(state);
+    if m.is_wire() {
+        WIRE_STATE_LUT[shape_index_from_packed(m.aux)][target & 15]
+    } else {
+        set(state, "power", &target.to_string())
+    }
+}
+
+/// The four horizontal `NONE`/`SIDE`/`UP` properties via O(1) `RedstoneMeta` LUT.
+#[inline(always)]
+pub(super) fn sides_of(state: BlockState) -> Sides {
+    let m = redstone::meta(state);
+    if !m.is_wire() {
+        return [Side::Off; 6];
+    }
+    let packed = m.aux;
+    let mut sides = [Side::Off; 6];
+    sides[dir::NORTH as usize] = side_from_bits(packed);
+    sides[dir::EAST as usize] = side_from_bits(packed >> 2);
+    sides[dir::SOUTH as usize] = side_from_bits(packed >> 4);
+    sides[dir::WEST as usize] = side_from_bits(packed >> 6);
     sides
 }
 
 /// Rewrites the four horizontal properties; `power` and the rest are kept.
+#[inline]
 fn with_sides(state: BlockState, sides: &Sides) -> BlockState {
+    let m = redstone::meta(state);
+    if m.is_wire() {
+        let idx = ((side_to_idx(sides[dir::NORTH as usize]) * 3
+            + side_to_idx(sides[dir::EAST as usize]))
+            * 3
+            + side_to_idx(sides[dir::SOUTH as usize]))
+            * 3
+            + side_to_idx(sides[dir::WEST as usize]);
+        return WIRE_STATE_LUT[idx][(m.own() as usize) & 15];
+    }
     HORIZONTAL
         .iter()
         .fold(state, |s, &d| set(s, dir::name(d), sides[d as usize].value()))
@@ -83,24 +165,28 @@ fn with_sides(state: BlockState, sides: &Sides) -> BlockState {
 
 /// `RedstoneWireBlock.isDot` (`RedstoneWireBlock`): no
 /// horizontal side connected.
+#[inline]
 fn is_dot(sides: &Sides) -> bool {
     HORIZONTAL.iter().all(|&d| !sides[d as usize].connected())
 }
 
 /// `RedstoneWireBlock.isCross` (`RedstoneWireBlock`):
 /// all four horizontal sides connected.
+#[inline]
 fn is_cross(sides: &Sides) -> bool {
     HORIZONTAL.iter().all(|&d| sides[d as usize].connected())
 }
 
+#[inline(always)]
 fn is_trapdoor(state: BlockState) -> bool {
-    state.block().name().ends_with("trapdoor")
+    redstone::meta(state).is_trapdoor()
 }
 
 /// `RedstoneWireBlock.canSurviveOn` (`RedstoneWireBlock`):
 /// a sturdy top face, or a hopper.
+#[inline]
 fn can_survive_on(world: &impl ShapeContext, pos: BlockPos) -> bool {
-    sturdy(world, pos, dir::UP) || world.get_block(pos).block().name() == "minecraft:hopper"
+    sturdy(world, pos, dir::UP) || redstone::meta(world.get_block(pos)).is_hopper()
 }
 
 /// `RedstoneWireBlock.canSurvive` (RedstoneWireBlock).
@@ -115,44 +201,23 @@ pub fn can_survive(world: &impl ShapeContext, pos: BlockPos) -> bool {
 /// `RepeaterBlock.shouldRedstoneWireConnectTo` (`RepeaterBlock`): the repeater's own axis; a null direction never matches.
 /// `ObserverBlock.shouldRedstoneWireConnectTo` (`ObserverBlock`): only the observer's FACING side.
 /// `BlockBehaviour.shouldRedstoneWireConnectTo` (`BlockBehaviour`): `isSignalSource() && direction != null`.
+#[inline]
 fn should_connect_to(state: BlockState, probe: Option<u8>) -> bool {
-    match state.block().name() {
-        NAME => true,
-        "minecraft:repeater" => {
-            probe.is_some_and(|d| facing(state) == Some(d) || facing(state) == Some(dir::opposite(d)))
+    let m = redstone::meta(state);
+    match m.kind {
+        rkind::REDSTONE_WIRE => true,
+        rkind::REPEATER => {
+            probe.is_some_and(|d| m.dir() == Some(d) || m.dir() == Some(dir::opposite(d)))
         }
-        "minecraft:observer" => probe.is_some() && facing(state) == probe,
-        _ => probe.is_some() && is_signal_source(state),
+        rkind::OBSERVER => probe.is_some() && m.dir() == probe,
+        _ => probe.is_some() && m.is_signal_source(),
     }
 }
 
-/// `Block.isSignalSource` overrides (26.3), name-keyed. Pressure plates use the tag. Every lightning rod variant
-/// (`LightningRodBlock`, the weathering and waxed forms included) is a signal source.
+/// `Block.isSignalSource` overrides (26.3), via O(1) `RedstoneMeta` LUT.
+#[inline(always)]
 pub fn is_signal_source(state: BlockState) -> bool {
-    let block = state.block();
-    let name = block.name();
-    misc::is_pressure_plate(block)
-        || name.ends_with("_button")
-        || name.ends_with("lightning_rod")
-        || matches!(
-            name,
-            "minecraft:trapped_chest"
-                | "minecraft:detector_rail"
-                | "minecraft:daylight_detector"
-                | "minecraft:sculk_sensor"
-                | "minecraft:calibrated_sculk_sensor"
-                | "minecraft:target"
-                | "minecraft:lectern"
-                | "minecraft:redstone_torch"
-                | "minecraft:redstone_wall_torch"
-                | "minecraft:jukebox"
-                | "minecraft:tripwire_hook"
-                | "minecraft:redstone_block"
-                | "minecraft:lever"
-                | "minecraft:observer"
-                | "minecraft:repeater"
-                | "minecraft:comparator"
-        )
+    redstone::meta(state).is_signal_source()
 }
 
 /// `RedstoneWireBlock.getConnectingSide(level, pos, d, canConnectUp)`
@@ -257,9 +322,9 @@ pub fn use_without_item(server: &mut impl LevelAccess, pos: BlockPos, state: Blo
     if !is_cross(&sides) && !is_dot(&sides) {
         return false;
     }
-    let default = Block::from_name(NAME).expect("minecraft:redstone_wire").default_state();
+    let default = redstone::wire_block().expect("minecraft:redstone_wire").default_state();
     let base = if is_cross(&sides) { default } else { with_sides(default, &[Side::Side; 6]) };
-    let base = set(base, "power", &power(state).to_string());
+    let base = wire_with_power_fast(base, power(state) as usize);
     let new_state = connection_state(&*server, base, pos);
     if new_state == state {
         return false;

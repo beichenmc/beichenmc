@@ -18,6 +18,8 @@
 //! unresolved tag); player-controlled placeholders are escaped by the caller
 //! (`\<`) when they must never open a tag.
 
+use std::borrow::Cow;
+
 use mc_protocol::Identifier;
 use mc_protocol::item::ResolvableProfile;
 use mc_protocol::text::{ClickEvent, HoverEvent, Style, Text, TextColor, TextContent};
@@ -30,7 +32,7 @@ use mc_protocol::text::{ClickEvent, HoverEvent, Style, Text, TextColor, TextCont
 struct Frame {
     style: Style,
     /// Name family of the tag that opened this frame; empty for the root.
-    family: String,
+    family: Cow<'static, str>,
     /// `(colors, index into root.extra)` recorded by `<gradient:…>`.
     gradient: Option<(Vec<u32>, usize)>,
 }
@@ -55,6 +57,9 @@ pub fn parse(input: &str) -> Text {
 fn parse_depth(input: &str, depth: usize) -> Text {
     if depth > MAX_PARSE_DEPTH {
         return Text::literal(input.to_string());
+    }
+    if !input.as_bytes().iter().any(|&b| b == b'<' || b == b'\\') {
+        return Text::literal(input);
     }
     let mut root = Text::literal("");
     let mut stack: Vec<Frame> = vec![Frame::default()];
@@ -104,19 +109,22 @@ fn parse_depth(input: &str, depth: usize) -> Text {
             }
             if let Some(close) = raw.strip_prefix('/') {
                 close_tag(&mut stack, &mut root.extra, close);
-            } else if tag_name(raw) == "reset" {
-                // `<reset>` closes every open tag (Kyori).
-                close_to(&mut stack, &mut root.extra, 1);
             } else {
-                let mut child = stack.last().unwrap().clone();
-                // A gradient belongs to the frame that opened it: a child frame
-                // must not repaint its parent's span when the child closes.
-                child.gradient = None;
-                child.family = tag_family(&tag_name(raw)).to_string();
-                match apply_tag_to(raw, &mut child, root.extra.len(), depth) {
-                    TagAction::Push => stack.push(child),
-                    TagAction::Emit(node) => root.extra.push(node),
-                    TagAction::Noop => {}
+                let name = tag_name(raw);
+                if name.as_ref() == "reset" {
+                    // `<reset>` closes every open tag (Kyori).
+                    close_to(&mut stack, &mut root.extra, 1);
+                } else {
+                    let mut child = stack.last().unwrap().clone();
+                    // A gradient belongs to the frame that opened it: a child frame
+                    // must not repaint its parent's span when the child closes.
+                    child.gradient = None;
+                    child.family = tag_family_cow(name.as_ref());
+                    match apply_tag_to(raw, name.as_ref(), &mut child, root.extra.len(), depth) {
+                        TagAction::Push => stack.push(child),
+                        TagAction::Emit(node) => root.extra.push(node),
+                        TagAction::Noop => {}
+                    }
                 }
             }
             i = j + 1;
@@ -183,6 +191,13 @@ fn parse_bungee_hex(after_x: &str, sigil: char) -> Option<(usize, [u8; 6])> {
 }
 
 fn legacy_codes(input: &str, sigil: char) -> Text {
+    let has_mm = input.as_bytes().iter().any(|&b| b == b'<' || b == b'\\');
+    if !has_mm {
+        if !input.contains(sigil) {
+            return Text::literal(input);
+        }
+        return legacy_codes_direct(input, sigil);
+    }
     let mut out = String::with_capacity(input.len() + 16);
     let sigil_len = sigil.len_utf8();
     let mut i = 0;
@@ -234,6 +249,135 @@ fn legacy_codes(input: &str, sigil: char) -> Text {
     parse(&out)
 }
 
+/// Direct 1-pass legacy code parser avoiding intermediate MiniMessage string construction
+/// and `Frame` stack allocation when input contains no MiniMessage delimiters (`<`/`\`).
+fn legacy_codes_direct(input: &str, sigil: char) -> Text {
+    let mut root = Text::literal("");
+    let mut style = Style::default();
+    let sigil_len = sigil.len_utf8();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+
+    while let Some(c) = input[i..].chars().next() {
+        if c == sigil {
+            let after = &input[i + sigil_len..];
+            // `&#rrggbb` / `§#rrggbb` shorthand hex color.
+            if let Some(hex) = after.strip_prefix('#').and_then(|s| s.get(..6))
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(rgb) = u32::from_str_radix(hex, 16)
+            {
+                if i > lit_start {
+                    let mut node = Text::literal(&input[lit_start..i]);
+                    node.style = style.clone();
+                    root.extra.push(node);
+                }
+                style.color = Some(TextColor::rgb(rgb));
+                i += sigil_len + 1 + 6;
+                lit_start = i;
+                continue;
+            }
+            if let Some(code) = after.chars().next() {
+                let lower = code.to_ascii_lowercase();
+                // `&x&r&r&g&g&b&b` / `§x§r§r§g§g§b§b` Bungee hex color.
+                if lower == 'x'
+                    && let Some((consumed, digits)) = parse_bungee_hex(&after[1..], sigil)
+                    && let Ok(hex) = std::str::from_utf8(&digits)
+                    && let Ok(rgb) = u32::from_str_radix(hex, 16)
+                {
+                    if i > lit_start {
+                        let mut node = Text::literal(&input[lit_start..i]);
+                        node.style = style.clone();
+                        root.extra.push(node);
+                    }
+                    style.color = Some(TextColor::rgb(rgb));
+                    i += sigil_len + 1 + consumed;
+                    lit_start = i;
+                    continue;
+                }
+                if lower == 'r' {
+                    if i > lit_start {
+                        let mut node = Text::literal(&input[lit_start..i]);
+                        node.style = style.clone();
+                        root.extra.push(node);
+                    }
+                    style = Style::default();
+                    i += sigil_len + code.len_utf8();
+                    lit_start = i;
+                    continue;
+                }
+                if let Some(applied) = apply_legacy_style(&mut style, lower, i > lit_start) {
+                    if let Some(prev_style) = applied {
+                        let mut node = Text::literal(&input[lit_start..i]);
+                        node.style = prev_style;
+                        root.extra.push(node);
+                    }
+                    i += sigil_len + code.len_utf8();
+                    lit_start = i;
+                    continue;
+                }
+            }
+        }
+        i += c.len_utf8();
+    }
+    if input.len() > lit_start {
+        if root.extra.is_empty() && style == Style::default() {
+            return Text::literal(&input[lit_start..]);
+        }
+        let mut node = Text::literal(&input[lit_start..]);
+        node.style = style;
+        root.extra.push(node);
+    }
+    root
+}
+
+/// Apply one single-char legacy code (`0-9a-fk-o`) to `style`, returning `Some(Some(prev_style))`
+/// when `need_prev` is true and the code matched, `Some(None)` when it matched without needing
+/// `prev_style`, or `None` for an unknown code.
+#[inline]
+fn apply_legacy_style(style: &mut Style, code: char, need_prev: bool) -> Option<Option<Style>> {
+    let color = match code {
+        '0'..='9' | 'a'..='f' => {
+            let idx = code.to_digit(16).unwrap() as usize;
+            let (name, rgb) = mc_protocol::text::LEGACY_COLORS[idx];
+            Some(TextColor::Named(name, rgb))
+        }
+        _ => None,
+    };
+    if let Some(c) = color {
+        let prev = need_prev.then(|| style.clone());
+        style.color = Some(c);
+        return Some(prev);
+    }
+    match code {
+        'k' => {
+            let prev = need_prev.then(|| style.clone());
+            style.obfuscated = Some(true);
+            Some(prev)
+        }
+        'l' => {
+            let prev = need_prev.then(|| style.clone());
+            style.bold = Some(true);
+            Some(prev)
+        }
+        'm' => {
+            let prev = need_prev.then(|| style.clone());
+            style.strikethrough = Some(true);
+            Some(prev)
+        }
+        'n' => {
+            let prev = need_prev.then(|| style.clone());
+            style.underlined = Some(true);
+            Some(prev)
+        }
+        'o' => {
+            let prev = need_prev.then(|| style.clone());
+            style.italic = Some(true);
+            Some(prev)
+        }
+        _ => None,
+    }
+}
+
 fn legacy_tag(code: char) -> Option<&'static str> {
     Some(match code {
         '0' => "<black>",
@@ -275,17 +419,19 @@ fn utf8_len(b: u8) -> usize {
 
 /// Apply the tag to `child` (already a clone of the open frame).
 /// `sibling_len` = current length of `root.extra` — the gradient span start.
-fn apply_tag_to(raw: &str, child: &mut Frame, sibling_len: usize, depth: usize) -> TagAction {
+fn apply_tag_to(
+    raw: &str,
+    name: &str,
+    child: &mut Frame,
+    sibling_len: usize,
+    depth: usize,
+) -> TagAction {
     // Only the tag NAME is lower-cased (MiniMessage matches names
     // case-insensitively); the arguments keep their exact case, because
     // `<lang:block.minecraft.diamond_ore>` passes the key through to
     // `Component.translatable` verbatim (`TranslatableTag`, Adventure).
-    let (raw_name, rest) = match raw.split_once(':') {
-        Some((n, r)) => (n, Some(r)),
-        None => (raw, None),
-    };
-    let name = raw_name.trim().to_ascii_lowercase();
-    match name.as_str() {
+    let rest = raw.split_once(':').map(|(_, r)| r);
+    match name {
         // 16 named colors.
         n @ ("black" | "dark_blue" | "dark_green" | "dark_aqua" | "dark_red" | "dark_purple"
         | "gold" | "gray" | "dark_gray" | "blue" | "green" | "aqua" | "red"
@@ -448,7 +594,7 @@ fn apply_tag_to(raw: &str, child: &mut Frame, sibling_len: usize, depth: usize) 
         _ => {
             // `<#rrggbb>` shorthand; `<color:red>` / `<c:#rrggbb>` — the Kyori
             // `color` tag (closed by `</color>` / `</c>`, see `tag_family`).
-            if matches!(name.as_str(), "color" | "c" | "colour") {
+            if matches!(name, "color" | "c" | "colour") {
                 if let Some(c) = rest.and_then(TextColor::parse) {
                     child.style.color = Some(c);
                     return TagAction::Push;
@@ -584,19 +730,23 @@ fn close_tag(stack: &mut Vec<Frame>, extra: &mut Vec<Text>, close: &str) {
         close_to(stack, extra, keep);
         return;
     }
-    let family = tag_family(&tag_name(close)).to_string();
-    if let Some(k) = (1..stack.len()).rev().find(|&k| stack[k].family == family) {
+    let name = tag_name(close);
+    let family = tag_family(name.as_ref());
+    if let Some(k) = (1..stack.len()).rev().find(|&k| stack[k].family.as_ref() == family) {
         close_to(stack, extra, k);
     }
 }
 
 /// Lowercased tag name: `<click:run_command:'/x'>` → `click`.
-fn tag_name(raw: &str) -> String {
-    raw.split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+/// Zero-alloc fast path when already lowercase ASCII.
+#[inline]
+fn tag_name(raw: &str) -> Cow<'_, str> {
+    let part = raw.split(':').next().unwrap_or("").trim();
+    if part.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(part.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(part)
+    }
 }
 
 /// Name family used to match a closing tag to its opening tag. Aliases share a
@@ -616,6 +766,29 @@ fn tag_family(name: &str) -> &str {
         | "yellow" | "white" => "color",
         other if other.starts_with('#') => "color",
         other => other,
+    }
+}
+
+/// Static-borrowed tag family for `Frame.family`, avoiding per-tag heap allocation
+/// for all standard MiniMessage tags.
+#[inline]
+fn tag_family_cow(name: &str) -> Cow<'static, str> {
+    match name {
+        "b" | "bold" => Cow::Borrowed("bold"),
+        "i" | "em" | "italic" => Cow::Borrowed("italic"),
+        "u" | "underlined" => Cow::Borrowed("underlined"),
+        "st" | "strikethrough" => Cow::Borrowed("strikethrough"),
+        "obf" | "obfuscated" => Cow::Borrowed("obfuscated"),
+        "shadow" | "!shadow" => Cow::Borrowed("shadow"),
+        "color" | "c" | "colour" => Cow::Borrowed("color"),
+        "black" | "dark_blue" | "dark_green" | "dark_aqua" | "dark_red" | "dark_purple"
+        | "gold" | "gray" | "dark_gray" | "blue" | "green" | "aqua" | "red" | "light_purple"
+        | "yellow" | "white" => Cow::Borrowed("color"),
+        "gradient" => Cow::Borrowed("gradient"),
+        "click" => Cow::Borrowed("click"),
+        "hover" => Cow::Borrowed("hover"),
+        other if other.starts_with('#') => Cow::Borrowed("color"),
+        other => Cow::Owned(other.to_owned()),
     }
 }
 

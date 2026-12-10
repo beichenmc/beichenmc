@@ -317,11 +317,9 @@ impl StructurePlacement {
 }
 
 impl RandomSpreadStructurePlacement {
-    /// `RandomSpreadStructurePlacement.getPotentialStructureChunk`
-    /// (`RandomSpreadStructurePlacement`).
-    pub fn get_potential_structure_chunk(&self, seed: i64, source_x: i32, source_z: i32) -> ChunkPos {
-        let spaced_grid_x = source_x.div_euclid(self.spacing);
-        let spaced_grid_z = source_z.div_euclid(self.spacing);
+    /// Potential structure chunk inside an explicit spacing-grid cell `(spaced_grid_x, spaced_grid_z)`.
+    #[inline]
+    pub fn potential_chunk_in_grid(&self, seed: i64, spaced_grid_x: i32, spaced_grid_z: i32) -> ChunkPos {
         let mut random = WorldgenRandom::new(RandomSource::create(0));
         random.set_large_feature_with_salt(seed, spaced_grid_x, spaced_grid_z, self.base.salt);
         let limit = self.spacing - self.separation;
@@ -331,5 +329,13 @@ impl RandomSpreadStructurePlacement {
             spaced_grid_x * self.spacing + spread_x,
             spaced_grid_z * self.spacing + spread_z,
         )
+    }
+
+    /// `RandomSpreadStructurePlacement.getPotentialStructureChunk`
+    /// (`RandomSpreadStructurePlacement`).
+    pub fn get_potential_structure_chunk(&self, seed: i64, source_x: i32, source_z: i32) -> ChunkPos {
+        let spaced_grid_x = source_x.div_euclid(self.spacing);
+        let spaced_grid_z = source_z.div_euclid(self.spacing);
+        self.potential_chunk_in_grid(seed, spaced_grid_x, spaced_grid_z)
     }
 }

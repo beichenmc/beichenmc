@@ -81,14 +81,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use mc_data::math::ChunkPos;
-use mc_world::light::{LevelLightEngine, LightWorld};
 use mc_world::{Chunk, ChunkStore, ReadScratch, RegionCache};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use std::sync::Arc;
 
-use crate::chunkgen::{ChunkGenerator, GenResp, GenerateSpec, DEFAULT_CACHE_BUDGET_MB};
+use crate::chunkgen::{
+    relight_chunk_window, ChunkGenerator, GenResp, GenerateSpec, DEFAULT_CACHE_BUDGET_MB,
+};
 use mc_worldgen::chunkgen::driver::PHASE_ORDERED_CACHE_MARGIN;
 use mc_worldgen::chunkgen::{DecoBounds, DecoOrder};
 
@@ -381,24 +382,6 @@ impl RectJson {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Light world (mc-world `LightWorld` over the in-memory window).
-// ---------------------------------------------------------------------------
-
-struct ChunkWorld<'a> {
-    chunks: &'a mut FxHashMap<ChunkPos, Chunk>,
-}
-
-impl LightWorld for ChunkWorld<'_> {
-    fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
-        self.chunks.get(&pos)
-    }
-
-    fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
-        self.chunks.get_mut(&pos)
-    }
-}
-
 /// Settle a bounded light window and return the rectangle that can change on
 /// disk. A row wrap can need chunks saved many cells ago, not just chunks
 /// from the previous cell. Loading their final blocks is cheaper than
@@ -412,7 +395,8 @@ fn relight(
     let save = fresh.grow(LIGHT_SAVE_MARGIN);
     let context = save.grow(LIGHT_SAVE_MARGIN);
     resident.retain(|p, _| context.contains(*p));
-    for pos in context.positions() {
+    let order: Vec<ChunkPos> = context.positions().collect();
+    for &pos in &order {
         if let std::collections::hash_map::Entry::Vacant(entry) = resident.entry(pos)
             && requested.contains(&pos)
             && let Some(chunk) = store.load(pos).with_context(|| format!("reload light context {pos:?}"))?
@@ -420,29 +404,8 @@ fn relight(
             entry.insert(chunk);
         }
     }
-
-    // Rebuild each layer: a previous solve may have used different boundary
-    // conditions. Do this before initializing any chunk, because initialization
-    // also creates layers in neighbouring chunks.
-    for chunk in resident.values_mut().filter(|c| c.light_correct) {
-        chunk.light.fill_with(Default::default);
-    }
-    let mut world = ChunkWorld { chunks: resident };
-    let mut light = LevelLightEngine::new(true, true);
     // (z, x) order is deterministic, independent of the map's hash order.
-    for pos in context.positions() {
-        if world.chunks.contains_key(&pos) {
-            light.initialize_chunk(&mut world, pos, false);
-        }
-    }
-    while light.has_light_work() {
-        light.run_updates(&mut world);
-    }
-    // `ThreadedLevelLightEngine.lightChunk`
-    // marks `isLightOn` only after propagation settles.
-    for chunk in world.chunks.values_mut() {
-        chunk.light_correct = true;
-    }
+    relight_chunk_window(resident, &order, true);
     Ok(save)
 }
 
@@ -613,8 +576,6 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
         })
         .collect();
 
-    const NUM_DECO_PHASES: usize =
-        (mc_worldgen::chunkgen::DECO_PHASE_MODULUS * mc_worldgen::chunkgen::DECO_PHASE_MODULUS) as usize;
     let mut seen_carvers: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut seen_deco: FxHashSet<ChunkPos> = FxHashSet::default();
     let cell_carvers: Vec<Vec<ChunkPos>> = cell_fresh
@@ -638,29 +599,21 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
             list
         })
         .collect();
-    let cell_deco_waves: Vec<[Vec<ChunkPos>; NUM_DECO_PHASES]> = cell_fresh
+    let cell_deco_centers: Vec<Vec<ChunkPos>> = cell_fresh
         .iter()
         .map(|fresh| {
-            let mut waves: [Vec<ChunkPos>; NUM_DECO_PHASES] = std::array::from_fn(|_| Vec::new());
+            let mut centers: Vec<ChunkPos> = Vec::new();
             for p in fresh {
                 for dz in -1..=1 {
                     for dx in -1..=1 {
                         let c = ChunkPos::new(p.x + dx, p.z + dz);
                         if seen_deco.insert(c) {
-                            waves[mc_worldgen::chunkgen::deco_phase(c) as usize].push(c);
+                            centers.push(c);
                         }
                     }
                 }
             }
-            // Within each phase, order stride-8 parity buckets first so concurrent 5×5 footprints are disjoint.
-            for wave in &mut waves {
-                wave.sort_unstable_by_key(|c| {
-                    let px = c.x.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
-                    let pz = c.z.div_euclid(mc_worldgen::chunkgen::DECO_PHASE_MODULUS) & 1;
-                    ((px << 1) | pz, c.z, c.x)
-                });
-            }
-            waves
+            centers
         })
         .collect();
 
@@ -679,11 +632,10 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
         if let Some(latch) = next_carvers_latch.take() {
             latch.wait();
         }
-        // 2. Run this cell's 16 non-conflicting `PhaseOrdered` decoration waves in ascending phase order.
-        for wave in &cell_deco_waves[ci] {
-            if !wave.is_empty() {
-                pool.dispatch_decorate(wave).wait();
-            }
+        // 2. Run this cell's `PhaseOrdered` decoration centres through the barrier-free
+        // dependency-counter DAG (zero inter-wave stalls, 100% bit-exact phase ordering).
+        if !cell_deco_centers[ci].is_empty() {
+            pool.dispatch_decorate_dag(&cell_deco_centers[ci]).wait();
         }
         // 3. Deliver every chunk in `fresh` in parallel (terrain + 3×3 decoration are already done).
         for p in fresh {
@@ -768,7 +720,13 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
             }
         } else {
             let next_job = std::sync::atomic::AtomicUsize::new(0);
-            let n_workers = encode_threads.min(to_encode.len());
+            // Avoid 2× CPU oversubscription while `next_carvers` is running on the generator pool.
+            let max_encode = if next_carvers_latch.is_some() {
+                (encode_threads / 2).max(1)
+            } else {
+                encode_threads
+            };
+            let n_workers = max_encode.min(to_encode.len());
             let mut results: Vec<Result<Vec<(usize, Vec<u8>)>>> = Vec::with_capacity(n_workers);
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..n_workers)
@@ -799,14 +757,19 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
                 }
             }
         }
+        let chunk_batch: Vec<(ChunkPos, &[u8])> = save_positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pos)| encoded[i].as_deref().map(|bytes| (*pos, bytes)))
+            .collect();
+        store
+            .save_compressed_batch(&chunk_batch)
+            .with_context(|| format!("save batch ({} chunks)", chunk_batch.len()))?;
         for (i, pos) in save_positions.iter().enumerate() {
-            if let Some(bytes) = encoded[i].as_deref() {
-                store
-                    .save_compressed(*pos, bytes)
-                    .with_context(|| format!("save chunk {pos:?}"))?;
-                if let Some(chunk) = resident.get_mut(pos) {
-                    chunk.set_dirty(false);
-                }
+            if encoded[i].is_some()
+                && let Some(chunk) = resident.get_mut(pos)
+            {
+                chunk.set_dirty(false);
             }
             if let Some(entities) = pending_entities.remove(pos) {
                 let tag = crate::entityio::chunk_entities_nbt(*pos, entities);

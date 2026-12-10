@@ -41,7 +41,7 @@ const PLAYER_AUTOSAVE_PER_TICK: usize = 2;
 use crate::command::Dispatcher;
 use crate::config::{Config, OpsFile};
 use crate::entity::{
-    can_track, encode_add_entity, entity_changes, send_changes, Broadcast, EntitySnap, EntityTracker, TrackedEntity,
+    can_track, encode_add_entity, entity_changes, send_changes_if_viewed, Broadcast, EntitySnap, EntityTracker, TrackedEntity,
 };
 use crate::entity::store::EntData;
 use crate::gameplay::{GameHooks, GameMode, GameSlot, NoopHooks};
@@ -353,6 +353,21 @@ impl Server {
             world,
             datapack_runtime.as_ref().map(|rt| rt.data.clone()),
         )];
+        // Sub-dimensions share the overworld seed (the 26.1 layout has no
+        // `level.dat` there; vanilla's `WorldGenSettings` is per-world).
+        // Unify before `Level::new` for sub-dimensions so `WorldgenContext` is
+        // built once per dimension instead of double-built at boot (EM8).
+        let (seed, seed_hash, hardcore) = {
+            let ld = &mut levels[0].world.level_dat;
+            if config.hardcore {
+                ld.hardcore = true;
+            }
+            (ld.seed, ld.seed_hash, ld.hardcore)
+        };
+        if hardcore {
+            config.hardcore = true;
+            config.difficulty = "hard".to_string();
+        }
         for name in &profile.world.dimensions {
             // Parse through `Identifier` — the validated charset (lowercase,
             // digits, `.`/`_`/`-` and `/`) is what keeps `..` out of the
@@ -409,7 +424,10 @@ impl Server {
             } else {
                 None
             };
-            let sub = World::open_at(dir, false, generate, io_threads, spec.height_range(), spec.has_skylight)?;
+            let mut sub = World::open_at(dir, false, generate, io_threads, spec.height_range(), spec.has_skylight)?;
+            sub.level_dat.seed = seed;
+            sub.level_dat.seed_hash = seed_hash;
+            sub.level_dat.hardcore = hardcore;
             let id = crate::level::LevelId(levels.len() as u8);
             levels.push(crate::level::Level::new(
                 id,
@@ -420,34 +438,16 @@ impl Server {
             ));
         }
 
-        // Sub-dimensions share the overworld seed (the 26.1 layout has no
-        // `level.dat` there; vanilla's `WorldGenSettings` is per-world).
-        let (seed, seed_hash, hardcore) = {
-            let ld = &mut levels[0].world.level_dat;
-            if config.hardcore {
-                ld.hardcore = true;
-            }
-            (ld.seed, ld.seed_hash, ld.hardcore)
-        };
-        if hardcore {
-            config.hardcore = true;
-            config.difficulty = "hard".to_string();
-        }
-        for sub in &mut levels[1..] {
-            sub.world.level_dat.seed = seed;
-            sub.world.level_dat.seed_hash = seed_hash;
-            sub.world.level_dat.hardcore = hardcore;
-        }
-        // The live-growth contexts (`gameplay::live_features`) run features
-        // with `Level.getSeed()`; the sub-levels only got the unified seed
-        // above, so every level's context is rebuilt from it.
+        // Only rebuild `WorldgenContext` if a level's seed actually changed (EM8).
         for level in &mut levels {
             let level_seed = level.world.level_dat.seed;
-            level.worldgen = mc_worldgen::feature::WorldgenContext::for_preset(
-                &level.worldgen_data,
-                preset_for(&level.dimension),
-                level_seed,
-            );
+            if level.worldgen.seed != level_seed {
+                level.worldgen = mc_worldgen::feature::WorldgenContext::for_preset(
+                    &level.worldgen_data,
+                    preset_for(&level.dimension),
+                    level_seed,
+                );
+            }
             // Vanilla's `getUncachedNoiseBiome` uses the existing generator climate sampler
             // (`ServerLevel`), not a new locator on
             // the first cold-chunk query. Prepare our equivalent before natural spawning.
@@ -922,10 +922,43 @@ impl Server {
 
     /// The `Commands` packet for one viewer: the dispatcher tree for its op level and permissions, without the
     /// nodes it hid (`commands.hide-node` / `hide-nodes`, which a guest sets per viewer).
+    /// ET2: caches pre-framed `Bytes` keyed by `Dispatcher::wire_fingerprint_for_player` so
+    /// 25-bot join storms frame the command tree once per distinct visibility profile.
     pub fn send_command_tree(&self, player: &Player) {
+        if player.conn.is_bedrock() {
+            let (nodes, root) = self.commands().wire_nodes_for_player(player);
+            let (nodes, root) = crate::command::viewer_hide::prune(nodes, root, &player.hidden_command_paths);
+            player.conn.send(up::Commands::ID, &up::Commands { entries: nodes, root_index: root });
+            return;
+        }
+        let threshold = player.conn.threshold();
+        let fp = self.commands().wire_fingerprint_for_player(player, threshold);
+        thread_local! {
+            static COMMANDS_FRAME_CACHE: std::cell::RefCell<Vec<(u64, Bytes)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let cached = COMMANDS_FRAME_CACHE.with(|c| {
+            c.borrow().iter().find(|(k, _)| *k == fp).map(|(_, b)| b.clone())
+        });
+        if let Some(frame) = cached {
+            player.conn.send_frame(&frame);
+            return;
+        }
         let (nodes, root) = self.commands().wire_nodes_for_player(player);
         let (nodes, root) = crate::command::viewer_hide::prune(nodes, root, &player.hidden_command_paths);
-        player.conn.send(up::Commands::ID, &up::Commands { entries: nodes, root_index: root });
+        let frame = crate::net::frame_fill(
+            up::Commands::ID,
+            |b| up::Commands { entries: nodes, root_index: root }.encode(b),
+            threshold,
+        );
+        COMMANDS_FRAME_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push((fp, frame.clone()));
+        });
+        player.conn.send_frame(&frame);
     }
 
     /// `give` an item (adds to inventory + syncs).
@@ -1403,11 +1436,13 @@ impl Server {
         // churn (and a self-spawn on the subject's own conn).
         // `PlayerGameModeChangeEvent` (MONITOR) — the UHC host-spectate-return
         // tracker arms on this edge; every other mode ignores it (default).
-        let mut g = self.0.services.game.take();
-        if let Some(g) = g.as_mut() {
-            g.on_gamemode_change(self, id, mode);
+        if self.0.services.listen_mask.has(crate::gameplay::EventKind::GameModeChange) {
+            let mut g = self.0.services.game.take();
+            if let Some(g) = g.as_mut() {
+                g.on_gamemode_change(self, id, mode);
+            }
+            self.0.services.game = g;
         }
-        self.0.services.game = g;
     }
 
     /// `HealthScore` edge for one player (`health::tick_player`, which runs the
@@ -1512,7 +1547,13 @@ impl Server {
     /// The first connected player sets it during login (`>= 0`); before that
     /// there are no play viewers, so `None` (uncompressed) is correct.
     pub(crate) fn play_threshold(&self) -> Option<usize> {
-        self.0.players.players.values().next().map(|p| p.conn.threshold()).unwrap_or(None)
+        self.0
+            .players
+            .players
+            .values()
+            .find(|p| !p.conn.is_bedrock())
+            .map(|p| p.conn.threshold())
+            .unwrap_or(None)
     }
 
     /// Broadcast to an entity's trackers (from `TrackedEntity.seen_by`),
@@ -1549,7 +1590,7 @@ impl Server {
     pub fn set_player_perms(&mut self, uuid: uuid::Uuid, perms: Option<beichen_player::PermSnapshot>) -> bool {
         let Some(&eid) = self.0.players.player_uuid_index.get(&uuid) else { return false };
         let Some(p) = self.0.players.players.get_mut(&eid) else { return false };
-        let perms = perms.map(Arc::new);
+        let perms = perms.map(beichen_player::PermSnapshot::intern);
         let changed = p.perms != perms;
         p.perms = perms;
         if changed {
@@ -1733,13 +1774,20 @@ impl Server {
         let spawn = self.spawn_block();
         let center = ChunkPos::new(spawn.x >> 4, spawn.z >> 4);
         let view = self.0.core.config.view_distance.min(32).max(Self::PREPARE_CHUNK_RADIUS);
-        let mut hold = Vec::with_capacity(((2 * view + 1) * (2 * view + 1)) as usize);
+        let cap = ((2 * view + 1) * (2 * view + 1)) as usize;
+        // ET2: request chunks center-out (`dx*dx + dz*dz`) so the inner spawn
+        // prepare radius finishes loading & lighting before outer rings.
+        let mut ring: Vec<(i32, ChunkPos)> = Vec::with_capacity(cap);
         for dx in -view..=view {
             for dz in -view..=view {
-                let pos = ChunkPos::new(center.x + dx, center.z + dz);
-                hold.push(pos);
-                self.overworld_mut().world.request_load(pos);
+                ring.push((dx * dx + dz * dz, ChunkPos::new(center.x + dx, center.z + dz)));
             }
+        }
+        ring.sort_unstable_by_key(|&(d2, _)| d2);
+        let mut hold = Vec::with_capacity(cap);
+        for (_, pos) in ring {
+            hold.push(pos);
+            self.overworld_mut().world.request_load(pos);
         }
         self.overworld_mut().world.set_spawn_hold(hold);
     }
@@ -2547,8 +2595,13 @@ impl Server {
         // Spawn: level.dat or config, on the top solid block
         // (`PlayerList.placeNewPlayer` → `respawn` position).
         let spawn = self.spawn_block();
-        // Spawn view was queued by `SpawnPrepare`; belt-and-braces reload.
-        self.queue_spawn_area();
+        // Spawn view was queued by `SpawnPrepare`; only re-queue if not yet resident.
+        if !self.spawn_area_ready() {
+            self.queue_spawn_area();
+        }
+        // Auto-scale framed chunk LRU cache for active player count (`DW1`).
+        let target_cache_cap = (self.0.players.players.len() + 1).saturating_mul(64).max(2048);
+        self.overworld_mut().world.ensure_framed_cache_cap(target_cache_cap);
         // `PrepareSpawnTask` resolves the join position from the spawn area it
         // WAITED for (`Preparing.tick` → `Ready`, `PrepareSpawnTask`;
         // `Ready.spawn` then `player.snapTo(this.spawnPosition, …)`), and
@@ -2932,7 +2985,34 @@ impl Server {
         //    the synchronized `RecipePropertySet`s + the stonecutter entries
         //    (`RecipeManager.getSynchronizedItemProperties` /
         //    `getSynchronizedStonecutterRecipes`).
-        player.conn.send(up::UpdateRecipes::ID, &beichen_menu::recipebook::update_recipes_packet());
+        //    ET2: static across the server lifetime — cache the pre-framed
+        //    packet per compression threshold so join storms send 0-copy `Bytes`.
+        if player.conn.is_bedrock() {
+            player.conn.send(up::UpdateRecipes::ID, &beichen_menu::recipebook::update_recipes_packet());
+        } else {
+            let threshold = player.conn.threshold();
+            thread_local! {
+                static RECIPES_FRAME_CACHE: std::cell::RefCell<Option<(Option<usize>, Bytes)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let frame = RECIPES_FRAME_CACHE.with(|c| {
+                let mut slot = c.borrow_mut();
+                if let Some((cached_th, ref bytes)) = *slot
+                    && cached_th == threshold
+                {
+                    return bytes.clone();
+                }
+                let pkt = beichen_menu::recipebook::update_recipes_packet();
+                let encoded = crate::net::frame_fill(
+                    up::UpdateRecipes::ID,
+                    |b| pkt.encode(b),
+                    threshold,
+                );
+                *slot = Some((threshold, encoded.clone()));
+                encoded
+            });
+            player.conn.send_frame(&frame);
+        }
 
         // 6) `EntityEvent` op level + filtered command tree.
         //    Vanilla `PlayerList.sendPlayerPermissionLevel` (`PlayerList`,
@@ -3556,6 +3636,8 @@ impl Server {
             self.0.services.game = slot;
         }
         let Some(player) = self.0.players.players.remove(&eid) else { return };
+        self.0.players.inventory_baseline.remove(&eid);
+        self.0.players.ender_baseline.remove(&eid);
         self.level_mut(player.level).player_order.shift_remove(&eid);
         self.mob_ai_players_changed();
         self.0.players.player_uuid_index.remove(&player.identity.uuid);
@@ -3660,7 +3742,7 @@ impl Server {
         crate::tick::publish_counts(
             self.0.players.players.len(),
             self.0.worlds.levels.iter().map(|l| l.entities.len()).sum(),
-            self.0.worlds.levels.iter().map(|l| l.world.chunks.len()).sum(),
+            self.0.worlds.levels.iter().map(|l| l.world.loaded_count()).sum(),
             self.0.worlds.levels
                 .iter()
                 .map(|l| l.world.io_backlog_len() + l.world.entity_loads_pending())
@@ -4058,9 +4140,11 @@ impl Server {
             let mut promote_budget = if fast_level {
                 beichen_world::state::IoBudget::unlimited(cap)
             } else {
+                // ET2: while a join waits on the spawn area, lift the fixed 16-chunk
+                // count ceiling to `install_cap` while keeping the `4.0 ms` wall bound.
                 beichen_world::state::IoBudget::new(
                     promote_share,
-                    Self::CHUNK_INSTALLS_PER_TICK,
+                    if joining { cap } else { Self::CHUNK_INSTALLS_PER_TICK },
                     Self::CHUNK_PROMOTE_COST,
                 )
             };
@@ -4130,7 +4214,9 @@ impl Server {
                 let promoted = self
                     .worlds.levels[i]
                     .world
-                    .take_post_process_ready_up_to(fits.min(if fast_level { cap } else { Self::CHUNK_INSTALLS_PER_TICK }));
+                    .take_post_process_ready_up_to(
+                        fits.min(if fast_level || joining { cap } else { Self::CHUNK_INSTALLS_PER_TICK }),
+                    );
                 if !promoted.is_empty() {
                     let mut ctx = self.level_ctx(level_id);
                     for pos in promoted {
@@ -4179,12 +4265,10 @@ impl Server {
                     // for dead conns.
                     self.overworld_mut().world.clear_spawn_hold();
                 }
-            } else {
-                // Re-arm: `request_load` is idempotent (resident/loading
-                // positions are skipped), so a chunk evicted or never
-                // delivered while the join waits is re-queued instead of
-                // letting `SpawnPrepare` wait forever. The hold above makes
-                // this a no-op in practice — cheap insurance.
+            } else if !self.overworld().world.has_spawn_hold() || self.0.core.tick_count % 20 == 0 {
+                // Re-arm only when the spawn hold is absent or as periodic 1 Hz
+                // insurance — avoids re-scanning and rebuilding `spawn_hold` every
+                // tick during a join storm (ET2).
                 self.queue_spawn_area();
             }
         }
@@ -4462,10 +4546,17 @@ impl Server {
         // by level to reuse the spatial index, retaining connection order
         // within each level. Read levels after updates, which can move players.
         let mut pushers = std::mem::take(&mut self.0.players.player_push_scratch);
-        pushers.extend(self.0.players.players.iter().map(|(&id, p)| (p.level, p.conn_id, id)));
-        pushers.sort_unstable();
+        pushers.clear();
+        for (&id, p) in &self.0.players.players {
+            // A player shoves mobs here, not other players: skip levels with no entities.
+            if !self.0.worlds.levels[p.level.0 as usize].entities.is_empty() {
+                pushers.push((p.level, p.conn_id, id));
+            }
+        }
+        if pushers.len() > 1 {
+            pushers.sort_unstable();
+        }
         for (level, _, id) in pushers.drain(..) {
-            // A player shoves mobs here, not other players.
             crate::gameplay::mobs::pushing::push_entities(self, level, id, false);
         }
         self.0.players.player_push_scratch = pushers;
@@ -4584,13 +4675,15 @@ impl Server {
                 self.note_autosave_sweep(i);
                 continue;
             }
-            let mut viewed = FxHashSet::default();
-            for p in self.0.players.players.values() {
-                if p.level == lid {
-                    p.view.for_each(|cp| {
-                        viewed.insert(cp);
-                    });
-                }
+            // ET5: cache each level's `viewed` chunk set keyed by player `(center, vd)`
+            // fingerprint so steady-state housekeeping doesn't re-insert `P * ~225`
+            // chunk positions when no player crossed a chunk or changed view distance.
+            thread_local! {
+                static VIEWED_CACHE: std::cell::RefCell<
+                    FxHashMap<crate::level::LevelId, (Vec<(i32, i32, i32)>, FxHashSet<ChunkPos>)>,
+                > = std::cell::RefCell::new(FxHashMap::default());
+                static VIEWED_FP_SCRATCH: std::cell::RefCell<Vec<(i32, i32, i32)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
             }
             // `PersistentEntitySectionManager.tick`: store + unload the
             // entities of every evicted chunk, then `autoSave()` on the
@@ -4598,17 +4691,46 @@ impl Server {
             // still in flight) keeps the chunk's entities for the next pass
             // — vanilla leaves the chunk in `chunksToUnload`.
             probe!("world-tick", {
-                let unloaded = {
-                    let l = &mut self.0.worlds.levels[i];
-                    if fast_level {
-                        // Match `chunk_io_tick`'s 256/tick install cap and shorten halo
-                        // retention to 40 ticks (2 s) so empty-server pregen chunks unload
-                        // continuously at full throughput without OOMing small containers.
-                        l.world.tick_with_unload_limits(&viewed, &l.world_ticks, 256, 256, unload_grace)
-                    } else {
-                        l.world.tick(&viewed, &l.world_ticks)
-                    }
-                };
+                let unloaded = VIEWED_FP_SCRATCH.with(|fp_cell| {
+                    VIEWED_CACHE.with(|cache_cell| {
+                        let mut fp = fp_cell.borrow_mut();
+                        fp.clear();
+                        for p in self.0.players.players.values() {
+                            if p.level == lid {
+                                fp.push((p.view.center.x, p.view.center.z, p.view.view_distance));
+                            }
+                        }
+                        if fp.len() > 1 {
+                            fp.sort_unstable();
+                        }
+                        let mut cache = cache_cell.borrow_mut();
+                        let entry = cache
+                            .entry(lid)
+                            .or_insert_with(|| (Vec::new(), FxHashSet::default()));
+                        if entry.0 != *fp {
+                            entry.0.clear();
+                            entry.0.extend_from_slice(&fp);
+                            entry.1.clear();
+                            for p in self.0.players.players.values() {
+                                if p.level == lid {
+                                    p.view.for_each(|cp| {
+                                        entry.1.insert(cp);
+                                    });
+                                }
+                            }
+                        }
+                        let viewed = &entry.1;
+                        let l = &mut self.0.worlds.levels[i];
+                        if fast_level {
+                            // Match `chunk_io_tick`'s 256/tick install cap and shorten halo
+                            // retention to 40 ticks (2 s) so empty-server pregen chunks unload
+                            // continuously at full throughput without OOMing small containers.
+                            l.world.tick_with_unload_limits(viewed, &l.world_ticks, 256, 256, unload_grace)
+                        } else {
+                            l.world.tick(viewed, &l.world_ticks)
+                        }
+                    })
+                });
                 total_unloaded_chunks += unloaded.len();
                 // `SectionStorage` leaves with the chunk (`processChunkUnload`): a dirty POI chunk is written, then its
                 // sections are forgotten. A later query reads them back from the region.
@@ -4662,7 +4784,23 @@ impl Server {
         let gc_due = chunk_gc_period > 0
             && self.0.core.tick_count > 0
             && self.0.core.tick_count % chunk_gc_period as u64 == 0;
-        if total_unloaded_chunks >= 16 || gc_due {
+        // ET5: rate-limit `trim_allocator()` on unloads (>= 256 cumulative unloads
+        // AND >= 100 ticks cooldown) so steady wandering doesn't stall housekeeping.
+        thread_local! {
+            static UNLOADED_SINCE_TRIM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static LAST_TRIM_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let accum = UNLOADED_SINCE_TRIM.with(|c| {
+            let next = c.get().saturating_add(total_unloaded_chunks);
+            c.set(next);
+            next
+        });
+        let last_trim = LAST_TRIM_TICK.with(|c| c.get());
+        let unload_trim_due =
+            accum >= 256 && self.0.core.tick_count.saturating_sub(last_trim) >= 100;
+        if unload_trim_due || gc_due {
+            UNLOADED_SINCE_TRIM.with(|c| c.set(0));
+            LAST_TRIM_TICK.with(|c| c.set(self.0.core.tick_count));
             crate::trim_allocator();
         }
         if let Some(t_all) = t_all {
@@ -4912,22 +5050,18 @@ impl Server {
         // `originalY * 0.6` after `travelFlying`'s gravity math).
         let snap = {
             let Some(p) = self.0.players.players.get(&id) else { return };
+            let riding = p.vehicle.is_some();
+            let spectator = p.gamemode == crate::player::GAMEMODE_SPECTATOR;
+            let fall_flying = p.pose == crate::player::pose::FALL_FLYING;
+            if riding || spectator || fall_flying {
+                return;
+            }
+            let flying = p.is_flying;
             let feet = crate::gameplay::entities::block_pos_of(p.pos);
             let world = &self.level(p.level).world;
-            let st = world.block_state(feet);
-            let aabb = crate::player::movement::player_box(p.pose, p.pos);
-            let getter = crate::entity::store::PhysicsWorld { world };
-            let in_water = mc_physics::is_in_water(aabb, &getter);
-            let in_lava = !in_water && mc_physics::is_in_lava(aabb, &getter);
-            let lava_shallow = in_lava
-                && mc_physics::fluid_height(aabb, &getter, mc_physics::FluidKind::Lava) <= 0.4;
-            let on_climbable = mc_data::tags::block_contains("climbable", st.block().0);
-            // `EntityCollisionContext.of(player)` (the `new
-            // EntityCollisionContext(entity, false, false)` branch):
-            // `entityBottom` = feet y, `descending` = shift.
-            let mut ctx = mc_physics::EntityCtx::moving(p.pos.y, p.input_shift);
-            ctx.fall_distance = p.fall_distance;
-            ctx.can_walk_on_powder_snow = crate::player::can_walk_on_powder_snow(p);
+            let cached = beichen_world::state::CachedWorld4x4::new(world);
+            let st = cached.block_state(feet);
+            let on_climbable = !st.is_air() && mc_data::tags::block_contains("climbable", st.block().0);
             // The pre-gravity vertical delta with the pre-move
             // normalizations: `handleOnClimbable` clamps on climbables
             // (LivingEntity) and `aiStep` collapses
@@ -4939,38 +5073,103 @@ impl Server {
             if dy.abs() < 0.003 {
                 dy = 0.0;
             }
+            if flying {
+                // `Player.travel` flying tail (Player): `originalY * 0.6`, no fluid/friction needed.
+                if let Some(p) = self.0.players.players.get_mut(&id) {
+                    p.delta.y = dy * 0.6;
+                }
+                return;
+            }
+            let aabb = crate::player::movement::player_box(p.pose, p.pos);
+            // EE4: fuse `is_in_water`, `is_in_lava`, and lava `fluid_height <= 0.4`
+            // into ONE `CachedWorld4x4` scan over `aabb.deflated(0.001)`.
+            let (in_water, in_lava, lava_shallow) = {
+                use mc_physics::{AabbExt as _, BlockGetter as _};
+                let shrunk = aabb.deflated(0.001, 0.001, 0.001);
+                let x0 = shrunk.min_x.floor() as i32;
+                let y0 = shrunk.min_y.floor() as i32;
+                let z0 = shrunk.min_z.floor() as i32;
+                let x1 = shrunk.max_x.ceil() as i32 - 1;
+                let y1 = shrunk.max_y.ceil() as i32 - 1;
+                let z1 = shrunk.max_z.ceil() as i32 - 1;
+                let mut water = false;
+                let mut lava_h = 0.0f64;
+                'fluid_scan: for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            let pos = BlockPos::new(x, y, z);
+                            let state = cached.block_state(pos);
+                            if state.is_air() {
+                                continue;
+                            }
+                            let phys = state.physics();
+                            if !phys.has_fluid {
+                                continue;
+                            }
+                            let ft = phys.fluid_type;
+                            if ft != 1 && ft != 2 {
+                                continue;
+                            }
+                            let h = cached.fluid_height_at(pos);
+                            let top = y as f64 + h;
+                            if top < shrunk.min_y {
+                                continue;
+                            }
+                            let depth = top - aabb.min_y;
+                            if depth <= 0.0 {
+                                continue;
+                            }
+                            if ft == 1 {
+                                water = true;
+                                break 'fluid_scan;
+                            } else if depth > lava_h {
+                                lava_h = depth;
+                            }
+                        }
+                    }
+                }
+                let lava = !water && lava_h > 0.0;
+                (water, lava, lava && lava_h <= 0.4)
+            };
+            // `EntityCollisionContext.of(player)` (the `new
+            // EntityCollisionContext(entity, false, false)` branch):
+            // `entityBottom` = feet y, `descending` = shift.
+            let mut ctx = mc_physics::EntityCtx::moving(p.pos.y, p.input_shift);
+            ctx.fall_distance = p.fall_distance;
+            ctx.can_walk_on_powder_snow = crate::player::can_walk_on_powder_snow(p);
             // `travelInAir`'s horizontal friction
             // (LivingEntity, 2443):
             // `friction = blockFriction * 0.91` applied to
-            // the horizontal deltaMovement every tick. The
-            // block below is `getBlockPosBelowThatAffectsMyMovement`
-            // (`on_pos(feet, 0.999999)`); air (not on
-            // ground) uses friction 1.0 → 0.91 drag. The
-            // knockback z folds into this once before the
-            // deferred motion send (0.4 * 0.546 = 0.2184
-            // on ground, matching the oracle).
-            let friction = if p.on_ground {
-                mc_physics::fluid::block_friction(p.pos, &getter) as f64 * 0.91
+            // the horizontal deltaMovement every tick.
+            let friction = if !in_water && !in_lava {
+                if p.on_ground {
+                    mc_physics::fluid::block_friction(p.pos, &cached) as f64 * 0.91
+                } else {
+                    0.91
+                }
             } else {
                 0.91
             };
             let (dx_pre, dz_pre) = (p.delta.x, p.delta.z);
-            let slow_falling = p
-                .effects
-                .contains_key(&crate::gameplay::health::effect_id("minecraft:slow_falling"));
-            let levitation = p
-                .effects
-                .get(&crate::gameplay::health::effect_id("minecraft:levitation"))
-                .map(|l| l.amplifier);
+            let (slow_falling, levitation) = if p.effects.is_empty() {
+                (false, None)
+            } else {
+                static SLOW_FALLING_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+                static LEVITATION_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+                let sf_id = *SLOW_FALLING_ID
+                    .get_or_init(|| crate::gameplay::health::effect_id("minecraft:slow_falling"));
+                let lev_id = *LEVITATION_ID
+                    .get_or_init(|| crate::gameplay::health::effect_id("minecraft:levitation"));
+                (
+                    p.effects.contains_key(&sf_id),
+                    p.effects.get(&lev_id).map(|l| l.amplifier),
+                )
+            };
             (
                 dy,
                 in_water,
                 in_lava,
                 lava_shallow,
-                p.vehicle.is_some(),
-                p.gamemode == crate::player::GAMEMODE_SPECTATOR,
-                p.pose == crate::player::pose::FALL_FLYING,
-                p.is_flying,
                 slow_falling,
                 levitation,
                 p.attributes.value_now("gravity"),
@@ -4988,10 +5187,6 @@ impl Server {
             in_water,
             in_lava,
             lava_shallow,
-            riding,
-            spectator,
-            fall_flying,
-            flying,
             slow_falling,
             levitation,
             grav_attr,
@@ -5003,92 +5198,73 @@ impl Server {
             dx_friction,
             dz_friction,
         ) = snap;
-        if !(riding || spectator || fall_flying) {
-            if flying {
-                // `Player.travel` flying tail (Player):
-                // `originalY * 0.6`, no normalization.
-                if let Some(p) = self.0.players.players.get_mut(&id) {
-                    p.delta.y = dy_pre * 0.6;
+        if in_water || in_lava {
+            // `LivingEntity.travelInFluid` (`travelInWater` / `travelInLava`):
+            // decay velocity under fluid drag instead of leaving pre-entry fall
+            // velocity frozen on `p.delta` (otherwise lava/fire `markHurt`
+            // resends stale `-0.9+` fall velocity via `SetEntityMotion`).
+            let getter = beichen_world::state::CachedWorld4x4::new(&self.level(level_id).world);
+            let (movement, _) =
+                mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
+            let v_collided = dy_pre != movement.y;
+            let dy_move = if v_collided { 0.0 } else { movement.y };
+            let grav =
+                mc_rules::effects::effective_gravity(grav_attr, dy_pre <= 0.0, slow_falling);
+            let fluid_fall_adj = |y: f64| -> f64 {
+                if grav == 0.0 {
+                    return y;
                 }
-            } else if in_water || in_lava {
-                // `LivingEntity.travelInFluid` (`travelInWater` / `travelInLava`):
-                // decay velocity under fluid drag instead of leaving pre-entry fall
-                // velocity frozen on `p.delta` (otherwise lava/fire `markHurt`
-                // resends stale `-0.9+` fall velocity via `SetEntityMotion`).
-                let getter = crate::entity::store::PhysicsWorld {
-                    world: &self.level(level_id).world,
-                };
-                let (movement, _) =
-                    mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
-                let v_collided = dy_pre != movement.y;
-                let dy_move = if v_collided { 0.0 } else { movement.y };
-                let grav =
-                    mc_rules::effects::effective_gravity(grav_attr, dy_pre <= 0.0, slow_falling);
-                let fluid_fall_adj = |y: f64| -> f64 {
-                    if grav == 0.0 {
-                        return y;
-                    }
-                    if dy_pre <= 0.0 && (y - 0.005).abs() >= 0.003 && (y - grav / 16.0).abs() < 0.003 {
-                        -0.003
-                    } else {
-                        y - grav / 16.0
-                    }
-                };
-                let (dx, dy, dz) = if in_lava {
-                    let mut y = if lava_shallow {
-                        fluid_fall_adj(dy_move * 0.800_000_011_920_929)
-                    } else {
-                        dy_move * 0.5
-                    };
-                    if grav != 0.0 {
-                        y -= grav / 4.0;
-                    }
-                    (dx_pre * 0.5, y, dz_pre * 0.5)
+                if dy_pre <= 0.0 && (y - 0.005).abs() >= 0.003 && (y - grav / 16.0).abs() < 0.003 {
+                    -0.003
                 } else {
-                    let y = fluid_fall_adj(dy_move * 0.800_000_011_920_929);
-                    (dx_pre * 0.8, y, dz_pre * 0.8)
-                };
-                if let Some(p) = self.0.players.players.get_mut(&id) {
-                    if dy_pre.abs() > 0.0 {
-                        p.on_ground = v_collided && dy_pre < 0.0;
-                    }
-                    p.delta.x = dx;
-                    p.delta.y = dy;
-                    p.delta.z = dz;
+                    y - grav / 16.0
                 }
+            };
+            let (dx, dy, dz) = if in_lava {
+                let mut y = if lava_shallow {
+                    fluid_fall_adj(dy_move * 0.800_000_011_920_929)
+                } else {
+                    dy_move * 0.5
+                };
+                if grav != 0.0 {
+                    y -= grav / 4.0;
+                }
+                (dx_pre * 0.5, y, dz_pre * 0.5)
             } else {
-                // `move(SELF, (0, dy, 0))`: a shortened move = vertical
-                // collision → `updateEntityMovementAfterFallOn` zeroes y;
-                // `verticalCollisionBelow` refreshes `on_ground` (only
-                // when `|dy| > 0`, Entity).
-                let getter = crate::entity::store::PhysicsWorld {
-                    world: &self.level(level_id).world,
-                };
-                let (movement, _) =
-                    mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
-                let v_collided = dy_pre != movement.y;
-                let dy_move = if v_collided { 0.0 } else { movement.y };
-                let grav =
-                    mc_rules::effects::effective_gravity(grav_attr, dy_move <= 0.0, slow_falling);
-                let dy = levitation
-                    .map(|a| mc_rules::effects::levitation_delta_y(dy_move, a))
-                    .unwrap_or(dy_move - grav)
-                    * 0.98;
-                if let Some(p) = self.0.players.players.get_mut(&id) {
-                    if dy_pre.abs() > 0.0 {
-                        p.on_ground = v_collided && dy_pre < 0.0;
-                    }
-                    p.delta.y = dy;
-                    // `travelInAir` horizontal friction
-                    // (LivingEntity):
-                    // `setDeltaMovement(movement.x * friction, …,
-                    // movement.z * friction)`. The friction drags
-                    // the horizontal knockback (0.4 * 0.546 =
-                    // 0.2184 on ground) so the deferred motion
-                    // send matches the oracle.
-                    p.delta.x = dx_friction;
-                    p.delta.z = dz_friction;
+                let y = fluid_fall_adj(dy_move * 0.800_000_011_920_929);
+                (dx_pre * 0.8, y, dz_pre * 0.8)
+            };
+            if let Some(p) = self.0.players.players.get_mut(&id) {
+                if dy_pre.abs() > 0.0 {
+                    p.on_ground = v_collided && dy_pre < 0.0;
                 }
+                p.delta.x = dx;
+                p.delta.y = dy;
+                p.delta.z = dz;
+            }
+        } else {
+            // `move(SELF, (0, dy, 0))`: a shortened move = vertical
+            // collision → `updateEntityMovementAfterFallOn` zeroes y;
+            // `verticalCollisionBelow` refreshes `on_ground` (only
+            // when `|dy| > 0`, Entity).
+            let getter = beichen_world::state::CachedWorld4x4::new(&self.level(level_id).world);
+            let (movement, _) =
+                mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
+            let v_collided = dy_pre != movement.y;
+            let dy_move = if v_collided { 0.0 } else { movement.y };
+            let grav =
+                mc_rules::effects::effective_gravity(grav_attr, dy_move <= 0.0, slow_falling);
+            let dy = levitation
+                .map(|a| mc_rules::effects::levitation_delta_y(dy_move, a))
+                .unwrap_or(dy_move - grav)
+                * 0.98;
+            if let Some(p) = self.0.players.players.get_mut(&id) {
+                if dy_pre.abs() > 0.0 {
+                    p.on_ground = v_collided && dy_pre < 0.0;
+                }
+                p.delta.y = dy;
+                p.delta.x = dx_friction;
+                p.delta.z = dz_friction;
             }
         }
     }
@@ -5245,12 +5421,8 @@ impl Server {
             let modifier = 0.08 / gravity;
             (80.0 * modifier.max(1.0)).ceil() as i32
         }
-        let player_gravity = self
-            .players.players
-            .get(&id)
-            .map(|p| p.attributes.value_now("gravity"))
-            .unwrap_or(0.08);
-        let player_limit = max_flying_ticks(player_gravity);
+        // EE4: only evaluate `attributes.value_now("gravity")` when the player
+        // is actually flagged floating (>99.9% of ticks skip the attribute lookup).
         let kick_player = {
             let Some(p) = self.0.players.players.get_mut(&id) else { return };
             let eligible = p.client_is_floating
@@ -5258,6 +5430,7 @@ impl Server {
                 && p.vehicle.is_none()
                 && !p.dead;
             if eligible {
+                let player_limit = max_flying_ticks(p.attributes.value_now("gravity"));
                 p.above_ground_tick_count += 1;
                 p.above_ground_tick_count > player_limit
             } else {
@@ -5803,10 +5976,12 @@ impl Server {
         //    entity every tick mostly spun the borrow dance + snapshot reads
         //    for entities that send nothing; pre-gate here (players:
         //    interval 2, items/orbs: 20, default: 3) and skip the rest
-        //    unless their metadata queue is non-empty.
+        //    unless their metadata queue is non-empty, advancing `stepped`
+        //    inline when `!sync_position` (EE2: fixes `tr.stepped.is_some()`
+        //    defeating `update_interval` on every living entity & player!).
         let threshold = self.play_threshold();
         if let Some(pool) = self.0.services.tier2.pool_arc()
-            && self.0.players.tracker.tracked.len() >= 128
+            && self.0.players.tracker.tracked.len() >= 512
         {
             self.entity_sync_send_changes_parallel(threshold, &pool);
         } else {
@@ -5827,8 +6002,12 @@ impl Server {
                 let (is_player, sync_velocity, pos, y_rot, x_rot, y_head, on_ground, delta, dirty_meta, is_passenger) =
                     if let Some(p) = self.0.players.players.get(&eid) {
                         let sync_velocity = p.velocity_sync;
-                        let due = tr.update_due() || tr.needs_sync || tr.stepped.is_some() || tr.sync_position || sync_velocity;
+                        let due = tr.update_due() || tr.needs_sync || tr.sync_position || sync_velocity;
                         if !due {
+                            if let Some(st) = tr.stepped.as_mut() {
+                                let mut sp = false;
+                                st.update_tracking(Vec3::ZERO, &mut sp);
+                            }
                             tr.tick_count += 1;
                             continue;
                         }
@@ -5836,16 +6015,24 @@ impl Server {
                     } else {
                         let store = &mut self.0.worlds.levels[lvl.0 as usize].entities;
                         let Some(e) = store.get_mut(eid) else {
-                            let due = tr.update_due() || tr.needs_sync || tr.stepped.is_some() || tr.sync_position;
+                            let due = tr.update_due() || tr.needs_sync || tr.sync_position;
                             if !due {
+                                if let Some(st) = tr.stepped.as_mut() {
+                                    let mut sp = false;
+                                    st.update_tracking(Vec3::ZERO, &mut sp);
+                                }
                                 tr.tick_count += 1;
                             }
                             continue;
                         };
                         let has_meta = e.has_pending_meta();
                         let sync_velocity = matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked);
-                        let due = tr.update_due() || tr.needs_sync || tr.stepped.is_some() || tr.sync_position || sync_velocity;
+                        let due = tr.update_due() || tr.needs_sync || tr.sync_position || sync_velocity;
                         if !due && !has_meta {
+                            if let Some(st) = tr.stepped.as_mut() {
+                                let mut sp = false;
+                                st.update_tracking(Vec3::ZERO, &mut sp);
+                            }
                             tr.tick_count += 1;
                             continue;
                         }
@@ -5871,7 +6058,7 @@ impl Server {
                         (false, sync_velocity, snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, meta, snap.6)
                     };
                 let self_conn: Option<i32> = None;
-                let mut emit = |viewers: &FxHashSet<i32>, id: i32, body: Bytes| {
+                let mut emit = |viewers: &beichen_player::entity::SmallSeenBy, id: i32, body: Bytes| {
                     // No viewer (entity outside every player's tracking range): the packet
                     // goes nowhere, so skip the framing copy/deflate. `send_changes` still
                     // advanced the entity's sent-state before calling this, like vanilla's
@@ -5888,7 +6075,7 @@ impl Server {
                     }
                 };
                 tr.sync_velocity = sync_velocity;
-                send_changes(tr, pos, y_rot, x_rot, y_head, on_ground, delta, self_conn, dirty_meta, is_passenger, &mut emit);
+                send_changes_if_viewed(tr, pos, y_rot, x_rot, y_head, on_ground, delta, self_conn, dirty_meta, is_passenger, &mut emit);
                 if sync_velocity && is_player {
                     // A player's tail also reaches its own client (`sendToTrackingPlayersAndSelf`, `ServerEntity`).
                     // The self copy goes out after this entity's pass, where vanilla's tail sits in the loop.
@@ -5920,13 +6107,13 @@ impl Server {
     }
 
     /// Tier 2 parallel `ServerEntity.sendChanges` diffing + wire packet framing
-    /// across `self.0.players.tracker.tracked` (`>= 128` tracked entities).
+    /// across `self.0.players.tracker.tracked` (`>= 512` tracked entities).
     ///
     /// Reuses persistent `WorkerScratch::frame_encode_buf` per worker split via
-    /// `WorkerScratchPool::checkout` (zero per-entity locks, zero TLS framing
-    /// overhead, zero viewer-set cloning), then joins serially onto the tick
-    /// thread to enqueue framed bytes, clear dirty velocity flags, notify
-    /// anticheat velocity hooks, and flush mob attributes.
+    /// `WorkerScratchPool::checkout` plus thread-local reusable worker sinks &
+    /// `drained_meta` map (zero per-tick sink/map reallocations), then joins
+    /// serially onto the tick thread to enqueue framed bytes, clear dirty
+    /// velocity flags, notify anticheat velocity hooks, and flush mob attributes.
     fn entity_sync_send_changes_parallel(
         &mut self,
         threshold: Option<usize>,
@@ -5938,13 +6125,23 @@ impl Server {
             sync_velocity: Option<(beichen_world::LevelId, bool, Vec3)>,
             attr_dirty: bool,
         }
+        thread_local! {
+            static DRAINED_META_SCRATCH: std::cell::RefCell<
+                FxHashMap<i32, Vec<mc_protocol::metadata::EntityDataItem>>,
+            > = std::cell::RefCell::new(FxHashMap::default());
+            static WORKER_SINKS_SCRATCH: std::cell::RefCell<Vec<std::sync::Mutex<Vec<SyncEntityOut>>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
 
         // Pre-drain pending metadata only for tracked non-player entities that
         // actually queued metadata this tick, avoiding `&mut EntityStore` inside
         // the parallel fork.
-        let mut drained_meta: FxHashMap<i32, Vec<mc_protocol::metadata::EntityDataItem>> =
-            FxHashMap::default();
+        let mut drained_meta = DRAINED_META_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        drained_meta.clear();
         for lvl in &mut self.0.worlds.levels {
+            if lvl.entities.is_empty() {
+                continue;
+            }
             let (entries, _, _) = lvl.entities.entries_and_grid_mut();
             for e in entries {
                 if e.has_pending_meta()
@@ -5957,16 +6154,22 @@ impl Server {
         }
 
         let scratch_pool = self.0.services.tier2.scratch_arc();
-        let worker_sinks: Vec<std::sync::Mutex<Vec<SyncEntityOut>>> = (0..pool.num_threads())
-            .map(|_| std::sync::Mutex::new(Vec::new()))
-            .collect();
+        let n_threads = pool.num_threads();
+        let mut worker_sinks = WORKER_SINKS_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        if worker_sinks.len() < n_threads {
+            worker_sinks.resize_with(n_threads, || std::sync::Mutex::new(Vec::new()));
+        }
+        for s in &mut worker_sinks {
+            s.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         {
             let tracker = &mut self.0.players.tracker.tracked;
             let players = &self.0.players.players;
             let levels = &self.0.worlds.levels;
             let meta_map = &drained_meta;
             let mut tracked_refs: Vec<&mut crate::entity::TrackedEntity> =
-                tracker.values_mut().collect();
+                Vec::with_capacity(tracker.len());
+            tracked_refs.extend(tracker.values_mut());
 
             struct WorkerSyncState<'a> {
                 wid: usize,
@@ -6020,9 +6223,12 @@ impl Server {
                             let Some(p) = players.get(&eid) else {
                                 let due = tr.update_due()
                                     || tr.needs_sync
-                                    || tr.stepped.is_some()
                                     || tr.sync_position;
                                 if !due {
+                                    if let Some(st) = tr.stepped.as_mut() {
+                                        let mut sp = false;
+                                        st.update_tracking(Vec3::ZERO, &mut sp);
+                                    }
                                     tr.tick_count += 1;
                                 }
                                 continue;
@@ -6030,10 +6236,13 @@ impl Server {
                             let sync_velocity = p.velocity_sync;
                             let due = tr.update_due()
                                 || tr.needs_sync
-                                || tr.stepped.is_some()
                                 || tr.sync_position
                                 || sync_velocity;
                             if !due {
+                                if let Some(st) = tr.stepped.as_mut() {
+                                    let mut sp = false;
+                                    st.update_tracking(Vec3::ZERO, &mut sp);
+                                }
                                 tr.tick_count += 1;
                                 continue;
                             }
@@ -6054,9 +6263,12 @@ impl Server {
                             let Some(e) = levels[lvl.0 as usize].entities.get(eid) else {
                                 let due = tr.update_due()
                                     || tr.needs_sync
-                                    || tr.stepped.is_some()
                                     || tr.sync_position;
                                 if !due {
+                                    if let Some(st) = tr.stepped.as_mut() {
+                                        let mut sp = false;
+                                        st.update_tracking(Vec3::ZERO, &mut sp);
+                                    }
                                     tr.tick_count += 1;
                                 }
                                 continue;
@@ -6066,10 +6278,13 @@ impl Server {
                                 matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked);
                             let due = tr.update_due()
                                 || tr.needs_sync
-                                || tr.stepped.is_some()
                                 || tr.sync_position
                                 || sync_velocity;
                             if !due && !has_meta {
+                                if let Some(st) = tr.stepped.as_mut() {
+                                    let mut sp = false;
+                                    st.update_tracking(Vec3::ZERO, &mut sp);
+                                }
                                 tr.tick_count += 1;
                                 continue;
                             }
@@ -6108,14 +6323,14 @@ impl Server {
                         };
 
                         let mut frames: Vec<Bytes> = Vec::new();
-                        let mut emit = |viewers: &FxHashSet<i32>, id: i32, body: Bytes| {
+                        let mut emit = |viewers: &beichen_player::entity::SmallSeenBy, id: i32, body: Bytes| {
                             if viewers.is_empty() {
                                 return;
                             }
                             frames.push(scratch.encode_frame_bytes(id, &body, threshold));
                         };
                         tr.sync_velocity = sync_velocity;
-                        send_changes(
+                        send_changes_if_viewed(
                             tr,
                             pos,
                             y_rot,
@@ -6144,8 +6359,9 @@ impl Server {
 
         let mut mob_attr_dirty = std::mem::take(&mut self.0.players.entity_sync.attr_dirty_scratch);
         mob_attr_dirty.clear();
-        for sink in worker_sinks {
-            for out in sink.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for sink in &mut worker_sinks {
+            let entries = sink.get_mut().unwrap_or_else(|e| e.into_inner());
+            for out in entries.drain(..) {
                 if !out.frames.is_empty()
                     && let Some(tr) = self.0.players.tracker.tracked.get(&out.eid)
                 {
@@ -6181,6 +6397,9 @@ impl Server {
                 }
             }
         }
+        drained_meta.clear();
+        DRAINED_META_SCRATCH.with(|c| *c.borrow_mut() = drained_meta);
+        WORKER_SINKS_SCRATCH.with(|c| *c.borrow_mut() = worker_sinks);
         for &eid in &mob_attr_dirty {
             crate::gameplay::health::sync_mob_attributes(self, eid);
         }
@@ -6356,7 +6575,14 @@ impl Server {
     }
 
     fn apply_entity_viewer_changes(&mut self, eid: i32, threshold: Option<usize>, changes: &[crate::entity::Change]) {
+        if changes.is_empty() {
+            return;
+        }
         let is_player_subject = self.0.players.players.contains_key(&eid);
+        // EE3: deduplicate unredacted pairing bundles and `RemoveEntities` frames across
+        // all viewers entering/leaving range of `eid` in the same tick.
+        let mut plain_bundle: Option<(Bytes, Option<Bytes>, Vec<(i32, Bytes)>)> = None;
+        let mut remove_frame: Option<Bytes> = None;
         for ch in changes {
             if !self.0.players.players.contains_key(&ch.id) {
                 continue;
@@ -6373,15 +6599,36 @@ impl Server {
                 if matches!(vis, beichen_anticheat::VisibilityDecision::Hidden) {
                     continue;
                 }
-                let (body, meta) = self.add_pairing_packets_with_vis(eid, vis);
-                let extras = self.pairing_extras_with_vis(eid, Some(ch.id), vis);
+                let can_reuse = ch.id != eid
+                    && matches!(
+                        vis,
+                        beichen_anticheat::VisibilityDecision::Visible {
+                            redact_equipment: false,
+                            redact_health: false,
+                        }
+                    );
                 if let Some(tr) = self.0.players.tracker.tracked.get_mut(&eid) {
                     if tr.seen_by.insert(ch.id) {
                         self.0.players.entity_sync.record_pair(ch.id, eid);
                     }
                 }
-                if let Some(p) = self.0.players.players.get(&ch.id) {
-                    crate::entity::send_pairing_bundle(&p.conn, body, meta, &extras);
+                if can_reuse {
+                    if plain_bundle.is_none() {
+                        let (body, meta) = self.add_pairing_packets_with_vis(eid, vis);
+                        let extras = self.pairing_extras_with_vis(eid, Some(ch.id), vis);
+                        plain_bundle = Some((body, meta, extras));
+                    }
+                    if let (Some(p), Some((body, meta, extras))) =
+                        (self.0.players.players.get(&ch.id), plain_bundle.as_ref())
+                    {
+                        crate::entity::send_pairing_bundle(&p.conn, body.clone(), meta.clone(), extras);
+                    }
+                } else {
+                    let (body, meta) = self.add_pairing_packets_with_vis(eid, vis);
+                    let extras = self.pairing_extras_with_vis(eid, Some(ch.id), vis);
+                    if let Some(p) = self.0.players.players.get(&ch.id) {
+                        crate::entity::send_pairing_bundle(&p.conn, body, meta, &extras);
+                    }
                 }
             } else {
                 if let Some(tr) = self.0.players.tracker.tracked.get_mut(&eid) {
@@ -6390,12 +6637,14 @@ impl Server {
                     }
                 }
                 if let Some(p) = self.0.players.players.get(&ch.id) {
-                    let frame = crate::net::frame_fill(
-                        wp::RemoveEntities::ID,
-                        |b| wp::RemoveEntities { entity_ids: vec![eid] }.encode(b),
-                        threshold,
-                    );
-                    p.conn.send_frame(&frame);
+                    let frame = remove_frame.get_or_insert_with(|| {
+                        crate::net::frame_fill(
+                            wp::RemoveEntities::ID,
+                            |b| wp::RemoveEntities { entity_ids: vec![eid] }.encode(b),
+                            threshold,
+                        )
+                    });
+                    p.conn.send_frame(frame);
                 }
             }
         }
@@ -6411,6 +6660,11 @@ impl Server {
         sync.entity_grid.clear();
         sync.max_entity_range = 0.0;
         sync.dirty_bits.clear();
+        if tracker.tracked.is_empty() {
+            return;
+        }
+        tracker.snaps.reserve(tracker.tracked.len());
+        sync.eid_to_snap.reserve(tracker.tracked.len());
         let has_dirty = !dirty.is_empty();
         if has_dirty {
             sync.dirty_bits.resize(tracker.tracked.len().div_ceil(64), 0);
@@ -6524,6 +6778,7 @@ impl Server {
             &mut self.0.players.entity_sync,
             &mut changes,
         );
+        let mut removals: Vec<i32> = Vec::new();
         for ch in &changes {
             if ch.add {
                 let vis = if self.0.players.players.contains_key(&ch.id) {
@@ -6553,15 +6808,18 @@ impl Server {
                         self.0.players.entity_sync.record_unpair(cid, ch.id);
                     }
                 }
-                if let Some(p) = self.0.players.players.get(&cid) {
-                    let frame = crate::net::frame_fill(
-                        wp::RemoveEntities::ID,
-                        |b| wp::RemoveEntities { entity_ids: vec![ch.id] }.encode(b),
-                        threshold,
-                    );
-                    p.conn.send_frame(&frame);
-                }
+                removals.push(ch.id);
             }
+        }
+        if !removals.is_empty()
+            && let Some(p) = self.0.players.players.get(&cid)
+        {
+            let frame = crate::net::frame_fill(
+                wp::RemoveEntities::ID,
+                |b| wp::RemoveEntities { entity_ids: removals }.encode(b),
+                threshold,
+            );
+            p.conn.send_frame(&frame);
         }
         self.0.players.tracker.changes = changes;
     }
@@ -6815,8 +7073,8 @@ impl Server {
             }
             let updates = std::mem::take(&mut self.0.worlds.levels[li].block_updates);
             // Group by (chunk, section y).
-            let mut per_section: HashMap<(ChunkPos, i32), Vec<(u16, mc_data::block::BlockState)>> =
-                HashMap::new();
+            let mut per_section: FxHashMap<(ChunkPos, i32), Vec<(u16, mc_data::block::BlockState)>> =
+                FxHashMap::default();
             for pos in updates {
                 let chunk = ChunkPos::new(pos.x >> 4, pos.z >> 4);
                 let sec_y = pos.y >> 4;
@@ -6919,6 +7177,21 @@ impl Server {
     pub fn check_chunk_crossing(&mut self, id: i32) {
         self.0.players.tracker.mark_dirty(id);
         self.0.players.tracker.mark_viewer_dirty(id);
+    }
+
+    /// Movement-path tracking update (`W4`): always marks the moved player as a
+    /// dirty entity, and only marks `viewer_dirty` when the player actually crossed
+    /// a chunk boundary (avoiding a full 8,100-entity `snapshot_tracked` rebuild on
+    /// sub-chunk movement ticks).
+    pub fn check_move_tracking(&mut self, id: i32, old_pos: Vec3, new_pos: Vec3) {
+        self.0.players.tracker.mark_dirty(id);
+        let old_cx = old_pos.x.floor() as i32 >> 4;
+        let old_cz = old_pos.z.floor() as i32 >> 4;
+        let new_cx = new_pos.x.floor() as i32 >> 4;
+        let new_cz = new_pos.z.floor() as i32 >> 4;
+        if old_cx != new_cx || old_cz != new_cz {
+            self.0.players.tracker.mark_viewer_dirty(id);
+        }
     }
 
     /// Test seam: apply a player's pending teleport as if its ACK had arrived.

@@ -4,9 +4,131 @@
 
 use mc_protocol::item::ItemStack;
 use rustc_hash::FxHashMap;
-use std::collections::HashSet;
 
 use crate::RemoteSlot;
+
+/// Compact 64-bit dirty bitmask for the 46 player inventory slots (`0..46`).
+///
+/// Replaces `HashSet<usize>` with zero heap allocation and O(1) insert/clear/
+/// iterate (yields indices in ascending order). Slots `>= 64` are ignored
+/// (player inventory has 46 slots).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotDirtyMask(u64);
+
+impl SlotDirtyMask {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, slot: usize) -> bool {
+        if slot >= 64 {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        let newly = (self.0 & bit) == 0;
+        self.0 |= bit;
+        newly
+    }
+
+    #[inline]
+    pub fn remove(&mut self, slot: &usize) -> bool {
+        let s = *slot;
+        if s >= 64 {
+            return false;
+        }
+        let bit = 1u64 << s;
+        let had = (self.0 & bit) != 0;
+        self.0 &= !bit;
+        had
+    }
+
+    #[inline]
+    pub fn contains(&self, slot: &usize) -> bool {
+        let s = *slot;
+        s < 64 && (self.0 & (1u64 << s)) != 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    #[inline]
+    pub fn bits(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SlotDirtyMaskIter {
+        SlotDirtyMaskIter(self.0)
+    }
+}
+
+impl Extend<usize> for SlotDirtyMask {
+    #[inline]
+    fn extend<T: IntoIterator<Item = usize>>(&mut self, iter: T) {
+        for slot in iter {
+            self.insert(slot);
+        }
+    }
+}
+
+/// Ascending slot-index iterator over [`SlotDirtyMask`].
+pub struct SlotDirtyMaskIter(u64);
+
+impl Iterator for SlotDirtyMaskIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let idx = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.0.count_ones() as usize;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for SlotDirtyMaskIter {}
+
+impl IntoIterator for SlotDirtyMask {
+    type Item = usize;
+    type IntoIter = SlotDirtyMaskIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        SlotDirtyMaskIter(self.0)
+    }
+}
+
+impl IntoIterator for &SlotDirtyMask {
+    type Item = usize;
+    type IntoIter = SlotDirtyMaskIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        SlotDirtyMaskIter(self.0)
+    }
+}
 
 /// 41-slot survival inventory (`Inventory` main 36 + armor 4 + offhand 1,
 /// in `ClientboundContainerSetContentPacket` player-inventory order:
@@ -23,7 +145,7 @@ pub struct Inventory {
     /// (`AbstractContainerMenu.carried` for container 0).
     pub carried: mc_protocol::item::Slot,
     /// Which slots changed since the last `sync_inventory`.
-    pub dirty: HashSet<usize>,
+    pub dirty: SlotDirtyMask,
     /// `remoteSlots` for the inventory menu (`AbstractContainerMenu`):
     /// what the client last acknowledged per slot (stack or hash).
     pub remote_slots: Vec<RemoteSlot>,
@@ -50,7 +172,7 @@ impl Default for Inventory {
             selected: 0,
             state_id: 0,
             carried: mc_protocol::item::Slot::default(),
-            dirty: HashSet::new(),
+            dirty: SlotDirtyMask::new(),
             remote_slots: std::iter::repeat_with(RemoteSlot::placeholder).take(46).collect(),
             remote_carried: RemoteSlot::placeholder(),
             qc_status: 0,

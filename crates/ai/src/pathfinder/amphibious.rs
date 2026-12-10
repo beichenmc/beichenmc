@@ -6,7 +6,7 @@
 
 use mc_data::math::BlockPos;
 
-use super::{Node, NodeEval, Path, PathFinder, PathType, Target, WalkNodeEvaluator};
+use super::{Node, NodeEval, Path, PathType, Target, WalkNodeEvaluator};
 use crate::mth;
 use crate::world::{MobWorld, PathMob};
 
@@ -20,6 +20,10 @@ impl AmphibiousNodeEvaluator {
         let mut walk = WalkNodeEvaluator::new();
         walk.amphibious = true;
         Self { walk, prefers_shallow_swimming }
+    }
+
+    pub fn set_prefers_shallow_swimming(&mut self, prefers_shallow_swimming: bool) {
+        self.prefers_shallow_swimming = prefers_shallow_swimming;
     }
 
     /// The malus overrides `AmphibiousNodeEvaluator.prepare` sets on the mob (`AmphibiousNodeEvaluator`):
@@ -150,8 +154,8 @@ impl NodeEval for AmphibiousNodeEvaluator {
     }
 }
 
-/// The `AmphibiousPathNavigation` search: `PathFinder.findPath` over an [`AmphibiousNodeEvaluator`] prepared on a copy of
-/// the mob (`AmphibiousPathNavigation.createPathFinder`, `AmphibiousPathNavigation`).
+/// The `AmphibiousPathNavigation` search: `PathFinder.findPath` over an [`AmphibiousNodeEvaluator`]
+/// reused from thread-local `PATH_SCRATCH` (eliminating per-call 52 KiB `PathTypeCache` zeroing).
 pub fn find_amphibious_path(
     world: &dyn MobWorld,
     mob: &PathMob,
@@ -163,9 +167,9 @@ pub fn find_amphibious_path(
 ) -> Option<Path> {
     let mut body = mob.clone();
     AmphibiousNodeEvaluator::prepare_malus(&mut body);
-    let mut eval = AmphibiousNodeEvaluator::new(false);
-    PathFinder::new(max_visited_nodes).find_path(
-        &mut eval,
+    crate::navigation::run_amphibious_path(
+        false,
+        max_visited_nodes,
         world,
         &body,
         targets,

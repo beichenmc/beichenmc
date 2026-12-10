@@ -17,7 +17,6 @@
 //! a player who left stays in the file and is reloaded on join.
 
 use crate::host::WorldOps as _;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use mc_advancements::model::DisplayInfo;
@@ -84,15 +83,15 @@ pub fn on_join(
         Err(_) => PlayerAdvancements::new(tree()),
     };
     let book = playerdata.get_compound("recipeBook");
-    let read_list = |name: &str| -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+    let read_list = |name: &str| -> beichen_state::advancements::RecipeSet {
+        let mut out = beichen_state::advancements::RecipeSet::new();
         if let Some(list) = book.and_then(|rb| rb.get_list(name)) {
             for t in &list.0 {
                 if let mc_nbt::Tag::String(s) = t {
                     // `ServerRecipeBook.loadUntrusted`'s validator: a recipe
                     // the manager no longer knows is dropped with an error.
                     if beichen_menu::recipebook::table_ref(s).is_some() {
-                        out.insert(s.clone());
+                        out.insert_str(s);
                     } else {
                         tracing::error!("recipebook: dropping unknown recipe {s} from playerdata");
                     }
@@ -102,8 +101,12 @@ pub fn on_join(
         out
     };
     let recipes = read_list("recipes");
-    let recipe_highlight: BTreeSet<String> =
-        read_list("toBeDisplayed").into_iter().filter(|r| recipes.contains(r)).collect();
+    let mut recipe_highlight = beichen_state::advancements::RecipeSet::new();
+    for r in read_list("toBeDisplayed").iter() {
+        if recipes.contains(r) {
+            recipe_highlight.insert_str(r);
+        }
+    }
     let book_settings = read_book_settings(book);
     let joined_tick = server.core().tick_count;
     server
@@ -158,12 +161,12 @@ pub fn recipe_book_tag(server: &beichen_state::ServerState, eid: i32) -> Option<
     let mut rb = mc_nbt::Compound::new();
     rb.insert(
         "recipes",
-        mc_nbt::Tag::List(mc_nbt::List::from_vec(st.recipes.iter().map(|r| mc_nbt::Tag::String(r.clone())).collect())),
+        mc_nbt::Tag::List(mc_nbt::List::from_vec(st.recipes.iter().map(|r| mc_nbt::Tag::String(r.to_owned())).collect())),
     );
     rb.insert(
         "toBeDisplayed",
         mc_nbt::Tag::List(mc_nbt::List::from_vec(
-            st.recipe_highlight.iter().map(|r| mc_nbt::Tag::String(r.clone())).collect(),
+            st.recipe_highlight.iter().map(|r| mc_nbt::Tag::String(r.to_owned())).collect(),
         )),
     );
     // `RecipeBookSettings.MAP_CODEC` — the four types' `open`/`filtering`
@@ -201,8 +204,8 @@ pub fn unlock_recipes(server: &mut beichen_state::ServerState, eid: i32, recipe_
             if st.recipes.contains(id) || is_special_recipe(id) {
                 continue;
             }
-            st.recipes.insert(id.clone());
-            st.recipe_highlight.insert(id.clone());
+            st.recipes.insert_str(id);
+            st.recipe_highlight.insert_str(id);
             fresh.push(id.clone());
             for info in beichen_menu::recipebook::displays_for_recipe(id) {
                 entries.push(up::RecipeBookAddEntry::new(info.display, notify, true));
@@ -629,6 +632,33 @@ pub fn award_recipes(server: &mut beichen_state::ServerState, eid: i32, recipes:
     unlock_recipes(server, eid, recipes, true);
 }
 
+/// Static `BlockState.0 -> bool` LUT of block states that can satisfy at least one
+/// `minecraft:enter_block` criterion in the vanilla advancement tree (~28 KiB L1-resident).
+static ENTER_BLOCK_STATE_LUT: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
+    let t = tree();
+    let mut preds: Vec<Option<&mc_loot::BlockPredicate>> = Vec::new();
+    for i in 0..t.len() {
+        for (_, inst) in &t.node(i).triggers {
+            if let triggers::Conditions::EnterBlock { block, .. } = &inst.conditions {
+                preds.push(block.as_ref());
+            }
+        }
+    }
+    let count = mc_data::block::state_count();
+    let mut table = vec![false; count];
+    if preds.iter().any(Option::is_none) {
+        table.fill(true);
+    } else if !preds.is_empty() {
+        for id in 0..count {
+            let state = mc_data::block::BlockState(id as u16);
+            if preds.iter().any(|p| p.is_some_and(|bp| mc_loot::block_predicate_matches(bp, state))) {
+                table[id] = true;
+            }
+        }
+    }
+    table.into_boxed_slice()
+});
+
 /// `CriteriaTriggers.*.trigger` for the player in `eid`: every open criterion of the event's kind
 /// whose trigger accepts the event is awarded (`SimpleCriterionTrigger.trigger`). With no open
 /// criterion of that kind the call returns before any predicate or player state is read.
@@ -641,17 +671,81 @@ pub fn trigger(server: &mut beichen_state::ServerState, eid: i32, event: &Event<
         if st.advancements.listener_count(kind) == 0 {
             return;
         }
-        let Some(subject) = PlayerSubject::capture(server, eid) else { return };
-        let mut info = subject.info();
-        // `EntityPredicate`'s `vehicle` key (`EntityPredicate`): the player's
-        // `getVehicle()` graph (`ride_strider`, `ride_entity_in_lava`).
-        let vehicle = subject.vehicle_info();
+        let Some(p) = server.players().players.get(&eid) else { return };
+        let origin = [p.pos.x, p.pos.y, p.pos.z];
+        let level = p.level;
+        let vehicle = p.vehicle.and_then(|v| {
+            let e = server.entity_of(v)?;
+            let (_, h) = e.kind.dims();
+            Some(EntityInfo {
+                type_name: Some(e.kind.type_name()),
+                is_living: matches!(&e.data, beichen_player::entity::store::EntData::Mob(_)),
+                flags: EntityFlagsState {
+                    is_baby: matches!(&e.data, beichen_player::entity::store::EntData::Mob(m) if m.variant.is_baby()),
+                    ..Default::default()
+                },
+                pos: Some([e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z]),
+                ..Default::default()
+            })
+        });
+        let slot_ref = |i: usize| p.inventory.slots[i].0.as_ref();
+        let mut info = EntityInfo {
+            type_name: Some("minecraft:player"),
+            is_living: true,
+            flags: EntityFlagsState {
+                is_on_ground: p.on_ground,
+                is_on_fire: p.fire_ticks > 0,
+                is_sneaking: p.input_shift,
+                is_sprinting: p.input_sprint,
+                ..Default::default()
+            },
+            equipment: EntityEquipment::of(
+                slot_ref(5),
+                slot_ref(6),
+                slot_ref(7),
+                slot_ref(8),
+                None,
+                slot_ref(36 + p.inventory.selected as usize),
+                slot_ref(45),
+                None,
+            ),
+            pos: Some(origin),
+            dimension: dimension_name(&server.level(level).dimension),
+            xp_level: p.xp_level,
+            spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
+            ..Default::default()
+        };
         if let Some(v) = &vehicle {
             info.vehicle = Some(v);
         }
-        let level = server.player_level(eid);
-        let block_at = |x: i32, y: i32, z: i32| Some(server.get_block(level, BlockPos::new(x, y, z)));
-        let biome_at = |x: i32, y: i32, z: i32| server.level(level).world.biome_at(BlockPos::new(x, y, z));
+        // Single-entry memoization collapses 50+ identical `(x, y, z)` biome/block
+        // queries inside `Event::Location` (e.g. Adventuring Time) into 1 lookup.
+        let cached_block: std::cell::Cell<Option<((i32, i32, i32), mc_data::block::BlockState)>> =
+            std::cell::Cell::new(None);
+        let block_at = |x: i32, y: i32, z: i32| {
+            let key = (x, y, z);
+            if let Some((k, s)) = cached_block.get()
+                && k == key
+            {
+                return Some(s);
+            }
+            let s = server.get_block(level, BlockPos::new(x, y, z));
+            cached_block.set(Some((key, s)));
+            Some(s)
+        };
+        let cached_biome: std::cell::Cell<Option<((i32, i32, i32), Option<u16>)>> =
+            std::cell::Cell::new(None);
+        let biome_at = |x: i32, y: i32, z: i32| {
+            let key = (x, y, z);
+            if let Some((k, b)) = cached_biome.get()
+                && k == key
+            {
+                return b;
+            }
+            let b = server.level(level).world.biome_at(BlockPos::new(x, y, z));
+            cached_biome.set(Some((key, b)));
+            b
+        };
         let structures_at = |x: i32, y: i32, z: i32, wanted: &dyn Fn(&str) -> bool| {
             server
                 .level(level)
@@ -661,7 +755,7 @@ pub fn trigger(server: &mut beichen_state::ServerState, eid: i32, event: &Event<
                 .is_some_and(|g| g.structure_piece_at(BlockPos::new(x, y, z), wanted))
         };
         let scope = triggers::TriggerScope {
-            origin: subject.pos,
+            origin,
             block_at: &block_at,
             biome_at: &biome_at,
             structures_at: &structures_at,
@@ -946,9 +1040,10 @@ pub fn entered_block_cells(server: &mut beichen_state::ServerState, eid: i32, ce
         return;
     }
     let level = server.player_level(eid);
+    let lut = &*ENTER_BLOCK_STATE_LUT;
     for &pos in cells {
         let state = server.get_block(level, pos);
-        if state.is_air() {
+        if state.is_air() || !lut.get(state.0 as usize).copied().unwrap_or(false) {
             continue;
         }
         trigger(server, eid, &Event::EnterBlock { state });
@@ -1513,28 +1608,30 @@ const INVENTORY_SLOTS: std::ops::RangeInclusive<usize> = 5..=45;
 /// `Some` when some changed inventory slot could matter: an inventory-changed listener is open
 /// for the player and an inventory slot is dirty. `None` costs one hash lookup.
 pub fn inventory_snapshot(server: &beichen_state::ServerState, eid: i32) -> Option<InventorySnapshot> {
-    let uuid = uuid_of(server, eid)?;
+    let p = server.players().players.get(&eid)?;
+    if p.inventory.dirty.is_empty() {
+        return None;
+    }
+    let uuid = p.identity.uuid;
     let st = server.players().advancements.players.get(&uuid)?;
     if st.advancements.listener_count(TriggerKind::InventoryChanged) == 0 {
         return None;
     }
-    let p = server.players().players.get(&eid)?;
     // A dirty slot that is empty now and was empty at the last sync is not a change:
     // vanilla `AbstractContainerMenu.triggerSlotListeners` fires `slotChanged`
     // only when `lastSlots` differs from the current stack. `clear()` of an empty slot
     // (a winner reset clears all 46) must not raise one `inventory_changed` per slot.
-    let mut dirty: Vec<usize> = p
+    // `SlotDirtyMask::iter()` yields indices in ascending order — no sort needed.
+    let dirty: Vec<usize> = p
         .inventory
         .dirty
         .iter()
-        .copied()
         .filter(|i| INVENTORY_SLOTS.contains(i))
         .filter(|&i| !(p.inventory.slots[i].0.is_none() && remote_is_empty(&p.inventory.remote_slots[i])))
         .collect();
     if dirty.is_empty() {
         return None;
     }
-    dirty.sort_unstable();
     let stacks: Vec<Option<ItemStack>> = INVENTORY_SLOTS.map(|i| p.inventory.slots[i].0.clone()).collect();
     let full = stacks
         .iter()

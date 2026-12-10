@@ -461,139 +461,176 @@ impl<'a> IntoIterator for &'a List {
 /// string→tag map. Vanilla uses `HashMap` (unstable iteration order); we keep
 /// insertion order via [`IndexMap`] so the bytes we emit are deterministic —
 /// required for diffable chunk/entity NBT.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// The backing [`IndexMap`] is lazily boxed (`Option<Box<...>>`) so empty
+/// compounds allocate zero heap bytes and stay 8 bytes inline, shrinking
+/// `size_of::<Tag>()` from 72 B → 32 B across the entire workspace.
+#[derive(Clone, Debug, Default)]
 pub struct Compound {
-    map: IndexMap<String, Tag>,
+    map: Option<Box<IndexMap<String, Tag>>>,
+}
+
+impl PartialEq for Compound {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.map, &other.map) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => a.is_empty(),
+            (None, Some(b)) => b.is_empty(),
+        }
+    }
 }
 
 impl Compound {
-    pub fn new() -> Self {
-        Compound { map: IndexMap::new() }
+    #[inline]
+    pub const fn new() -> Self {
+        Compound { map: None }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.as_deref().map_or(0, IndexMap::len)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.as_deref().is_none_or(IndexMap::is_empty)
     }
 
+    #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
-        self.map.contains_key(key)
+        self.map.as_deref().is_some_and(|m| m.contains_key(key))
     }
 
     /// `compound.get(key)`; `None` if absent.
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&Tag> {
-        self.map.get(key)
+        self.map.as_deref()?.get(key)
     }
 
+    #[inline]
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Tag> {
-        self.map.get_mut(key)
+        self.map.as_deref_mut()?.get_mut(key)
     }
 
     /// `compound.put(key, tag)` — replaces in place (keeps insertion order),
     /// returns the previous tag like `Map::put`.
     pub fn insert(&mut self, key: impl Into<String>, tag: Tag) -> Option<Tag> {
-        self.map.insert(key.into(), tag)
+        self.map
+            .get_or_insert_with(|| Box::new(IndexMap::new()))
+            .insert(key.into(), tag)
     }
 
     /// `compound.remove(key)` — preserves entry order (IndexMap `shift_remove`).
     pub fn remove(&mut self, key: &str) -> Option<Tag> {
-        self.map.shift_remove(key)
+        let removed = self.map.as_deref_mut()?.shift_remove(key);
+        if self.map.as_deref().is_some_and(IndexMap::is_empty) {
+            self.map = None;
+        }
+        removed
     }
 
     /// O(1) removal that swaps the removed slot with the last entry — use only
     /// where order doesn't matter.
     pub fn swap_remove(&mut self, key: &str) -> Option<Tag> {
-        self.map.swap_remove(key)
+        let removed = self.map.as_deref_mut()?.swap_remove(key);
+        if self.map.as_deref().is_some_and(IndexMap::is_empty) {
+            self.map = None;
+        }
+        removed
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.map.keys()
+        self.map.as_deref().into_iter().flat_map(|m| m.keys())
     }
 
     /// Iterate `(key, value)` in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Tag)> {
-        self.map.iter().map(|(k, v)| (k.as_str(), v))
+        self.map
+            .as_deref()
+            .into_iter()
+            .flat_map(|m| m.iter().map(|(k, v)| (k.as_str(), v)))
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut Tag)> {
-        self.map.iter_mut().map(|(k, v)| (k.as_str(), v))
+        self.map
+            .as_deref_mut()
+            .into_iter()
+            .flat_map(|m| m.iter_mut().map(|(k, v)| (k.as_str(), v)))
     }
 
     pub fn into_map(self) -> IndexMap<String, Tag> {
-        self.map
+        self.map.map_or_else(IndexMap::new, |m| *m)
     }
 
     // ---- typed getters (vanilla CompoundTag.getXOrNull style, Option-returning) ----
 
     pub fn get_byte(&self, key: &str) -> Option<i8> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Byte(v)) => Some(*v),
             _ => None,
         }
     }
     pub fn get_short(&self, key: &str) -> Option<i16> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Short(v)) => Some(*v),
             _ => None,
         }
     }
     pub fn get_int(&self, key: &str) -> Option<i32> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Int(v)) => Some(*v),
             _ => None,
         }
     }
     pub fn get_long(&self, key: &str) -> Option<i64> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Long(v)) => Some(*v),
             _ => None,
         }
     }
     pub fn get_float(&self, key: &str) -> Option<f32> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Float(v)) => Some(*v),
             _ => None,
         }
     }
     pub fn get_double(&self, key: &str) -> Option<f64> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::Double(v)) => Some(*v),
             _ => None,
         }
     }
     /// `compound.getString(key)` as `Option<&str>`.
     pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.map.get(key).and_then(Tag::as_str)
+        self.get(key).and_then(Tag::as_str)
     }
     pub fn get_compound(&self, key: &str) -> Option<&Compound> {
-        self.map.get(key).and_then(Tag::as_compound)
+        self.get(key).and_then(Tag::as_compound)
     }
     pub fn get_compound_mut(&mut self, key: &str) -> Option<&mut Compound> {
-        self.map.get_mut(key).and_then(Tag::as_compound_mut)
+        self.get_mut(key).and_then(Tag::as_compound_mut)
     }
     pub fn get_list(&self, key: &str) -> Option<&List> {
-        self.map.get(key).and_then(Tag::as_list)
+        self.get(key).and_then(Tag::as_list)
     }
     pub fn get_list_mut(&mut self, key: &str) -> Option<&mut List> {
-        self.map.get_mut(key).and_then(Tag::as_list_mut)
+        self.get_mut(key).and_then(Tag::as_list_mut)
     }
     pub fn get_byte_array(&self, key: &str) -> Option<&[i8]> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::ByteArray(v)) => Some(v),
             _ => None,
         }
     }
     pub fn get_int_array(&self, key: &str) -> Option<&[i32]> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::IntArray(v)) => Some(v),
             _ => None,
         }
     }
     pub fn get_long_array(&self, key: &str) -> Option<&[i64]> {
-        match self.map.get(key) {
+        match self.get(key) {
             Some(Tag::LongArray(v)) => Some(v),
             _ => None,
         }
@@ -649,8 +686,9 @@ impl Compound {
 
 impl FromIterator<(String, Tag)> for Compound {
     fn from_iter<I: IntoIterator<Item = (String, Tag)>>(iter: I) -> Self {
+        let map: IndexMap<String, Tag> = iter.into_iter().collect();
         Compound {
-            map: iter.into_iter().collect(),
+            map: if map.is_empty() { None } else { Some(Box::new(map)) },
         }
     }
 }
@@ -659,13 +697,30 @@ impl IntoIterator for Compound {
     type Item = (String, Tag);
     type IntoIter = indexmap::map::IntoIter<String, Tag>;
     fn into_iter(self) -> Self::IntoIter {
-        self.map.into_iter()
+        self.into_map().into_iter()
     }
 }
 
 #[cfg(test)]
 mod decode_stack_tests {
     use super::*;
+
+    #[test]
+    fn compound_is_boxed_and_tag_is_compact() {
+        assert_eq!(std::mem::size_of::<Compound>(), std::mem::size_of::<usize>());
+        assert!(
+            std::mem::size_of::<Tag>() <= 32,
+            "Tag size regressed to {} bytes",
+            std::mem::size_of::<Tag>()
+        );
+        let mut a = Compound::new();
+        assert_eq!(a, Compound::default());
+        a.put_int("x", 1);
+        assert_ne!(a, Compound::new());
+        a.remove("x");
+        assert!(a.is_empty());
+        assert_eq!(a, Compound::new());
+    }
 
     #[test]
     fn decode_stack_runs_on_single_persistent_worker() {

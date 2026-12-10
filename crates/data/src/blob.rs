@@ -60,13 +60,13 @@ pub(crate) struct DataStore {
     pub instruments: &'static [&'static str],
     pub sound_types: &'static [&'static str],
     pub state_block: &'static [u16],
-    pub prop_ranges: &'static [(u32, u32)],
-    pub prop_pairs: &'static [(&'static str, &'static str)],
-    pub shape: &'static [(u32, u32)],
-    pub collision: &'static [(u32, u32)],
-    pub occlusion: &'static [(u32, u32)],
+    pub shape_idx: &'static [u16],
+    pub collision_idx: &'static [u16],
+    pub occlusion_idx: &'static [u16],
+    pub shape_ranges: &'static [(u32, u32)],
     pub shape_flat: &'static [Aabb],
-    pub physics: &'static [BlockStatePhysics],
+    pub state_physics_idx: &'static [u16],
+    pub physics_unique: &'static [BlockStatePhysics],
     pub block_tables: BlockTables,
     pub item_tables: ItemTables,
     pub item_components: Vec<Option<&'static str>>,
@@ -78,7 +78,6 @@ pub(crate) struct DataStore {
     pub synced_by_name: Vec<SyncedLookup>,
     pub tags_all: Vec<TagRegistry>,
     pub tags_sorted: Vec<SortedTagRegistry>,
-    pub lang: Vec<(&'static str, &'static str)>,
     pub block_transformer_json: Vec<(&'static str, &'static str)>,
     pub command_roots: &'static [&'static str],
     pub datapack_ids: DatapackIdTables,
@@ -108,28 +107,28 @@ pub(crate) fn store() -> &'static DataStore {
 }
 
 /// All registries sorted by name (`registry::ALL`).
-pub static REGISTRIES: LazyLock<Vec<RegistryTable>> =
-    LazyLock::new(|| store().registries.clone());
+pub static REGISTRIES: LazyLock<&'static [RegistryTable]> =
+    LazyLock::new(|| store().registries.as_slice());
 
 /// `(registry key, entry names in network order)` — `synced::REGISTRIES`.
-pub static SYNCED_REGISTRIES: LazyLock<Vec<(&'static str, &'static [&'static str])>> =
-    LazyLock::new(|| store().synced_registries.clone());
+pub static SYNCED_REGISTRIES: LazyLock<&'static [(&'static str, &'static [&'static str])]> =
+    LazyLock::new(|| store().synced_registries.as_slice());
 
 /// All synchronized registries in send order (`synced::ALL`).
-pub static SYNCED_ALL: LazyLock<Vec<SyncedRegistry>> =
-    LazyLock::new(|| store().synced_all.clone());
+pub static SYNCED_ALL: LazyLock<&'static [SyncedRegistry]> =
+    LazyLock::new(|| store().synced_all.as_slice());
 
 /// Sorted entry-name lookup per synced registry (`synced::entry_id`).
-pub(crate) static SYNCED_BY_NAME: LazyLock<Vec<SyncedLookup>> =
-    LazyLock::new(|| store().synced_by_name.clone());
+pub(crate) static SYNCED_BY_NAME: LazyLock<&'static [SyncedLookup]> =
+    LazyLock::new(|| store().synced_by_name.as_slice());
 
 /// All tag registries, network order (`tags::ALL`).
-pub static TAGS_ALL: LazyLock<Vec<TagRegistry>> =
-    LazyLock::new(|| store().tags_all.clone());
+pub static TAGS_ALL: LazyLock<&'static [TagRegistry]> =
+    LazyLock::new(|| store().tags_all.as_slice());
 
 /// Sorted tag tables for membership checks (`tags::sorted`/`contains`).
-pub(crate) static TAGS_SORTED: LazyLock<Vec<SortedTagRegistry>> =
-    LazyLock::new(|| store().tags_sorted.clone());
+pub(crate) static TAGS_SORTED: LazyLock<&'static [SortedTagRegistry]> =
+    LazyLock::new(|| store().tags_sorted.as_slice());
 
 // ---------------------------------------------------------------------------
 // Loader
@@ -289,19 +288,36 @@ fn reschedules_water_on_shape(blk: &Value) -> bool {
 }
 
 impl DataStore {
-    fn load(base_dir: &Path) -> Result<Self, DataError> {
+    pub(crate) fn load(base_dir: &Path) -> Result<Self, DataError> {
+        if let Some(cached) = crate::mmap_cache::try_load(base_dir) {
+            return Ok(cached);
+        }
+        let store = Self::load_from_json(base_dir)?;
+        crate::mmap_cache::try_write(base_dir, &store);
+        Ok(store)
+    }
+
+    pub(crate) fn load_from_json(base_dir: &Path) -> Result<Self, DataError> {
         let mut intern = Interner::default();
         let _ = as_str;
 
-        let blocks_json = read_json(base_dir, "blocks.json")?;
-        let items_json = read_json(base_dir, "items.json")?;
-        let entities_json = read_json(base_dir, "entities.json")?;
-        let entity_data_json = read_json(base_dir, "entity_data.json")?;
-        let registries_json = read_json(base_dir, "registries.json")?;
-        let synced_json = read_json(base_dir, "synced_registries.json")?;
-        let tags_json = read_json(base_dir, "tags.json")?;
-        let lang_json = read_json(base_dir, "en_us.json")?;
-        let block_transformer_json = load_block_transformers(base_dir, &mut intern)?;
+        // Parse each JSON file one at a time and drop its temporary DOM
+        // immediately after conversion so we never hold 8 simultaneous DOMs
+        // in memory at startup (I1).
+        let (registries, fluid_ids) = {
+            let registries_json = read_json(base_dir, "registries.json")?;
+            let fluid_entries = registries_json["minecraft:fluid"]["entries"]
+                .as_object()
+                .ok_or_else(|| {
+                    DataError("registries.json: missing minecraft:fluid entries".into())
+                })?;
+            let mut fluid_ids: HashMap<String, i64> = HashMap::with_capacity(fluid_entries.len());
+            for (k, v) in fluid_entries {
+                fluid_ids.insert(k.clone(), i(&v["protocol_id"], "fluid.protocol_id")?);
+            }
+            let registries = load_registries(&registries_json, &mut intern)?;
+            (registries, fluid_ids)
+        };
 
         let (
             state_count,
@@ -309,24 +325,46 @@ impl DataStore {
             instruments,
             sound_types,
             state_block,
-            prop_ranges,
-            prop_pairs,
-            shape,
-            collision,
-            occlusion,
+            shape_idx,
+            collision_idx,
+            occlusion_idx,
+            shape_ranges,
             shape_flat,
-            physics,
+            state_physics_idx,
+            physics_unique,
             block_tables,
-        ) = load_blocks(&blocks_json, &registries_json, &mut intern)?;
+        ) = {
+            let blocks_json = read_json(base_dir, "blocks.json")?;
+            load_blocks(&blocks_json, &fluid_ids, &mut intern)?
+        };
+        drop(fluid_ids);
 
-        let (item_count, item_tables, item_components) = load_items(&items_json, &mut intern)?;
-        let (entity_count, entity_tables) = load_entities(&entities_json, &mut intern)?;
-        let entity_data = load_entity_data(&entity_data_json, &mut intern)?;
-        let registries = load_registries(&registries_json, &mut intern)?;
-        let (synced_registries, synced_all, synced_by_name) =
-            load_synced(&synced_json, &mut intern)?;
-        let (tags_all, tags_sorted) = load_tags(&tags_json, &mut intern)?;
-        let lang = load_lang(&lang_json, &mut intern)?;
+        let (item_count, item_tables, item_components) = {
+            let items_json = read_json(base_dir, "items.json")?;
+            load_items(&items_json, &mut intern)?
+        };
+
+        let (entity_count, entity_tables) = {
+            let entities_json = read_json(base_dir, "entities.json")?;
+            load_entities(&entities_json, &mut intern)?
+        };
+
+        let entity_data = {
+            let entity_data_json = read_json(base_dir, "entity_data.json")?;
+            load_entity_data(&entity_data_json, &mut intern)?
+        };
+
+        let (synced_registries, synced_all, synced_by_name) = {
+            let synced_json = read_json(base_dir, "synced_registries.json")?;
+            load_synced(&synced_json, &mut intern)?
+        };
+
+        let (tags_all, tags_sorted) = {
+            let tags_json = read_json(base_dir, "tags.json")?;
+            load_tags(&tags_json, &mut intern)?
+        };
+
+        let block_transformer_json = load_block_transformers(base_dir, &mut intern)?;
 
         let command_roots = read_lines_static(base_dir, "command_roots.txt", &mut intern)?;
         let datapack_ids = DatapackIdTables {
@@ -354,13 +392,13 @@ impl DataStore {
             instruments,
             sound_types,
             state_block,
-            prop_ranges,
-            prop_pairs,
-            shape,
-            collision,
-            occlusion,
+            shape_idx,
+            collision_idx,
+            occlusion_idx,
+            shape_ranges,
             shape_flat,
-            physics,
+            state_physics_idx,
+            physics_unique,
             block_tables,
             item_tables,
             item_components,
@@ -372,7 +410,6 @@ impl DataStore {
             synced_by_name,
             tags_all,
             tags_sorted,
-            lang,
             block_transformer_json,
             command_roots,
             datapack_ids,
@@ -380,10 +417,56 @@ impl DataStore {
     }
 }
 
+/// Bit-exact deduplication key for [`BlockStatePhysics`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PhysicsKey {
+    destroy_speed: u32,
+    explosion_resistance: u32,
+    friction: u32,
+    speed_factor: u32,
+    jump_factor: u32,
+    bounce_restitution: u32,
+    map_color: u32,
+    fl: u32,
+    packed_bytes: [u8; 13],
+    fluid_type: u16,
+}
+
+impl PhysicsKey {
+    fn of(p: &BlockStatePhysics, fl: u32) -> Self {
+        Self {
+            destroy_speed: p.destroy_speed.to_bits(),
+            explosion_resistance: p.explosion_resistance.to_bits(),
+            friction: p.friction.to_bits(),
+            speed_factor: p.speed_factor.to_bits(),
+            jump_factor: p.jump_factor.to_bits(),
+            bounce_restitution: p.bounce_restitution.to_bits(),
+            map_color: p.map_color,
+            fl,
+            packed_bytes: [
+                p.light_emission,
+                p.light_dampening,
+                p.map_color_id,
+                p.push_reaction as u8,
+                p.instrument,
+                p.sound_type,
+                p.sturdy_faces,
+                p.sturdy_rigid_faces,
+                p.collision_faces,
+                p.fluid_amount,
+                p.collision_class as u8,
+                p.step_on_kind,
+                ((p.has_large_collision_shape as u8) << 1) | (p.climbable as u8),
+            ],
+            fluid_type: p.fluid_type,
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn load_blocks(
     root: &Value,
-    registries: &Value,
+    fluid_ids: &HashMap<String, i64>,
     intern: &mut Interner,
 ) -> Result<
     (
@@ -392,12 +475,12 @@ fn load_blocks(
         &'static [&'static str],
         &'static [&'static str],
         &'static [u16],
-        &'static [(u32, u32)],
-        &'static [(&'static str, &'static str)],
-        &'static [(u32, u32)],
-        &'static [(u32, u32)],
+        &'static [u16],
+        &'static [u16],
+        &'static [u16],
         &'static [(u32, u32)],
         &'static [Aabb],
+        &'static [u16],
         &'static [BlockStatePhysics],
         BlockTables,
     ),
@@ -554,13 +637,13 @@ fn load_blocks(
         .collect::<Vec<_>>()
         .leak();
 
-    // Flattened AABB table
-    let mut shape_offsets = Vec::with_capacity(shapes.len() + 1);
+    // Flattened AABB table + deduplicated shape range indices (u16 per state).
+    let mut shape_ranges_vec = Vec::with_capacity(shapes.len());
     let mut shape_flat_vec = Vec::new();
     {
         let mut off = 0u32;
         for shape in shapes {
-            shape_offsets.push(off);
+            let start = off;
             let arr = shape
                 .as_array()
                 .ok_or_else(|| DataError("blocks.json: shape entry not array".into()))?;
@@ -575,62 +658,30 @@ fn load_blocks(
                 });
                 off += 1;
             }
-        }
-        shape_offsets.push(off);
-    }
-
-    // Property pairs & ranges
-    let mut prop_pairs_vec = Vec::new();
-    let mut prop_ranges_vec = Vec::with_capacity(states.len());
-    {
-        let mut off = 0u32;
-        for (sid, st) in states.iter().enumerate() {
-            let blk = &blocks[state_block[sid] as usize];
-            let keys = blk["property_keys"]
-                .as_array()
-                .ok_or_else(|| DataError("blocks.json: missing property_keys".into()))?;
-            let props = st[c_props]
-                .as_array()
-                .ok_or_else(|| DataError("blocks.json: missing state props".into()))?;
-            if keys.len() != props.len() {
-                return Err(DataError(format!("blocks.json: prop count mismatch state {sid}")));
-            }
-            let start = off;
-            for (k, v) in keys.iter().zip(props.iter()) {
-                prop_pairs_vec.push((
-                    intern.intern(s(k, "property_keys")?),
-                    intern.intern(s(v, "state.props")?),
-                ));
-                off += 1;
-            }
-            prop_ranges_vec.push((start, off));
+            shape_ranges_vec.push((start, off));
         }
     }
 
-    let collect_shape_ranges = |col_idx: usize| -> Result<&'static [(u32, u32)], DataError> {
+    let collect_shape_indices = |col_idx: usize| -> Result<&'static [u16], DataError> {
         let mut out = Vec::with_capacity(states.len());
         for st in states {
             let idx = st[col_idx]
                 .as_u64()
-                .ok_or_else(|| DataError("blocks.json: shape idx not u64".into()))?
-                as usize;
-            out.push((shape_offsets[idx], shape_offsets[idx + 1]));
+                .ok_or_else(|| DataError("blocks.json: shape idx not u64".into()))?;
+            let idx_u16 = u16::try_from(idx)
+                .map_err(|_| DataError(format!("blocks.json: shape idx {idx} exceeds u16")))?;
+            out.push(idx_u16);
         }
         Ok(out.leak())
     };
-    let shape = collect_shape_ranges(c_shape)?;
-    let collision = collect_shape_ranges(c_coll)?;
-    let occlusion = collect_shape_ranges(c_occl)?;
+    let shape_idx = collect_shape_indices(c_shape)?;
+    let collision_idx = collect_shape_indices(c_coll)?;
+    let occlusion_idx = collect_shape_indices(c_occl)?;
 
-    let fluid_entries = registries["minecraft:fluid"]["entries"]
-        .as_object()
-        .ok_or_else(|| DataError("registries.json: missing minecraft:fluid entries".into()))?;
-    let mut fluid_ids: HashMap<&str, i64> = HashMap::with_capacity(fluid_entries.len());
-    for (k, v) in fluid_entries {
-        fluid_ids.insert(k.as_str(), i(&v["protocol_id"], "fluid.protocol_id")?);
-    }
-
-    let mut physics_vec = Vec::with_capacity(states.len());
+    let mut physics_unique_vec: Vec<BlockStatePhysics> = Vec::with_capacity(2048);
+    let mut physics_dedup: FxHashMap<PhysicsKey, u16> =
+        FxHashMap::with_capacity_and_hasher(2048, Default::default());
+    let mut state_physics_idx = Vec::with_capacity(states.len());
     for (sid, st) in states.iter().enumerate() {
         let mut fl: u32 = 0;
         for (bit, col_idx) in [
@@ -704,8 +755,66 @@ fn load_blocks(
         };
         let instr_name = s(&st[c_instr], "state.instrument")?;
         let snd_name = s(&st[c_snd], "state.sound")?;
+        let blk_name = s(&blk["name"], "block.name")?;
 
-        physics_vec.push(BlockStatePhysics {
+        let (cs, ce) = shape_ranges_vec[collision_idx[sid] as usize];
+        let coll_slice = &shape_flat_vec[cs as usize..ce as usize];
+        let has_large_collision_shape = coll_slice.iter().any(|b| {
+            b.min_x < 0.0
+                || b.min_y < 0.0
+                || b.min_z < 0.0
+                || b.max_x > 1.0
+                || b.max_y > 1.0
+                || b.max_z > 1.0
+        });
+        let collision_class = if matches!(
+            blk_name,
+            "minecraft:moving_piston"
+                | "minecraft:scaffolding"
+                | "minecraft:powder_snow"
+                | "minecraft:lava"
+        ) {
+            crate::block::CollisionClass::Special
+        } else if coll_slice.is_empty() {
+            crate::block::CollisionClass::Empty
+        } else if coll_slice.len() == 1 && {
+            let b = &coll_slice[0];
+            b.min_x <= 0.0
+                && b.min_y <= 0.0
+                && b.min_z <= 0.0
+                && b.max_x >= 1.0
+                && b.max_y >= 1.0
+                && b.max_z >= 1.0
+        } {
+            crate::block::CollisionClass::FullCube
+        } else {
+            crate::block::CollisionClass::StaticShape
+        };
+        let step_on_kind = match blk_name {
+            "minecraft:magma_block" => 1,
+            "minecraft:redstone_ore"
+            | "minecraft:deepslate_redstone_ore"
+            | "minecraft:slime_block"
+            | "minecraft:turtle_egg"
+            | "minecraft:sculk_sensor"
+            | "minecraft:calibrated_sculk_sensor"
+            | "minecraft:sculk_shrieker" => 2,
+            _ => 0,
+        };
+        let climbable = matches!(
+            blk_name,
+            "minecraft:ladder"
+                | "minecraft:vine"
+                | "minecraft:scaffolding"
+                | "minecraft:weeping_vines"
+                | "minecraft:weeping_vines_plant"
+                | "minecraft:twisting_vines"
+                | "minecraft:twisting_vines_plant"
+                | "minecraft:cave_vines"
+                | "minecraft:cave_vines_plant"
+        );
+
+        let phys = BlockStatePhysics {
             destroy_speed: f(&st[c_destroy], "state.destroy_speed")?,
             explosion_resistance: f(&st[c_resist], "state.explosion_resistance")?,
             friction: f(&blk["friction"], "block.friction")?,
@@ -751,7 +860,23 @@ fn load_blocks(
             waterlogged: fl & 8388608 != 0,
             pathfindable_land: fl & 0x4000_0000 != 0,
             pathfindable_water: fl & 0x8000_0000 != 0,
-        });
+            collision_class,
+            has_large_collision_shape,
+            step_on_kind,
+            climbable,
+        };
+        let key = PhysicsKey::of(&phys, fl);
+        let pidx = match physics_dedup.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = u16::try_from(physics_unique_vec.len())
+                    .map_err(|_| DataError("unique BlockStatePhysics count exceeds u16".into()))?;
+                physics_unique_vec.push(phys);
+                physics_dedup.insert(key, idx);
+                idx
+            }
+        };
+        state_physics_idx.push(pidx);
     }
 
     let mut blocks_by_name: Vec<(&'static str, u16)> = Vec::with_capacity(blocks.len());
@@ -845,13 +970,13 @@ fn load_blocks(
         instruments,
         sound_types,
         state_block.leak(),
-        prop_ranges_vec.leak(),
-        prop_pairs_vec.leak(),
-        shape,
-        collision,
-        occlusion,
+        shape_idx,
+        collision_idx,
+        occlusion_idx,
+        shape_ranges_vec.leak(),
         shape_flat_vec.leak(),
-        physics_vec.leak(),
+        state_physics_idx.leak(),
+        physics_unique_vec.leak(),
         BlockTables {
             blocks: block_records,
             blocks_by_name,
@@ -1143,25 +1268,6 @@ fn load_tags(
     }
 
     Ok((tags_all, tags_sorted))
-}
-
-fn load_lang(
-    root: &Value,
-    intern: &mut Interner,
-) -> Result<Vec<(&'static str, &'static str)>, DataError> {
-    let obj = root
-        .as_object()
-        .ok_or_else(|| DataError("en_us.json: expected object".into()))?;
-    let mut keys: Vec<&String> = obj.keys().collect();
-    keys.sort();
-    let mut rows = Vec::with_capacity(keys.len());
-    for k in keys {
-        rows.push((
-            intern.intern(k),
-            intern.intern(s(&obj[k], "en_us.value")?),
-        ));
-    }
-    Ok(rows)
 }
 
 fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), DataError> {

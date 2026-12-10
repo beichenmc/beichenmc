@@ -127,6 +127,21 @@ pub mod bindings {
             mob_cap, set_mob_cap, set_view_distance, view_distance,
         };
     }
+
+    /// Optional host import (`beichenmc:fast-batch@0.1.0`) for batched,
+    /// lightweight player state, permission checks, inventory summaries, and
+    /// per-handler listening toggles.
+    pub mod fast_batch {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-fast-batch",
+        });
+
+        pub use beichenmc::fast_batch::fast_host::{
+            ItemSummary, LightPlayerState, get_item_summaries, has_permissions_batch,
+            has_permissions_mask, online_player_states, set_handler_listening,
+        };
+    }
 }
 
 pub use bindings::block_physics::BlockPhysicsGuest;

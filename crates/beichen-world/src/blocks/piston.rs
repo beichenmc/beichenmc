@@ -7,6 +7,8 @@
 //! [`LevelAccess::push_moving_piston_entities`] hook (`gameplay::piston_entities`).
 //! Omitted: `Orientation`/`initialOrientation` and client-only paths.
 
+use std::sync::LazyLock;
+
 use super::connect::offset;
 use super::piston_resolver::resolve;
 use super::{dir, prop, set};
@@ -24,24 +26,68 @@ const STICKY_PISTON: &str = "minecraft:sticky_piston";
 const PISTON_HEAD: &str = "minecraft:piston_head";
 const MOVING_PISTON: &str = "minecraft:moving_piston";
 
-fn named(name: &str) -> BlockState {
-    Block::from_name(name).expect("piston block is registered").default_state()
+struct PistonLut {
+    piston: Block,
+    sticky: Block,
+    head: Block,
+    moving: Block,
+    /// `[dir (0..6)][sticky (0..2)][short (0..2)]` -> `piston_head` state (24 entries).
+    head_states: [[[BlockState; 2]; 2]; 6],
+    /// `[dir (0..6)][sticky (0..2)]` -> `moving_piston` state (12 entries).
+    moving_states: [[BlockState; 2]; 6],
+    /// `[dir (0..6)][sticky (0..2)]` -> retracted `piston`/`sticky_piston` state (12 entries).
+    retracted_bases: [[BlockState; 2]; 6],
 }
 
+static PISTON_LUT: LazyLock<PistonLut> = LazyLock::new(|| {
+    let piston = Block::from_name(PISTON).expect("piston registered");
+    let sticky = Block::from_name(STICKY_PISTON).expect("sticky_piston registered");
+    let head = Block::from_name(PISTON_HEAD).expect("piston_head registered");
+    let moving = Block::from_name(MOVING_PISTON).expect("moving_piston registered");
+    let mut head_states = [[[BlockState::AIR; 2]; 2]; 6];
+    let mut moving_states = [[BlockState::AIR; 2]; 6];
+    let mut retracted_bases = [[BlockState::AIR; 2]; 6];
+    for d in 0..6u8 {
+        let dname = dir::name(d);
+        for s in 0..2usize {
+            let tname = if s == 1 { "sticky" } else { "normal" };
+            let m = set(set(moving.default_state(), "facing", dname), "type", tname);
+            moving_states[d as usize][s] = m;
+            let b = set((if s == 1 { sticky } else { piston }).default_state(), "facing", dname);
+            retracted_bases[d as usize][s] = b;
+            for sh in 0..2usize {
+                let h = set(
+                    set(set(head.default_state(), "facing", dname), "type", tname),
+                    "short",
+                    if sh == 1 { "true" } else { "false" },
+                );
+                head_states[d as usize][s][sh] = h;
+            }
+        }
+    }
+    PistonLut { piston, sticky, head, moving, head_states, moving_states, retracted_bases }
+});
+
+#[inline(always)]
 pub fn is_piston_base(state: BlockState) -> bool {
-    matches!(state.block().name(), PISTON | STICKY_PISTON)
+    let lut = &*PISTON_LUT;
+    let b = state.block();
+    b == lut.piston || b == lut.sticky
 }
 
-fn is_sticky_base(state: BlockState) -> bool {
-    state.block().name() == STICKY_PISTON
+#[inline(always)]
+pub(crate) fn is_sticky_base(state: BlockState) -> bool {
+    state.block() == PISTON_LUT.sticky
 }
 
+#[inline(always)]
 pub fn is_piston_head(state: BlockState) -> bool {
-    state.block().name() == PISTON_HEAD
+    state.block() == PISTON_LUT.head
 }
 
+#[inline(always)]
 pub(crate) fn is_moving(state: BlockState) -> bool {
-    state.block().name() == MOVING_PISTON
+    state.block() == PISTON_LUT.moving
 }
 
 fn extended(state: BlockState) -> bool {
@@ -139,14 +185,24 @@ fn hashmap_order(entries: &mut [(BlockPos, BlockState)], n: usize) {
     });
 }
 
+#[inline(always)]
 fn moving_state(facing: u8, sticky: bool) -> BlockState {
-    let state = set(named(MOVING_PISTON), "facing", dir::name(facing));
-    set(state, "type", if sticky { "sticky" } else { "normal" })
+    PISTON_LUT.moving_states[(facing as usize).min(5)][usize::from(sticky)]
 }
 
+#[inline(always)]
 pub(crate) fn head_state(facing: u8, sticky: bool) -> BlockState {
-    let state = set(named(PISTON_HEAD), "facing", dir::name(facing));
-    set(state, "type", if sticky { "sticky" } else { "normal" })
+    PISTON_LUT.head_states[(facing as usize).min(5)][usize::from(sticky)][0]
+}
+
+#[inline(always)]
+pub(crate) fn head_state_with_short(facing: u8, sticky: bool, short: bool) -> BlockState {
+    PISTON_LUT.head_states[(facing as usize).min(5)][usize::from(sticky)][usize::from(short)]
+}
+
+#[inline(always)]
+fn retracted_base_state(facing: u8, sticky: bool) -> BlockState {
+    PISTON_LUT.retracted_bases[(facing as usize).min(5)][usize::from(sticky)]
 }
 
 /// `PistonHeadBlock.isFittingBase` (`PistonHeadBlock`).
@@ -267,7 +323,7 @@ fn trigger_event(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockSt
     piston_moving::final_tick(server, arm);
     let moving = moving_state(d, sticky);
     server.set_block(pos, moving, 276);
-    let moved = set(named(if sticky { STICKY_PISTON } else { PISTON }), "facing", dir::name((b1 & 7) % 6));
+    let moved = retracted_base_state((b1 & 7) % 6, sticky);
     server.world_mut().set_moving_piston(pos, MovingPiston::new(moved, d, false, true));
     behavior::update_neighbors_at(server, pos, moving.block());
     behavior::update_neighbour_shapes(server, pos, moving, 2, 512);
@@ -415,7 +471,7 @@ fn move_blocks(mut server: &mut dyn LevelAccess, piston_pos: BlockPos, d: u8, ex
         behavior::update_neighbors_at(server, res.to_push[i], state.block());
     }
     if extending {
-        behavior::update_neighbors_at(server, arm, named(PISTON_HEAD).block());
+        behavior::update_neighbors_at(server, arm, PISTON_LUT.head);
     }
     true
 }

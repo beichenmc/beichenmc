@@ -22,7 +22,7 @@ use mc_data::math::{BlockPos, ChunkPos};
 use mc_nbt::Compound;
 use rustc_hash::FxHashMap;
 
-use crate::heightmap::{Heightmap, HeightmapKind, HEIGHTMAP_KINDS};
+use crate::heightmap::{HeightmapKind, Heightmaps, HEIGHTMAP_KINDS};
 use crate::light::{SectionLight, SkyLightSources};
 use crate::section::Section;
 use crate::packet::{PacketParts, PacketSnapshot};
@@ -270,6 +270,133 @@ impl PartialEq<str> for ChunkStatusName {
     }
 }
 
+/// Copy-on-write block-entity list (`Option<Arc<Vec<(BlockPos, Compound)>>>`):
+/// 8 bytes inline on [`Chunk`] (zero heap when empty, 95%+ of chunks) and O(1)
+/// zero-clone sharing in [`PacketSnapshot::of`]; mutations copy-on-write via
+/// `Arc::make_mut` only when a snapshot is in flight.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockEntities(Option<Arc<Vec<(BlockPos, Compound)>>>);
+
+impl BlockEntities {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(BlockPos, Compound)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: (BlockPos, Compound)) {
+        let vec = Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())));
+        vec.push(item);
+    }
+
+    #[inline]
+    pub fn retain<F: FnMut(&(BlockPos, Compound)) -> bool>(&mut self, f: F) {
+        if let Some(arc) = self.0.as_mut() {
+            let vec = Arc::make_mut(arc);
+            vec.retain(f);
+            if vec.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, (BlockPos, Compound)> {
+        match self.0.as_mut() {
+            Some(arc) => Arc::make_mut(arc).iter_mut(),
+            None => [].iter_mut(),
+        }
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<(BlockPos, Compound)> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl FromIterator<(BlockPos, Compound)> for BlockEntities {
+    fn from_iter<T: IntoIterator<Item = (BlockPos, Compound)>>(iter: T) -> Self {
+        let vec: Vec<_> = iter.into_iter().collect();
+        vec.into()
+    }
+}
+
+impl IntoIterator for BlockEntities {
+    type Item = (BlockPos, Compound);
+    type IntoIter = std::vec::IntoIter<(BlockPos, Compound)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self.0 {
+            Some(arc) => Arc::unwrap_or_clone(arc).into_iter(),
+            None => Vec::new().into_iter(),
+        }
+    }
+}
+
+impl From<Vec<(BlockPos, Compound)>> for BlockEntities {
+    #[inline]
+    fn from(v: Vec<(BlockPos, Compound)>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(v)))
+        }
+    }
+}
+
+impl std::ops::Deref for BlockEntities {
+    type Target = [(BlockPos, Compound)];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a BlockEntities {
+    type Item = &'a (BlockPos, Compound);
+    type IntoIter = std::slice::Iter<'a, (BlockPos, Compound)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl PartialEq<Vec<(BlockPos, Compound)>> for BlockEntities {
+    #[inline]
+    fn eq(&self, other: &Vec<(BlockPos, Compound)>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// Rare/cold per-chunk metadata boxed behind `Option<Box<ChunkCold>>` so the
+/// common steady-state chunk (no pending ticks, no blending, no post-processing,
+/// no block-entity id map) pays 8 bytes inline and 0 heap bytes.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkCold {
+    pub block_entity_ids: Option<FxHashMap<BlockPos, u64>>,
+    pub post_processing: Option<Box<[Vec<u16>]>>,
+}
+
 #[derive(Clone)]
 pub struct Chunk {
     pub pos: ChunkPos,
@@ -293,16 +420,14 @@ pub struct Chunk {
     /// chasing `Option<Arc<Section>>` pointers.
     pub random_tick_section_mask: u32,
     /// `FINAL_HEIGHTMAPS` in `HEIGHTMAP_KINDS` order
-    /// [WorldSurface, OceanFloor, MotionBlocking, MotionBlockingNoLeaves].
-    pub heightmaps: [Heightmap; 4],
+    /// [WorldSurface, OceanFloor, MotionBlocking, MotionBlockingNoLeaves],
+    /// packed in a single heap allocation (8 B inline on `Chunk`).
+    pub heightmaps: Heightmaps,
     /// Stored block entities — raw `block_entities` NBT compounds (each
-    /// carries `id`/`x`/`y`/`z`, possibly `keepPacked`).
-    pub block_entities: Vec<(BlockPos, Compound)>,
-    /// Transient identity of each stored block entity (`BlockEntity` object identity in vanilla,
-    /// `Container.stillValidBlockEntity`, `Container`): `ensure_block_entity` assigns a
-    /// fresh id and `remove_block_entity` drops it, so a menu captured against the old object goes
-    /// stale even when the replacement is the same block kind. Never serialized.
-    block_entity_ids: Option<Box<FxHashMap<BlockPos, u64>>>,
+    /// carries `id`/`x`/`y`/`z`, possibly `keepPacked`), CoW-shared via `Arc`.
+    pub block_entities: BlockEntities,
+    /// Boxed cold metadata (`block_entity_ids`, `post_processing`).
+    cold: Option<Box<ChunkCold>>,
     /// Light layers for every light section
     /// (`min_light_section..min_light_section+light_sections`,
     /// index = `sec_y - min_light_section`): border rows live here
@@ -310,7 +435,7 @@ pub struct Chunk {
     /// stores layers independently of `LevelChunkSection`s).
     pub light: Box<[SectionLight]>,
     /// `ChunkSkyLightSources` — per-column lowest sky-source Y, seeds the
-    /// sky engine (`fillFrom` on load/generate, `update` on block writes).
+    /// sky engine (`fillFrom` lazily on first edit/unlit pass).
     pub sky_sources: SkyLightSources,
     /// `Status` string, e.g. `minecraft:full`.
     pub status: ChunkStatusName,
@@ -320,14 +445,8 @@ pub struct Chunk {
     pub last_update: i64,
     /// `InhabitedTime`.
     pub inhabited_time: i64,
-    /// `ChunkAccess.postProcessing` (ChunkAccess): per content
-    /// section, the packed offsets (`dx | dy << 4 | dz << 8`,
-    /// `ProtoChunk.packOffsetCoordinates`) of blocks whose neighbour shapes
-    /// are replayed when the chunk is promoted (`LevelChunk.postProcessGeneration`,
-    /// LevelChunk). Persisted as the `PostProcessing` NBT list.
-    pub post_processing: Option<Box<[Vec<u16>]>>,
     /// Unhandled top-level NBT keys preserved verbatim on save
-    /// (`structures`, `block_ticks`, …).
+    /// (`structures`, …). Empty compounds occupy 8 B inline and 0 heap.
     pub extra: Compound,
     /// The block ticks pending in this chunk (`block_ticks`): scheduled during generation (a leaf's
     /// `ticks.scheduleTick(pos, this, 1)`, `ProtoChunkTicks`) or saved from the level's queue. They enter the
@@ -361,9 +480,9 @@ impl Chunk {
             // `Heightmap(chunk, type)` sizes and offsets by the level range
             // (`Heightmap`) — an overworld-shaped map would read
             // every End/Nether height 64 blocks low.
-            heightmaps: std::array::from_fn(|_| Heightmap::new(range)),
-            block_entities: Vec::new(),
-            block_entity_ids: None,
+            heightmaps: Heightmaps::new(range),
+            block_entities: BlockEntities::new(),
+            cold: None,
             light: (0..range.light_sections())
                 .map(|_| SectionLight::default())
                 .collect::<Box<[SectionLight]>>(),
@@ -376,9 +495,28 @@ impl Chunk {
             block_ticks: Vec::new(),
             fluid_ticks: Vec::new(),
             blending: None,
-            post_processing: None,
             dirty: false,
             cache_generation: 0,
+        }
+    }
+
+    /// Populate [`Self::sky_sources`] lazily from chunk blocks if not yet built.
+    #[inline]
+    pub fn ensure_sky_sources(&mut self) {
+        if !self.sky_sources.is_populated() {
+            let sources = SkyLightSources::fill_from_new(self);
+            self.sky_sources = sources;
+        }
+    }
+
+    fn prune_cold_if_empty(&mut self) {
+        if let Some(c) = self.cold.as_deref()
+            && c.block_entity_ids.as_ref().is_none_or(FxHashMap::is_empty)
+            && c.post_processing
+                .as_deref()
+                .is_none_or(|slots| slots.iter().all(Vec::is_empty))
+        {
+            self.cold = None;
         }
     }
 
@@ -413,8 +551,11 @@ impl Chunk {
             light.sky.compact_uniform();
             light.block.compact_uniform();
         }
-        if !self.has_post_processing() && self.post_processing.is_some() {
-            self.post_processing = None;
+        if !self.has_post_processing() {
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.post_processing = None;
+            }
+            self.prune_cold_if_empty();
         }
     }
 
@@ -439,7 +580,8 @@ impl Chunk {
         if section >= count {
             return;
         }
-        let slots = self
+        let cold = self.cold.get_or_insert_with(Default::default);
+        let slots = cold
             .post_processing
             .get_or_insert_with(|| vec![Vec::new(); count].into_boxed_slice());
         slots[section].push(packed);
@@ -448,8 +590,9 @@ impl Chunk {
     /// Slice of packed marks for `section` (empty when no marks are allocated).
     #[inline]
     pub fn post_processing_section(&self, section: usize) -> &[u16] {
-        self.post_processing
+        self.cold
             .as_deref()
+            .and_then(|c| c.post_processing.as_deref())
             .and_then(|s| s.get(section))
             .map_or(&[], Vec::as_slice)
     }
@@ -457,8 +600,9 @@ impl Chunk {
     /// Whether any section still holds marks (`postProcessGeneration` has
     /// work to do).
     pub fn has_post_processing(&self) -> bool {
-        self.post_processing
+        self.cold
             .as_deref()
+            .and_then(|c| c.post_processing.as_deref())
             .is_some_and(|slots| slots.iter().any(|s| !s.is_empty()))
     }
 
@@ -466,12 +610,19 @@ impl Chunk {
     /// (`postProcessingSection.clear()`, LevelChunk). Releases the
     /// backing allocation once every section is empty.
     pub fn take_post_processing(&mut self, section: usize) -> Vec<u16> {
-        let Some(slots) = self.post_processing.as_deref_mut() else {
+        let Some(slots) = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.post_processing.as_deref_mut())
+        else {
             return Vec::new();
         };
         let out = slots.get_mut(section).map(std::mem::take).unwrap_or_default();
         if !slots.iter().any(|s| !s.is_empty()) {
-            self.post_processing = None;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.post_processing = None;
+            }
+            self.prune_cold_if_empty();
         }
         out
     }
@@ -676,7 +827,9 @@ impl Chunk {
     pub fn ensure_block_entity(&mut self, pos: BlockPos, state: BlockState) -> bool {
         let Some(kind) = state.block().block_entity_type() else { return false };
         if self.block_entities.iter().any(|(p, _)| *p == pos) {
-            self.block_entity_ids
+            self.cold
+                .get_or_insert_with(Default::default)
+                .block_entity_ids
                 .get_or_insert_with(Default::default)
                 .entry(pos)
                 .or_insert_with(next_block_entity_id);
@@ -693,7 +846,9 @@ impl Chunk {
             tag.put_int("triggered", i32::from(state.property("triggered") == Some("true")));
         }
         self.block_entities.push((pos, tag));
-        self.block_entity_ids
+        self.cold
+            .get_or_insert_with(Default::default)
+            .block_entity_ids
             .get_or_insert_with(Default::default)
             .insert(pos, next_block_entity_id());
         self.invalidate_cache();
@@ -704,14 +859,21 @@ impl Chunk {
     /// (`Container.stillValidBlockEntity`, `Container`). `None` when no block entity is
     /// stored there.
     pub fn block_entity_id(&self, pos: BlockPos) -> Option<u64> {
-        self.block_entity_ids.as_ref()?.get(&pos).copied()
+        self.cold
+            .as_deref()?
+            .block_entity_ids
+            .as_ref()?
+            .get(&pos)
+            .copied()
     }
 
     /// Give a restored/loaded block entity that predates [`Self::block_entity_ids`] (a chunk read
     /// from disk or built directly by a test) its object identity.
     pub fn assign_block_entity_id(&mut self, pos: BlockPos) {
         if self.block_entities.iter().any(|(p, _)| *p == pos) {
-            self.block_entity_ids
+            self.cold
+                .get_or_insert_with(Default::default)
+                .block_entity_ids
                 .get_or_insert_with(Default::default)
                 .entry(pos)
                 .or_insert_with(next_block_entity_id);
@@ -729,13 +891,17 @@ impl Chunk {
                 return;
             }
             e.1 = tag;
-            self.block_entity_ids
+            self.cold
+                .get_or_insert_with(Default::default)
+                .block_entity_ids
                 .get_or_insert_with(Default::default)
                 .entry(pos)
                 .or_insert_with(next_block_entity_id);
         } else {
             self.block_entities.push((pos, tag));
-            self.block_entity_ids
+            self.cold
+                .get_or_insert_with(Default::default)
+                .block_entity_ids
                 .get_or_insert_with(Default::default)
                 .insert(pos, next_block_entity_id());
         }
@@ -746,12 +912,15 @@ impl Chunk {
     pub fn remove_block_entity(&mut self, pos: BlockPos) {
         let before = self.block_entities.len();
         self.block_entities.retain(|(p, _)| *p != pos);
-        if let Some(ids) = self.block_entity_ids.as_mut() {
+        if let Some(c) = self.cold.as_deref_mut()
+            && let Some(ids) = c.block_entity_ids.as_mut()
+        {
             ids.remove(&pos);
             if ids.is_empty() {
-                self.block_entity_ids = None;
+                c.block_entity_ids = None;
             }
         }
+        self.prune_cold_if_empty();
         if self.block_entities.len() != before {
             self.invalidate_cache();
         }
@@ -892,6 +1061,48 @@ mod tests {
     use super::*;
     use crate::nbt_conv::{chunk_from_nbt, chunk_to_nbt};
     use mc_nbt::Tag;
+
+    #[test]
+    fn memory_floor_invariants_m1_m4_m5_dm3() {
+        use crate::light::{LightData, LAYER_BYTES};
+        // M1: LightData::DataZero stays <= 16 B, non-empty, non-homogeneous, wire-identical to Data([0; 2048]).
+        assert!(std::mem::size_of::<LightData>() <= 16);
+        let mut z = LightData::from_bytes(Box::new([0u8; LAYER_BYTES]));
+        z.compact_uniform();
+        assert!(matches!(z, LightData::DataZero));
+        assert!(z.exists());
+        assert!(!z.is_empty());
+        assert!(!z.is_homogeneous());
+        assert_eq!(z.get(3, 5, 7), 0);
+        let mut wb = Vec::new();
+        z.write_bytes(&mut wb);
+        assert_eq!(wb.len(), LAYER_BYTES);
+        assert!(wb.iter().all(|&b| b == 0));
+
+        // M5: Uniform section interning shares the exact same Arc allocation.
+        let s1 = Section::intern_uniform(0, 1);
+        let s2 = Section::intern_uniform(0, 1);
+        assert!(Arc::ptr_eq(&s1, &s2));
+
+        // DM3: Chunk inline size stays compact (<= 320 B vs ~560 B baseline) and
+        // SkyLightSources stays unpopulated on fresh/lit chunks.
+        assert!(
+            std::mem::size_of::<Chunk>() <= 320,
+            "Chunk inline size regressed to {} bytes",
+            std::mem::size_of::<Chunk>()
+        );
+        let c = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        assert!(!c.sky_sources.is_populated());
+
+        // M4: Round-tripping a clean chunk strips final Heightmaps and empty structures from `extra`,
+        // while preserving rare `_WG` heightmaps and non-empty structures verbatim.
+        let mut c2 = Chunk::new(ChunkPos::new(1, 2), HeightRange::OVERWORLD);
+        c2.light_correct = true;
+        let nbt = chunk_to_nbt(&c2);
+        let loaded = chunk_from_nbt(&nbt, HeightRange::OVERWORLD).unwrap().unwrap();
+        assert!(loaded.extra.is_empty(), "clean chunk extra should be empty, got {:?}", loaded.extra);
+        assert!(!loaded.sky_sources.is_populated(), "isLightOn=true load should defer sky_sources");
+    }
 
     /// A stored reference survives `chunk_to_nbt` → `chunk_from_nbt` (the region file round
     /// trip), counts up per reference, and leaves the other starts and `References` alone.

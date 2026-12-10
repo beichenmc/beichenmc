@@ -207,12 +207,19 @@ struct StoredPluginManifest {
 /// command manifests.
 pub struct Plugins {
     host: Option<PluginHost<ServerCtx>>,
+    is_capture: bool,
+    rng_seed: Option<u64>,
     dir: PathBuf,
     manifests: BTreeMap<String, StoredPluginManifest>,
     declared: HashMap<String, String>,
     listen_base: EventMask,
+    cached_listen_mask: EventMask,
+    cached_supports_block_physics: bool,
+    tick_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    any_data_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     captured_kinds: std::sync::Arc<[EventKind]>,
     cached_proxy: Option<GameSlot>,
+    proxy_listen_version: Option<u64>,
     published_listen: Option<(EventMask, u64)>,
 }
 
@@ -263,47 +270,41 @@ fn deliver_pending(mut deliver: impl FnMut(Event, Option<beichen_plugin_host::Gu
     DELIVERY_DEPTH.set(0);
 }
 
-/// Kick off the boot-time plugin precompile on a dedicated thread when the
-/// `compiler` (Cranelift JIT) feature is enabled. In runtime-only AOT builds
-/// (`--features wasm-plugins` without `wasm-jit`), plugins are precompiled
-/// ahead of time into `.cwasm` artifacts so prewarm is a no-op returning `None`.
-#[cfg(feature = "compiler")]
+/// Kick off boot-time plugin prewarm on a dedicated background thread while the
+/// server opens its levels. Pre-verifies `.cwasm` manifests (once per dir),
+/// compiles any cache misses when `compiler` is enabled, and parallel-deserializes
+/// all [`Component`]s into a shared runtime [`Engine`] returned as a
+/// [`beichen_plugin_host::PrewarmedBundle`] for [`Plugins::load`] to adopt directly.
 pub fn spawn_prewarm(
     config: &beichen_net::config::Config,
     features: &beichen_state::features::FeatureSet,
-) -> Option<std::thread::JoinHandle<()>> {
+) -> Option<beichen_state::hooks::PluginPrewarmHandle> {
     if !features.contains(beichen_state::features::Feature::Plugins) {
         return None;
     }
     let dir = plugins_dir(config);
-    let files: Vec<PathBuf> = discover_plugin_files(&dir)
-        .into_iter()
-        .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
-        .collect();
+    let files = discover_plugin_files(&dir);
     if files.is_empty() {
         return None;
     }
     let cache_dir = dir.join(".compiled");
     match std::thread::Builder::new()
         .name("plugin-prewarm".into())
-        .spawn(move || {
-            let fuel = files
-                .iter()
-                .any(|f| load_manifest_full(f).limits.fuel_per_call.is_some());
-            for (file, result) in
-                beichen_plugin_host::precompile_files(&cache_dir, &files, fuel)
-            {
-                match result {
-                    Ok(true) => {
-                        tracing::info!("plugin precompiled: {}", file.display())
-                    }
-                    Ok(false) => {
-                        tracing::debug!("plugin cache up-to-date: {}", file.display())
-                    }
-                    Err(e) => tracing::warn!(
-                        "plugin precompile failed {}: {e:#}",
-                        file.display()
-                    ),
+        .spawn(move || -> Option<Box<dyn std::any::Any + Send + 'static>> {
+            let fuel = files.iter().any(|f| manifest_has_fuel(f));
+            match beichen_plugin_host::prewarm_bundle(&dir, &cache_dir, &files, fuel) {
+                Ok(bundle) => {
+                    tracing::debug!(
+                        hits = bundle.cache_hits,
+                        misses = bundle.cache_misses,
+                        components = bundle.components.len(),
+                        "plugin prewarm bundle ready"
+                    );
+                    Some(Box::new(bundle))
+                }
+                Err(e) => {
+                    tracing::warn!("plugin prewarm bundle failed: {e:#}");
+                    None
                 }
             }
         }) {
@@ -313,14 +314,6 @@ pub fn spawn_prewarm(
             None
         }
     }
-}
-
-#[cfg(not(feature = "compiler"))]
-pub fn spawn_prewarm(
-    _config: &beichen_net::config::Config,
-    _features: &beichen_state::features::FeatureSet,
-) -> Option<std::thread::JoinHandle<()>> {
-    None
 }
 
 fn listen_of(base: EventMask, host: Option<&PluginHost<ServerCtx>>) -> EventMask {
@@ -333,15 +326,6 @@ fn listen_of(base: EventMask, host: Option<&PluginHost<ServerCtx>>) -> EventMask
         }
     }
     mask
-}
-
-fn publish_listen(base: EventMask, host: &PluginHost<ServerCtx>, server: HostPtr) {
-    let Some(mut ptr) = server else {
-        return;
-    };
-    let mask = listen_of(base, Some(host));
-    // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
-    unsafe { ptr.as_mut().set_listen_mask(mask) };
 }
 
 impl Plugins {
@@ -361,6 +345,32 @@ impl Plugins {
                 (f, manifest)
             })
             .collect();
+        if manifests.is_empty() {
+            // Defer Wasmtime `Engine` / Cranelift / epoch-ticker allocation when
+            // no plugins are present at boot; `ensure_host` materializes it on
+            // demand if an operator later runs `/plugin load <name>`.
+            tracing::debug!(
+                "no plugins found in {}; deferring Wasmtime host creation",
+                dir.display()
+            );
+            return Some(Self {
+                host: None,
+                is_capture: false,
+                rng_seed,
+                dir: dir.to_path_buf(),
+                manifests: BTreeMap::new(),
+                declared: HashMap::new(),
+                listen_base: EventMask::EMPTY,
+                cached_listen_mask: listen_of(EventMask::EMPTY, None),
+                cached_supports_block_physics: false,
+                tick_counter: std::sync::Arc::default(),
+                any_data_dirty: std::sync::Arc::default(),
+                captured_kinds: std::sync::Arc::from(Vec::new()),
+                cached_proxy: None,
+                proxy_listen_version: None,
+                published_listen: None,
+            });
+        }
         let host_limits = Limits {
             fuel_per_call: manifests
                 .iter()
@@ -368,23 +378,59 @@ impl Plugins {
             ..Limits::default()
         };
         let sp = host_ptr(server);
-        let ctx_dir = dir.to_path_buf();
-        let mut host = match PluginHost::with_limits(
-            move |name| ServerCtx::new(name.to_string(), &ctx_dir, rng_seed),
-            host_limits,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!("plugin host init failed: {e:#}; plugins disabled");
-                return None;
-            }
-        };
+        // Join the background prewarm thread BEFORE building `PluginHost` so we can
+        // adopt its shared runtime `Engine` and pre-deserialized `Component`s directly
+        // (zero second `.wasm` read, zero second SHA-256, zero second `manifest.txt` read).
         // SAFETY: `sp` is the live `&mut dyn HostOps` argument; no guest runs yet.
-        if let Some(h) = unsafe { sp.unwrap().as_mut().take_plugin_prewarm() } {
-            let _ = h.join();
+        let prewarmed: Option<beichen_plugin_host::PrewarmedBundle> = unsafe {
+            sp.unwrap().as_mut().take_plugin_prewarm()
         }
+        .and_then(|h| h.join().ok().flatten())
+        .and_then(|boxed| boxed.downcast::<beichen_plugin_host::PrewarmedBundle>().ok())
+        .map(|b| *b)
+        .filter(|bundle| bundle.fuel == host_limits.fuel_per_call.is_some());
+
+        let ctx_dir = dir.to_path_buf();
+        let tick_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let any_data_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tc = std::sync::Arc::clone(&tick_counter);
+        let ad = std::sync::Arc::clone(&any_data_dirty);
+        let factory = move |name: &str| {
+            ServerCtx::new_with_shared(
+                name.to_string(),
+                &ctx_dir,
+                rng_seed,
+                std::sync::Arc::clone(&tc),
+                std::sync::Arc::clone(&ad),
+            )
+        };
+        let (mut host, prewarmed_components) = match prewarmed {
+            Some(bundle) => match PluginHost::with_prewarmed_engine(
+                factory,
+                host_limits,
+                bundle.engine,
+                bundle.cache_hits,
+                bundle.cache_misses,
+            ) {
+                Ok(h) => (h, bundle.components),
+                Err(e) => {
+                    tracing::error!("plugin host init failed: {e:#}; plugins disabled");
+                    return None;
+                }
+            },
+            None => match PluginHost::with_limits(factory, host_limits) {
+                Ok(h) => (h, HashMap::new()),
+                Err(e) => {
+                    tracing::error!("plugin host init failed: {e:#}; plugins disabled");
+                    return None;
+                }
+            },
+        };
         host.set_cache_dir(Some(dir.join(".compiled")));
         host.set_vanilla_data_dir(mc_data::resolve_data_dir().ok());
+        // Pre-link all prewarmed components in parallel (`linker.instantiate_pre`)
+        // before running sequential `on-enable` hooks in deterministic manifest order.
+        let mut prepared_map = host.prepare_components_parallel(prewarmed_components);
         let mut declared = HashMap::new();
         let mut stored_manifests = BTreeMap::new();
         for (
@@ -407,23 +453,38 @@ impl Plugins {
             let mut permission_cache = None;
             let recipe_ids = crate::api::recipes::RecipeIds::default();
             let has_cmd_perms = !command_permissions.is_empty();
-            let loaded = host.load_file_with_limits(&file, limits, |ctx| {
-                ctx.state.recipe_ids = recipe_ids.clone();
-                // SAFETY: `sp` outlives this one synchronous on-enable call.
-                unsafe { ctx.install_server(sp) };
-                ctx.state.env_allow = env_allow;
-                ctx.state.perm_defaults = perm_defaults;
-                if has_cmd_perms {
-                    permission_cache = Some(ctx.state.perm_cache.clone());
+            let prepared = prepared_map.remove(&file).and_then(|res| match res {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(
+                        "plugin parallel instantiate_pre failed {}: {e:#}; retrying sequentially",
+                        file.display()
+                    );
+                    None
                 }
-                ctx.state.egress_allow = caps.egress_allow;
-                ctx.state.udp_allow = caps.udp_allow;
-                ctx.state.console_commands = caps.console_commands;
-                ctx.state.db_connection = caps.db_connection;
-                ctx.state.perms_writer = caps.perms_writer;
-                ctx.state.world_nbt = caps.world_nbt;
             });
-            host.for_each_ctx(|c| c.clear_server());
+            let loaded = {
+                // SAFETY: `sp` outlives this one synchronous on-enable call.
+                let _win = unsafe { ctx::ServerWindowGuard::enter(sp) };
+                let prepare_ctx = |ctx: &mut ServerCtx| {
+                    ctx.state.recipe_ids = recipe_ids.clone();
+                    ctx.state.env_allow = env_allow;
+                    ctx.state.perm_defaults = perm_defaults;
+                    if has_cmd_perms {
+                        permission_cache = Some(ctx.state.perm_cache.clone());
+                    }
+                    ctx.state.egress_allow = caps.egress_allow;
+                    ctx.state.udp_allow = caps.udp_allow;
+                    ctx.state.console_commands = caps.console_commands;
+                    ctx.state.db_connection = caps.db_connection;
+                    ctx.state.perms_writer = caps.perms_writer;
+                    ctx.state.world_nbt = caps.world_nbt;
+                };
+                match prepared {
+                    Some(prep) => host.load_prepared_with_limits(&file, prep, limits, prepare_ctx),
+                    None => host.load_file_with_limits(&file, limits, prepare_ctx),
+                }
+            };
             // SAFETY: on-enable window is closed; no guest context holds `sp`.
             let server = unsafe { sp.unwrap().as_mut() };
             match loaded {
@@ -458,33 +519,96 @@ impl Plugins {
             }
         }
         beichen_state::trim_allocator();
+        let cached_listen_mask = listen_of(EventMask::EMPTY, Some(&host));
+        let cached_supports_block_physics = host.any_supports_block_physics();
         Some(Self {
             host: Some(host),
+            is_capture: false,
+            rng_seed,
             dir: dir.to_path_buf(),
             manifests: stored_manifests,
             declared,
             listen_base: EventMask::EMPTY,
+            cached_listen_mask,
+            cached_supports_block_physics,
+            tick_counter,
+            any_data_dirty,
             captured_kinds: std::sync::Arc::from(Vec::new()),
             cached_proxy: None,
+            proxy_listen_version: None,
             published_listen: None,
         })
+    }
+
+    fn ensure_host(
+        &mut self,
+        fuel_per_call: Option<u64>,
+    ) -> Result<&mut PluginHost<ServerCtx>, String> {
+        if self.host.is_none() {
+            let ctx_dir = self.dir.clone();
+            let rng_seed = self.rng_seed;
+            let tc = std::sync::Arc::clone(&self.tick_counter);
+            let ad = std::sync::Arc::clone(&self.any_data_dirty);
+            let host_limits = Limits {
+                fuel_per_call,
+                ..Limits::default()
+            };
+            let mut host = PluginHost::with_limits(
+                move |name| {
+                    ServerCtx::new_with_shared(
+                        name.to_string(),
+                        &ctx_dir,
+                        rng_seed,
+                        std::sync::Arc::clone(&tc),
+                        std::sync::Arc::clone(&ad),
+                    )
+                },
+                host_limits,
+            )
+            .map_err(|e| format!("plugin host init failed: {e:#}"))?;
+            host.set_cache_dir(Some(self.dir.join(".compiled")));
+            host.set_vanilla_data_dir(mc_data::resolve_data_dir().ok());
+            self.host = Some(host);
+        }
+        Ok(self.host.as_mut().expect("host initialized"))
     }
 
     pub(crate) fn capture(listened: std::sync::Arc<[EventKind]>) -> Self {
         Self {
             host: None,
+            is_capture: true,
+            rng_seed: None,
             dir: PathBuf::new(),
             manifests: BTreeMap::new(),
             declared: HashMap::new(),
             listen_base: EventMask::EMPTY,
+            cached_listen_mask: listen_of(EventMask::EMPTY, None),
+            cached_supports_block_physics: false,
+            tick_counter: std::sync::Arc::default(),
+            any_data_dirty: std::sync::Arc::default(),
             captured_kinds: listened,
             cached_proxy: None,
+            proxy_listen_version: None,
             published_listen: None,
         }
     }
 
+    pub(crate) fn set_listen_base(&mut self, base: EventMask) {
+        self.listen_base = base;
+        self.refresh_caches();
+    }
+
+    #[inline]
+    fn refresh_caches(&mut self) {
+        self.cached_listen_mask = listen_of(self.listen_base, self.host.as_ref());
+        self.cached_supports_block_physics = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.any_supports_block_physics());
+    }
+
     pub(crate) fn is_capture(&self) -> bool {
-        self.host.is_none()
+        self.is_capture
     }
 
     pub fn declared_commands(&self) -> Vec<String> {
@@ -492,11 +616,19 @@ impl Plugins {
     }
 
     pub fn owner_of(&self, label: &str) -> Option<&str> {
-        self.declared.get(&label.to_lowercase()).map(|s| s.as_str())
+        if label.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.declared.get(label).map(|s| s.as_str())
+        } else {
+            self.declared.get(&label.to_lowercase()).map(|s| s.as_str())
+        }
     }
 
     pub fn is_plugin_command(&self, name: &str) -> bool {
-        self.declared.contains_key(&name.to_lowercase())
+        if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.declared.contains_key(name)
+        } else {
+            self.declared.contains_key(&name.to_lowercase())
+        }
     }
 
     pub fn any_enabled(&self) -> bool {
@@ -507,8 +639,9 @@ impl Plugins {
         self.host.as_ref().map_or(0, |h| h.plugin_count())
     }
 
+    #[inline]
     pub fn listen_mask(&self) -> EventMask {
-        listen_of(self.listen_base, self.host.as_ref())
+        self.cached_listen_mask
     }
 
     pub fn has_enabled_handler(&self, kind: EventKind) -> bool {
@@ -522,8 +655,9 @@ impl Plugins {
         self.host.as_ref().is_some_and(|h| h.any_supports_tick_batch())
     }
 
+    #[inline]
     pub fn supports_block_physics(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| h.any_supports_block_physics())
+        self.cached_supports_block_physics
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -537,12 +671,12 @@ impl Plugins {
         moved_to: &[mc_data::math::BlockPos],
         destroyed: &[mc_data::math::BlockPos],
     ) -> bool {
+        if !self.cached_supports_block_physics {
+            return true;
+        }
         let Some(host) = self.host.as_mut() else {
             return true;
         };
-        if !host.any_supports_block_physics() {
-            return true;
-        }
         let to_wit = |p: mc_data::math::BlockPos| beichen_plugin_host::BlockPhysicsPos {
             x: p.x,
             y: p.y,
@@ -561,12 +695,12 @@ impl Plugins {
         to: mc_data::math::BlockPos,
         fluid: &str,
     ) -> bool {
+        if !self.cached_supports_block_physics {
+            return true;
+        }
         let Some(host) = self.host.as_mut() else {
             return true;
         };
-        if !host.any_supports_block_physics() {
-            return true;
-        }
         let f = beichen_plugin_host::BlockPhysicsPos {
             x: from.x,
             y: from.y,
@@ -587,12 +721,12 @@ impl Plugins {
         target: mc_data::math::BlockPos,
         block: &str,
     ) -> bool {
+        if !self.cached_supports_block_physics {
+            return true;
+        }
         let Some(host) = self.host.as_mut() else {
             return true;
         };
-        if !host.any_supports_block_physics() {
-            return true;
-        }
         let s = beichen_plugin_host::BlockPhysicsPos {
             x: source.x,
             y: source.y,
@@ -616,12 +750,14 @@ impl Plugins {
     pub fn guest_enabled(&self, name: &str) -> bool {
         match &self.host {
             Some(h) => h.is_enabled(name),
-            None => true,
+            None => self.is_capture,
         }
     }
 
     pub fn channel_listened(&self, channel: &str) -> bool {
-        self.host.as_ref().is_none_or(|h| h.channel_listened(channel))
+        self.host
+            .as_ref()
+            .map_or(self.is_capture, |h| h.channel_listened(channel))
     }
 
     pub fn plugin_files(&self) -> Vec<beichen_plugin_host::PluginInfo> {
@@ -684,28 +820,40 @@ impl Plugins {
         f: &mut dyn FnMut(&mut PluginHost<ServerCtx>),
     ) {
         let base = self.listen_base;
+        let cached_listen_mask = &mut self.cached_listen_mask;
+        let cached_supports_block_physics = &mut self.cached_supports_block_physics;
         let cached_proxy_slot = &mut self.cached_proxy;
+        let proxy_listen_version = &mut self.proxy_listen_version;
         let published_listen = &mut self.published_listen;
         let host = self
             .host
             .as_mut()
             .expect("guest windows open only on the live host, never on the capture proxy");
-        host.for_each_ctx(|c| unsafe { c.install_server(server) });
+        // ET6: single tick-thread `Cell<HostPtr>` window (1 TLS write instead of 2*N Store touches).
+        let _server_guard = unsafe { ctx::ServerWindowGuard::enter(server) };
         let shadowed = server.map(|mut ptr| {
-            let listened = host.listened_kinds_shared();
+            let cur_ver = host.listen_version();
             let proxy_slot = match cached_proxy_slot.take() {
                 Some(mut slot) => {
-                    if let Some(pg) = slot
-                        .as_deref_mut()
-                        .and_then(|g| g.as_any_mut())
-                        .and_then(|a| a.downcast_mut::<PluginGame>())
-                        && !std::sync::Arc::ptr_eq(&pg.plugins.captured_kinds, &listened)
-                    {
-                        pg.plugins.captured_kinds = listened;
+                    if *proxy_listen_version != Some(cur_ver) {
+                        let listened = host.listened_kinds_shared();
+                        if let Some(pg) = slot
+                            .as_deref_mut()
+                            .and_then(|g| g.as_any_mut())
+                            .and_then(|a| a.downcast_mut::<PluginGame>())
+                            && !std::sync::Arc::ptr_eq(&pg.plugins.captured_kinds, &listened)
+                        {
+                            pg.plugins.captured_kinds = listened;
+                        }
+                        *proxy_listen_version = Some(cur_ver);
                     }
                     slot
                 }
-                None => GameSlot::shadow(Some(PluginGame::capture_proxy(listened))),
+                None => {
+                    let listened = host.listened_kinds_shared();
+                    *proxy_listen_version = Some(cur_ver);
+                    GameSlot::shadow(Some(PluginGame::capture_proxy(listened)))
+                }
             };
             unsafe { ptr.as_mut().swap_game_slot(proxy_slot) }
         });
@@ -717,7 +865,6 @@ impl Plugins {
         }
         impl Drop for Window<'_> {
             fn drop(&mut self) {
-                self.host.for_each_ctx(|c| c.clear_server());
                 if let (Some(prev), Some(mut ptr)) = (self.shadowed.take(), self.server) {
                     let proxy = unsafe { ptr.as_mut().swap_game_slot(prev) };
                     *self.cached_proxy = Some(proxy);
@@ -734,11 +881,16 @@ impl Plugins {
         let trapped = guard.host.take_disabled_plugins();
         if !trapped.is_empty() {
             Self::cleanup_trapped_plugins(guard.host, &trapped);
+            *cached_supports_block_physics = guard.host.any_supports_block_physics();
         }
-        if server.is_some() {
-            let key = (base, guard.host.listen_version());
-            if *published_listen != Some(key) {
-                publish_listen(base, &*guard.host, server);
+        let key = (base, guard.host.listen_version());
+        if *published_listen != Some(key) {
+            let mask = listen_of(base, Some(&*guard.host));
+            *cached_listen_mask = mask;
+            *cached_supports_block_physics = guard.host.any_supports_block_physics();
+            if let Some(mut ptr) = server {
+                // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
+                unsafe { ptr.as_mut().set_listen_mask(mask) };
                 *published_listen = Some(key);
             }
         }
@@ -784,8 +936,11 @@ impl Plugins {
     }
 
     pub(crate) fn dispatch_no_inner(&mut self, server: HostPtr, event: Event) -> Event {
-        if self.host.is_none() {
+        if self.is_capture {
             capture(event.clone(), None);
+            return event;
+        }
+        if self.host.is_none() {
             return event;
         }
         let win = PluginWindow::new();
@@ -794,15 +949,55 @@ impl Plugins {
         out
     }
 
+    pub(crate) fn dispatch_unbatched_only(
+        &mut self,
+        server: HostPtr,
+        mut event: Event,
+        inner: impl FnOnce(&mut Event),
+    ) -> Event {
+        if self.is_capture {
+            capture(event.clone(), None);
+            return event;
+        }
+        if self.host.is_none() {
+            inner(&mut event);
+            return event;
+        }
+        let mut win = PluginWindow::new();
+        let out = self.windowed(server, |host| {
+            host.dispatch_unbatched_only(event, |e| win.native(|| inner(e)))
+        });
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    pub(crate) fn dispatch_no_inner_unbatched_only(&mut self, server: HostPtr, event: Event) -> Event {
+        if self.is_capture {
+            capture(event.clone(), None);
+            return event;
+        }
+        if self.host.is_none() {
+            return event;
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.dispatch_unbatched_only(event, |_| {}));
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
     pub(crate) fn dispatch_with_gui(
         &mut self,
         server: HostPtr,
-        event: Event,
+        mut event: Event,
         owner: Option<beichen_plugin_host::GuiOwner>,
         inner: impl FnOnce(&mut Event),
     ) -> Event {
-        if self.host.is_none() {
+        if self.is_capture {
             capture(event.clone(), owner);
+            return event;
+        }
+        if self.host.is_none() {
+            inner(&mut event);
             return event;
         }
         let mut win = PluginWindow::new();
@@ -891,10 +1086,14 @@ impl Plugins {
         let due = host.take_due_tasks();
         if due.is_empty() {
             host.run_tasks(due);
-            if server.is_some() {
-                let key = (base, host.listen_version());
-                if self.published_listen != Some(key) {
-                    publish_listen(base, host, server);
+            let key = (base, host.listen_version());
+            if self.published_listen != Some(key) {
+                let mask = listen_of(base, Some(host));
+                self.cached_listen_mask = mask;
+                self.cached_supports_block_physics = host.any_supports_block_physics();
+                if let Some(mut ptr) = server {
+                    // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
+                    unsafe { ptr.as_mut().set_listen_mask(mask) };
                     self.published_listen = Some(key);
                 }
             }
@@ -931,8 +1130,28 @@ impl Drop for Plugins {
 impl Plugins {
 
     pub fn begin_tick(&mut self) {
-        self.ctxs(|c| c.state.begin_tick());
-        self.ctxs(|c| c.state.tick_persistence());
+        self.tick_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .any_data_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let mut still_dirty = false;
+            self.ctxs(|c| {
+                c.state.tick_persistence();
+                if c.state.data_dirty
+                    || c.state
+                        .data_refused
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    still_dirty = true;
+                }
+            });
+            if still_dirty {
+                self.any_data_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     pub fn replay_join(&mut self, server: &mut dyn HostOps, eid: i32) {
@@ -940,7 +1159,11 @@ impl Plugins {
     }
 
     pub fn forget_personal_sidebar(&mut self, player: uuid::Uuid) {
-        self.ctxs(|c| c.state.forget_personal_sidebar(player));
+        self.ctxs(|c| c.forget_personal_sidebar(player));
+    }
+
+    pub fn on_player_quit(&mut self, player: uuid::Uuid) {
+        self.ctxs(|c| c.on_player_quit(player));
     }
 
     /// Execute a runtime WASM plugin administration operation (`/plugin list|load|reload|unload`).
@@ -949,12 +1172,12 @@ impl Plugins {
         server: &mut dyn HostOps,
         op: PluginAdminOp,
     ) -> Result<String, String> {
-        if self.host.is_none() {
+        if self.is_capture {
             return Err("Cannot manage plugins from inside a plugin callback.".into());
         }
         match op {
             PluginAdminOp::List => {
-                let list = self.host.as_ref().unwrap().plugins();
+                let list = self.host.as_ref().map_or_else(Vec::new, |h| h.plugins());
                 if list.is_empty() {
                     return Ok("Loaded plugins (0): none".into());
                 }
@@ -1010,11 +1233,11 @@ impl Plugins {
         let recipe_ids = crate::api::recipes::RecipeIds::default();
         let sp = host_ptr(server);
         let loaded = {
-            let host = self.host.as_mut().unwrap();
-            let res = host.load_file_with_limits(&file, limits, |ctx| {
+            let host = self.ensure_host(limits.fuel_per_call)?;
+            // SAFETY: `sp` outlives this synchronous on-enable call.
+            let _win = unsafe { ctx::ServerWindowGuard::enter(sp) };
+            host.load_file_with_limits(&file, limits, |ctx| {
                 ctx.state.recipe_ids = recipe_ids.clone();
-                // SAFETY: `sp` outlives this synchronous on-enable call.
-                unsafe { ctx.install_server(sp) };
                 ctx.state.env_allow = env_allow;
                 ctx.state.perm_defaults = perm_defaults;
                 if has_cmd_perms {
@@ -1026,9 +1249,7 @@ impl Plugins {
                 ctx.state.db_connection = caps.db_connection;
                 ctx.state.perms_writer = caps.perms_writer;
                 ctx.state.world_nbt = caps.world_nbt;
-            });
-            host.for_each_ctx(|c| c.clear_server());
-            res
+            })
         };
         // SAFETY: guest call window closed; no guest context holds `sp`.
         let server = unsafe { sp.unwrap().as_mut() };
@@ -1070,8 +1291,7 @@ impl Plugins {
         let canonical = self
             .host
             .as_ref()
-            .unwrap()
-            .canonical_name(&stem)
+            .and_then(|h| h.canonical_name(&stem))
             .ok_or_else(|| format!("Plugin '{stem}' is not loaded (use /plugin load {stem})."))?;
         let file = resolve_plugin_file(&self.dir, &canonical).ok_or_else(|| {
             format!(
@@ -1098,19 +1318,16 @@ impl Plugins {
         let sp = host_ptr(server);
         let reloaded = {
             let host = self.host.as_mut().unwrap();
-            let res = host.reload_file_with_limits(
+            // SAFETY: `sp` outlives this synchronous on-disable/on-enable sequence.
+            let _win = unsafe { ctx::ServerWindowGuard::enter(sp) };
+            host.reload_file_with_limits(
                 &canonical,
                 &file,
                 limits,
-                |ctx| {
-                    // SAFETY: `sp` outlives this synchronous on-disable call.
-                    unsafe { ctx.install_server(sp) };
-                },
+                |_ctx| {},
                 cleanup_plugin_ctx,
                 |ctx| {
                     ctx.state.recipe_ids = recipe_ids.clone();
-                    // SAFETY: `sp` outlives this synchronous on-enable call.
-                    unsafe { ctx.install_server(sp) };
                     ctx.state.env_allow = env_allow;
                     ctx.state.perm_defaults = perm_defaults;
                     if has_cmd_perms {
@@ -1123,9 +1340,7 @@ impl Plugins {
                     ctx.state.perms_writer = caps.perms_writer;
                     ctx.state.world_nbt = caps.world_nbt;
                 },
-            );
-            host.for_each_ctx(|c| c.clear_server());
-            res
+            )
         };
         // SAFETY: guest call window closed; no guest context holds `sp`.
         let server = unsafe { sp.unwrap().as_mut() };
@@ -1180,22 +1395,14 @@ impl Plugins {
         let canonical = self
             .host
             .as_ref()
-            .unwrap()
-            .canonical_name(&stem)
+            .and_then(|h| h.canonical_name(&stem))
             .ok_or_else(|| format!("Plugin '{stem}' is not loaded."))?;
         let sp = host_ptr(server);
         let res = {
             let host = self.host.as_mut().unwrap();
-            let r = host.unload_with(
-                &canonical,
-                |ctx| {
-                    // SAFETY: `sp` outlives this synchronous on-disable call.
-                    unsafe { ctx.install_server(sp) };
-                },
-                cleanup_plugin_ctx,
-            );
-            host.for_each_ctx(|c| c.clear_server());
-            r
+            // SAFETY: `sp` outlives this synchronous on-disable call.
+            let _win = unsafe { ctx::ServerWindowGuard::enter(sp) };
+            host.unload_with(&canonical, |_ctx| {}, cleanup_plugin_ctx)
         };
         // SAFETY: guest call window closed; no guest context holds `sp`.
         let server = unsafe { sp.unwrap().as_mut() };
@@ -1218,11 +1425,11 @@ impl Plugins {
     }
 
     fn sync_listen_mask(&mut self, server: &mut dyn HostOps) {
+        self.refresh_caches();
         let Some(host) = self.host.as_ref() else {
             return;
         };
-        let mask = listen_of(self.listen_base, Some(host));
-        server.set_listen_mask(mask);
+        server.set_listen_mask(self.cached_listen_mask);
         self.published_listen = Some((self.listen_base, host.listen_version()));
     }
 }
@@ -1233,7 +1440,6 @@ fn cleanup_plugin_ctx(ctx: &mut ServerCtx) {
     }
     ctx.state.flush_data();
     crate::api::recipes::cleanup_plugin_recipes(&ctx.plugin, &ctx.state.recipe_ids);
-    ctx.clear_server();
 }
 
 fn register_manifest_commands(
@@ -1548,6 +1754,26 @@ struct Manifest {
     perm_defaults: HashMap<String, PermDefault>,
     command_permissions: Vec<(Vec<String>, PluginCommandPermRule)>,
     caps: ManifestCaps,
+}
+
+/// Fast check used by `spawn_prewarm` to determine whether a plugin manifest sets
+/// `[limits] fuel_per_call` without running the full `load_manifest_full` TOML parse twice.
+fn manifest_has_fuel(wasm_file: &std::path::Path) -> bool {
+    let manifest = wasm_file.with_extension("toml");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return false;
+    };
+    if !text.contains("fuel_per_call") {
+        return false;
+    }
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    doc.get("limits")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("fuel_per_call"))
+        .and_then(|v| v.as_integer())
+        .is_some_and(|v| v > 0)
 }
 
 fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {

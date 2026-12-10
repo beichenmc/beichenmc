@@ -358,6 +358,12 @@ fn poi_competitor_scan(server: &mut beichen_state::ServerState, eid: i32) {
     let level = server.entity_level(eid);
     let Some(snap) = snapshot(server, eid) else { return };
     let Some(site) = snap.job_site else { return };
+    // O(1) fast path: when <= 1 live villager in this level claims `site`, no
+    // rival can exist (skips POI lookup, 48-block spatial query, and sort).
+    crate::mobs::ensure_mob_snapshot(server, level);
+    if !server.mob_ai().contested_job_sites.contains(&site) {
+        return;
+    }
     // `level.getPoiManager().getType(pos.pos())` — no POI type,
     // no scan.
     let Some(poi_name) = server
@@ -953,6 +959,7 @@ fn assign_profession_from_job_site(server: &mut beichen_state::ServerState, eid:
                 *job_site = Some(site);
             }
         }
+        server.mob_ai_mut().contested_job_sites.insert(site);
     }
     with_brain_mut(server, eid, |brain| {
         brain.set(
@@ -1572,12 +1579,12 @@ pub fn refresh_brain(server: &mut beichen_state::ServerState, eid: i32) {
         .ai
         .brain
         .as_ref()
-        .map(|b| b.memories.iter().map(|(k, v)| (*k, v.clone())).collect())
+        .map(Brain::pack_memories)
         .unwrap_or_default();
     make_brain(mob);
     if let Some(brain) = mob.ai.brain.as_mut() {
         for (ty, slot) in packed {
-            brain.memories.insert(ty, slot);
+            brain.restore_memory(ty, slot);
         }
     }
 }
@@ -2423,7 +2430,23 @@ pub fn kick_villager_out_of_bed(server: &mut beichen_state::ServerState, level: 
         max_y: bed.y as f64 + 1.0,
         max_z: bed.z as f64 + 1.0,
     };
-    let sleeper = server.level(level).entities.iter().find_map(|e| {
+    let nearby = server
+        .level_mut(level)
+        .entities
+        .nearby_entity_eids_in_order(Aabb {
+            min_x: cell.min_x - 1.0,
+            min_y: cell.min_y - 1.0,
+            min_z: cell.min_z - 1.0,
+            max_x: cell.max_x + 1.0,
+            max_y: cell.max_y + 1.0,
+            max_z: cell.max_z + 1.0,
+        });
+    let entities = &server.level(level).entities;
+    let sleeper = nearby.into_iter().find_map(|id| {
+        let e = entities.get(id)?;
+        if e.removed {
+            return None;
+        }
         let EntData::Mob(mob) = &e.data else { return None };
         let beichen_player::entity::living::MobVariant::Villager { sleeping: true, .. } = &mob.variant else {
             return None;
@@ -2474,8 +2497,13 @@ fn spawn_golem_if_needed(
         return;
     }
     // `AABB villagerSearchBox = this.getBoundingBox().inflate(10, 10, 10)`.
+    let lo = Vec3::new(snap.center.x - 10.5, snap.center.y - 10.5, snap.center.z - 10.5);
+    let hi = Vec3::new(snap.center.x + 10.5, snap.center.y + 10.5, snap.center.z + 10.5);
+    let candidates = store_mobs_in_box_ordered(server, level, lo, hi);
     let mut wanters: Vec<i32> = Vec::new();
-    for e in server.level(level).entities.iter() {
+    let entities = &server.level(level).entities;
+    for other_eid in candidates {
+        let Some(e) = entities.get(other_eid) else { continue };
         let EntData::Mob(mob) = &e.data else { continue };
         if mob.type_name() != "minecraft:villager" {
             continue;

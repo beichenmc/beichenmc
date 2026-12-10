@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::aquifer::FluidPicker;
 use crate::blender::Blender;
 use crate::biome_source::BiomeSource;
-use crate::climate::Sampler;
+use crate::climate::{Sampler, TargetPoint};
 use crate::noise_chunk::NoiseChunk;
 use crate::random_state::RandomState;
 use crate::structure::beardifier::Beardifier;
@@ -71,6 +71,21 @@ pub fn fill_blocks_into(
     fill_into(noise, settings, out);
 }
 
+/// Shared read-only all-air section backing lazy unallocated sections (`FG8`).
+static ZERO_SECTION: [u16; 4096] = [0u16; 4096];
+
+#[inline]
+fn alloc_zeroed_section() -> Box<[u16; 4096]> {
+    let layout = std::alloc::Layout::new::<[u16; 4096]>();
+    // SAFETY: `[u16; 4096]` is plain zero-initializable data.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut [u16; 4096] };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `ptr` was allocated with `layout` for `[u16; 4096]` and zero-initialized.
+    unsafe { Box::from_raw(ptr) }
+}
+
 /// Noise-stage protochunk: packed section states, per-section 4×4×4 biome
 /// palettes, WORLD_SURFACE_WG / OCEAN_FLOOR_WG heightmaps and the fluid
 /// post-processing marks (`ProtoChunk.setBlockState`,
@@ -97,12 +112,21 @@ pub struct ProtoChunkSections {
     pub gen_depth: i32,
     pub chunk_x: i32,
     pub chunk_z: i32,
-    /// One 4096-entry section per 16-high slice, index `(y - min_y) >> 4`.
-    sections: Vec<[u16; 4096]>,
+    /// Lazy 4096-entry sections per 16-high slice, index `(y - min_y) >> 4` (`FG8`).
+    /// `None` represents an all-air (`0`) section and is allocated on first non-air write.
+    sections: Vec<Option<Box<[u16; 4096]>>>,
+    /// Bitmask of allocated section indices `< 32` for O(1) top-section lookup.
+    allocated_mask: u32,
     /// One 64-entry biome palette per section (`PalettedContainer<Holder<Biome>>`,
     /// `Strategy` index `(y<<2|z)<<2|x` — `Strategy` with 2 bits/axis),
     /// values = synced `minecraft:worldgen/biome` ids.
     biome_sections: Vec<[u16; 64]>,
+    /// 256-bit presence mask of biome IDs `< 256` stored in `biome_sections`,
+    /// maintained during `fill_biomes_from_noise` / `set_biome_quart` so
+    /// decoration skips scanning all `24 × 64 = 1,536` quarts.
+    present_biomes: [u64; 4],
+    /// Sorted unique biome IDs `>= 256` present in `biome_sections` (empty in vanilla).
+    present_biomes_overflow: Vec<u16>,
     /// `Heightmap.Types.WORLD_SURFACE_WG` first-available Y (`Heightmap`).
     pub world_surface_wg: [i32; 256],
     /// `Heightmap.Types.OCEAN_FLOOR_WG`.
@@ -149,8 +173,11 @@ impl ProtoChunkSections {
             gen_depth,
             chunk_x,
             chunk_z,
-            sections: vec![[0; 4096]; n],
+            sections: vec![None; n],
+            allocated_mask: 0,
             biome_sections: vec![[0; 64]; n],
+            present_biomes: [0; 4],
+            present_biomes_overflow: Vec::new(),
             world_surface_wg: [min_y; 256],
             ocean_floor_wg: [min_y; 256],
             post_processing: Vec::new(),
@@ -176,7 +203,10 @@ impl ProtoChunkSections {
     #[inline(always)]
     pub fn get(&self, local_x: usize, y: i32, local_z: usize) -> BlockState {
         match self.section_index(y) {
-            Some(s) => BlockState(self.sections[s][Self::pack(local_x, (y as usize) & 15, local_z)]),
+            Some(s) => match &self.sections[s] {
+                Some(sec) => BlockState(sec[Self::pack(local_x, (y as usize) & 15, local_z)]),
+                None => BlockState::AIR,
+            },
             None => BlockState::AIR,
         }
     }
@@ -184,18 +214,61 @@ impl ProtoChunkSections {
     #[inline(always)]
     pub fn set(&mut self, local_x: usize, y: i32, local_z: usize, state: BlockState) {
         if let Some(s) = self.section_index(y) {
-            self.sections[s][Self::pack(local_x, (y as usize) & 15, local_z)] = state.0;
+            if state.0 == 0 && self.sections[s].is_none() {
+                return;
+            }
+            let sec = self.section_mut(s);
+            sec[Self::pack(local_x, (y as usize) & 15, local_z)] = state.0;
         }
     }
 
     #[inline(always)]
-    pub(crate) fn raw_sections(&self) -> &[[u16; 4096]] {
+    pub(crate) fn raw_sections(&self) -> &[Option<Box<[u16; 4096]>>] {
         &self.sections
     }
 
+    /// Returns `Some(&[u16; 4096])` when the section was allocated (may contain non-air
+    /// blocks) or `None` when guaranteed all-air (`FG8`).
+    #[inline(always)]
+    pub fn raw_section_opt(&self, section_y_index: usize) -> Option<&[u16; 4096]> {
+        self.sections.get(section_y_index).and_then(|s| s.as_deref())
+    }
+
+    /// Number of heap-allocated sections currently held by this proto chunk.
+    #[inline]
+    pub fn allocated_section_count(&self) -> usize {
+        if self.sections.len() <= 32 {
+            self.allocated_mask.count_ones() as usize
+        } else {
+            self.sections.iter().filter(|s| s.is_some()).count()
+        }
+    }
+
+    /// Maximum `ocean_floor_wg` across all 256 columns (L1-resident reduction, ~10 ns).
+    #[inline]
+    pub fn max_ocean_floor_wg(&self) -> i32 {
+        let mut m = self.min_y;
+        for &v in &self.ocean_floor_wg {
+            if v > m {
+                m = v;
+            }
+        }
+        m
+    }
+
     pub(crate) fn highest_non_empty_section(&self) -> Option<usize> {
-        for s in (0..self.sections.len()).rev() {
-            let sec = &self.sections[s];
+        let top = if self.sections.len() <= 32 {
+            if self.allocated_mask == 0 {
+                return None;
+            }
+            (31 - self.allocated_mask.leading_zeros()) as usize
+        } else {
+            self.sections.len().checked_sub(1)?
+        };
+        for s in (0..=top).rev() {
+            let Some(sec) = self.sections[s].as_deref() else {
+                continue;
+            };
             let mut acc = 0u64;
             for chunk in sec.chunks_exact(4) {
                 acc |= (chunk[0] as u64)
@@ -243,7 +316,12 @@ impl ProtoChunkSections {
     /// without a heightmap update (a stored chunk, `feature_chunk_from_stored`): each column is scanned from the top
     /// for the first matching block, `NOT_AIR` for WORLD_SURFACE_WG and the motion-blocking test for OCEAN_FLOOR_WG.
     pub fn prime_worldgen_heightmaps(&mut self) {
-        let top = self.min_y + self.height - 1;
+        let Some(top_sec) = self.highest_non_empty_section() else {
+            self.world_surface_wg.fill(self.min_y);
+            self.ocean_floor_wg.fill(self.min_y);
+            return;
+        };
+        let top = (self.min_y + ((top_sec as i32 + 1) << 4) - 1).min(self.min_y + self.height - 1);
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let (mut ws, mut of) = (self.min_y, self.min_y);
@@ -351,6 +429,38 @@ impl ProtoChunkSections {
             self.height,
             blender,
         );
+        self.rebuild_present_biomes();
+    }
+
+    #[inline]
+    fn record_present_biome(&mut self, biome: u16) {
+        if biome < 256 {
+            let idx = (biome >> 6) as usize;
+            self.present_biomes[idx] |= 1u64 << (biome & 63);
+        } else if !self.present_biomes_overflow.contains(&biome) {
+            self.present_biomes_overflow.push(biome);
+        }
+    }
+
+    fn rebuild_present_biomes(&mut self) {
+        self.present_biomes = [0; 4];
+        self.present_biomes_overflow.clear();
+        for section in &self.biome_sections {
+            for &b in section {
+                if b < 256 {
+                    self.present_biomes[(b >> 6) as usize] |= 1u64 << (b & 63);
+                } else if !self.present_biomes_overflow.contains(&b) {
+                    self.present_biomes_overflow.push(b);
+                }
+            }
+        }
+    }
+
+    /// Returns the bitmask of biome IDs `< 256` and any overflow IDs `>= 256`
+    /// present in this chunk's biome palettes.
+    #[inline]
+    pub fn present_biomes_mask(&self) -> (&[u64; 4], &[u16]) {
+        (&self.present_biomes, &self.present_biomes_overflow)
     }
 
     /// Publishes this chunk's palette to `shared`, where the neighbour caches of other threads find it.
@@ -362,6 +472,7 @@ impl ProtoChunkSections {
     /// Used to build a chunk from its stored content (`SerializableChunkData.parse`, `biome_at` for reads).
     pub fn set_biome_quart(&mut self, section_y_index: usize, x: usize, y: usize, z: usize, biome: u16) {
         self.biome_sections[section_y_index][palette_pack(x, y, z)] = biome;
+        self.record_present_biome(biome);
     }
 
     /// Read one palette entry for tests (`Section.getNoiseBiome`,
@@ -374,13 +485,17 @@ impl ProtoChunkSections {
         &self.biome_sections[section_y_index]
     }
 
+    #[inline(always)]
     pub fn section(&self, section_y_index: usize) -> &[u16; 4096] {
-        &self.sections[section_y_index]
+        self.sections[section_y_index].as_deref().unwrap_or(&ZERO_SECTION)
     }
 
     #[inline(always)]
     pub(crate) fn section_mut(&mut self, section_y_index: usize) -> &mut [u16; 4096] {
-        &mut self.sections[section_y_index]
+        if section_y_index < 32 {
+            self.allocated_mask |= 1u32 << section_y_index;
+        }
+        self.sections[section_y_index].get_or_insert_with(alloc_zeroed_section)
     }
 
     #[inline(always)]
@@ -593,6 +708,7 @@ const SHARED_PALETTE_SHARDS: usize = 32;
 #[repr(align(64))]
 struct SharedPaletteShard {
     palettes: parking_lot::Mutex<GenerationalMemo<(i32, i32), Arc<Vec<[u16; 64]>>>>,
+    targets: parking_lot::Mutex<GenerationalMemo<(i32, i32, i32), TargetPoint>>,
 }
 
 /// The biome palettes of the chunks one world's generator threads have filled, shared by their [`BiomePaletteCache`]s.
@@ -610,13 +726,18 @@ const SHARED_PALETTE_GENERATION: usize = 2048;
 impl Default for SharedBiomePalettes {
     fn default() -> Self {
         let per_shard = (SHARED_PALETTE_GENERATION / SHARED_PALETTE_SHARDS).max(16);
+        let targets_per_shard = (SHARED_TARGET_GENERATION / SHARED_PALETTE_SHARDS).max(64);
         Self {
             shards: Box::new(std::array::from_fn(|_| SharedPaletteShard {
                 palettes: parking_lot::Mutex::new(GenerationalMemo::new(per_shard)),
+                targets: parking_lot::Mutex::new(GenerationalMemo::new(targets_per_shard)),
             })),
         }
     }
 }
+
+/// Shared quart climate target entries per generation across all shards.
+const SHARED_TARGET_GENERATION: usize = 32_768;
 
 impl SharedBiomePalettes {
     #[inline]
@@ -627,12 +748,28 @@ impl SharedBiomePalettes {
         &self.shards[((h ^ (h >> 16)) as usize) & (SHARED_PALETTE_SHARDS - 1)]
     }
 
+    #[inline]
+    fn target_shard_of(&self, key: (i32, i32, i32)) -> &SharedPaletteShard {
+        let h = (key.0 as u32).wrapping_mul(0x9E37_79B1)
+            ^ (key.1 as u32).wrapping_mul(0x85EB_CA77)
+            ^ (key.2 as u32).wrapping_mul(0xC2B2_AE35);
+        &self.shards[((h ^ (h >> 16)) as usize) & (SHARED_PALETTE_SHARDS - 1)]
+    }
+
     fn get(&self, key: (i32, i32)) -> Option<Arc<Vec<[u16; 64]>>> {
         self.shard_of(key).palettes.lock().get(&key).cloned()
     }
 
     fn publish(&self, key: (i32, i32), palette: Arc<Vec<[u16; 64]>>) {
         self.shard_of(key).palettes.lock().insert(key, palette);
+    }
+
+    fn get_target(&self, key: (i32, i32, i32)) -> Option<TargetPoint> {
+        self.target_shard_of(key).targets.lock().get(&key).copied()
+    }
+
+    fn publish_target(&self, key: (i32, i32, i32), target: TargetPoint) {
+        self.target_shard_of(key).targets.lock().insert(key, target);
     }
 }
 
@@ -743,7 +880,15 @@ impl BiomePaletteCache {
                 let target = match self.quart_targets.get(&key) {
                     Some(target) => *target,
                     None => {
-                        let target = sampler.sample(quart_x, quart_y, quart_z);
+                        let target = if let Some(t) = self.shared.as_ref().and_then(|s| s.get_target(key)) {
+                            t
+                        } else {
+                            let t = sampler.sample(quart_x, quart_y, quart_z);
+                            if let Some(s) = &self.shared {
+                                s.publish_target(key, t);
+                            }
+                            t
+                        };
                         self.quart_targets.insert(key, target);
                         target
                     }

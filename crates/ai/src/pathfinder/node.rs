@@ -5,45 +5,65 @@ use mc_data::math::{BlockPos, Vec3};
 
 use super::PathType;
 
-/// `Node`.
+/// Sentinel for "no parent node" in compact `Node::came_from`.
+const NO_CAME_FROM: u32 = u32::MAX;
+
+/// `Node` (compact 44 B layout: `came_from` packed as `u32` sentinel, hash computed on demand).
 #[derive(Clone, Debug)]
 pub struct Node {
     pub x: i32,
     pub y: i32,
     pub z: i32,
-    hash: i32,
     pub heap_idx: i32,
+    came_from: u32,
     pub g: f32,
     pub h: f32,
     pub f: f32,
-    pub came_from: Option<usize>,
-    pub closed: bool,
     pub walked_distance: f32,
     pub cost_malus: f32,
+    pub closed: bool,
     pub path_type: PathType,
 }
 
 impl Node {
+    #[inline]
     pub fn new(x: i32, y: i32, z: i32) -> Self {
         Self {
             x,
             y,
             z,
-            hash: create_hash(x, y, z),
             heap_idx: -1,
+            came_from: NO_CAME_FROM,
             g: 0.0,
             h: 0.0,
             f: 0.0,
-            came_from: None,
-            closed: false,
             walked_distance: 0.0,
             cost_malus: 0.0,
+            closed: false,
             path_type: PathType::Blocked,
         }
     }
 
+    #[inline]
+    pub fn came_from(&self) -> Option<usize> {
+        if self.came_from == NO_CAME_FROM {
+            None
+        } else {
+            Some(self.came_from as usize)
+        }
+    }
+
+    #[inline]
+    pub fn set_came_from(&mut self, prev: Option<usize>) {
+        self.came_from = match prev {
+            Some(i) => i as u32,
+            None => NO_CAME_FROM,
+        };
+    }
+
+    #[inline]
     pub fn hash_key(&self) -> i32 {
-        self.hash
+        create_hash(self.x, self.y, self.z)
     }
 
     /// `Node.createHash` — `Node`.
@@ -92,7 +112,7 @@ impl Node {
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.x == other.x && self.y == other.y && self.z == other.z
+        self.x == other.x && self.y == other.y && self.z == other.z
     }
 }
 
@@ -138,9 +158,17 @@ impl Target {
     }
 }
 
+/// 8-byte packed `(f_cost, arena_idx)` heap entry: keeps sift-up / sift-down
+/// comparisons in a dense contiguous array without random `Node` arena chases.
+#[derive(Clone, Copy, Debug)]
+struct HeapEntry {
+    f: f32,
+    idx: u32,
+}
+
 /// `BinaryHeap`.
 pub struct BinaryHeap {
-    heap: Vec<usize>,
+    heap: Vec<HeapEntry>,
 }
 
 impl BinaryHeap {
@@ -168,18 +196,21 @@ impl BinaryHeap {
             panic!("OW KNOWS!");
         }
         let pos = self.heap.len();
-        self.heap.push(idx);
+        self.heap.push(HeapEntry {
+            f: nodes[idx].f,
+            idx: idx as u32,
+        });
         nodes[idx].heap_idx = pos as i32;
         self.up_heap(nodes, pos);
     }
 
     /// `BinaryHeap.pop` — `BinaryHeap`.
     pub fn pop(&mut self, nodes: &mut [Node]) -> usize {
-        let popped = self.heap[0];
+        let popped = self.heap[0].idx as usize;
         let last = self.heap.pop().unwrap();
         if !self.heap.is_empty() {
             self.heap[0] = last;
-            nodes[last].heap_idx = 0;
+            nodes[last.idx as usize].heap_idx = 0;
             self.down_heap(nodes, 0);
         }
         nodes[popped].heap_idx = -1;
@@ -191,6 +222,7 @@ impl BinaryHeap {
         let old = nodes[idx].f;
         nodes[idx].f = new_cost;
         let heap_idx = nodes[idx].heap_idx as usize;
+        self.heap[heap_idx].f = new_cost;
         if new_cost < old {
             self.up_heap(nodes, heap_idx);
         } else {
@@ -199,58 +231,57 @@ impl BinaryHeap {
     }
 
     fn up_heap(&mut self, nodes: &mut [Node], mut idx: usize) {
-        let node = self.heap[idx];
-        let cost = nodes[node].f;
+        let entry = self.heap[idx];
+        let cost = entry.f;
         while idx > 0 {
             let parent_idx = (idx - 1) >> 1;
             let parent = self.heap[parent_idx];
-            if !(cost < nodes[parent].f) {
+            if !(cost < parent.f) {
                 break;
             }
             self.heap[idx] = parent;
-            nodes[parent].heap_idx = idx as i32;
+            nodes[parent.idx as usize].heap_idx = idx as i32;
             idx = parent_idx;
         }
-        self.heap[idx] = node;
-        nodes[node].heap_idx = idx as i32;
+        self.heap[idx] = entry;
+        nodes[entry.idx as usize].heap_idx = idx as i32;
     }
 
     fn down_heap(&mut self, nodes: &mut [Node], mut idx: usize) {
-        let node = self.heap[idx];
-        let cost = nodes[node].f;
+        let entry = self.heap[idx];
+        let cost = entry.f;
+        let len = self.heap.len();
         loop {
             let left_idx = 1 + (idx << 1);
-            let right_idx = left_idx + 1;
-            if left_idx >= self.heap.len() {
+            if left_idx >= len {
                 break;
             }
             let left = self.heap[left_idx];
-            let left_cost = nodes[left].f;
-            let (right_node, right_cost) = if right_idx >= self.heap.len() {
-                (None, f32::INFINITY)
+            let right_idx = left_idx + 1;
+            let (right_entry, right_cost) = if right_idx >= len {
+                (left, f32::INFINITY)
             } else {
                 let r = self.heap[right_idx];
-                (Some(r), nodes[r].f)
+                (r, r.f)
             };
-            if left_cost < right_cost {
-                if !(left_cost < cost) {
+            if left.f < right_cost {
+                if !(left.f < cost) {
                     break;
                 }
                 self.heap[idx] = left;
-                nodes[left].heap_idx = idx as i32;
+                nodes[left.idx as usize].heap_idx = idx as i32;
                 idx = left_idx;
             } else {
                 if !(right_cost < cost) {
                     break;
                 }
-                let r = right_node.unwrap();
-                self.heap[idx] = r;
-                nodes[r].heap_idx = idx as i32;
+                self.heap[idx] = right_entry;
+                nodes[right_entry.idx as usize].heap_idx = idx as i32;
                 idx = right_idx;
             }
         }
-        self.heap[idx] = node;
-        nodes[node].heap_idx = idx as i32;
+        self.heap[idx] = entry;
+        nodes[entry.idx as usize].heap_idx = idx as i32;
     }
 }
 

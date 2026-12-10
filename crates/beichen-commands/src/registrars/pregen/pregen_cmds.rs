@@ -589,6 +589,10 @@ fn pause_cmd(ctx: &mut CommandCtx) -> Result<(), String> {
             continue;
         }
         server.services_mut().pregen.tasks[i].paused = true;
+        let lvl = server.services().pregen.tasks[i].level;
+        if let Some(generator) = &server.level(lvl).world.generator {
+            generator.set_pregen_mode(false);
+        }
         save_task(server, &server.services().pregen.tasks[i], false);
         names.push(server.services().pregen.tasks[i].world_name.clone());
     }
@@ -633,6 +637,9 @@ fn cancel_cmd(ctx: &mut CommandCtx) -> Result<(), String> {
     server.services_mut().pregen.tasks = kept;
     let mut names = Vec::new();
     for task in &cancelled {
+        if let Some(generator) = &server.level(task.level).world.generator {
+            generator.set_pregen_mode(false);
+        }
         save_task(server, task, true);
         names.push(task.world_name.clone());
     }
@@ -854,6 +861,9 @@ fn tick_dyn(server: &mut dyn CommandHost) {
         let task = &mut services.pregen.tasks[i];
         let level = &mut worlds.levels[task.level.0 as usize];
         let world = &mut level.world;
+        if let Some(generator) = &world.generator {
+            generator.set_pregen_mode(!blocked && !task.paused);
+        }
         if fast {
             task.expand_lanes(world.generator.as_ref().map_or(1, |generator| generator.threads()));
         }
@@ -874,6 +884,7 @@ fn tick_dyn(server: &mut dyn CommandHost) {
             // The generator's footprint counters, read the way the export's `generator:` line reads them. They are
             // cumulative since the generator started: a walk's own share is the difference between two lines.
             if let Some(generator) = &server.level(task.level).world.generator {
+                generator.set_pregen_mode(false);
                 let stats = &generator.cache.stats;
                 let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
                 let passes = load(&stats.decoration_passes);

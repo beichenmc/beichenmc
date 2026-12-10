@@ -1303,6 +1303,36 @@ pub(super) fn reconcile_attributes(server: &mut ServerState, eid: i32, changed: 
     let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
     let Some(inputs) = p.attr_inputs.as_deref() else { return };
     let desired = &inputs.desired;
+    // Fast read-only verification when inputs matched and no slot changed:
+    // if limits, clamp, tick-path materialization, and all transient modifiers already match,
+    // skip `instances_mut()` (avoiding dirtying `pending_sync_mask` and cloning modifiers on every melee hit).
+    if reuse && limits.is_none() && p.attributes.is_all_materialized(TICK_PATH_ATTR_MASK) {
+        let mut up_to_date = true;
+        for inst in p.attributes.instances() {
+            if inst.modifiers_with_permanence().any(|(m, perm)| {
+                !perm && !desired.iter().any(|(def, want)| def.name == inst.def.name && want.id == m.id)
+            }) {
+                up_to_date = false;
+                break;
+            }
+        }
+        if up_to_date {
+            for &(def, ref want) in desired.iter() {
+                let matched = p.attributes.get(def.name).is_some_and(|inst| {
+                    inst.modifiers_with_permanence().any(|(m, perm)| {
+                        !perm && m.id == want.id && m.amount.to_bits() == want.amount.to_bits() && m.operation == want.operation
+                    })
+                });
+                if !matched {
+                    up_to_date = false;
+                    break;
+                }
+            }
+        }
+        if up_to_date && clamp {
+            return;
+        }
+    }
     if let Some(limits) = limits {
         p.attributes.set_limits(limits);
     }
@@ -1514,14 +1544,22 @@ pub(super) fn derive_attribute_inputs(
 /// them wherever the attribute set is derived (the reconcile) and once per player tick
 /// ([`tick_player_attributes`]). `waypoint_transmit_range` is materialized as well and
 /// never reaches a client: `Attributes` does not set it syncable.
+const TICK_PATH_ATTR_MASK: u64 = (1u64 << attributes::BLOCK_INTERACTION_RANGE.index)
+    | (1u64 << attributes::ENTITY_INTERACTION_RANGE.index)
+    | (1u64 << attributes::WAYPOINT_TRANSMIT_RANGE.index)
+    | (1u64 << attributes::MOVEMENT_SPEED.index);
+
 pub(super) fn materialize_tick_path_attributes(map: &mut AttributeMap) {
+    if map.is_all_materialized(TICK_PATH_ATTR_MASK) {
+        return;
+    }
     for def in [
         &attributes::BLOCK_INTERACTION_RANGE,
         &attributes::ENTITY_INTERACTION_RANGE,
         &attributes::WAYPOINT_TRANSMIT_RANGE,
         &attributes::MOVEMENT_SPEED,
     ] {
-        map.ensure(def).materialize();
+        map.materialize_of(def);
     }
 }
 
@@ -1726,15 +1764,19 @@ pub fn refresh_attributes_changed(server: &mut ServerState, eid: i32, changed: &
     // here when its transient modifier leaves the map). The dirty bits ARE that edge,
     // so they drive the clamp instead of a value diff.
     let (max_health_dirty, max_absorption_dirty) = match server.players().players.get(&eid) {
+        Some(p) if !p.attributes.has_pending_sync() => return,
         Some(p) => (
             p.attributes.get("max_health").is_some_and(|i| i.is_pending_sync()),
             p.attributes.get("max_absorption").is_some_and(|i| i.is_pending_sync()),
         ),
         None => return,
     };
+    if !max_health_dirty && !max_absorption_dirty {
+        return;
+    }
     let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
     if max_health_dirty {
-        let max_h = (p.attributes.value_now("max_health") as f32).max(0.0);
+        let max_h = (p.attributes.value_of_now(&attributes::MAX_HEALTH) as f32).max(0.0);
         if p.health > max_h {
             p.health = max_h;
             p.meta_dirty = true;
@@ -1742,7 +1784,7 @@ pub fn refresh_attributes_changed(server: &mut ServerState, eid: i32, changed: &
         }
     }
     if max_absorption_dirty {
-        let max_a = (p.attributes.value_now("max_absorption") as f32).max(0.0);
+        let max_a = (p.attributes.value_of_now(&attributes::MAX_ABSORPTION) as f32).max(0.0);
         if p.absorption > max_a {
             p.absorption = max_a;
             p.sync_meta_absorption();

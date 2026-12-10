@@ -293,9 +293,10 @@ impl TradeRegistry {
 
 impl TradeRegistry {
     fn parse() -> Result<Self, String> {
-        let assets = tables_data::assets();
+        let (villager_trades, trade_sets, trade_tags) = tables_data::load_trade_assets()
+            .map_err(|e| format!("failed to load trade assets: {e}"))?;
         let mut tags: HashMap<String, Vec<String>> = HashMap::new();
-        for (name, body) in assets.trade_tags {
+        for (name, body) in &trade_tags {
             let v: serde_json::Value =
                 serde_json::from_str(body).map_err(|e| format!("trade tag {name}: {e}"))?;
             let mut list = Vec::new();
@@ -307,7 +308,7 @@ impl TradeRegistry {
         // in place, so `TradeSet.getTrades()` sees a plain member list.
         flatten_tag_refs(&mut tags)?;
         let mut sets = HashMap::new();
-        for (name, body) in assets.trade_sets {
+        for (name, body) in &trade_sets {
             let v: serde_json::Value =
                 serde_json::from_str(body).map_err(|e| format!("trade set {name}: {e}"))?;
             let amount = parse_provider(&v["amount"]).map_err(|e| format!("{name}: {e}"))?;
@@ -326,7 +327,7 @@ impl TradeRegistry {
             );
         }
         let mut trades = HashMap::new();
-        for (name, body) in assets.villager_trades {
+        for (name, body) in &villager_trades {
             let v: serde_json::Value =
                 serde_json::from_str(body).map_err(|e| format!("trade {name}: {e}"))?;
             trades.insert(norm_name(name), parse_trade(&v, name)?);

@@ -1434,7 +1434,7 @@ async fn geyser_oidc_login_verifies_via_jwks_and_raknet_empty_cpk_fails_closed()
     assert!(saw_rp_info, "OIDC client must complete ECDH and receive ResourcePacksInfo");
 
     let have_all = beichen_geyser::proto::batch::encode_batch_with_cipher(
-        &[encode_resource_pack_client_response(
+        &[beichen_geyser::proto::packets::encode_resource_pack_client_response_v2225(
             ResourcePackResponseStatus::HaveAllPacks,
         )],
         true,
@@ -1446,7 +1446,7 @@ async fn geyser_oidc_login_verifies_via_jwks_and_raknet_empty_cpk_fails_closed()
     client.send_reliable(have_all).await.unwrap();
     let _stack = client.recv_payload(Duration::from_secs(2)).await.unwrap();
     let done = beichen_geyser::proto::batch::encode_batch_with_cipher(
-        &[encode_resource_pack_client_response(
+        &[beichen_geyser::proto::packets::encode_resource_pack_client_response_v2225(
             ResourcePackResponseStatus::Completed,
         )],
         true,
@@ -1511,4 +1511,73 @@ async fn geyser_oidc_login_verifies_via_jwks_and_raknet_empty_cpk_fails_closed()
     );
 
     offline_running.shutdown().await;
+}
+
+#[test]
+fn v2259_managed_chat_and_protocol_delta_translation() {
+    use beichen_geyser::proto::codec::PROTOCOL_2259;
+    use beichen_geyser::proto::packets::encode_chat_v2259;
+    use beichen_geyser::translator::SessionTranslator;
+
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "Bedrock12670".to_string(),
+        java_username: "B_Bedrock12670".to_string(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000002259").unwrap(),
+        xuid: "2535400000002259".to_string(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".to_string(),
+        game_version: "1.26.70".to_string(),
+        skin_id: "Standard_Steve".to_string(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut cfg = GeyserConfig::default();
+    cfg.protocol_version = PROTOCOL_2259;
+    cfg.game_version = "1.26.70".to_string();
+
+    let mut tr = SessionTranslator::new(ident, &cfg);
+    assert_eq!(tr.encoder.codec.wire_protocol(), PROTOCOL_2259);
+    assert_eq!(tr.encoder.codec.version().default_game_version(), "1.26.70");
+
+    // 1. Managed Chat (`PKT_CHAT` 0x169) plain message -> Java serverbound `Chat`
+    let chat_pkt = encode_chat_v2259(
+        "k1",
+        "2535400000002259",
+        "m1",
+        "hello from 1.26.70",
+        "hello from 1.26.70",
+        "Bedrock12670",
+        "sig",
+    );
+    let out = tr.on_bedrock_packet(&chat_pkt);
+    assert_eq!(out.to_java.len(), 1);
+    assert_eq!(out.to_java[0].id, play::serverbound::CHAT);
+    let mut slice = out.to_java[0].body.as_slice();
+    let decoded_chat = jsb::Chat::decode(&mut slice).expect("decode Java Chat");
+    assert_eq!(decoded_chat.message, "hello from 1.26.70");
+
+    // 2. Managed Chat (`PKT_CHAT` 0x169) slash command -> Java serverbound `ChatCommand`
+    let cmd_pkt = encode_chat_v2259(
+        "k1",
+        "2535400000002259",
+        "m2",
+        "/spawn",
+        "/spawn",
+        "Bedrock12670",
+        "sig",
+    );
+    let out_cmd = tr.on_bedrock_packet(&cmd_pkt);
+    assert_eq!(out_cmd.to_java.len(), 1);
+    assert_eq!(out_cmd.to_java[0].id, play::serverbound::CHAT_COMMAND);
+    let mut slice = out_cmd.to_java[0].body.as_slice();
+    let decoded_cmd = jsb::ChatCommand::decode(&mut slice).expect("decode Java ChatCommand");
+    assert_eq!(decoded_cmd.command, "spawn");
+
+    // 3. Empty or bare-slash Managed Chat is safely ignored
+    let empty_pkt = encode_chat_v2259("k1", "s1", "m3", "", "", "Bedrock12670", "sig");
+    assert!(tr.on_bedrock_packet(&empty_pkt).to_java.is_empty());
+    let slash_only = encode_chat_v2259("k1", "s1", "m4", "/", "/", "Bedrock12670", "sig");
+    assert!(tr.on_bedrock_packet(&slash_only).to_java.is_empty());
 }

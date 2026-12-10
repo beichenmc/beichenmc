@@ -103,13 +103,29 @@ fn bedrock_bots_bin() -> PathBuf {
         .join(exe_name)
 }
 
-fn run_gophertunnel_verify(cases: &[WirePacketCase]) -> serde_json::Value {
+fn resolve_bedrock_bots_bin() -> Option<PathBuf> {
     let bin = bedrock_bots_bin();
-    assert!(
-        bin.exists(),
-        "tools/bedrock-bots binary missing at {}; build with `go build -o bedrock-bots.exe .`",
+    if bin.exists() {
+        return Some(bin);
+    }
+    let require = std::env::var("BEICHEN_REQUIRE_WIRE_PARITY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if require {
+        panic!(
+            "tools/bedrock-bots binary missing at {}; build with `go build -o bedrock-bots .`",
+            bin.display()
+        );
+    }
+    eprintln!(
+        "skipping gophertunnel wire parity: {} not built (set BEICHEN_REQUIRE_WIRE_PARITY=1 to require)",
         bin.display()
     );
+    None
+}
+
+fn run_gophertunnel_verify(cases: &[WirePacketCase]) -> Option<serde_json::Value> {
+    let bin = resolve_bedrock_bots_bin()?;
 
     let tmp_path = std::env::temp_dir().join(format!(
         "beichen-bds2225-wire-parity-{}-{}.json",
@@ -132,7 +148,7 @@ fn run_gophertunnel_verify(cases: &[WirePacketCase]) -> serde_json::Value {
     if !stderr.is_empty() {
         eprintln!("{stderr}");
     }
-    serde_json::from_str(&stdout).expect("parse gophertunnel WireVerifyReport JSON")
+    Some(serde_json::from_str(&stdout).expect("parse gophertunnel WireVerifyReport JSON"))
 }
 
 #[test]
@@ -408,7 +424,9 @@ fn beichen_bedrock_v2225_packets_decode_cleanly_in_gophertunnel() {
         encode_set_display_objective("sidebar", "kills", "Kills"),
     );
 
-    let parsed = run_gophertunnel_verify(&cases);
+    let Some(parsed) = run_gophertunnel_verify(&cases) else {
+        return;
+    };
     let failed = parsed["failed"].as_u64().unwrap_or(1);
     let total = parsed["total"].as_u64().unwrap_or(0);
     assert!(total >= 19, "expected >=19 packet cases, got {total}");
@@ -697,7 +715,9 @@ fn beichen_bedrock_v2225_entity_hud_text_and_extended_packets_parity() {
         }]),
     );
 
-    let parsed = run_gophertunnel_verify(&cases);
+    let Some(parsed) = run_gophertunnel_verify(&cases) else {
+        return;
+    };
     let failed = parsed["failed"].as_u64().unwrap_or(1);
     assert_eq!(
         failed, 0,
@@ -972,7 +992,9 @@ fn beichen_bedrock_v2225_extended_gameplay_packets_parity() {
         codec.encode_player_skin(Uuid::from_u128(42), &BedrockSkin::default_steve()),
     );
 
-    let parsed = run_gophertunnel_verify(&cases);
+    let Some(parsed) = run_gophertunnel_verify(&cases) else {
+        return;
+    };
     let failed = parsed["failed"].as_u64().unwrap_or(1);
     assert_eq!(
         failed, 0,
@@ -989,12 +1011,9 @@ fn from_hex(s: &str) -> Vec<u8> {
 
 #[test]
 fn beichen_bedrock_v2225_c2s_gophertunnel_decode_parity() {
-    let bin = bedrock_bots_bin();
-    assert!(
-        bin.exists(),
-        "tools/bedrock-bots binary missing at {}",
-        bin.display()
-    );
+    let Some(bin) = resolve_bedrock_bots_bin() else {
+        return;
+    };
     let output = Command::new(&bin)
         .arg("--emit-c2s-vectors")
         .output()

@@ -74,31 +74,29 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             // Fire next to an occupied hive releases everyone EMERGENCY
             // (`setChanged` → `isFireNearby`, `BeehiveBlockEntity`;
             // `updateShape` on a fire neighbour, `BeehiveBlock`).
-            // Only occupied hives can release, so only they pay the 27-cell
-            // probe.
             if bh::is_fire_nearby(&server.level_ctx(id), *pos) {
                 emptied_all_living(server, id, *pos, h, None, ReleaseStatus::Emergency);
                 continue;
             }
-            // `tickOccupants`: each occupant's timer; due ones
-            // release with HONEY_DELIVERED when they still carry nectar.
+            // `tickOccupants`: tick each occupant in-place; only allocate/remove when a bee releases.
             let mut changed = false;
-            let mut kept: Vec<bh::BeeData> = Vec::with_capacity(h.stored.len());
-            for mut data in std::mem::take(&mut h.stored) {
-                if data.tick() {
-                    let status = if data.has_nectar() {
+            let mut idx = 0usize;
+            while idx < h.stored.len() {
+                if h.stored[idx].tick() {
+                    let status = if h.stored[idx].has_nectar() {
                         ReleaseStatus::HoneyDelivered
                     } else {
                         ReleaseStatus::BeeReleased
                     };
-                    if release_occupant(server, id, *pos, &data.to_occupant(), status, h.saved_flower_pos).is_some() {
+                    let occupant = h.stored[idx].to_occupant();
+                    if release_occupant(server, id, *pos, &occupant, status, h.saved_flower_pos).is_some() {
+                        h.stored.remove(idx);
                         changed = true;
                         continue;
                     }
                 }
-                kept.push(data);
+                idx += 1;
             }
-            h.stored = kept;
             if changed {
                 let world = &mut server.worlds_mut().levels[i].world;
                 bh::persist(world, *pos, h, state.block().name());

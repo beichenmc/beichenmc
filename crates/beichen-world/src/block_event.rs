@@ -15,7 +15,7 @@ use crate::access::LevelAccess;
 use crate::state::World;
 
 /// `BlockEventData`: one queued block trigger.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockEvent {
     pub pos: BlockPos,
     pub block: Block,
@@ -25,10 +25,10 @@ pub struct BlockEvent {
 
 impl World {
     /// `ServerLevel.blockEvent`: queue the event unless an identical one is pending
-    /// (vanilla keeps the events in a `Set`).
+    /// (vanilla keeps the events in a `Set`, O(1) via `block_event_set`).
     pub fn queue_block_event(&mut self, pos: BlockPos, b0: u8, b1: u8, block: Block) {
         let ev = BlockEvent { pos, block, b0, b1 };
-        if !self.block_event_queue.contains(&ev) {
+        if self.block_event_set.insert(ev) {
             self.block_event_queue.push_back(ev);
         }
     }
@@ -49,7 +49,14 @@ pub fn run_block_events_unfiltered(server: &mut impl LevelAccess) {
 
 fn run_block_events_where(server: &mut impl LevelAccess, ticking: impl Fn(&World, ChunkPos) -> bool) {
     let mut rescheduled = Vec::new();
-    while let Some(ev) = server.world_mut().block_event_queue.pop_front() {
+    while let Some(ev) = {
+        let w = server.world_mut();
+        let ev = w.block_event_queue.pop_front();
+        if let Some(e) = ev {
+            w.block_event_set.remove(&e);
+        }
+        ev
+    } {
         let chunk = ChunkPos::new(ev.pos.x >> 4, ev.pos.z >> 4);
         if !ticking(server.world(), chunk) {
             rescheduled.push(ev);

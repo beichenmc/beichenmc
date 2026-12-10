@@ -20,6 +20,7 @@ pub mod db;
 pub mod egress;
 pub mod entity;
 pub mod extras;
+pub mod fast_batch;
 pub mod gui;
 pub mod inventory;
 pub mod log;
@@ -164,15 +165,22 @@ pub(crate) fn plugin_sound_floats(volume: f32, pitch: f32) -> (f32, f32) {
 /// as a direct entry client-side and desync the packet).
 pub fn sound_event(name: &str) -> SoundEvent {
     use std::str::FromStr;
-    let full = if name.contains(':') {
-        name.to_string()
+    let mut stack_buf = [0u8; 96];
+    let owned;
+    let full: &str = if name.contains(':') {
+        name
+    } else if name.len() <= 86 {
+        stack_buf[..10].copy_from_slice(b"minecraft:");
+        stack_buf[10..10 + name.len()].copy_from_slice(name.as_bytes());
+        std::str::from_utf8(&stack_buf[..10 + name.len()]).unwrap_or(name)
     } else {
-        format!("minecraft:{name}")
+        owned = format!("minecraft:{name}");
+        &owned
     };
-    match mc_data::registry::protocol_id("minecraft:sound_event", &full) {
+    match mc_data::registry::protocol_id("minecraft:sound_event", full) {
         Some(id) => SoundEvent::Reference(id + 1),
         None => SoundEvent::Direct {
-            name: mc_protocol::Identifier::from_str(&full)
+            name: mc_protocol::Identifier::from_str(full)
                 .unwrap_or_else(|_| mc_protocol::Identifier::new("minecraft", "ui.button.click")),
             fixed_range: None,
         },
@@ -183,14 +191,20 @@ pub fn sound_event(name: &str) -> SoundEvent {
 /// matching `MobEffect` holder ids).
 pub fn effect_id(name: &str) -> u16 {
     // `protocol_id` looks up *namespaced* entry names ("minecraft:resistance").
-    // Stripping the prefix made every call miss and fall back to 0 (speed) —
-    // `clear_effect`/`has_effect` operated on the wrong key. Normalize to
-    // namespaced and let unknown names fall back to 0 as before.
-    let full = format!(
-        "minecraft:{}",
-        name.strip_prefix("minecraft:").unwrap_or(name)
-    );
-    mc_data::registry::protocol_id("minecraft:mob_effect", &full)
+    // Normalize bare names without heap allocation on the common path.
+    let mut stack_buf = [0u8; 64];
+    let owned;
+    let full: &str = if name.starts_with("minecraft:") {
+        name
+    } else if name.len() <= 54 {
+        stack_buf[..10].copy_from_slice(b"minecraft:");
+        stack_buf[10..10 + name.len()].copy_from_slice(name.as_bytes());
+        std::str::from_utf8(&stack_buf[..10 + name.len()]).unwrap_or(name)
+    } else {
+        owned = format!("minecraft:{name}");
+        &owned
+    };
+    mc_data::registry::protocol_id("minecraft:mob_effect", full)
         .map(|i| i as u16)
         .unwrap_or(0)
 }

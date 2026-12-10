@@ -292,7 +292,13 @@ pub fn tick_shriekers<A: LevelAccess>(access: &mut A) {
     let mut i = 0;
     loop {
         let pos = match access.world().sculk_shriekers.get(i) {
-            Some((p, _)) => *p,
+            Some((p, s)) => {
+                if s.vibration.is_idle() {
+                    i += 1;
+                    continue;
+                }
+                *p
+            }
             None => break,
         };
         if !access.world().should_tick_block_entity_at(pos) {
@@ -355,8 +361,13 @@ impl World {
                     .collect()
             })
             .unwrap_or_default();
+        if found.is_empty() {
+            return;
+        }
+        let existing: rustc_hash::FxHashSet<BlockPos> =
+            self.sculk_shriekers.iter().map(|(q, _)| *q).collect();
         for (p, tag) in found {
-            if self.sculk_shriekers.iter().any(|(q, _)| *q == p) {
+            if existing.contains(&p) {
                 continue;
             }
             self.sculk_shriekers.push((p, Shrieker::from_nbt(&tag)));

@@ -7,10 +7,85 @@
 //! `PowderSnowBlock`, `SweetBerryBushBlock`, `HoneyBlock`,
 //! `BlockBehaviour` (friction/speed/jump defaults).
 
-use mc_data::block::BlockState;
+use std::sync::LazyLock;
+
+use mc_data::block::{Block, BlockState};
 use mc_data::math::{Aabb, BlockPos, Vec3};
 
 use crate::{AabbExt, BlockGetter};
+
+/// Packed per-`BlockState` fluid metadata (~28 KiB L1-resident LUT).
+/// - bits 0..2: fluid kind (0 = none, 1 = water, 2 = lava)
+/// - bits 2..6: fluid_amount (0..=8)
+/// - bit 6: falling flow (water/lava with level >= 8)
+/// - bit 7: `minecraft:blocks_fluid_flow` tag membership
+const LUT_KIND_MASK: u8 = 0b0000_0011;
+const LUT_AMOUNT_SHIFT: u8 = 2;
+const LUT_AMOUNT_MASK: u8 = 0b0011_1100;
+const LUT_FALLING_BIT: u8 = 0b0100_0000;
+const LUT_BLOCKS_FLOW_BIT: u8 = 0b1000_0000;
+
+static FLUID_LUT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let count = mc_data::block::state_count();
+    let water_block = Block::from_name("minecraft:water");
+    let lava_block = Block::from_name("minecraft:lava");
+    let mut table = vec![0u8; count];
+    for id in 0..count {
+        let state = BlockState(id as u16);
+        let phys = state.physics();
+        let mut entry = 0u8;
+        if phys.has_fluid {
+            let kind_bits = match phys.fluid_type {
+                1 => 1u8,
+                2 => 2u8,
+                _ => 0u8,
+            };
+            if kind_bits != 0 {
+                entry |= kind_bits;
+                entry |= (phys.fluid_amount.min(15) << LUT_AMOUNT_SHIFT) & LUT_AMOUNT_MASK;
+                let blk = state.block();
+                if (Some(blk) == water_block || Some(blk) == lava_block)
+                    && state.property("level").and_then(|l| l.parse::<i32>().ok()).is_some_and(|l| l >= 8)
+                {
+                    entry |= LUT_FALLING_BIT;
+                }
+            }
+        }
+        if state.is_in_tag("minecraft:blocks_fluid_flow") {
+            entry |= LUT_BLOCKS_FLOW_BIT;
+        }
+        table[id] = entry;
+    }
+    table.into_boxed_slice()
+});
+
+#[inline(always)]
+fn fluid_lut_entry(state: BlockState) -> u8 {
+    let table = &*FLUID_LUT;
+    table.get(state.0 as usize).copied().unwrap_or(0)
+}
+
+struct CachedFluidBlocks {
+    water: Option<Block>,
+    bubble_column: Option<Block>,
+    ice: Option<Block>,
+    cobweb: Option<Block>,
+    short_dry_grass: Option<Block>,
+    sweet_berry_bush: Option<Block>,
+    powder_snow: Option<Block>,
+    honey_block: Option<Block>,
+}
+
+static FLUID_BLOCKS: LazyLock<CachedFluidBlocks> = LazyLock::new(|| CachedFluidBlocks {
+    water: Block::from_name("minecraft:water"),
+    bubble_column: Block::from_name("minecraft:bubble_column"),
+    ice: Block::from_name("minecraft:ice"),
+    cobweb: Block::from_name("minecraft:cobweb"),
+    short_dry_grass: Block::from_name("minecraft:short_dry_grass"),
+    sweet_berry_bush: Block::from_name("minecraft:sweet_berry_bush"),
+    powder_snow: Block::from_name("minecraft:powder_snow"),
+    honey_block: Block::from_name("minecraft:honey_block"),
+});
 
 /// Which fluid a query refers to. Vanilla tracks fluids by `Fluid` type;
 /// meetups only needs water vs lava separation.
@@ -32,9 +107,42 @@ pub fn touches_fluid<G: BlockGetter>(aabb: Aabb, getter: &G, kind: Option<FluidK
 }
 
 /// Non-generic core of [`touches_fluid`], compiled once inside `libmc_physics.rlib`.
+///
+/// Early-exits on the first matching fluid cell whose top reaches `shrunk.min_y`
+/// (`top >= shrunk.min_y` guarantees `top - aabb.min_y >= 0.001 > 0.0`).
 #[inline(never)]
 pub fn touches_fluid_dyn(aabb: Aabb, getter: &dyn BlockGetter, kind: Option<FluidKind>) -> bool {
-    fluid_height_impl(aabb, getter, kind, false).0 > 0.0
+    let shrunk = aabb.deflated(0.001, 0.001, 0.001);
+    let x0 = shrunk.min_x.floor() as i32;
+    let y0 = shrunk.min_y.floor() as i32;
+    let z0 = shrunk.min_z.floor() as i32;
+    let x1 = shrunk.max_x.ceil() as i32 - 1;
+    let y1 = shrunk.max_y.ceil() as i32 - 1;
+    let z1 = shrunk.max_z.ceil() as i32 - 1;
+    let want_bits = match kind {
+        None => 0u8,
+        Some(FluidKind::Water) => 1u8,
+        Some(FluidKind::Lava) => 2u8,
+    };
+    let lut = &*FLUID_LUT;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let pos = BlockPos::new(x, y, z);
+                let state = getter.block_state(pos);
+                let entry = lut.get(state.0 as usize).copied().unwrap_or(0);
+                let kbits = entry & LUT_KIND_MASK;
+                if kbits == 0 || (want_bits != 0 && kbits != want_bits) {
+                    continue;
+                }
+                let h = getter.fluid_height_at(pos);
+                if y as f64 + h >= shrunk.min_y {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether the entity box is in water (`wasTouchingWater`).
@@ -62,9 +170,9 @@ pub fn is_in_lava_dyn(aabb: Aabb, getter: &dyn BlockGetter) -> bool {
 }
 
 /// `FluidState.is(FluidTags.LAVA)` for the fluid of one block: the block's own fluid, flowing or source.
+#[inline]
 pub fn is_lava_state(state: BlockState) -> bool {
-    let phys = state.physics();
-    phys.has_fluid && fluid_kind_of(phys.fluid_type) == Some(FluidKind::Lava)
+    (fluid_lut_entry(state) & LUT_KIND_MASK) == 2
 }
 
 /// Vanilla `Entity.checkInsideBlocks`' lava test for one move (`Entity`, `LavaFluid.entityInside` through
@@ -187,6 +295,10 @@ pub fn eye_in_fluid<G: BlockGetter>(
 }
 
 /// Non-generic core of [`eye_in_fluid`], compiled once inside `libmc_physics.rlib`.
+///
+/// Only cells at `(floor(eye.x), y, floor(eye.z))` within the deflated `aabb`
+/// and vertically overlapping `eye.y` can satisfy `bottom <= eye.y <= top`,
+/// reducing the full AABB scan to 1 cell (2 at exact integer Y).
 #[inline(never)]
 pub fn eye_in_fluid_dyn(
     aabb: Aabb,
@@ -194,18 +306,45 @@ pub fn eye_in_fluid_dyn(
     getter: &dyn BlockGetter,
     kind: Option<FluidKind>,
 ) -> bool {
-    scan_fluid(aabb, getter, |_, _| {}, |ctx| {
-        if ctx.cell_x == eye.x.floor() as i32
-            && ctx.cell_z == eye.z.floor() as i32
-            && eye.y >= ctx.bottom
-            && eye.y <= ctx.top
-            && kind.map_or(true, |k| ctx.kind == k)
-        {
-            return Some(true);
+    let shrunk = aabb.deflated(0.001, 0.001, 0.001);
+    let x0 = shrunk.min_x.floor() as i32;
+    let y0 = shrunk.min_y.floor() as i32;
+    let z0 = shrunk.min_z.floor() as i32;
+    let x1 = shrunk.max_x.ceil() as i32 - 1;
+    let y1 = shrunk.max_y.ceil() as i32 - 1;
+    let z1 = shrunk.max_z.ceil() as i32 - 1;
+    let ex = eye.x.floor() as i32;
+    let ez = eye.z.floor() as i32;
+    if ex < x0 || ex > x1 || ez < z0 || ez > z1 {
+        return false;
+    }
+    let y_lo = (eye.y.ceil() as i32 - 1).max(y0);
+    let y_hi = (eye.y.floor() as i32).min(y1);
+    if y_lo > y_hi {
+        return false;
+    }
+    let want_bits = match kind {
+        None => 0u8,
+        Some(FluidKind::Water) => 1u8,
+        Some(FluidKind::Lava) => 2u8,
+    };
+    let lut = &*FLUID_LUT;
+    for y in y_lo..=y_hi {
+        let pos = BlockPos::new(ex, y, ez);
+        let state = getter.block_state(pos);
+        let entry = lut.get(state.0 as usize).copied().unwrap_or(0);
+        let kbits = entry & LUT_KIND_MASK;
+        if kbits == 0 || (want_bits != 0 && kbits != want_bits) {
+            continue;
         }
-        None
-    })
-    .unwrap_or(false)
+        let h = getter.fluid_height_at(pos);
+        let bottom = y as f64;
+        let top = bottom + h;
+        if top >= shrunk.min_y && eye.y >= bottom && eye.y <= top {
+            return true;
+        }
+    }
+    false
 }
 
 /// Vanilla `Entity.getFluidHeight(tag)`: `max(fluidTop - entityMinY)` over
@@ -235,19 +374,21 @@ fn fluid_height_impl(
     let x1 = shrunk.max_x.ceil() as i32 - 1;
     let y1 = shrunk.max_y.ceil() as i32 - 1;
     let z1 = shrunk.max_z.ceil() as i32 - 1;
+    let want_bits = match kind {
+        None => 0u8,
+        Some(FluidKind::Water) => 1u8,
+        Some(FluidKind::Lava) => 2u8,
+    };
+    let lut = &*FLUID_LUT;
     let mut height = 0.0f64;
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
                 let pos = BlockPos::new(x, y, z);
                 let state = getter.block_state(pos);
-                let phys = state.physics();
-                if !phys.has_fluid {
-                    continue;
-                }
-                let k = fluid_kind_of(phys.fluid_type);
-                let Some(k) = k else { continue };
-                if kind.map_or(false, |w| w != k) {
+                let entry = lut.get(state.0 as usize).copied().unwrap_or(0);
+                let kbits = entry & LUT_KIND_MASK;
+                if kbits == 0 || (want_bits != 0 && kbits != want_bits) {
                     continue;
                 }
                 let h = getter.fluid_height_at(pos);
@@ -260,69 +401,6 @@ fn fluid_height_impl(
         }
     }
     (height, height)
-}
-
-struct FluidCell {
-    cell_x: i32,
-    cell_z: i32,
-    bottom: f64,
-    top: f64,
-    kind: FluidKind,
-}
-
-/// Generic fluid-cell scan; `visit` runs per kept cell, `check` can
-/// short-circuit with a value.
-fn scan_fluid<T>(
-    aabb: Aabb,
-    getter: &dyn BlockGetter,
-    mut visit: impl FnMut(BlockPos, FluidKind),
-    mut check: impl FnMut(FluidCell) -> Option<T>,
-) -> Option<T> {
-    let shrunk = aabb.deflated(0.001, 0.001, 0.001);
-    let x0 = shrunk.min_x.floor() as i32;
-    let y0 = shrunk.min_y.floor() as i32;
-    let z0 = shrunk.min_z.floor() as i32;
-    let x1 = shrunk.max_x.ceil() as i32 - 1;
-    let y1 = shrunk.max_y.ceil() as i32 - 1;
-    let z1 = shrunk.max_z.ceil() as i32 - 1;
-    for x in x0..=x1 {
-        for y in y0..=y1 {
-            for z in z0..=z1 {
-                let pos = BlockPos::new(x, y, z);
-                let state = getter.block_state(pos);
-                let phys = state.physics();
-                if !phys.has_fluid {
-                    continue;
-                }
-                let Some(kind) = fluid_kind_of(phys.fluid_type) else { continue };
-                let h = getter.fluid_height_at(pos);
-                let top = y as f64 + h;
-                if top < shrunk.min_y {
-                    continue;
-                }
-                visit(pos, kind);
-                if let Some(v) = check(FluidCell {
-                    cell_x: x,
-                    cell_z: z,
-                    bottom: y as f64,
-                    top,
-                    kind,
-                }) {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn fluid_kind_of(fluid_type: u16) -> Option<FluidKind> {
-    // 26.4 `minecraft:fluid` protocol ids: 0 = empty, 1 = water, 2 = lava.
-    match fluid_type {
-        1 => Some(FluidKind::Water),
-        2 => Some(FluidKind::Lava),
-        _ => None,
-    }
 }
 
 /// Stuck-in-block speed multiplier for the block at `pos`, if it applies one
@@ -339,30 +417,28 @@ fn fluid_kind_of(fluid_type: u16) -> Option<FluidKind> {
 /// * Honey: not a stuck block — sliding is a direct velocity rewrite
 ///   ([`honey_slide`]); this returns `None` for it.
 pub fn stuck_modifiers(state: BlockState, weaving: bool, living_non_exempt: bool) -> Option<Vec3> {
-    let name = state.block().name();
-    match name {
-        "minecraft:cobweb" | "minecraft:short_dry_grass" => {
-            if weaving {
-                Some(Vec3::new(0.5, 0.25, 0.5))
-            } else {
-                Some(Vec3::new(0.25, 0.05000000074505806, 0.25))
-            }
+    let blk = state.block();
+    let b = &*FLUID_BLOCKS;
+    if Some(blk) == b.cobweb || Some(blk) == b.short_dry_grass {
+        if weaving {
+            Some(Vec3::new(0.5, 0.25, 0.5))
+        } else {
+            Some(Vec3::new(0.25, 0.05000000074505806, 0.25))
         }
-        "minecraft:sweet_berry_bush" => {
-            if living_non_exempt {
-                Some(Vec3::new(0.800000011920929, 0.75, 0.800000011920929))
-            } else {
-                None
-            }
+    } else if Some(blk) == b.sweet_berry_bush {
+        if living_non_exempt {
+            Some(Vec3::new(0.800000011920929, 0.75, 0.800000011920929))
+        } else {
+            None
         }
-        "minecraft:powder_snow" => {
-            if living_non_exempt {
-                Some(Vec3::new(0.8999999761581421, 1.5, 0.8999999761581421))
-            } else {
-                None
-            }
+    } else if Some(blk) == b.powder_snow {
+        if living_non_exempt {
+            Some(Vec3::new(0.8999999761581421, 1.5, 0.8999999761581421))
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -371,7 +447,7 @@ pub fn stuck_modifiers(state: BlockState, weaving: bool, living_non_exempt: bool
 /// when falling fast. Returns the replacement velocity, or `None` when the
 /// block at `pos` is not honey / the entity stands on ground.
 pub fn honey_slide(velocity: Vec3, state: BlockState, on_ground: bool) -> Option<Vec3> {
-    if state.block().name() != "minecraft:honey_block" || on_ground {
+    if on_ground || Some(state.block()) != FLUID_BLOCKS.honey_block {
         return None;
     }
     // Vanilla `HoneyBlock.getOldDeltaY/getNewDeltaY` with the 0.98/0.08
@@ -446,8 +522,9 @@ pub fn block_speed_factor_dyn(feet: Vec3, getter: &dyn BlockGetter) -> f32 {
     let here_pos = BlockPos::new(feet.x.floor() as i32, feet.y.floor() as i32, feet.z.floor() as i32);
     let here = getter.block_state(here_pos);
     let here_f = here.physics().speed_factor;
-    let name = here.block().name();
-    if name == "minecraft:water" || name == "minecraft:bubble_column" {
+    let blk = here.block();
+    let b = &*FLUID_BLOCKS;
+    if Some(blk) == b.water || Some(blk) == b.bubble_column {
         return here_f;
     }
     if here_f == 1.0 {
@@ -488,16 +565,21 @@ struct FlowCell {
     falling: bool,
 }
 
+#[inline(always)]
+fn flow_cell_from_lut(entry: u8) -> Option<FlowCell> {
+    let kind = match entry & LUT_KIND_MASK {
+        1 => FluidKind::Water,
+        2 => FluidKind::Lava,
+        _ => return None,
+    };
+    let amount = ((entry & LUT_AMOUNT_MASK) >> LUT_AMOUNT_SHIFT) as i32;
+    let falling = (entry & LUT_FALLING_BIT) != 0;
+    Some(FlowCell { kind, amount, falling })
+}
+
+#[inline(always)]
 fn flow_cell(state: BlockState) -> Option<FlowCell> {
-    let phys = state.physics();
-    if !phys.has_fluid {
-        return None;
-    }
-    let kind = fluid_kind_of(phys.fluid_type)?;
-    // `LiquidBlock.stateCache`: a flowing level of 8 or more is a falling flow (`FallingFluid`, amount 8).
-    let falling = matches!(state.block().name(), "minecraft:water" | "minecraft:lava")
-        && state.property("level").and_then(|l| l.parse::<i32>().ok()).is_some_and(|l| l >= 8);
-    Some(FlowCell { kind, amount: phys.fluid_amount as i32, falling })
+    flow_cell_from_lut(fluid_lut_entry(state))
 }
 
 /// `FlowingFluid.getOwnHeight` (`FlowingFluid`): `amount / 9` as a float.
@@ -515,7 +597,7 @@ fn is_solid_face(getter: &dyn BlockGetter, pos: BlockPos, direction: u8, kind: F
     if direction == 1 {
         return true;
     }
-    if state.block().name() == "minecraft:ice" {
+    if Some(state.block()) == FLUID_BLOCKS.ice {
         return false;
     }
     state.is_face_sturdy(direction)
@@ -546,7 +628,9 @@ pub fn fluid_flow<G: BlockGetter>(getter: &G, pos: BlockPos) -> Vec3 {
 /// Non-generic core of [`fluid_flow`], compiled once inside `libmc_physics.rlib`.
 #[inline(never)]
 pub fn fluid_flow_dyn(getter: &dyn BlockGetter, pos: BlockPos) -> Vec3 {
-    let Some(here) = flow_cell(getter.block_state(pos)) else {
+    let lut = &*FLUID_LUT;
+    let here_entry = lut.get(getter.block_state(pos).0 as usize).copied().unwrap_or(0);
+    let Some(here) = flow_cell_from_lut(here_entry) else {
         return Vec3::ZERO;
     };
     let kind = here.kind;
@@ -556,16 +640,18 @@ pub fn fluid_flow_dyn(getter: &dyn BlockGetter, pos: BlockPos) -> Vec3 {
     let (mut fx, mut fz) = (0.0f64, 0.0f64);
     for (dx, dz, _) in HORIZONTAL_NEIGHBOURS {
         let n = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
-        let nc = flow_cell(getter.block_state(n));
+        let n_entry = lut.get(getter.block_state(n).0 as usize).copied().unwrap_or(0);
+        let nc = flow_cell_from_lut(n_entry);
         if !affects(nc) {
             continue;
         }
         let mut neighbour_height = nc.map_or(0.0, |c| own_height(c.amount));
         let mut distance = 0.0f32;
         if neighbour_height == 0.0 {
-            if !getter.block_state(n).is_in_tag("minecraft:blocks_fluid_flow") {
+            if (n_entry & LUT_BLOCKS_FLOW_BIT) == 0 {
                 let below = BlockPos::new(n.x, n.y - 1, n.z);
-                let bc = flow_cell(getter.block_state(below));
+                let b_entry = lut.get(getter.block_state(below).0 as usize).copied().unwrap_or(0);
+                let bc = flow_cell_from_lut(b_entry);
                 if affects(bc) {
                     neighbour_height = bc.map_or(0.0, |c| own_height(c.amount));
                     if neighbour_height > 0.0 {
@@ -731,4 +817,41 @@ pub fn current_impulse(acc: &FluidCurrent, old: Vec3, scale: f64) -> Option<Vec3
         impulse = (n2.0 * 0.0045000000000000005, n2.1 * 0.0045000000000000005, n2.2 * 0.0045000000000000005);
     }
     Some(Vec3::new(impulse.0, impulse.1, impulse.2))
+}
+
+#[cfg(test)]
+mod lut_tests {
+    use super::*;
+
+    struct WaterColumn {
+        water_y: i32,
+        water: BlockState,
+    }
+
+    impl BlockGetter for WaterColumn {
+        fn block_state(&self, pos: BlockPos) -> BlockState {
+            if pos.x == 0 && pos.z == 0 && pos.y == self.water_y {
+                self.water
+            } else {
+                BlockState::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn eye_in_fluid_and_touches_fluid_match_expected_heights() {
+        let water = mc_data::block::Block::from_name("minecraft:water")
+            .unwrap()
+            .default_state();
+        let w = WaterColumn { water_y: 64, water };
+        let bb = Aabb::new(-0.3, 64.0, -0.3, 0.3, 65.8, 0.3);
+        assert!(touches_fluid(bb, &w, Some(FluidKind::Water)));
+        assert!(!touches_fluid(bb, &w, Some(FluidKind::Lava)));
+        // Source water height is 8/9 ≈ 0.8888889: eye at 64.5 is in water, eye at 64.95 is above.
+        assert!(eye_in_fluid(bb, Vec3::new(0.0, 64.5, 0.0), &w, Some(FluidKind::Water)));
+        assert!(!eye_in_fluid(bb, Vec3::new(0.0, 64.95, 0.0), &w, Some(FluidKind::Water)));
+        assert!(!eye_in_fluid(bb, Vec3::new(0.0, 64.5, 0.0), &w, Some(FluidKind::Lava)));
+        // Exact integer eye Y = 64.0 touches water at y=64 (bottom 64.0..top 64.888).
+        assert!(eye_in_fluid(bb, Vec3::new(0.0, 64.0, 0.0), &w, Some(FluidKind::Water)));
+    }
 }

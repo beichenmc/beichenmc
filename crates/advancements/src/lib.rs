@@ -58,10 +58,7 @@ fn walk_json(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), mc_data::DataErro
     Ok(())
 }
 
-fn load_advancements() -> Result<&'static [(&'static str, &'static str)], mc_data::DataError> {
-    if let Some(cached) = ADVANCEMENTS_STORE.get() {
-        return Ok(cached);
-    }
+pub(crate) fn read_advancement_files() -> Result<Vec<(String, String)>, mc_data::DataError> {
     let dir = mc_data::resolve_asset_path(
         "advancements/advancement",
         Some("crates/advancements/assets/advancement"),
@@ -70,7 +67,7 @@ fn load_advancements() -> Result<&'static [(&'static str, &'static str)], mc_dat
     walk_json(&dir, &mut files)?;
     files.sort();
 
-    let mut rows: Vec<(&'static str, &'static str)> = Vec::with_capacity(files.len());
+    let mut rows: Vec<(String, String)> = Vec::with_capacity(files.len());
     for path in &files {
         let rel = path
             .strip_prefix(&dir)
@@ -80,8 +77,20 @@ fn load_advancements() -> Result<&'static [(&'static str, &'static str)], mc_dat
             .replace('\\', "/");
         let text = fs::read_to_string(path)
             .map_err(|e| mc_data::DataError(format!("read `{}`: {e}", path.display())))?;
-        let key: &'static str = Box::leak(format!("minecraft:{rel}").into_boxed_str());
-        let val: &'static str = Box::leak(text.into_boxed_str());
+        rows.push((format!("minecraft:{rel}"), text));
+    }
+    Ok(rows)
+}
+
+fn load_advancements() -> Result<&'static [(&'static str, &'static str)], mc_data::DataError> {
+    if let Some(cached) = ADVANCEMENTS_STORE.get() {
+        return Ok(cached);
+    }
+    let raw = read_advancement_files()?;
+    let mut rows: Vec<(&'static str, &'static str)> = Vec::with_capacity(raw.len());
+    for (k, v) in raw {
+        let key: &'static str = Box::leak(k.into_boxed_str());
+        let val: &'static str = Box::leak(v.into_boxed_str());
         rows.push((key, val));
     }
     let leaked: &'static [(&'static str, &'static str)] = Box::leak(rows.into_boxed_slice());
@@ -89,9 +98,17 @@ fn load_advancements() -> Result<&'static [(&'static str, &'static str)], mc_dat
     Ok(ADVANCEMENTS_STORE.get().copied().unwrap_or(leaked))
 }
 
-/// Eagerly loads vanilla advancement definitions from the active runtime data directory.
+/// Validates that the vanilla advancement runtime data directory is available.
+///
+/// Does not leak raw JSON strings into a permanent process-global store:
+/// [`AdvancementTree::vanilla`] parses directly from disk into typed structs
+/// and drops the temporary JSON buffers immediately.
 pub fn init() -> Result<(), mc_data::DataError> {
-    load_advancements().map(|_| ())
+    mc_data::resolve_asset_path(
+        "advancements/advancement",
+        Some("crates/advancements/assets/advancement"),
+    )
+    .map(|_| ())
 }
 
 /// Every vanilla advancement file: `(minecraft:<path>, JSON)`, sorted by path.

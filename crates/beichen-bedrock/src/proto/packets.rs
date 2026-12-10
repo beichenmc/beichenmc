@@ -480,6 +480,35 @@ pub fn encode_network_settings_v2259(
     RawBedrockPacket::new(PKT_NETWORK_SETTINGS, w.into_bytes())
 }
 
+/// Encode Bedrock `1.26.70+` (`2259+`) `Chat` (`0x169`) packet (`IDChat = 361`).
+pub fn encode_chat_v2259(
+    key_id: &str,
+    sender_id: &str,
+    message_id: &str,
+    scan_text: &str,
+    redacted_text: &str,
+    author_name: &str,
+    signature: &str,
+) -> RawBedrockPacket {
+    let cap = key_id.len()
+        + sender_id.len()
+        + message_id.len()
+        + scan_text.len()
+        + redacted_text.len()
+        + author_name.len()
+        + signature.len()
+        + 16;
+    let mut w = BedrockWriter::with_capacity(cap);
+    w.write_string(key_id);
+    w.write_string(sender_id);
+    w.write_string(message_id);
+    w.write_string(scan_text);
+    w.write_string(redacted_text);
+    w.write_string(author_name);
+    w.write_string(signature);
+    RawBedrockPacket::new(PKT_CHAT, w.into_bytes())
+}
+
 /// Decode Bedrock `1.26.70+` (`2259+`) `Chat` (`0x169`) packet, returning `(author_name, scan_text)`.
 pub fn decode_chat_v2259(body: &[u8]) -> IoResult<(String, String)> {
     let mut r = BedrockReader::new(body);

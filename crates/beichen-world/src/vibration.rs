@@ -307,6 +307,17 @@ pub struct VibrationData {
 }
 
 impl VibrationData {
+    /// True when no vibration is travelling, no candidate is queued, and no
+    /// reload-particle state needs ticking. Idle sensors/shriekers skip
+    /// `should_tick_block_entity_at` and `block_state` lookups completely.
+    #[inline]
+    pub fn is_idle(&self) -> bool {
+        self.current.is_none()
+            && self.travel_time_in_ticks <= 0
+            && self.selector.current.is_none()
+            && !self.reload_vibration_particle
+    }
+
     /// `Data.CODEC` over the `listener` NBT tag
     /// (`NBT_TAG_KEY`).
     pub fn to_nbt(&self) -> Compound {

@@ -262,39 +262,146 @@ fn cell_at(server: &impl LevelAccess, pos: BlockPos) -> Option<Cell> {
     cell_of_state(server.get_block(pos))
 }
 
-/// The fluid cell a block state holds (`BlockStatePhysics` fluid fields plus the
-/// `LiquidBlock` level), `None` when the state has no fluid.
-fn cell_of_state(state: BlockState) -> Option<Cell> {
-    let phys = state.physics();
-    if !phys.has_fluid {
-        return None;
-    }
-    let kind = FluidKind::from_id(phys.fluid_type)?;
-    let (amount, falling, source, waterlogged) = match state.block().name() {
-        "minecraft:water" | "minecraft:lava" => {
-            // `LiquidBlock.stateCache`: level 0 = source(false), 1..=7 =
-            // flowing(amount 8-level), >= 8 = falling.
-            let level: i32 = state.property("level")?.parse().ok()?;
-            if level == 0 {
-                (8, false, true, false)
-            } else if level <= 7 {
-                (8 - level, false, false, false)
-            } else {
-                (8, true, false, false)
+/// Compact 2-byte per-`BlockState` fluid & wall-occlusion LUT (~56 KiB total,
+/// L2-resident). Eliminates per-call `state.physics()`, `block().name()`,
+/// `property("level").parse()`, `property("waterlogged")`, tag lookups, and
+/// full/empty collision-shape slice inspections in fluid ticking.
+///
+/// Bit layout:
+/// - bits 0..2: fluid kind (`0=none, 1=water, 2=lava`)
+/// - bits 2..6: fluid amount (`0..=8`)
+/// - bit 6: falling
+/// - bit 7: source
+/// - bit 8: waterlogged overlay (fluid lives on non-liquid block)
+/// - bit 9: `is_liquid_block_container`
+/// - bit 10: `is_rejecting_container` (kelp/seagrass)
+/// - bit 11: `has_waterlogged_prop`
+/// - bit 12: `can_hold_any_fluid`
+/// - bit 13: `is_full_collision` (single 0..1 cube)
+/// - bit 14: `is_empty_collision` (no collision boxes)
+const FL_FALLING: u16 = 1 << 6;
+const FL_SOURCE: u16 = 1 << 7;
+const FL_WATERLOGGED: u16 = 1 << 8;
+const FL_CONTAINER: u16 = 1 << 9;
+const FL_REJECTING: u16 = 1 << 10;
+const FL_HAS_WL_PROP: u16 = 1 << 11;
+const FL_CAN_HOLD_ANY: u16 = 1 << 12;
+const FL_FULL_COLLISION: u16 = 1 << 13;
+const FL_EMPTY_COLLISION: u16 = 1 << 14;
+
+static FLUID_CELL_LUT: LazyLock<Box<[u16]>> = LazyLock::new(|| {
+    let washed_away = crate::blocks::BlockTagSet::new("minecraft:washed_away_by_fluids");
+    let n = BlockState::count();
+    let mut lut = Vec::with_capacity(n);
+    for id in 0..n {
+        let state = BlockState(id as u16);
+        let block = state.block();
+        let name = block.name();
+        let mut bits = 0u16;
+
+        let phys = state.physics();
+        if phys.has_fluid {
+            if let Some(kind) = FluidKind::from_id(phys.fluid_type) {
+                let (amount, falling, source, waterlogged) = match name {
+                    "minecraft:water" | "minecraft:lava" => {
+                        if let Some(level) = state.property("level").and_then(|v| v.parse::<i32>().ok()) {
+                            if level == 0 {
+                                (8u16, false, true, false)
+                            } else if level <= 7 {
+                                ((8 - level) as u16, false, false, false)
+                            } else {
+                                (8u16, true, false, false)
+                            }
+                        } else {
+                            (0, false, false, false)
+                        }
+                    }
+                    _ => (8u16, false, true, true),
+                };
+                if amount > 0 {
+                    bits |= kind.0 & 3;
+                    bits |= (amount & 0xF) << 2;
+                    if falling {
+                        bits |= FL_FALLING;
+                    }
+                    if source {
+                        bits |= FL_SOURCE;
+                    }
+                    if waterlogged {
+                        bits |= FL_WATERLOGGED;
+                    }
+                }
             }
         }
-        _ => {
-            // Waterlogged overlay / plants: always water source, never
-            // falling (SimpleWaterloggedBlock.getFluidState).
-            (8, false, true, true)
+
+        let has_wl = state.property("waterlogged").is_some();
+        let rejecting = is_rejecting_container(name);
+        let container = has_wl || rejecting;
+        if container {
+            bits |= FL_CONTAINER;
         }
-    };
+        if rejecting {
+            bits |= FL_REJECTING;
+        }
+        if has_wl {
+            bits |= FL_HAS_WL_PROP;
+        }
+        if container || washed_away.contains(block) {
+            bits |= FL_CAN_HOLD_ANY;
+        }
+
+        let shape = state.collision_shape();
+        if shape.is_empty() {
+            bits |= FL_EMPTY_COLLISION;
+        } else if shape.len() == 1
+            && shape[0].min_x == 0.0
+            && shape[0].min_y == 0.0
+            && shape[0].min_z == 0.0
+            && shape[0].max_x == 1.0
+            && shape[0].max_y == 1.0
+            && shape[0].max_z == 1.0
+        {
+            bits |= FL_FULL_COLLISION;
+        }
+
+        lut.push(bits);
+    }
+    lut.into_boxed_slice()
+});
+
+#[inline(always)]
+fn fluid_lut_bits(state: BlockState) -> u16 {
+    FLUID_CELL_LUT.get(state.0 as usize).copied().unwrap_or(0)
+}
+
+/// Precomputed `minecraft:water[level=0..15]` and `minecraft:lava[level=0..15]` states.
+static LEGACY_FLUID_STATES: LazyLock<([BlockState; 16], [BlockState; 16])> = LazyLock::new(|| {
+    let mut water = [BlockState::AIR; 16];
+    let mut lava = [BlockState::AIR; 16];
+    for lvl in 0..16usize {
+        let s = lvl.to_string();
+        water[lvl] = mc_data::block::state_from_name_and_props("minecraft:water", &[("level", &s)])
+            .unwrap_or(BlockState::AIR);
+        lava[lvl] = mc_data::block::state_from_name_and_props("minecraft:lava", &[("level", &s)])
+            .unwrap_or(BlockState::AIR);
+    }
+    (water, lava)
+});
+
+/// The fluid cell a block state holds via O(1) `FLUID_CELL_LUT`.
+#[inline(always)]
+fn cell_of_state(state: BlockState) -> Option<Cell> {
+    let bits = fluid_lut_bits(state);
+    let kind_id = bits & 3;
+    if kind_id == 0 {
+        return None;
+    }
     Some(Cell {
-        kind,
-        amount,
-        falling,
-        source,
-        waterlogged,
+        kind: FluidKind(kind_id),
+        amount: ((bits >> 2) & 0xF) as i32,
+        falling: (bits & FL_FALLING) != 0,
+        source: (bits & FL_SOURCE) != 0,
+        waterlogged: (bits & FL_WATERLOGGED) != 0,
     })
 }
 
@@ -367,46 +474,27 @@ fn is_rejecting_container(name: &str) -> bool {
 /// rejecting placement).
 /// `LiquidBlockContainer`/`SimpleWaterloggedBlock` marker (waterloggable or
 /// kelp/seagrass) — bucket placement targets these in place.
+#[inline(always)]
 pub fn is_liquid_block_container(state: BlockState) -> bool {
-    if state.property("waterlogged").is_some() {
-        return true;
-    }
-    is_rejecting_container(state.block().name())
+    (fluid_lut_bits(state) & FL_CONTAINER) != 0
 }
 
-/// `SimpleWaterloggedBlock.canPlaceLiquid` — `type == Fluids.WATER`
-/// (SimpleWaterloggedBlock): an IDENTITY check on the source
-/// singleton (`TypedInstance.is(T)` compares `holder.value() == rawType`),
-/// so only `WATER` qualifies — `FLOWING_WATER` does NOT. Kelp/seagrass
-/// overrides return false outright (`KelpBlock`). Practical
-/// effect: fluid SPREAD never waterlogs — the only `WATER`-typed spread
-/// target is `getNewLiquid`'s `neighbourSources >= 2` source-conversion
-/// result.
+#[inline(always)]
 pub fn can_place_liquid(state: BlockState, kind: FluidKind) -> bool {
-    if is_rejecting_container(state.block().name()) {
-        return false;
-    }
-    state.property("waterlogged").is_some() && kind == FluidKind::WATER
+    let bits = fluid_lut_bits(state);
+    (bits & FL_HAS_WL_PROP) != 0 && (bits & FL_REJECTING) == 0 && kind == FluidKind::WATER
 }
 
-/// `FlowingFluid.canHoldAnyFluid` — doors / signs / ladders / sugar cane /
-/// bubble columns / portals / structure voids / blocks-motion reject;
-/// `LiquidBlockContainer`s always pass.
-/// `FlowingFluid.canHoldAnyFluid` (FlowingFluid): a `LiquidBlockContainer`, or a block in
-/// `#minecraft:washed_away_by_fluids`. Air is in that tag, so an empty cell takes fluid; a tripwire hook or a
-/// solid block outside it does not.
+#[inline(always)]
 fn can_hold_any_fluid(state: BlockState) -> bool {
-    static WASHED_AWAY: LazyLock<crate::blocks::BlockTagSet> =
-        LazyLock::new(|| crate::blocks::BlockTagSet::new("minecraft:washed_away_by_fluids"));
-    is_liquid_block_container(state) || WASHED_AWAY.contains(state.block())
+    (fluid_lut_bits(state) & FL_CAN_HOLD_ANY) != 0
 }
 
-/// `FlowingFluid.canHoldSpecificFluid` — container `canPlaceLiquid` gate.
-/// In 26.4 water/lava share a single fluid registry entry each, so `is_source`
-/// preserves `SimpleWaterloggedBlock`'s rule that only source water waterlogs.
+#[inline(always)]
 fn can_hold_specific_fluid(state: BlockState, kind: FluidKind, is_source: bool) -> bool {
-    if is_liquid_block_container(state) {
-        (is_source && can_place_liquid(state, kind)) || is_rejecting_container(state.block().name())
+    let bits = fluid_lut_bits(state);
+    if (bits & FL_CONTAINER) != 0 {
+        (bits & FL_REJECTING) != 0 || (is_source && (bits & FL_HAS_WL_PROP) != 0 && kind == FluidKind::WATER)
     } else {
         true
     }
@@ -433,7 +521,7 @@ fn can_be_replaced_with(
     let Some(cell) = cell else {
         return true; // `EmptyFluid.canBeReplacedWith` → true.
     };
-    if cell.waterlogged && is_rejecting_container(state.block().name()) {
+    if cell.waterlogged && (fluid_lut_bits(state) & FL_REJECTING) != 0 {
         // Kelp/seagrass hold source-water: same rules as source water.
         return dir == DOWN && !other.is_water();
     }
@@ -452,7 +540,12 @@ fn can_be_replaced_with(
 /// boxes that reach the face. `max_side` takes the boxes at the shape's max along `axis` (vanilla's `first`, which must
 /// reach 1.0); otherwise the boxes at its min (`second`, which must reach 0.0). Empty when the shape does not reach its
 /// face, exactly as vanilla replaces `first`/`second` with `Shapes.empty()`.
-fn face_slice(shape: &[Aabb], axis: usize, max_side: bool) -> Vec<(f64, f64, f64, f64)> {
+fn push_face_slice(
+    shape: &[Aabb],
+    axis: usize,
+    max_side: bool,
+    out: &mut smallvec::SmallVec<[(f64, f64, f64, f64); 8]>,
+) {
     let span = |a: &Aabb| match axis {
         0 => (a.min_x, a.max_x),
         1 => (a.min_y, a.max_y),
@@ -464,21 +557,19 @@ fn face_slice(shape: &[Aabb], axis: usize, max_side: bool) -> Vec<(f64, f64, f64
         (0.0, shape.iter().map(|a| span(a).0).fold(f64::INFINITY, f64::min))
     };
     if (reach - face).abs() > 1e-7 {
-        return Vec::new();
+        return;
     }
-    shape
-        .iter()
-        .filter(|a| {
-            let (lo, hi) = span(a);
-            let edge = if max_side { hi } else { lo };
-            (edge - face).abs() <= 1e-7
-        })
-        .map(|a| match axis {
-            0 => (a.min_z, a.min_y, a.max_z, a.max_y),
-            1 => (a.min_x, a.min_z, a.max_x, a.max_z),
-            _ => (a.min_x, a.min_y, a.max_x, a.max_y),
-        })
-        .collect()
+    for a in shape {
+        let (lo, hi) = span(a);
+        let edge = if max_side { hi } else { lo };
+        if (edge - face).abs() <= 1e-7 {
+            out.push(match axis {
+                0 => (a.min_z, a.min_y, a.max_z, a.max_y),
+                1 => (a.min_x, a.min_z, a.max_x, a.max_z),
+                _ => (a.min_x, a.min_y, a.max_x, a.max_y),
+            });
+        }
+    }
 }
 
 /// `Shapes.mergedFaceOccludes(shape, occluder, direction)` for two shapes that are not the full block (the caller
@@ -493,18 +584,19 @@ fn merged_face_occludes(source: &[Aabb], target: &[Aabb], dir: u8) -> bool {
     // POSITIVE: first = source, second = target; NEGATIVE: first = target, second = source.
     let positive = matches!(dir, 1 | 3 | 5);
     let (first, second) = if positive { (source, target) } else { (target, source) };
-    let mut rects = face_slice(first, axis, true);
-    rects.extend(face_slice(second, axis, false));
+    let mut rects: smallvec::SmallVec<[(f64, f64, f64, f64); 8]> = smallvec::SmallVec::new();
+    push_face_slice(first, axis, true, &mut rects);
+    push_face_slice(second, axis, false, &mut rects);
     if rects.is_empty() {
         return false;
     }
     rects_cover_unit_square(&rects)
 }
 
-/// Exact cover test: discretize at rectangle edges, check every cell.
+/// Exact cover test: discretize at rectangle edges, check every cell (stack-backed, zero heap allocs).
 fn rects_cover_unit_square(rects: &[(f64, f64, f64, f64)]) -> bool {
-    let mut xs = vec![0.0f64, 1.0];
-    let mut ys = vec![0.0f64, 1.0];
+    let mut xs: smallvec::SmallVec<[f64; 16]> = smallvec::smallvec![0.0f64, 1.0];
+    let mut ys: smallvec::SmallVec<[f64; 16]> = smallvec::smallvec![0.0f64, 1.0];
     for &(x0, y0, x1, y1) in rects {
         xs.push(x0.clamp(0.0, 1.0));
         xs.push(x1.clamp(0.0, 1.0));
@@ -516,12 +608,15 @@ fn rects_cover_unit_square(rects: &[(f64, f64, f64, f64)]) -> bool {
     xs.dedup();
     ys.dedup();
     for w in xs.windows(2) {
+        if w[1] <= w[0] {
+            continue;
+        }
+        let cx = (w[0] + w[1]) * 0.5;
         for h in ys.windows(2) {
-            let cx = (w[0] + w[1]) * 0.5;
-            let cy = (h[0] + h[1]) * 0.5;
-            if w[1] <= w[0] || h[1] <= h[0] {
+            if h[1] <= h[0] {
                 continue;
             }
+            let cy = (h[0] + h[1]) * 0.5;
             let covered = rects
                 .iter()
                 .any(|&(x0, y0, x1, y1)| cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1);
@@ -535,26 +630,17 @@ fn rects_cover_unit_square(rects: &[(f64, f64, f64, f64)]) -> bool {
 
 /// `FlowingFluid.canPassThroughWall(direction, level, source, sourceState,
 /// target, targetState)` — collision-shape occlusion test.
+#[inline]
 fn can_pass_through_wall(source_state: BlockState, target_state: BlockState, dir: u8) -> bool {
-    let source_shape = source_state.collision_shape();
-    let target_shape = target_state.collision_shape();
-    // Fast paths mirroring `mergedFaceOccludes` early-outs.
-    let full = |s: &[Aabb]| {
-        s.len() == 1
-            && s[0].min_x == 0.0
-            && s[0].min_y == 0.0
-            && s[0].min_z == 0.0
-            && s[0].max_x == 1.0
-            && s[0].max_y == 1.0
-            && s[0].max_z == 1.0
-    };
-    if full(source_shape) || full(target_shape) {
+    let sb = fluid_lut_bits(source_state);
+    let tb = fluid_lut_bits(target_state);
+    if ((sb | tb) & FL_FULL_COLLISION) != 0 {
         return false;
     }
-    if source_shape.is_empty() && target_shape.is_empty() {
+    if ((sb & tb) & FL_EMPTY_COLLISION) != 0 {
         return true;
     }
-    !merged_face_occludes(source_shape, target_shape, dir)
+    !merged_face_occludes(source_state.collision_shape(), target_state.collision_shape(), dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -637,15 +723,15 @@ fn legacy_level(cell_amount: i32, falling: bool, source: bool) -> i32 {
     }
 }
 
+#[inline]
 fn legacy_block_for(kind: FluidKind, amount: i32, falling: bool, source: bool) -> BlockState {
-    let name = if kind.is_water() {
-        "minecraft:water"
+    let level = (legacy_level(amount, falling, source) as usize).min(15);
+    let states = &*LEGACY_FLUID_STATES;
+    if kind.is_water() {
+        states.0[level]
     } else {
-        "minecraft:lava"
-    };
-    let level = legacy_level(amount, falling, source);
-    mc_data::block::state_from_name_and_props(name, &[("level", &level.to_string())])
-        .unwrap_or(BlockState::AIR)
+        states.1[level]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,9 +747,9 @@ fn get_new_liquid(server: &impl LevelAccess, kind: FluidKind, pos: BlockPos) -> 
     for &(face, dx, dy, dz) in &HORIZONTAL {
         let np = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
         let nstate = server.get_block(np);
-        let ncell = cell_at(server, np);
+        let ncell = cell_of_state(nstate);
         if ncell.is_some_and(|c| c.kind.is_same(kind))
-            && can_pass_through_wall(server.get_block(pos), nstate, face)
+            && can_pass_through_wall(state, nstate, face)
         {
             let c = ncell.unwrap();
             if c.source {
@@ -672,14 +758,13 @@ fn get_new_liquid(server: &impl LevelAccess, kind: FluidKind, pos: BlockPos) -> 
             highest = highest.max(c.amount);
         }
     }
-    let _ = state;
 
     // Infinite source formation: 2+ adjacent sources + solid/source below
     // (`canConvertToSource` = the source-conversion gamerule).
     if sources >= 2 && can_convert_to_source(server, kind) {
         let below = server.get_block(step(pos, DOWN));
         let below_fluid_source =
-            cell_at(server, step(pos, DOWN)).is_some_and(|c| c.source && c.kind.is_same(kind));
+            cell_of_state(below).is_some_and(|c| c.source && c.kind.is_same(kind));
         if below.physics().solid || below_fluid_source {
             return Some((8, false, true));
         }
@@ -688,8 +773,8 @@ fn get_new_liquid(server: &impl LevelAccess, kind: FluidKind, pos: BlockPos) -> 
     // Flowing from above → falling.
     let above_pos = step(pos, UP);
     let above_state = server.get_block(above_pos);
-    if cell_at(server, above_pos).is_some_and(|c| c.kind.is_same(kind))
-        && can_pass_through_wall(server.get_block(pos), above_state, UP)
+    if cell_of_state(above_state).is_some_and(|c| c.kind.is_same(kind))
+        && can_pass_through_wall(state, above_state, UP)
     {
         return Some((8, true, false));
     }
@@ -717,8 +802,10 @@ struct SpreadContext<'s, S: LevelAccess> {
     server: &'s S,
     kind: FluidKind,
     origin: BlockPos,
-    states: Vec<(i32, i32, BlockState)>,
-    holes: Vec<(i32, i32, bool)>,
+    /// Fixed 9×9 direct-indexed cache for offsets `dx, dz in -4..=4` (zero heap alloc, O(1) lookup).
+    states: [Option<BlockState>; 81],
+    /// `0` = uncached, `1` = false, `2` = true.
+    holes: [u8; 81],
 }
 
 impl<'s, S: LevelAccess> SpreadContext<'s, S> {
@@ -727,23 +814,34 @@ impl<'s, S: LevelAccess> SpreadContext<'s, S> {
             server,
             kind,
             origin,
-            states: Vec::new(),
-            holes: Vec::new(),
+            states: [None; 81],
+            holes: [0u8; 81],
         }
     }
 
-    fn key(&self, pos: BlockPos) -> (i32, i32) {
-        (pos.x - self.origin.x, pos.z - self.origin.z)
+    #[inline]
+    fn idx(&self, pos: BlockPos) -> Option<usize> {
+        let dx = pos.x - self.origin.x + 4;
+        let dz = pos.z - self.origin.z + 4;
+        if (0..9).contains(&dx) && (0..9).contains(&dz) {
+            Some((dx * 9 + dz) as usize)
+        } else {
+            None
+        }
     }
 
+    #[inline]
     fn get_state(&mut self, pos: BlockPos) -> BlockState {
-        let k = self.key(pos);
-        if let Some((_, _, s)) = self.states.iter().find(|(x, z, _)| (*x, *z) == k) {
-            return *s;
+        if let Some(i) = self.idx(pos) {
+            if let Some(s) = self.states[i] {
+                return s;
+            }
+            let s = self.server.get_block(pos);
+            self.states[i] = Some(s);
+            s
+        } else {
+            self.server.get_block(pos)
         }
-        let s = self.server.get_block(pos);
-        self.states.push((k.0, k.1, s));
-        s
     }
 
     /// `isWaterHole` — pass-through DOWN + (same fluid below OR
@@ -751,22 +849,28 @@ impl<'s, S: LevelAccess> SpreadContext<'s, S> {
     /// (FlowingFluid) — flowing-only, so a waterloggable cell
     /// below never counts as a hole.
     fn is_hole(&mut self, pos: BlockPos) -> bool {
-        let k = self.key(pos);
-        if let Some((_, _, h)) = self.holes.iter().find(|(x, z, _)| (*x, *z) == k) {
-            return *h;
+        let slot = self.idx(pos);
+        if let Some(i) = slot {
+            match self.holes[i] {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
         }
         let state = self.get_state(pos);
         let below_pos = step(pos, DOWN);
         let below_state = self.server.get_block(below_pos);
         let h = if !can_pass_through_wall(state, below_state, DOWN) {
             false
-        } else if cell_at(self.server, below_pos).is_some_and(|c| c.kind.is_same(self.kind)) {
+        } else if cell_of_state(below_state).is_some_and(|c| c.kind.is_same(self.kind)) {
             true
         } else {
             can_hold_any_fluid(below_state)
                 && can_hold_specific_fluid(below_state, self.kind.flowing(), false)
         };
-        self.holes.push((k.0, k.1, h));
+        if let Some(i) = slot {
+            self.holes[i] = if h { 2 } else { 1 };
+        }
         h
     }
 }
@@ -788,7 +892,7 @@ fn slope_distance(
         }
         let tp = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
         let tstate = ctx.get_state(tp);
-        let tcell = cell_at(ctx.server, tp);
+        let tcell = cell_of_state(tstate);
         if can_pass_through(ctx.server, kind, pos, state, face, tp, tstate, tcell.as_ref()) {
             if ctx.is_hole(tp) {
                 return pass;
@@ -817,15 +921,15 @@ fn get_spread(
     kind: FluidKind,
     pos: BlockPos,
     state: BlockState,
-) -> Vec<(u8, i32, bool, bool)> {
+) -> smallvec::SmallVec<[(u8, i32, bool, bool); 4]> {
     let mut lowest = 1000i32;
-    let mut result: Vec<(u8, i32, bool, bool)> = Vec::new();
+    let mut result: smallvec::SmallVec<[(u8, i32, bool, bool); 4]> = smallvec::SmallVec::new();
     // Lazily-created context (vanilla creates it on first passable side).
     let mut ctx: Option<SpreadContext<'_, _>> = None;
     for &(face, dx, dy, dz) in &HORIZONTAL {
         let tp = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
         let tstate = server.get_block(tp);
-        let tcell = cell_at(server, tp);
+        let tcell = cell_of_state(tstate);
         if !can_maybe_pass_through(server, kind, pos, state, face, tp, tstate, tcell.as_ref()) {
             continue;
         }
@@ -968,7 +1072,7 @@ fn is_water_hole(server: &impl LevelAccess, kind: FluidKind, top_pos: BlockPos, 
     if !can_pass_through_wall(top_state, below_state, DOWN) {
         return false;
     }
-    if cell_at(server, below_pos).is_some_and(|c| c.kind.is_same(kind)) {
+    if cell_of_state(below_state).is_some_and(|c| c.kind.is_same(kind)) {
         return true;
     }
     can_hold_any_fluid(below_state) && can_hold_specific_fluid(below_state, kind.flowing(), false)
@@ -978,7 +1082,7 @@ fn is_water_hole(server: &impl LevelAccess, kind: FluidKind, top_pos: BlockPos, 
 fn spread(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: BlockState, cell: &Cell) {
     let below_pos = step(pos, DOWN);
     let below_state = server.get_block(below_pos);
-    let below_cell = cell_at(server, below_pos);
+    let below_cell = cell_of_state(below_state);
     if can_maybe_pass_through(
         server,
         kind,
@@ -1675,5 +1779,62 @@ mod fast_lava_tests {
         assert_eq!(slope_find_distance(nether, FluidKind::LAVA), 4);
         assert_eq!(drop_off(overworld, FluidKind::LAVA), 2);
         assert_eq!(drop_off(nether, FluidKind::LAVA), 1);
+    }
+
+    #[test]
+    fn fluid_cell_lut_matches_reference_across_all_block_states() {
+        let washed = crate::blocks::BlockTagSet::new("minecraft:washed_away_by_fluids");
+        for id in 0..BlockState::count() {
+            let st = BlockState(id as u16);
+            let name = st.block().name();
+            let phys = st.physics();
+            let ref_cell = if !phys.has_fluid {
+                None
+            } else {
+                FluidKind::from_id(phys.fluid_type).and_then(|kind| {
+                    let (amount, falling, source, waterlogged) = match name {
+                        "minecraft:water" | "minecraft:lava" => {
+                            let level: i32 = st.property("level")?.parse().ok()?;
+                            if level == 0 {
+                                (8, false, true, false)
+                            } else if level <= 7 {
+                                (8 - level, false, false, false)
+                            } else {
+                                (8, true, false, false)
+                            }
+                        }
+                        _ => (8, false, true, true),
+                    };
+                    Some((kind, amount, falling, source, waterlogged))
+                })
+            };
+            let got = cell_of_state(st).map(|c| (c.kind, c.amount, c.falling, c.source, c.waterlogged));
+            assert_eq!(got, ref_cell, "fluid cell mismatch for {name} ({id})");
+
+            let ref_container = st.property("waterlogged").is_some() || is_rejecting_container(name);
+            assert_eq!(is_liquid_block_container(st), ref_container);
+            assert_eq!(can_hold_any_fluid(st), ref_container || washed.contains(st.block()));
+            assert_eq!(
+                can_place_liquid(st, FluidKind::WATER),
+                !is_rejecting_container(name) && st.property("waterlogged").is_some()
+            );
+            assert!(!can_place_liquid(st, FluidKind::LAVA));
+        }
+
+        // Verify legacy water/lava cached states match property lookup.
+        for kind in [FluidKind::WATER, FluidKind::LAVA] {
+            let bname = if kind.is_water() { "minecraft:water" } else { "minecraft:lava" };
+            for amount in 1..=8 {
+                for (falling, source) in [(false, false), (true, false), (false, true)] {
+                    let lvl = legacy_level(amount, falling, source);
+                    let expected = mc_data::block::state_from_name_and_props(
+                        bname,
+                        &[("level", &lvl.to_string())],
+                    )
+                    .unwrap_or(BlockState::AIR);
+                    assert_eq!(legacy_block_for(kind, amount, falling, source), expected);
+                }
+            }
+        }
     }
 }

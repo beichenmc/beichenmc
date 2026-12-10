@@ -165,7 +165,11 @@ fn migrate_legacy_dir(world_dir: &Path, from: &str, to: &str) {
 /// `OfflinePlayer.hasPlayedBefore()` reads the same file.
 pub fn exists(world_dir: &Path, uuid: &Uuid) -> bool {
     let path = path_for(world_dir, uuid);
-    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path) || path.is_file()
+    WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&path)
+        || path.is_file()
 }
 
 /// `<uuid>.dat_old`: the copy the previous save kept (`PlayerDataStorage.save` → `Util.safeReplaceFile`).
@@ -180,8 +184,12 @@ fn old_path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
 /// caller refuses the join and leaves the file alone.
 pub fn load_player_data(world_dir: &Path, uuid: &Uuid) -> std::io::Result<PlayerData> {
     let path = path_for(world_dir, uuid);
-    if let Some((_, queued)) = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
-        return Ok(queued.clone());
+    if let Some(queued) = WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_cloned(&path)
+    {
+        return Ok(queued);
     }
     let root = match read_root(&path, true)? {
         Some(root) => root,
@@ -288,8 +296,7 @@ fn finish_load(mut root: Compound, path: &Path) -> PlayerData {
     WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(path.to_path_buf())
-        .or_insert((0, data.clone()));
+        .cache_read(path.to_path_buf(), data.clone());
     data
 }
 
@@ -300,13 +307,79 @@ pub fn put_items(root: &mut Compound, ender_items: &[Slot], inventory: &[Slot]) 
     root.insert("Inventory", Tag::List(container_items_to_be(inventory)));
 }
 
-/// The last player data queued for each file (path → (write sequence, what was written)). `read_player_data` answers
-/// from here, so the logout merge never reads a file that a queued write has not replaced yet, and never blocks on the
-/// disk for a file this process read or wrote. Entries persist after their write lands: the file only changes through
-/// `write_player_data`, so the cache stays the latest value and the merge read never hits the disk twice (`IOWorker`
-/// territory). A failed write keeps its entry, so reads keep the latest data (L4).
-static WRITTEN: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<PathBuf, (u64, PlayerData)>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
+/// Maximum number of recently read (clean, on-disk) playerdata entries retained
+/// in [`WRITTEN`]'s bounded LRU cache. In-flight writes (and failed writes per L4)
+/// are held in `in_flight` until their `fswriter` write succeeds and are evicted
+/// immediately once landed (`entry.seq == seq`), keeping idle memory strictly bounded.
+const MAX_READ_CACHE: usize = 64;
+
+#[derive(Default)]
+struct PlayerDataCache {
+    /// Queued / in-flight (or failed-write per L4) entries: `path -> (seq, data)`.
+    /// Evicted on `fswriter` completion when `entry.seq == seq`.
+    in_flight: rustc_hash::FxHashMap<PathBuf, (u64, PlayerData)>,
+    /// Small bounded LRU of recently loaded clean files so join→logout merges
+    /// avoid re-reading disk without growing unbounded over server uptime.
+    recent_reads: rustc_hash::FxHashMap<PathBuf, (u64, PlayerData)>,
+    lru_clock: u64,
+}
+
+impl PlayerDataCache {
+    fn contains(&self, path: &Path) -> bool {
+        self.in_flight.contains_key(path) || self.recent_reads.contains_key(path)
+    }
+
+    fn get_cloned(&mut self, path: &Path) -> Option<PlayerData> {
+        if let Some((_, data)) = self.in_flight.get(path) {
+            return Some(data.clone());
+        }
+        if let Some((touch, data)) = self.recent_reads.get_mut(path) {
+            self.lru_clock = self.lru_clock.wrapping_add(1);
+            *touch = self.lru_clock;
+            return Some(data.clone());
+        }
+        None
+    }
+
+    fn cache_read(&mut self, path: PathBuf, data: PlayerData) {
+        if self.in_flight.contains_key(&path) {
+            return;
+        }
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let touch = self.lru_clock;
+        self.recent_reads.insert(path, (touch, data));
+        while self.recent_reads.len() > MAX_READ_CACHE {
+            if let Some(oldest) = self
+                .recent_reads
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.recent_reads.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert_in_flight(&mut self, path: PathBuf, seq: u64, data: PlayerData) {
+        self.recent_reads.remove(&path);
+        self.in_flight.insert(path, (seq, data));
+    }
+
+    fn complete_write(&mut self, path: &Path, seq: u64) {
+        if self.in_flight.get(path).is_some_and(|(s, _)| *s == seq) {
+            self.in_flight.remove(path);
+        }
+    }
+}
+
+/// In-flight write-back cache + bounded recent-read LRU for player data files.
+/// `read_player_data` checks `in_flight` first so logout merges never read stale
+/// disk files before a queued write lands; successful `fswriter` completions evict
+/// the entry when `entry.seq == seq` while failed writes stay cached (L4).
+static WRITTEN: std::sync::LazyLock<std::sync::Mutex<PlayerDataCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PlayerDataCache::default()));
 
 /// The save generation of each player: bumped by every write of that player's saved files (playerdata, stats,
 /// advancements, via [`note_save`]) after the in-process cache already holds the new value. A login task captures it
@@ -346,12 +419,13 @@ pub fn write_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) -> st
     WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(path.clone(), (seq, written.clone()));
+        .insert_in_flight(path.clone(), seq, written.clone());
     note_save(uuid);
     // The gzip encode and the file write run on the fs-writer thread, in
     // submission order (`IOWorker.storeAsync`, `IOWorker`): the tick
     // thread only merges the save and records what the file will hold. A
-    // failure keeps the cache entry, so reads still answer the latest data.
+    // successful write evicts the in-flight cache entry (if no newer `seq`
+    // superseded it); a failure keeps the cache entry so reads keep the latest data (L4).
     // The job outlives this call: own the uuid rather than borrow it.
     let uuid = *uuid;
     crate::fswriter::submit(move || {
@@ -364,6 +438,10 @@ pub fn write_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) -> st
                 if !crate::fswriter::write_replacing(&path, Some(&old), &bytes, "player data") {
                     tracing::warn!("playerdata {uuid}: write failed");
                 } else {
+                    WRITTEN
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .complete_write(&path, seq);
                     crate::savetrace::record(|| format!("written player {uuid}"));
                 }
             }
@@ -646,6 +724,47 @@ mod tests {
             dir.join("playerdata").join(format!("{uuid}.dat")).is_file(),
             "the legacy copy is left alone"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_cache_evicts_after_fswriter_lands_and_bounds_read_lru() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdead_beef_0000_1111_2222_3333_4444_5555);
+        let path = path_for(&dir, &uuid);
+
+        let mut data = PlayerData::empty();
+        data.root.insert("Health", mc_nbt::Tag::Float(14.5));
+        write_player_data(&dir, &uuid, &data).unwrap();
+        crate::fswriter::drain();
+
+        // Once landed on disk, the in-flight entry must be evicted from WRITTEN.
+        {
+            let guard = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !guard.in_flight.contains_key(&path),
+                "landed playerdata write must be evicted from in_flight cache"
+            );
+        }
+        // Subsequent read loads cleanly from disk.
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(14.5));
+
+        // Verify bounded recent_reads LRU never exceeds MAX_READ_CACHE.
+        {
+            let mut guard = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..(MAX_READ_CACHE + 20) {
+                let p = dir.join(format!("lru-{i}.dat"));
+                guard.cache_read(p, PlayerData::empty());
+            }
+            assert!(
+                guard.recent_reads.len() <= MAX_READ_CACHE,
+                "recent_reads must stay bounded at <= {MAX_READ_CACHE}, got {}",
+                guard.recent_reads.len()
+            );
+            guard.recent_reads.retain(|p, _| !p.starts_with(&dir));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,15 +2,24 @@
 //! breaks, including slime/honey branching. Read-only; `piston::move_blocks`
 //! applies the result. Vanilla path: `world/level/block/piston/`.
 
+use std::sync::LazyLock;
+
 use super::connect::offset;
 use super::dir;
 use super::piston::is_pushable;
 use crate::access::LevelAccess;
-use mc_data::block::BlockState;
+use mc_data::block::{Block, BlockState};
 use mc_data::math::BlockPos;
 
 /// `PistonStructureResolver.MAX_PUSH_DEPTH` (12): cap on the push list.
 const MAX_PUSH: usize = 12;
+
+static STICKY_BLOCKS: LazyLock<(Option<Block>, Option<Block>)> = LazyLock::new(|| {
+    (
+        Block::from_name("minecraft:slime_block"),
+        Block::from_name("minecraft:honey_block"),
+    )
+});
 
 /// Result of [`resolve`]. `to_destroy` holds `PushReaction.DESTROY` blocks
 /// (`Popped` in Beichen) that break instead of moving.
@@ -20,20 +29,23 @@ pub(crate) struct Resolved {
 }
 
 /// `PistonStructureResolver.isSticky` (`PistonStructureResolver`): slime and honey blocks.
+#[inline(always)]
 pub(crate) fn is_sticky(state: BlockState) -> bool {
-    matches!(state.block().name(), "minecraft:slime_block" | "minecraft:honey_block")
+    let (slime, honey) = *STICKY_BLOCKS;
+    let b = Some(state.block());
+    b == slime || b == honey
 }
 
 /// `PistonStructureResolver.canStickToEachOther` (`PistonStructureResolver`): honey never sticks to
 /// slime, otherwise either side being sticky joins the two.
+#[inline(always)]
 fn can_stick(a: BlockState, b: BlockState) -> bool {
-    let (an, bn) = (a.block().name(), b.block().name());
-    if (an == "minecraft:honey_block" && bn == "minecraft:slime_block")
-        || (an == "minecraft:slime_block" && bn == "minecraft:honey_block")
-    {
+    let (slime, honey) = *STICKY_BLOCKS;
+    let (ab, bb) = (Some(a.block()), Some(b.block()));
+    if (ab == honey && bb == slime) || (ab == slime && bb == honey) {
         return false;
     }
-    is_sticky(a) || is_sticky(b)
+    (ab == slime || ab == honey) || (bb == slime || bb == honey)
 }
 
 fn offset_n(pos: BlockPos, d: u8, n: usize) -> BlockPos {
@@ -177,15 +189,9 @@ impl<L: LevelAccess> Resolver<'_, L> {
     }
 
     /// `PistonStructureResolver.reorderListAtCollision`: the new line joins
-    /// the list where it collided with an existing entry.
+    /// the list where it collided with an existing entry (in-place, zero heap allocs).
     fn reorder_list_at_collision(&mut self, blocks_added: usize, collision: usize) {
-        let len = self.to_push.len();
-        let head = self.to_push[..collision].to_vec();
-        let last_line = self.to_push[len - blocks_added..].to_vec();
-        let collision_to_line = self.to_push[collision..len - blocks_added].to_vec();
-        self.to_push = head;
-        self.to_push.extend(last_line);
-        self.to_push.extend(collision_to_line);
+        self.to_push[collision..].rotate_right(blocks_added);
     }
 
     /// `PistonStructureResolver.addBranchingBlocks`: sticky neighbours

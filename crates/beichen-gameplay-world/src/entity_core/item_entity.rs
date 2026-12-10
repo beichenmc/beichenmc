@@ -722,6 +722,62 @@ pub(super) fn store_merged(server: &mut beichen_state::ServerState, id: i32, bef
     }
 }
 
+/// Borrowed `ItemEntity` merge view without cloning `ItemStack`.
+#[inline]
+fn merge_view(server: &beichen_state::ServerState, id: i32) -> Option<(&ItemStack, mc_rules::item_entity::Stack)> {
+    let e = server.entity_of(id)?;
+    if e.removed {
+        return None;
+    }
+    match &e.data {
+        EntData::Item {
+            stack,
+            pickup_delay,
+            age,
+            ..
+        } => Some((
+            stack,
+            mc_rules::item_entity::Stack {
+                count: stack.count,
+                max_stack: beichen_menu::max_stack_size(stack),
+                pickup_delay: *pickup_delay,
+                age: *age,
+                alive: true,
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// Writes a merge result back in-place: only mutates/syncs when count or timers changed.
+fn store_merged_in_place(server: &mut beichen_state::ServerState, id: i32, state: mc_rules::item_entity::Stack) {
+    let Some(e) = server.entity_of_mut(id) else {
+        return;
+    };
+    let mut changed_stack: Option<ItemStack> = None;
+    if let EntData::Item {
+        stack: s,
+        pickup_delay,
+        age,
+        ..
+    } = &mut e.data
+    {
+        if s.count != state.count {
+            s.count = state.count;
+            changed_stack = Some(s.clone());
+        }
+        *pickup_delay = state.pickup_delay;
+        *age = state.age;
+    }
+    if let Some(stack) = changed_stack {
+        e.push_meta(EntityDataItem::new(
+            8,
+            EntityDataValue::ItemStack(Slot(Some(stack))),
+        ));
+        e.meta_rev += 1;
+    }
+}
+
 /// `ItemEntity.mergeWithNeighbours` (`ItemEntity`): every other item whose box intersects this box
 /// inflated by `(0.5, 0.0, 0.5)` is offered to `tryToMerge` in turn, and the loop stops once this item is
 /// removed. A pair merges when the counts fit (`areMergable`); the merge rules are in
@@ -748,27 +804,45 @@ pub fn try_merge_items(server: &mut beichen_state::ServerState, eid: i32, level:
     let srv = &*server;
     ids.retain(|&other| {
         other != eid
-            && merge_state(srv, other).is_some_and(|(_, other_view)| {
+            && merge_view(srv, other).is_some_and(|(_, other_view)| {
                 let other_pos = srv.entity_of(other).map(|e| e.pos).unwrap_or_default();
                 scan.intersects(&entity_aabb(EntityKind::Item, other_pos))
                     && mc_rules::item_entity::is_mergable(&other_view, lifespan)
             })
     });
+    if ids.is_empty() {
+        return;
+    }
     let store = &server.level(level).entities;
     ids.sort_unstable_by_key(|&id| store.position_of(id));
     for other in ids {
         // `tryToMerge` (`ItemEntity`) on fresh state: an earlier pair may have changed this item.
-        let Some((this_stack, mut this_view)) = merge_state(server, eid) else {
-            return;
+        let (mut this_view, mut other_view, before_this, before_other) = {
+            let Some((this_stack, tv)) = merge_view(server, eid) else {
+                return;
+            };
+            let Some((other_stack, ov)) = merge_view(server, other) else {
+                continue;
+            };
+            let same_target = same_item_target(server, eid, other);
+            let same_item = beichen_menu::same_item_same_components(this_stack, other_stack);
+            let mut tv2 = tv;
+            let mut ov2 = ov;
+            mc_rules::item_entity::try_merge(&mut tv2, &mut ov2, same_target, same_item);
+            (tv2, ov2, tv, ov)
         };
-        let Some((other_stack, mut other_view)) = merge_state(server, other) else {
+        if this_view.count == before_this.count
+            && this_view.pickup_delay == before_this.pickup_delay
+            && this_view.age == before_this.age
+            && other_view.count == before_other.count
+            && other_view.pickup_delay == before_other.pickup_delay
+            && other_view.age == before_other.age
+        {
             continue;
-        };
-        let same_target = same_item_target(server, eid, other);
-        let same_item = beichen_menu::same_item_same_components(&this_stack, &other_stack);
-        mc_rules::item_entity::try_merge(&mut this_view, &mut other_view, same_target, same_item);
-        store_merged(server, eid, &this_stack, this_view);
-        store_merged(server, other, &other_stack, other_view);
+        }
+        store_merged_in_place(server, eid, this_view);
+        store_merged_in_place(server, other, other_view);
+        let _ = (&mut this_view, &mut other_view);
         // `fromStack.isEmpty()` → `fromItem.discard()` (`ItemEntity`).
         if other_view.count <= 0 {
             mark_removed(server, other, beichen_player::entity::store::RemovalCause::Merge);

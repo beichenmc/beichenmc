@@ -525,11 +525,16 @@ fn hash_light(w: &World, h: &mut Fnv) {
                     crate::light::LightData::Absent => 0,
                     crate::light::LightData::Empty => 1,
                     crate::light::LightData::Filled(v) => 2 | (*v as u64) << 8,
-                    crate::light::LightData::Data(_) => 3,
+                    crate::light::LightData::Data(_) | crate::light::LightData::DataZero => 3,
                 });
                 let mut buf = Vec::new();
                 layer.write_bytes(&mut buf);
-                if matches!(layer, crate::light::LightData::Data(_) | crate::light::LightData::Filled(_)) {
+                if matches!(
+                    layer,
+                    crate::light::LightData::Data(_)
+                        | crate::light::LightData::DataZero
+                        | crate::light::LightData::Filled(_)
+                ) {
                     h.bytes(&buf);
                 }
             }

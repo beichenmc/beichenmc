@@ -27,7 +27,7 @@ use crate::{NativePluginGame, native_mask_to_hook_mask};
 impl NativePluginGame {
     #[inline]
     fn any_listens(&self, bit: u64) -> bool {
-        (self.combined_native_mask() & bit) != 0
+        (self.cached_combined_mask & bit) != 0
     }
 
     fn dispatch_all(
@@ -43,12 +43,36 @@ impl NativePluginGame {
             return Vec::new();
         };
         let mut outcomes = Vec::new();
+        let mut disabled_any = false;
         for addon in &mut self.addons {
+            let was_enabled = addon.enabled;
             if let Some(o) = addon.invoke_event_raw(host, bit, &payload) {
                 outcomes.push(o);
             }
+            if was_enabled && !addon.enabled {
+                disabled_any = true;
+            }
+        }
+        if disabled_any {
+            self.recompute_cached_mask();
         }
         outcomes
+    }
+
+    /// FT7: check `any_listens(bit)` BEFORE constructing `NativeEvent` (zero
+    /// `String`/`Vec`/base64 allocations when no native addon listens to `bit`).
+    #[inline]
+    fn dispatch_lazy(
+        &mut self,
+        host: &mut dyn HostOps,
+        bit: u64,
+        build: impl FnOnce(&dyn HostOps) -> NativeEvent,
+    ) -> Vec<beichen_native_abi::NativeEventOutcome> {
+        if !self.any_listens(bit) {
+            return Vec::new();
+        }
+        let ev = build(host);
+        self.dispatch_all(host, bit, &ev)
     }
 }
 
@@ -62,6 +86,9 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_join(host, player);
         }
+        if !self.any_listens(nm::JOIN) {
+            return;
+        }
         if let Some(dto) = host.players().players.get(&player).map(|p| player_to_dto(host, p)) {
             let ev = NativeEvent::Join { player: dto };
             let _ = self.dispatch_all(host, nm::JOIN, &ev);
@@ -69,11 +96,12 @@ impl GameHooks for NativePluginGame {
     }
 
     fn on_quit(&mut self, host: &mut dyn HostOps, player: i32) {
-        if let Some((uuid, name)) = host
-            .players()
-            .players
-            .get(&player)
-            .map(|p| (p.identity.uuid.to_string(), p.identity.name.clone()))
+        if self.any_listens(nm::QUIT)
+            && let Some((uuid, name)) = host
+                .players()
+                .players
+                .get(&player)
+                .map(|p| (p.identity.uuid.to_string(), p.identity.name.clone()))
         {
             let ev = NativeEvent::Quit {
                 eid: player,
@@ -97,18 +125,19 @@ impl GameHooks for NativePluginGame {
             if !addon.enabled {
                 continue;
             }
-            let (_guard, handle) = addon.host_handle(host);
-            // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                (addon.vtable.on_tick)(addon.vtable.addon_ctx, handle, tick)
-            }))
-            .is_err()
-            {
+            // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
+            let res = addon.with_host_handle(host, |handle, vt| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    (vt.on_tick)(vt.addon_ctx, handle, tick)
+                }))
+            });
+            if res.is_err() {
                 tracing::error!(
                     "native addon `{}` panicked in on_tick(tick={tick}); disabling addon",
                     addon.name
                 );
                 addon.enabled = false;
+                addon.cached_mask = 0;
             }
         }
         self.sync_listen_mask(host);
@@ -119,17 +148,19 @@ impl GameHooks for NativePluginGame {
             if !addon.enabled {
                 continue;
             }
-            let (_guard, handle) = addon.host_handle(host);
             // SAFETY: synchronous tick-thread callback while players are still online.
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                (addon.vtable.on_disable)(addon.vtable.addon_ctx, handle)
-            }))
-            .is_err()
-            {
+            let res = addon.with_host_handle(host, |handle, vt| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    (vt.on_disable)(vt.addon_ctx, handle)
+                }))
+            });
+            if res.is_err() {
                 tracing::error!("native addon `{}` panicked in on_disable", addon.name);
             }
             addon.enabled = false;
+            addon.cached_mask = 0;
         }
+        self.cached_combined_mask = 0;
         if let Some(inner) = self.inner.as_mut() {
             inner.on_shutdown(host);
         }
@@ -139,8 +170,9 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_gamemode_change(host, player, mode);
         }
-        let ev = NativeEvent::GameModeChange { eid: player, mode };
-        let _ = self.dispatch_all(host, nm::GAMEMODE_CHANGE, &ev);
+        let _ = self.dispatch_lazy(host, nm::GAMEMODE_CHANGE, |_| {
+            NativeEvent::GameModeChange { eid: player, mode }
+        });
     }
 
     fn on_health_score(&mut self, host: &mut dyn HostOps, player: i32, score: i32) {
@@ -155,6 +187,9 @@ impl GameHooks for NativePluginGame {
             && inner.on_chat(host, player, message)
         {
             cancelled = true;
+        }
+        if !self.any_listens(nm::CHAT) {
+            return cancelled;
         }
         if let Some(uuid) = host
             .players()
@@ -186,33 +221,37 @@ impl GameHooks for NativePluginGame {
         label: &str,
         args: &[String],
     ) -> (bool, String) {
-        let raw_line = if args.is_empty() {
-            label.to_string()
-        } else {
-            format!("{label} {}", args.join(" "))
-        };
-        let (player_uuid, player_name, op_level) = match player.and_then(|eid| host.players().players.get(&eid)) {
-            Some(p) => (
-                Some(p.identity.uuid.to_string()),
-                Some(p.identity.name.clone()),
-                p.op_level,
-            ),
-            None => (None, None, 4),
-        };
-        let req = CommandRequest {
-            player_eid: player,
-            player_uuid,
-            player_name,
-            op_level,
-            label: label.to_string(),
-            args: args.to_vec(),
-            raw_line,
-        };
-        for addon in &mut self.addons {
-            if addon.owns_command(label) {
-                let resp = addon.invoke_command(host, &req);
-                if resp.handled {
-                    return (true, resp.output);
+        // FT7: check `owns_command` BEFORE allocating `CommandRequest` strings/vecs.
+        if self.addons.iter().any(|a| a.owns_command(label)) {
+            let raw_line = if args.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} {}", args.join(" "))
+            };
+            let (player_uuid, player_name, op_level) =
+                match player.and_then(|eid| host.players().players.get(&eid)) {
+                    Some(p) => (
+                        Some(p.identity.uuid.to_string()),
+                        Some(p.identity.name.clone()),
+                        p.op_level,
+                    ),
+                    None => (None, None, 4),
+                };
+            let req = CommandRequest {
+                player_eid: player,
+                player_uuid,
+                player_name,
+                op_level,
+                label: label.to_string(),
+                args: args.to_vec(),
+                raw_line,
+            };
+            for addon in &mut self.addons {
+                if addon.owns_command(label) {
+                    let resp = addon.invoke_command(host, &req);
+                    if resp.handled {
+                        return (true, resp.output);
+                    }
                 }
             }
         }
@@ -229,19 +268,22 @@ impl GameHooks for NativePluginGame {
         command: &str,
     ) -> Option<Vec<String>> {
         let root = command.split_whitespace().next().unwrap_or("");
-        let player_uuid = player
-            .and_then(|eid| host.players().players.get(&eid))
-            .map(|p| p.identity.uuid.to_string());
-        let req = TabCompleteRequest {
-            player_eid: player,
-            player_uuid,
-            command_line: command.to_string(),
-        };
-        for addon in &mut self.addons {
-            if addon.owns_command(root)
-                && let Some(s) = addon.invoke_tab_complete(host, &req)
-            {
-                return Some(s);
+        // FT7: check `owns_command` BEFORE allocating `TabCompleteRequest`.
+        if self.addons.iter().any(|a| a.owns_command(root)) {
+            let player_uuid = player
+                .and_then(|eid| host.players().players.get(&eid))
+                .map(|p| p.identity.uuid.to_string());
+            let req = TabCompleteRequest {
+                player_eid: player,
+                player_uuid,
+                command_line: command.to_string(),
+            };
+            for addon in &mut self.addons {
+                if addon.owns_command(root)
+                    && let Some(s) = addon.invoke_tab_complete(host, &req)
+                {
+                    return Some(s);
+                }
             }
         }
         self.inner
@@ -260,6 +302,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .is_some_and(|g| g.on_command_preprocess(host, player, name, args));
+        if !self.any_listens(nm::COMMAND_PREPROCESS) {
+            return cancelled;
+        }
         let ev = NativeEvent::CommandPreprocess {
             player_eid: player,
             name: name.clone(),
@@ -291,6 +336,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_block_break(host, player, pos, state));
+        if !self.any_listens(nm::BLOCK_BREAK) {
+            return allow;
+        }
         let world = level_short_name(host, host.player_level(player));
         let ev = NativeEvent::BlockBreak {
             eid: player,
@@ -354,6 +402,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_block_place(host, player, pos, state));
+        if !self.any_listens(nm::BLOCK_PLACE) {
+            return allow;
+        }
         let world = level_short_name(host, host.player_level(player));
         let ev = NativeEvent::BlockPlace {
             eid: player,
@@ -386,6 +437,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_block_interact_faced(host, player, pos, face, hand));
+        if !self.any_listens(nm::BLOCK_INTERACT) {
+            return allow;
+        }
         let world = level_short_name(host, host.player_level(player));
         let ev = NativeEvent::BlockInteract {
             eid: player,
@@ -429,6 +483,12 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_block_drop_item(host, player, pos, state, drops));
+        if !self.any_listens(nm::BLOCK_DROP_ITEM) {
+            if !allow {
+                drops.clear();
+            }
+            return allow;
+        }
         let level = host.player_level(player);
         let world = level_short_name(host, level);
         let ev = NativeEvent::BlockDropItem {
@@ -474,6 +534,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_damage_ctx(host, info));
+        if !self.any_listens(nm::DAMAGE_PLAYER) {
+            return allow;
+        }
         let ev = NativeEvent::DamagePlayer {
             victim_eid: info.victim,
             damager_eid: info.attacker,
@@ -505,6 +568,9 @@ impl GameHooks for NativePluginGame {
         let mut allow = self.inner.as_mut().map_or(true, |g| {
             g.on_entity_damage(host, eid, entity_type, damage_type, damager, direct, amount)
         });
+        if !self.any_listens(nm::DAMAGE_ENTITY) {
+            return allow;
+        }
         let ev = NativeEvent::DamageEntity {
             eid,
             entity_type: entity_type.to_string(),
@@ -525,6 +591,13 @@ impl GameHooks for NativePluginGame {
     }
 
     fn on_death_ctx(&mut self, host: &mut dyn HostOps, info: DeathInfo) -> DeathOutcome {
+        if !self.any_listens(nm::DEATH_PLAYER) {
+            return self
+                .inner
+                .as_mut()
+                .map(|g| g.on_death_ctx(host, info))
+                .unwrap_or_default();
+        }
         let orig_death_msg = info
             .death_message_component
             .as_ref()
@@ -604,6 +677,9 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_mob_death(host, eid, entity_type, killer, drops);
         }
+        if !self.any_listens(nm::DEATH_MOB) {
+            return;
+        }
         let ev = NativeEvent::DeathMob {
             eid,
             entity_type: entity_type.to_string(),
@@ -625,6 +701,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(RespawnChoice::Default, |g| g.on_respawn(host, player));
+        if !self.any_listens(nm::RESPAWN) {
+            return choice;
+        }
         let ev = NativeEvent::Respawn { eid: player };
         for o in self.dispatch_all(host, nm::RESPAWN, &ev) {
             if o.respawn_spectator
@@ -641,6 +720,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_move_allowed(host, player, to));
+        if !self.any_listens(nm::MOVE) {
+            return allow;
+        }
         let ev = NativeEvent::Move {
             eid: player,
             to: Vec3Dto {
@@ -662,6 +744,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_teleport_allowed(host, player, to));
+        if !self.any_listens(nm::TELEPORT) {
+            return allow;
+        }
         let ev = NativeEvent::Teleport {
             eid: player,
             to: Vec3Dto {
@@ -688,6 +773,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_portal(host, player, portal));
+        if !self.any_listens(nm::PORTAL) {
+            return allow;
+        }
         let ev = NativeEvent::Portal {
             eid: player,
             portal_kind: format!("{portal:?}"),
@@ -710,6 +798,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_entity_portal(host, entity, portal));
+        if !self.any_listens(nm::ENTITY_PORTAL) {
+            return allow;
+        }
         let ev = NativeEvent::EntityPortal {
             eid: entity,
             portal_kind: format!("{portal:?}"),
@@ -732,12 +823,13 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_dimension_change(host, player, from, to);
         }
-        let ev = NativeEvent::DimensionChange {
-            eid: player,
-            from_world: level_short_name(host, from),
-            to_world: level_short_name(host, to),
-        };
-        let _ = self.dispatch_all(host, nm::DIMENSION_CHANGE, &ev);
+        let _ = self.dispatch_lazy(host, nm::DIMENSION_CHANGE, |h| {
+            NativeEvent::DimensionChange {
+                eid: player,
+                from_world: level_short_name(h, from),
+                to_world: level_short_name(h, to),
+            }
+        });
     }
 
     fn on_item_use(
@@ -751,6 +843,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_item_use(host, player, stack, hand));
+        if !self.any_listens(nm::ITEM_USE) {
+            return allow;
+        }
         let ev = NativeEvent::ItemUse {
             eid: player,
             stack_b64: stack_to_b64(Some(stack)),
@@ -774,6 +869,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_item_consume_stack(host, player, stack));
+        if !self.any_listens(nm::ITEM_CONSUME) {
+            return allow;
+        }
         let ev = NativeEvent::ItemConsume {
             eid: player,
             stack_b64: stack_to_b64(Some(stack)),
@@ -797,6 +895,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_item_damage(host, player, item_name, amount));
+        if !self.any_listens(nm::ITEM_DAMAGE) {
+            return allow;
+        }
         let ev = NativeEvent::ItemDamage {
             eid: player,
             item_name: item_name.to_string(),
@@ -815,6 +916,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_item_held(host, player, slot));
+        if !self.any_listens(nm::ITEM_HELD) {
+            return allow;
+        }
         let from_slot = host
             .players()
             .players
@@ -839,6 +943,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_drop_item(host, player));
+        if !self.any_listens(nm::DROP_ITEM) {
+            return allow;
+        }
         let ev = NativeEvent::DropItem { eid: player };
         for o in self.dispatch_all(host, nm::DROP_ITEM, &ev) {
             if o.cancelled {
@@ -859,6 +966,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_pickup_item(host, player, item, stack));
+        if !self.any_listens(nm::PICKUP_ITEM) {
+            return allow;
+        }
         let ev = NativeEvent::PickupItem {
             eid: player,
             item_eid: item,
@@ -900,6 +1010,9 @@ impl GameHooks for NativePluginGame {
                 cursor,
             )
         });
+        if !self.any_listens(nm::INVENTORY_CLICK) {
+            return allow;
+        }
         let ev = NativeEvent::InventoryClick {
             eid: player,
             slot,
@@ -935,6 +1048,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_inventory_drag(host, player, menu_kind, old_cursor, new_items));
+        if !self.any_listens(nm::INVENTORY_DRAG) {
+            return allow;
+        }
         let ev = NativeEvent::InventoryDrag {
             eid: player,
             old_cursor_b64: stack_to_b64(old_cursor),
@@ -1017,6 +1133,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_craft_item(host, player, result));
+        if !self.any_listens(nm::CRAFT_ITEM) {
+            return allow;
+        }
         let ev = NativeEvent::CraftItem {
             eid: player,
             result_b64: stack_to_b64(Some(result)),
@@ -1044,6 +1163,9 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_prepare_item_craft(host, player, matrix, result);
         }
+        if !self.any_listens(nm::PREPARE_CRAFT) {
+            return;
+        }
         let ev = NativeEvent::PrepareItemCraft {
             eid: player,
             matrix_b64: matrix.iter().map(|s| stack_to_b64(Some(s))).collect(),
@@ -1066,6 +1188,9 @@ impl GameHooks for NativePluginGame {
     ) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_prepare_anvil(host, player, result);
+        }
+        if !self.any_listens(nm::PREPARE_ANVIL) {
+            return;
         }
         let rename_text = host
             .players()
@@ -1115,6 +1240,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_enchant_item(host, player, table, cost, button, enchants));
+        if !self.any_listens(nm::ENCHANT_ITEM) {
+            return allow;
+        }
         let ev = NativeEvent::EnchantItem {
             eid: player,
             table: BlockPosDto {
@@ -1161,6 +1289,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_food_level_change(host, player, level));
+        if !self.any_listens(nm::FOOD_LEVEL_CHANGE) {
+            return allow;
+        }
         let ev = NativeEvent::FoodLevelChange {
             eid: player,
             level: *level,
@@ -1181,6 +1312,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_regain_health(host, player, amount));
+        if !self.any_listens(nm::REGAIN_HEALTH) {
+            return allow;
+        }
         let ev = NativeEvent::RegainHealth {
             eid: player,
             amount,
@@ -1204,6 +1338,9 @@ impl GameHooks for NativePluginGame {
         let mut allow = self.inner.as_mut().map_or(true, |g| {
             g.on_potion_effect(host, player, action, effect.as_deref_mut())
         });
+        if !self.any_listens(nm::POTION_EFFECT) {
+            return allow;
+        }
         let dto = effect.as_ref().map(|e| PotionEffectDto {
             effect: MobEffect::from_id(e.effect)
                 .map(|m| format!("minecraft:{}", m.name))
@@ -1245,6 +1382,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_potion_splash(host, thrower, pos));
+        if !self.any_listens(nm::POTION_SPLASH) {
+            return allow;
+        }
         let ev = NativeEvent::PotionSplash {
             thrower_eid: thrower,
             pos: Vec3Dto {
@@ -1272,6 +1412,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_explode(host, center, source, blocks));
+        if !self.any_listens(nm::EXPLODE) {
+            return allow;
+        }
         let ev = NativeEvent::Explode {
             world: "world".to_string(),
             center: Vec3Dto {
@@ -1311,6 +1454,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(Some((radius, fire)), |g| g.on_explosion_prime(host, fireball, radius, fire))?;
+        if !self.any_listens(nm::EXPLOSION_PRIME) {
+            return Some((r, f));
+        }
         let ev = NativeEvent::ExplosionPrime {
             eid: fireball,
             radius: r,
@@ -1340,12 +1486,13 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_projectile_launch(host, projectile, shooter, kind);
         }
-        let ev = NativeEvent::ProjectileLaunch {
-            projectile_eid: projectile,
-            shooter_eid: shooter,
-            kind: kind.to_string(),
-        };
-        let _ = self.dispatch_all(host, nm::PROJECTILE_LAUNCH, &ev);
+        let _ = self.dispatch_lazy(host, nm::PROJECTILE_LAUNCH, |_| {
+            NativeEvent::ProjectileLaunch {
+                projectile_eid: projectile,
+                shooter_eid: shooter,
+                kind: kind.to_string(),
+            }
+        });
     }
 
     fn on_projectile_impact(
@@ -1359,17 +1506,18 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_projectile_impact(host, projectile, shooter, hit_entity, hit_block);
         }
-        let ev = NativeEvent::ProjectileImpact {
-            projectile_eid: projectile,
-            shooter_eid: shooter,
-            hit_entity,
-            hit_block: hit_block.map(|b| BlockPosDto {
-                x: b.x,
-                y: b.y,
-                z: b.z,
-            }),
-        };
-        let _ = self.dispatch_all(host, nm::PROJECTILE_IMPACT, &ev);
+        let _ = self.dispatch_lazy(host, nm::PROJECTILE_IMPACT, |_| {
+            NativeEvent::ProjectileImpact {
+                projectile_eid: projectile,
+                shooter_eid: shooter,
+                hit_entity,
+                hit_block: hit_block.map(|b| BlockPosDto {
+                    x: b.x,
+                    y: b.y,
+                    z: b.z,
+                }),
+            }
+        });
     }
 
     fn on_creature_spawn(
@@ -1384,6 +1532,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_creature_spawn(host, level, mob, pos, reason));
+        if !self.any_listens(nm::CREATURE_SPAWN) {
+            return allow;
+        }
         let ev = NativeEvent::CreatureSpawn {
             world: level_short_name(host, level),
             mob: mob.to_string(),
@@ -1411,11 +1562,10 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_entity_remove(host, entity, cause);
         }
-        let ev = NativeEvent::EntityRemove {
+        let _ = self.dispatch_lazy(host, nm::ENTITY_REMOVE, |_| NativeEvent::EntityRemove {
             eid: entity,
             cause: format!("{cause:?}"),
-        };
-        let _ = self.dispatch_all(host, nm::ENTITY_REMOVE, &ev);
+        });
     }
 
     fn on_entity_interact(
@@ -1429,6 +1579,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_entity_interact(host, player, entity_id, hand));
+        if !self.any_listens(nm::ENTITY_INTERACT) {
+            return allow;
+        }
         let ev = NativeEvent::EntityInteract {
             eid: player,
             target_eid: entity_id,
@@ -1458,6 +1611,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_villager_interact(host, player, villager));
+        if !self.any_listens(nm::VILLAGER_INTERACT) {
+            return allow;
+        }
         let ev = NativeEvent::VillagerInteract {
             eid: player,
             villager_eid: villager,
@@ -1485,8 +1641,7 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_trade(host, player);
         }
-        let ev = NativeEvent::Trade { eid: player };
-        let _ = self.dispatch_all(host, nm::TRADE, &ev);
+        let _ = self.dispatch_lazy(host, nm::TRADE, |_| NativeEvent::Trade { eid: player });
     }
 
     fn on_leaves_decay(&mut self, info: LeavesDecayInfo<'_>) {
@@ -1504,6 +1659,9 @@ impl GameHooks for NativePluginGame {
     ) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_item_spawn(host, level, pos, stack);
+        }
+        if !self.any_listens(nm::ITEM_SPAWN) {
+            return;
         }
         let ev = NativeEvent::ItemSpawn {
             world: level_short_name(host, level),
@@ -1527,11 +1685,10 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_advancement(host, player, advancement);
         }
-        let ev = NativeEvent::Advancement {
+        let _ = self.dispatch_lazy(host, nm::ADVANCEMENT, |_| NativeEvent::Advancement {
             eid: player,
             advancement: advancement.to_string(),
-        };
-        let _ = self.dispatch_all(host, nm::ADVANCEMENT, &ev);
+        });
     }
 
     fn on_resource_pack_status(
@@ -1544,12 +1701,13 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_resource_pack_status(host, player, id, action);
         }
-        let ev = NativeEvent::ResourcePackStatus {
-            eid: player,
-            pack_id: id.to_string(),
-            action,
-        };
-        let _ = self.dispatch_all(host, nm::RESOURCE_PACK_STATUS, &ev);
+        let _ = self.dispatch_lazy(host, nm::RESOURCE_PACK_STATUS, |_| {
+            NativeEvent::ResourcePackStatus {
+                eid: player,
+                pack_id: id.to_string(),
+                action,
+            }
+        });
     }
 
     fn on_plugin_message(
@@ -1562,12 +1720,11 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_plugin_message(host, player, channel, data);
         }
-        let ev = NativeEvent::PluginMessage {
+        let _ = self.dispatch_lazy(host, nm::PLUGIN_MESSAGE, |_| NativeEvent::PluginMessage {
             eid: player,
             channel: channel.to_string(),
             data_b64: B64.encode(data),
-        };
-        let _ = self.dispatch_all(host, nm::PLUGIN_MESSAGE, &ev);
+        });
     }
 
     fn on_custom_click(
@@ -1580,17 +1737,18 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_custom_click(host, player, id, payload);
         }
-        let payload_nbt_b64 = payload.map(|c| {
-            let mut buf = Vec::new();
-            let _ = mc_nbt::write_network(&mc_nbt::Tag::Compound(c.clone()), &mut buf);
-            B64.encode(&buf)
+        let _ = self.dispatch_lazy(host, nm::CUSTOM_CLICK, |_| {
+            let payload_nbt_b64 = payload.map(|c| {
+                let mut buf = Vec::new();
+                let _ = mc_nbt::write_network(&mc_nbt::Tag::Compound(c.clone()), &mut buf);
+                B64.encode(&buf)
+            });
+            NativeEvent::CustomClick {
+                eid: player,
+                id: id.to_string(),
+                payload_nbt_b64,
+            }
         });
-        let ev = NativeEvent::CustomClick {
-            eid: player,
-            id: id.to_string(),
-            payload_nbt_b64,
-        };
-        let _ = self.dispatch_all(host, nm::CUSTOM_CLICK, &ev);
     }
 
     fn on_spectate_start(&mut self, host: &mut dyn HostOps, player: i32, target: i32) -> bool {
@@ -1598,6 +1756,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_spectate_start(host, player, target));
+        if !self.any_listens(nm::SPECTATE_START) {
+            return allow;
+        }
         let ev = NativeEvent::SpectateStart {
             eid: player,
             target_eid: target,
@@ -1621,6 +1782,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_fish(host, player, state, caught));
+        if !self.any_listens(nm::FISH) {
+            return allow;
+        }
         let ev = NativeEvent::Fish {
             eid: player,
             state: state.to_string(),
@@ -1645,6 +1809,9 @@ impl GameHooks for NativePluginGame {
             .inner
             .as_mut()
             .map_or(true, |g| g.on_weather_change(host, world, thunder, to));
+        if !self.any_listens(nm::WEATHER_CHANGE) {
+            return allow;
+        }
         let ev = NativeEvent::WeatherChange {
             world: world.to_string(),
             thunder,
@@ -1662,72 +1829,74 @@ impl GameHooks for NativePluginGame {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_world_load(host, world);
         }
-        let ev = NativeEvent::WorldLoad {
+        let _ = self.dispatch_lazy(host, nm::WORLD_LOAD, |_| NativeEvent::WorldLoad {
             world: world.to_string(),
-        };
-        let _ = self.dispatch_all(host, nm::WORLD_LOAD, &ev);
+        });
     }
 
     fn on_sneak(&mut self, host: &mut dyn HostOps, player: i32, sneaking: bool) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_sneak(host, player, sneaking);
         }
-        let ev = NativeEvent::Sneak {
+        let _ = self.dispatch_lazy(host, nm::SNEAK, |_| NativeEvent::Sneak {
             eid: player,
             sneaking,
-        };
-        let _ = self.dispatch_all(host, nm::SNEAK, &ev);
+        });
     }
 
     fn on_swing(&mut self, host: &mut dyn HostOps, player: i32, stack: &ItemStack) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_swing(host, player, stack);
         }
-        let ev = NativeEvent::Swing {
+        let _ = self.dispatch_lazy(host, nm::SWING, |_| NativeEvent::Swing {
             eid: player,
             stack_b64: stack_to_b64(Some(stack)),
-        };
-        let _ = self.dispatch_all(host, nm::SWING, &ev);
+        });
     }
 
     fn on_hotbar_packet(&mut self, host: &mut dyn HostOps, player: i32) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_hotbar_packet(host, player);
         }
-        let ev = NativeEvent::HotbarPacket { eid: player };
-        let _ = self.dispatch_all(host, nm::COMBAT_PACKETS, &ev);
+        let _ = self.dispatch_lazy(host, nm::COMBAT_PACKETS, |_| {
+            NativeEvent::HotbarPacket { eid: player }
+        });
     }
 
     fn on_client_tick_end(&mut self, host: &mut dyn HostOps, player: i32) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_client_tick_end(host, player);
         }
-        let ev = NativeEvent::ClientTickEnd { eid: player };
-        let _ = self.dispatch_all(host, nm::COMBAT_PACKETS, &ev);
+        let _ = self.dispatch_lazy(host, nm::COMBAT_PACKETS, |_| {
+            NativeEvent::ClientTickEnd { eid: player }
+        });
     }
 
     fn on_attack_packet(&mut self, host: &mut dyn HostOps, player: i32) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_attack_packet(host, player);
         }
-        let ev = NativeEvent::AttackPacket { eid: player };
-        let _ = self.dispatch_all(host, nm::COMBAT_PACKETS, &ev);
+        let _ = self.dispatch_lazy(host, nm::COMBAT_PACKETS, |_| {
+            NativeEvent::AttackPacket { eid: player }
+        });
     }
 
     fn on_shield_disarm(&mut self, host: &mut dyn HostOps, attacker: i32, victim: i32) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_shield_disarm(host, attacker, victim);
         }
-        let ev = NativeEvent::ShieldDisarm {
+        let _ = self.dispatch_lazy(host, nm::SHIELD_DISARM, |_| NativeEvent::ShieldDisarm {
             attacker_eid: attacker,
             victim_eid: victim,
-        };
-        let _ = self.dispatch_all(host, nm::SHIELD_DISARM, &ev);
+        });
     }
 
     fn on_loot_with_host(&mut self, host: &mut dyn HostOps, info: &mut LootInfo<'_>) {
         if let Some(inner) = self.inner.as_mut() {
             inner.on_loot_with_host(host, info);
+        }
+        if !self.any_listens(nm::LOOT_GENERATE) {
+            return;
         }
         let ev = NativeEvent::LootGenerate {
             table: info.table.to_string(),

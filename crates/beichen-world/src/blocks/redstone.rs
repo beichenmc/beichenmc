@@ -12,6 +12,8 @@
 //! `daylight_use_without_item` and `daylight_update_signal_strength`; its block
 //! entity list and ticker are in `daylight_detector.rs`.
 
+use std::sync::LazyLock;
+
 use super::connect::offset;
 use super::redstone_wire;
 use super::{dir, prop, set};
@@ -19,10 +21,190 @@ use crate::access::{LevelAccess, ShapeContext};
 use crate::game_event::{GameEvent, GameEventCtx};
 use crate::environment::day_float;
 use crate::update::EntityId;
-use mc_data::block::BlockState;
+use mc_data::block::{Block, BlockState};
 use mc_data::math::BlockPos;
 use mc_nbt::Tag;
 use mc_worldgen::mth;
+
+/// Compact 3-byte per-`BlockState` redstone metadata LUT (~90 KiB across all
+/// MC 26.4 states, L2-resident). Eliminates per-call block-name string matching
+/// and `property().parse()` on every signal/wire query.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RedstoneMeta {
+    pub kind: u8,
+    /// Low 4 bits: `own_signal` (0..=15) or wire `power` (0..=15).
+    /// High 4 bits: `facing` (0..=5, or 7 = None) / `connected_dir` for lever & button.
+    pub own_and_dir: u8,
+    /// For `RedstoneWire`: 2 bits per horizontal dir (N:0..2, E:2..4, S:4..6, W:6..8).
+    /// For non-wire blocks: bit 0 = is_trapdoor, bit 1 = is_hopper.
+    pub aux: u8,
+}
+
+pub(super) mod rkind {
+    pub const PLAIN: u8 = 0;
+    pub const REDSTONE_WIRE: u8 = 1;
+    pub const STATIC_OWN: u8 = 2;
+    pub const REDSTONE_TORCH: u8 = 3;
+    pub const REDSTONE_WALL_TORCH: u8 = 4;
+    pub const REPEATER: u8 = 5;
+    pub const OBSERVER: u8 = 6;
+    pub const COMPARATOR: u8 = 7;
+    pub const SCULK_SENSOR: u8 = 8;
+    pub const CALIBRATED_SCULK_SENSOR: u8 = 9;
+    pub const TRAPPED_CHEST: u8 = 10;
+    pub const JUKEBOX: u8 = 11;
+    pub const LIGHTNING_ROD: u8 = 12;
+    pub const LECTERN: u8 = 13;
+    pub const DETECTOR_RAIL: u8 = 14;
+    pub const LEVER_OR_BUTTON: u8 = 15;
+    pub const PRESSURE_PLATE: u8 = 16;
+    pub const TRIPWIRE_HOOK: u8 = 17;
+}
+
+const DIR_NONE: u8 = 7;
+
+impl RedstoneMeta {
+    const PLAIN: Self = Self { kind: rkind::PLAIN, own_and_dir: DIR_NONE << 4, aux: 0 };
+
+    #[inline(always)]
+    pub const fn own(self) -> i32 {
+        (self.own_and_dir & 0x0F) as i32
+    }
+
+    #[inline(always)]
+    pub const fn dir(self) -> Option<u8> {
+        let d = self.own_and_dir >> 4;
+        if d < 6 { Some(d) } else { None }
+    }
+
+    #[inline(always)]
+    pub const fn is_signal_source(self) -> bool {
+        self.kind >= rkind::STATIC_OWN
+    }
+
+    #[inline(always)]
+    pub const fn is_wire(self) -> bool {
+        self.kind == rkind::REDSTONE_WIRE
+    }
+
+    #[inline(always)]
+    pub const fn is_trapdoor(self) -> bool {
+        self.kind != rkind::REDSTONE_WIRE && (self.aux & 1) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_hopper(self) -> bool {
+        self.kind != rkind::REDSTONE_WIRE && (self.aux & 2) != 0
+    }
+}
+
+fn compute_redstone_meta(state: BlockState) -> RedstoneMeta {
+    let block = state.block();
+    let name = block.name();
+    let powered = prop(state, "powered") == Some("true");
+    let on = |b: bool| -> u8 { if b { 15 } else { 0 } };
+    let power_u8 = || -> u8 {
+        prop(state, "power")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(15)
+    };
+    let face_dir = || -> u8 { prop(state, "facing").and_then(dir::from_name).unwrap_or(DIR_NONE) };
+
+    if name == redstone_wire::NAME {
+        let enc_side = |k: &str| -> u8 {
+            match prop(state, k) {
+                Some("side") => 1,
+                Some("up") => 2,
+                _ => 0,
+            }
+        };
+        let packed = enc_side("north")
+            | (enc_side("east") << 2)
+            | (enc_side("south") << 4)
+            | (enc_side("west") << 6);
+        return RedstoneMeta {
+            kind: rkind::REDSTONE_WIRE,
+            own_and_dir: (DIR_NONE << 4) | power_u8(),
+            aux: packed,
+        };
+    }
+
+    let mut aux = 0u8;
+    if name.ends_with("trapdoor") {
+        aux |= 1;
+    }
+    if name == "minecraft:hopper" {
+        aux |= 2;
+    }
+
+    let (kind, own, d) = if super::misc::is_pressure_plate(block) {
+        let own = if name.ends_with("_weighted_pressure_plate") {
+            power_u8()
+        } else {
+            on(powered)
+        };
+        (rkind::PRESSURE_PLATE, own, DIR_NONE)
+    } else if name == "minecraft:lever" || name.ends_with("_button") {
+        let cd = match prop(state, "face") {
+            Some("ceiling") => dir::DOWN,
+            Some("floor") => dir::UP,
+            _ => prop(state, "facing").and_then(dir::from_name).unwrap_or(dir::NORTH),
+        };
+        (rkind::LEVER_OR_BUTTON, on(powered), cd)
+    } else if name.ends_with("lightning_rod") {
+        (rkind::LIGHTNING_ROD, on(powered), face_dir())
+    } else {
+        match name {
+            "minecraft:redstone_block" => (rkind::STATIC_OWN, 15, DIR_NONE),
+            "minecraft:target" | "minecraft:daylight_detector" => (rkind::STATIC_OWN, power_u8(), DIR_NONE),
+            "minecraft:redstone_torch" => (rkind::REDSTONE_TORCH, on(prop(state, "lit") == Some("true")), DIR_NONE),
+            "minecraft:redstone_wall_torch" => (
+                rkind::REDSTONE_WALL_TORCH,
+                on(prop(state, "lit") == Some("true")),
+                face_dir(),
+            ),
+            "minecraft:repeater" => (rkind::REPEATER, on(powered), face_dir()),
+            "minecraft:observer" => (rkind::OBSERVER, on(powered), face_dir()),
+            "minecraft:comparator" => (rkind::COMPARATOR, 0, face_dir()),
+            "minecraft:sculk_sensor" => (rkind::SCULK_SENSOR, power_u8(), DIR_NONE),
+            "minecraft:calibrated_sculk_sensor" => (rkind::CALIBRATED_SCULK_SENSOR, power_u8(), face_dir()),
+            "minecraft:trapped_chest" => (rkind::TRAPPED_CHEST, 0, DIR_NONE),
+            "minecraft:jukebox" => (rkind::JUKEBOX, 0, DIR_NONE),
+            "minecraft:lectern" => (rkind::LECTERN, on(powered), DIR_NONE),
+            "minecraft:detector_rail" => (rkind::DETECTOR_RAIL, on(powered), DIR_NONE),
+            "minecraft:tripwire_hook" => (rkind::TRIPWIRE_HOOK, on(powered), face_dir()),
+            _ => (rkind::PLAIN, 0, DIR_NONE),
+        }
+    };
+
+    RedstoneMeta {
+        kind,
+        own_and_dir: (d << 4) | (own & 0x0F),
+        aux,
+    }
+}
+
+static REDSTONE_META: LazyLock<Box<[RedstoneMeta]>> = LazyLock::new(|| {
+    let n = BlockState::count();
+    let mut table = Vec::with_capacity(n);
+    for id in 0..n {
+        table.push(compute_redstone_meta(BlockState(id as u16)));
+    }
+    table.into_boxed_slice()
+});
+
+#[inline(always)]
+pub(super) fn meta(state: BlockState) -> RedstoneMeta {
+    REDSTONE_META.get(state.0 as usize).copied().unwrap_or(RedstoneMeta::PLAIN)
+}
+
+#[inline(always)]
+pub(super) fn wire_block() -> Option<Block> {
+    static WIRE_BLOCK: LazyLock<Option<Block>> = LazyLock::new(|| Block::from_name(redstone_wire::NAME));
+    *WIRE_BLOCK
+}
 
 /// `SignalGetter.getDirectSignalTo` (SignalGetter-...): the strongest
 /// direct source touching `pos`, scanned DOWN, UP, NORTH, SOUTH, WEST, EAST.
@@ -93,68 +275,32 @@ pub fn best_own_or_neighbour_signal(world: &impl ShapeContext, pos: BlockPos) ->
 /// the `BlockBehaviour.getSignal` default (`ownSignal`, BlockBehaviour).
 #[inline(always)]
 fn signal_of(world: &impl ShapeContext, pos: BlockPos, state: BlockState, d: u8, should_signal: bool) -> i32 {
-    signal_of_dyn(world, pos, state, d, should_signal)
-}
-
-#[inline(never)]
-fn signal_of_dyn(world: &dyn ShapeContext, pos: BlockPos, state: BlockState, d: u8, should_signal: bool) -> i32 {
-    let world = &crate::access::ReadShape::new(world);
-    match state.block().name() {
-        // RedstoneTorchBlock.getSignal (RedstoneTorchBlock).
-        "minecraft:redstone_torch" => {
-            if d != dir::UP {
-                own_signal(state)
-            } else {
-                0
-            }
-        }
-        // RedstoneWallTorchBlock.getSignal (RedstoneWallTorchBlock).
-        "minecraft:redstone_wall_torch" => {
-            if facing(state) != Some(d) {
-                own_signal(state)
-            } else {
-                0
-            }
-        }
-        // DiodeBlock.getSignal (DiodeBlock); ObserverBlock.getSignal
-        // (ObserverBlock).
-        "minecraft:repeater" | "minecraft:observer" => {
-            if facing(state) == Some(d) {
-                own_signal(state)
-            } else {
-                0
-            }
-        }
-        // DiodeBlock.getSignal (DiodeBlock) over the comparator's stored
-        // output (ComparatorBlock).
-        "minecraft:comparator" => {
-            if facing(state) == Some(d) {
+    let m = meta(state);
+    match m.kind {
+        rkind::PLAIN => 0,
+        rkind::STATIC_OWN
+        | rkind::SCULK_SENSOR
+        | rkind::LIGHTNING_ROD
+        | rkind::LECTERN
+        | rkind::DETECTOR_RAIL
+        | rkind::LEVER_OR_BUTTON
+        | rkind::PRESSURE_PLATE
+        | rkind::TRIPWIRE_HOOK => m.own(),
+        rkind::REDSTONE_TORCH => if d != dir::UP { m.own() } else { 0 },
+        rkind::REDSTONE_WALL_TORCH => if m.dir() != Some(d) { m.own() } else { 0 },
+        rkind::REPEATER | rkind::OBSERVER => if m.dir() == Some(d) { m.own() } else { 0 },
+        rkind::CALIBRATED_SCULK_SENSOR => if m.dir() == Some(d) { 0 } else { m.own() },
+        rkind::REDSTONE_WIRE => redstone_wire::get_signal(world, pos, state, d, should_signal),
+        rkind::COMPARATOR => {
+            if m.dir() == Some(d) {
                 super::comparator::own_signal(world, pos, state)
             } else {
                 0
             }
         }
-        // RedstoneWireBlock.getSignal (RedstoneWireBlock).
-        "minecraft:redstone_wire" => redstone_wire::get_signal(world, pos, state, d, should_signal),
-        // CalibratedSculkSensorBlock.getSignal (CalibratedSculkSensorBlock): `direction != FACING ? ownSignal : 0`.
-        "minecraft:calibrated_sculk_sensor" => {
-            if facing(state) == Some(d) {
-                0
-            } else {
-                own_signal(state)
-            }
-        }
-        // TrappedChestBlock.ownSignal (TrappedChestBlock): the open count of the chest, clamped to 15.
-        "minecraft:trapped_chest" => world.chest_open_count(pos).clamp(0, 15),
-        // JukeboxBlock.ownSignal (JukeboxBlock): 15 while the jukebox's song player is playing, in every direction.
-        "minecraft:jukebox" => {
-            if world.jukebox_playing(pos) {
-                15
-            } else {
-                0
-            }
-        }
-        _ => own_signal(state),
+        rkind::TRAPPED_CHEST => world.chest_open_count(pos).clamp(0, 15),
+        rkind::JUKEBOX => if world.jukebox_playing(pos) { 15 } else { 0 },
+        _ => 0,
     }
 }
 
@@ -162,124 +308,41 @@ fn signal_of_dyn(world: &dyn ShapeContext, pos: BlockPos, state: BlockState, d: 
 /// (BlockBehaviour).
 #[inline(always)]
 fn direct_of(world: &impl ShapeContext, pos: BlockPos, state: BlockState, d: u8, should_signal: bool) -> i32 {
-    direct_of_dyn(world, pos, state, d, should_signal)
-}
-
-#[inline(never)]
-fn direct_of_dyn(world: &dyn ShapeContext, pos: BlockPos, state: BlockState, d: u8, should_signal: bool) -> i32 {
-    let world = &crate::access::ReadShape::new(world);
-    let name = state.block().name();
-    // SculkSensorBlock.getDirectSignal (SculkSensorBlock): the state's own signal, upward only. The calibrated
-    // sensor inherits it and its getSignal applies, so the facing face gives nothing (signal_of).
-    if matches!(name, "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor") {
-        return if d == dir::UP { signal_of(world, pos, state, dir::UP, should_signal) } else { 0 };
-    }
-    // TrappedChestBlock.getDirectSignal (TrappedChestBlock): the own signal, upward only.
-    if name == "minecraft:trapped_chest" {
-        return if d == dir::UP { world.chest_open_count(pos).clamp(0, 15) } else { 0 };
-    }
-    // LightningRodBlock.getDirectSignal (LightningRodBlock): 15 while powered, toward the rod's FACING only.
-    if name.ends_with("lightning_rod") {
-        return if prop(state, "powered") == Some("true") && facing(state) == Some(d) { 15 } else { 0 };
-    }
-    // LecternBlock.getDirectSignal (LecternBlock): the POWERED signal, upward only.
-    if name == "minecraft:lectern" {
-        return if d == dir::UP && prop(state, "powered") == Some("true") { 15 } else { 0 };
-    }
-    // DetectorRailBlock.getDirectSignal (DetectorRailBlock): 15 toward UP while powered, so the block below a
-    // powered rail conducts the signal (SignalGetter.getDirectSignalTo reads the cell above with UP, SignalGetter).
-    if name == "minecraft:detector_rail" {
-        return if prop(state, "powered") == Some("true") && d == dir::UP { 15 } else { 0 };
-    }
-    // LeverBlock.getDirectSignal (LeverBlock); ButtonBlock.getDirectSignal
-    // (ButtonBlock): powered and pointing at the reader.
-    if name == "minecraft:lever" || name.ends_with("_button") {
-        return if prop(state, "powered") == Some("true") && connected_dir(state) == d {
-            15
-        } else {
-            0
-        };
-    }
-    // BasePressurePlateBlock.getDirectSignal (BasePressurePlateBlock):
-    // only the UP face. Weighted plates end in `_pressure_plate` too.
-    if name.ends_with("_pressure_plate") {
-        return if d == dir::UP { own_signal(state) } else { 0 };
-    }
-    match name {
-        // RedstoneTorchBlock.getDirectSignal (RedstoneTorchBlock): DOWN only.
-        "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
-            if d == dir::DOWN {
-                signal_of(world, pos, state, d, should_signal)
+    let m = meta(state);
+    match m.kind {
+        rkind::PLAIN | rkind::STATIC_OWN | rkind::JUKEBOX => 0,
+        rkind::REDSTONE_WIRE => redstone_wire::get_signal(world, pos, state, d, should_signal),
+        rkind::REDSTONE_TORCH | rkind::REDSTONE_WALL_TORCH => {
+            if d == dir::DOWN { signal_of(world, pos, state, d, should_signal) } else { 0 }
+        }
+        rkind::REPEATER | rkind::OBSERVER => if m.dir() == Some(d) { m.own() } else { 0 },
+        rkind::COMPARATOR => {
+            if m.dir() == Some(d) {
+                super::comparator::own_signal(world, pos, state)
             } else {
                 0
             }
         }
-        // DiodeBlock.getDirectSignal (DiodeBlock); ObserverBlock.getDirectSignal
-        // (ObserverBlock).
-        "minecraft:repeater" | "minecraft:comparator" | "minecraft:observer" => {
-            signal_of(world, pos, state, d, should_signal)
+        rkind::SCULK_SENSOR => if d == dir::UP { m.own() } else { 0 },
+        rkind::CALIBRATED_SCULK_SENSOR => {
+            if d == dir::UP && m.dir() != Some(dir::UP) { m.own() } else { 0 }
         }
-        // RedstoneWireBlock.getDirectSignal (RedstoneWireBlock).
-        "minecraft:redstone_wire" => redstone_wire::get_signal(world, pos, state, d, should_signal),
-        // TripWireHookBlock.getDirectSignal (TripWireHookBlock): 15 on the
-        // facing side only, and only while powered.
-        "minecraft:tripwire_hook" => {
-            if prop(state, "powered") == Some("true") && facing(state) == Some(d) {
-                15
-            } else {
-                0
-            }
+        rkind::TRAPPED_CHEST => if d == dir::UP { world.chest_open_count(pos).clamp(0, 15) } else { 0 },
+        rkind::LIGHTNING_ROD | rkind::TRIPWIRE_HOOK => {
+            if m.own() > 0 && m.dir() == Some(d) { 15 } else { 0 }
         }
+        rkind::LECTERN | rkind::DETECTOR_RAIL => if d == dir::UP && m.own() > 0 { 15 } else { 0 },
+        rkind::LEVER_OR_BUTTON => if m.own() > 0 && m.dir() == Some(d) { 15 } else { 0 },
+        rkind::PRESSURE_PLATE => if d == dir::UP { m.own() } else { 0 },
         _ => 0,
     }
 }
 
 /// `BlockBehaviour.ownSignal` overrides (26.3). Lever and button power comes from
 /// `direct_of`; the comparator's output is `comparator::own_signal`.
+#[inline]
 pub fn own_signal(state: BlockState) -> i32 {
-    let powered = prop(state, "powered") == Some("true");
-    let on = |b: bool| if b { 15 } else { 0 };
-    let power = || prop(state, "power").and_then(|v| v.parse().ok()).unwrap_or(0);
-    match state.block().name() {
-        // PoweredBlock.ownSignal (PoweredBlock).
-        "minecraft:redstone_block" => 15,
-        // RedstoneTorchBlock.ownSignal (RedstoneTorchBlock).
-        "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
-            on(prop(state, "lit") == Some("true"))
-        }
-        // DiodeBlock.ownSignal (DiodeBlock) with the repeater's 15 output
-        // (DiodeBlock.getOutputSignal, DiodeBlock).
-        "minecraft:repeater" => on(powered),
-        // ObserverBlock.ownSignal (ObserverBlock).
-        "minecraft:observer" => on(powered),
-        // TripWireHookBlock.ownSignal (TripWireHookBlock).
-        "minecraft:tripwire_hook" => on(powered),
-        // TargetBlock.ownSignal (TargetBlock); DaylightDetectorBlock.ownSignal
-        // (DaylightDetectorBlock); RedstoneWireBlock.ownSignal (RedstoneWireBlock).
-        // SculkSensorBlock.ownSignal (SculkSensorBlock) and the calibrated subclass: the POWER property,
-        // in every direction (the default getSignal is ownSignal, BlockBehaviour).
-        "minecraft:target"
-        | "minecraft:daylight_detector"
-        | "minecraft:redstone_wire"
-        | "minecraft:sculk_sensor"
-        | "minecraft:calibrated_sculk_sensor" => power(),
-        // WeightedPressurePlateBlock.getSignalForState (WeightedPressurePlateBlock).
-        n if n.ends_with("_weighted_pressure_plate") => power(),
-        // LeverBlock.ownSignal (LeverBlock) and ButtonBlock.ownSignal (ButtonBlock): 15 while
-        // powered, in every direction (the default getSignal is ownSignal, BlockBehaviour).
-        "minecraft:lever" => on(powered),
-        // LecternBlock.ownSignal (LecternBlock): 15 while powered, in every direction.
-        "minecraft:lectern" => on(powered),
-        // LightningRodBlock.ownSignal (LightningRodBlock): 15 while powered, in every direction. The weathering
-        // variants (`WeatheringLightningRodBlock extends LightningRodBlock`) and the waxed ones share it.
-        n if n.ends_with("lightning_rod") => on(powered),
-        // DetectorRailBlock.ownSignal (DetectorRailBlock): 15 while powered.
-        "minecraft:detector_rail" => on(powered),
-        n if n.ends_with("_button") => on(powered),
-        // PressurePlateBlock.getSignalForState (PressurePlateBlock).
-        n if n.ends_with("_pressure_plate") => on(powered),
-        _ => 0,
-    }
+    meta(state).own()
 }
 
 /// `FaceAttachedHorizontalDirectionalBlock.getConnectedDirection` (lines 69-75).
@@ -667,5 +730,76 @@ impl SoundFamily {
             Self::Nether => ("minecraft:block.nether_wood_fence_gate.open", "minecraft:block.nether_wood_fence_gate.close"),
         };
         if open { opened } else { closed }
+    }
+}
+
+#[cfg(test)]
+mod redstone_lut_tests {
+    use super::*;
+
+    #[test]
+    fn redstone_meta_matches_reference_across_every_block_state() {
+        for id in 0..BlockState::count() {
+            let state = BlockState(id as u16);
+            let block = state.block();
+            let name = block.name();
+            let m = meta(state);
+
+            let ref_wire = name == redstone_wire::NAME;
+            assert_eq!(m.is_wire(), ref_wire, "is_wire mismatch for {name} ({id})");
+            assert_eq!(redstone_wire::is_wire(state), ref_wire);
+
+            let ref_source = super::super::misc::is_pressure_plate(block)
+                || name.ends_with("_button")
+                || name.ends_with("lightning_rod")
+                || matches!(
+                    name,
+                    "minecraft:trapped_chest"
+                        | "minecraft:detector_rail"
+                        | "minecraft:daylight_detector"
+                        | "minecraft:sculk_sensor"
+                        | "minecraft:calibrated_sculk_sensor"
+                        | "minecraft:target"
+                        | "minecraft:lectern"
+                        | "minecraft:redstone_torch"
+                        | "minecraft:redstone_wall_torch"
+                        | "minecraft:jukebox"
+                        | "minecraft:tripwire_hook"
+                        | "minecraft:redstone_block"
+                        | "minecraft:lever"
+                        | "minecraft:observer"
+                        | "minecraft:repeater"
+                        | "minecraft:comparator"
+                );
+            assert_eq!(m.is_signal_source(), ref_source, "is_signal_source mismatch for {name}");
+
+            let powered = prop(state, "powered") == Some("true");
+            let on = |b: bool| if b { 15 } else { 0 };
+            let pwr = || prop(state, "power").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let ref_own = match name {
+                "minecraft:redstone_block" => 15,
+                "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => on(prop(state, "lit") == Some("true")),
+                "minecraft:repeater" | "minecraft:observer" | "minecraft:tripwire_hook" | "minecraft:lever"
+                | "minecraft:lectern" | "minecraft:detector_rail" => on(powered),
+                "minecraft:target"
+                | "minecraft:daylight_detector"
+                | "minecraft:redstone_wire"
+                | "minecraft:sculk_sensor"
+                | "minecraft:calibrated_sculk_sensor" => pwr(),
+                n if n.ends_with("_weighted_pressure_plate") => pwr(),
+                n if n.ends_with("lightning_rod") || n.ends_with("_button") || n.ends_with("_pressure_plate") => on(powered),
+                _ => 0,
+            };
+            assert_eq!(own_signal(state), ref_own, "own_signal mismatch for {name} ({id})");
+
+            if ref_wire {
+                assert_eq!(redstone_wire::power(state), pwr());
+                for t in 0..16usize {
+                    let expected = set(state, "power", &t.to_string());
+                    let got = super::super::redstone_wire_power::wire_with_power(state, t);
+                    assert_eq!(got, expected, "wire_with_power({id}, {t})");
+                }
+            }
+        }
     }
 }

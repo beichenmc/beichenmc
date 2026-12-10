@@ -272,7 +272,7 @@ pub struct RuntimeServices {
     /// Bukkit/Paper `commands.yml` aliases: lowercase alias name → target templates.
     pub command_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub plugin_guis: GuiState,
-    pub plugin_prewarm: Option<std::thread::JoinHandle<()>>,
+    pub plugin_prewarm: Option<crate::hooks::PluginPrewarmHandle>,
     pub schematic_baker: SchematicBaker,
     pub db: DbSlot,
     pub updates: crate::update_check::UpdateState,

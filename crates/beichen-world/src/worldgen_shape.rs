@@ -144,16 +144,16 @@ impl ShapeContext for RegionShapeHost<'_> {
         if old.is_air() {
             return false;
         }
+        static LAVA_SOURCE: std::sync::LazyLock<Option<BlockState>> = std::sync::LazyLock::new(|| {
+            mc_data::block::state_from_name_and_props("minecraft:lava", &[("level", "0")])
+        });
+        static WATER_SOURCE: std::sync::LazyLock<Option<BlockState>> = std::sync::LazyLock::new(|| {
+            mc_data::block::state_from_name_and_props("minecraft:water", &[("level", "0")])
+        });
         let replacement = match old.block().name() {
-            "minecraft:lava" => {
-                mc_data::block::state_from_name_and_props("minecraft:lava", &[("level", "0")])
-            }
-            "minecraft:water" => {
-                mc_data::block::state_from_name_and_props("minecraft:water", &[("level", "0")])
-            }
-            _ if old.property("waterlogged") == Some("true") => {
-                mc_data::block::state_from_name_and_props("minecraft:water", &[("level", "0")])
-            }
+            "minecraft:lava" => *LAVA_SOURCE,
+            "minecraft:water" => *WATER_SOURCE,
+            _ if old.property("waterlogged") == Some("true") => *WATER_SOURCE,
             _ => Some(BlockState::AIR),
         }
         .unwrap_or(BlockState::AIR);

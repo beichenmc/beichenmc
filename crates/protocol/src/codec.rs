@@ -3,8 +3,8 @@
 //! `Varint21LengthFieldPrepender`, `CompressionDecoder` and
 //! `CompressionEncoder`. No encryption — offline mode behind a proxy.
 
-use bytes::{Buf, BytesMut};
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use bytes::{Buf, Bytes, BytesMut};
+use flate2::{Decompress, FlushDecompress, Status};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{Decode, DecodeError, Encode, VarInt};
@@ -56,39 +56,112 @@ pub fn set_wire_zlib_level(level: u32) {
     WIRE_ZLIB_LEVEL.store(level.min(9) as u8, Ordering::Relaxed);
 }
 
-/// A zlib compressor that follows [`wire_zlib_level`]: before each use it
-/// resets and re-applies the configured level (`deflateParams`, only when it
-/// changed), so output equals a fresh `Compress` at that level.
+/// A whole-buffer `libdeflater` zlib compressor that follows [`wire_zlib_level`]:
+/// rebuilds only when the configured level changes, producing standard RFC 1950
+/// zlib output identical to a fresh compressor at that level.
+#[cfg(not(target_arch = "wasm32"))]
 struct WireCompress {
-    inner: Compress,
+    inner: libdeflater::Compressor,
     level: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WireCompress {
     fn new() -> Self {
         Self::at(wire_zlib_level())
     }
 
     fn at(level: u32) -> Self {
-        Self { inner: Compress::new(Compression::new(level), true), level }
+        let level = level.min(9);
+        let lvl = libdeflater::CompressionLvl::new(level as i32)
+            .unwrap_or_else(|_| libdeflater::CompressionLvl::default());
+        Self { inner: libdeflater::Compressor::new(lvl), level }
     }
 
-    /// The compressor reset and set to the configured level, ready for a frame.
+    /// The compressor configured to the current wire zlib level.
     #[inline]
-    fn prepared(&mut self) -> &mut Compress {
+    fn prepared(&mut self) -> &mut libdeflater::Compressor {
         self.prepared_at(wire_zlib_level())
     }
 
     /// [`Self::prepared`] at an explicit level (tests don't touch the global).
-    fn prepared_at(&mut self, want: u32) -> &mut Compress {
-        self.inner.reset();
+    #[inline]
+    fn prepared_at(&mut self, want: u32) -> &mut libdeflater::Compressor {
+        let want = want.min(9);
         if want != self.level {
-            if self.inner.set_level(Compression::new(want)).is_err() {
-                self.inner = Compress::new(Compression::new(want), true);
-            }
+            let lvl = libdeflater::CompressionLvl::new(want as i32)
+                .unwrap_or_else(|_| libdeflater::CompressionLvl::default());
+            self.inner = libdeflater::Compressor::new(lvl);
             self.level = want;
         }
         &mut self.inner
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WasmZlibCompressor {
+    level: u32,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmZlibCompressor {
+    #[inline]
+    fn zlib_compress_bound(&self, len: usize) -> usize {
+        len + (len >> 12) + (len >> 14) + (len >> 25) + 64
+    }
+
+    fn zlib_compress(&mut self, data: &[u8], out: &mut [u8]) -> Result<usize, std::io::Error> {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::with_capacity(out.len().min(data.len() + 64)), flate2::Compression::new(self.level));
+        enc.write_all(data)?;
+        let res = enc.finish()?;
+        if res.len() > out.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "zlib output buffer too small"));
+        }
+        out[..res.len()].copy_from_slice(&res);
+        Ok(res.len())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WireCompress {
+    inner: WasmZlibCompressor,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WireCompress {
+    fn new() -> Self {
+        Self::at(wire_zlib_level())
+    }
+
+    fn at(level: u32) -> Self {
+        Self { inner: WasmZlibCompressor { level: level.min(9) } }
+    }
+
+    #[inline]
+    fn prepared(&mut self) -> &mut WasmZlibCompressor {
+        self.prepared_at(wire_zlib_level())
+    }
+
+    #[inline]
+    fn prepared_at(&mut self, want: u32) -> &mut WasmZlibCompressor {
+        self.inner.level = want.min(9);
+        &mut self.inner
+    }
+}
+
+#[inline]
+fn write_varint_arr(v: i32, dst: &mut [u8]) -> usize {
+    let mut u = v as u32;
+    let mut i = 0;
+    loop {
+        if (u & !0x7f) == 0 {
+            dst[i] = u as u8;
+            return i + 1;
+        }
+        dst[i] = ((u & 0x7f) | 0x80) as u8;
+        u >>= 7;
+        i += 1;
     }
 }
 
@@ -101,6 +174,8 @@ thread_local! {
     static FRAME_COMPRESSED: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(2048));
     static FRAME_COMPRESSOR: std::cell::RefCell<WireCompress> =
         std::cell::RefCell::new(WireCompress::new());
+    static FRAME_INFLATER: std::cell::RefCell<Decompress> =
+        std::cell::RefCell::new(Decompress::new(true));
 }
 /// Incremental decoder for the `VarInt length | body` framing used by both
 /// directions after the handshake. When `threshold` is `Some`, each frame body
@@ -116,8 +191,6 @@ pub struct FrameDecoder {
     /// The vanilla *server* enables this (it only accepts client packets);
     /// keep it on — a misbehaving client inflating tiny packets is a DoS.
     validate_decompressed: bool,
-    inflater: Decompress,
-    compressor: WireCompress,
 }
 
 impl Default for FrameDecoder {
@@ -132,8 +205,6 @@ impl FrameDecoder {
             threshold: None,
             max_frame_length: MAX_FRAME_LENGTH,
             validate_decompressed: true,
-            inflater: Decompress::new(true),
-            compressor: WireCompress::new(),
         }
     }
 
@@ -193,8 +264,12 @@ impl FrameDecoder {
                 let mut raw: &[u8] = &frame;
                 let declared = VarInt::decode(&mut raw)?.0;
                 if declared == 0 {
-                    // Below threshold: rest is the uncompressed body.
-                    Ok(BytesMut::from(&raw[..]))
+                    // Below threshold: rest is the uncompressed body — advance in-place
+                    // so the `BytesMut` keeps its existing allocation (true zero-copy).
+                    let consumed = frame.len() - raw.len();
+                    let mut frame = frame;
+                    frame.advance(consumed);
+                    Ok(frame)
                 } else {
                     if declared < 0 || declared as usize > MAX_UNCOMPRESSED_LENGTH {
                         core::hint::cold_path();
@@ -211,51 +286,57 @@ impl FrameDecoder {
     }
 
     fn inflate(&mut self, raw: &[u8], declared: usize) -> Result<BytesMut, DecodeError> {
-        self.inflater.reset(true);
-        let mut out = BytesMut::new();
-        loop {
-            let before_out = out.len();
-            let before_in = self.inflater.total_in() as usize;
-            // Grow from output we actually observed, never from the peer's
-            // claimed size. A one-byte probe at the limit distinguishes the
-            // zlib trailer from extra output without growing the buffer.
-            let mut probe = [0];
-            let dst = if before_out == declared {
-                &mut probe[..]
-            } else {
-                out.resize((before_out + before_out.max(4096)).min(declared), 0);
-                &mut out[before_out..]
-            };
-            let status = self.inflater
-                .decompress(&raw[before_in..], dst, FlushDecompress::None)
-                .map_err(|e| DecodeError::Zlib(e.to_string()))?;
-            let actual = self.inflater.total_out() as usize;
-            if actual > declared || (status == Status::StreamEnd && actual != declared) {
-                core::hint::cold_path();
-                return Err(DecodeError::InflatedSizeMismatch { declared, actual });
-            }
-            out.truncate(actual);
-            if status == Status::StreamEnd {
-                return Ok(out);
-            }
-            if actual == before_out && self.inflater.total_in() as usize == before_in {
-                core::hint::cold_path();
-                return Err(if actual != declared {
-                    DecodeError::InflatedSizeMismatch { declared, actual }
+        FRAME_INFLATER.with(|cell| {
+            let mut inflater = cell.borrow_mut();
+            inflater.reset(true);
+            let mut out = BytesMut::new();
+            loop {
+                let before_out = out.len();
+                let before_in = inflater.total_in() as usize;
+                // Grow from output we actually observed, never from the peer's
+                // claimed size. A one-byte probe at the limit distinguishes the
+                // zlib trailer from extra output without growing the buffer.
+                let mut probe = [0];
+                let dst = if before_out == declared {
+                    &mut probe[..]
                 } else {
-                    DecodeError::Zlib("incomplete zlib stream".into())
-                });
+                    out.resize((before_out + before_out.max(4096)).min(declared), 0);
+                    &mut out[before_out..]
+                };
+                let status = inflater
+                    .decompress(&raw[before_in..], dst, FlushDecompress::None)
+                    .map_err(|e| DecodeError::Zlib(e.to_string()))?;
+                let actual = inflater.total_out() as usize;
+                if actual > declared || (status == Status::StreamEnd && actual != declared) {
+                    core::hint::cold_path();
+                    return Err(DecodeError::InflatedSizeMismatch { declared, actual });
+                }
+                out.truncate(actual);
+                if status == Status::StreamEnd {
+                    return Ok(out);
+                }
+                if actual == before_out && inflater.total_in() as usize == before_in {
+                    core::hint::cold_path();
+                    return Err(if actual != declared {
+                        DecodeError::InflatedSizeMismatch { declared, actual }
+                    } else {
+                        DecodeError::Zlib("incomplete zlib stream".into())
+                    });
+                }
             }
-        }
+        })
     }
 
     /// Encode one frame body (`VarInt packetId` + payload, produced by
     /// `Encode::encode`) into `out`, applying the compression transform when
     /// `threshold` is set — `net.minecraft.network.CompressionEncoder`. Reuses
-    /// this decoder's compressor so encoding a stream of outbound packets
-    /// doesn't allocate a zlib context per packet.
+    /// a thread-local zlib compressor so encoding a stream of outbound packets
+    /// doesn't allocate a zlib context per connection or per packet.
     pub fn encode(&mut self, body: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
-        encode_frame_body(body, self.threshold, &mut self.compressor, wire_zlib_level(), out)
+        FRAME_COMPRESSOR.with(|cell| {
+            let mut compressor = cell.borrow_mut();
+            encode_frame_body(body, self.threshold, &mut compressor, wire_zlib_level(), out)
+        })
     }
 }
 
@@ -295,96 +376,69 @@ fn try_read_frame_len(buf: &mut BytesMut, max_frame_len: usize) -> Result<Option
 /// treat it as the encoder exception (`Connection.exceptionCaught`) and
 /// disconnect instead of sending an invalid frame.
 pub fn encode_frame(id: i32, body: &[u8], threshold: Option<usize>, out: &mut Vec<u8>) {
-    // Packet body = VarInt packet id + payload (scratch reused across calls;
-    // the compressed path needs the same scratch + compressor, so it lives
-    // in `encode_frame_compressed` below).
-    FRAME_INNER.with(|cell| {
-        let mut inner = cell.borrow_mut();
-        inner.clear();
-        VarInt(id).encode(&mut inner);
-        inner.extend_from_slice(body);
-        // Fast paths inline (no compression work at all); only the
-        // above-threshold path takes the compressor scratch. Both vanilla
-        // limits apply before anything reaches `out`: the 8 MiB inflated cap
-        // (`CompressionEncoder`) and the three-byte wire prefix
-        // (`Varint21LengthFieldPrepender`). An oversized packet
-        // leaves `out` untouched; the connection layer treats the resulting
-        // empty frame as the encoder exception vanilla disconnects on.
-        match threshold {
-            None => {
-                if inner.len() > MAX_FRAME_LENGTH {
-                    return;
-                }
-                VarInt(inner.len() as i32).encode(out);
-                out.extend_from_slice(&inner);
+    let id_len = VarInt::byte_size(id);
+    let inner_len = id_len + body.len();
+    match threshold {
+        None => {
+            if inner_len > MAX_FRAME_LENGTH {
+                return;
             }
-            Some(t) if inner.len() < t => {
-                // Below threshold: `dataLen = 0` + body. Encode inline into
-                // `out` (no temp `Vec`): the `00` dataLen byte rides first.
-                if inner.len() + 1 > MAX_FRAME_LENGTH {
-                    return;
-                }
-                VarInt((inner.len() + 1) as i32).encode(out);
-                out.push(0);
-                out.extend_from_slice(&inner);
-            }
-            Some(_) => {
-                encode_frame_compressed(&inner, out);
-            }
+            VarInt(inner_len as i32).encode(out);
+            VarInt(id).encode(out);
+            out.extend_from_slice(body);
         }
-    });
+        Some(t) if inner_len < t => {
+            // Below threshold: `dataLen = 0` + id + body, written directly to `out`
+            // without an intermediate `FRAME_INNER` copy.
+            if inner_len + 1 > MAX_FRAME_LENGTH {
+                return;
+            }
+            VarInt((inner_len + 1) as i32).encode(out);
+            out.push(0);
+            VarInt(id).encode(out);
+            out.extend_from_slice(body);
+        }
+        Some(_) => {
+            FRAME_INNER.with(|cell| {
+                let mut inner = cell.borrow_mut();
+                inner.clear();
+                VarInt(id).encode(&mut inner);
+                inner.extend_from_slice(body);
+                encode_frame_compressed(&inner, out);
+            });
+        }
+    }
 }
 
-/// Above-threshold path of `encode_frame`: compress `body` with the
-/// thread-local scratch buffer + zlib context. Extracted so the common
-/// uncompressed paths never touch the compressor. Leaves `out` untouched
-/// when either vanilla limit rejects the packet.
+/// Above-threshold path of `encode_frame`: whole-buffer `libdeflater` RFC 1950
+/// zlib compression using thread-local scratch + compressor. Leaves `out`
+/// untouched when either vanilla limit rejects the packet.
 fn encode_frame_compressed(body: &[u8], out: &mut Vec<u8>) {
     if body.len() > MAX_UNCOMPRESSED_LENGTH {
         return;
     }
-    // Scratch lives outside the RefCell borrows: take bytes out, compress,
-    // write the frame, put the (cleared) buffer back for the next call.
     let mut compressed: Vec<u8> = FRAME_COMPRESSED.with(|cbuf| {
         std::mem::replace(&mut *cbuf.borrow_mut(), Vec::new())
     });
-    if compressed.capacity() < 2048 {
-        compressed.reserve(2048 - compressed.capacity());
-    }
-    FRAME_COMPRESSOR.with(|cctx| {
+    let written = FRAME_COMPRESSOR.with(|cctx| {
         let mut compressor = cctx.borrow_mut();
-        let compressor = compressor.prepared();
-        loop {
-            let consumed = compressor.total_in() as usize;
-            let status = compressor
-                .compress_vec(&body[consumed..], &mut compressed, FlushCompress::Finish)
-                .expect("zlib compress");
-            if status == flate2::Status::StreamEnd {
-                break;
-            }
-            compressed.reserve(compressed.capacity() / 2 + 1024);
+        let comp = compressor.prepared();
+        let bound = comp.zlib_compress_bound(body.len());
+        if compressed.len() < bound {
+            compressed.resize(bound, 0);
         }
+        comp.zlib_compress(body, &mut compressed[..bound])
+            .expect("libdeflater zlib compress")
     });
     let data_len = VarInt::byte_size(body.len() as i32);
-    if data_len + compressed.len() > MAX_FRAME_LENGTH {
-        compressed.clear();
-        FRAME_COMPRESSED.with(|cbuf| {
-            *cbuf.borrow_mut() = compressed;
-        });
-        return;
+    if data_len + written <= MAX_FRAME_LENGTH {
+        VarInt((data_len + written) as i32).encode(out);
+        VarInt(body.len() as i32).encode(out);
+        out.extend_from_slice(&compressed[..written]);
     }
-    let mut inner = Vec::with_capacity(compressed.len() + 5);
-    VarInt(body.len() as i32).encode(&mut inner);
-    inner.extend_from_slice(&compressed);
-    VarInt(inner.len() as i32).encode(out);
-    out.extend_from_slice(&inner);
     compressed.clear();
-    // zlib-rs's per-call cost grows with the output Vec's spare capacity
-    // (~0.04 us/KiB, OPT-10 `zlib_floor`), and this scratch only ever grows:
-    // drop an outsized buffer so one chunk-sized frame doesn't tax every
-    // small frame after it.
-    if compressed.capacity() > 64 * 1024 {
-        compressed = Vec::with_capacity(2048);
+    if compressed.capacity() > 128 * 1024 {
+        compressed = Vec::with_capacity(4096);
     }
     FRAME_COMPRESSED.with(|cbuf| {
         *cbuf.borrow_mut() = compressed;
@@ -421,45 +475,144 @@ fn encode_frame_body(
             if body.len() > MAX_UNCOMPRESSED_LENGTH {
                 return Err(DecodeError::FrameTooLong(body.len() as u64, MAX_UNCOMPRESSED_LENGTH as u64));
             }
-            let compressor = compressor.prepared_at(level);
-            // Worst case: incompressible data — deflate expands by ~5 bytes
-            // per 16 KiB stored block, so input + slack always fits.
-            let mut compressed = Vec::with_capacity(body.len() + 64);
-            // `compress_vec` is a single `compress_uninit` pass into spare
-            // capacity: when the output Vec fills mid-input, zlib stops early
-            // and the stream decompresses to a TRUNCATED prefix (observed on
-            // the wire: declared uncompressed len 790, real 710 — corrupted
-            // `declare_commands`). Loop until `StreamEnd` like vanilla's
-            // `CompressionEncoder` (the JDK deflater loops inside
-            // `finish`/`deflate`).
-            loop {
-                let consumed = compressor.total_in() as usize;
-                let status = compressor
-                    .compress_vec(&body[consumed..], &mut compressed, FlushCompress::Finish)
-                    .map_err(|e| DecodeError::Zlib(e.to_string()))?;
-                if status == flate2::Status::StreamEnd {
-                    break;
-                }
-                // Not finished — output was full (remaining input is either
-                // still in `body[consumed..]` or buffered in the deflater;
-                // an empty slice + Finish keeps flushing). Grow and retry.
-                compressed.reserve(compressed.capacity() / 2 + 1024);
+            let comp = compressor.prepared_at(level);
+            let bound = comp.zlib_compress_bound(body.len());
+            let mut compressed: Vec<u8> = FRAME_COMPRESSED.with(|cbuf| {
+                std::mem::replace(&mut *cbuf.borrow_mut(), Vec::new())
+            });
+            if compressed.len() < bound {
+                compressed.resize(bound, 0);
             }
+            let res = comp
+                .zlib_compress(body, &mut compressed[..bound])
+                .map_err(|e| DecodeError::Zlib(format!("{e:?}")));
+            let written = match res {
+                Ok(n) => n,
+                Err(e) => {
+                    compressed.clear();
+                    FRAME_COMPRESSED.with(|cbuf| *cbuf.borrow_mut() = compressed);
+                    return Err(e);
+                }
+            };
             let data_len = VarInt::byte_size(body.len() as i32);
-            if data_len + compressed.len() > MAX_FRAME_LENGTH {
+            let frame_len = data_len + written;
+            if frame_len > MAX_FRAME_LENGTH {
+                compressed.clear();
+                if compressed.capacity() > 128 * 1024 {
+                    compressed = Vec::with_capacity(4096);
+                }
+                FRAME_COMPRESSED.with(|cbuf| *cbuf.borrow_mut() = compressed);
                 return Err(DecodeError::FrameTooLong(
-                    (data_len + compressed.len()) as u64,
+                    frame_len as u64,
                     MAX_FRAME_LENGTH as u64,
                 ));
             }
-            let mut inner = Vec::with_capacity(compressed.len() + 5);
-            VarInt(body.len() as i32).encode(&mut inner);
-            inner.extend_from_slice(&compressed);
-            VarInt(inner.len() as i32).encode(out);
-            out.extend_from_slice(&inner);
+            VarInt(frame_len as i32).encode(out);
+            VarInt(body.len() as i32).encode(out);
+            out.extend_from_slice(&compressed[..written]);
+            compressed.clear();
+            if compressed.capacity() > 128 * 1024 {
+                compressed = Vec::with_capacity(4096);
+            }
+            FRAME_COMPRESSED.with(|cbuf| *cbuf.borrow_mut() = compressed);
         }
     }
     Ok(())
+}
+
+/// Frame `body` into an owned `Bytes` directly with a single allocation (no
+/// intermediate `out: Vec<u8>` copy). Small compressed bodies write directly
+/// into a `BytesMut` with 8 reserved prefix bytes (0 copies); larger bodies
+/// (e.g. cached chunk frames) compress through thread-local scratch so the
+/// returned `Bytes` owns an exact-sized buffer with zero slack RSS.
+fn encode_frame_body_to_bytes(
+    body: &[u8],
+    threshold: Option<usize>,
+    compressor: &mut WireCompress,
+    level: u32,
+) -> Bytes {
+    let mut hdr = [0u8; 8];
+    match threshold {
+        None => {
+            if body.len() > MAX_FRAME_LENGTH {
+                return Bytes::new();
+            }
+            let hlen = write_varint_arr(body.len() as i32, &mut hdr);
+            let mut buf = BytesMut::with_capacity(hlen + body.len());
+            buf.extend_from_slice(&hdr[..hlen]);
+            buf.extend_from_slice(body);
+            buf.freeze()
+        }
+        Some(t) if body.len() < t => {
+            let frame_len = body.len() + 1;
+            if frame_len > MAX_FRAME_LENGTH {
+                return Bytes::new();
+            }
+            let hlen = write_varint_arr(frame_len as i32, &mut hdr);
+            let mut buf = BytesMut::with_capacity(hlen + 1 + body.len());
+            buf.extend_from_slice(&hdr[..hlen]);
+            buf.extend_from_slice(&[0u8]);
+            buf.extend_from_slice(body);
+            buf.freeze()
+        }
+        Some(_) => {
+            if body.len() > MAX_UNCOMPRESSED_LENGTH {
+                return Bytes::new();
+            }
+            let comp = compressor.prepared_at(level);
+            let bound = comp.zlib_compress_bound(body.len());
+            if bound <= 4096 {
+                const PREFIX: usize = 8; // max 3 (frame_len) + 4 (uncompressed_len) = 7
+                let mut buf = BytesMut::with_capacity(PREFIX + bound);
+                buf.resize(PREFIX + bound, 0);
+                let Ok(written) = comp.zlib_compress(body, &mut buf[PREFIX..]) else {
+                    return Bytes::new();
+                };
+                let data_len = VarInt::byte_size(body.len() as i32);
+                let frame_len = data_len + written;
+                if frame_len > MAX_FRAME_LENGTH {
+                    return Bytes::new();
+                }
+                let mut hlen = write_varint_arr(frame_len as i32, &mut hdr);
+                hlen += write_varint_arr(body.len() as i32, &mut hdr[hlen..]);
+                let start = PREFIX - hlen;
+                buf[start..PREFIX].copy_from_slice(&hdr[..hlen]);
+                buf.truncate(PREFIX + written);
+                buf.advance(start);
+                buf.freeze()
+            } else {
+                let mut compressed: Vec<u8> = FRAME_COMPRESSED.with(|cbuf| {
+                    std::mem::replace(&mut *cbuf.borrow_mut(), Vec::new())
+                });
+                if compressed.len() < bound {
+                    compressed.resize(bound, 0);
+                }
+                let out = match comp.zlib_compress(body, &mut compressed[..bound]) {
+                    Ok(written) => {
+                        let data_len = VarInt::byte_size(body.len() as i32);
+                        let frame_len = data_len + written;
+                        if frame_len > MAX_FRAME_LENGTH {
+                            Bytes::new()
+                        } else {
+                            let mut hlen = write_varint_arr(frame_len as i32, &mut hdr);
+                            hlen += write_varint_arr(body.len() as i32, &mut hdr[hlen..]);
+                            let mut buf = BytesMut::with_capacity(hlen + written);
+                            buf.extend_from_slice(&hdr[..hlen]);
+                            buf.extend_from_slice(&compressed[..written]);
+                            buf.freeze()
+                        }
+                    }
+                    Err(_) => Bytes::new(),
+                };
+                compressed.clear();
+                if compressed.capacity() > 128 * 1024 {
+                    compressed = Vec::with_capacity(4096);
+                }
+                FRAME_COMPRESSED.with(|cbuf| *cbuf.borrow_mut() = compressed);
+                out
+            }
+        }
+    }
 }
 
 /// Frame an already-assembled packet payload (`VarInt id | fields...`) with
@@ -494,6 +647,12 @@ impl FrameCompressor {
     pub fn encode(&mut self, body: &[u8], threshold: Option<usize>, out: &mut Vec<u8>) {
         // Infallible for in-memory deflate: the context is reset before use.
         let _ = encode_frame_body(body, threshold, &mut self.0, wire_zlib_level(), out);
+    }
+
+    /// Frame `body` for `threshold` directly into an owned `Bytes` (single allocation,
+    /// zero intermediate `out: Vec<u8>` copy). Returns empty `Bytes` if oversized.
+    pub fn encode_to_bytes(&mut self, body: &[u8], threshold: Option<usize>) -> Bytes {
+        encode_frame_body_to_bytes(body, threshold, &mut self.0, wire_zlib_level())
     }
 }
 
@@ -693,5 +852,30 @@ mod tests {
         ));
         dec.reset_max_frame_length();
         assert!(matches!(dec.decode_one(&mut buf), Ok(None)));
+    }
+
+    #[test]
+    fn encode_to_bytes_matches_encode_and_zero_copy_decode_preserves_payload() {
+        let mut fc = FrameCompressor::new();
+        for payload in [
+            vec![0x11, 1, 2, 3, 4],
+            (0..900u32).map(|i| (i * 17) as u8).collect::<Vec<u8>>(),
+            (0..20_000u32).map(|i| ((i * 13) ^ (i >> 4)) as u8).collect::<Vec<u8>>(),
+        ] {
+            for thresh in [None, Some(256)] {
+                let mut vec_out = Vec::new();
+                fc.encode(&payload, thresh, &mut vec_out);
+                let bytes_out = fc.encode_to_bytes(&payload, thresh);
+                assert_eq!(&bytes_out[..], &vec_out[..]);
+
+                let mut dec = FrameDecoder::new();
+                if let Some(t) = thresh {
+                    dec.set_threshold(t);
+                }
+                let mut bm = BytesMut::from(&bytes_out[..]);
+                let decoded = dec.decode_one(&mut bm).unwrap().unwrap();
+                assert_eq!(&decoded[..], &payload[..]);
+            }
+        }
     }
 }

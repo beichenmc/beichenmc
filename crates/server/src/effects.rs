@@ -149,8 +149,8 @@ impl crate::server::Server {
             }
         }
         if !self.effects.game_events.is_empty() {
-            let ges = std::mem::take(&mut self.effects.game_events);
-            for ge in ges {
+            let mut ges = std::mem::take(&mut self.effects.game_events);
+            for ge in ges.drain(..) {
                 let mut ctx = self.level_ctx(ge.level);
                 beichen_world::LevelAccess::game_event(
                     &mut ctx,
@@ -161,6 +161,9 @@ impl crate::server::Server {
                         affected: ge.block_state,
                     },
                 );
+            }
+            if self.effects.game_events.is_empty() {
+                self.effects.game_events = ges;
             }
         }
         self.flush_damage_and_heals();
@@ -259,8 +262,8 @@ impl crate::server::Server {
         }
         if !self.effects.post_hooks.is_empty() {
             let mut deferred = Vec::new();
-            let hooks = std::mem::take(&mut self.effects.post_hooks);
-            for hook in hooks {
+            let mut hooks = std::mem::take(&mut self.effects.post_hooks);
+            for hook in hooks.drain(..) {
                 match hook {
                     PostEntityHook::CreakingTeardown { .. }
                     | PostEntityHook::PendingHangingMove { .. } => {
@@ -531,11 +534,13 @@ impl crate::server::Server {
                 let mut rest = std::mem::take(&mut self.effects.post_hooks);
                 deferred.append(&mut rest);
                 self.effects.post_hooks = deferred;
+            } else if self.effects.post_hooks.is_empty() {
+                self.effects.post_hooks = hooks;
             }
         }
         if !self.effects.tracker_dirty.is_empty() {
-            let dirty = std::mem::take(&mut self.effects.tracker_dirty);
-            for d in dirty {
+            let mut dirty = std::mem::take(&mut self.effects.tracker_dirty);
+            for d in dirty.drain(..) {
                 self.players.tracker.mark_dirty(d.eid);
                 if let Some(tr) = self.players.tracker.tracked.get_mut(&d.eid) {
                     if d.sync_pos {
@@ -549,11 +554,17 @@ impl crate::server::Server {
                     crate::gameplay::entities::mark_chunk_crossing(self, d.eid);
                 }
             }
+            if self.effects.tracker_dirty.is_empty() {
+                self.effects.tracker_dirty = dirty;
+            }
         }
         if !self.effects.removals.is_empty() {
-            let removals = std::mem::take(&mut self.effects.removals);
-            for r in removals {
+            let mut removals = std::mem::take(&mut self.effects.removals);
+            for r in removals.drain(..) {
                 crate::gameplay::entities::remove_entity_with_cause(self, r.eid, r.cause);
+            }
+            if self.effects.removals.is_empty() {
+                self.effects.removals = removals;
             }
         }
         if !self.effects.spawns.is_empty() {

@@ -15,15 +15,18 @@
 //! 3. periodic dirty-chunk writes (`SectionStorage.tick` →
 //!    [`PoiManager::tick`]).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_world::chunk::HeightRange;
 use mc_world::{AnvilError, RegionFile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 /// Sections resident in every level's [`PoiManager`] together (`storage` entries, empty ones included). Written by the
 /// managers as they install and forget sections, read by the generator's maintenance log through
@@ -103,34 +106,32 @@ pub fn is_village(name: &str) -> bool {
     is_acquirable_job_site(name) || name == "minecraft:home" || name == "minecraft:meeting"
 }
 
-/// `PoiTypes.forState` (`PoiTypes`) — the block-state → POI type
-/// map (bed HEAD halves, cauldron family and the lightning-rod oxidation
-/// family expand per `PoiTypes.BEDS`/`CAULDRONS`/`LIGHTNING_RODS`).
-pub fn for_state(state: BlockState) -> Option<&'static PoiTypeDef> {
+/// Slow-path string-matching `for_state` used only once when populating [`POI_STATE_LUT`].
+fn compute_for_state(state: BlockState) -> Option<u8> {
     let name = state.block().name();
-    match name {
-        "minecraft:blast_furnace" => poi_type("minecraft:armorer"),
-        "minecraft:smoker" => poi_type("minecraft:butcher"),
-        "minecraft:cartography_table" => poi_type("minecraft:cartographer"),
-        "minecraft:brewing_stand" => poi_type("minecraft:cleric"),
-        "minecraft:composter" => poi_type("minecraft:farmer"),
-        "minecraft:barrel" => poi_type("minecraft:fisherman"),
-        "minecraft:fletching_table" => poi_type("minecraft:fletcher"),
+    let poi_name = match name {
+        "minecraft:blast_furnace" => "minecraft:armorer",
+        "minecraft:smoker" => "minecraft:butcher",
+        "minecraft:cartography_table" => "minecraft:cartographer",
+        "minecraft:brewing_stand" => "minecraft:cleric",
+        "minecraft:composter" => "minecraft:farmer",
+        "minecraft:barrel" => "minecraft:fisherman",
+        "minecraft:fletching_table" => "minecraft:fletcher",
         "minecraft:cauldron"
         | "minecraft:lava_cauldron"
         | "minecraft:water_cauldron"
-        | "minecraft:powder_snow_cauldron" => poi_type("minecraft:leatherworker"),
-        "minecraft:lectern" => poi_type("minecraft:librarian"),
-        "minecraft:stonecutter" => poi_type("minecraft:mason"),
-        "minecraft:loom" => poi_type("minecraft:shepherd"),
-        "minecraft:smithing_table" => poi_type("minecraft:toolsmith"),
-        "minecraft:grindstone" => poi_type("minecraft:weaponsmith"),
-        "minecraft:bell" => poi_type("minecraft:meeting"),
-        "minecraft:beehive" => poi_type("minecraft:beehive"),
-        "minecraft:bee_nest" => poi_type("minecraft:bee_nest"),
-        "minecraft:nether_portal" => poi_type("minecraft:nether_portal"),
-        "minecraft:lodestone" => poi_type("minecraft:lodestone"),
-        "minecraft:test_instance_block" => poi_type("minecraft:test_instance"),
+        | "minecraft:powder_snow_cauldron" => "minecraft:leatherworker",
+        "minecraft:lectern" => "minecraft:librarian",
+        "minecraft:stonecutter" => "minecraft:mason",
+        "minecraft:loom" => "minecraft:shepherd",
+        "minecraft:smithing_table" => "minecraft:toolsmith",
+        "minecraft:grindstone" => "minecraft:weaponsmith",
+        "minecraft:bell" => "minecraft:meeting",
+        "minecraft:beehive" => "minecraft:beehive",
+        "minecraft:bee_nest" => "minecraft:bee_nest",
+        "minecraft:nether_portal" => "minecraft:nether_portal",
+        "minecraft:lodestone" => "minecraft:lodestone",
+        "minecraft:test_instance_block" => "minecraft:test_instance",
         "minecraft:lightning_rod"
         | "minecraft:exposed_lightning_rod"
         | "minecraft:weathered_lightning_rod"
@@ -138,7 +139,7 @@ pub fn for_state(state: BlockState) -> Option<&'static PoiTypeDef> {
         | "minecraft:waxed_lightning_rod"
         | "minecraft:waxed_exposed_lightning_rod"
         | "minecraft:waxed_weathered_lightning_rod"
-        | "minecraft:waxed_oxidized_lightning_rod" => poi_type("minecraft:lightning_rod"),
+        | "minecraft:waxed_oxidized_lightning_rod" => "minecraft:lightning_rod",
         // Beds: HEAD part only (`PoiTypes.BEDS`).
         "minecraft:white_bed"
         | "minecraft:orange_bed"
@@ -157,18 +158,48 @@ pub fn for_state(state: BlockState) -> Option<&'static PoiTypeDef> {
         | "minecraft:red_bed"
         | "minecraft:black_bed" => {
             if state.property("part") == Some("head") {
-                poi_type("minecraft:home")
+                "minecraft:home"
             } else {
-                None
+                return None;
             }
         }
-        _ => None,
+        _ => return None,
+    };
+    POI_TYPES
+        .iter()
+        .position(|t| t.name == poi_name)
+        .map(|idx| (idx + 1) as u8)
+}
+
+/// L1-resident O(1) `BlockState.0 -> POI_TYPES index + 1` LUT (`0` = not a POI).
+static POI_STATE_LUT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let count = mc_data::block::state_count();
+    let mut table = vec![0u8; count];
+    for id in 0..count {
+        if let Some(code) = compute_for_state(BlockState(id as u16)) {
+            table[id] = code;
+        }
+    }
+    table.into_boxed_slice()
+});
+
+/// `PoiTypes.forState` (`PoiTypes`) — the block-state → POI type
+/// map (bed HEAD halves, cauldron family and the lightning-rod oxidation
+/// family expand per `PoiTypes.BEDS`/`CAULDRONS`/`LIGHTNING_RODS`).
+#[inline]
+pub fn for_state(state: BlockState) -> Option<&'static PoiTypeDef> {
+    let code = *POI_STATE_LUT.get(state.0 as usize)?;
+    if code == 0 {
+        None
+    } else {
+        POI_TYPES.get((code - 1) as usize)
     }
 }
 
 /// `PoiTypes.hasPoi` — used by the section-level `maybeHas` gate.
+#[inline]
 pub fn has_poi(state: u16) -> bool {
-    for_state(BlockState(state)).is_some()
+    POI_STATE_LUT.get(state as usize).copied().unwrap_or(0) != 0
 }
 
 /// `PoiManager.Occupancy`.
@@ -238,24 +269,23 @@ impl PoiRecord {
 }
 
 /// One `PoiSection` — the records of a 16³ section of a chunk, keyed by
-/// `sectionRelativePos`. Iteration is insertion-ordered (`IndexMap`); vanilla
-/// iterates a `Short2ObjectOpenHashMap` whose order is hash-dependent, and
-/// every caller either sorts by distance or takes the first match, so
-/// insertion order is the deterministic equivalent.
+/// `sectionRelativePos`. Iteration is insertion-ordered; backed by an inline
+/// `SmallVec<[(u16, PoiRecord); 4]>` so typical 1–4 POI sections never allocate
+/// a hash table on the heap while preserving exact deterministic order.
 #[derive(Clone, Debug, Default)]
 pub struct PoiSection {
     /// `Valid` — cleared sections get rescanned by `refresh`.
     pub valid: bool,
-    records: IndexMap<u16, PoiRecord>,
+    records: SmallVec<[(u16, PoiRecord); 4]>,
 }
 
 impl PoiSection {
     pub fn new(valid: bool) -> Self {
-        Self { valid, records: IndexMap::new() }
+        Self { valid, records: SmallVec::new() }
     }
 
     pub fn records(&self) -> impl Iterator<Item = &PoiRecord> {
-        self.records.values()
+        self.records.iter().map(|(_, r)| r)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -266,47 +296,64 @@ impl PoiSection {
         self.records.len()
     }
 
+    fn insert_or_replace(&mut self, key: u16, rec: PoiRecord) {
+        if let Some((_, existing)) = self.records.iter_mut().find(|(k, _)| *k == key) {
+            *existing = rec;
+        } else {
+            self.records.push((key, rec));
+        }
+    }
+
     /// `PoiSection.add` — returns whether the record was inserted.
     pub fn add(&mut self, pos: BlockPos, ty: &'static PoiTypeDef) -> bool {
         let key = section_relative_pos(pos);
-        if let Some(old) = self.records.get(&key) {
+        if let Some((_, old)) = self.records.iter_mut().find(|(k, _)| *k == key) {
             if old.ty == ty {
                 return false;
             }
             tracing::warn!("POI data mismatch: already registered at {pos:?} ({:?} vs {})", old.ty.name, ty.name);
+            *old = PoiRecord::new(pos, ty, ty.max_tickets);
+            return true;
         }
-        self.records.insert(key, PoiRecord::new(pos, ty, ty.max_tickets));
+        self.records.push((key, PoiRecord::new(pos, ty, ty.max_tickets)));
         true
     }
 
     /// `PoiSection.remove`.
     pub fn remove(&mut self, pos: BlockPos) -> bool {
         let key = section_relative_pos(pos);
-        self.records.shift_remove(&key).is_some()
+        if let Some(idx) = self.records.iter().position(|(k, _)| *k == key) {
+            self.records.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     /// `PoiSection.release`.
     pub fn release(&mut self, pos: BlockPos) -> bool {
         let key = section_relative_pos(pos);
-        match self.records.get_mut(&key) {
-            Some(r) => r.release_ticket(),
+        match self.records.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, r)) => r.release_ticket(),
             None => false,
         }
     }
 
     pub fn get(&self, pos: BlockPos) -> Option<&PoiRecord> {
-        self.records.get(&section_relative_pos(pos))
+        let key = section_relative_pos(pos);
+        self.records.iter().find(|(k, _)| *k == key).map(|(_, r)| r)
     }
 
     pub fn get_mut(&mut self, pos: BlockPos) -> Option<&mut PoiRecord> {
-        self.records.get_mut(&section_relative_pos(pos))
+        let key = section_relative_pos(pos);
+        self.records.iter_mut().find(|(k, _)| *k == key).map(|(_, r)| r)
     }
 
     /// `PoiSection.refresh` (`PoiSection`) — rebuild from a
     /// freshly scanned block section. Existing records keep their tickets;
     /// positions that no longer carry a POI are dropped.
     fn refresh(&mut self, found: impl Iterator<Item = (BlockPos, &'static PoiTypeDef)>) {
-        let old: Vec<(u16, PoiRecord)> = self.records.drain(..).collect();
+        let old = std::mem::take(&mut self.records);
         self.valid = true;
         for (pos, ty) in found {
             let key = section_relative_pos(pos);
@@ -314,12 +361,14 @@ impl PoiSection {
                 Some((_, r)) => r.clone(),
                 None => PoiRecord::new(pos, ty, ty.max_tickets),
             };
-            if let Some(prev) = self.records.get(&key)
-                && prev.ty == record.ty
-            {
-                continue;
+            if let Some((_, prev)) = self.records.iter_mut().find(|(k, _)| *k == key) {
+                if prev.ty == record.ty {
+                    continue;
+                }
+                *prev = record;
+            } else {
+                self.records.push((key, record));
             }
-            self.records.insert(key, record);
         }
     }
 }
@@ -382,7 +431,7 @@ fn read_sections(rf: &mut RegionFile, cp: ChunkPos) -> (FxHashMap<i32, PoiSectio
                                 };
                                 let free = rec.get_int("free_tickets").unwrap_or(0);
                                 let key = section_relative_pos(pos);
-                                section.records.insert(key, PoiRecord::new(pos, ty, free));
+                                section.insert_or_replace(key, PoiRecord::new(pos, ty, free));
                             }
                         }
                         sections.insert(y, section);
@@ -403,26 +452,80 @@ fn read_sections(rf: &mut RegionFile, cp: ChunkPos) -> (FxHashMap<i32, PoiSectio
     (sections, failed)
 }
 
-/// Read one chunk's POI sections on the fs-writer thread, opening the region read-only. A missing region is
-/// no data, like vanilla's non-fatal `reportChunkLoadFailure`; every other open failure is a failed read.
-fn read_region_sections(dir: &Path, cp: ChunkPos) -> (FxHashMap<i32, PoiSection>, bool) {
+/// Read one chunk's POI sections on the fs-writer thread, opening the region read-only.
+/// Returns `(sections, failed, region_missing)`.
+fn read_region_sections_checked(dir: &Path, cp: ChunkPos) -> (FxHashMap<i32, PoiSection>, bool, bool) {
     let path = dir.join(format!("r.{}.{}.mca", cp.x >> 5, cp.z >> 5));
     match RegionFile::open(&path, dir, false) {
-        Ok(mut rf) => read_sections(&mut rf, cp),
+        Ok(mut rf) => {
+            let (sections, failed) = read_sections(&mut rf, cp);
+            (sections, failed, false)
+        }
         Err(e) => match &e {
-            AnvilError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => (FxHashMap::default(), false),
+            AnvilError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => (FxHashMap::default(), false, true),
             _ => {
                 tracing::warn!("poi region {path:?} open for read: {e}");
-                (FxHashMap::default(), true)
+                (FxHashMap::default(), true, false)
             }
         },
     }
+}
+
+/// Read one chunk's POI sections on the fs-writer thread, opening the region read-only. A missing region is
+/// no data, like vanilla's non-fatal `reportChunkLoadFailure`; every other open failure is a failed read.
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_region_sections(dir: &Path, cp: ChunkPos) -> (FxHashMap<i32, PoiSection>, bool) {
+    let (sections, failed, _) = read_region_sections_checked(dir, cp);
+    (sections, failed)
+}
+
+struct PrefetchMsg {
+    chunk_key: i64,
+    sections: FxHashMap<i32, PoiSection>,
+    failed: bool,
+    region_missing: bool,
+    write_gen: u64,
+}
+
+struct PrefetchMsgReply {
+    tx: crossbeam_channel::Sender<PrefetchMsg>,
+    chunk_key: i64,
+    write_gen: u64,
+    outcome: Option<(FxHashMap<i32, PoiSection>, bool, bool)>,
+}
+
+impl Drop for PrefetchMsgReply {
+    fn drop(&mut self) {
+        let (sections, failed, region_missing) = self.outcome.take().unwrap_or_else(|| {
+            tracing::error!(chunk = ?unpack_chunk(self.chunk_key), "poi prefetch read did not finish; the chunk installs unready");
+            (FxHashMap::default(), true, false)
+        });
+        let _ = self.tx.send(PrefetchMsg {
+            chunk_key: self.chunk_key,
+            sections,
+            failed,
+            region_missing,
+            write_gen: self.write_gen,
+        });
+    }
+}
+
+fn prefetch_checked_job(
+    dir: &Path,
+    cp: ChunkPos,
+    chunk_key: i64,
+    write_gen: u64,
+    tx: crossbeam_channel::Sender<PrefetchMsg>,
+) {
+    let mut reply = PrefetchMsgReply { tx, chunk_key, write_gen, outcome: None };
+    reply.outcome = Some(read_region_sections_checked(dir, cp));
 }
 
 /// The reply to one prefetch: the chunk's key, its decoded sections and whether the read failed, sent
 /// to the tick thread on drop. A read that panics on the fs-writer unwinds through this guard, which still
 /// sends a failed reply, so the chunk install queue does not wait forever (M1: a corrupt region must not wedge
 /// chunk installs). The failed sections remain invalid until a world-block rescan rebuilds them.
+#[cfg_attr(not(test), allow(dead_code))]
 struct PrefetchReply {
     tx: crossbeam_channel::Sender<(i64, FxHashMap<i32, PoiSection>, bool)>,
     chunk_key: i64,
@@ -440,6 +543,7 @@ impl Drop for PrefetchReply {
 }
 
 /// One prefetch on the fs-writer: `read` decodes the chunk's POI sections, and the reply goes back through [`PrefetchReply`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn prefetch_job(
     dir: &Path,
     cp: ChunkPos,
@@ -484,18 +588,71 @@ fn sec_offset(node: i64, dx: i32, dy: i32, dz: i32) -> i64 {
     sec_node(sec_x(node) + dx, sec_y(node) + dy, sec_z(node) + dz)
 }
 
+/// One FIFO bucket for [`LeveledPriorityQueue`]: amortized O(1) push/pop/remove
+/// with exact insertion-order semantics matching `LongLinkedOpenHashSet`.
+#[derive(Default)]
+struct LevelBucket {
+    ring: VecDeque<(i64, u64)>,
+    present: FxHashMap<i64, u64>,
+    next_seq: u64,
+}
+
+impl LevelBucket {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.present.is_empty()
+    }
+
+    #[inline]
+    fn enqueue(&mut self, node: i64) {
+        if self.present.contains_key(&node) {
+            return;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.present.insert(node, seq);
+        self.ring.push_back((node, seq));
+    }
+
+    #[inline]
+    fn dequeue(&mut self, node: i64) {
+        if self.present.remove(&node).is_some() {
+            if self.present.is_empty() {
+                self.ring.clear();
+            } else if self.ring.len() > self.present.len().saturating_mul(4).max(64) {
+                let present = &self.present;
+                self.ring.retain(|&(n, s)| present.get(&n) == Some(&s));
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_first(&mut self) -> Option<i64> {
+        while let Some((node, seq)) = self.ring.pop_front() {
+            if self.present.get(&node) == Some(&seq) {
+                self.present.remove(&node);
+                if self.present.is_empty() {
+                    self.ring.clear();
+                }
+                return Some(node);
+            }
+        }
+        None
+    }
+}
+
 /// `LeveledPriorityQueue` (`LeveledPriorityQueue`) — `levelCount` FIFO
 /// buckets; removal takes the lowest non-empty level.
 struct LeveledPriorityQueue {
     /// One insertion-ordered set per level (`LongLinkedOpenHashSet`).
-    queues: Vec<indexmap::IndexSet<i64>>,
+    queues: Vec<LevelBucket>,
     first_queued_level: usize,
 }
 
 impl LeveledPriorityQueue {
     fn new(level_count: usize) -> Self {
         Self {
-            queues: (0..level_count).map(|_| indexmap::IndexSet::new()).collect(),
+            queues: (0..level_count).map(|_| LevelBucket::default()).collect(),
             first_queued_level: level_count,
         }
     }
@@ -503,7 +660,7 @@ impl LeveledPriorityQueue {
     fn remove_first(&mut self) -> i64 {
         let queue = &mut self.queues[self.first_queued_level];
         let result = queue
-            .shift_remove_index(0)
+            .pop_first()
             .expect("removeFirstLong on an empty level bucket");
         if queue.is_empty() {
             let level_count = self.queues.len();
@@ -518,14 +675,14 @@ impl LeveledPriorityQueue {
 
     fn dequeue(&mut self, node: i64, key: usize, upper_bound: usize) {
         let queue = &mut self.queues[key];
-        queue.shift_remove(&node);
+        queue.dequeue(node);
         if queue.is_empty() && self.first_queued_level == key {
             self.check_first_queued_level(upper_bound);
         }
     }
 
     fn enqueue(&mut self, node: i64, key: usize) {
-        self.queues[key].insert(node);
+        self.queues[key].enqueue(node);
         if self.first_queued_level > key {
             self.first_queued_level = key;
         }
@@ -806,36 +963,44 @@ pub struct PoiManager {
     unretired_writes: usize,
     written_tx: crossbeam_channel::Sender<(i32, i32)>,
     written_rx: crossbeam_channel::Receiver<(i32, i32)>,
-    /// `storage` — section node → loaded section (`None` = loaded, no data).
-    storage: FxHashMap<i64, Option<PoiSection>>,
+    /// `storage` — section node → loaded non-empty/invalid section (absent = loaded with no
+    /// POI data when its chunk is in `loaded_chunks`, eliminating 24 × 72 B `None` entries/chunk).
+    storage: FxHashMap<i64, PoiSection>,
+    /// Per-chunk occupied section bitmask (bit `y - min_section` is 1 iff `storage` holds
+    /// `(cp.x, y, cp.z)`), active whenever `max_section - min_section < 32`. Lets spatial
+    /// queries skip empty chunks in 1 hash lookup instead of 24 `storage` lookups.
+    chunk_section_mask: FxHashMap<i64, u32>,
     /// `loadedChunks` — chunk keys whose sections were read from disk.
-    loaded_chunks: rustc_hash::FxHashSet<i64>,
+    loaded_chunks: FxHashSet<i64>,
     /// `dirtyChunks` (LinkedOpenHashSet — insertion order preserved).
     dirty: indexmap::IndexSet<i64>,
     /// `levelHeightAccessor.getMinSectionY()/getMaxSectionY()`.
     pub min_section: i32,
     pub max_section: i32,
     /// Chunks whose POI read is queued on the fs-writer (`request_chunk`) and not yet installed.
-    requested: rustc_hash::FxHashSet<i64>,
+    requested: FxHashSet<i64>,
     /// Chunks whose square readiness is settled for [`Self::ensure_loaded_and_valid`]: POI resident, no invalid
     /// section, and the world-chunk load vanilla runs for an absent or invalid section has landed (or the chunk is not
     /// stored). A ready square is one set lookup per chunk. Cleared on [`Self::unload_chunk`].
-    gate_ready: rustc_hash::FxHashSet<i64>,
+    gate_ready: FxHashSet<i64>,
     /// `PoiManager.loadedChunks` (`PoiManager`): chunks the readiness gate already looked at, so each is
     /// asked to load once per server lifetime, like vanilla's never-cleared set. A probed chunk is asked again only
     /// while one of its sections is INVALID (a failed read).
-    gate_probed: rustc_hash::FxHashSet<i64>,
+    gate_probed: FxHashSet<i64>,
     /// Chunks with a gate probe in flight in this residency ([`crate::state::World::request_stored_load`]). Cleared on
     /// [`Self::unload_chunk`].
-    gate_pending: rustc_hash::FxHashSet<i64>,
+    gate_pending: FxHashSet<i64>,
     /// The fs-writer answers each prefetch here; `poll_prefetched` installs them on the tick thread.
-    prefetched_tx: crossbeam_channel::Sender<(i64, FxHashMap<i32, PoiSection>, bool)>,
-    prefetched_rx: crossbeam_channel::Receiver<(i64, FxHashMap<i32, PoiSection>, bool)>,
+    prefetched_tx: crossbeam_channel::Sender<PrefetchMsg>,
+    prefetched_rx: crossbeam_channel::Receiver<PrefetchMsg>,
     /// Workstations added by block writes, drained by the villager notification hook.
     pub job_site_added: Vec<BlockPos>,
     /// Regions confirmed absent on disk (`ErrorKind::NotFound`) with no queued
     /// write, so fresh-world `/pregen` chunks skip `open(ENOENT)` on the tick thread.
-    missing_regions: rustc_hash::FxHashSet<(i32, i32)>,
+    missing_regions: FxHashSet<(i32, i32)>,
+    /// Monotonic counter bumped on every `write_chunk`, preventing a pre-write async
+    /// `NotFound` reply from re-inserting a newly created region into `missing_regions`.
+    region_write_gen: u64,
     /// `PoiManager.distanceTracker` — the incremental section distance graph
     /// fed by `setDirty`/`onSectionLoad` and read by `sections_to_village`.
     village_tracker: VillageDistanceTracker,
@@ -861,18 +1026,20 @@ impl PoiManager {
             written_tx,
             written_rx,
             storage: FxHashMap::default(),
-            loaded_chunks: rustc_hash::FxHashSet::default(),
+            chunk_section_mask: FxHashMap::default(),
+            loaded_chunks: FxHashSet::default(),
             dirty: indexmap::IndexSet::new(),
             min_section: range.min_section(),
             max_section: range.min_section() + range.section_count() as i32 - 1,
-            requested: rustc_hash::FxHashSet::default(),
-            gate_ready: rustc_hash::FxHashSet::default(),
-            gate_probed: rustc_hash::FxHashSet::default(),
-            gate_pending: rustc_hash::FxHashSet::default(),
+            requested: FxHashSet::default(),
+            gate_ready: FxHashSet::default(),
+            gate_probed: FxHashSet::default(),
+            gate_pending: FxHashSet::default(),
             prefetched_tx,
             prefetched_rx,
             job_site_added: Vec::new(),
-            missing_regions: rustc_hash::FxHashSet::default(),
+            missing_regions: FxHashSet::default(),
+            region_write_gen: 0,
             village_tracker: VillageDistanceTracker::new(),
         }
     }
@@ -898,21 +1065,21 @@ impl PoiManager {
     /// `storage`; a chunk that is not loaded reads as "not a center" because
     /// there is no section to inspect, matching vanilla's `get(sectionPos)`.
     fn is_village_center_in(
-        storage: &FxHashMap<i64, Option<PoiSection>>,
+        storage: &FxHashMap<i64, PoiSection>,
         section: i64,
     ) -> bool {
         match storage.get(&section) {
-            Some(Some(s)) => s
+            Some(s) => s
                 .records()
                 .any(|r| is_village(r.ty.name) && r.is_occupied()),
-            _ => false,
+            None => false,
         }
     }
 
     /// The `DistanceTracker.getLevelFromSource` closure for this manager: 0
     /// for a village center, 7 (the `levels` default) otherwise
     /// (`PoiManager.DistanceTracker.getLevelFromSource`).
-    fn source_level(storage: &FxHashMap<i64, Option<PoiSection>>, node: i64) -> i32 {
+    fn source_level(storage: &FxHashMap<i64, PoiSection>, node: i64) -> i32 {
         if Self::is_village_center_in(storage, node) {
             0
         } else {
@@ -1033,6 +1200,20 @@ impl PoiManager {
         self.install_sections(cp, sections, failed);
     }
 
+    /// True when the world's vertical section range fits in the 32-bit `chunk_section_mask`.
+    #[inline]
+    fn uses_section_mask(&self) -> bool {
+        self.max_section >= self.min_section && (self.max_section - self.min_section) < 32
+    }
+
+    #[inline]
+    fn mark_section_present(&mut self, cp: ChunkPos, y: i32) {
+        if self.uses_section_mask() && y >= self.min_section && y <= self.max_section {
+            let bit = 1u32 << (y - self.min_section);
+            *self.chunk_section_mask.entry(pack_chunk(cp)).or_insert(0) |= bit;
+        }
+    }
+
     /// Put one chunk's decoded sections into storage (`SectionStorage.storage`), empty ones as `None`.
     /// Every present section fires `SectionStorage.onSectionLoad` — the
     /// distance tracker update (`PoiManager.onSectionLoad`). A failed read keeps
@@ -1040,8 +1221,14 @@ impl PoiManager {
     /// requests the world chunk and rebuilds the POI from its blocks before a
     /// caller treats the square as complete.
     fn install_sections(&mut self, cp: ChunkPos, mut sections: FxHashMap<i32, PoiSection>, failed: bool) {
+        let chunk_key = pack_chunk(cp);
+        let use_mask = self.uses_section_mask();
+        if !failed && sections.is_empty() && (!use_mask || !self.chunk_section_mask.contains_key(&chunk_key)) {
+            return;
+        }
         let before = self.storage.len();
         let mut present: Vec<i64> = Vec::new();
+        let mut mask = 0u32;
         for y in self.min_section..=self.max_section {
             let key = sec_node(cp.x, y, cp.z);
             let mut value = sections.remove(&y);
@@ -1049,10 +1236,22 @@ impl PoiManager {
                 value.get_or_insert_with(|| PoiSection::new(false));
             }
             let value = value.filter(|s| failed || !s.is_empty() || s.valid);
-            if value.is_some() {
+            if let Some(sec) = value {
                 present.push(key);
+                self.storage.insert(key, sec);
+                if use_mask {
+                    mask |= 1u32 << (y - self.min_section);
+                }
+            } else {
+                self.storage.remove(&key);
             }
-            self.storage.insert(key, value);
+        }
+        if use_mask {
+            if mask != 0 {
+                self.chunk_section_mask.insert(chunk_key, mask);
+            } else {
+                self.chunk_section_mask.remove(&chunk_key);
+            }
         }
         self.count_resident_change(before);
         for key in present {
@@ -1065,23 +1264,40 @@ impl PoiManager {
     /// until [`Self::is_resident`] says its POI is in. Idempotent: a chunk already read or in flight is left alone.
     pub fn request_chunk(&mut self, cp: ChunkPos) {
         let chunk_key = pack_chunk(cp);
-        if self.loaded_chunks.contains(&chunk_key) || !self.requested.insert(chunk_key) {
+        if self.loaded_chunks.contains(&chunk_key) {
+            return;
+        }
+        let rkey = (cp.x >> 5, cp.z >> 5);
+        if self.missing_regions.contains(&rkey) && !self.pending_regions.contains_key(&rkey) {
+            self.requested.remove(&chunk_key);
+            self.loaded_chunks.insert(chunk_key);
+            return;
+        }
+        if !self.requested.insert(chunk_key) {
             return;
         }
         let dir = self.dir.clone();
         let tx = self.prefetched_tx.clone();
-        crate::fswriter::submit(move || prefetch_job(&dir, cp, chunk_key, tx, read_region_sections));
+        let write_gen = self.region_write_gen;
+        crate::fswriter::submit(move || prefetch_checked_job(&dir, cp, chunk_key, write_gen, tx));
     }
 
     /// Install every POI read the fs-writer has finished since the last call.
     pub fn poll_prefetched(&mut self) {
-        while let Ok((chunk_key, sections, failed)) = self.prefetched_rx.try_recv() {
+        while let Ok(msg) = self.prefetched_rx.try_recv() {
             // A reply whose request was cancelled (the chunk unloaded, or was read synchronously) is stale: drop it.
-            if !self.requested.remove(&chunk_key) {
+            if !self.requested.remove(&msg.chunk_key) {
                 continue;
             }
-            if self.loaded_chunks.insert(chunk_key) {
-                self.install_sections(unpack_chunk(chunk_key), sections, failed);
+            let cp = unpack_chunk(msg.chunk_key);
+            if msg.region_missing && msg.write_gen == self.region_write_gen {
+                let rkey = (cp.x >> 5, cp.z >> 5);
+                if !self.pending_regions.contains_key(&rkey) && !self.files.contains_key(&rkey) {
+                    self.missing_regions.insert(rkey);
+                }
+            }
+            if self.loaded_chunks.insert(msg.chunk_key) {
+                self.install_sections(cp, msg.sections, msg.failed);
             }
         }
     }
@@ -1091,13 +1307,13 @@ impl PoiManager {
         self.loaded_chunks.contains(&pack_chunk(cp))
     }
 
-    /// `SectionStorage.getOrLoad` — `None` when out of the stored range.
-    fn get_or_load(&mut self, section: i64) -> Option<&mut Option<PoiSection>> {
+    /// `SectionStorage.getOrLoad` — `None` when out of the stored range or loaded empty.
+    fn get_or_load(&mut self, section: i64) -> Option<&mut PoiSection> {
         if self.outside_stored_range(section) {
             return None;
         }
-        if !self.storage.contains_key(&section) {
-            let cp = ChunkPos::new(sec_x(section), sec_z(section));
+        let cp = ChunkPos::new(sec_x(section), sec_z(section));
+        if !self.loaded_chunks.contains(&pack_chunk(cp)) {
             self.ensure_chunk_loaded(cp);
         }
         self.storage.get_mut(&section)
@@ -1108,14 +1324,20 @@ impl PoiManager {
         if self.outside_stored_range(section) {
             return None;
         }
-        self.get_or_load(section)?;
-        if self.storage.get(&section).map(|s| s.is_none()).unwrap_or(false) {
+        let cp = ChunkPos::new(sec_x(section), sec_z(section));
+        if !self.loaded_chunks.contains(&pack_chunk(cp)) {
+            self.ensure_chunk_loaded(cp);
+        }
+        if !self.storage.contains_key(&section) {
+            let before = self.storage.len();
             // `SectionStorage.getOrCreate`'s factory is `PoiSection::new`
             // (`isValid = true` — only disk-loaded sections with `Validb`
             // start invalid).
-            self.storage.insert(section, Some(PoiSection::new(true)));
+            self.storage.insert(section, PoiSection::new(true));
+            self.mark_section_present(cp, sec_y(section));
+            self.count_resident_change(before);
         }
-        self.storage.get_mut(&section).and_then(|s| s.as_mut())
+        self.storage.get_mut(&section)
     }
 
     /// `PoiManager.setDirty` — the dirty-chunk mark plus the distance tracker
@@ -1144,8 +1366,8 @@ impl PoiManager {
     pub fn remove(&mut self, pos: BlockPos) {
         let section = sec_node(pos.x >> 4, pos.y >> 4, pos.z >> 4);
         let removed = match self.get_or_load(section) {
-            Some(Some(s)) => s.remove(pos),
-            _ => false,
+            Some(s) => s.remove(pos),
+            None => false,
         };
         if removed {
             self.set_dirty(section);
@@ -1187,7 +1409,7 @@ impl PoiManager {
             // is refreshed empty and validated, exactly like vanilla's
             // `section.refresh(...)` with no `updateFromSection` calls.
             let mut changed = false;
-            if let Some(Some(existing)) = self.get_or_load(section_node)
+            if let Some(existing) = self.get_or_load(section_node)
                 && !existing.valid
             {
                 existing.refresh(std::iter::empty());
@@ -1217,7 +1439,7 @@ impl PoiManager {
         }
         let mut any_change = false;
         match self.get_or_load(section_node) {
-            Some(Some(existing)) => {
+            Some(existing) => {
                 if !existing.valid {
                     // `refresh` — an empty `found` (no POI blocks) still
                     // clears the section and marks it valid.
@@ -1225,20 +1447,91 @@ impl PoiManager {
                     any_change = true;
                 }
             }
-            Some(none) => {
-                if may {
+            None => {
+                if may && !found.is_empty() {
+                    let before = self.storage.len();
                     let mut section = PoiSection::new(true);
                     for (pos, ty) in found {
                         section.add(pos, ty);
                     }
-                    *none = Some(section);
+                    self.storage.insert(section_node, section);
+                    self.mark_section_present(cp, section_y);
+                    self.count_resident_change(before);
                     any_change = true;
                 }
             }
-            None => {}
         }
         if any_change {
             self.set_dirty(section_node);
+        }
+    }
+
+    /// Zero-allocation square scan in vanilla's `ChunkPos.rangeClosed` order
+    /// (x fastest), sections ascending, records in insertion order. Returning
+    /// `false` from `visit` stops iteration immediately.
+    pub fn for_each_in_square(
+        &mut self,
+        mut predicate: impl FnMut(&'static PoiTypeDef) -> bool,
+        center: BlockPos,
+        radius: i32,
+        occupancy: Occupancy,
+        mut visit: impl FnMut(BlockPos, &'static PoiTypeDef) -> bool,
+    ) {
+        let chunk_radius = radius.div_euclid(16) + 1;
+        let cc = ChunkPos::new(center.x >> 4, center.z >> 4);
+        let use_mask = self.uses_section_mask();
+        for dz in -chunk_radius..=chunk_radius {
+            for dx in -chunk_radius..=chunk_radius {
+                let cp = ChunkPos::new(cc.x + dx, cc.z + dz);
+                let chunk_key = pack_chunk(cp);
+                if !self.loaded_chunks.contains(&chunk_key) {
+                    self.ensure_chunk_loaded(cp);
+                }
+                if use_mask {
+                    let Some(&mut_mask) = self.chunk_section_mask.get(&chunk_key) else {
+                        continue;
+                    };
+                    let mut mask = mut_mask;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as i32;
+                        mask &= mask - 1;
+                        let y = self.min_section + bit;
+                        let section = sec_node(cp.x, y, cp.z);
+                        let Some(s) = self.storage.get(&section) else { continue };
+                        for r in s.records() {
+                            if !predicate(r.ty) || !occupancy.test(r) {
+                                continue;
+                            }
+                            let pos = r.pos;
+                            if (pos.x - center.x).abs() <= radius && (pos.z - center.z).abs() <= radius {
+                                if !visit(pos, r.ty) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // `getInChunk`: y ascending.
+                    for y in self.min_section..=self.max_section {
+                        let section = sec_node(cp.x, y, cp.z);
+                        if self.outside_stored_range(section) {
+                            continue;
+                        }
+                        let Some(s) = self.storage.get(&section) else { continue };
+                        for r in s.records() {
+                            if !predicate(r.ty) || !occupancy.test(r) {
+                                continue;
+                            }
+                            let pos = r.pos;
+                            if (pos.x - center.x).abs() <= radius && (pos.z - center.z).abs() <= radius {
+                                if !visit(pos, r.ty) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1251,34 +1544,11 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Vec<(BlockPos, &'static PoiTypeDef)> {
-        let chunk_radius = radius.div_euclid(16) + 1;
-        let cc = ChunkPos::new(center.x >> 4, center.z >> 4);
         let mut out = Vec::new();
-        for dz in -chunk_radius..=chunk_radius {
-            for dx in -chunk_radius..=chunk_radius {
-                let cp = ChunkPos::new(cc.x + dx, cc.z + dz);
-                // `getInChunk`: y ascending.
-                for y in self.min_section..=self.max_section {
-                    let section = sec_node(cp.x, y, cp.z);
-                    if self.outside_stored_range(section) {
-                        continue;
-                    }
-                    if !self.storage.contains_key(&section) {
-                        self.ensure_chunk_loaded(cp);
-                    }
-                    let Some(Some(s)) = self.storage.get(&section) else { continue };
-                    for r in s.records() {
-                        if !predicate(r.ty) || !occupancy.test(r) {
-                            continue;
-                        }
-                        let pos = r.pos;
-                        if (pos.x - center.x).abs() <= radius && (pos.z - center.z).abs() <= radius {
-                            out.push((pos, r.ty));
-                        }
-                    }
-                }
-            }
-        }
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, ty| {
+            out.push((pos, ty));
+            true
+        });
         out
     }
 
@@ -1290,16 +1560,15 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Vec<(BlockPos, &'static PoiTypeDef)> {
-        let radius_sqr = radius * radius;
-        self.get_in_square(predicate, center, radius, occupancy)
-            .into_iter()
-            .filter(|(pos, _)| {
-                let dx = pos.x - center.x;
-                let dy = pos.y - center.y;
-                let dz = pos.z - center.z;
-                dx * dx + dy * dy + dz * dz <= radius_sqr
-            })
-            .collect()
+        let radius_sqr = (radius as i64) * (radius as i64);
+        let mut out = Vec::new();
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, ty| {
+            if dist_sqr(pos, center) <= radius_sqr {
+                out.push((pos, ty));
+            }
+            true
+        });
+        out
     }
 
     /// `PoiManager.findClosest`.
@@ -1310,9 +1579,7 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Option<BlockPos> {
-        self.get_in_range(predicate, center, radius, occupancy)
-            .into_iter()
-            .min_by_key(|(pos, _)| dist_sqr(*pos, center))
+        self.find_closest_with_type(predicate, center, radius, occupancy)
             .map(|(pos, _)| pos)
     }
 
@@ -1324,9 +1591,16 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Option<(BlockPos, &'static PoiTypeDef)> {
-        self.get_in_range(predicate, center, radius, occupancy)
-            .into_iter()
-            .min_by_key(|(pos, _)| dist_sqr(*pos, center))
+        let radius_sqr = (radius as i64) * (radius as i64);
+        let mut best: Option<(i64, BlockPos, &'static PoiTypeDef)> = None;
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, ty| {
+            let d = dist_sqr(pos, center);
+            if d <= radius_sqr && best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, pos, ty));
+            }
+            true
+        });
+        best.map(|(_, pos, ty)| (pos, ty))
     }
 
     /// `PoiManager.getAllClosestFirstWithType` — sorted by distance.
@@ -1338,11 +1612,14 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Vec<(BlockPos, &'static PoiTypeDef)> {
-        let mut all: Vec<(BlockPos, &'static PoiTypeDef)> = self
-            .get_in_range(predicate, center, radius, occupancy)
-            .into_iter()
-            .filter(|(pos, _)| filter(*pos))
-            .collect();
+        let radius_sqr = (radius as i64) * (radius as i64);
+        let mut all: Vec<(BlockPos, &'static PoiTypeDef)> = Vec::new();
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, ty| {
+            if dist_sqr(pos, center) <= radius_sqr && filter(pos) {
+                all.push((pos, ty));
+            }
+            true
+        });
         all.sort_by_key(|(pos, _)| dist_sqr(*pos, center));
         all
     }
@@ -1356,10 +1633,16 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> Option<BlockPos> {
-        self.get_in_square(predicate, center, radius, occupancy)
-            .into_iter()
-            .find(|(pos, _)| filter(*pos))
-            .map(|(pos, _)| pos)
+        let mut found = None;
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, _| {
+            if filter(pos) {
+                found = Some(pos);
+                false
+            } else {
+                true
+            }
+        });
+        found
     }
 
     /// `PoiManager.take` — first matching free-ticket record, ticket taken.
@@ -1376,7 +1659,7 @@ impl PoiManager {
                 continue;
             }
             let section = sec_node(pos.x >> 4, pos.y >> 4, pos.z >> 4);
-            let ok = match self.storage.get_mut(&section).and_then(|s| s.as_mut()) {
+            let ok = match self.storage.get_mut(&section) {
                 Some(s) => match s.get_mut(pos) {
                     Some(r) => r.acquire_ticket(),
                     None => false,
@@ -1416,8 +1699,8 @@ impl PoiManager {
     pub fn release(&mut self, pos: BlockPos) -> bool {
         let section = sec_node(pos.x >> 4, pos.y >> 4, pos.z >> 4);
         let ok = match self.get_or_load(section) {
-            Some(Some(s)) => s.release(pos),
-            _ => false,
+            Some(s) => s.release(pos),
+            None => false,
         };
         if ok {
             self.set_dirty(section);
@@ -1434,8 +1717,8 @@ impl PoiManager {
     pub fn get_type(&mut self, pos: BlockPos) -> Option<&'static PoiTypeDef> {
         let section = sec_node(pos.x >> 4, pos.y >> 4, pos.z >> 4);
         match self.get_or_load(section) {
-            Some(Some(s)) => s.get(pos).map(|r| r.ty),
-            _ => None,
+            Some(s) => s.get(pos).map(|r| r.ty),
+            None => None,
         }
     }
 
@@ -1447,7 +1730,15 @@ impl PoiManager {
         radius: i32,
         occupancy: Occupancy,
     ) -> usize {
-        self.get_in_range(predicate, center, radius, occupancy).len()
+        let radius_sqr = (radius as i64) * (radius as i64);
+        let mut count = 0usize;
+        self.for_each_in_square(predicate, center, radius, occupancy, |pos, _| {
+            if dist_sqr(pos, center) <= radius_sqr {
+                count += 1;
+            }
+            true
+        });
+        count
     }
 
     /// `SectionStorage.tick(haveTime)` — write dirty chunks (insertion order,
@@ -1504,13 +1795,25 @@ impl PoiManager {
         // that leaves memory can no longer answer `isVillageCenter` — every
         // section the chunk held is re-updated with the oracle now reading
         // "no data" (`PoiManager.onSectionLoad`'s mirror image).
-        let mut held: Vec<i64> = Vec::new();
-        for y in self.min_section..=self.max_section {
-            let key = sec_node(cp.x, y, cp.z);
-            if matches!(self.storage.get(&key), Some(Some(_))) {
-                held.push(key);
+        let mut held: SmallVec<[i64; 8]> = SmallVec::new();
+        if self.uses_section_mask() {
+            if let Some(mut mask) = self.chunk_section_mask.remove(&chunk_key) {
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as i32;
+                    mask &= mask - 1;
+                    let key = sec_node(cp.x, self.min_section + bit, cp.z);
+                    if self.storage.remove(&key).is_some() {
+                        held.push(key);
+                    }
+                }
             }
-            self.storage.remove(&key);
+        } else {
+            for y in self.min_section..=self.max_section {
+                let key = sec_node(cp.x, y, cp.z);
+                if self.storage.remove(&key).is_some() {
+                    held.push(key);
+                }
+            }
         }
         self.count_resident_change(before);
         for key in held {
@@ -1569,7 +1872,7 @@ impl PoiManager {
         let mut sections = mc_nbt::Compound::new();
         for y in self.min_section..=self.max_section {
             let key = sec_node(cp.x, y, cp.z);
-            let Some(Some(section)) = self.storage.get(&key) else { continue };
+            let Some(section) = self.storage.get(&key) else { continue };
             if section.is_empty() && !section.valid {
                 continue;
             }
@@ -1604,6 +1907,7 @@ impl PoiManager {
             });
         }
         self.missing_regions.remove(&key);
+        self.region_write_gen = self.region_write_gen.wrapping_add(1);
         *self.pending_regions.entry(key).or_default() += 1;
         self.unretired_writes = self.unretired_writes.saturating_add(1);
         let reply = RegionWriteReply { tx: self.written_tx.clone(), region: key };
@@ -1630,7 +1934,6 @@ impl PoiManager {
     pub fn dump(&self) -> Vec<(BlockPos, &'static str, i32)> {
         let mut out = Vec::new();
         for (node, section) in &self.storage {
-            let Some(section) = section else { continue };
             for r in section.records() {
                 let _ = node;
                 out.push((r.pos, r.ty.name, r.free_tickets));
@@ -1694,7 +1997,7 @@ impl PoiManager {
             let min_section = lc.chunk.range.min_section();
             for y in self.min_section..=self.max_section {
                 let node = sec_node(cp.x, y, cp.z);
-                if !matches!(self.storage.get(&node), Some(Some(s)) if !s.valid) {
+                if !matches!(self.storage.get(&node), Some(s) if !s.valid) {
                     continue;
                 }
                 match usize::try_from(y - min_section).ok().and_then(|si| lc.chunk.sections.get(si)).and_then(|s| s.as_ref()) {
@@ -1745,15 +2048,30 @@ impl PoiManager {
 
     /// Any section of `cp` read invalid (a failed read, or `Validb` on disk).
     fn has_invalid_section(&self, cp: ChunkPos) -> bool {
+        if self.uses_section_mask() {
+            let Some(&mut_mask) = self.chunk_section_mask.get(&pack_chunk(cp)) else {
+                return false;
+            };
+            let mut mask = mut_mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as i32;
+                mask &= mask - 1;
+                let key = sec_node(cp.x, self.min_section + bit, cp.z);
+                if matches!(self.storage.get(&key), Some(s) if !s.valid) {
+                    return true;
+                }
+            }
+            return false;
+        }
         (self.min_section..=self.max_section)
-            .any(|y| matches!(self.storage.get(&sec_node(cp.x, y, cp.z)), Some(Some(s)) if !s.valid))
+            .any(|y| matches!(self.storage.get(&sec_node(cp.x, y, cp.z)), Some(s) if !s.valid))
     }
 
     /// Mark an invalid section valid without touching its records (no block section to rescan from). Returns whether
     /// it changed.
     fn validate_section(&mut self, node: i64) -> bool {
         match self.storage.get_mut(&node) {
-            Some(Some(section)) if !section.valid => {
+            Some(section) if !section.valid => {
                 section.valid = true;
                 true
             }
@@ -1765,26 +2083,17 @@ impl PoiManager {
     /// absent (loaded with no data) or invalid.
     fn has_absent_or_invalid_section(&self, cp: ChunkPos) -> bool {
         (self.min_section..=self.max_section)
-            .any(|y| !matches!(self.storage.get(&sec_node(cp.x, y, cp.z)), Some(Some(s)) if s.valid))
+            .any(|y| !matches!(self.storage.get(&sec_node(cp.x, y, cp.z)), Some(s) if s.valid))
     }
 
-    /// Whether `cp` still needs a disk read or a world-block rescan. `None` is
-    /// a successfully loaded "no POI data" section; only a resident invalid
-    /// `PoiSection` needs rebuilding.
+    /// Whether `cp` still needs a disk read or a world-block rescan. Absent sections
+    /// of a resident chunk are successfully loaded "no POI data" sections; only a
+    /// resident invalid `PoiSection` needs rebuilding.
     pub fn chunk_needs_rescan(&self, cp: ChunkPos) -> bool {
         if !self.is_resident(cp) {
             return true;
         }
-        for y in self.min_section..=self.max_section {
-            let key = sec_node(cp.x, y, cp.z);
-            if self.outside_stored_range(key) {
-                continue;
-            }
-            if matches!(self.storage.get(&key), Some(Some(section)) if !section.valid) {
-                return true;
-            }
-        }
-        false
+        self.has_invalid_section(cp)
     }
 }
 
@@ -2009,6 +2318,79 @@ mod completion_budget_tests {
         poi.tick(0);
         let pending: usize = poi.pending_regions.values().sum();
         assert!(pending == 0, "every region read gate opens once writes stop (peak {peak}, pending {pending})");
+        drop(poi);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod poi_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn poi_state_lut_matches_compute_for_every_block_state() {
+        let count = mc_data::block::state_count();
+        for id in 0..count {
+            let state = BlockState(id as u16);
+            let expected = compute_for_state(state).map(|c| &POI_TYPES[(c - 1) as usize]);
+            assert_eq!(for_state(state), expected, "mismatch at block state {id}");
+            assert_eq!(has_poi(id as u16), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn leveled_priority_queue_preserves_fifo_across_dequeue_and_reenqueue() {
+        let mut q = LeveledPriorityQueue::new(7);
+        q.enqueue(10, 2);
+        q.enqueue(20, 2);
+        q.enqueue(30, 2);
+        // Duplicate enqueue must keep original FIFO slot.
+        q.enqueue(10, 2);
+        // Dequeue 10 then re-enqueue 10 must move 10 behind 20 and 30.
+        q.dequeue(10, 2, 7);
+        q.enqueue(10, 2);
+        // Higher priority (level 0) pops first.
+        q.enqueue(99, 0);
+        assert_eq!(q.remove_first(), 99);
+        assert_eq!(q.remove_first(), 20);
+        assert_eq!(q.remove_first(), 30);
+        assert_eq!(q.remove_first(), 10);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn section_mask_queries_match_storage_and_clear_on_unload() {
+        let dir = std::env::temp_dir().join(format!("beichen_poi_mask_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut poi = PoiManager::new(&dir, HeightRange::OVERWORLD);
+        let home = poi_type("minecraft:home").unwrap();
+        let farmer = poi_type("minecraft:farmer").unwrap();
+
+        let p1 = BlockPos::new(5, 64, 5);
+        let p2 = BlockPos::new(5, 80, 5);
+        let p3 = BlockPos::new(20, 64, 5);
+        assert!(poi.add(p1, home));
+        assert!(poi.add(p2, farmer));
+        assert!(poi.add(p3, home));
+
+        let sq = poi.get_in_square(|_| true, BlockPos::new(0, 64, 0), 32, Occupancy::Any);
+        assert_eq!(sq.len(), 3);
+        assert_eq!(poi.find_closest(|t| t == home, BlockPos::new(4, 64, 5), 32, Occupancy::Any), Some(p1));
+        assert_eq!(poi.find_closest(|t| t == home, BlockPos::new(19, 64, 5), 32, Occupancy::Any), Some(p3));
+        assert_eq!(poi.get_count_in_range(|_| true, BlockPos::new(5, 64, 5), 20, Occupancy::Any), 3);
+
+        poi.unload_chunk(ChunkPos::new(0, 0));
+        assert!(!poi.chunk_section_mask.contains_key(&pack_chunk(ChunkPos::new(0, 0))));
+        assert_eq!(poi.get_count_in_range(|_| true, BlockPos::new(5, 64, 5), 32, Occupancy::Any), 1);
+
+        // Missing region fast-complete in request_chunk.
+        let rkey = (10, 10);
+        poi.missing_regions.insert(rkey);
+        let cold_cp = ChunkPos::new(320, 320);
+        poi.request_chunk(cold_cp);
+        assert!(poi.is_resident(cold_cp), "missing region chunk resolves synchronously without fs-writer");
+
+        crate::fswriter::drain();
         drop(poi);
         let _ = std::fs::remove_dir_all(dir);
     }

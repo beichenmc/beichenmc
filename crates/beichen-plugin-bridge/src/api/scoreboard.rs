@@ -10,7 +10,7 @@ use beichen_plugin_types::host::{
 };
 
 use super::super::ctx::{HealthObjectivesState, PluginState, SidebarState, TeamState};
-use super::super::ctx::{ServerCtx, json_text, uuid_by_any};
+use super::super::ctx::{ServerCtx, eid_by_any, json_text_memo_in, uuid_by_any};
 use super::SidebarSpecRef;
 use super::{Api, ApiR};
 
@@ -43,10 +43,12 @@ pub fn health_objective_add(
     objective: &str,
     render_type: cbui::ScoreboardRenderType,
 ) -> cbui::SetObjective {
+    static HEALTH_DISPLAY_NAME: std::sync::LazyLock<mc_protocol::text::Text> =
+        std::sync::LazyLock::new(|| beichen_plugin_types::minimessage::parse("<red>❤"));
     cbui::SetObjective {
         objective_name: objective.to_string(),
         method: cbui::SetObjective::METHOD_ADD,
-        display_name: beichen_plugin_types::minimessage::parse("<red>❤"),
+        display_name: HEALTH_DISPLAY_NAME.clone(),
         render_type,
         number_format: None,
     }
@@ -470,13 +472,6 @@ impl Api<'_> {
             .collect()
     }
 
-    /// One packet as a frame body for [`Self::sidebar_frames`].
-    fn frame(id: i32, pkt: &impl mc_protocol::Encode) -> (i32, bytes::Bytes) {
-        let mut body = Vec::with_capacity(64);
-        pkt.encode(&mut body);
-        (id, bytes::Bytes::from(body))
-    }
-
     /// Encode one packet using a caller-owned scratch buffer.
     fn frame_buf(buf: &mut Vec<u8>, id: i32, pkt: &impl mc_protocol::Encode) -> (i32, bytes::Bytes) {
         buf.clear();
@@ -548,8 +543,8 @@ impl Api<'_> {
             }
         }
         let mut new_lines: Vec<(String, i32, Text)> = Vec::with_capacity(active_count);
-        let mut new_values: std::collections::HashMap<String, Text> =
-            std::collections::HashMap::with_capacity(value_count);
+        let mut new_values: rustc_hash::FxHashMap<String, Text> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(value_count, Default::default());
         let changed_obj = have.objective != objective;
         let title_changed = have.title.as_ref() != Some(title);
         let empty = SidebarState::default();
@@ -682,7 +677,7 @@ impl Api<'_> {
             .iter()
             .map(|(o, s, t, _)| (o.clone(), *s, t.clone()))
             .collect();
-        let new_values: std::collections::HashMap<String, Text> = entries
+        let new_values: rustc_hash::FxHashMap<String, Text> = entries
             .iter()
             .filter_map(|(o, _, _, v)| v.clone().map(|v| (o.clone(), v)))
             .collect();
@@ -692,18 +687,22 @@ impl Api<'_> {
         let empty = SidebarState::default();
         let base = if changed_obj { &empty } else { have };
         let mut frames = Vec::new();
+        let mut enc_buf = Vec::with_capacity(128);
         if changed_obj {
             if !have.objective.is_empty() {
-                frames.push(Self::frame(
+                frames.push(Self::frame_buf(
+                    &mut enc_buf,
                     cbui::SetObjective::ID,
                     &cbui::SetObjective::remove(have.objective.clone()),
                 ));
             }
-            frames.push(Self::frame(
+            frames.push(Self::frame_buf(
+                &mut enc_buf,
                 cbui::SetObjective::ID,
                 &cbui::SetObjective::add(objective.to_string(), title.clone()),
             ));
-            frames.push(Self::frame(
+            frames.push(Self::frame_buf(
+                &mut enc_buf,
                 cbui::SetDisplayObjective::ID,
                 &cbui::SetDisplayObjective {
                     slot: cbui::DisplaySlot::SIDEBAR,
@@ -711,7 +710,8 @@ impl Api<'_> {
                 },
             ));
         } else if title_changed {
-            frames.push(Self::frame(
+            frames.push(Self::frame_buf(
+                &mut enc_buf,
                 cbui::SetObjective::ID,
                 &cbui::SetObjective {
                     objective_name: objective.to_string(),
@@ -723,11 +723,12 @@ impl Api<'_> {
             ));
         }
         // Row diff: reset stale owners, upsert changed rows.
-        let new_owners: std::collections::HashSet<&str> =
+        let new_owners: rustc_hash::FxHashSet<&str> =
             new_lines.iter().map(|(o, _, _)| o.as_str()).collect();
         for (owner, _, _) in &base.lines {
             if !new_owners.contains(owner.as_str()) {
-                frames.push(Self::frame(
+                frames.push(Self::frame_buf(
+                    &mut enc_buf,
                     cbui::ResetScore::ID,
                     &cbui::ResetScore {
                         owner: owner.clone(),
@@ -744,7 +745,8 @@ impl Api<'_> {
                 .any(|(o, s, t)| o == owner && s == score && t == text)
                 && base.values.get(owner) == value;
             if !same {
-                frames.push(Self::frame(
+                frames.push(Self::frame_buf(
+                    &mut enc_buf,
                     cbui::SetScore::ID,
                     &cbui::SetScore {
                         owner: owner.clone(),
@@ -1022,25 +1024,19 @@ impl Api<'_> {
             }
             return;
         };
-        let known = self
-            .shared
-            .health_scores
-            .get(&player)
-            .map(|(name, old)| (name.clone(), *old));
-        if matches!(known, Some((_, old)) if old == score) {
-            return;
-        }
-        let name = match known {
-            Some((name, _)) => name,
-            None => {
-                let Some(p) = self
-                    .eid(player)
-                    .and_then(|eid| self.server.players().players.get(&eid))
-                else {
-                    return;
-                };
-                p.identity.name.clone()
+        let name = if let Some((existing_name, old)) = self.shared.health_scores.get(&player) {
+            if *old == score {
+                return;
             }
+            existing_name.clone()
+        } else {
+            let Some(p) = self
+                .eid(player)
+                .and_then(|eid| self.server.players().players.get(&eid))
+            else {
+                return;
+            };
+            p.identity.name.clone()
         };
         self.shared
             .health_scores
@@ -1220,6 +1216,7 @@ impl wit::scoreboard::Host for ServerCtx {
 
     fn set_sidebar(&mut self, spec: wt::SidebarSpec) -> R<()> {
         self.raw_personal_sidebars.clear();
+        self.raw_shared_sidebar = None;
         let title = self.json_text_memo(&spec.title);
         let lines: Vec<Text> = spec.lines.iter().map(|l| self.json_text_memo(l)).collect();
         let mut api = self.api()?;
@@ -1229,22 +1226,50 @@ impl wit::scoreboard::Host for ServerCtx {
 
     fn set_sidebar_values(&mut self, spec: wit::scoreboard::SidebarValueSpec) -> R<()> {
         self.raw_personal_sidebars.clear();
+        // FE1: raw-string no-op skip for shared sidebars when no personal pages need clearing.
+        if self.state.personal_sidebars.is_empty()
+            && let Some(raw) = self.raw_shared_sidebar.as_ref()
+            && raw.objective == spec.objective
+            && raw.title == spec.title
+            && raw.rows.len() == spec.rows.len()
+            && raw
+                .rows
+                .iter()
+                .zip(spec.rows.iter())
+                .all(|(a, b)| raw_row_eq(a.as_ref(), b.as_ref()))
+        {
+            return Ok(());
+        }
         let title = self.json_text_memo(&spec.title);
         let mut rows = std::mem::take(&mut self.sidebar_rows_scratch);
         rows.clear();
         rows.reserve(spec.rows.len());
+        let mut raw_rows: Vec<Option<(String, Option<String>)>> =
+            Vec::with_capacity(spec.rows.len());
         for row in spec.rows {
-            rows.push(row.map(|line| {
-                let text = self.json_text_memo(&line.text);
-                let value = line.value.as_deref().map(|v| self.json_text_memo(v));
-                (text, value)
-            }));
+            match row {
+                Some(line) => {
+                    let text = self.json_text_memo(&line.text);
+                    let value = line.value.as_deref().map(|v| self.json_text_memo(v));
+                    rows.push(Some((text, value)));
+                    raw_rows.push(Some((line.text, line.value)));
+                }
+                None => {
+                    rows.push(None);
+                    raw_rows.push(None);
+                }
+            }
         }
         let res = self
             .api()
             .map(|mut api| api.set_sidebar_values(&spec.objective, &title, &rows));
         rows.clear();
         self.sidebar_rows_scratch = rows;
+        self.raw_shared_sidebar = Some(super::super::ctx::RawSidebar {
+            objective: spec.objective,
+            title: spec.title,
+            rows: raw_rows,
+        });
         res
     }
 
@@ -1255,16 +1280,13 @@ impl wit::scoreboard::Host for ServerCtx {
     ) -> R<()> {
         let (uuid, has_personal) = {
             let api = self.api()?;
-            let Some(uuid) = uuid_by_any(api.server, &player) else {
+            let Some((_eid, uuid)) = eid_by_any(api.server, &player) else {
                 return Ok(());
             };
-            if api.r().eid(uuid).is_none() {
-                return Ok(());
-            }
             (uuid, api.shared.personal_sidebars.contains_key(&uuid))
         };
         if has_personal
-            && let Some(raw) = self.raw_personal_sidebars.get(&uuid)
+            && let Some(raw) = self.raw_personal_sidebars.get_mut(&uuid)
             && raw.objective == spec.objective
             && raw.title == spec.title
             && raw.rows.len() == spec.rows.len()
@@ -1279,36 +1301,39 @@ impl wit::scoreboard::Host for ServerCtx {
                 return Ok(());
             }
             if diff_count <= 4 {
-                let mut raw = self.raw_personal_sidebars.remove(&uuid).unwrap();
+                // FE1: update `RawSidebar` in place via `get_mut` (zero map remove/reinsert!).
                 let n = spec.rows.len();
-                let mut updates: Vec<(usize, Option<(Text, Option<Text>)>)> =
-                    Vec::with_capacity(diff_count);
+                let mut updates: [(usize, Option<(Text, Option<Text>)>); 4] = Default::default();
+                let mut ulen = 0usize;
+                let memo = &mut self.json_memo;
                 for (slot, (prev, new_row)) in
                     raw.rows.iter_mut().zip(spec.rows.into_iter()).enumerate()
                 {
                     if !raw_row_eq(prev.as_ref(), new_row.as_ref()) {
                         let parsed = new_row.as_ref().map(|line| {
-                            let text = self.json_text_memo(&line.text);
-                            let value = line.value.as_deref().map(|v| self.json_text_memo(v));
+                            let text = json_text_memo_in(memo, &line.text);
+                            let value = line
+                                .value
+                                .as_deref()
+                                .map(|v| json_text_memo_in(memo, v));
                             (text, value)
                         });
                         *prev = new_row.map(|line| (line.text, line.value));
-                        updates.push((slot, parsed));
+                        updates[ulen] = (slot, parsed);
+                        ulen += 1;
                     }
                 }
-                let res = self.api().map(|mut api| {
-                    for (slot, parsed) in updates {
-                        api.update_player_sidebar_slot(
-                            uuid,
-                            &raw.objective,
-                            slot,
-                            (n - 1 - slot) as i32,
-                            parsed,
-                        );
-                    }
-                });
-                self.raw_personal_sidebars.insert(uuid, raw);
-                return res;
+                let mut api = self.api()?;
+                for (slot, parsed) in updates.into_iter().take(ulen) {
+                    api.update_player_sidebar_slot(
+                        uuid,
+                        &spec.objective,
+                        slot,
+                        (n - 1 - slot) as i32,
+                        parsed,
+                    );
+                }
+                return Ok(());
             }
         }
         let title = self.json_text_memo(&spec.title);
@@ -1348,24 +1373,33 @@ impl wit::scoreboard::Host for ServerCtx {
     }
 
     fn set_tablist_name(&mut self, player: wt::PlayerId, name: Option<wt::Text>) -> R<()> {
+        let name = name.as_deref().map(|s| self.json_text_memo(s));
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let name = name.as_deref().map(json_text);
         api.set_tablist_name(uuid, name.as_ref());
         Ok(())
     }
 
     fn set_tab_list(&mut self, spec: wt::TabListSpec) -> R<()> {
         let _pc = beichen_plugin_host::stats::clock();
-        let spec = TabListSpec {
+        if self
+            .raw_tab_list
+            .as_ref()
+            .is_some_and(|(h, f)| h == &spec.header && f == &spec.footer)
+        {
+            beichen_plugin_host::stats::import(&self.plugin, "set_tab_list", _pc);
+            return Ok(());
+        }
+        let parsed = TabListSpec {
             header: self.json_text_memo(&spec.header),
             footer: self.json_text_memo(&spec.footer),
         };
+        self.raw_tab_list = Some((spec.header, spec.footer));
         {
             let mut api = self.api()?;
-            api.set_tab_list(&spec);
+            api.set_tab_list(&parsed);
         }
         beichen_plugin_host::stats::import(&self.plugin, "set_tab_list", _pc);
         Ok(())
@@ -1461,11 +1495,11 @@ impl wit::scoreboard::Host for ServerCtx {
         title: wt::Text,
         display: wit::scoreboard::DisplaySlot,
     ) -> R<()> {
+        let title = self.json_text_memo(&title);
         let api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let title = json_text(&title);
         api.send_to(
             uuid,
             cbui::SetObjective::ID,
@@ -1541,6 +1575,25 @@ impl wit::scoreboard::Host for ServerCtx {
     }
 }
 
+impl ServerCtx {
+    #[inline]
+    fn bossbar_uuid_cached(&mut self, id: &str) -> uuid::Uuid {
+        if let Some(&u) = self.bossbar_uuids.get(id) {
+            return u;
+        }
+        let u = bossbar_uuid(&self.plugin, id);
+        if self.bossbar_uuids.len() >= 256 {
+            let mut keep = false;
+            self.bossbar_uuids.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
+        self.bossbar_uuids.insert(id.to_owned(), u);
+        u
+    }
+}
+
 impl wit::bossbar::Host for ServerCtx {
     fn show(
         &mut self,
@@ -1551,12 +1604,12 @@ impl wit::bossbar::Host for ServerCtx {
         style: wit::bossbar::Style,
         progress: f32,
     ) -> R<()> {
+        let bar = self.bossbar_uuid_cached(&id);
+        let title = self.json_text_memo(&title);
         let api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let bar = bossbar_uuid(api.plugin, &id);
-        let title = json_text(&title);
         api.send_to(
             uuid,
             cbui::BossEvent::ID,
@@ -1579,13 +1632,13 @@ impl wit::bossbar::Host for ServerCtx {
         title: Option<wt::Text>,
         progress: Option<f32>,
     ) -> R<()> {
+        let bar = self.bossbar_uuid_cached(&id);
+        let parsed_title = title.as_deref().map(|t| self.json_text_memo(t));
         let api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let bar = bossbar_uuid(api.plugin, &id);
-        if let Some(t) = title {
-            let t = json_text(&t);
+        if let Some(t) = parsed_title {
             api.send_to(
                 uuid,
                 cbui::BossEvent::ID,
@@ -1603,11 +1656,11 @@ impl wit::bossbar::Host for ServerCtx {
     }
 
     fn hide(&mut self, player: wt::PlayerId, id: String) -> R<()> {
+        let bar = self.bossbar_uuid_cached(&id);
         let api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let bar = bossbar_uuid(api.plugin, &id);
         api.send_to(uuid, cbui::BossEvent::ID, &cbui::BossEvent::remove(bar));
         Ok(())
     }

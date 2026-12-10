@@ -26,6 +26,16 @@ impl PluginState {
         let sink = self.ensure_events();
         sink.log(now_secs, kind, payload);
     }
+
+    /// Fast-path `EventLog.log` for a pre-serialized JSON payload string from WIT.
+    pub fn log_event_raw_json(&mut self, kind: &str, raw_payload: &str) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let sink = self.ensure_events();
+        sink.log_raw_json(now_secs, kind, raw_payload);
+    }
 }
 
 /// `logger.info/warn` sink — level-routed tracing with the plugin tag.
@@ -68,9 +78,7 @@ impl wit::log::Host for ServerCtx {
     }
 
     fn log_event(&mut self, kind: String, payload: String) -> R<()> {
-        let payload = serde_json::from_str::<serde_json::Value>(&payload)
-            .unwrap_or_else(|_| serde_json::Value::String(payload));
-        self.state.log_event(&kind, &payload);
+        self.state.log_event_raw_json(&kind, &payload);
         Ok(())
     }
 }

@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 /// Host context owned inside `AnticheatGuestHost` (plain data + deferred action queue).
 pub struct ServerAcGuestCtx {
-    net_telemetry: FxHashMap<String, ac_types::NetTelemetry>,
+    net_telemetry: FxHashMap<uuid::Uuid, ac_types::NetTelemetry>,
     pending_actions: Vec<AcGuestAction>,
     next_decoy_id: u32,
 }
@@ -32,7 +32,8 @@ impl Default for ServerAcGuestCtx {
 
 impl AnticheatHostCtx for ServerAcGuestCtx {
     fn get_net_telemetry(&mut self, player: &str) -> Option<ac_types::NetTelemetry> {
-        self.net_telemetry.get(player).cloned()
+        let uuid = uuid::Uuid::parse_str(player).ok()?;
+        self.net_telemetry.get(&uuid).cloned()
     }
 
     fn set_player_policy(&mut self, player: &str, policy: ac_types::PlayerPolicy) {
@@ -111,8 +112,11 @@ impl AnticheatGuestSink for WasmAnticheatGuest {
     }
 
     fn set_net_telemetry(&mut self, player_uuid: String, tel: AcNetTelemetry) {
+        let Ok(uuid) = uuid::Uuid::parse_str(&player_uuid) else {
+            return;
+        };
         self.0.ctx_mut().net_telemetry.insert(
-            player_uuid,
+            uuid,
             ac_types::NetTelemetry {
                 kernel_rtt_us: tel.kernel_rtt_us,
                 kernel_min_rtt_us: tel.kernel_min_rtt_us,
@@ -126,7 +130,9 @@ impl AnticheatGuestSink for WasmAnticheatGuest {
     }
 
     fn on_player_quit(&mut self, player_uuid: &str) {
-        self.0.ctx_mut().net_telemetry.remove(player_uuid);
+        if let Ok(uuid) = uuid::Uuid::parse_str(player_uuid) {
+            self.0.ctx_mut().net_telemetry.remove(&uuid);
+        }
         if let Err(err) = self.0.on_player_quit(player_uuid) {
             tracing::warn!("anticheat WASM guest disabled on_player_quit: {err:#}");
         }

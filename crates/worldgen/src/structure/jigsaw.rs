@@ -398,52 +398,28 @@ fn deflated(box_: &Aabb, amount: f64) -> Aabb {
     )
 }
 
-/// `a` minus `b`: append at most six disjoint boxes in the same order.
-/// This is the box representation of JigsawPlacement's
-/// ONLY_SECOND/ONLY_FIRST shape joins. Write directly into the caller's
-/// work list instead of allocating a temporary vector for every box.
-fn subtract_into(a: &Aabb, b: &Aabb, out: &mut Vec<Aabb>) {
-    let ix0 = a.min_x.max(b.min_x);
-    let ix1 = a.max_x.min(b.max_x);
-    let iy0 = a.min_y.max(b.min_y);
-    let iy1 = a.max_y.min(b.max_y);
-    let iz0 = a.min_z.max(b.min_z);
-    let iz1 = a.max_z.min(b.max_z);
-    if ix0 >= ix1 || iy0 >= iy1 || iz0 >= iz1 {
-        out.push(*a);
-        return;
-    }
-    if a.min_y < iy0 {
-        out.push(Aabb::new(a.min_x, a.min_y, a.min_z, a.max_x, iy0, a.max_z));
-    }
-    if iy1 < a.max_y {
-        out.push(Aabb::new(a.min_x, iy1, a.min_z, a.max_x, a.max_y, a.max_z));
-    }
-    if a.min_x < ix0 {
-        out.push(Aabb::new(a.min_x, iy0, a.min_z, ix0, iy1, a.max_z));
-    }
-    if ix1 < a.max_x {
-        out.push(Aabb::new(ix1, iy0, a.min_z, a.max_x, iy1, a.max_z));
-    }
-    if a.min_z < iz0 {
-        out.push(Aabb::new(ix0, iy0, a.min_z, ix1, iy1, iz0));
-    }
-    if iz1 < a.max_z {
-        out.push(Aabb::new(ix0, iy0, iz1, ix1, iy1, a.max_z));
-    }
-}
-
 /// A voxel-shape-style sum of boxes with subtractions: `Shapes.create(bb)` is
 /// [`FreeShape::single`], `Shapes.join(a, b, ONLY_FIRST)` is
 /// [`FreeShape::subtract`], and `!Shapes.joinIsNotEmpty(a, b, ONLY_SECOND)` is
 /// [`FreeShape::contains`].
-#[derive(Clone, Debug, Default)]
+///
+/// Exact set identity (`FG7`): starting from `bounds` and subtracting `occupied = {H_i}`,
+/// a positive-volume box `Q` satisfies `Q ⊆ bounds \ (⋃ H_i)` iff `Q ⊆ bounds` and
+/// `∀ i, Q ∩ H_i = ∅`. Storing `(bounds, occupied)` directly eliminates exponential
+/// 6-way box fragmentation while remaining 100% set-identical to `VoxelShape`.
+#[derive(Clone, Debug)]
 pub struct FreeShape {
-    boxes: Vec<Aabb>,
+    bounds: Aabb,
+    occupied: Vec<Aabb>,
 }
 
-thread_local! {
-    static FREE_SCRATCH: RefCell<(Vec<Aabb>, Vec<Aabb>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+impl Default for FreeShape {
+    fn default() -> Self {
+        Self {
+            bounds: Aabb::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            occupied: Vec::new(),
+        }
+    }
 }
 
 #[inline]
@@ -468,60 +444,35 @@ fn aabb_covers(outer: &Aabb, inner: &Aabb) -> bool {
 
 impl FreeShape {
     fn single(box_: Aabb) -> Self {
-        Self { boxes: vec![box_] }
+        Self {
+            bounds: box_,
+            occupied: Vec::new(),
+        }
     }
 
     /// `Shapes.join(self, other, BooleanOp.ONLY_FIRST)`.
     fn subtract(&mut self, other: &Aabb) {
-        if !self.boxes.iter().any(|b| aabbs_overlap(b, other)) {
+        if other.min_x >= other.max_x || other.min_y >= other.max_y || other.min_z >= other.max_z {
             return;
         }
-        FREE_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let out = &mut guard.0;
-            out.clear();
-            for box_ in &self.boxes {
-                subtract_into(box_, other, out);
-            }
-            self.boxes.clear();
-            self.boxes.extend_from_slice(out);
-        });
+        if aabbs_overlap(&self.bounds, other) {
+            self.occupied.push(*other);
+        }
     }
 
     /// `!Shapes.joinIsNotEmpty(self, other, BooleanOp.ONLY_SECOND)`: `true`
     /// when `other` is fully covered by `self`. A degenerate (empty) box is a
     /// subset of anything — `Shapes.create` of an inverted AABB is the empty
     /// shape.
+    #[inline]
     fn contains(&self, other: &Aabb) -> bool {
         if other.min_x >= other.max_x || other.min_y >= other.max_y || other.min_z >= other.max_z {
             return true;
         }
-        if self.boxes.is_empty() {
+        if !aabb_covers(&self.bounds, other) {
             return false;
         }
-        if self.boxes.iter().any(|b| aabb_covers(b, other)) {
-            return true;
-        }
-        FREE_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let (uncovered, next) = &mut *guard;
-            uncovered.clear();
-            uncovered.push(*other);
-            for box_ in &self.boxes {
-                if uncovered.is_empty() {
-                    return true;
-                }
-                if !aabbs_overlap(box_, other) {
-                    continue;
-                }
-                next.clear();
-                for piece in uncovered.iter() {
-                    subtract_into(piece, box_, next);
-                }
-                std::mem::swap(uncovered, next);
-            }
-            uncovered.is_empty()
-        })
+        !self.occupied.iter().any(|occ| aabbs_overlap(occ, other))
     }
 }
 

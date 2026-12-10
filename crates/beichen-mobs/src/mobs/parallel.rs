@@ -21,7 +21,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
+
+#[inline]
+fn invisibility_effect_id() -> u16 {
+    static ID: LazyLock<u16> = LazyLock::new(|| health::effect_id("minecraft:invisibility"));
+    *ID
+}
+
+#[inline]
+fn jump_boost_effect_id() -> u16 {
+    static ID: LazyLock<u16> = LazyLock::new(|| health::effect_id("minecraft:jump_boost"));
+    *ID
+}
+
+#[inline]
+fn dolphins_grace_effect_id() -> u16 {
+    static ID: LazyLock<u16> = LazyLock::new(|| health::effect_id("minecraft:dolphins_grace"));
+    *ID
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mc_ai::brain::{Activity, MemoryModuleType, MemoryValue};
@@ -44,7 +62,7 @@ use beichen_gameplay_world::entity_core::{
 use beichen_player::Player;
 use beichen_player::entity::living::{
     MobData, MobVariant, SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND,
-    SLOT_OFFHAND, SLOT_SADDLE,
+    SLOT_OFFHAND,
 };
 use beichen_player::entity::store::{
     EntData, EntityKind, ItemGrid, NonPlayerEntity, PlayerGrid, RemovalCause,
@@ -458,6 +476,11 @@ pub(crate) struct GolemVillageView {
     pub golem_wanters: HashSet<i32>,
 }
 
+/// Per-slot Stage 0 pre-classification flags so Pass 1 skips duplicate
+/// `is_ticking` / `is_entity_ticking` / `is_serial_residual_mob` checks.
+const SLOT_TICKING: u8 = 1 << 0;
+const SLOT_SERIAL_RESIDUAL_MOB: u8 = 1 << 1;
+
 /// Reusable Stage 0 immutable per-level snapshot container owned by [`MobAiScratch`].
 pub(crate) struct LevelParallelSnapshots {
     pub level_id: LevelId,
@@ -501,6 +524,8 @@ pub(crate) struct LevelParallelSnapshots {
     pub warden_anger: FxHashMap<i32, mc_ai::world::WardenAngerView>,
     pub fox_views: FxHashMap<i32, mc_ai::world::FoxView>,
     pub pre_tick_ran: FxHashSet<i32>,
+    /// Stage 0 per-slot classification flags (`SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB`).
+    pub slot_flags: Vec<u8>,
     pub empty_sections: HashMap<(i32, i32, i32), i32>,
     pub empty_pois: HashMap<(i32, i32, i32), Vec<BlockPos>>,
     pub empty_reputation: HashMap<(i32, i32), i32>,
@@ -552,6 +577,7 @@ impl Default for LevelParallelSnapshots {
             warden_anger: FxHashMap::default(),
             fox_views: FxHashMap::default(),
             pre_tick_ran: FxHashSet::default(),
+            slot_flags: Vec::new(),
             empty_sections: HashMap::new(),
             empty_pois: HashMap::new(),
             empty_reputation: HashMap::new(),
@@ -571,6 +597,7 @@ impl LevelParallelSnapshots {
         self.warden_anger.clear();
         self.fox_views.clear();
         self.pre_tick_ran.clear();
+        self.slot_flags.clear();
     }
 }
 
@@ -609,6 +636,7 @@ struct ParallelMobWorld<'a, 'w> {
     level_id: LevelId,
     cached: &'a CachedWorld4x4<'w>,
     players: &'a FxHashMap<i32, Player>,
+    player_uuid_index: &'a FxHashMap<uuid::Uuid, i32>,
     mobs: &'a [EntityRef],
     vehicles: &'a [EntityRef],
     llama_caravan: &'a FxHashMap<i32, mc_ai::world::LlamaCaravanView>,
@@ -770,9 +798,10 @@ impl MobWorld for ParallelMobWorld<'_, '_> {
     }
 
     fn owner_view(&self, owner: u128) -> Option<mc_ai::world::OwnerView> {
+        let eid = *self.player_uuid_index.get(&uuid::Uuid::from_u128(owner))?;
         self.players
-            .values()
-            .find(|p| p.level == self.level_id && p.identity.uuid.as_u128() == owner)
+            .get(&eid)
+            .filter(|p| p.level == self.level_id)
             .map(|p| mc_ai::world::OwnerView {
                 sleeping: p.sleeping_pos.is_some(),
                 sleep_timer: p.sleep_timer,
@@ -796,9 +825,10 @@ impl MobWorld for ParallelMobWorld<'_, '_> {
     }
 
     fn owner_eid(&self, owner: u128) -> Option<i32> {
+        let eid = *self.player_uuid_index.get(&uuid::Uuid::from_u128(owner))?;
         self.players
-            .values()
-            .find(|p| p.level == self.level_id && p.identity.uuid.as_u128() == owner)
+            .get(&eid)
+            .filter(|p| p.level == self.level_id)
             .map(|p| p.eid)
     }
 
@@ -806,10 +836,13 @@ impl MobWorld for ParallelMobWorld<'_, '_> {
         if !target.is_player {
             return true;
         }
+        let Some(&owner_eid) = self.player_uuid_index.get(&uuid::Uuid::from_u128(owner)) else {
+            return true;
+        };
         let Some(owner) = self
             .players
-            .values()
-            .find(|p| p.level == self.level_id && p.identity.uuid.as_u128() == owner)
+            .get(&owner_eid)
+            .filter(|p| p.level == self.level_id)
         else {
             return true;
         };
@@ -1369,19 +1402,10 @@ fn mob_has_enchanted_equipment(mob: &MobData) -> bool {
 fn is_custom_travel_variant(variant: &MobVariant) -> bool {
     matches!(
         variant,
-        MobVariant::Slime { .. }
-            | MobVariant::MagmaCube { .. }
-            | MobVariant::SulfurCube { .. }
-            | MobVariant::Phantom { .. }
-            | MobVariant::Ghast { .. }
-            | MobVariant::HappyGhast { .. }
-            | MobVariant::Vex { .. }
+        MobVariant::HappyGhast { .. }
             | MobVariant::Shulker { .. }
-            | MobVariant::Squid { .. }
-            | MobVariant::GlowSquid { .. }
             | MobVariant::Guardian { .. }
             | MobVariant::ElderGuardian { .. }
-            | MobVariant::Wither { .. }
     )
 }
 
@@ -1471,7 +1495,7 @@ fn is_serial_residual_mob(
         || mob.living.fall_flying
         || mob.leash.is_some()
         || e.portal_process.is_some()
-        || snapshots.trading_players.contains_key(&e.eid)
+        || (!snapshots.trading_players.is_empty() && snapshots.trading_players.contains_key(&e.eid))
         || mob_has_enchanted_equipment(mob)
     {
         return true;
@@ -1618,12 +1642,14 @@ pub fn tick_level_entities_parallel(
     let mut fox_eids: Vec<i32> = Vec::new();
     let mut any_doors_to_close = false;
 
-    if snapshots.feature_mobs {
+    {
         let now = tick_count as i64;
         let night = snapshots.sky_darken >= 4;
         let lvl = &server.worlds().levels[li];
+        let entries = lvl.entities.entries();
+        snapshots.slot_flags.resize(entries.len(), 0);
         let item_grid = lvl.entities.item_grid();
-        for e in lvl.entities.entries() {
+        for (slot_idx, e) in entries.iter().enumerate() {
             if e.removed {
                 continue;
             }
@@ -1631,10 +1657,15 @@ pub fn tick_level_entities_parallel(
             if !lvl.world.is_ticking(ecp) || !lvl.world.is_entity_ticking(ecp) {
                 continue;
             }
+            snapshots.slot_flags[slot_idx] = SLOT_TICKING;
+            if !snapshots.feature_mobs {
+                continue;
+            }
             let EntData::Mob(mob) = &e.data else {
                 continue;
             };
             if is_serial_residual_mob(e, mob, &snapshots, item_grid) {
+                snapshots.slot_flags[slot_idx] = SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB;
                 continue;
             }
             // Check if EAR 1-in-20 wake-up budget probe will fire this tick.
@@ -1821,6 +1852,7 @@ pub fn tick_level_entities_parallel(
         let ally = &mob_ai.ally;
         let query = &mob_ai.query;
         let players = &players_dom.players;
+        let player_uuid_index = &players_dom.player_uuid_index;
         let scoreboard = &players_dom.scoreboard;
 
         let Level {
@@ -1831,6 +1863,7 @@ pub fn tick_level_entities_parallel(
             dimension,
             ..
         } = &mut worlds.levels[li];
+        let orb_count = entities.orb_eids().len();
         let (entries, player_grid, item_grid) = entities.entries_and_grid_mut();
 
         // Build disjoint `&mut [NonPlayerEntity]` slices via safe `split_at_mut`
@@ -1849,9 +1882,11 @@ pub fn tick_level_entities_parallel(
         let shared = ParallelSharedCtx {
             world: &*world,
             players,
+            player_uuid_index,
             scoreboard,
             player_grid,
             item_grid,
+            orb_count,
             mob_snapshot,
             vehicles,
             llama_caravan,
@@ -1965,9 +2000,11 @@ pub fn tick_level_entities_parallel(
 struct ParallelSharedCtx<'a> {
     world: &'a World,
     players: &'a FxHashMap<i32, Player>,
+    player_uuid_index: &'a FxHashMap<uuid::Uuid, i32>,
     scoreboard: &'a beichen_state::scoreboard::Scoreboard,
     player_grid: &'a PlayerGrid,
     item_grid: &'a ItemGrid,
+    orb_count: usize,
     mob_snapshot: &'a [EntityRef],
     vehicles: &'a [EntityRef],
     llama_caravan: &'a FxHashMap<i32, mc_ai::world::LlamaCaravanView>,
@@ -1997,9 +2034,19 @@ fn process_entity_parallel(
     if e.removed {
         return;
     }
-    let ecp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
-    if !shared.world.is_ticking(ecp) || !shared.world.is_entity_ticking(ecp) {
-        return;
+    let pre_flags = shared.snapshots.slot_flags.get(slot).copied();
+    match pre_flags {
+        Some(fl) => {
+            if fl & SLOT_TICKING == 0 {
+                return;
+            }
+        }
+        None => {
+            let ecp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+            if !shared.world.is_ticking(ecp) || !shared.world.is_entity_ticking(ecp) {
+                return;
+            }
+        }
     }
     out.stats.total += 1;
 
@@ -2017,14 +2064,21 @@ fn process_entity_parallel(
                 out.stats.parallel_fused += 1;
                 return;
             }
-            if is_serial_residual_mob(e, mob, shared.snapshots, shared.item_grid) {
+            let pre_ran = !shared.snapshots.pre_tick_ran.is_empty()
+                && shared.snapshots.pre_tick_ran.contains(&e.eid);
+            let is_residual = match pre_flags {
+                Some(fl) if fl & SLOT_SERIAL_RESIDUAL_MOB != 0 => true,
+                Some(_) if !pre_ran => false,
+                _ => is_serial_residual_mob(e, mob, shared.snapshots, shared.item_grid),
+            };
+            if is_residual {
                 std::hint::cold_path();
                 out.serial_residual.push((slot, e.eid));
                 out.stats.serial_residual += 1;
                 return;
             }
             // If Stage 0 already ran an EAR-inactive `mob_inactive_step`, skip.
-            if shared.snapshots.pre_tick_ran.contains(&e.eid) {
+            if pre_ran {
                 let now = shared.snapshots.tick_count as i64;
                 if shared.snapshots.ear_enabled
                     && mob.ear_checked_tick == now
@@ -2097,7 +2151,7 @@ fn tick_mob_parallel(
     let snap = shared.snapshots;
     let level_id = snap.level_id;
     let eid = e.eid;
-    let pre_ran = snap.pre_tick_ran.contains(&eid);
+    let pre_ran = !snap.pre_tick_ran.is_empty() && snap.pre_tick_ran.contains(&eid);
 
     if !pre_ran {
         if e.invulnerable_time > 0 {
@@ -2149,8 +2203,8 @@ fn tick_mob_parallel(
     }
 
     // 6. `living_base_tick` (parallel over `CachedWorld4x4` + `EffectBatch`)
-    // 6a. `fluid_push::apply_mob`
-    {
+    // 6a. `fluid_push::apply_mob` — also remembers `in_water` for later reuse.
+    let pre_in_water = {
         let (dims, pushed) = match &e.data {
             EntData::Mob(m) => (m.dims(), mob_pushed_by_fluid_variant(&m.variant)),
             _ => return,
@@ -2166,13 +2220,16 @@ fn tick_mob_parallel(
             feet + h as f64,
             e.pos.z + hw,
         );
-        if mc_physics::is_in_water(aabb, cached) {
+        let in_water = mc_physics::is_in_water(aabb, cached);
+        if in_water {
             e.fall_distance = 0.0;
         }
         if pushed {
             e.vel = mc_physics::fluid::entity_current_push(e.vel, aabb, cached, snap.fast_lava);
         }
-    }
+        in_water
+    };
+    let _ = pre_in_water;
 
     // 6b. `computeSpeed()` (`last_known_speed` / `last_known_position`)
     {
@@ -2215,20 +2272,8 @@ fn tick_mob_parallel(
 
     // 6d. Equipment diff check (8 stack compares; 99.99% unchanged -> 0 work)
     {
-        const EQ_IDX: [usize; 8] = [
-            SLOT_MAINHAND,
-            SLOT_OFFHAND,
-            SLOT_FEET,
-            SLOT_LEGS,
-            SLOT_CHEST,
-            SLOT_HEAD,
-            SLOT_BODY,
-            SLOT_SADDLE,
-        ];
         let changed = match &e.data {
-            EntData::Mob(mob) => {
-                (0..EQ_IDX.len()).any(|i| mob.living.equipment[EQ_IDX[i]] != mob.living.last_equipment[i])
-            }
+            EntData::Mob(mob) => !mob.living.equipment.eq_pair(&mob.living.last_equipment),
             _ => false,
         };
         if changed {
@@ -2263,23 +2308,13 @@ fn tick_mob_parallel(
         return;
     }
 
-    // 6g. `stepOn` block callback check under feet (only 8 special block types)
+    // 6g. `stepOn` block callback check under feet (O(1) precomputed `step_on_kind`)
     let mut pre_ai_damage_fired = base_outcome.damage_emitted;
     if e.on_ground {
         let on_pos = beichen_world::blocks::step_on::on_pos_legacy(e.pos);
         let state = cached.block_state(on_pos);
-        let bname = state.block().name();
-        if matches!(
-            bname,
-            "minecraft:magma_block"
-                | "minecraft:redstone_ore"
-                | "minecraft:deepslate_redstone_ore"
-                | "minecraft:slime_block"
-                | "minecraft:turtle_egg"
-                | "minecraft:sculk_sensor"
-                | "minecraft:calibrated_sculk_sensor"
-                | "minecraft:sculk_shrieker"
-        ) {
+        let step_kind = state.physics().step_on_kind;
+        if step_kind != 0 {
             out.effects.push_post_hook(PostEntityHook::MobBlockStepOn {
                 level: level_id,
                 eid,
@@ -2288,7 +2323,7 @@ fn tick_mob_parallel(
                 pos: e.pos,
                 delta: e.vel,
             });
-            if bname == "minecraft:magma_block" {
+            if step_kind == 1 {
                 pre_ai_damage_fired = true;
             }
         }
@@ -4085,15 +4120,13 @@ fn sync_mob_body_cached(
     let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
     state.on_climbable = match spider::on_climbable(mob) {
         Some(climbing) => climbing,
-        None => feet_state.is_in_tag("minecraft:climbable"),
+        None => feet_state.is_climbable(),
     };
     state.light_level_magic =
         cached_light_magic_value(cached, eye_block_pos(state.pos, state.eye_y()), snap.sky_darken)
             as f32;
-    state.has_invisibility = mob
-        .living
-        .effects
-        .contains_key(&health::effect_id("minecraft:invisibility"));
+    state.has_invisibility = !mob.living.effects.is_empty()
+        && mob.living.effects.contains_key(&invisibility_effect_id());
     state.wander_target = match &mob.variant {
         MobVariant::WanderingTrader { wander_target, .. } => *wander_target,
         _ => None,
@@ -4192,41 +4225,67 @@ fn run_mob_ai_step_parallel(
     )
     .effective();
 
-    let raid_snap = snap.raid_snapshots.get(&eid).copied().unwrap_or_default();
-    let villager_home_section = snap.villager_home_sections.get(&eid).copied();
+    let raid_snap = if snap.raid_snapshots.is_empty() {
+        Default::default()
+    } else {
+        snap.raid_snapshots.get(&eid).copied().unwrap_or_default()
+    };
+    let villager_home_section = if snap.villager_home_sections.is_empty() {
+        None
+    } else {
+        snap.villager_home_sections.get(&eid).copied()
+    };
     let home_pois: &[BlockPos] = villager_home_section
         .or(raid_snap.home_section)
         .and_then(|key| shared.home_pois.get(&key))
         .map(|(list, _)| list.as_slice())
         .unwrap_or(&[]);
     let (village_sections, occupied_pois, villager_reputation, golem_wanters) =
-        match snap.golem_views.get(&eid) {
-            Some(gv) => (
-                &gv.sections,
-                &gv.occupied_pois,
-                &gv.villager_reputation,
-                &gv.golem_wanters,
-            ),
-            None => (
+        if snap.golem_views.is_empty() {
+            (
                 &snap.empty_sections,
                 &snap.empty_pois,
                 &snap.empty_reputation,
                 &snap.empty_wanters,
-            ),
+            )
+        } else {
+            match snap.golem_views.get(&eid) {
+                Some(gv) => (
+                    &gv.sections,
+                    &gv.occupied_pois,
+                    &gv.villager_reputation,
+                    &gv.golem_wanters,
+                ),
+                None => (
+                    &snap.empty_sections,
+                    &snap.empty_pois,
+                    &snap.empty_reputation,
+                    &snap.empty_wanters,
+                ),
+            }
         };
 
     let mut ai_rng = MobRng(&mut e.random);
     let EntData::Mob(mob) = &mut e.data else {
         return (0, 0, false, false);
     };
-    mob.ai.state.warden_anger = snap.warden_anger.get(&eid).copied();
-    mob.ai.state.fox = snap.fox_views.get(&eid).copied();
+    mob.ai.state.warden_anger = if snap.warden_anger.is_empty() {
+        None
+    } else {
+        snap.warden_anger.get(&eid).copied()
+    };
+    mob.ai.state.fox = if snap.fox_views.is_empty() {
+        None
+    } else {
+        snap.fox_views.get(&eid).copied()
+    };
 
     let (w, h) = mob.dims();
     let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
 
+    // Swap `Box<PathMob>` pointers (8 B) instead of dereferencing and copying ~1.5 KiB by value!
+    std::mem::swap(&mut ws.path_mob, &mut mob.ai.state);
     let state = &mut *ws.path_mob;
-    std::mem::swap(state, &mut mob.ai.state);
     sync_mob_body_cached(
         state,
         cached,
@@ -4286,6 +4345,7 @@ fn run_mob_ai_step_parallel(
         level_id: snap.level_id,
         cached,
         players: shared.players,
+        player_uuid_index: shared.player_uuid_index,
         mobs: shared.mob_snapshot,
         vehicles: shared.vehicles,
         llama_caravan: shared.llama_caravan,
@@ -4408,7 +4468,7 @@ fn run_mob_ai_step_parallel(
     }
 
     let no_gravity_now = state.no_gravity;
-    std::mem::swap(state, &mut mob.ai.state);
+    std::mem::swap(&mut ws.path_mob, &mut mob.ai.state);
     e.no_gravity = no_gravity_now;
 
     let is_vindicator = matches!(mob.variant, MobVariant::Vindicator { .. });
@@ -4518,8 +4578,9 @@ fn run_inactive_selector_parallel(
     let (w, h) = mob.dims();
     let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
 
+    // Swap `Box<PathMob>` pointers (8 B) instead of copying ~1.5 KiB by value!
+    std::mem::swap(&mut ws.path_mob, &mut mob.ai.state);
     let state = &mut *ws.path_mob;
-    std::mem::swap(state, &mut mob.ai.state);
     sync_mob_body_cached(state, cached, &live, mob, feet, w, h, snap, 0.0, raid_snap);
     bee::fill_species(state, mob, snap.game_time);
     pets::fill_tamable(state, mob, live.is_passenger);
@@ -4555,6 +4616,7 @@ fn run_inactive_selector_parallel(
         level_id: snap.level_id,
         cached,
         players: shared.players,
+        player_uuid_index: shared.player_uuid_index,
         mobs: shared.mob_snapshot,
         vehicles: shared.vehicles,
         llama_caravan: shared.llama_caravan,
@@ -4595,6 +4657,7 @@ fn run_inactive_selector_parallel(
             controls: &mut mob.ai.controls,
             actions: &mut ws.tmp_actions,
             random: &mut ai_rng,
+            sensing: None,
         };
         if run_goals {
             mob.ai.goals.tick(&mut ctx);
@@ -4615,7 +4678,7 @@ fn run_inactive_selector_parallel(
         state.delta_movement = Vec3::ZERO;
     }
     mob.no_action_time = state.no_action_time;
-    std::mem::swap(state, &mut mob.ai.state);
+    std::mem::swap(&mut ws.path_mob, &mut mob.ai.state);
 
     let action_start = out.actions.len() as u32;
     let action_len = ws.tmp_actions.len() as u32;
@@ -4639,6 +4702,223 @@ fn travel_and_post_parallel(
     let old_pos = e.pos;
     let old_chunk = ChunkPos::new(old_pos.x.floor() as i32 >> 4, old_pos.z.floor() as i32 >> 4);
 
+    // Parallel custom-travel fast paths (`EE4`): Squid/GlowSquid, Phantom, Ghast/Wither, Vex,
+    // and Slime/MagmaCube/SulfurCube move control before standard cube travel.
+    enum ParallelCustomTravel {
+        None,
+        Cube,
+        Squid,
+        Phantom,
+        FlyingGhast,
+        Vex,
+    }
+    let custom = match &e.data {
+        EntData::Mob(mob) => match mob.variant {
+            MobVariant::Slime { .. }
+            | MobVariant::MagmaCube { .. }
+            | MobVariant::SulfurCube { .. } => ParallelCustomTravel::Cube,
+            MobVariant::Squid { .. } | MobVariant::GlowSquid { .. } => ParallelCustomTravel::Squid,
+            MobVariant::Phantom { .. } => ParallelCustomTravel::Phantom,
+            MobVariant::Ghast { .. } | MobVariant::Wither { .. } => {
+                ParallelCustomTravel::FlyingGhast
+            }
+            MobVariant::Vex { .. } => ParallelCustomTravel::Vex,
+            _ => ParallelCustomTravel::None,
+        },
+        _ => return,
+    };
+    match custom {
+        ParallelCustomTravel::None => {}
+        ParallelCustomTravel::Cube => {
+            if let Some((name, pos, volume, pitch, source)) = cubemob::move_control_step_entity(e) {
+                out.effects
+                    .push_sound(level_id, pos, name, source, volume, pitch, None);
+            }
+        }
+        ParallelCustomTravel::Squid => {
+            let (half, step_height) = match &e.data {
+                EntData::Mob(mob) => {
+                    let (w, h) = mob.dims();
+                    (
+                        Vec3::new(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0),
+                        mob.attr_idx.step_height(&mob.living.attributes) as f32,
+                    )
+                }
+                _ => return,
+            };
+            let mut kin = Kinematics {
+                pos: e.pos,
+                vel: e.vel,
+                step_height,
+                on_ground: e.on_ground,
+                half,
+                in_ground: false,
+                tick_count: e.tick_count(),
+                gravity_override: None,
+                acceleration_power: 0.0,
+                water_inertia_override: None,
+                no_physics: false,
+                kind: StepKind::Living,
+            };
+            let r = mc_physics::step_self_move(&mut kin, cached);
+            e.pos = kin.pos;
+            e.vel = kin.vel;
+            e.on_ground = r.on_ground;
+            if let EntData::Mob(mob) = &mut e.data {
+                mob.horizontal_collision = r.flags.horizontal;
+            }
+            out.effects
+                .push_post_hook(PostEntityHook::MobPostTravel { eid });
+            if e.pos != old_pos {
+                out.moved_slots.push((slot, eid));
+            }
+            let new_chunk =
+                ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+            if new_chunk != old_chunk {
+                out.effects
+                    .push_tracker_dirty(level_id, eid, true, false, false);
+            }
+            return;
+        }
+        ParallelCustomTravel::Phantom => {
+            let (pos, on_ground, tick_count) = (e.pos, e.on_ground, e.tick_count());
+            let (mut kin, drag) = match &mut e.data {
+                EntData::Mob(mob) => {
+                    let mob_pos = mob.ai.state.pos;
+                    let collision = mob.ai.state.horizontal_collision;
+                    phantom::move_control_step(&mut mob.ai.state, mob_pos, collision);
+                    e.y_rot = mob.ai.state.y_rot;
+                    e.x_rot = mob.ai.state.x_rot;
+                    if mob.ai.state.delta_movement != Vec3::ZERO {
+                        e.vel = mob.ai.state.delta_movement;
+                        mob.ai.state.delta_movement = Vec3::ZERO;
+                    }
+                    let (w, h) = mob.dims();
+                    let kin = Kinematics {
+                        pos,
+                        vel: e.vel,
+                        step_height: mob.attr_idx.step_height(&mob.living.attributes) as f32,
+                        on_ground,
+                        half: Vec3::new(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0),
+                        in_ground: false,
+                        tick_count,
+                        gravity_override: Some(0.0),
+                        acceleration_power: 0.0,
+                        water_inertia_override: None,
+                        no_physics: false,
+                        kind: StepKind::Living,
+                    };
+                    let drag = if mob.ai.state.in_water {
+                        0.800000011920929
+                    } else if mob.ai.state.in_lava {
+                        0.5
+                    } else {
+                        0.9100000262260437
+                    };
+                    (kin, drag)
+                }
+                _ => return,
+            };
+            let r = mc_physics::step_flying(&mut kin, cached, drag);
+            e.pos = kin.pos;
+            e.vel = kin.vel;
+            e.on_ground = r.on_ground;
+            if e.pos != old_pos {
+                out.moved_slots.push((slot, eid));
+            }
+            let new_chunk =
+                ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+            if new_chunk != old_chunk {
+                out.effects
+                    .push_tracker_dirty(level_id, eid, true, false, false);
+            }
+            return;
+        }
+        ParallelCustomTravel::FlyingGhast => {
+            let (pos, on_ground, tick_count, y_rot) = (e.pos, e.on_ground, e.tick_count(), e.y_rot);
+            let (vel, drag, half, step_height) = match &e.data {
+                EntData::Mob(mob) => {
+                    let (xxa, yya, zza) = (mob.ai.state.xxa, mob.ai.state.yya, mob.ai.state.zza);
+                    let input = Vec3::new(xxa as f64, yya as f64, zza as f64);
+                    let mut vel = e.vel;
+                    let len_sqr = input.x * input.x + input.y * input.y + input.z * input.z;
+                    if len_sqr >= 1.0e-7 {
+                        let scaled = if len_sqr > 1.0 {
+                            let len = len_sqr.sqrt();
+                            Vec3::new(input.x / len, input.y / len, input.z / len)
+                        } else {
+                            input
+                        };
+                        let (sx, sy, sz) = (scaled.x * 0.02, scaled.y * 0.02, scaled.z * 0.02);
+                        let sin = f64::from(mc_rules::mth::sin(f64::from(y_rot * 0.017_453_292_f32)));
+                        let cos = f64::from(mc_rules::mth::cos(f64::from(y_rot * 0.017_453_292_f32)));
+                        vel.x += sx * cos - sz * sin;
+                        vel.y += sy;
+                        vel.z += sz * cos + sx * sin;
+                    }
+                    let drag = if mob.ai.state.in_water {
+                        0.800000011920929
+                    } else if mob.ai.state.in_lava {
+                        0.5
+                    } else {
+                        0.9100000262260437
+                    };
+                    let (w, h) = mob.dims();
+                    (
+                        vel,
+                        drag,
+                        Vec3::new(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0),
+                        mob.attr_idx.step_height(&mob.living.attributes) as f32,
+                    )
+                }
+                _ => return,
+            };
+            let mut kin = Kinematics {
+                pos,
+                vel,
+                step_height,
+                on_ground,
+                half,
+                in_ground: false,
+                tick_count,
+                gravity_override: Some(0.0),
+                acceleration_power: 0.0,
+                water_inertia_override: None,
+                no_physics: false,
+                kind: StepKind::Living,
+            };
+            let r = mc_physics::step_flying(&mut kin, cached, drag);
+            e.pos = kin.pos;
+            e.vel = kin.vel;
+            e.on_ground = r.on_ground;
+            if e.pos != old_pos {
+                out.moved_slots.push((slot, eid));
+            }
+            let new_chunk =
+                ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+            if new_chunk != old_chunk {
+                out.effects
+                    .push_tracker_dirty(level_id, eid, true, false, false);
+            }
+            return;
+        }
+        ParallelCustomTravel::Vex => {
+            illager::travel_vex_entity(e);
+            out.effects
+                .push_post_hook(PostEntityHook::MobPostTravel { eid });
+            if e.pos != old_pos {
+                out.moved_slots.push((slot, eid));
+            }
+            let new_chunk =
+                ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+            if new_chunk != old_chunk {
+                out.effects
+                    .push_tracker_dirty(level_id, eid, true, false, false);
+            }
+            return;
+        }
+    }
+
     let (gravity, step_height, half, omnidirectional) = match &mut e.data {
         EntData::Mob(mob) => {
             let (w, h) = mob.dims();
@@ -4646,13 +4926,13 @@ fn travel_and_post_parallel(
                 if mob.ai.state.no_gravity {
                     0.0
                 } else {
-                    mob.living.attributes.value("gravity")
+                    mob.attr_idx.gravity(&mob.living.attributes)
                 },
-                mob.living.attributes.value("step_height") as f32,
+                mob.attr_idx.step_height(&mob.living.attributes) as f32,
                 Vec3::new(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0),
                 matches!(
-                    mob.type_name(),
-                    "minecraft:bee" | "minecraft:parrot" | "minecraft:sulfur_cube"
+                    mob.variant,
+                    MobVariant::Bee { .. } | MobVariant::Parrot { .. } | MobVariant::SulfurCube { .. }
                 ),
             )
         }
@@ -4685,11 +4965,9 @@ fn travel_and_post_parallel(
         let in_water_and_has_fluid_height = in_water && fluid_height > 0.0;
         let (jump_power, cube_kind, cube_size) = {
             let EntData::Mob(mob) = &e.data else { return };
-            let mut p = mob.living.attributes.value_now("jump_strength") as f32;
-            if let Some(inst) = mob
-                .living
-                .effects
-                .get(&health::effect_id("minecraft:jump_boost"))
+            let mut p = mob.attr_idx.jump_strength(&mob.living.attributes) as f32;
+            if !mob.living.effects.is_empty()
+                && let Some(inst) = mob.living.effects.get(&jump_boost_effect_id())
             {
                 p += 0.1 * (inst.amplifier as f32 + 1.0);
             }
@@ -4760,19 +5038,22 @@ fn travel_and_post_parallel(
     let lava_travel = fluid_travel && !in_water;
     let is_falling_w = e.vel.y <= 0.0;
     let old_y = e.pos.y;
-    let (ww, slow_w) = match &e.data {
-        EntData::Mob(m) => (
-            m.living.attributes.value_now("water_movement_efficiency") as f32,
-            if m.living
-                .effects
-                .contains_key(&health::effect_id("minecraft:dolphins_grace"))
-            {
-                0.96f32
-            } else {
-                0.8f32
-            },
-        ),
-        _ => (0.0f32, 0.8f32),
+    let (ww, slow_w) = if water_travel {
+        match &e.data {
+            EntData::Mob(m) => (
+                m.attr_idx.water_movement_efficiency(&m.living.attributes) as f32,
+                if !m.living.effects.is_empty()
+                    && m.living.effects.contains_key(&dolphins_grace_effect_id())
+                {
+                    0.96f32
+                } else {
+                    0.8f32
+                },
+            ),
+            _ => (0.0f32, 0.8f32),
+        }
+    } else {
+        (0.0f32, 0.8f32)
     };
     let speed_in = if fluid_travel {
         0.0
@@ -4798,16 +5079,7 @@ fn travel_and_post_parallel(
     }
 
     let on_climbable = match &e.data {
-        EntData::Mob(m) => match spider::on_climbable(m) {
-            Some(climbing) => climbing,
-            None => cached
-                .block_state(BlockPos::new(
-                    feet.x.floor() as i32,
-                    feet.y.floor() as i32,
-                    feet.z.floor() as i32,
-                ))
-                .is_in_tag("minecraft:climbable"),
-        },
+        EntData::Mob(m) => m.ai.state.on_climbable,
         _ => false,
     };
     if on_climbable && !fluid_travel {
@@ -4833,8 +5105,8 @@ fn travel_and_post_parallel(
     };
     let (friction_modifier, air_drag_modifier) = match &e.data {
         EntData::Mob(m) => (
-            m.living.attributes.value_now("minecraft:friction_modifier") as f32,
-            m.living.attributes.value_now("minecraft:air_drag_modifier") as f32,
+            m.attr_idx.friction_modifier(&m.living.attributes) as f32,
+            m.attr_idx.air_drag_modifier(&m.living.attributes) as f32,
         ),
         _ => (1.0, 1.0),
     };
@@ -5283,11 +5555,13 @@ fn tick_item_parallel(
         age,
         alive: true,
     };
+    let merge_scan_r = shared.knobs.spigot.item_merge_radius.max(0.5) + 0.5;
     if mc_rules::item_entity::is_mergable(&merge_stack, lifespan)
         && mc_rules::item_entity::merge_due(e.tick_count(), moved_cell)
-        && shared.item_grid.has_any_in_cell_range(
-            (e.pos.x - 1.5, e.pos.z - 1.5),
-            (e.pos.x + 1.5, e.pos.z + 1.5),
+        && shared.item_grid.has_other_in_cell_range(
+            (e.pos.x - merge_scan_r, e.pos.z - merge_scan_r),
+            (e.pos.x + merge_scan_r, e.pos.z + merge_scan_r),
+            eid,
         )
     {
         out.effects.push_post_hook(PostEntityHook::ItemMergeCheck {
@@ -5358,8 +5632,8 @@ fn tick_orb_parallel(
     let aabb = entity_aabb_of(e.kind, e.pos);
     e.vel = mc_physics::fluid::entity_current_push(e.vel, aabb, cached, snap.fast_lava);
 
-    // 20-tick orb merge scan queued via EffectBatch when due
-    if (e.tick_count() + 1) % 20 == 1 {
+    // 20-tick orb merge scan queued via EffectBatch when due (skip when <= 1 orb in level)
+    if shared.orb_count > 1 && (e.tick_count() + 1) % 20 == 1 {
         out.effects
             .push_post_hook(PostEntityHook::OrbMergeScan {
                 level: level_id,
@@ -5367,7 +5641,7 @@ fn tick_orb_parallel(
             });
     }
 
-    // `follow_nearby_orb_player` against immutable `shared.players`
+    // `follow_nearby_orb_player` against immutable `shared.players` (O(1) spatial skip)
     let orb_attraction = {
         let feet = e.feet_pos();
         let cur_follow = match e.data {
@@ -5383,6 +5657,12 @@ fn tick_orb_parallel(
         });
         let (following, target) = if let Some(p) = current {
             (cur_follow, Some((p.pos, orb_follow_eye_height(p))))
+        } else if shared
+            .player_grid
+            .nearest_dist_sqr(feet.x, feet.y, feet.z)
+            .is_none_or(|d2| d2 >= 64.0)
+        {
+            (None, None)
         } else {
             let mut best_dist = 64.0;
             let mut best: Option<(i32, bool)> = None;

@@ -28,7 +28,7 @@ use flate2::write::ZlibEncoder;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_nbt::{Compound, Tag};
 use mc_world::chunk::{Chunk, HeightRange};
-use mc_world::heightmap::{Heightmap, HEIGHTMAP_KINDS};
+use mc_world::heightmap::{Heightmap, Heightmaps, HEIGHTMAP_KINDS};
 use mc_world::light::{
     LAYER_BYTES, LevelLightEngine, LightData, LightWorld, SectionLight, SkyLightSources,
 };
@@ -56,7 +56,7 @@ pub struct ChunkSnapshot {
     pub rel_cx: i32,
     pub rel_cz: i32,
     pub sections: Vec<Option<Arc<Section>>>,
-    pub heightmaps: [Heightmap; 4],
+    pub heightmaps: Heightmaps,
     pub light: Box<[SectionLight]>,
     pub sky_sources: SkyLightSources,
     /// Block entities stored with chunk-local `(0..16, y, 0..16)` coordinates;
@@ -1053,6 +1053,7 @@ fn encode_light_layer(layer: &LightData, out: &mut Vec<u8>) {
             out.push(3);
             out.extend_from_slice(&d[..]);
         }
+        LightData::DataZero => out.push(4),
     }
 }
 
@@ -1077,11 +1078,11 @@ fn decode_light_layer(inp: &mut &[u8]) -> Result<LightData, String> {
             if inp.len() < LAYER_BYTES {
                 return Err("truncated light nibble array".into());
             }
-            let mut arr = Box::new([0u8; LAYER_BYTES]);
-            arr.copy_from_slice(&inp[..LAYER_BYTES]);
+            let layer = LightData::from_nibble_slice(&inp[..LAYER_BYTES]);
             *inp = &inp[LAYER_BYTES..];
-            Ok(LightData::from_bytes(arr))
+            Ok(layer)
         }
+        4 => Ok(LightData::DataZero),
         other => Err(format!("unknown light layer tag {other}")),
     }
 }
@@ -1161,7 +1162,7 @@ fn encode_region_snapshot(snap: &RegionSnapshot, out: &mut Vec<u8>) -> Result<()
             encode_light_layer(&sl.sky, out);
             encode_light_layer(&sl.block, out);
         }
-        for &y in cs.sky_sources.raw_slice() {
+        for &y in &cs.sky_sources.to_raw_array() {
             out.extend_from_slice(&y.to_le_bytes());
         }
         out.extend_from_slice(&(cs.block_entities.len() as u32).to_le_bytes());
@@ -1260,9 +1261,9 @@ fn decode_region_snapshot(inp: &mut &[u8]) -> Result<RegionSnapshot, String> {
             }
             heightmaps_vec.push(Heightmap::from_raw_u64(range, &hm_scratch)?);
         }
-        let heightmaps: [Heightmap; 4] = heightmaps_vec
-            .try_into()
-            .map_err(|_| "expected 4 heightmaps".to_string())?;
+        let heightmaps: Heightmaps = <[Heightmap; 4]>::try_from(heightmaps_vec)
+            .map_err(|_| "expected 4 heightmaps".to_string())?
+            .into();
 
         let light_len = read_u16(inp)? as usize;
         let mut light_vec = Vec::with_capacity(light_len);
@@ -1412,7 +1413,7 @@ pub(crate) fn restore_region_snapshot_to_world(
             lc.chunk.heightmaps = cs.heightmaps.clone();
             lc.chunk.light = cs.light.clone();
             lc.chunk.sky_sources = cs.sky_sources.clone();
-            lc.chunk.block_entities = dst_bes;
+            lc.chunk.block_entities = dst_bes.into();
             lc.chunk.block_ticks.clear();
             lc.chunk.fluid_ticks.clear();
             lc.chunk.light_correct = true;
@@ -1430,7 +1431,7 @@ pub(crate) fn restore_region_snapshot_to_world(
             chunk.heightmaps = cs.heightmaps.clone();
             chunk.light = cs.light.clone();
             chunk.sky_sources = cs.sky_sources.clone();
-            chunk.block_entities = dst_bes;
+            chunk.block_entities = dst_bes.into();
             chunk.light_correct = true;
             chunk.status = "minecraft:full".into();
             chunk.set_dirty(mark_dirty);

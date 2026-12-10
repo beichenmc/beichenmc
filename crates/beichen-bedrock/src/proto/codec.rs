@@ -10,7 +10,8 @@ use crate::proto::batch::RawBedrockPacket;
 use crate::proto::io::{BedrockBlockPos, IoResult, Vec3f};
 use crate::proto::packets::{
     decode_animate, decode_animate_v2225, decode_block_entity_data, decode_block_entity_data_v2225,
-    decode_emote, decode_interact, decode_inventory_transaction, decode_inventory_transaction_v2225,
+    decode_chat_v2259, decode_emote, decode_interact, decode_inventory_transaction,
+    decode_inventory_transaction_v2225,
     decode_lectern_update, decode_login, decode_mob_equipment_hotbar,
     decode_mob_equipment_hotbar_v2225, decode_player_action, decode_player_action_v2225,
     decode_player_auth_input, decode_player_auth_input_v2225,
@@ -741,6 +742,11 @@ impl BedrockCodec {
         }
     }
 
+    /// Decode Bedrock `1.26.70+` (`2259+`) Managed `Chat` (`0x169`) packet into `(author_name, scan_text)`.
+    pub fn decode_chat(&self, body: &[u8]) -> IoResult<(String, String)> {
+        decode_chat_v2259(body)
+    }
+
     pub fn decode_mob_equipment_hotbar(&self, body: &[u8]) -> IoResult<u8> {
         if self.spec().cereal_v2225_item_registry {
             decode_mob_equipment_hotbar_v2225(body)
@@ -1013,5 +1019,21 @@ mod tests {
         let tr_2259 = c2259.encode_transfer("127.0.0.1", 19132);
         assert_eq!(tr_2259.body.len(), tr_2225.body.len() + 1);
         assert_eq!(*tr_2259.body.last().unwrap(), 0);
+
+        // Managed Chat (`0x169`): roundtrips author + scan_text cleanly and rejects truncated input
+        let chat_pkt = crate::proto::packets::encode_chat_v2259(
+            "key-1",
+            "xuid-42",
+            "msg-7",
+            "hello 1.26.70",
+            "hello 1.26.70",
+            "Steve",
+            "sig-bytes",
+        );
+        assert_eq!(chat_pkt.id, crate::proto::packets::PKT_CHAT);
+        let (author, text) = c2259.decode_chat(&chat_pkt.body).unwrap();
+        assert_eq!(author, "Steve");
+        assert_eq!(text, "hello 1.26.70");
+        assert!(c2259.decode_chat(&[0x01]).is_err());
     }
 }

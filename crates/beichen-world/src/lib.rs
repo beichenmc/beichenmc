@@ -42,6 +42,7 @@ pub mod campfire;
 pub mod chiseled_bookshelf;
 pub mod chunk_map;
 pub mod chunkio;
+pub mod cold_chunk;
 pub mod easing;
 pub mod dimension;
 pub mod environment;
@@ -109,6 +110,20 @@ pub use multi_arena::{
 };
 pub use poi::{Occupancy, PoiManager, PoiRecord, PoiSection, PoiTypeDef};
 pub use state::{LevelDat, LoadedChunk, PregenCoverage, World};
+
+/// Return the calling thread's cached allocator pages to the OS (`mi_collect(true)` on Linux mimalloc).
+/// Safe and cheap to invoke once on worker idle transitions (`chunk-gen-*`, `chunk-io-*`, `gen-cache-maint`).
+pub fn trim_thread_allocator() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    {
+        let _ = mimalloc::MiMalloc;
+        // SAFETY: `mi_collect` is exported by `libmimalloc-sys` (`extended` feature) and collects
+        // only the calling thread's mimalloc `theap`.
+        unsafe {
+            libmimalloc_sys::mi_collect(true);
+        }
+    }
+}
 
 /// Test-only allocation counter for the perf guards (AGENTS rule 11).
 /// Compiled under `cfg(test)` only, so it never reaches a production binary.

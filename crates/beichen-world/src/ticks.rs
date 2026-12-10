@@ -17,7 +17,7 @@
 //!   iterations over every `isRandomlyTicking` section.
 //! - `Level` —
 //!   `getBlockRandomPos` bit layout `val&15`, `(val>>8)&15`,
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
@@ -198,10 +198,19 @@ pub struct TickQueues<K> {
     containers: FxHashMap<ChunkPos, ChunkTicks<K>>,
     /// `nextTickForContainer` — next trigger tick per chunk.
     next_tick_for: FxHashMap<ChunkPos, i64>,
+    /// Min-heap of `(next_trigger_tick, chunk)` for O(1) `has_due` and O(due) collection
+    /// (lazy deletion against `next_tick_for`).
+    due_heap: BinaryHeap<Reverse<(i64, ChunkPos)>>,
     /// `containersToTick` — merge queue for this tick's collect phase.
     containers_to_tick: BinaryHeap<ContainerHead>,
     /// `toRunThisTick` — collection output, drained FIFO by `run`; each entry keeps its drain-order fields.
     to_run: std::collections::VecDeque<Sched<K>>,
+    /// Due chunks whose `next_tick_for <= now` that were untickable at `parked_epoch`.
+    /// Parked out of `due_heap` so steady-state ticks with thousands of view-only chunks
+    /// stay O(1) instead of popping and re-pushing every view-only chunk every tick.
+    parked_untickable: FxHashMap<ChunkPos, i64>,
+    /// `World::tickable_epoch` when `parked_untickable` was last checked.
+    parked_epoch: u64,
 }
 
 impl<K: Copy + Eq + std::hash::Hash> Default for TickQueues<K> {
@@ -209,13 +218,23 @@ impl<K: Copy + Eq + std::hash::Hash> Default for TickQueues<K> {
         Self {
             containers: FxHashMap::default(),
             next_tick_for: FxHashMap::default(),
+            due_heap: BinaryHeap::new(),
             containers_to_tick: BinaryHeap::new(),
             to_run: std::collections::VecDeque::new(),
+            parked_untickable: FxHashMap::default(),
+            parked_epoch: 0,
         }
     }
 }
 
 impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
+    #[inline]
+    fn record_next_tick(&mut self, cp: ChunkPos, trigger: i64) {
+        self.next_tick_for.insert(cp, trigger);
+        self.parked_untickable.remove(&cp);
+        self.due_heap.push(Reverse((trigger, cp)));
+    }
+
     fn schedule(&mut self, tick: Sched<K>, loaded: bool) {
         let cp = ChunkPos::new(tick.pos.x >> 4, tick.pos.z >> 4);
         let container = match self.containers.get_mut(&cp) {
@@ -235,7 +254,7 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             if container.queue.peek().is_some_and(|h| {
                 h.trigger == tick.trigger && h.priority == tick.priority && h.sub == tick.sub
             }) {
-                self.next_tick_for.insert(cp, tick.trigger);
+                self.record_next_tick(cp, tick.trigger);
             }
         }
     }
@@ -266,6 +285,7 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
     fn remove_container(&mut self, cp: ChunkPos) {
         self.containers.remove(&cp);
         self.next_tick_for.remove(&cp);
+        self.parked_untickable.remove(&cp);
     }
 
     /// `hasScheduledTick` — used by callers like fire spread guards.
@@ -287,20 +307,89 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
     }
 
     /// True when at least one chunk container has a scheduled tick due at or before `now`.
+    /// O(1) amortized via `due_heap` (lazily discards stale heap entries).
     #[inline]
-    fn has_due(&self, now: i64) -> bool {
-        !self.next_tick_for.is_empty() && self.next_tick_for.values().any(|&next| next <= now)
+    fn has_due(&mut self, now: i64) -> bool {
+        while let Some(&Reverse((next, cp))) = self.due_heap.peek() {
+            if self.next_tick_for.get(&cp).copied() != Some(next) {
+                self.due_heap.pop();
+                continue;
+            }
+            return next <= now;
+        }
+        false
     }
 
-    /// Collect only chunk positions whose recorded `next_tick_for` is `<= now`.
-    fn collect_due_chunks(&self, now: i64) -> Vec<ChunkPos> {
-        let mut out = Vec::new();
-        for (&cp, &next) in &self.next_tick_for {
-            if next <= now {
-                out.push(cp);
+    /// True when any due chunks are parked waiting for residency/ticket changes.
+    #[inline]
+    fn has_parked(&self) -> bool {
+        !self.parked_untickable.is_empty()
+    }
+
+    /// Re-insert all parked chunks into `due_heap` (used by unfiltered parity ticks).
+    fn wake_all_parked(&mut self) {
+        if self.parked_untickable.is_empty() {
+            return;
+        }
+        for (cp, trigger) in self.parked_untickable.drain() {
+            if self.next_tick_for.get(&cp).copied() == Some(trigger) {
+                self.due_heap.push(Reverse((trigger, cp)));
             }
         }
-        out
+        self.parked_epoch = 0;
+    }
+
+    /// Wake only the parked chunks that are now tickable after `tickable_epoch` changed.
+    fn wake_tickable_parked(&mut self, newly_tickable: &[ChunkPos], epoch: u64) {
+        for &cp in newly_tickable {
+            if let Some(trigger) = self.parked_untickable.remove(&cp) {
+                if self.next_tick_for.get(&cp).copied() == Some(trigger) {
+                    self.due_heap.push(Reverse((trigger, cp)));
+                }
+            }
+        }
+        self.parked_epoch = epoch;
+    }
+
+    /// Pop all due `(next, cp)` entries from `due_heap` whose recorded `next_tick_for` is still valid.
+    /// Does NOT re-push them: the caller partitions into tickable (fed to [`Self::collect_ready`])
+    /// and untickable (parked in [`Self::parked_untickable`]).
+    fn pop_due_chunks(&mut self, now: i64, out: &mut Vec<(i64, ChunkPos)>) {
+        out.clear();
+        while let Some(&Reverse((next, cp))) = self.due_heap.peek() {
+            if next > now {
+                break;
+            }
+            self.due_heap.pop();
+            if self.next_tick_for.get(&cp).copied() == Some(next) {
+                out.push((next, cp));
+            }
+        }
+    }
+
+    /// Collect due ticks from an already-filtered list of tickable due chunks (single pass,
+    /// zero redundant `due_heap` pop/push and zero `FxHashSet` allocation).
+    #[inline(never)]
+    fn collect_ready(&mut self, now: i64, cap: usize, tickable_due: &[ChunkPos]) {
+        for &cp in tickable_due {
+            match self.containers.get(&cp).and_then(|c| c.queue.peek()) {
+                None => {
+                    self.next_tick_for.remove(&cp);
+                }
+                Some(head) if head.trigger > now => {
+                    self.record_next_tick(cp, head.trigger);
+                }
+                Some(head) => {
+                    self.next_tick_for.remove(&cp);
+                    self.containers_to_tick.push(ContainerHead {
+                        priority: head.priority,
+                        sub: head.sub,
+                        chunk: cp,
+                    });
+                }
+            }
+        }
+        self.drain_containers_to_tick(now, cap);
     }
 
     /// `LevelTicks.tick` collect half: pull every due tick (respecting the
@@ -313,32 +402,45 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
 
     #[inline(never)]
     fn collect_dyn(&mut self, now: i64, cap: usize, tickable: &dyn Fn(ChunkPos) -> bool) {
-        // sortContainersToTick: promote due containers into the merge queue.
-        self.next_tick_for.retain(|cp, next| {
-            if *next > now {
-                return true;
+        // sortContainersToTick: pop only due containers from `due_heap` in O(due log C).
+        let mut deferred: Vec<(i64, ChunkPos)> = Vec::new();
+        while let Some(&Reverse((next, cp))) = self.due_heap.peek() {
+            if next > now {
+                break;
             }
-            match self.containers.get(cp).and_then(|c| c.queue.peek()) {
-                None => false,
+            self.due_heap.pop();
+            if self.next_tick_for.get(&cp).copied() != Some(next) {
+                continue;
+            }
+            match self.containers.get(&cp).and_then(|c| c.queue.peek()) {
+                None => {
+                    self.next_tick_for.remove(&cp);
+                }
                 Some(head) if head.trigger > now => {
-                    *next = head.trigger;
-                    true
+                    self.record_next_tick(cp, head.trigger);
                 }
                 Some(head) => {
-                    if tickable(*cp) {
+                    if tickable(cp) {
+                        self.next_tick_for.remove(&cp);
                         self.containers_to_tick.push(ContainerHead {
                             priority: head.priority,
                             sub: head.sub,
-                            chunk: *cp,
+                            chunk: cp,
                         });
-                        false
                     } else {
-                        true
+                        deferred.push((next, cp));
                     }
                 }
             }
-        });
+        }
+        for entry in deferred {
+            self.due_heap.push(Reverse(entry));
+        }
 
+        self.drain_containers_to_tick(now, cap);
+    }
+
+    fn drain_containers_to_tick(&mut self, now: i64, cap: usize) {
         // drainContainers: merge the per-chunk queues in
         // INTRA_TICK_DRAIN_ORDER.
         while self.to_run.len() < cap {
@@ -385,7 +487,9 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
                         chunk: cp,
                     });
                 } else {
-                    self.next_tick_for.insert(cp, next.trigger);
+                    let trigger = next.trigger;
+                    self.next_tick_for.insert(cp, trigger);
+                    self.due_heap.push(Reverse((trigger, cp)));
                 }
             }
         }
@@ -393,7 +497,7 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
         // rescheduleLeftoverContainers.
         while let Some(head) = self.containers_to_tick.pop() {
             if let Some(next) = self.containers.get(&head.chunk).and_then(|c| c.queue.peek()) {
-                self.next_tick_for.insert(head.chunk, next.trigger);
+                self.record_next_tick(head.chunk, next.trigger);
             }
         }
     }
@@ -534,10 +638,14 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             container.scheduled.retain(|(p, _)| !inside(p));
             match container.queue.peek() {
                 Some(head) => {
-                    self.next_tick_for.insert(*cp, head.trigger);
+                    let trigger = head.trigger;
+                    self.next_tick_for.insert(*cp, trigger);
+                    self.parked_untickable.remove(cp);
+                    self.due_heap.push(Reverse((trigger, *cp)));
                 }
                 None => {
                     self.next_tick_for.remove(cp);
+                    self.parked_untickable.remove(cp);
                 }
             }
         }
@@ -844,15 +952,23 @@ fn block_random_pos(rand_value: &mut i32, xo: i32, yo: i32, zo: i32, y_mask: i32
 /// ticks (`isPositionTickingWithEntitiesLoaded` = resident `Full` and covered
 /// by a block-ticking ticket). Only inspects the few chunks that actually have
 /// a due scheduled tick rather than snapshotting every loaded chunk in the world.
-fn filter_tickable_due(server: &impl LevelAccess, candidates: &[ChunkPos]) -> FxHashSet<ChunkPos> {
-    let world = server.world();
-    let mut out = FxHashSet::with_capacity_and_hasher(candidates.len(), Default::default());
-    for &cp in candidates {
+/// Partition due `(trigger, ChunkPos)` candidates into tickable chunks (ready to drain)
+/// and untickable chunks (parked until `World::tickable_epoch` changes).
+fn partition_tickable_due(
+    world: &crate::state::World,
+    candidates: &[(i64, ChunkPos)],
+    tickable_out: &mut Vec<ChunkPos>,
+    parked_out: &mut Vec<(i64, ChunkPos)>,
+) {
+    tickable_out.clear();
+    parked_out.clear();
+    for &(trigger, cp) in candidates {
         if world.is_ticking(cp) && world.should_tick_blocks_at(cp) {
-            out.insert(cp);
+            tickable_out.push(cp);
+        } else {
+            parked_out.push((trigger, cp));
         }
     }
-    out
 }
 
 /// `Level.shouldTickBlocksAt(chunkPos)` — `DistanceManager
@@ -889,9 +1005,15 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
     server.world_ticks_mut().game_time = prev.wrapping_add(1);
     let now = server.world_ticks().game_time;
 
-    let blocks_due = server.world_ticks().blocks.has_due(now);
-    let fluids_due = server.world_ticks().fluids.has_due(now);
-    if !blocks_due && !fluids_due {
+    let blocks_due_or_parked = {
+        let wt = server.world_ticks_mut();
+        wt.blocks.has_due(now) || wt.blocks.has_parked()
+    };
+    let fluids_due_or_parked = {
+        let wt = server.world_ticks_mut();
+        wt.fluids.has_due(now) || wt.fluids.has_parked()
+    };
+    if !blocks_due_or_parked && !fluids_due_or_parked {
         return Vec::new();
     }
 
@@ -900,27 +1022,99 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
     // first, or a player that just moved would still see last tick's squares.
     server.refresh_tickets();
 
+    let epoch = server.world().tickable_epoch;
     let mut host_ticks: Vec<BlockPos> = Vec::new();
-    if blocks_due {
-        let candidates = server.world_ticks().blocks.collect_due_chunks(now);
-        let tickable = filter_tickable_due(server, &candidates);
-        server
-            .world_ticks_mut()
-            .blocks
-            .collect(now, MAX_TICKS_PER_TICK, |cp| tickable.contains(&cp));
-        drain_block_ticks(*server, false, &mut host_ticks);
+    let mut candidates: Vec<(i64, ChunkPos)> = Vec::new();
+    let mut tickable_due: Vec<ChunkPos> = Vec::new();
+    let mut newly_parked: Vec<(i64, ChunkPos)> = Vec::new();
+
+    if blocks_due_or_parked {
+        if server.world_ticks().blocks.has_parked()
+            && server.world_ticks().blocks.parked_epoch != epoch
+        {
+            let world = server.world();
+            tickable_due.clear();
+            for &cp in server.world_ticks().blocks.parked_untickable.keys() {
+                if world.is_ticking(cp) && world.should_tick_blocks_at(cp) {
+                    tickable_due.push(cp);
+                }
+            }
+            server
+                .world_ticks_mut()
+                .blocks
+                .wake_tickable_parked(&tickable_due, epoch);
+        }
+        if server.world_ticks_mut().blocks.has_due(now) {
+            server.world_ticks_mut().blocks.pop_due_chunks(now, &mut candidates);
+            partition_tickable_due(
+                server.world(),
+                &candidates,
+                &mut tickable_due,
+                &mut newly_parked,
+            );
+            if !newly_parked.is_empty() {
+                let b = &mut server.world_ticks_mut().blocks;
+                for &(trigger, cp) in &newly_parked {
+                    b.parked_untickable.insert(cp, trigger);
+                }
+                b.parked_epoch = epoch;
+            }
+            if !tickable_due.is_empty() {
+                server
+                    .world_ticks_mut()
+                    .blocks
+                    .collect_ready(now, MAX_TICKS_PER_TICK, &tickable_due);
+                drain_block_ticks(*server, false, &mut host_ticks);
+            }
+        }
     }
 
-    // Re-check `fluids.has_due(now)` after block ticks in case a block tick
-    // scheduled a 0-delay fluid tick for the current tick.
-    if server.world_ticks().fluids.has_due(now) {
-        let candidates = server.world_ticks().fluids.collect_due_chunks(now);
-        let tickable = filter_tickable_due(server, &candidates);
-        server
-            .world_ticks_mut()
-            .fluids
-            .collect(now, MAX_TICKS_PER_TICK, |cp| tickable.contains(&cp));
-        drain_fluid_ticks(*server);
+    // Re-check fluids after block ticks in case a block tick scheduled a 0-delay
+    // fluid tick for the current tick.
+    let fluids_check = {
+        let wt = server.world_ticks_mut();
+        wt.fluids.has_due(now) || (wt.fluids.has_parked() && wt.fluids.parked_epoch != epoch)
+    };
+    if fluids_check {
+        let epoch_now = server.world().tickable_epoch;
+        if server.world_ticks().fluids.has_parked()
+            && server.world_ticks().fluids.parked_epoch != epoch_now
+        {
+            let world = server.world();
+            tickable_due.clear();
+            for &cp in server.world_ticks().fluids.parked_untickable.keys() {
+                if world.is_ticking(cp) && world.should_tick_blocks_at(cp) {
+                    tickable_due.push(cp);
+                }
+            }
+            server
+                .world_ticks_mut()
+                .fluids
+                .wake_tickable_parked(&tickable_due, epoch_now);
+        }
+        if server.world_ticks_mut().fluids.has_due(now) {
+            server.world_ticks_mut().fluids.pop_due_chunks(now, &mut candidates);
+            partition_tickable_due(
+                server.world(),
+                &candidates,
+                &mut tickable_due,
+                &mut newly_parked,
+            );
+            if !newly_parked.is_empty() {
+                let f = &mut server.world_ticks_mut().fluids;
+                for &(trigger, cp) in &newly_parked {
+                    f.parked_untickable.insert(cp, trigger);
+                }
+                f.parked_epoch = epoch_now;
+            }
+            if !tickable_due.is_empty() {
+                server
+                    .world_ticks_mut()
+                    .fluids
+                    .collect_ready(now, MAX_TICKS_PER_TICK, &tickable_due);
+                drain_fluid_ticks(*server);
+            }
+        }
     }
     host_ticks
 }
@@ -946,14 +1140,16 @@ pub fn tick_scheduled_unfiltered_dyn(mut server: &mut dyn LevelAccess) -> Vec<Bl
     let now = server.world_ticks().game_time;
 
     let mut host_ticks: Vec<BlockPos> = Vec::new();
-    if server.world_ticks().blocks.has_due(now) {
+    server.world_ticks_mut().blocks.wake_all_parked();
+    if server.world_ticks_mut().blocks.has_due(now) {
         server
             .world_ticks_mut()
             .blocks
             .collect(now, MAX_TICKS_PER_TICK, |_| true);
         drain_block_ticks(*server, true, &mut host_ticks);
     }
-    if server.world_ticks().fluids.has_due(now) {
+    server.world_ticks_mut().fluids.wake_all_parked();
+    if server.world_ticks_mut().fluids.has_due(now) {
         server
             .world_ticks_mut()
             .fluids
@@ -1041,7 +1237,9 @@ pub fn tick_level_random_dyn(mut server: &mut dyn LevelAccess) {
     // snapshot's fingerprint check.
     server.refresh_tickets();
     if server.world().tickets().entity_ticking().is_empty() {
-        server.world_mut().random_tick_chunks.clear();
+        let w = server.world_mut();
+        w.random_tick_chunks.clear();
+        w.random_tick_chunks_dirty = false;
         return;
     }
     let tick_speed = server.gamerule_int(crate::gamerules::rules::RANDOM_TICK_SPEED) as i32;
@@ -1049,25 +1247,23 @@ pub fn tick_level_random_dyn(mut server: &mut dyn LevelAccess) {
     {
         // (tick_speed <= 0 skips both loops in vanilla `tickChunk`.)
         //
-        // Reuse the chunk schedule; the section walk needs no scratch buffer.
-        // `take` frees `&mut server` for the block/fluid callbacks.
+        // Reuse the cached resident entity-ticking chunk list when neither
+        // tickets nor chunk residency/halo status changed.
         let mut chunks = std::mem::take(&mut server.world_mut().random_tick_chunks);
-        chunks.clear();
-        {
-            let world = server.world();
-            for &cp in world.tickets().entity_ticking() {
-                // `ChunkMap.forEachBlockTickingChunk` skips a holder whose
-                // ticking chunk is null (`ChunkMap`), i.e. a
-                // chunk that is not resident at `Full`.
-                if world.is_ticking(cp) {
-                    chunks.push(cp);
+        if server.world().random_tick_chunks_dirty {
+            chunks.clear();
+            {
+                let world = server.world();
+                for &cp in world.tickets().entity_ticking() {
+                    if world.is_ticking(cp) {
+                        chunks.push(cp);
+                    }
                 }
             }
-        }
-        // `ChunkPos` order — the snapshot already builds it that way and the
-        // filter preserves it; avoid calling `sort()` when already ordered.
-        if !chunks.is_sorted() {
-            chunks.sort();
+            if !chunks.is_sorted() {
+                chunks.sort();
+            }
+            server.world_mut().random_tick_chunks_dirty = false;
         }
         for &cp in &chunks {
             tick_chunk_with_bits(*server, cp, tick_speed, rt_bits);
@@ -1124,36 +1320,42 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
 
     server.refresh_tickets();
     if server.world().tickets().entity_ticking().is_empty() {
-        server.world_mut().random_tick_chunks.clear();
+        let w = server.world_mut();
+        w.random_tick_chunks.clear();
+        w.random_tick_chunks_dirty = false;
         return;
     }
     let tick_speed = server.gamerule_int(crate::gamerules::rules::RANDOM_TICK_SPEED) as i32;
     let rt_bits = random_ticking_bits();
     let mut chunks = std::mem::take(&mut server.world_mut().random_tick_chunks);
-    chunks.clear();
-    {
-        let world = server.world();
-        for &cp in world.tickets().entity_ticking() {
-            if world.is_ticking(cp) {
-                chunks.push(cp);
+    if server.world().random_tick_chunks_dirty {
+        chunks.clear();
+        {
+            let world = server.world();
+            for &cp in world.tickets().entity_ticking() {
+                if world.is_ticking(cp) {
+                    chunks.push(cp);
+                }
             }
         }
-    }
-    if !chunks.is_sorted() {
-        chunks.sort();
+        if !chunks.is_sorted() {
+            chunks.sort();
+        }
+        server.world_mut().random_tick_chunks_dirty = false;
     }
 
-    // Below 64 chunks, serial execution avoids fork-join overhead and stays
-    // bit-identical with small unit tests.
-    if chunks.len() < 64 {
-        for &cp in &chunks {
-            tick_chunk_with_bits(server, cp, tick_speed, rt_bits);
-        }
+    if tick_speed <= 0 {
         server.world_mut().random_tick_chunks = chunks;
         return;
     }
 
-    if tick_speed <= 0 {
+    // Work-scaled serial fallback: below 4096 chunk-samples (~1365 chunks at
+    // default randomTickSpeed=3), serial execution beats fork-join dispatch
+    // overhead and avoids worker wakeups on small/medium worlds.
+    if chunks.len().saturating_mul(tick_speed as usize) < 4096 {
+        for &cp in &chunks {
+            tick_chunk_with_bits(server, cp, tick_speed, rt_bits);
+        }
         server.world_mut().random_tick_chunks = chunks;
         return;
     }
@@ -1183,91 +1385,153 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
     }
 
     // 2) Parallel read-only section sampling over `&World` using L1 `rt_bits`
-    //    and persistent per-worker scratch buffers.
+    //    and persistent per-worker scratch buffers. Work is tiled into fixed
+    //    64-chunk stealable blocks so `ForkJoinPool`'s work-stealing can absorb
+    //    dense-chunk or OS-preemption stragglers without checking out more
+    //    scratches than participating worker threads.
+    static GRASS_BLOCK: OnceLock<Option<Block>> = OnceLock::new();
+    let grass_block = *GRASS_BLOCK.get_or_init(|| Block::from_name("minecraft:grass_block"));
+    let sky_darken = crate::access::ShapeContext::sky_darken(server);
     let base_rand = server.world_ticks().rand_value;
-    let num_parts = partitions.max(1).min(chunks.len());
-    let stride = chunks.len().div_ceil(num_parts);
-    let batches: Vec<S> = {
+    let _ = partitions;
+    const TILE_CHUNKS: usize = 64;
+    let actual_parts = chunks.len().div_ceil(TILE_CHUNKS);
+    let num_workers = pool.num_threads().max(1);
+    let worker_scratches: Vec<std::sync::Mutex<Option<S>>> =
+        (0..num_workers).map(|_| std::sync::Mutex::new(None)).collect();
+    let worker_spans: Vec<std::sync::Mutex<Vec<(usize, usize, usize)>>> =
+        (0..num_workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+
+    {
+        struct WorkerState<'a, S: RandomHitsScratch> {
+            worker_id: usize,
+            scratch: Option<S>,
+            spans: Vec<(usize, usize, usize)>,
+            scratches_out: &'a [std::sync::Mutex<Option<S>>],
+            spans_out: &'a [std::sync::Mutex<Vec<(usize, usize, usize)>>],
+        }
+        impl<S: RandomHitsScratch> Drop for WorkerState<'_, S> {
+            fn drop(&mut self) {
+                if let Some(s) = self.scratch.take() {
+                    *self.scratches_out[self.worker_id]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(s);
+                }
+                if !self.spans.is_empty() {
+                    *self.spans_out[self.worker_id]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.spans);
+                }
+            }
+        }
+
         let world = server.world();
-        let actual_parts = chunks.len().div_ceil(stride);
-        pool.map_indexed(actual_parts, |part_idx| {
-            let start = part_idx * stride;
-            let end = (start + stride).min(chunks.len());
-            let batch = &chunks[start..end];
-            let mut scratch = checkout();
-            let hits = scratch.random_hits_mut();
-            hits.clear();
-            let base_chunk_idx = start;
-            for (local_idx, &cp) in batch.iter().enumerate() {
-                let Some(lc) = world.chunk(cp) else {
-                    continue;
-                };
-                let min_x = cp.x << 4;
-                let min_z = cp.z << 4;
-                let min_section = lc.chunk.range.min_section();
-                let mut rand_value = base_rand.wrapping_add(
-                    ((base_chunk_idx + local_idx) as i32)
-                        .wrapping_mul(0x9E37_79B9u32 as i32),
-                );
-                if lc.chunk.sections.len() <= 32 {
-                    let mut mask = lc.chunk.random_tick_section_mask;
-                    while mask != 0 {
-                        let i = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let Some(section) = lc.chunk.sections[i].as_deref() else {
-                            continue;
-                        };
-                        let min_y = (min_section + i as i32) << 4;
-                        for _ in 0..tick_speed {
-                            rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
-                            let val = rand_value >> 2;
-                            let lx = (val & 15) as usize;
-                            let ly = ((val >> 16) & 15) as usize;
-                            let lz = ((val >> 8) & 15) as usize;
-                            if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
-                                hits.push((
-                                    BlockPos::new(
+        pool.for_each_index_with_init(
+            actual_parts,
+            |worker_id| {
+                let mut scratch = checkout();
+                scratch.random_hits_mut().clear();
+                WorkerState {
+                    worker_id,
+                    scratch: Some(scratch),
+                    spans: Vec::new(),
+                    scratches_out: &worker_scratches,
+                    spans_out: &worker_spans,
+                }
+            },
+            |state, part_idx| {
+                let start = part_idx * TILE_CHUNKS;
+                let end = (start + TILE_CHUNKS).min(chunks.len());
+                let batch = &chunks[start..end];
+                let hits = state.scratch.as_mut().expect("active worker scratch").random_hits_mut();
+                let hit_start = hits.len();
+                let base_chunk_idx = start;
+                for (local_idx, &cp) in batch.iter().enumerate() {
+                    let Some(lc) = world.chunk(cp) else {
+                        continue;
+                    };
+                    let min_x = cp.x << 4;
+                    let min_z = cp.z << 4;
+                    let min_section = lc.chunk.range.min_section();
+                    let mut rand_value = base_rand.wrapping_add(
+                        ((base_chunk_idx + local_idx) as i32)
+                            .wrapping_mul(0x9E37_79B9u32 as i32),
+                    );
+                    let is_noop_dark_grass = |pos: BlockPos, state: BlockState| -> bool {
+                        if grass_block != Some(state.block()) {
+                            return false;
+                        }
+                        let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
+                        if !world.block_state(above).is_air() {
+                            return false;
+                        }
+                        let sky = crate::blocks::misc::sky_light_of(world, above) - sky_darken;
+                        let blk = crate::blocks::misc::block_light_of(world, above);
+                        sky.max(blk) < 9
+                    };
+                    if lc.chunk.sections.len() <= 32 {
+                        let mut mask = lc.chunk.random_tick_section_mask;
+                        while mask != 0 {
+                            let i = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let Some(section) = lc.chunk.sections[i].as_deref() else {
+                                continue;
+                            };
+                            let min_y = (min_section + i as i32) << 4;
+                            for _ in 0..tick_speed {
+                                rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                                let val = rand_value >> 2;
+                                let lx = (val & 15) as usize;
+                                let ly = ((val >> 16) & 15) as usize;
+                                let lz = ((val >> 8) & 15) as usize;
+                                if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
+                                    let pos = BlockPos::new(
                                         min_x.wrapping_add(lx as i32),
                                         min_y.wrapping_add(ly as i32),
                                         min_z.wrapping_add(lz as i32),
-                                    ),
-                                    state,
-                                ));
+                                    );
+                                    if !is_noop_dark_grass(pos, state) {
+                                        hits.push((pos, state));
+                                    }
+                                }
                             }
                         }
-                    }
-                } else {
-                    for (i, sec_opt) in lc.chunk.sections.iter().enumerate() {
-                        let Some(section) = sec_opt.as_deref() else {
-                            continue;
-                        };
-                        if !section.is_randomly_ticking() {
-                            continue;
-                        }
-                        let min_y = (min_section + i as i32) << 4;
-                        for _ in 0..tick_speed {
-                            rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
-                            let val = rand_value >> 2;
-                            let lx = (val & 15) as usize;
-                            let ly = ((val >> 16) & 15) as usize;
-                            let lz = ((val >> 8) & 15) as usize;
-                            if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
-                                hits.push((
-                                    BlockPos::new(
+                    } else {
+                        for (i, sec_opt) in lc.chunk.sections.iter().enumerate() {
+                            let Some(section) = sec_opt.as_deref() else {
+                                continue;
+                            };
+                            if !section.is_randomly_ticking() {
+                                continue;
+                            }
+                            let min_y = (min_section + i as i32) << 4;
+                            for _ in 0..tick_speed {
+                                rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                                let val = rand_value >> 2;
+                                let lx = (val & 15) as usize;
+                                let ly = ((val >> 16) & 15) as usize;
+                                let lz = ((val >> 8) & 15) as usize;
+                                if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
+                                    let pos = BlockPos::new(
                                         min_x.wrapping_add(lx as i32),
                                         min_y.wrapping_add(ly as i32),
                                         min_z.wrapping_add(lz as i32),
-                                    ),
-                                    state,
-                                ));
+                                    );
+                                    if !is_noop_dark_grass(pos, state) {
+                                        hits.push((pos, state));
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-            scratch
-        })
-    };
+                let hit_end = hits.len();
+                if hit_end > hit_start {
+                    state.spans.push((part_idx, hit_start, hit_end));
+                }
+            },
+        );
+    }
 
     // Deterministically advance the level's LCG for the next tick.
     {
@@ -1278,10 +1542,26 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         server.world_ticks_mut().rand_value = rv;
     }
 
-    // 3) Serial join in exact chunk/section order. Dropping each `scratch` at
-    //    the end of its iteration automatically returns it to the scratch pool.
-    for mut scratch in batches {
-        for &(pos, state) in scratch.random_hits_mut().iter() {
+    // 3) Serial join in exact tile / chunk / section order.
+    let mut scratches: smallvec::SmallVec<[Option<S>; 8]> = worker_scratches
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let mut tile_locs: smallvec::SmallVec<[(usize, usize, usize); 32]> =
+        smallvec::smallvec![(usize::MAX, 0, 0); actual_parts];
+    for (wid, spans_m) in worker_spans.into_iter().enumerate() {
+        let spans = spans_m.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (part_idx, hit_start, hit_end) in spans {
+            tile_locs[part_idx] = (wid, hit_start, hit_end);
+        }
+    }
+    for (wid, hit_start, hit_end) in tile_locs {
+        if wid == usize::MAX {
+            continue;
+        }
+        let hits = scratches[wid].as_mut().expect("worker scratch present").random_hits_mut();
+        for idx in hit_start..hit_end {
+            let (pos, state) = hits[idx];
             crate::probe::set_pos(pos);
             let live = server.world().block_state(pos);
             if live != state {
@@ -1298,6 +1578,7 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
             }
         }
     }
+    drop(scratches);
 
     server.world_mut().random_tick_chunks = chunks;
 }
@@ -2232,5 +2513,60 @@ mod pending_tick_key_tests {
         assert_eq!(rv2, rv4, "rand_value must match across worker counts");
         assert_eq!(changed2, changed4, "mutated farmland count must match across worker counts");
         assert!(changed2 > 0, "expected parallel random ticks to dry some farmland");
+    }
+
+    #[test]
+    fn tiled_parallel_random_ticks_match_across_thread_counts_over_4096_samples() {
+        fn run_tiled(threads: usize) -> (i32, usize) {
+            let pool = crate::fork_join::ForkJoinPool::new(threads)
+                .expect("build fork-join pool");
+            let mut level = OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld")
+                .expect("offline level");
+            // 37x37 = 1369 entity-ticking chunks * default random_tick_speed (3) = 4107 >= 4096
+            // -> exercises the tiled parallel path (22 tiles of 64 chunks).
+            let farmland = Block::from_name("minecraft:farmland").unwrap().default_state();
+            let dirt = Block::from_name("minecraft:dirt").unwrap().default_state();
+            for cx in -18..=18 {
+                for cz in -18..=18 {
+                    let cp = ChunkPos::new(cx, cz);
+                    let mut chunk = Chunk::new(cp, HeightRange::OVERWORLD);
+                    // Populate one 16-block strip per chunk (fast in debug) so
+                    // random ticks hit farmland deterministically across all 22 tiles.
+                    for lx in 0..16 {
+                        chunk.set_block(BlockPos::new(lx, 63, 0), dirt);
+                        chunk.set_block(BlockPos::new(lx, 64, 0), farmland);
+                    }
+                    chunk.prime_heightmaps();
+                    level.world.insert_offline_chunk(chunk);
+                }
+            }
+            level.world.add_dragon_ticket(ChunkPos::new(0, 0), 20);
+            level.refresh_tickets();
+            level.world_ticks_mut().rand_value = 0x1234_5678;
+            level.world_ticks_mut().random = LegacyRandomSource::new(99);
+            for _ in 0..20 {
+                tick_level_random_parallel(&mut level, &pool);
+            }
+            let mut changed = 0usize;
+            for cx in -18..=18 {
+                for cz in -18..=18 {
+                    for lx in 0..16 {
+                        let pos = BlockPos::new((cx << 4) + lx, 64, cz << 4);
+                        if level.world.block_state(pos) != farmland {
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            (level.world_ticks().rand_value, changed)
+        }
+        let (rv1, c1) = run_tiled(1);
+        let (rv2, c2) = run_tiled(2);
+        let (rv4, c4) = run_tiled(4);
+        assert_eq!(rv1, rv2);
+        assert_eq!(rv2, rv4);
+        assert_eq!(c1, c2);
+        assert_eq!(c2, c4);
+        assert!(c1 > 0);
     }
 }

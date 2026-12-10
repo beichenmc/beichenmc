@@ -1453,6 +1453,107 @@ impl Dispatcher {
         self.wire_nodes_for(player.op_level, player.perms.as_deref(), Some(player.identity.uuid))
     }
 
+    /// Cheap, allocation-free fingerprint of the filtered `ClientboundCommandsPacket`
+    /// that [`Self::wire_nodes_for_player`] + viewer hidden-path pruning would produce
+    /// for `player` at compression `threshold`. Changes whenever the dispatcher tree,
+    /// op level, permission grants, plugin permission verdicts, hidden paths, or
+    /// compression threshold change.
+    pub fn wire_fingerprint_for_player(
+        &self,
+        player: &beichen_player::Player,
+        threshold: Option<usize>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        threshold.hash(&mut h);
+        player.op_level.hash(&mut h);
+        self.nodes.len().hash(&mut h);
+        let perms = player.perms.as_deref();
+        let uuid = Some(player.identity.uuid);
+        // Hash tree structure + permission verdicts directly so any runtime mutation
+        // (plugin command register, permission edit, /reload) busts the cache immediately.
+        for (idx, n) in self.nodes.iter().enumerate() {
+            n.op.hash(&mut h);
+            n.executable.hash(&mut h);
+            n.restricted.hash(&mut h);
+            n.redirect.hash(&mut h);
+            n.children.len().hash(&mut h);
+            match &n.kind {
+                NodeKind::Literal(name) => {
+                    0u8.hash(&mut h);
+                    name.hash(&mut h);
+                }
+                NodeKind::Argument { name, .. } => {
+                    1u8.hash(&mut h);
+                    name.hash(&mut h);
+                }
+            }
+            n.suggestion.hash(&mut h);
+            if n.plugin_permission.is_some() {
+                idx.hash(&mut h);
+                self.plugin_permission_allows(idx, player.op_level, perms, uuid)
+                    .hash(&mut h);
+            }
+        }
+        if let Some(p) = perms {
+            // Hash the exact set of nodes granted by `perms` (no Vec allocation).
+            for &r in &self.roots {
+                let NodeKind::Literal(root_name) = &self.nodes[r].kind else {
+                    continue;
+                };
+                if !mc_data::command_roots::is_vanilla_root(root_name) {
+                    continue;
+                }
+                let mut at = r;
+                while let Some(t) = self.nodes[at].redirect {
+                    at = t;
+                }
+                if let NodeKind::Literal(target) = &self.nodes[at].kind
+                    && mc_data::command_roots::is_vanilla_root(target)
+                {
+                    let mut buf = [0u8; 96];
+                    let prefix = b"minecraft.command.";
+                    let granted = if prefix.len() + target.len() <= buf.len() {
+                        buf[..prefix.len()].copy_from_slice(prefix);
+                        buf[prefix.len()..prefix.len() + target.len()]
+                            .copy_from_slice(target.as_bytes());
+                        let key = std::str::from_utf8(&buf[..prefix.len() + target.len()])
+                            .unwrap_or("");
+                        p.has(key) == Some(true)
+                    } else {
+                        p.has(&format!("minecraft.command.{target}")) == Some(true)
+                    };
+                    if granted {
+                        r.hash(&mut h);
+                    }
+                }
+            }
+            0xFFFF_FFFF_usize.hash(&mut h);
+            for &n in &self.permission_nodes {
+                if self.nodes[n]
+                    .permission
+                    .as_deref()
+                    .is_some_and(|perm| p.has(perm) == Some(true))
+                {
+                    n.hash(&mut h);
+                }
+            }
+        }
+        // Order-independent hash of `player.hidden_command_paths` (zero allocs).
+        let mut hidden_acc = 0u64;
+        for path in &player.hidden_command_paths {
+            let mut ph = rustc_hash::FxHasher::default();
+            path.len().hash(&mut ph);
+            for w in path {
+                w.hash(&mut ph);
+            }
+            hidden_acc = hidden_acc.wrapping_add(ph.finish().rotate_left(13) ^ 0x9E37_79B9_7F4A_7C15);
+        }
+        player.hidden_command_paths.len().hash(&mut h);
+        hidden_acc.hash(&mut h);
+        h.finish()
+    }
+
     fn wire_nodes_for(
         &self,
         op_level: u8,
@@ -1498,18 +1599,32 @@ impl Dispatcher {
         // (e.g. `/gamemode` literal stays at op 0 while its children require
         // 2 — vanilla puts `requires` on the literal itself). A redirect
         // node stays: its redirect edge IS its purpose.
+        // Every child created by `child()` has index > parent, so a single
+        // bottom-up reverse sweep reaches the exact fixed point in O(V+E)
+        // with zero allocations; `had_back_edge` guards any hypothetical DAG
+        // back-edge by iterating to convergence.
+        let mut had_back_edge = false;
         loop {
             let mut changed = false;
-            for i in 1..self.nodes.len() {
-                if include[i] && !self.nodes[i].executable {
-                    let any = self.nodes[i].children.iter().any(|&c| include[c]);
-                    if !any && self.nodes[i].redirect.is_none() {
+            for i in (1..self.nodes.len()).rev() {
+                if include[i] && !self.nodes[i].executable && self.nodes[i].redirect.is_none() {
+                    let mut any = false;
+                    for &c in &self.nodes[i].children {
+                        if c <= i {
+                            had_back_edge = true;
+                        }
+                        if include[c] {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
                         include[i] = false;
                         changed = true;
                     }
                 }
             }
-            if !changed {
+            if !changed || !had_back_edge {
                 break;
             }
         }
@@ -2293,4 +2408,33 @@ impl Dispatcher {
         Some(Parsed { args, spans, node: cur, ok: last_ok, source_level: None, path: Vec::new(), exec: None })
     }
 
+}
+
+#[cfg(test)]
+mod ft7_parser_tests {
+    use super::*;
+
+    #[test]
+    fn bottom_up_husk_pruning_drops_deep_non_executable_chains() {
+        let mut d = Dispatcher::new();
+        // Build a 4-deep non-executable literal chain whose leaf requires op 4:
+        // a (op 0) -> b (op 0) -> c (op 0) -> d_leaf (op 4, executable).
+        let a = d.child(0, NodeKind::Literal("ft7_chain_a".into()), 0);
+        let b = d.child(a, NodeKind::Literal("ft7_chain_b".into()), 0);
+        let c = d.child(b, NodeKind::Literal("ft7_chain_c".into()), 0);
+        let leaf = d.child(c, NodeKind::Literal("ft7_chain_leaf".into()), 4);
+        d.mark_executable(leaf);
+
+        let (op0_nodes, _) = d.wire_nodes(0, None);
+        let has_a_op0 = op0_nodes.iter().any(|n| {
+            matches!(&n.stub, CommandNodeStub::Literal { name } if name == "ft7_chain_a")
+        });
+        assert!(!has_a_op0, "entire non-executable husk chain must be pruned for op 0");
+
+        let (op4_nodes, _) = d.wire_nodes(4, None);
+        let has_leaf_op4 = op4_nodes.iter().any(|n| {
+            matches!(&n.stub, CommandNodeStub::Literal { name } if name == "ft7_chain_leaf")
+        });
+        assert!(has_leaf_op4, "chain must survive when leaf is accessible for op 4");
+    }
 }

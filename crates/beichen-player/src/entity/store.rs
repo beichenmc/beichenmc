@@ -1121,7 +1121,8 @@ pub struct NonPlayerEntity {
     pub last_known_position: Option<Vec3>,
     /// `LivingEntity.recentKineticEnemies` (`LivingEntity`) for a
     /// mob that charges a spear: eid → the game tick it was last stabbed.
-    pub recent_kinetic_enemies: std::collections::HashMap<i32, i64>,
+    /// Boxed (8 B instead of 48 B inline) since almost no entity charges a spear.
+    pub recent_kinetic_enemies: Option<Box<std::collections::HashMap<i32, i64>>>,
     /// `Entity.fallDistance` (`double`, `Entity`;
     /// `Entity.causeFallDamage` / minecart TNT).
     pub fall_distance: f64,
@@ -2119,6 +2120,12 @@ pub struct EntityStore {
     /// Live eids of all Chest / Hopper minecarts in this store (maintained on
     /// insert/remove so `hopper::container_at` never scans all entities).
     container_cart_eids: Vec<i32>,
+    /// Live eids of all `EntData::MinecartTnt` entities in this store
+    /// (O(1) skip for `arrow_minecart_hit` when no TNT minecarts exist).
+    tnt_minecart_eids: Vec<i32>,
+    /// Live eids of all `EntData::Orb` entities in this store
+    /// (O(1) skip for XP orb pickup & merge scans when `<= 1` orb exists).
+    orb_eids: Vec<i32>,
     /// Disabled for a listener-free server: no removal payloads or allocations.
     capture_removals: bool,
     removal_events: std::collections::VecDeque<(i32, RemovalCause)>,
@@ -2126,6 +2133,10 @@ pub struct EntityStore {
     /// Server tick when [`Self::compact_spatial_tiles`] last compacted (or
     /// verified already compacted) this store; `u64::MAX` = never run yet.
     last_compact_tick: u64,
+    /// Upper-bound count of insertions / position updates since the last
+    /// compaction, allowing `compact_spatial_tiles` to skip its O(E) scan on
+    /// non-cadence ticks when fewer than 25% of entities could have moved.
+    misplaced_hint: usize,
     /// Reusable `(morton_key, old_slot)` scratch for in-place O(E) spatial
     /// compaction without duplicating `Vec<NonPlayerEntity>`.
     compact_scratch: Vec<(u64, u32)>,
@@ -2142,12 +2153,110 @@ impl Default for EntityStore {
             nearby: None,
             item_eids: Vec::new(),
             container_cart_eids: Vec::new(),
+            tnt_minecart_eids: Vec::new(),
+            orb_eids: Vec::new(),
             capture_removals: false,
             removal_events: std::collections::VecDeque::new(),
             removal_causes: FxHashMap::default(),
             last_compact_tick: u64::MAX,
+            misplaced_hint: 0,
             compact_scratch: Vec::new(),
         }
+    }
+}
+
+/// Dynamic spatial-island connected-components partition over active players'
+/// `(sim_dist + 2)` chunk bounding boxes (DE4 Stage A).
+///
+/// Rebuilt only when a player crosses a chunk boundary or joins/leaves. Disjoint
+/// islands (e.g. 50 scattered players in `night50`) get distinct island IDs, while
+/// players whose simulation radii overlap merge deterministically into one island.
+#[derive(Clone, Debug, Default)]
+pub struct SpatialIslands {
+    /// Cached `(min_cx, max_cx, min_cz, max_cz)` chunk bounds per island.
+    islands: Vec<(i32, i32, i32, i32)>,
+    /// Last sorted `(player_chunk_x, player_chunk_z, radius)` input key.
+    last_key: Vec<(i32, i32, i32)>,
+}
+
+impl SpatialIslands {
+    /// Rebuild connected components iff the player chunk key changed.
+    /// Returns `true` when rebuilt.
+    pub fn update(&mut self, players: impl Iterator<Item = (i32, i32, i32)>) -> bool {
+        let mut key: Vec<(i32, i32, i32)> = players.collect();
+        key.sort_unstable();
+        key.dedup();
+        if key == self.last_key {
+            return false;
+        }
+        self.last_key = key;
+        self.islands.clear();
+        let m = self.last_key.len();
+        if m == 0 {
+            return true;
+        }
+        // Union-find over overlapping `(cx ± r, cz ± r)` chunk boxes.
+        let mut parent: Vec<usize> = (0..m).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for i in 0..m {
+            let (xi, zi, ri) = self.last_key[i];
+            for j in (i + 1)..m {
+                let (xj, zj, rj) = self.last_key[j];
+                let reach = ri.saturating_add(rj);
+                if (xi - xj).abs() <= reach && (zi - zj).abs() <= reach {
+                    let a = find(&mut parent, i);
+                    let b = find(&mut parent, j);
+                    if a != b {
+                        if a < b {
+                            parent[b] = a;
+                        } else {
+                            parent[a] = b;
+                        }
+                    }
+                }
+            }
+        }
+        let mut bounds: FxHashMap<usize, (i32, i32, i32, i32)> = FxHashMap::default();
+        for i in 0..m {
+            let root = find(&mut parent, i);
+            let (x, z, r) = self.last_key[i];
+            let entry = bounds
+                .entry(root)
+                .or_insert((x - r, x + r, z - r, z + r));
+            entry.0 = entry.0.min(x - r);
+            entry.1 = entry.1.max(x + r);
+            entry.2 = entry.2.min(z - r);
+            entry.3 = entry.3.max(z + r);
+        }
+        self.islands.extend(bounds.into_values());
+        self.islands.sort_unstable();
+        true
+    }
+
+    /// Number of disjoint active spatial islands.
+    #[inline]
+    pub fn island_count(&self) -> usize {
+        self.islands.len()
+    }
+
+    /// Island index owning chunk `(cx, cz)`, or `None` if outside all islands.
+    #[inline]
+    pub fn island_of_chunk(&self, cx: i32, cz: i32) -> Option<usize> {
+        self.islands
+            .iter()
+            .position(|&(x0, x1, z0, z1)| cx >= x0 && cx <= x1 && cz >= z0 && cz <= z1)
+    }
+
+    /// Bounding boxes `(min_cx, max_cx, min_cz, max_cz)` of all islands.
+    #[inline]
+    pub fn bounds(&self) -> &[(i32, i32, i32, i32)] {
+        &self.islands
     }
 }
 
@@ -2446,6 +2555,35 @@ impl ItemGrid {
         false
     }
 
+    /// True if any item *other than* `exclude_eid` is indexed in a 32x32 cell
+    /// overlapping `[lo_x, hi_x] × [lo_z, hi_z]`. Avoids queuing serial
+    /// `ItemMergeCheck` hooks for solitary ground items.
+    #[inline]
+    pub fn has_other_in_cell_range(
+        &self,
+        (lo_x, lo_z): (f64, f64),
+        (hi_x, hi_z): (f64, f64),
+        exclude_eid: i32,
+    ) -> bool {
+        if self.count <= 1 {
+            return false;
+        }
+        let cx0 = lo_x.div_euclid(GRID_CELL) as i32;
+        let cx1 = hi_x.div_euclid(GRID_CELL) as i32;
+        let cz0 = lo_z.div_euclid(GRID_CELL) as i32;
+        let cz1 = hi_z.div_euclid(GRID_CELL) as i32;
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                if let Some(v) = self.cells.get(&(cx, cz)) {
+                    if v.len() >= 2 || (v.len() == 1 && v[0] != exclude_eid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn insert(&mut self, x: f64, z: f64, eid: i32) {
         let cell = (x.div_euclid(GRID_CELL) as i32, z.div_euclid(GRID_CELL) as i32);
         self.cells.entry(cell).or_default().push(eid);
@@ -2580,6 +2718,7 @@ impl EntityStore {
     }
 
     fn insert_unchecked(&mut self, e: NonPlayerEntity) {
+        self.misplaced_hint = self.misplaced_hint.saturating_add(1);
         self.index.insert(e.eid, self.entries.len());
         // Keep the item grid in step. Vanilla's `LevelEntityGetter` is a live
         // view of the section storage, so an entity `addFreshEntity` inserts is
@@ -2592,6 +2731,10 @@ impl EntityStore {
             if !e.removed {
                 self.item_grid.insert(e.pos.x, e.pos.z, e.eid);
             }
+        } else if matches!(e.data, EntData::Orb { .. }) {
+            self.orb_eids.push(e.eid);
+        } else if matches!(e.data, EntData::MinecartTnt { .. }) {
+            self.tnt_minecart_eids.push(e.eid);
         } else if matches!(
             &e.data,
             EntData::Minecart(c)
@@ -2621,6 +2764,7 @@ impl EntityStore {
 
     pub fn get_mut(&mut self, eid: i32) -> Option<&mut NonPlayerEntity> {
         let i = *self.index.get(&eid)?;
+        self.misplaced_hint = self.misplaced_hint.saturating_add(1);
         if let Some(nearby) = &mut self.nearby {
             nearby.mark(i, eid);
         }
@@ -2645,6 +2789,42 @@ impl EntityStore {
         &self.container_cart_eids
     }
 
+    /// Live eids of all `EntData::MinecartTnt` entities currently in this store.
+    #[inline]
+    pub fn tnt_minecart_eids(&self) -> &[i32] {
+        &self.tnt_minecart_eids
+    }
+
+    /// Live eids of all `EntData::Orb` entities currently in this store.
+    #[inline]
+    pub fn orb_eids(&self) -> &[i32] {
+        &self.orb_eids
+    }
+
+    /// Pack dense 40-byte [`EntityHot`] spatial records into `out` for cache-dense
+    /// SoA broad-phase scans across all entities in the store.
+    pub fn collect_hot(&self, out: &mut Vec<EntityHot>) {
+        out.clear();
+        out.reserve(self.entries.len().saturating_sub(out.capacity()));
+        for e in &self.entries {
+            let (w, h) = e.kind.dims();
+            let mut flags = 0u32;
+            if e.removed {
+                flags |= EntityHot::FLAG_REMOVED;
+            }
+            if matches!(e.data, EntData::Mob(_)) {
+                flags |= EntityHot::FLAG_MOB;
+            }
+            out.push(EntityHot {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                eid: e.eid,
+                flags,
+                half_xz: w * 0.5,
+                height: h,
+            });
+        }
+    }
+
     /// Read-only view of the per-tick non-spectator `PlayerGrid` (for `PlayerView`).
     #[inline]
     pub fn player_grid(&self) -> &PlayerGrid {
@@ -2663,6 +2843,7 @@ impl EntityStore {
     /// bulk `entries_and_grid_mut` movement pass.
     #[inline]
     pub fn mark_nearby_moved(&mut self, slot: usize, eid: i32) {
+        self.misplaced_hint = self.misplaced_hint.saturating_add(1);
         if let Some(nearby) = &mut self.nearby {
             nearby.mark(slot, eid);
         }
@@ -2688,6 +2869,9 @@ impl EntityStore {
         }
         let cadence_due = self.last_compact_tick == u64::MAX
             || tick_count.saturating_sub(self.last_compact_tick) >= SPATIAL_TILE_COMPACT_CADENCE;
+        if !cadence_due && self.misplaced_hint.saturating_mul(4) <= n {
+            return false;
+        }
 
         self.compact_scratch.clear();
         self.compact_scratch.reserve(n.saturating_sub(self.compact_scratch.capacity()));
@@ -2744,6 +2928,7 @@ impl EntityStore {
         }
         self.nearby = None;
         self.last_compact_tick = tick_count;
+        self.misplaced_hint = 0;
         true
     }
 
@@ -2810,6 +2995,14 @@ impl EntityStore {
             self.item_grid.forget(eid);
             if let Some(pos) = self.item_eids.iter().position(|&id| id == eid) {
                 self.item_eids.swap_remove(pos);
+            }
+        } else if matches!(self.entries[i].data, EntData::Orb { .. }) {
+            if let Some(pos) = self.orb_eids.iter().position(|&id| id == eid) {
+                self.orb_eids.swap_remove(pos);
+            }
+        } else if matches!(self.entries[i].data, EntData::MinecartTnt { .. }) {
+            if let Some(pos) = self.tnt_minecart_eids.iter().position(|&id| id == eid) {
+                self.tnt_minecart_eids.swap_remove(pos);
             }
         } else if matches!(
             &self.entries[i].data,
@@ -2980,6 +3173,32 @@ impl EntityStore {
         for (x, y, z) in players {
             self.player_grid.insert(x, y, z);
         }
+    }
+}
+
+/// Compact 40-byte SoA record of hot entity spatial data for broad-phase scans
+/// (1.6 entries per 64-byte cache line vs ~1+ KiB per full `NonPlayerEntity`).
+#[derive(Clone, Copy, Debug)]
+pub struct EntityHot {
+    pub pos: [f64; 3],
+    pub eid: i32,
+    pub flags: u32,
+    pub half_xz: f32,
+    pub height: f32,
+}
+
+impl EntityHot {
+    pub const FLAG_REMOVED: u32 = 1 << 0;
+    pub const FLAG_MOB: u32 = 1 << 1;
+
+    #[inline]
+    pub fn is_removed(&self) -> bool {
+        (self.flags & Self::FLAG_REMOVED) != 0
+    }
+
+    #[inline]
+    pub fn is_mob(&self) -> bool {
+        (self.flags & Self::FLAG_MOB) != 0
     }
 }
 
@@ -3677,5 +3896,18 @@ mod spatial_tile_compaction_tests {
             assert_eq!(w[0].1, w[1].0, "batches must be contiguous");
         }
         assert!(batches.iter().all(|&(a, b)| a < b));
+    }
+
+    #[test]
+    fn spatial_islands_splits_disjoint_players_and_merges_overlapping_ones() {
+        let mut islands = SpatialIslands::default();
+        assert!(islands.update([(0, 0, 10), (100, 0, 10), (-100, 50, 10)].into_iter()));
+        assert_eq!(islands.island_count(), 3);
+        assert!(!islands.update([(100, 0, 10), (0, 0, 10), (-100, 50, 10)].into_iter()));
+        assert!(islands.island_of_chunk(0, 0).is_some());
+        assert!(islands.island_of_chunk(50, 50).is_none());
+        assert!(islands.update([(0, 0, 10), (15, 0, 10), (-100, 50, 10)].into_iter()));
+        assert_eq!(islands.island_count(), 2);
+        assert_eq!(islands.island_of_chunk(0, 0), islands.island_of_chunk(15, 0));
     }
 }

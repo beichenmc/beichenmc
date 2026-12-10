@@ -106,11 +106,12 @@ class LoopbackPlayBot:
     """Minimal pure-Python Java 26.4 TCP client for PGO training of beichen-net,
     zlib packet framing, chunk batch streaming, entity sync, and movement ticks."""
 
-    def __init__(self, host: str, port: int, name: str, idx: int):
+    def __init__(self, host: str, port: int, name: str, idx: int, patrol_radius: float = 48.0):
         self.host = host
         self.port = port
         self.name = name
         self.idx = idx
+        self.patrol_radius = patrol_radius
         self.threshold = -1
         self.joined = False
         self.rx_packets = 0
@@ -232,9 +233,12 @@ class LoopbackPlayBot:
                     self._send_packet(sock, C2S_CFG_FINISH)
                     break
 
-            # 4. Play phase: drain incoming chunks/entity updates & walk in a small circle
+            # 4. Play phase: drain incoming chunks/entity updates & walk smoothly across
+            # chunk borders (~48-block radius patrol) to exercise chunk streaming, view
+            # ticket shifts, entity-sync pairing, and movement physics.
             self.joined = True
-            pos = None
+            origin = None
+            cur_x, cur_y, cur_z = 0.0, 64.0, 0.0
             loaded_sent = False
             next_move = time.monotonic() + 0.25
             tick_i = 0
@@ -251,10 +255,14 @@ class LoopbackPlayBot:
                         x, y, z, y_rot, x_rot = 0.0, 64.0, 0.0, 0.0, 0.0
                         if len(data) >= off + 56:
                             x, y, z, _dx, _dy, _dz, y_rot, x_rot = struct.unpack_from(">ddddddff", data, off)
-                            pos = (x, y, z)
+                            cur_x, cur_y, cur_z = x, y, z
+                            if origin is None:
+                                origin = (x, y, z)
                         elif len(data) >= off + 24:
                             x, y, z = struct.unpack_from(">ddd", data, off)
-                            pos = (x, y, z)
+                            cur_x, cur_y, cur_z = x, y, z
+                            if origin is None:
+                                origin = (x, y, z)
                         ack = _enc_varint(tp_id) + struct.pack(">dddff", x, y, z, y_rot, x_rot)
                         self._send_packet(sock, C2S_PLAY_ACCEPT_TELEPORT, ack)
                     elif pid == S2C_PLAY_GAME_EVENT:
@@ -267,19 +275,26 @@ class LoopbackPlayBot:
                     pass
 
                 now = time.monotonic()
-                if pos is not None and now >= next_move:
+                if origin is not None and now >= next_move:
                     if not loaded_sent:
                         self._send_packet(sock, C2S_PLAY_PLAYER_LOADED)
                         loaded_sent = True
                     next_move = now + 0.05
                     tick_i += 1
-                    angle = (tick_i * 0.15) + (self.idx * 1.57)
-                    # Gentle 0.15-block circle around spawn to trigger movement + entity-sync packets
-                    mx = pos[0] + math.cos(angle) * 0.15
-                    my = pos[1]
-                    mz = pos[2] + math.sin(angle) * 0.15
-                    yaw = (angle * 57.29578) % 360.0
-                    move_payload = struct.pack(">dddffB", mx, my, mz, yaw, 0.0, 1)
+                    # Smooth <=0.22 block/tick walk along a wide figure-8/orbit crossing
+                    # multiple 16x16 chunk boundaries per bot.
+                    heading = (self.idx * 0.785398) + (tick_i * 0.025)
+                    target_x = origin[0] + math.cos(heading) * self.patrol_radius
+                    target_z = origin[2] + math.sin(heading * 2.0) * (self.patrol_radius * 0.75)
+                    dx = target_x - cur_x
+                    dz = target_z - cur_z
+                    dist = math.hypot(dx, dz)
+                    step_len = min(0.22, dist)
+                    if dist > 1e-4:
+                        cur_x += (dx / dist) * step_len
+                        cur_z += (dz / dist) * step_len
+                    yaw = (math.degrees(math.atan2(-dx, dz))) % 360.0
+                    move_payload = struct.pack(">dddffB", cur_x, cur_y, cur_z, yaw, 0.0, 1)
                     self._send_packet(sock, C2S_PLAY_MOVE_POS_ROT, move_payload)
                     self._send_packet(sock, C2S_PLAY_CLIENT_TICK_END)
                     self.tx_moves += 1
@@ -416,8 +431,10 @@ def main() -> int:
     ap.add_argument("--overworld-radius", type=int, default=256, help="Overworld pregen radius in blocks")
     ap.add_argument("--nether-radius", type=int, default=192, help="Nether pregen radius in blocks")
     ap.add_argument("--end-radius", type=int, default=192, help="End pregen radius in blocks")
-    ap.add_argument("--tick-seconds", type=float, default=10.0, help="Live tick workload duration in seconds")
-    ap.add_argument("--clients", type=int, default=4, help="Loopback Java 26.4 bot clients during live tick phase (0 to disable)")
+    ap.add_argument("--tick-seconds", type=float, default=12.0, help="Live tick workload duration in seconds")
+    ap.add_argument("--readback-seconds", type=float, default=6.0, help="Post-restart Anvil .mca read-back workload duration in seconds (0 to disable)")
+    ap.add_argument("--clients", type=int, default=8, help="Loopback Java 26.4 bot clients during live tick & read-back phases (0 to disable)")
+    ap.add_argument("--mobs", type=int, default=160, help="Mob entities summoned for AI/physics/parallel entity-sync PGO coverage")
     ap.add_argument("--keep-workdir", action="store_true", help="Keep temporary server directory")
     args = ap.parse_args()
 
@@ -490,22 +507,35 @@ bind = "127.0.0.1"
             if args.end_radius > 0:
                 run_pregen(rcon, "minecraft:the_end", args.end_radius)
 
-            # Phase 2: Live tick-loop workload (entities, AI, physics, lighting, commands, saves)
-            # + loopback Java 26.4 bot clients exercising beichen-net, zlib framing, chunk streaming,
-            # entity sync, and player movement ticks.
-            print(f"[pgo-train] starting live tick workload ({args.tick_seconds:.1f}s, clients={args.clients})...", flush=True)
+            # Phase 2: Live tick-loop workload (entities, AI, physics, lighting, redstone,
+            # fluids, TNT explosions, combat/damage, commands, saves) + loopback Java 26.4
+            # bot clients crossing chunk borders to exercise beichen-net, zlib framing,
+            # chunk streaming, entity sync, and player movement ticks.
+            print(f"[pgo-train] starting live tick workload ({args.tick_seconds:.1f}s, clients={args.clients}, mobs={args.mobs})...", flush=True)
             setup_cmds = [
-                "forceload add -64 -64 64 64",
+                "forceload add -80 -80 80 80",
                 "time set day",
                 "weather clear",
-                "fill -8 100 -8 8 104 8 minecraft:stone",
-                "fill -6 101 -6 6 103 6 minecraft:air",
+                "fill -16 100 -16 16 104 16 minecraft:stone",
+                "fill -14 101 -14 14 103 14 minecraft:air",
                 "fill -4 101 -4 4 101 4 minecraft:glowstone",
+                # Redstone wire + repeater + piston circuit & flowing water for block/fluid ticks.
+                "fill -10 105 -2 -4 105 -2 minecraft:redstone_wire",
+                "setblock -11 105 -2 minecraft:redstone_block",
+                "setblock -3 105 -2 minecraft:repeater[facing=west,delay=2]",
+                "setblock -2 105 -2 minecraft:piston[facing=east]",
+                "setblock -1 105 -2 minecraft:stone",
+                "setblock 0 106 8 minecraft:water",
+                "fill -2 105 6 2 105 10 minecraft:air",
             ]
-            for mob in ("zombie", "skeleton", "cow", "sheep", "pig", "chicken", "creeper", "spider"):
-                for i in range(4):
-                    x = -12 + i * 8
-                    setup_cmds.append(f"summon minecraft:{mob} {x} 106 {i * 3 - 4}")
+            mob_types = ("zombie", "skeleton", "cow", "sheep", "pig", "chicken", "creeper", "spider")
+            mob_count = max(0, args.mobs)
+            for idx in range(mob_count):
+                mob = mob_types[idx % len(mob_types)]
+                ring = idx // len(mob_types)
+                x = -40 + (idx % 10) * 9
+                z = -40 + (ring % 10) * 9
+                setup_cmds.append(f"summon minecraft:{mob} {x} 106 {z}")
 
             for c in setup_cmds:
                 try:
@@ -513,44 +543,58 @@ bind = "127.0.0.1"
                 except Exception as e:
                     print(f"[pgo-train] note: cmd '{c}' -> {e}", flush=True)
 
-            bot_stop = threading.Event()
-            bots = []
-            bot_threads = []
-            for i in range(max(0, args.clients)):
-                bot = LoopbackPlayBot("127.0.0.1", game_port, f"PgoBot{i}", i)
-                bots.append(bot)
-                t = threading.Thread(target=bot.run, args=(bot_stop,), daemon=True)
-                t.start()
-                bot_threads.append(t)
+            def run_bot_wave(duration_s: float, label: str, extra_cmds: list) -> None:
+                bot_stop = threading.Event()
+                bots = []
+                bot_threads = []
+                for i in range(max(0, args.clients)):
+                    bot = LoopbackPlayBot("127.0.0.1", game_port, f"PgoBot{i}", i, patrol_radius=48.0)
+                    bots.append(bot)
+                    t = threading.Thread(target=bot.run, args=(bot_stop,), daemon=True)
+                    t.start()
+                    bot_threads.append(t)
 
-            t_end = time.monotonic() + args.tick_seconds
-            step = 0
-            while time.monotonic() < t_end:
-                time.sleep(1.5)
-                step += 1
-                try:
-                    if step % 2 == 1:
-                        rcon.cmd("tps")
-                    else:
-                        rcon.cmd("time add 200")
-                except Exception:
-                    pass
+                t_end = time.monotonic() + duration_s
+                step = 0
+                while time.monotonic() < t_end:
+                    time.sleep(1.5)
+                    step += 1
+                    try:
+                        if step <= len(extra_cmds):
+                            rcon.cmd(extra_cmds[step - 1])
+                        elif step % 2 == 1:
+                            rcon.cmd("tps")
+                        else:
+                            rcon.cmd("time add 200")
+                    except Exception:
+                        pass
 
-            bot_stop.set()
-            for t in bot_threads:
-                t.join(timeout=3.0)
-            if bots:
-                joined = sum(1 for b in bots if b.joined)
-                rx_pkts = sum(b.rx_packets for b in bots)
-                rx_kib = sum(b.rx_bytes for b in bots) / 1024.0
-                tx_moves = sum(b.tx_moves for b in bots)
-                errs = [b.err for b in bots if b.err]
-                print(
-                    f"[pgo-train] loopback clients: {joined}/{len(bots)} joined play, "
-                    f"rx={rx_pkts} packets ({rx_kib:.1f} KiB), tx={tx_moves} move ticks"
-                    + (f", notes={errs[:2]}" if errs else ""),
-                    flush=True,
-                )
+                bot_stop.set()
+                for t in bot_threads:
+                    t.join(timeout=3.0)
+                if bots:
+                    joined = sum(1 for b in bots if b.joined)
+                    rx_pkts = sum(b.rx_packets for b in bots)
+                    rx_kib = sum(b.rx_bytes for b in bots) / 1024.0
+                    tx_moves = sum(b.tx_moves for b in bots)
+                    errs = [b.err for b in bots if b.err]
+                    print(
+                        f"[pgo-train] {label} loopback clients: {joined}/{len(bots)} joined play, "
+                        f"rx={rx_pkts} packets ({rx_kib:.1f} KiB), tx={tx_moves} move ticks"
+                        + (f", notes={errs[:2]}" if errs else ""),
+                        flush=True,
+                    )
+
+            # Live phase dynamic commands: toggle redstone, detonate TNT, apply combat damage & effects.
+            live_cmds = [
+                "setblock -11 105 -2 minecraft:air",
+                "summon minecraft:tnt 10 106 10",
+                "setblock -11 105 -2 minecraft:redstone_block",
+                "damage @e[type=minecraft:zombie,limit=12] 4 minecraft:generic",
+                "effect give @e[type=minecraft:skeleton,limit=8] minecraft:speed 10 1",
+                "setblock -11 105 -2 minecraft:air",
+            ]
+            run_bot_wave(args.tick_seconds, "live", live_cmds)
 
             try:
                 rcon.cmd("save-all")
@@ -566,7 +610,41 @@ bind = "127.0.0.1"
         except subprocess.TimeoutExpired:
             proc.terminate()
             rc = proc.wait(timeout=15.0)
-        print(f"[pgo-train] server exited rc={rc}", flush=True)
+        print(f"[pgo-train] phase 1+2 server exited rc={rc}", flush=True)
+
+        # Phase 3: Cold restart against the saved Anvil `.mca` world so chunk
+        # disk load, zlib inflate, NBT chunk decode, light read-back, and chunk
+        # streaming from disk receive PGO coverage alongside fresh chunkgen.
+        if args.readback_seconds > 0 and rc == 0:
+            print(f"[pgo-train] phase 3: restarting against saved Anvil regions ({args.readback_seconds:.1f}s read-back)...", flush=True)
+            proc = subprocess.Popen(
+                [str(bin_path), str(workdir / "server.toml")],
+                cwd=str(workdir),
+                env=env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+            rcon = wait_for_rcon(rcon_port, rcon_pass, proc, log_path, timeout_s=90.0)
+            try:
+                # Spread bots across already-persisted regions to force Anvil `.mca` read-back.
+                readback_cmds = [
+                    "forceload add -160 -160 160 160",
+                    "tps",
+                    "forceload remove all",
+                ]
+                run_bot_wave(args.readback_seconds, "readback", readback_cmds)
+                try:
+                    rcon.cmd("stop")
+                except Exception:
+                    pass
+            finally:
+                rcon.close()
+            try:
+                rc = proc.wait(timeout=45.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                rc = proc.wait(timeout=15.0)
+            print(f"[pgo-train] phase 3 read-back server exited rc={rc}", flush=True)
     finally:
         if proc.poll() is None:
             proc.kill()

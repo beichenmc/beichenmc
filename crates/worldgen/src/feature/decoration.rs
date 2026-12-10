@@ -106,7 +106,7 @@ pub fn apply_biome_decoration_staged(
     outer: Option<&dyn OuterReads>,
     shape_updater: Option<std::sync::Arc<dyn crate::structure::world::ShapeUpdater>>,
     data: Option<std::sync::Arc<crate::worldgen_data::WorldgenData>>,
-    decorated_before: Option<rustc_hash::FxHashSet<(i32, i32)>>,
+    decorated_before: Option<u16>,
 ) -> Result<(), crate::feature::region::DecorationError> {
     let step_data = registry.step_features(preset);
     // The decorated chunk's level height accessor: `getWritableArea` and the
@@ -131,25 +131,21 @@ pub fn apply_biome_decoration_staged(
     let decoration_seed = random.set_decoration_seed(worldgen.seed, origin.x, origin.z);
 
     // `possibleBiomes` is the union of the 3×3 chunks' biome palettes,
-    // retained by the biome source's possible biomes
-    // (`ChunkGenerator`).
+    // retained by the biome source's possible biomes (`ChunkGenerator`).
+    // Uses the precomputed per-chunk `[u64; 4]` biome bitmask (9 bit-ORs instead of 13,824 iters).
     let mut biome_mask = [0u64; 4];
     let mut biome_overflow: Vec<u16> = Vec::new();
     for dz in -1..=1 {
         for dx in -1..=1 {
             let (cx, cz) = (center.0 + dx, center.1 + dz);
             let chunk = chunks.chunk(cx, cz);
-            let section_count = chunk.sections.section_count();
-            for section_index in 0..section_count {
-                let section = chunk.sections.biome_section(section_index);
-                for &biome in section {
-                    let b = biome as usize;
-                    let w = b >> 6;
-                    if w < biome_mask.len() {
-                        biome_mask[w] |= 1u64 << (b & 63);
-                    } else if !biome_overflow.contains(&biome) {
-                        biome_overflow.push(biome);
-                    }
+            let (mask, overflow) = chunk.sections.present_biomes_mask();
+            for wi in 0..4 {
+                biome_mask[wi] |= mask[wi];
+            }
+            for &biome in overflow {
+                if !biome_overflow.contains(&biome) {
+                    biome_overflow.push(biome);
                 }
             }
         }

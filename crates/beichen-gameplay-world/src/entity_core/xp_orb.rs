@@ -187,6 +187,9 @@ pub fn scan_orb_merges_for_bench(server: &mut beichen_state::ServerState, eid: i
 }
 
 pub(super) fn scan_orb_merges_impl(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) {
+    if server.level(level).entities.orb_eids().len() <= 1 {
+        return;
+    }
     let (value, pos) = {
         let Some(e) = server.entity_of(eid) else { return };
         match &e.data {
@@ -289,6 +292,9 @@ pub(super) fn tick_orb(server: &mut beichen_state::ServerState, eid: i32, level:
 pub fn orb_pickup_scan(server: &mut beichen_state::ServerState, pid: i32) {
     let (pos, pose, scale, level, vehicle) = {
         let Some(p) = server.players().players.get(&pid) else { return };
+        if server.level(p.level).entities.orb_eids().is_empty() {
+            return;
+        }
         (
             p.pos,
             p.pose,
@@ -462,8 +468,14 @@ pub(super) fn award_orbs(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: Vec3, ro
 /// `pos` (`orb.count++`, `orb.age = 0`).
 pub(super) fn try_merge_existing_orb(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: Vec3, value: i32) -> bool {
     let lane = ctx.world_ticks_mut().random.next_int_bound(40);
+    let entities = &ctx.level().entities;
+    let orb_eids = entities.orb_eids();
+    if orb_eids.is_empty() {
+        return false;
+    }
     let area = Aabb::new(pos.x - 0.5, pos.y - 0.5, pos.z - 0.5, pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
-    let target = ctx.level().entities.iter().find_map(|e| {
+    let target = orb_eids.iter().find_map(|&orb_eid| {
+        let e = entities.get(orb_eid)?;
         if e.removed {
             return None;
         }

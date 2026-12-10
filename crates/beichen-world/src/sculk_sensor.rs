@@ -496,16 +496,21 @@ fn handle_listener(
 pub fn tick_sensors<A: LevelAccess>(access: &mut A) {
     let mut i = 0;
     loop {
-        let (pos, calibrated) = {
-            let list = &access.world().sculk_sensors;
-            let Some((pos, _)) = list.get(i) else { break };
-            let calibrated = access.world().block_state(*pos).block().name() == CALIBRATED_SENSOR;
-            (*pos, calibrated)
+        let pos = match access.world().sculk_sensors.get(i) {
+            Some((pos, s)) => {
+                if s.vibration.is_idle() {
+                    i += 1;
+                    continue;
+                }
+                *pos
+            }
+            None => break,
         };
         if !access.world().should_tick_block_entity_at(pos) {
             i += 1;
             continue;
         }
+        let calibrated = access.world().block_state(pos).block().name() == CALIBRATED_SENSOR;
         let mut data = std::mem::take(&mut access.world_mut().sculk_sensors[i].1.vibration);
         let user = SensorUser { pos, calibrated, back_signal: 0 };
         vibration::tick(access, &mut data, &user);
@@ -568,8 +573,13 @@ impl World {
                     .collect()
             })
             .unwrap_or_default();
+        if found.is_empty() {
+            return;
+        }
+        let existing: rustc_hash::FxHashSet<BlockPos> =
+            self.sculk_sensors.iter().map(|(q, _)| *q).collect();
         for (p, tag) in found {
-            if self.sculk_sensors.iter().any(|(q, _)| *q == p) {
+            if existing.contains(&p) {
                 continue;
             }
             let calibrated = tag.get_str("id").is_some_and(|id| id.ends_with("calibrated_sculk_sensor"));

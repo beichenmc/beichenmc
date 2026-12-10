@@ -24,6 +24,39 @@ use mc_protocol::{Decode, Encode};
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
+thread_local! {
+    /// Active tick-thread host pointer for the current synchronous guest call window.
+    /// Replaces `for_each_ctx(|c| install_server/clear_server)` (2 * N `wasmtime::Store`
+    /// touches per crossing) with a single TLS `Cell` swap + RAII restore guard (`ET6`).
+    static ACTIVE_SERVER: std::cell::Cell<Option<NonNull<dyn HostOps>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard restoring the previous `ACTIVE_SERVER` pointer on drop (supports nesting).
+pub(super) struct ServerWindowGuard {
+    prev: Option<NonNull<dyn HostOps>>,
+}
+
+impl ServerWindowGuard {
+    /// Open a guest-call window pointing `ACTIVE_SERVER` at `server` until dropped.
+    ///
+    /// # Safety
+    /// `server` is `None` or points to a live `HostOps` valid for the lifetime of this guard,
+    /// accessed only through this window on the single tick thread while guests run.
+    #[inline]
+    pub(super) unsafe fn enter(server: Option<NonNull<dyn HostOps>>) -> Self {
+        let prev = ACTIVE_SERVER.replace(server);
+        Self { prev }
+    }
+}
+
+impl Drop for ServerWindowGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_SERVER.set(self.prev);
+    }
+}
+
 pub use beichen_state::permissions::{PermissionCache, permission_hint};
 
 use beichen_plugin_types::host::{HealthDisplaySpec, TabListSpec};
@@ -55,7 +88,7 @@ pub struct SidebarState {
     pub lines: Vec<(String, i32, Text)>,
     /// Value column per owner (`set-sidebar-values`, sent as
     /// `NumberFormat.fixed`); an owner with no entry shows the blank format.
-    pub values: HashMap<String, Text>,
+    pub values: FxHashMap<String, Text>,
 }
 
 /// The scoreboard objectives the health column lives on (`R-NEW-health`):
@@ -112,8 +145,15 @@ pub struct PluginState {
     pub data: serde_yaml::Mapping,
     /// Whether `data` changed since last save (batched like `DataStore`).
     pub data_dirty: bool,
+    /// Shared flag across all loaded plugins signaling at least one plugin has pending
+    /// `data.yml` persistence work, so `Plugins::begin_tick()` is O(1) when idle.
+    pub(crate) any_data_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set when a periodic `data.yml` flush the disk refused was reported (`flush_data_queued`); the next tick marks the store dirty again.
     pub data_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic sequence of background `flush_data_queued` jobs submitted for this plugin's `data.yml`.
+    data_flush_seq: u64,
+    /// Completion tracker `(completed_seq, condvar)` for background `flush_data_queued` jobs.
+    data_flush_sync: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     /// Ticks between `data.yml` flushes (`DataStore.saveTask` parity ~20 s).
     save_countdown: u32,
     /// Persistence root — `<plugins_dir>/<plugin>/` for each plugin
@@ -124,6 +164,11 @@ pub struct PluginState {
     pub rng: rand::rngs::StdRng,
     /// Tick counter (host-side pacing).
     pub tick: u64,
+    /// Shared server tick counter so `take_block_budget()` resets lazily per tick without
+    /// `Plugins::begin_tick()` touching every plugin store.
+    pub(crate) shared_tick: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Tick stamp of the current `block_budget` window.
+    block_budget_tick: u64,
     /// Console-reply capture stack — one frame per in-flight `on-command`
     /// dispatch (`docs/plugin-api.md` § "Dispatch semantics"): a nested
     /// `run-command-as-console` pushes its own frame so the nested
@@ -138,8 +183,10 @@ pub struct PluginState {
     pub uuid_index: HashMap<Uuid, i32>,
     /// `server.set-permission-cache` hints, read after the permission snapshot.
     pub perm_cache: PermissionCache,
+    /// True once at least one entry has been written to `perm_cache` (avoids `RwLock::read` when empty).
+    pub(crate) perm_cache_nonempty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `world.set-block`/`set-blocks` writes left this tick (0.2 spec:
-    /// 4096/tick/plugin). Reset by `PluginGame::on_tick`.
+    /// 4096/tick/plugin). Reset lazily on new tick in `take_block_budget()`.
     pub block_budget: u32,
     /// `egress.http-deliver`'s worker (`plugins/http_worker.rs`), started by
     /// this plugin's first delivery: `None` until then, so a plugin that
@@ -159,15 +206,20 @@ pub struct PluginState {
     /// egress blocklist re-admits for this plugin (S13; absent → every
     /// private/loopback destination refused).
     pub egress_allow: Vec<String>,
+    /// Cached parsed `[egress] allow-hosts` entries (built lazily on first egress call or load).
+    pub(crate) egress_allow_parsed: Option<Vec<crate::http_worker::AllowEntry>>,
     /// The manifest's `[server] allow-console-commands` capability — the
     /// only way `server.run-command-as-console` runs (S15; absent → the
     /// call is a no-op WARN, so a new guest gets nothing by default).
     pub console_commands: bool,
     /// One-shot WARN dedup for a refused `run-command-as-console`.
     pub console_warned: bool,
-    /// Bytes the plugin data directory holds: counted from its files when the plugin loads (so no store operation walks the directory on
-    /// the tick thread), then kept current by the guest's own writes (`storage.rs` `store_total`).
-    pub store_bytes: u64,
+    /// Bytes the plugin data directory holds: lazily counted on first write/append/total check
+    /// (avoiding recursive directory walks during server boot), then kept current by guest writes.
+    pub store_bytes: Option<u64>,
+    /// Validated relative path → resolved `PathBuf` cache for `resolve_store_path` (avoids per-call
+    /// `lstat`/`symlink_metadata` syscalls on the tick thread; invalidated on remove/rename).
+    pub(crate) resolved_paths: std::cell::RefCell<FxHashMap<String, PathBuf>>,
     /// The bytes the store books for each data file it wrote (`storage.rs` `account`), so a queued write that fails can be
     /// taken back (`reconcile_failed`).
     pub store_booked: HashMap<PathBuf, u64>,
@@ -209,7 +261,6 @@ impl PluginState {
             .ok()
             .and_then(|s| serde_yaml::from_str::<serde_yaml::Mapping>(&s).ok())
             .unwrap_or_default();
-        let store_bytes = super::api::storage::dir_bytes(&store_dir);
         Self {
             teams: HashMap::new(),
             sidebar: SidebarState::default(),
@@ -223,7 +274,13 @@ impl PluginState {
             events: None,
             data,
             data_dirty: false,
+            any_data_dirty: std::sync::Arc::default(),
             data_refused: std::sync::Arc::default(),
+            data_flush_seq: 0,
+            data_flush_sync: std::sync::Arc::new((
+                std::sync::Mutex::new(0),
+                std::sync::Condvar::new(),
+            )),
             save_countdown: 20 * 20,
             store_dir,
             rng: rand::SeedableRng::seed_from_u64(rng_seed.unwrap_or_else(|| {
@@ -233,18 +290,23 @@ impl PluginState {
                     .unwrap_or(0xE57EC7A1)
             })),
             tick: 0,
+            shared_tick: std::sync::Arc::default(),
+            block_budget_tick: 0,
             console_stack: Vec::new(),
             uuid_index: HashMap::new(),
             perm_cache: PermissionCache::default(),
+            perm_cache_nonempty: std::sync::Arc::default(),
             block_budget: SET_BLOCK_BUDGET,
             http: None,
             udp: None,
             udp_allow: Vec::new(),
             env_allow: Vec::new(),
             egress_allow: Vec::new(),
+            egress_allow_parsed: None,
             console_commands: false,
             console_warned: false,
-            store_bytes,
+            store_bytes: None,
+            resolved_paths: std::cell::RefCell::new(FxHashMap::default()),
             store_booked: HashMap::new(),
             store_failed: std::sync::Arc::default(),
             store_refused: HashSet::new(),
@@ -261,6 +323,26 @@ impl PluginState {
         }
     }
 
+    #[inline]
+    pub(crate) fn mark_data_dirty(&mut self) {
+        self.data_dirty = true;
+        self.any_data_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Wait for any background `flush_data_queued` jobs submitted for this plugin's `data.yml`.
+    fn settle_data_flushes(&self) {
+        let target = self.data_flush_seq;
+        if target == 0 {
+            return;
+        }
+        let (lock, cv) = &*self.data_flush_sync;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < target {
+            done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn data_path(&self) -> PathBuf {
         self.store_dir.join("data.yml")
     }
@@ -270,7 +352,7 @@ impl PluginState {
     pub fn tick_persistence(&mut self) {
         self.tick += 1;
         if self.data_refused.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            self.data_dirty = true;
+            self.mark_data_dirty();
         }
         if self.data_dirty {
             self.save_countdown = self.save_countdown.saturating_sub(1);
@@ -281,27 +363,53 @@ impl PluginState {
         }
     }
 
-    /// Periodic flush: serialize on the tick thread, write on the fs-writer thread. A tick that
-    /// waits for the journal stalls every player, so the write itself never runs here. The dirty
-    /// flag clears when the write is queued; a write the disk refuses is retried by a later tick (`data_refused`). The
-    /// write is `replace_file` (write, sync, rename), so a crash mid-write leaves the previous
-    /// `data.yml`, never a truncated one that would drop every plugin's KV store.
+    /// Periodic flush: clone the YAML mapping on the tick thread, then serialize
+    /// (`serde_yaml::to_string`) and atomically write (`replace_file`) on the
+    /// background `fs-writer` thread so large `data.yml` trees never cause tick spikes.
     pub fn flush_data_queued(&mut self) {
         if !self.data_dirty {
             return;
         }
-        let text = match serde_yaml::to_string(&self.data) {
-            Ok(text) => text,
-            Err(e) => {
-                tracing::warn!("plugin data.yml encode: {e}");
-                return;
-            }
-        };
         self.data_dirty = false;
+        let snapshot = self.data.clone();
+        let path = self.data_path();
+        self.data_flush_seq = self.data_flush_seq.wrapping_add(1).max(1);
+        let seq = self.data_flush_seq;
         let refused = std::sync::Arc::clone(&self.data_refused);
-        beichen_world::fswriter::write_queued_then(self.data_path(), text.into_bytes(), "plugin data.yml", move |landed| {
+        let any_dirty = std::sync::Arc::clone(&self.any_data_dirty);
+        let sync = std::sync::Arc::clone(&self.data_flush_sync);
+        beichen_world::fswriter::submit(move || {
+            struct SeqGuard {
+                seq: u64,
+                sync: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+            }
+            impl Drop for SeqGuard {
+                fn drop(&mut self) {
+                    let (lock, cv) = &*self.sync;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *done < self.seq {
+                        *done = self.seq;
+                        cv.notify_all();
+                    }
+                }
+            }
+            let _guard = SeqGuard { seq, sync };
+            let landed = match serde_yaml::to_string(&snapshot) {
+                Ok(text) => match beichen_world::fswriter::replace_file(&path, None, text.as_bytes()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("plugin data.yml: write {} failed: {e}", path.display());
+                        false
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("plugin data.yml encode: {e}");
+                    false
+                }
+            };
             if !landed {
                 refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                any_dirty.store(true, std::sync::atomic::Ordering::Release);
             }
         });
     }
@@ -313,6 +421,7 @@ impl PluginState {
         if !self.data_dirty {
             return;
         }
+        self.settle_data_flushes();
         let path = self.data_path();
         beichen_world::fswriter::settle_queued(&path);
         match serde_yaml::to_string(&self.data) {
@@ -328,8 +437,7 @@ impl PluginState {
         }
     }
 
-    /// `events.jsonl` writer, started on first use (one writer thread per
-    /// plugin that actually logs events).
+    /// `events.jsonl` writer, started on first use (backed by the shared writer thread).
     pub fn ensure_events(&mut self) -> &EventSink {
         // B14: rotate `events.jsonl` -> `events-1.jsonl` at 5 MiB (`agent.events-max-bytes`)
         // instead of `u64::MAX` so 24/7 servers never grow unbounded logs on disk.
@@ -341,6 +449,7 @@ impl PluginState {
     /// Reset the per-tick `world.set-block` write budget.
     pub fn begin_tick(&mut self) {
         self.block_budget = SET_BLOCK_BUDGET;
+        self.block_budget_tick = self.shared_tick.load(std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A player left: their personal sidebar page is forgotten, so a later
@@ -349,8 +458,29 @@ impl PluginState {
         self.personal_sidebars.remove(&player);
     }
 
-    /// Consume one `world.set-block` write from the per-tick budget.
+    /// Prune per-player maps after quit dispatch completes so offline entries never leak.
+    pub fn on_player_quit(&mut self, player: Uuid) {
+        self.personal_sidebars.remove(&player);
+        self.health_scores.remove(&player);
+        if self.perm_cache_nonempty.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(mut guard) = self.perm_cache.write() {
+                guard.remove(&player);
+                if guard.is_empty() {
+                    self.perm_cache_nonempty
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Consume one `world.set-block` write from the per-tick budget (lazily reset each tick).
+    #[inline]
     pub fn take_block_budget(&mut self) -> bool {
+        let now_tick = self.shared_tick.load(std::sync::atomic::Ordering::Relaxed);
+        if self.block_budget_tick != now_tick {
+            self.block_budget_tick = now_tick;
+            self.block_budget = SET_BLOCK_BUDGET;
+        }
         if self.block_budget == 0 {
             return false;
         }
@@ -370,12 +500,6 @@ pub(crate) struct RawSidebar {
 /// The per-plugin host context: the generated `Host` trait implementations
 /// (`api/*`) run against this.
 pub struct ServerCtx {
-    /// Back-pointer to the live [`HostOps`]. **Set only for the duration of
-    /// a synchronous guest call on the tick thread** and cleared right
-    /// after (`Plugins::window_once`'s drop guard, the load window); `None` in
-    /// between. Private: the only writer is [`Self::install_server`], whose
-    /// safety contract is what [`Self::api`] relies on to mint `&mut dyn HostOps`.
-    server: Option<NonNull<dyn HostOps>>,
     /// Name of the calling plugin (storage/log/bossbar namespace).
     pub plugin: std::sync::Arc<str>,
     /// Per-plugin persistent state (teams/sidebar models, chunk pins,
@@ -390,30 +514,47 @@ pub struct ServerCtx {
     pub(crate) sidebar_rows_scratch: Vec<Option<(Text, Option<Text>)>>,
     /// Per-player last raw WIT sidebar strings for incremental `set_player_sidebar_values` diffing.
     pub(crate) raw_personal_sidebars: FxHashMap<Uuid, RawSidebar>,
+    /// Last raw WIT shared sidebar payload for `set_sidebar_values` no-op skip.
+    pub(crate) raw_shared_sidebar: Option<RawSidebar>,
+    /// Last raw WIT tab list `(header, footer)` for `set_tab_list` no-op skip before `json_text_memo`.
+    pub(crate) raw_tab_list: Option<(String, String)>,
+    /// Cached `bossbar id -> Uuid` avoiding `format!` + MD5 per `bossbar.*` hostcall.
+    pub(crate) bossbar_uuids: FxHashMap<String, Uuid>,
 }
 
-// SAFETY: `server` is written only by the plugin bridge, which runs on the
-// tick thread and installs it for the duration of a synchronous guest call
-// (the `load_file_with_limits` prepare callback covers on-enable; the
-// `windowed` drop guard covers every later call). Within a window the game
-// slot holds the capture proxy (`Plugins::window_once`), not the real game,
-// so a hook that a hostcall fires captures its event instead of reaching the
-// host; the real `PluginGame` (and its `PluginHost`) is owned by the outer
-// hook's frame and is never reachable through the host during the call.
-// The pointer is `None` outside those windows, and the tick thread is the only
-// thread that ever drives the host, so moving a `ServerCtx` between stores
-// cannot carry a live borrow with it.
+// SAFETY: `ServerCtx` holds no live host pointer (the tick-thread host pointer lives in
+// `ACTIVE_SERVER` for the duration of synchronous guest call windows). Moving a `ServerCtx`
+// between stores cannot carry a live borrow with it.
 unsafe impl Send for ServerCtx {}
 
 impl ServerCtx {
     /// New context for `plugin`, with its own store under
     /// `<plugins_dir>/<plugin>/`.
     pub fn new(plugin: String, plugins_dir: &Path, rng_seed: Option<u64>) -> Self {
-        let state = PluginState::load(plugins_dir.join(&plugin), rng_seed);
+        Self::new_with_shared(
+            plugin,
+            plugins_dir,
+            rng_seed,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
+        )
+    }
+
+    /// New context wired to the host's shared tick counter and `any_data_dirty` flag.
+    pub(crate) fn new_with_shared(
+        plugin: String,
+        plugins_dir: &Path,
+        rng_seed: Option<u64>,
+        shared_tick: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        any_data_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let mut state = PluginState::load(plugins_dir.join(&plugin), rng_seed);
+        state.block_budget_tick = shared_tick.load(std::sync::atomic::Ordering::Relaxed);
+        state.shared_tick = shared_tick;
+        state.any_data_dirty = any_data_dirty;
         let host_perm_node: std::sync::Arc<str> = format!("{plugin}.host").into();
         let staff_perm_node: std::sync::Arc<str> = format!("{plugin}.staff").into();
         Self {
-            server: None,
             plugin: plugin.into(),
             state,
             json_memo: FxHashMap::default(),
@@ -421,40 +562,27 @@ impl ServerCtx {
             staff_perm_node,
             sidebar_rows_scratch: Vec::with_capacity(16),
             raw_personal_sidebars: FxHashMap::default(),
+            raw_shared_sidebar: None,
+            raw_tab_list: None,
+            bossbar_uuids: FxHashMap::default(),
         }
     }
 
-    /// Open this context's guest-call window: [`Self::api`] and
-    /// `GuiInstanceLookup::current_gui_instance` reach the host through
-    /// `server` until [`Self::clear_server`].
-    ///
-    /// # Safety
-    /// `server` is `None` or points to a live `HostOps` that stays valid until
-    /// the window is cleared, and for that whole span the caller touches the
-    /// host only through `server` (or a pointer derived from it) while a
-    /// guest call can run. All contexts of one host share the same window,
-    /// and only the tick thread drives the host.
-    pub(super) unsafe fn install_server(&mut self, server: Option<NonNull<dyn HostOps>>) {
-        self.server = server;
+    /// Forget both the parsed and raw personal sidebar caches when a player disconnects (`FM6`).
+    pub fn forget_personal_sidebar(&mut self, player: Uuid) {
+        self.state.forget_personal_sidebar(player);
+        self.raw_personal_sidebars.remove(&player);
     }
 
-    /// Close the guest-call window opened by [`Self::install_server`].
-    pub(super) fn clear_server(&mut self) {
-        self.server = None;
+    /// Clean up per-player caches after quit dispatch completes.
+    pub fn on_player_quit(&mut self, player: Uuid) {
+        self.state.on_player_quit(player);
+        self.raw_personal_sidebars.remove(&player);
     }
 
     /// `json_text` memoised per raw JSON string.
     pub fn json_text_memo(&mut self, json: &str) -> Text {
-        const LIMIT: usize = 2048;
-        if let Some(text) = self.json_memo.get(json) {
-            return text.clone();
-        }
-        if self.json_memo.len() >= LIMIT {
-            self.json_memo.clear();
-        }
-        let text = json_text(json);
-        self.json_memo.insert(json.to_owned(), text.clone());
-        text
+        json_text_memo_in(&mut self.json_memo, json)
     }
 
     /// The API view over this context: `(&mut dyn HostOps, &mut PluginState)`.
@@ -462,16 +590,16 @@ impl ServerCtx {
     /// `on-disable` during shutdown, where no host is in scope; state
     /// storage/log calls that need no host stay available there.
     pub fn api(&mut self) -> beichen_plugin_host::wasmtime::Result<crate::api::Api<'_>> {
-        let Some(mut ptr) = self.server else {
+        let Some(mut ptr) = ACTIVE_SERVER.get() else {
             return Err(beichen_plugin_host::wasmtime::Error::msg(format!(
                 "{}: host call outside a guest-call window",
                 self.plugin
             )));
         };
-        // SAFETY: `Some(ptr)` was installed by `install_server`, whose contract
-        // (valid, reached only through this pointer during the window, tick thread) holds for
-        // this synchronous call; `state` is a disjoint field. The `&mut self` borrow keeps the
-        // returned view from outliving `clear_server`.
+        // SAFETY: `Some(ptr)` was installed by `ServerWindowGuard::enter`, whose contract
+        // (valid, reached only through this window, tick thread) holds for this synchronous call;
+        // `state` is a disjoint field. The `&mut self` borrow keeps the returned view from
+        // outliving the guard.
         let server = unsafe { ptr.as_mut() };
         Ok(crate::api::Api {
             server,
@@ -481,9 +609,30 @@ impl ServerCtx {
     }
 }
 
+/// Standalone `json_text` memoizer over an explicit map so callers can split-borrow
+/// `self.json_memo` alongside other `ServerCtx` fields (e.g. `raw_personal_sidebars`).
+/// Bounded to 512 entries per plugin with half-eviction to avoid full-cache cliff spikes.
+#[inline]
+pub(crate) fn json_text_memo_in(memo: &mut FxHashMap<String, Text>, json: &str) -> Text {
+    const LIMIT: usize = 512;
+    if let Some(text) = memo.get(json) {
+        return text.clone();
+    }
+    if memo.len() >= LIMIT {
+        let mut keep = false;
+        memo.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
+    }
+    let text = json_text(json);
+    memo.insert(json.to_owned(), text.clone());
+    text
+}
+
 impl beichen_plugin_host::GuiInstanceLookup for ServerCtx {
     fn current_gui_instance(&self, player: &str) -> Option<u64> {
-        let ptr = self.server?;
+        let ptr = ACTIVE_SERVER.get()?;
         // SAFETY: the live host is installed for this synchronous guest call.
         let server = unsafe { ptr.as_ref() };
         let (eid, p) = player_by_any(server, player)?;
@@ -496,17 +645,29 @@ impl beichen_plugin_host::GuiInstanceLookup for ServerCtx {
 // Conversions: WIT vocabulary ↔ the Rust host types the API bodies use
 // ---------------------------------------------------------------------------
 
-/// `player-id` → `Uuid`: hyphenated uuid or (case-insensitive) profile name.
-pub fn uuid_by_any(server: &dyn HostOps, id: &str) -> Option<Uuid> {
+/// `player-id` → `(eid, Uuid)` in a single roster lookup (`ET6`).
+#[inline]
+pub fn eid_by_any(server: &dyn HostOps, id: &str) -> Option<(i32, Uuid)> {
     if let Ok(u) = Uuid::parse_str(id) {
         return server
             .players()
             .player_uuid_index
             .get(&u)
-            .map(|eid| server.players().players[eid].identity.uuid);
+            .copied()
+            .map(|eid| (eid, u));
     }
     let eid = server.find_player(id)?;
-    server.players().players.get(&eid).map(|p| p.identity.uuid)
+    server
+        .players()
+        .players
+        .get(&eid)
+        .map(|p| (eid, p.identity.uuid))
+}
+
+/// `player-id` → `Uuid`: hyphenated uuid or (case-insensitive) profile name.
+#[inline]
+pub fn uuid_by_any(server: &dyn HostOps, id: &str) -> Option<Uuid> {
+    eid_by_any(server, id).map(|(_, u)| u)
 }
 
 /// Live player by `player-id` (uuid or name).
@@ -550,9 +711,153 @@ pub fn stack_from_bytes(bytes: &[u8]) -> Option<ItemStack> {
     ItemStack::decode(&mut &bytes[..]).ok()
 }
 
+/// Streaming direct JSON → `Text` fast path avoiding the 3-tree
+/// `serde_json::Value → mc_nbt::Tag → Text` pipeline for standard text/style/extra
+/// components. Any non-standard key (click/hover/translatable/object/raw) or SNBT-in-string
+/// returns `Err` so `json_text` seamlessly falls back to the exact reference path.
+struct FastText(Text);
+
+struct FastTextSeed {
+    depth: u8,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for FastTextSeed {
+    type Value = Text;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        if self.depth > 32 {
+            return Err(serde::de::Error::custom("depth"));
+        }
+        deserializer.deserialize_any(FastTextVisitor { depth: self.depth })
+    }
+}
+
+struct FastTextVisitor {
+    depth: u8,
+}
+
+impl<'de> serde::de::Visitor<'de> for FastTextVisitor {
+    type Value = Text;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("fast text component")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.trim_start().starts_with('{') {
+            return Err(E::custom("snbt-in-string"));
+        }
+        Ok(Text::literal(v))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if v.trim_start().starts_with('{') {
+            return Err(E::custom("snbt-in-string"));
+        }
+        Ok(Text::literal(v))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let Some(mut head) = seq.next_element_seed(FastTextSeed { depth: self.depth + 1 })? else {
+            return Err(serde::de::Error::custom("empty list"));
+        };
+        while let Some(item) = seq.next_element_seed(FastTextSeed { depth: self.depth + 1 })? {
+            head.extra.push(item);
+        }
+        Ok(head)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut text_val: Option<String> = None;
+        let mut style = mc_protocol::text::Style::default();
+        let mut extra: Vec<Text> = Vec::new();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "text" => {
+                    text_val = Some(map.next_value::<String>()?);
+                }
+                "color" => {
+                    let s: std::borrow::Cow<'de, str> = map.next_value()?;
+                    let Some(c) = mc_protocol::text::TextColor::parse(&s) else {
+                        return Err(serde::de::Error::custom("color"));
+                    };
+                    style.color = Some(c);
+                }
+                "bold" => style.bold = Some(map.next_value::<bool>()?),
+                "italic" => style.italic = Some(map.next_value::<bool>()?),
+                "underlined" => style.underlined = Some(map.next_value::<bool>()?),
+                "strikethrough" => style.strikethrough = Some(map.next_value::<bool>()?),
+                "obfuscated" => style.obfuscated = Some(map.next_value::<bool>()?),
+                "insertion" => style.insertion = Some(map.next_value::<String>()?),
+                "shadow_color" => style.shadow_color = Some(map.next_value::<i32>()?),
+                "extra" => {
+                    struct ExtraSeq {
+                        depth: u8,
+                    }
+                    impl<'de> serde::de::DeserializeSeed<'de> for ExtraSeq {
+                        type Value = Vec<Text>;
+                        fn deserialize<D: serde::Deserializer<'de>>(
+                            self,
+                            deserializer: D,
+                        ) -> Result<Self::Value, D::Error> {
+                            struct V {
+                                depth: u8,
+                            }
+                            impl<'de> serde::de::Visitor<'de> for V {
+                                type Value = Vec<Text>;
+                                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                    f.write_str("extra array")
+                                }
+                                fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                                    self,
+                                    mut seq: S,
+                                ) -> Result<Self::Value, S::Error> {
+                                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                                    while let Some(el) =
+                                        seq.next_element_seed(FastTextSeed { depth: self.depth })?
+                                    {
+                                        out.push(el);
+                                    }
+                                    Ok(out)
+                                }
+                            }
+                            deserializer.deserialize_seq(V { depth: self.depth })
+                        }
+                    }
+                    extra = map.next_value_seed(ExtraSeq { depth: self.depth + 1 })?;
+                }
+                _ => return Err(serde::de::Error::custom("fallback")),
+            }
+        }
+        let Some(text) = text_val else {
+            return Err(serde::de::Error::custom("missing text"));
+        };
+        Ok(Text {
+            content: mc_protocol::text::TextContent::Text(text),
+            style,
+            extra,
+        })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FastText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::DeserializeSeed::deserialize(FastTextSeed { depth: 0 }, deserializer)
+            .map(FastText)
+    }
+}
+
 /// `text` (JSON component) → `Text`; falls back to a literal rendering so a
 /// malformed plugin message still reaches the player.
 pub fn json_text(json: &str) -> Text {
+    let trimmed = json.trim_start();
+    match trimmed.as_bytes().first() {
+        Some(b'{' | b'[' | b'"') => {}
+        _ => return Text::literal(json),
+    }
+    if let Ok(FastText(t)) = serde_json::from_str::<FastText>(trimmed) {
+        return t;
+    }
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(v) => match Text::from_nbt(&mc_nbt::json_to_nbt(&v)) {
             Ok(t) => t,
@@ -602,16 +907,30 @@ pub fn json_plain(json: &str) -> String {
     }
 }
 
+thread_local! {
+    /// Small cache for non-default `BlockState -> String` formatting (`block_state_string`),
+    /// avoiding repeated `state.properties()` walks on stairs/leaves/logs/water.
+    static BLOCK_STATE_STR_CACHE: std::cell::RefCell<FxHashMap<u16, String>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
 /// Block state string for the plugin API: `minecraft:oak_stairs[facing=east]`
 /// with only the properties that differ from the block's default state, so
 /// [`parse_block_state_str`] round-trips it. (Vanilla `StateHolder.toString`
 /// prints every property; the short form is deliberate.)
 pub fn block_state_string(state: mc_data::block::BlockState) -> String {
-    let mut out = state.block().name().to_string();
-    let default = state.block().default_state();
-    if state.0 != default.0 {
+    let block = state.block();
+    let default = block.default_state();
+    if state.0 == default.0 {
+        return block.name().to_owned();
+    }
+    BLOCK_STATE_STR_CACHE.with_borrow_mut(|cache| {
+        if let Some(s) = cache.get(&state.0) {
+            return s.clone();
+        }
+        let mut out = block.name().to_owned();
         let mut open = false;
-        for (key, value) in state.properties() {
+        for (key, value) in &state.properties() {
             if default.property(key) == Some(*value) {
                 continue;
             }
@@ -624,33 +943,62 @@ pub fn block_state_string(state: mc_data::block::BlockState) -> String {
         if open {
             out.push(']');
         }
-    }
-    out
+        if cache.len() >= 1024 {
+            let mut keep = false;
+            cache.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
+        cache.insert(state.0, out.clone());
+        out
+    })
 }
 
 /// `name` or `name[key=value,…]` → `BlockState` (vanilla `StateHolderParser`
 /// read; omitted properties keep the block's defaults).
 pub fn parse_block_state_str(s: &str) -> Option<mc_data::block::BlockState> {
-    let (name, props) = match s.split_once('[') {
+    let mut props_stack: [(&str, &str); 12] = [("", ""); 12];
+    let mut props_len = 0usize;
+    let mut props_heap: Vec<(&str, &str)> = Vec::new();
+    let name = match s.split_once('[') {
         Some((n, rest)) => {
             let rest = rest.strip_suffix(']')?;
-            let mut props: Vec<(&str, &str)> = Vec::new();
             if !rest.is_empty() {
                 for kv in rest.split(',') {
                     let (k, v) = kv.split_once('=')?;
-                    props.push((k, v));
+                    if props_heap.is_empty() && props_len < props_stack.len() {
+                        props_stack[props_len] = (k, v);
+                        props_len += 1;
+                    } else {
+                        if props_heap.is_empty() {
+                            props_heap.extend_from_slice(&props_stack[..props_len]);
+                        }
+                        props_heap.push((k, v));
+                    }
                 }
             }
-            (n, props)
+            n
         }
-        None => (s, Vec::new()),
+        None => s,
     };
-    let full = if name.contains(':') {
-        name.to_string()
+    let props: &[(&str, &str)] = if props_heap.is_empty() {
+        &props_stack[..props_len]
     } else {
-        format!("minecraft:{name}")
+        &props_heap
     };
-    mc_data::block::state_from_name_and_props(&full, &props)
+    if name.contains(':') {
+        mc_data::block::state_from_name_and_props(name, props)
+    } else if name.len() <= 86 {
+        let mut buf = [0u8; 96];
+        buf[..10].copy_from_slice(b"minecraft:");
+        buf[10..10 + name.len()].copy_from_slice(name.as_bytes());
+        let full = std::str::from_utf8(&buf[..10 + name.len()]).ok()?;
+        mc_data::block::state_from_name_and_props(full, props)
+    } else {
+        let full = format!("minecraft:{name}");
+        mc_data::block::state_from_name_and_props(&full, props)
+    }
 }
 
 /// Vanilla `Pose` names → ids (`Pose`).
@@ -722,5 +1070,82 @@ mod tests {
         }
         assert!(ctx.json_memo.len() <= 2048, "the cache is bounded (got {})", ctx.json_memo.len());
         assert_eq!(ctx.json_text_memo(frame), expected, "an evicted string parses to the same Text");
+    }
+
+    #[test]
+    fn forget_personal_sidebar_evicts_both_parsed_and_raw_maps() {
+        let dir = std::env::temp_dir().join(format!("beichen-fm6-sb-{}", std::process::id()));
+        let mut ctx = ServerCtx::new("fm6-test".into(), &dir, None);
+        let u = Uuid::from_u128(0x1234_5678_9abc_def0);
+        ctx.state.personal_sidebars.insert(u, SidebarState::default());
+        ctx.raw_personal_sidebars.insert(
+            u,
+            RawSidebar {
+                objective: "obj".into(),
+                title: "title".into(),
+                rows: vec![Some(("a".into(), None))],
+            },
+        );
+        ctx.forget_personal_sidebar(u);
+        assert!(!ctx.state.personal_sidebars.contains_key(&u));
+        assert!(!ctx.raw_personal_sidebars.contains_key(&u));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_text_matches_reference_nbt_path() {
+        fn reference(json: &str) -> Text {
+            match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(v) => Text::from_nbt(&mc_nbt::json_to_nbt(&v))
+                    .unwrap_or_else(|_| Text::literal(json)),
+                Err(_) => Text::literal(json),
+            }
+        }
+        let cases = [
+            "",
+            "plain text",
+            r#""""#,
+            r#""hello world""#,
+            r#""line1\nline2\t\"quoted\"""#,
+            r#"{"text":"hi"}"#,
+            r##"{"text":"BeichenMC","color":"#ff8800","bold":true,"italic":false,"underlined":true,"strikethrough":false,"obfuscated":false}"##,
+            r#"{"text":"colored","color":"dark_aqua","shadow_color":123456,"font":"minecraft:alt","insertion":"hello"}"#,
+            r##"{"text":"","extra":[{"text":"A","color":"red"},{"text":"B","color":"#00ff00","bold":true},"plain"]}"##,
+            r#"[{"text":"one","color":"gold"},{"text":"two","italic":true}]"#,
+            r#"[]"#,
+            r#"[{"text":"only"}]"#,
+            r#""{text:'snbt'}""#,
+            r#"{"text":"click","click_event":{"action":"run_command","command":"/help"}}"#,
+            r#"{"text":"hover","hover_event":{"action":"show_text","value":{"text":"tip"}}}"#,
+            r#"{"translate":"chat.type.text","with":[{"text":"Steve"},{"text":"hi"}]}"#,
+            r#"{"text":123}"#,
+            r#"{"text":"bad","unknown_key":true}"#,
+            r#"{malformed"#,
+        ];
+        for case in cases {
+            assert_eq!(
+                json_text(case),
+                reference(case),
+                "json_text diverged from reference NBT path for input: {case:?}"
+            );
+        }
+
+        // Half-eviction keeps memo bounded at <= JSON_MEMO_CAP (512).
+        let dir = std::env::temp_dir().join(format!("beichen-json-memo-cap-{}", std::process::id()));
+        let mut ctx = ServerCtx::new("cap-test".into(), &dir, None);
+        for i in 0..900 {
+            ctx.json_text_memo(&format!(r#"{{"text":"k{i}"}}"#));
+        }
+        assert!(
+            ctx.json_memo.len() <= 512,
+            "expected <= 512 entries, got {}",
+            ctx.json_memo.len()
+        );
+        assert!(
+            ctx.json_memo.len() >= 256,
+            "half-eviction should retain entries rather than clearing to 0, got {}",
+            ctx.json_memo.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

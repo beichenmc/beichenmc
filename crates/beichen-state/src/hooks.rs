@@ -308,6 +308,12 @@ pub struct PluginProfileStats {
     pub by_import: Vec<(String, (u64, u64))>,
 }
 
+/// Type-erased join handle returned by the boot-time WASM plugin prewarm thread
+/// (carries `Option<Box<dyn Any + Send>>` holding a `beichen_plugin_host::PrewarmedBundle`
+/// so `beichen-state` stays decoupled from `wasmtime`).
+pub type PluginPrewarmHandle =
+    std::thread::JoinHandle<Option<Box<dyn std::any::Any + Send + 'static>>>;
+
 /// Minimal host capability surface implemented by `beichen-server::Server` so
 /// [`GameHooks`], `SystemId::Custom`, `beichen-commands`, and `beichen-plugin-bridge`
 /// can operate against `beichen-state` domains without depending on `beichen-server`.
@@ -336,7 +342,7 @@ pub trait HostOps {
     fn tier2(&self) -> &crate::tier2::Tier2Pool;
     fn take_game_slot(&mut self) -> GameSlot;
     fn swap_game_slot(&mut self, slot: GameSlot) -> GameSlot;
-    fn take_plugin_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>>;
+    fn take_plugin_prewarm(&mut self) -> Option<PluginPrewarmHandle>;
     fn set_plugin_commands(&mut self, cmds: Vec<String>);
     fn add_plugin_command(&mut self, cmd: String) {
         let _ = cmd;

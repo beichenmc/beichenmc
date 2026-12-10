@@ -94,10 +94,97 @@ fn is_leaves(state: BlockState) -> bool {
     state.block().is_in_tag("minecraft:leaves")
 }
 
+/// Inline capacity covering up to 9-bit heightmaps (world height <= 511,
+/// i.e. Overworld 384 -> 37 longs, Nether/End 256 -> 32 longs) with zero
+/// per-heightmap heap allocation when boxed as [`Heightmaps`].
+const INLINE_LONGS: usize = 37;
+
+#[derive(Clone, Debug)]
+enum HeightmapStorage {
+    Inline {
+        data: [u64; INLINE_LONGS],
+        len: u8,
+        bits: u8,
+        vpl: u8,
+        mask: u32,
+    },
+    Heap(BitStorage),
+}
+
+impl HeightmapStorage {
+    fn new(bits: u8) -> Self {
+        let len = BitStorage::raw_len(bits, 256);
+        if len <= INLINE_LONGS && bits > 0 {
+            let vpl = (64 / bits as usize) as u8;
+            let mask = u32::MAX >> (32 - bits);
+            Self::Inline {
+                data: [0u64; INLINE_LONGS],
+                len: len as u8,
+                bits,
+                vpl,
+                mask,
+            }
+        } else {
+            Self::Heap(BitStorage::new(bits, 256))
+        }
+    }
+
+    #[inline(always)]
+    fn raw(&self) -> &[u64] {
+        match self {
+            Self::Inline { data, len, .. } => &data[..*len as usize],
+            Self::Heap(bs) => bs.raw(),
+        }
+    }
+
+    #[inline(always)]
+    fn raw_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline { data, len, .. } => &mut data[..*len as usize],
+            Self::Heap(bs) => bs.raw_mut(),
+        }
+    }
+
+    #[inline(always)]
+    fn bits(&self) -> u8 {
+        match self {
+            Self::Inline { bits, .. } => *bits,
+            Self::Heap(bs) => bs.bits(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> u32 {
+        match self {
+            Self::Inline { data, bits, vpl, mask, .. } => {
+                let v = *vpl as usize;
+                let cell = index / v;
+                let bit = (index - cell * v) * (*bits as usize);
+                ((data[cell] >> bit) as u32) & *mask
+            }
+            Self::Heap(bs) => bs.get(index),
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: u32) {
+        match self {
+            Self::Inline { data, bits, vpl, mask, .. } => {
+                let v = *vpl as usize;
+                let cell = index / v;
+                let bit = (index - cell * v) * (*bits as usize);
+                let m = *mask as u64;
+                data[cell] = (data[cell] & !(m << bit)) | (((value as u64) & m) << bit);
+            }
+            Self::Heap(bs) => bs.set(index, value),
+        }
+    }
+}
+
 /// The `SimpleBitStorage` over 256 columns for one map.
 #[derive(Clone, Debug)]
 pub struct Heightmap {
-    data: BitStorage,
+    data: HeightmapStorage,
     /// This level's `min_y` (stored value = `height - min_y`).
     min_y: i32,
 }
@@ -112,7 +199,7 @@ impl Heightmap {
     /// New zero-filled map for `range`.
     pub fn new(range: crate::chunk::HeightRange) -> Self {
         Self {
-            data: BitStorage::new(Self::height_bits(range.height), 256),
+            data: HeightmapStorage::new(Self::height_bits(range.height)),
             min_y: range.min_y,
         }
     }
@@ -247,5 +334,67 @@ impl Heightmap {
 impl Default for Heightmap {
     fn default() -> Self {
         Self::new(crate::chunk::HeightRange::OVERWORLD)
+    }
+}
+
+/// Single-allocation container for a chunk's 4 [`Heightmap`]s: 8 bytes inline
+/// on [`crate::chunk::Chunk`] (down from 160 B) and 1 contiguous heap allocation
+/// instead of 4 separate `Box<[u64]>` allocations.
+#[derive(Clone, Debug)]
+pub struct Heightmaps(Box<[Heightmap; 4]>);
+
+impl Heightmaps {
+    pub fn new(range: crate::chunk::HeightRange) -> Self {
+        Self(Box::new(std::array::from_fn(|_| Heightmap::new(range))))
+    }
+
+    pub fn from_array(maps: [Heightmap; 4]) -> Self {
+        Self(Box::new(maps))
+    }
+}
+
+impl Default for Heightmaps {
+    fn default() -> Self {
+        Self::new(crate::chunk::HeightRange::OVERWORLD)
+    }
+}
+
+impl std::ops::Deref for Heightmaps {
+    type Target = [Heightmap; 4];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Heightmaps {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Heightmaps {
+    type Item = &'a Heightmap;
+    type IntoIter = std::slice::Iter<'a, Heightmap>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Heightmaps {
+    type Item = &'a mut Heightmap;
+    type IntoIter = std::slice::IterMut<'a, Heightmap>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl From<[Heightmap; 4]> for Heightmaps {
+    #[inline]
+    fn from(maps: [Heightmap; 4]) -> Self {
+        Self::from_array(maps)
     }
 }

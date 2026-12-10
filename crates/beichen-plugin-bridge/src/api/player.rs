@@ -25,6 +25,23 @@ use wit::types as wt;
 
 type R<T> = beichen_plugin_host::wasmtime::Result<T>;
 
+/// Precomputed O(1) check matching `.block().name().ends_with("water")` without string scans (`ET6`).
+#[inline]
+pub(crate) fn is_water_block(block: mc_data::block::Block) -> bool {
+    static LUT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        let n = mc_data::block::block_count();
+        let mut lut = vec![0u8; n];
+        for id in 0..n {
+            let b = mc_data::block::Block(id as u16);
+            if b.name().ends_with("water") {
+                lut[id] = 1;
+            }
+        }
+        lut
+    });
+    LUT.get(block.0 as usize).copied().unwrap_or(0) != 0
+}
+
 impl ApiR<'_> {
     // ------------------------------------------------------------- players
 
@@ -67,18 +84,17 @@ impl ApiR<'_> {
                         ping_ms: p.keepalive.latency.max(0) as i64,
                         team: self.team_of(p),
                         // `Entity.isInWater` ≈ water at feet.
-                        in_water: self
-                            .server
-                            .level(p.level)
-                            .world
-                            .block_state(BlockPos::new(
-                                p.pos.x.floor() as i32,
-                                p.pos.y.floor() as i32,
-                                p.pos.z.floor() as i32,
-                            ))
-                            .block()
-                            .name()
-                            .ends_with("water"),
+                        in_water: is_water_block(
+                            self.server
+                                .level(p.level)
+                                .world
+                                .block_state(BlockPos::new(
+                                    p.pos.x.floor() as i32,
+                                    p.pos.y.floor() as i32,
+                                    p.pos.z.floor() as i32,
+                                ))
+                                .block(),
+                        ),
                         // Duel membership lives inside the meetups crate
                         // (DuelManager); the host mirrors `false`.
                         in_duel: false,
@@ -114,18 +130,17 @@ impl ApiR<'_> {
         let mut uuid_buf = [0u8; 36];
         for (_, p) in rows {
             let player_id = p.identity.uuid.hyphenated().encode_lower(&mut uuid_buf).to_owned();
-            let in_water = self
-                .server
-                .level(p.level)
-                .world
-                .block_state(BlockPos::new(
-                    p.pos.x.floor() as i32,
-                    p.pos.y.floor() as i32,
-                    p.pos.z.floor() as i32,
-                ))
-                .block()
-                .name()
-                .ends_with("water");
+            let in_water = is_water_block(
+                self.server
+                    .level(p.level)
+                    .world
+                    .block_state(BlockPos::new(
+                        p.pos.x.floor() as i32,
+                        p.pos.y.floor() as i32,
+                        p.pos.z.floor() as i32,
+                    ))
+                    .block(),
+            );
             out.push(wt::PlayerSnapshot {
                 player: player_id,
                 name: p.identity.name.clone(),
@@ -287,26 +302,47 @@ impl ApiR<'_> {
     /// The explicit verdict for `node`: the LuckPerms snapshot, then the permission cache. `None` when
     /// neither has one; ops' implicit grants and plugin.yml defaults are not part of it.
     pub fn explicit_permission(&self, player: Uuid, node: &str) -> Option<bool> {
-        let p = self.server.players().players.values().find(|p| p.identity.uuid == player)?;
-        p.perms
-            .as_ref()
-            .and_then(|pm| pm.has(node))
-            .or_else(|| crate::ctx::permission_hint(&self.shared.perm_cache, player, node))
+        let ps = self.server.players();
+        let p = ps
+            .player_uuid_index
+            .get(&player)
+            .and_then(|eid| ps.players.get(eid))
+            .or_else(|| ps.players.values().find(|p| p.identity.uuid == player))?;
+        p.perms.as_ref().and_then(|pm| pm.has(node)).or_else(|| {
+            if self
+                .shared
+                .perm_cache_nonempty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::ctx::permission_hint(&self.shared.perm_cache, player, node)
+            } else {
+                None
+            }
+        })
     }
 
     fn has_permission_with(&self, player: Uuid, node: &str, ops_have_everything: bool) -> bool {
-        // Direct scan, not `eid()`: permission verdicts must resolve for
-        // any live player even without a uuid index.
-        let Some(p) = self
-            .server
-            .players().players
-            .values()
-            .find(|p| p.identity.uuid == player)
+        // O(1) `player_uuid_index` first, linear fallback only if a synthetic test roster omitted it (`ET6`).
+        let ps = self.server.players();
+        let Some(p) = ps
+            .player_uuid_index
+            .get(&player)
+            .and_then(|eid| ps.players.get(eid))
+            .or_else(|| ps.players.values().find(|p| p.identity.uuid == player))
         else {
             return false;
         };
-        let explicit = p.perms.as_ref().and_then(|pm| pm.has(node))
-            .or_else(|| crate::ctx::permission_hint(&self.shared.perm_cache, player, node));
+        let explicit = p.perms.as_ref().and_then(|pm| pm.has(node)).or_else(|| {
+            if self
+                .shared
+                .perm_cache_nonempty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::ctx::permission_hint(&self.shared.perm_cache, player, node)
+            } else {
+                None
+            }
+        });
         permission_verdict(
             explicit,
             None,
@@ -322,7 +358,7 @@ impl ApiR<'_> {
         let p = self
             .eid(player)
             .and_then(|eid| self.server.players().players.get(&eid))?;
-        Some(self.server.level(p.level).dimension.to_string())
+        Some(self.server.level(p.level).dimension_name.clone())
     }
 
     /// `player.getLocation()` — the level's dimension id, the feet position and
@@ -332,7 +368,7 @@ impl ApiR<'_> {
             .eid(player)
             .and_then(|eid| self.server.players().players.get(&eid))?;
         Some((
-            self.server.level(p.level).dimension.to_string(),
+            self.server.level(p.level).dimension_name.clone(),
             p.pos,
             p.y_rot,
             p.x_rot,
@@ -408,20 +444,19 @@ impl ApiR<'_> {
     /// of `item` over the storage contents (flats 9..=44) and the offhand
     /// (flat 45). A bare name is namespaced first.
     pub fn count_item(&self, player: Uuid, item: &str) -> i32 {
+        let Some(target) = mc_data::item::Item::from_name(item) else {
+            return 0;
+        };
         let Some(p) = self
             .eid(player)
             .and_then(|eid| self.server.players().players.get(&eid))
         else {
             return 0;
         };
-        let full = format!(
-            "minecraft:{}",
-            item.strip_prefix("minecraft:").unwrap_or(item)
-        );
         p.inventory.slots[9..46]
             .iter()
             .filter_map(|s| s.0.as_ref())
-            .filter(|st| st.item.name() == full)
+            .filter(|st| st.item == target)
             .map(|st| st.count)
             .sum()
     }
@@ -952,6 +987,7 @@ impl Api<'_> {
         let Some(p) = self.server.players_mut().players.get_mut(&eid) else {
             return 0;
         };
+        let target = mc_data::item::Item::from_name(item);
         let want = count.max(0);
         let mut removed = 0;
         for s in p.inventory.slots.iter_mut() {
@@ -959,8 +995,17 @@ impl Api<'_> {
                 break;
             }
             let Some(st) = &mut s.0 else { continue };
-            let n = st.item.name();
-            if !(n == item || n.ends_with(&format!(":{item}"))) {
+            let matched = match target {
+                Some(t) => st.item == t,
+                None => {
+                    let n = st.item.name();
+                    n == item
+                        || (n.len() > item.len()
+                            && n.as_bytes()[n.len() - item.len() - 1] == b':'
+                            && n.ends_with(item))
+                }
+            };
+            if !matched {
                 continue;
             }
             let take = (st.count).min(want - removed);
@@ -1482,16 +1527,6 @@ fn wit_effect(e: wt::EffectSpec) -> EffectSpec {
     }
 }
 
-fn wit_title(t: wt::TitleSpec) -> TitleSpec {
-    TitleSpec {
-        title: json_text(&t.title),
-        subtitle: json_text(&t.subtitle),
-        fade_in_ticks: t.fade_in_ticks,
-        stay_ticks: t.stay_ticks,
-        fade_out_ticks: t.fade_out_ticks,
-    }
-}
-
 fn wit_vec(v: wt::Vec3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
@@ -1540,18 +1575,15 @@ impl wit::player::Host for ServerCtx {
 
     fn op_level(&mut self, player: wt::PlayerId) -> R<u8> {
         let api = self.api()?;
-        Ok(uuid_by_any(api.server, &player)
-            .and_then(|uuid| api.server.players().players.values().find(|p| p.identity.uuid == uuid))
+        Ok(super::super::ctx::eid_by_any(api.server, &player)
+            .and_then(|(eid, _)| api.server.players().players.get(&eid))
             .map_or(0, |p| p.op_level))
     }
 
     fn give_item(&mut self, player: wt::PlayerId, item: String, count: u32) -> R<Result<(), String>> {
         let api = self.api()?;
-        let Some(uuid) = uuid_by_any(api.server, &player) else {
+        let Some((eid, _)) = super::super::ctx::eid_by_any(api.server, &player) else {
             return Ok(Err("Unknown player.".into()));
-        };
-        let Some(eid) = api.eid(uuid) else {
-            return Ok(Err("That player is not online.".into()));
         };
         let count = i32::try_from(count).unwrap_or(i32::MAX);
         Ok(api.server.give_item(eid, &item, count).map_err(|e| e.to_string()))
@@ -1559,8 +1591,8 @@ impl wit::player::Host for ServerCtx {
 
     fn is_op(&mut self, player: wt::PlayerId) -> R<bool> {
         let api = self.api()?;
-        Ok(uuid_by_any(api.server, &player)
-            .and_then(|uuid| api.server.players().players.values().find(|p| p.identity.uuid == uuid))
+        Ok(super::super::ctx::eid_by_any(api.server, &player)
+            .and_then(|(eid, _)| api.server.players().players.get(&eid))
             .is_some_and(|p| p.op_level > 0))
     }
 
@@ -1568,8 +1600,32 @@ impl wit::player::Host for ServerCtx {
         let _pc = beichen_plugin_host::stats::clock();
         let out = {
             let api = self.api()?;
-            match uuid_by_any(api.server, &player) {
-                Some(uuid) => api.r().has_permission_bukkit(uuid, &node),
+            match super::super::ctx::eid_by_any(api.server, &player) {
+                Some((eid, uuid)) => {
+                    let ps = api.server.players();
+                    if let Some(p) = ps.players.get(&eid) {
+                        let explicit = p.perms.as_ref().and_then(|pm| pm.has(&node)).or_else(|| {
+                            if api
+                                .shared
+                                .perm_cache_nonempty
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                crate::ctx::permission_hint(&api.shared.perm_cache, uuid, &node)
+                            } else {
+                                None
+                            }
+                        });
+                        permission_verdict(
+                            explicit,
+                            None,
+                            p.op_level > 0,
+                            api.shared.perm_defaults.get(&node).copied(),
+                            false,
+                        )
+                    } else {
+                        false
+                    }
+                }
                 None => false,
             }
         };
@@ -1579,9 +1635,8 @@ impl wit::player::Host for ServerCtx {
 
     fn primary_group(&mut self, player: wt::PlayerId) -> R<Option<String>> {
         let api = self.api()?;
-        let eid = uuid_by_any(api.server, &player).and_then(|uuid| api.eid(uuid));
-        Ok(eid
-            .and_then(|eid| api.server.players().players.get(&eid))
+        Ok(super::super::ctx::eid_by_any(api.server, &player)
+            .and_then(|(eid, _)| api.server.players().players.get(&eid))
             .and_then(|p| p.perms.as_deref())
             .map(|perms| perms.primary_group.clone()))
     }
@@ -1850,21 +1905,28 @@ impl wit::player::Host for ServerCtx {
         Ok(())
     }
     fn send_action_bar(&mut self, player: wt::PlayerId, message: wt::Text) -> R<()> {
+        let text = self.json_text_memo(&message);
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let text = json_text(&message);
         api.send_action_bar(uuid, &text);
         Ok(())
     }
 
     fn send_title(&mut self, player: wt::PlayerId, title: wt::TitleSpec) -> R<()> {
+        let spec = TitleSpec {
+            title: self.json_text_memo(&title.title),
+            subtitle: self.json_text_memo(&title.subtitle),
+            fade_in_ticks: title.fade_in_ticks,
+            stay_ticks: title.stay_ticks,
+            fade_out_ticks: title.fade_out_ticks,
+        };
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        api.send_title(uuid, wit_title(title));
+        api.send_title(uuid, spec);
         Ok(())
     }
 

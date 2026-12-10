@@ -2017,7 +2017,8 @@ mod tests {
             (BlockPos::new(34, 64, -48), banner),
             (BlockPos::new(35, 64, -48), skull),
             (BlockPos::new(36, 64, -48), spawner),
-        ];
+        ]
+        .into();
 
         let mapper = TestMapper::new(u16::MAX);
         let body = frame_bedrock_chunk_packet(

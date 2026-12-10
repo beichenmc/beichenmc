@@ -50,6 +50,9 @@ pub(crate) struct LoadedAddon {
     pub vtable: AddonVtable,
     pub state: Box<AddonHostState>,
     pub enabled: bool,
+    /// Cached `vtable.listened_events` mask, refreshed on load / `sync_listen_mask` / `on_tick`
+    /// so hot event dispatches never pay a per-event FFI `catch_unwind` call (`FT7`).
+    pub cached_mask: u64,
     // Kept last so `destroy()` runs before the dynamic library is unmapped.
     _lib: Option<Library>,
 }
@@ -60,28 +63,42 @@ pub(crate) struct LoadedAddon {
 unsafe impl Send for LoadedAddon {}
 
 impl LoadedAddon {
-    pub(crate) fn host_handle(&mut self, server: &mut dyn HostOps) -> (Box<ScopedHostCtx>, HostHandle) {
+    /// Invoke `f` with a stack-allocated [`ScopedHostCtx`] and [`HostHandle`],
+    /// eliminating the per-tick/per-event `Box::new` heap allocation (`FT7`).
+    #[inline]
+    pub(crate) fn with_host_handle<R>(
+        &mut self,
+        server: &mut dyn HostOps,
+        f: impl FnOnce(HostHandle, &AddonVtable) -> R,
+    ) -> R {
         let ptr: NonNull<dyn HostOps + '_> = NonNull::from(server);
-        // SAFETY: `ScopedHostCtx` is strictly scoped to one synchronous FFI call
-        // and dropped before returning to the caller.
+        // SAFETY: `ctx` lives on this stack frame for the entire synchronous FFI call
+        // and cannot escape `f`.
         let erased: NonNull<dyn HostOps + 'static> = unsafe { std::mem::transmute(ptr) };
-        let mut ctx = Box::new(ScopedHostCtx {
+        let mut ctx = ScopedHostCtx {
             server: erased,
             state: (&mut *self.state) as *mut AddonHostState,
-        });
+        };
         let handle = HostHandle {
-            ctx: (&mut *ctx as *mut ScopedHostCtx).cast::<c_void>(),
+            ctx: (&mut ctx as *mut ScopedHostCtx).cast::<c_void>(),
             call: dispatch::host_call_trampoline,
         };
-        (ctx, handle)
+        f(handle, &self.vtable)
     }
 
+    #[inline]
     pub(crate) fn listened_native_mask(&self) -> u64 {
+        if self.enabled { self.cached_mask } else { 0 }
+    }
+
+    /// Re-query `vtable.listened_events` over FFI and update `self.cached_mask`.
+    pub(crate) fn refresh_listened_mask(&mut self) -> u64 {
         if !self.enabled {
+            self.cached_mask = 0;
             return 0;
         }
         // SAFETY: valid vtable while `self` is alive.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let mask = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (self.vtable.listened_events)(self.vtable.addon_ctx)
         })) {
             Ok(mask) => mask,
@@ -89,21 +106,33 @@ impl LoadedAddon {
                 tracing::error!("native addon `{}` panicked in listened_events", self.name);
                 0
             }
-        }
+        };
+        self.cached_mask = mask;
+        mask
     }
 
     pub(crate) fn owns_command(&self, label: &str) -> bool {
         if !self.enabled {
             return false;
         }
-        let lower = label.to_ascii_lowercase();
+        let mut stack_buf = [0u8; 64];
+        let lower_owned;
+        let bytes: &[u8] = if label.len() <= stack_buf.len() {
+            for (dst, &b) in stack_buf.iter_mut().zip(label.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            &stack_buf[..label.len()]
+        } else {
+            lower_owned = label.to_ascii_lowercase();
+            lower_owned.as_bytes()
+        };
         // SAFETY: valid vtable while `self` is alive.
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (self.vtable.owns_command)(self.vtable.addon_ctx, lower.as_ptr(), lower.len())
+            (self.vtable.owns_command)(self.vtable.addon_ctx, bytes.as_ptr(), bytes.len())
         })) {
             Ok(v) => v,
             Err(_) => {
-                tracing::error!("native addon `{}` panicked in owns_command({lower})", self.name);
+                tracing::error!("native addon `{}` panicked in owns_command({label})", self.name);
                 false
             }
         }
@@ -120,23 +149,26 @@ impl LoadedAddon {
         let Ok(payload) = serde_json::to_vec(req) else {
             return CommandResponse::default();
         };
-        let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
-        // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (self.vtable.on_command)(
-                self.vtable.addon_ctx,
-                host,
-                payload.as_ptr(),
-                payload.len(),
-                Some(write_to_vec),
-                (&mut out as *mut Vec<u8>).cast::<c_void>(),
-            )
-        })) {
+        // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
+        let rc = self.with_host_handle(server, |host, vt| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (vt.on_command)(
+                    vt.addon_ctx,
+                    host,
+                    payload.as_ptr(),
+                    payload.len(),
+                    Some(write_to_vec),
+                    (&mut out as *mut Vec<u8>).cast::<c_void>(),
+                )
+            }))
+        });
+        let rc = match rc {
             Ok(rc) => rc,
             Err(_) => {
                 tracing::error!("native addon `{}` panicked in on_command; disabling addon", self.name);
                 self.enabled = false;
+                self.cached_mask = 0;
                 return CommandResponse::default();
             }
         };
@@ -155,23 +187,26 @@ impl LoadedAddon {
             return None;
         }
         let payload = serde_json::to_vec(req).ok()?;
-        let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
-        // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (self.vtable.on_tab_complete)(
-                self.vtable.addon_ctx,
-                host,
-                payload.as_ptr(),
-                payload.len(),
-                Some(write_to_vec),
-                (&mut out as *mut Vec<u8>).cast::<c_void>(),
-            )
-        })) {
+        // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
+        let rc = self.with_host_handle(server, |host, vt| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (vt.on_tab_complete)(
+                    vt.addon_ctx,
+                    host,
+                    payload.as_ptr(),
+                    payload.len(),
+                    Some(write_to_vec),
+                    (&mut out as *mut Vec<u8>).cast::<c_void>(),
+                )
+            }))
+        });
+        let rc = match rc {
             Ok(rc) => rc,
             Err(_) => {
                 tracing::error!("native addon `{}` panicked in on_tab_complete; disabling addon", self.name);
                 self.enabled = false;
+                self.cached_mask = 0;
                 return None;
             }
         };
@@ -189,28 +224,31 @@ impl LoadedAddon {
         bit: u64,
         payload: &[u8],
     ) -> Option<beichen_native_abi::NativeEventOutcome> {
-        if !self.enabled || (self.listened_native_mask() & bit) == 0 {
+        if !self.enabled || (self.cached_mask & bit) == 0 {
             return None;
         }
-        let (_guard, host) = self.host_handle(server);
         let mut out = Vec::new();
         let kind = bit.trailing_zeros();
-        // SAFETY: synchronous tick-thread callback; `_guard` stays alive across call.
-        let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (self.vtable.on_event)(
-                self.vtable.addon_ctx,
-                host,
-                kind,
-                payload.as_ptr(),
-                payload.len(),
-                Some(write_to_vec),
-                (&mut out as *mut Vec<u8>).cast::<c_void>(),
-            )
-        })) {
+        // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
+        let rc = self.with_host_handle(server, |host, vt| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (vt.on_event)(
+                    vt.addon_ctx,
+                    host,
+                    kind,
+                    payload.as_ptr(),
+                    payload.len(),
+                    Some(write_to_vec),
+                    (&mut out as *mut Vec<u8>).cast::<c_void>(),
+                )
+            }))
+        });
+        let rc = match rc {
             Ok(rc) => rc,
             Err(_) => {
                 tracing::error!("native addon `{}` panicked in on_event(kind={kind}); disabling addon", self.name);
                 self.enabled = false;
+                self.cached_mask = 0;
                 return None;
             }
         };
@@ -252,6 +290,7 @@ impl Drop for LoadedAddon {
 pub struct NativePluginGame {
     pub(crate) inner: Option<Box<dyn GameHooks>>,
     pub(crate) addons: Vec<LoadedAddon>,
+    pub(crate) cached_combined_mask: u64,
     pub(crate) last_published_mask: u64,
     /// Per-break outcome carried from `on_block_break` to `on_block_break_exp`
     /// and `on_block_drop_item` for the same `(player, pos)`:
@@ -260,21 +299,38 @@ pub struct NativePluginGame {
 }
 
 impl NativePluginGame {
-    pub(crate) fn new(inner: Option<Box<dyn GameHooks>>, addons: Vec<LoadedAddon>) -> Self {
+    pub(crate) fn new(inner: Option<Box<dyn GameHooks>>, mut addons: Vec<LoadedAddon>) -> Self {
+        let mut combined = 0u64;
+        for addon in &mut addons {
+            combined |= addon.refresh_listened_mask();
+        }
         Self {
             inner,
             addons,
+            cached_combined_mask: combined,
             last_published_mask: 0,
             pending_block_break: None,
         }
     }
 
+    #[inline]
     pub(crate) fn combined_native_mask(&self) -> u64 {
-        self.addons.iter().fold(0u64, |acc, a| acc | a.listened_native_mask())
+        self.cached_combined_mask
+    }
+
+    pub(crate) fn recompute_cached_mask(&mut self) {
+        self.cached_combined_mask = self
+            .addons
+            .iter()
+            .fold(0u64, |acc, a| acc | a.listened_native_mask());
     }
 
     pub(crate) fn sync_listen_mask(&mut self, host: &mut dyn HostOps) {
-        let cur = self.combined_native_mask();
+        let mut cur = 0u64;
+        for addon in &mut self.addons {
+            cur |= addon.refresh_listened_mask();
+        }
+        self.cached_combined_mask = cur;
         if cur != self.last_published_mask {
             self.last_published_mask = cur;
             host.set_native_listen_mask(native_mask_to_hook_mask(cur));
@@ -418,13 +474,16 @@ fn load_one_addon(
         vtable,
         state,
         enabled: false,
+        cached_mask: 0,
         _lib: Some(lib),
     };
     let enable_rc = {
-        let (_guard, host) = addon.host_handle(server);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (addon.vtable.on_enable)(addon.vtable.addon_ctx, host)
-        })) {
+        let res = addon.with_host_handle(server, |host, vt| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (vt.on_enable)(vt.addon_ctx, host)
+            }))
+        });
+        match res {
             Ok(rc) => rc,
             Err(_) => anyhow::bail!("addon on_enable panicked"),
         }
@@ -433,6 +492,7 @@ fn load_one_addon(
         anyhow::bail!("addon on_enable returned error status {enable_rc}");
     }
     addon.enabled = true;
+    addon.refresh_listened_mask();
     Ok(addon)
 }
 
@@ -639,7 +699,7 @@ mod tests {
         fn tier2(&self) -> &beichen_state::tier2::Tier2Pool { unimplemented!() }
         fn take_game_slot(&mut self) -> GameSlot { unimplemented!() }
         fn swap_game_slot(&mut self, _: GameSlot) -> GameSlot { unimplemented!() }
-        fn take_plugin_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>> { unimplemented!() }
+        fn take_plugin_prewarm(&mut self) -> Option<beichen_state::hooks::PluginPrewarmHandle> { unimplemented!() }
         fn set_plugin_commands(&mut self, _: Vec<String>) { unimplemented!() }
         fn set_listen_mask(&mut self, _: EventMask) {}
         fn set_game_hooks(&mut self, _: Box<dyn GameHooks>) { unimplemented!() }
@@ -995,6 +1055,7 @@ mod tests {
                 ..Default::default()
             }),
             enabled: true,
+            cached_mask: nm::ALL,
             _lib: None,
         }
     }
@@ -1048,5 +1109,31 @@ mod tests {
         std::fs::write(&eula, "# accepted\neula=true\n").unwrap();
         assert!(is_eula_accepted(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_listen_mask_skips_per_event_ffi_and_unsubscribed_allocations() {
+        static LISTENED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn counting_mask(_: *mut c_void) -> u64 {
+            LISTENED_CALLS.fetch_add(1, Ordering::Relaxed);
+            nm::LOOT_GENERATE
+        }
+        LISTENED_CALLS.store(0, Ordering::Relaxed);
+        let mut addon = synthetic_addon("mask-cache-test", cancel_loot_event);
+        addon.vtable.listened_events = counting_mask;
+        let mut game = NativePluginGame::new(None, vec![addon]);
+        // `NativePluginGame::new` queries `listened_events` once.
+        assert_eq!(LISTENED_CALLS.load(Ordering::Relaxed), 1);
+        let mut host = DummyHost;
+        // Dispatching an unsubscribed event (`nm::MOVE`) must NOT call `listened_events`
+        // or touch `DummyHost` (which panics on `unimplemented!()`).
+        assert!(game.on_move_allowed(&mut host, 1, Vec3::ZERO));
+        assert!(game.on_block_place(&mut host, 1, BlockPos::new(0, 64, 0), BlockState::AIR));
+        assert_eq!(
+            LISTENED_CALLS.load(Ordering::Relaxed),
+            1,
+            "hot event checks must read cached_mask without FFI calls"
+        );
+        game.addons[0].enabled = false;
     }
 }

@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use beichen_plugin_host::wasmtime::Engine;
 use beichen_plugin_host::{
-    EngineConfigOptions, MANIFEST_FILE, build_engine_config, record_manifest_artifact,
-    verify_manifest_artifact, write_artifact,
+    CompileOptLevel, EngineConfigOptions, MANIFEST_FILE, ManifestIndex, build_engine_config,
+    record_manifest_artifacts_batch, verify_manifest_artifact_with_index, write_artifact,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,12 +25,14 @@ Precompile BeichenMC WASM components (.wasm) to verified .cwasm artifacts
 plus <out-dir>/manifest.txt for Cranelift-free production servers.
 
 Options:
-  -o, --out-dir <dir>      Output directory for <stem>.cwasm and manifest.txt (required)
-      --target <triple>    Target triple for AOT compilation (e.g. x86_64-unknown-linux-gnu)
-      --target-cpu <cpu>   Cranelift target CPU preset (e.g. x86-64-v3, baseline, native)
-      --anticheat          Compile for beichenmc:anticheat@0.1.0 sentinel guests
-      --fuel               Enable engine-wide fuel metering instrumentation
-  -h, --help               Print this help message
+  -o, --out-dir <dir>         Output directory for <stem>.cwasm and manifest.txt (required)
+      --target <triple>       Target triple for AOT compilation (e.g. x86_64-unknown-linux-gnu)
+      --target-cpu <cpu>      Cranelift target CPU preset (e.g. x86-64-v3, baseline, native)
+      --opt-level <level>     Cranelift opt level: speed (default) or speed-and-size
+      --strip-unwind          Strip native unwind info (Linux) and guest address maps
+      --anticheat             Compile for beichenmc:anticheat@0.1.0 sentinel guests
+      --fuel                  Enable engine-wide fuel metering instrumentation
+  -h, --help                  Print this help message
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +40,19 @@ struct CliArgs {
     out_dir: PathBuf,
     target: Option<String>,
     target_cpu: Option<String>,
+    opt_level: CompileOptLevel,
+    strip_unwind: bool,
     anticheat: bool,
     fuel: bool,
     inputs: Vec<PathBuf>,
+}
+
+fn parse_opt_level(val: &str) -> Result<CompileOptLevel> {
+    match val {
+        "speed" => Ok(CompileOptLevel::Speed),
+        "speed-and-size" | "speed_and_size" => Ok(CompileOptLevel::SpeedAndSize),
+        other => bail!("invalid --opt-level `{other}` (expected `speed` or `speed-and-size`)"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +70,8 @@ where
     let mut out_dir: Option<PathBuf> = None;
     let mut target: Option<String> = None;
     let mut target_cpu: Option<String> = None;
+    let mut opt_level = CompileOptLevel::Speed;
+    let mut strip_unwind = false;
     let mut anticheat = false;
     let mut fuel = false;
     let mut inputs: Vec<PathBuf> = Vec::new();
@@ -98,6 +112,13 @@ where
                 }
                 target_cpu = Some(val);
             }
+            "--opt-level" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --opt-level"))?;
+                opt_level = parse_opt_level(&val)?;
+            }
+            "--strip-unwind" => strip_unwind = true,
             "--anticheat" => anticheat = true,
             "--fuel" => fuel = true,
             other => {
@@ -116,6 +137,8 @@ where
                         bail!("--target-cpu must not be empty");
                     }
                     target_cpu = Some(val.to_owned());
+                } else if let Some(val) = other.strip_prefix("--opt-level=") {
+                    opt_level = parse_opt_level(val)?;
                 } else if other.starts_with('-') {
                     bail!("unknown option `{other}` (pass --help for usage)");
                 } else {
@@ -139,6 +162,8 @@ where
         out_dir,
         target,
         target_cpu,
+        opt_level,
+        strip_unwind,
         anticheat,
         fuel,
         inputs,
@@ -195,10 +220,14 @@ fn compile_all(args: &CliArgs) -> Result<Vec<CompiledArtifact>> {
             target: None,
             target_cpu: None,
             allow_perf_map: false,
+            opt_level: args.opt_level,
+            strip_unwind: args.strip_unwind,
         }
     };
     opts.target = args.target.as_deref();
     opts.target_cpu = args.target_cpu.as_deref();
+    opts.opt_level = args.opt_level;
+    opts.strip_unwind = args.strip_unwind;
 
     let cfg = build_engine_config(&opts)
         .map_err(anyhow::Error::from)
@@ -219,33 +248,36 @@ fn compile_all(args: &CliArgs) -> Result<Vec<CompiledArtifact>> {
             .map_err(anyhow::Error::from)
             .with_context(|| format!("precompile component '{}'", input.display()))?;
 
-        let expected_sha = sha256_hex(&compiled);
+        let sha256 = sha256_hex(&compiled);
         let output = args.out_dir.join(format!("{stem}.cwasm"));
         write_artifact(&output, &compiled)
             .with_context(|| format!("write artifact '{}'", output.display()))?;
-        let recorded_sha = record_manifest_artifact(&args.out_dir, &output, &compiled)
-            .with_context(|| {
-                format!(
-                    "update manifest '{}'",
-                    args.out_dir.join(MANIFEST_FILE).display()
-                )
-            })?;
-        if recorded_sha != expected_sha {
-            bail!(
-                "internal digest mismatch for '{}': computed {expected_sha}, recorded {recorded_sha}",
-                output.display()
-            );
-        }
-        verify_manifest_artifact(&args.out_dir, &output)
-            .with_context(|| format!("verify written artifact '{}'", output.display()))?;
 
         results.push(CompiledArtifact {
             stem,
             output,
-            sha256: recorded_sha,
+            sha256,
             wasm_bytes: wasm.len(),
             cwasm_bytes: compiled.len(),
         });
+    }
+
+    // Write `manifest.txt` ONCE atomically at the end of the batch.
+    let manifest_entries: Vec<(&Path, &str)> = results
+        .iter()
+        .map(|a| (a.output.as_path(), a.sha256.as_str()))
+        .collect();
+    record_manifest_artifacts_batch(&args.out_dir, &manifest_entries).with_context(|| {
+        format!(
+            "update manifest '{}'",
+            args.out_dir.join(MANIFEST_FILE).display()
+        )
+    })?;
+
+    let manifest_index = ManifestIndex::load(&args.out_dir);
+    for a in &results {
+        verify_manifest_artifact_with_index(&args.out_dir, &a.output, &manifest_index)
+            .with_context(|| format!("verify written artifact '{}'", a.output.display()))?;
     }
 
     Ok(results)
@@ -319,6 +351,8 @@ mod tests {
                 out_dir: PathBuf::from("dist/plugins"),
                 target: Some("x86_64-unknown-linux-gnu".into()),
                 target_cpu: Some("x86-64-v3".into()),
+                opt_level: CompileOptLevel::Speed,
+                strip_unwind: false,
                 anticheat: false,
                 fuel: false,
                 inputs: vec![PathBuf::from("uhc.wasm"), PathBuf::from("luckperms.wasm")],
@@ -331,6 +365,8 @@ mod tests {
         let parsed = parse_args([
             "--out-dir=out",
             "--target-cpu=native",
+            "--opt-level=speed-and-size",
+            "--strip-unwind",
             "--anticheat",
             "--",
             "-weird.wasm",
@@ -342,6 +378,8 @@ mod tests {
                 out_dir: PathBuf::from("out"),
                 target: None,
                 target_cpu: Some("native".into()),
+                opt_level: CompileOptLevel::SpeedAndSize,
+                strip_unwind: true,
                 anticheat: true,
                 fuel: false,
                 inputs: vec![PathBuf::from("-weird.wasm")],
@@ -385,6 +423,8 @@ mod tests {
             out_dir: out_dir.clone(),
             target: None,
             target_cpu: Some("native".into()),
+            opt_level: CompileOptLevel::Speed,
+            strip_unwind: false,
             anticheat: false,
             fuel: false,
             inputs: vec![alpha, beta],
@@ -422,6 +462,8 @@ mod tests {
             out_dir: dir.join("out"),
             target: None,
             target_cpu: None,
+            opt_level: CompileOptLevel::Speed,
+            strip_unwind: false,
             anticheat: false,
             fuel: false,
             inputs: vec![PathBuf::from("a/uhc.wasm"), PathBuf::from("b/uhc.wasm")],

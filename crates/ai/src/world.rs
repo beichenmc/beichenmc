@@ -456,8 +456,8 @@ pub struct PathMob {
     /// behaviour is mob-kind dependent. Carrying the kind here keeps that
     /// dispatch without threading a `&PathNavigation` through every helper.
     pub nav_kind: crate::navigation::NavKind,
-    /// Per-`PathType` override; `None` → `PathType.getMalus`.
-    pub malus: [Option<f32>; 32],
+    /// Per-`PathType` override; `f32::NAN` sentinel → `PathType.getMalus` (128 B vs 256 B `[Option<f32>; 32]`).
+    pub malus: [f32; 32],
     pub head_rot_speed: f32,
     pub max_head_x_rot: f32,
     pub max_head_y_rot: f32,
@@ -826,7 +826,7 @@ impl Default for PathMob {
             no_gravity: false,
             eid: 1,
             tick_count: 0,
-            malus: [None; 32],
+            malus: [f32::NAN; 32],
             path_random: crate::random::AtomicLegacyRandom::new(crate::random::LegacyRandom::new(0)),
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
@@ -967,12 +967,15 @@ impl PathMob {
     }
 
     /// `Mob.getPathfindingMalus` — `Mob`.
+    #[inline]
     pub fn pathfinding_malus(&self, ty: crate::pathfinder::PathType) -> f32 {
-        self.malus[ty as usize].unwrap_or(ty.malus())
+        let v = self.malus[ty as usize];
+        if v.is_nan() { ty.malus() } else { v }
     }
 
+    #[inline]
     pub fn set_pathfinding_malus(&mut self, ty: crate::pathfinder::PathType, cost: f32) {
-        self.malus[ty as usize] = Some(cost);
+        self.malus[ty as usize] = cost;
     }
 
     /// `Entity.getEyeY()` = `getY() + getEyeHeight()` (`Entity`). The eye height is the entity type's `eyeHeight`

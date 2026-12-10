@@ -105,7 +105,7 @@ impl PluginState {
         let mut parts = key.split('.').peekable();
         loop {
             let part = parts.next()?;
-            let next = cur.get(serde_yaml::Value::String(part.to_string()))?;
+            let next = cur.get(part)?;
             if parts.peek().is_none() {
                 return Some(next.clone());
             }
@@ -157,7 +157,12 @@ impl PluginState {
     /// accept it, and no existing component on the way may be a symlink. The
     /// guest's API never creates a link, so a link there was planted from
     /// outside, and following it could write outside the data directory.
+    /// Validated relative paths are cached per plugin (invalidated on remove/rename)
+    /// to avoid per-component `lstat`/`symlink_metadata` syscalls on the tick thread.
     fn resolve_store_path(&self, name: &str) -> Result<std::path::PathBuf, String> {
+        if let Some(cached) = self.resolved_paths.borrow().get(name) {
+            return Ok(cached.clone());
+        }
         if !valid_store_path(name) {
             return Err(format!("invalid plugin data file name: {name:?}"));
         }
@@ -172,20 +177,50 @@ impl PluginState {
                 }
             }
         }
+        let mut cache = self.resolved_paths.borrow_mut();
+        if cache.len() >= 512 {
+            let mut keep = false;
+            cache.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
+        cache.insert(name.to_owned(), at.clone());
         Ok(at)
     }
 
-    /// Bytes the data directory holds: counted once from its files when the plugin loads, then kept current by the guest's own writes.
+    fn invalidate_resolved_path(&self, name: &str) {
+        self.resolved_paths.borrow_mut().remove(name);
+    }
+
+    #[inline]
+    fn ensure_store_bytes(&mut self) -> u64 {
+        *self
+            .store_bytes
+            .get_or_insert_with(|| dir_bytes(&self.store_dir))
+    }
+
+    /// Bytes the data directory holds: lazily counted on first store write/total query, then kept current by the guest's own writes.
     /// Host-written files (`data.yml`) are not tracked, so this bounds the directory rather than accounting for every byte.
     fn store_total(&mut self) -> u64 {
+        self.ensure_store_bytes();
         self.reconcile_failed();
-        self.store_bytes
+        self.store_bytes.unwrap_or(0)
     }
 
     /// The bytes `path` is booked at: its last booked length, which already counts the writes queued for it, else the file on disk (a
     /// file this store never wrote keeps the length the directory count saw).
     fn booked_len(&self, path: &std::path::Path) -> u64 {
-        self.store_booked.get(path).copied().unwrap_or_else(|| file_len(path))
+        if let Some(&len) = self.store_booked.get(path) {
+            return len;
+        }
+        if matches!(
+            beichen_world::fswriter::pending(path),
+            Some(beichen_world::fswriter::Pending::Removed)
+        ) {
+            return 0;
+        }
+        file_len(path)
     }
 
     /// Take in the failed queued writes the writer reported (`failure_reporter`). Each path is refused once: the store's next call on it
@@ -204,8 +239,13 @@ impl PluginState {
                 continue;
             }
             let disk = file_len(&path);
-            let booked = self.store_booked.insert(path, disk).unwrap_or(disk);
-            self.store_bytes = self.store_bytes.saturating_sub(booked) + disk;
+            let total = self.ensure_store_bytes();
+            let booked = if disk == 0 {
+                self.store_booked.remove(&path).unwrap_or(0)
+            } else {
+                self.store_booked.insert(path, disk).unwrap_or(disk)
+            };
+            self.store_bytes = Some(total.saturating_sub(booked) + disk);
         }
         self.store_unbooked = waiting;
     }
@@ -234,10 +274,16 @@ impl PluginState {
         Ok(())
     }
 
-    /// Record that `path` went from `old` to `new` bytes: the total moves by the difference, and `path` is booked at `new`.
+    /// Record that `path` went from `old` to `new` bytes: the total moves by the difference, and `path` is booked at `new`
+    /// (pruning zero-byte entries so deleted/renamed files do not accumulate in `store_booked`).
     fn account(&mut self, path: &std::path::Path, old: u64, new: u64) {
-        self.store_bytes = self.store_bytes.saturating_sub(old) + new;
-        self.store_booked.insert(path.to_path_buf(), new);
+        let total = self.ensure_store_bytes();
+        self.store_bytes = Some(total.saturating_sub(old) + new);
+        if new == 0 {
+            self.store_booked.remove(path);
+        } else {
+            self.store_booked.insert(path.to_path_buf(), new);
+        }
     }
 
     /// The outcome callback of a queued write or append to `path`: a write the disk refused goes on the failed list, so a later store
@@ -333,9 +379,9 @@ impl PluginState {
     /// memory while it is in memory) and `from` reads absent at once. A
     /// rename the disk refuses is logged by the writer, and both files'
     /// bookings are taken back (`reconcile_failed`).
-    pub fn storage_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        let from = self.resolve_store_path(from)?;
-        let to = self.resolve_store_path(to)?;
+    pub fn storage_rename(&mut self, from_name: &str, to_name: &str) -> Result<(), String> {
+        let from = self.resolve_store_path(from_name)?;
+        let to = self.resolve_store_path(to_name)?;
         if from == to {
             return Ok(());
         }
@@ -366,6 +412,8 @@ impl PluginState {
                 list.push(t);
             }
         });
+        self.invalidate_resolved_path(from_name);
+        self.invalidate_resolved_path(to_name);
         self.account(&to, replaced, moved);
         self.account(&from, moved, 0);
         Ok(())
@@ -399,6 +447,7 @@ impl PluginState {
             return false;
         }
         let old = self.booked_len(&path);
+        self.invalidate_resolved_path(name);
         self.account(&path, old, 0);
         self.store_refused.remove(&path);
         true
@@ -409,16 +458,22 @@ impl PluginState {
         let mut parts = key.split('.').peekable();
         let mut cur = &mut self.data;
         while let Some(part) = parts.next() {
-            let k = serde_yaml::Value::String(part.to_string());
             if parts.peek().is_none() {
-                cur.insert(k, value);
-                self.data_dirty = true;
+                if let Some(slot) = cur.get_mut(part) {
+                    *slot = value;
+                } else {
+                    cur.insert(serde_yaml::Value::String(part.to_string()), value);
+                }
+                self.mark_data_dirty();
                 return;
             }
-            if !matches!(cur.get(&k), Some(serde_yaml::Value::Mapping(_))) {
-                cur.insert(k.clone(), serde_yaml::Value::Mapping(Default::default()));
+            if !matches!(cur.get(part), Some(serde_yaml::Value::Mapping(_))) {
+                cur.insert(
+                    serde_yaml::Value::String(part.to_string()),
+                    serde_yaml::Value::Mapping(Default::default()),
+                );
             }
-            cur = match cur.get_mut(&k) {
+            cur = match cur.get_mut(part) {
                 Some(serde_yaml::Value::Mapping(m)) => m,
                 _ => return,
             };
@@ -536,7 +591,7 @@ impl PluginState {
     pub fn data_keys(&self, prefix: &str) -> Vec<String> {
         let mut cur = &self.data;
         for part in prefix.split('.').filter(|p| !p.is_empty()) {
-            let Some(value) = cur.get(serde_yaml::Value::String(part.to_string())) else {
+            let Some(value) = cur.get(part) else {
                 return Vec::new();
             };
             let Some(next) = value.as_mapping() else {
@@ -555,25 +610,25 @@ impl PluginState {
     /// `storage.delete` — remove the leaf at the dotted key; true when it
     /// existed.
     pub fn storage_delete(&mut self, key: &str) -> bool {
-        let mut parts: Vec<&str> = key.split('.').collect();
-        let Some(last) = parts.pop() else {
-            return false;
-        };
+        let mut parts = key.split('.').peekable();
         let mut cur = &mut self.data;
-        for part in parts {
-            let k = serde_yaml::Value::String(part.to_string());
-            cur = match cur.get_mut(&k) {
+        let last = loop {
+            let Some(part) = parts.next() else {
+                return false;
+            };
+            if parts.peek().is_none() {
+                break part;
+            }
+            cur = match cur.get_mut(part) {
                 Some(serde_yaml::Value::Mapping(m)) => m,
                 _ => return false,
             };
-        }
-        let removed = cur
-            .remove(serde_yaml::Value::String(last.to_string()))
-            .is_some();
+        };
+        let removed = cur.remove(last).is_some();
         if removed {
             // Durable when the delete returns. Left to the periodic flush, the key stays in `data.yml` for up to 400 ticks, and a crash
             // in that window boots into the removed save: `data_file` falls back to the key once the file is gone (UHC `clear_save`).
-            self.data_dirty = true;
+            self.mark_data_dirty();
             self.flush_data();
         }
         removed

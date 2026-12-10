@@ -109,26 +109,66 @@ fn support_shape_face_full(state: BlockState, direction: Direction) -> bool {
     shape_face_full(state.collision_shape(), direction)
 }
 
+/// Precomputed per-BlockState face flags (`FG6`):
+/// bits `0..6` = `can_attach_to_face(state, dir)` (`dir` towards neighbour),
+/// bits `6..12` = `is_visible_from_outside(state, dir)`.
+/// Replaces repeated 256-iteration floating-point `shape_face_full` scans with 1 LUT load.
+static PATCH_FACE_LUT: std::sync::LazyLock<Box<[u16]>> = std::sync::LazyLock::new(|| {
+    let count = BlockState::count();
+    let mut lut = vec![0u16; count];
+    for raw in 0..count {
+        let state = BlockState(raw as u16);
+        let solid_render = state.physics().solid_render;
+        let col_shapes = state.collision_shape();
+        let occ_shapes = state.occlusion_shape();
+        let mut bits = 0u16;
+        for (di, &dir) in Direction::VALUES.iter().enumerate() {
+            let face = dir.opposite();
+            if support_shape_face_full(state, face) || shape_face_full(col_shapes, face) {
+                bits |= 1u16 << di;
+            }
+            if !(solid_render || shape_face_full(occ_shapes, dir)) {
+                bits |= 1u16 << (di + 6);
+            }
+        }
+        lut[raw] = bits;
+    }
+    lut.into_boxed_slice()
+});
+
+#[inline(always)]
+fn dir_bit_index(dir: Direction) -> usize {
+    match dir {
+        Direction::Down => 0,
+        Direction::Up => 1,
+        Direction::North => 2,
+        Direction::South => 3,
+        Direction::West => 4,
+        Direction::East => 5,
+    }
+}
+
 /// `MultifaceBlock.canAttachTo` (`MultifaceBlock`):
 /// `Block.isFaceFull(neighbourState.getBlockSupportShape(level, pos), dir.getOpposite())
 ///  || Block.isFaceFull(neighbourState.getCollisionShape(level, pos), dir.getOpposite())`.
-///
-/// The collision term uses the extracted `getCollisionShape(EmptyBlockGetter, ZERO)`
-/// shape, so neighbour-dependent shapes (fences, walls, iron bars, panes) take
-/// their default context form rather than the in-world one.
+#[inline(always)]
 fn can_attach_to_face(state: BlockState, direction_towards_neighbour: Direction) -> bool {
-    let face = direction_towards_neighbour.opposite();
-    support_shape_face_full(state, face) || shape_face_full(state.collision_shape(), face)
+    let bits = PATCH_FACE_LUT
+        .get(state.0 as usize)
+        .copied()
+        .unwrap_or(0);
+    (bits & (1u16 << dir_bit_index(direction_towards_neighbour))) != 0
 }
 
 /// `UnderwaterMagmaFeature.isVisibleFromOutside` (`UnderwaterMagmaFeature`):
 /// `state.getFaceOcclusionShape(dir) == Shapes.empty() || !Block.isShapeFullBlock(faceShape)`.
-///
-/// The extracted `solid_render` flag is exactly `Block.isShapeFullBlock(occlusionShape)`
-/// (`BlockBehaviour`), and `getFaceOcclusionShape` returns the whole
-/// block for such states (`BlockBehaviour`).
+#[inline(always)]
 fn is_visible_from_outside(state: BlockState, direction: Direction) -> bool {
-    !(state.physics().solid_render || shape_face_full(state.occlusion_shape(), direction))
+    let bits = PATCH_FACE_LUT
+        .get(state.0 as usize)
+        .copied()
+        .unwrap_or(0);
+    (bits & (1u16 << (dir_bit_index(direction) + 6))) != 0
 }
 
 // ---------------------------------------------------------------------------

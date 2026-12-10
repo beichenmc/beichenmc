@@ -9,7 +9,7 @@
 //! class layouts) are loaded at runtime from `$BEICHEN_DATA_DIR` / `./vanilla-data/`
 //! via [`init`] or [`init_from_env`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod block;
 pub mod block_transformer;
@@ -32,6 +32,7 @@ pub mod tags;
 
 pub(crate) mod blob;
 mod entity_data_ids;
+pub(crate) mod mmap_cache;
 mod runtime;
 
 pub use runtime::{

@@ -131,6 +131,7 @@ pub struct LiveHeightmaps {
     /// (`ChunkAccess`, `ProtoChunk`).
     data: [[i32; 256]; 4],
     primed: [bool; 4],
+    all_primed: bool,
 }
 
 const LIVE_MAPS: [HeightmapType; 4] = [
@@ -151,6 +152,7 @@ impl LiveHeightmaps {
             min_y,
             data: [[min_y; 256]; 4],
             primed: [false; 4],
+            all_primed: false,
         }
     }
 
@@ -162,7 +164,8 @@ impl LiveHeightmaps {
 
     /// Rebuilds the state that [`Self::raw_parts`] returned.
     pub fn from_raw_parts(min_y: i32, primed: [bool; 4], data: [[i32; 256]; 4]) -> Self {
-        Self { min_y, data, primed }
+        let all_primed = primed.iter().all(|&p| p);
+        Self { min_y, data, primed, all_primed }
     }
 
     /// `Heightmap.primeHeightmaps` (`Heightmap`) for one map:
@@ -183,7 +186,9 @@ impl LiveHeightmaps {
                 let col_off = z_off | x;
                 let mut value = min_y;
                 'scan: for sec_i in (0..=top_sec).rev() {
-                    let sec = &sections[sec_i];
+                    let Some(sec) = sections[sec_i].as_deref() else {
+                        continue;
+                    };
                     let base_y = min_y + ((sec_i as i32) << 4);
                     for ly in (0..16usize).rev() {
                         let raw = sec[(ly << 8) | col_off];
@@ -237,7 +242,9 @@ impl LiveHeightmaps {
         let air_raw = BlockState::AIR.0;
         let col_off = (local_z << 4) | local_x;
         for sec_i in (0..=top_sec).rev() {
-            let sec = &sections[sec_i];
+            let Some(sec) = sections[sec_i].as_deref() else {
+                continue;
+            };
             let base_y = self.min_y + ((sec_i as i32) << 4);
             for ly in (0..16usize).rev() {
                 let raw = sec[(ly << 8) | col_off];
@@ -291,12 +298,17 @@ impl LiveHeightmaps {
 
     /// `ProtoChunk.setBlockState`'s heightmap block (`ProtoChunk`):
     /// prime every map that does not exist yet, then `update` all of them.
+    #[inline(always)]
     fn prime_missing(&mut self, chunk: &ProtoChunkSections) {
+        if self.all_primed {
+            return;
+        }
         for index in 0..LIVE_MAPS.len() {
             if !self.primed[index] {
                 self.prime(index, chunk);
             }
         }
+        self.all_primed = true;
     }
 
     /// `Heightmap.primeHeightmaps(chunk, FINAL_HEIGHTMAPS)`
@@ -360,6 +372,14 @@ pub trait RegionChunks {
     fn has_chunk(&self, chunk_x: i32, chunk_z: i32) -> bool;
     fn chunk(&self, chunk_x: i32, chunk_z: i32) -> &FeatureChunk;
     fn chunk_mut(&mut self, chunk_x: i32, chunk_z: i32) -> &mut FeatureChunk;
+
+    /// Optional direct 3×3 pointer table ordered `(dz + 1) * 3 + (dx + 1)` for `dx, dz in -1..=1`
+    /// around `(center_x, center_z)` (`EG3`). When returned, `FeatureRegion` bypasses `&mut dyn
+    /// RegionChunks` virtual dispatch for all in-region chunk accesses without touching `self.source`
+    /// until `FeatureRegion` is dropped or consumed.
+    fn direct_3x3_ptrs(&mut self, _center_x: i32, _center_z: i32) -> Option<[*mut FeatureChunk; 9]> {
+        None
+    }
 }
 
 /// Read-only access to chunks **outside** the 3×3 decoration region.
@@ -432,6 +452,12 @@ pub struct FeatureRegion<'a, 'b, 'c> {
     /// `generatingStep.blockStateWriteRadius()` for `ChunkStatus.FEATURES`
     /// (`WorldGenRegion`) — 1 chunk.
     write_radius: i32,
+    /// Cached level build-height bounds from the center chunk (avoids repeated vtable lookups).
+    level_min_y: i32,
+    level_height: i32,
+    /// Optional direct 3×3 chunk pointers from `source.direct_3x3_ptrs` (`EG3`).
+    /// While `Some`, `self.source` is never dereferenced until `into_source` drops `self`.
+    direct: Option<[*mut FeatureChunk; 9]>,
     source: &'a mut dyn RegionChunks,
     biome_manager: BiomeManager<'b>,
     /// `WorldGenRegion.random` (`WorldGenRegion`):
@@ -456,16 +482,44 @@ pub struct FeatureRegion<'a, 'b, 'c> {
     /// [`crate::structure::world::ShapeUpdater`]); `None` = deferred
     /// postprocessing marks (unit-test levels).
     shape_updater: Option<std::sync::Arc<dyn crate::structure::world::ShapeUpdater>>,
-    /// The 3×3 chunks decorated before this pass, when the light model is on (see
-    /// [`Self::set_decorated_before`]). `None`: every column answers lit (the light term passes).
-    decorated_before: Option<rustc_hash::FxHashSet<(i32, i32)>>,
+    /// The 3×3 chunks decorated before this pass as a 9-bit mask (`bit (dz+1)*3 + (dx+1)`),
+    /// when the light model is on (see [`Self::set_decorated_before`]). `None`: every column
+    /// answers lit (the light term passes).
+    decorated_before: Option<u16>,
+    /// Reused 4×4×4 Voronoi zoom memo for `get_biome` (avoids rebuilding per biome query).
+    zoom_memo: std::cell::Cell<crate::biome_manager::ZoomFiddleMemo>,
 }
 
 impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
     /// Records a worldgen fluid tick on the chunk that holds `pos` (see `FeatureChunk::pending_fluid_ticks`).
     fn record_pending_fluid_tick(&mut self, pos: BlockPos) {
-        if self.in_region(pos.x >> 4, pos.z >> 4) {
-            self.source.chunk_mut(pos.x >> 4, pos.z >> 4).pending_fluid_ticks.push(pos);
+        let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+        if self.in_region(cx, cz) {
+            self.chunk_at_mut(cx, cz).pending_fluid_ticks.push(pos);
+        }
+    }
+
+    #[inline(always)]
+    fn chunk_at(&self, chunk_x: i32, chunk_z: i32) -> &FeatureChunk {
+        if let Some(ptrs) = &self.direct {
+            let slot = ((chunk_z - self.center_z + 1) * 3 + (chunk_x - self.center_x + 1)) as usize;
+            // SAFETY: `ptrs` holds 9 disjoint `*mut FeatureChunk` valid for `'a`; `&self`
+            // prevents concurrent mutable access.
+            unsafe { &*ptrs[slot] }
+        } else {
+            self.source.chunk(chunk_x, chunk_z)
+        }
+    }
+
+    #[inline(always)]
+    fn chunk_at_mut(&mut self, chunk_x: i32, chunk_z: i32) -> &mut FeatureChunk {
+        if let Some(ptrs) = &self.direct {
+            let slot = ((chunk_z - self.center_z + 1) * 3 + (chunk_x - self.center_x + 1)) as usize;
+            // SAFETY: `ptrs` holds 9 disjoint `*mut FeatureChunk` valid for `'a`; `&mut self`
+            // guarantees exclusive access.
+            unsafe { &mut *ptrs[slot] }
+        } else {
+            self.source.chunk_mut(chunk_x, chunk_z)
         }
     }
 
@@ -493,11 +547,19 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
         let biome_manager = BiomeManager::for_seed(biome_source, sampler, worldgen.seed);
         let region_random = region_random_for(worldgen.seed, center, worldgen.use_legacy_random);
         let seed = worldgen.seed;
+        let (level_min_y, level_height) = {
+            let c = source.chunk(center.0, center.1);
+            (c.sections.min_y, c.sections.height)
+        };
+        let direct = source.direct_3x3_ptrs(center.0, center.1);
         Self {
             center_x: center.0,
             center_z: center.1,
             worldgen,
             write_radius: 1,
+            level_min_y,
+            level_height,
+            direct,
             source,
             biome_manager,
             region_random,
@@ -508,6 +570,7 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
             current_feature: std::cell::Cell::new(None),
             shape_updater: None,
             decorated_before: None,
+            zoom_memo: std::cell::Cell::new(crate::biome_manager::ZoomFiddleMemo::default()),
         }
     }
 
@@ -521,10 +584,10 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
         self.shape_updater = shape_updater;
     }
 
-    /// Install the light model of this pass: the chunks of the 3×3 that were decorated before it (their
-    /// light is initialised by then, so the column above them has sky light; see
-    /// [`FeatureLevel::light_initialised_at`]). `None` = no light term modelled (every column answers lit).
-    pub fn set_decorated_before(&mut self, decorated_before: Option<rustc_hash::FxHashSet<(i32, i32)>>) {
+    /// Install the light model of this pass: the chunks of the 3×3 that were decorated before it
+    /// encoded as a 9-bit mask (`bit (dz + 1) * 3 + (dx + 1)`). `None` = no light term modelled
+    /// (every column answers lit).
+    pub fn set_decorated_before(&mut self, decorated_before: Option<u16>) {
         self.decorated_before = decorated_before;
     }
 
@@ -582,53 +645,64 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
 
     /// `WorldGenRegion.getChunk(x, z)`: the chunk, or `None` (recording the
     /// error) when it is outside the 3×3 region.
+    #[inline(always)]
     fn try_chunk_at(&self, chunk_x: i32, chunk_z: i32) -> Option<&FeatureChunk> {
         if !self.in_region(chunk_x, chunk_z) {
             self.record_out_of_region(chunk_x, chunk_z);
             return None;
         }
-        Some(self.source.chunk(chunk_x, chunk_z))
+        Some(self.chunk_at(chunk_x, chunk_z))
     }
 
+    #[inline(always)]
     fn try_chunk_at_mut(&mut self, chunk_x: i32, chunk_z: i32) -> Option<&mut FeatureChunk> {
         if !self.in_region(chunk_x, chunk_z) {
             self.record_out_of_region(chunk_x, chunk_z);
             return None;
         }
-        Some(self.source.chunk_mut(chunk_x, chunk_z))
+        Some(self.chunk_at_mut(chunk_x, chunk_z))
     }
 
     /// `WorldGenRegion.ensureCanWrite` (`WorldGenRegion`): the
     /// chunk must be within the write radius; the build-height check only
     /// applies to legacy upgrade chunks (`center.isUpgrading()`), which the
     /// proto-chunk path never is.
+    #[inline(always)]
     pub fn ensure_can_write(&self, pos: BlockPos) -> bool {
         self.in_region(pos.x >> 4, pos.z >> 4)
     }
 
     /// `LevelHeightAccessor.getMinY` of the level the region reads.
-    /// `WorldGenRegion` delegates every height query to the level
-    /// (`WorldGenRegion` implements `WorldGenLevel`); the 3×3
-    /// chunks were built with the level's `DimensionType` range, so the
-    /// center chunk's section shape is that accessor.
+    #[inline(always)]
     fn level_min_y(&self) -> i32 {
-        self.source.chunk(self.center_x, self.center_z).sections.min_y
+        self.level_min_y
     }
 
     /// `LevelHeightAccessor.getHeight` of the level the region reads.
+    #[inline(always)]
     fn level_height(&self) -> i32 {
-        self.source.chunk(self.center_x, self.center_z).sections.height
+        self.level_height
     }
 
     #[inline(always)]
     pub(crate) fn writable_block_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let min_wx = (self.center_x - 1) << 4;
         let max_wx = ((self.center_x + 2) << 4) - 1;
-        let min_wy = self.level_min_y();
-        let max_wy = min_wy + self.level_height() - 1;
+        let min_wy = self.level_min_y;
+        let max_wy = min_wy + self.level_height - 1;
         let min_wz = (self.center_z - 1) << 4;
         let max_wz = ((self.center_z + 2) << 4) - 1;
         (min_wx, max_wx, min_wy, max_wy, min_wz, max_wz)
+    }
+
+    #[inline(always)]
+    pub(crate) fn section_in_region_opt(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sec_idx: usize,
+    ) -> Option<&[u16; 4096]> {
+        self.chunk_at(chunk_x, chunk_z).sections.raw_section_opt(sec_idx)
     }
 
     #[inline(always)]
@@ -638,7 +712,7 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
         chunk_z: i32,
         sec_idx: usize,
     ) -> &[u16; 4096] {
-        self.source.chunk(chunk_x, chunk_z).sections.section(sec_idx)
+        self.chunk_at(chunk_x, chunk_z).sections.section(sec_idx)
     }
 
     #[inline(always)]
@@ -648,17 +722,34 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
         chunk_z: i32,
         sec_idx: usize,
     ) -> &mut [u16; 4096] {
-        self.source.chunk_mut(chunk_x, chunk_z).sections.section_mut(sec_idx)
+        self.chunk_at_mut(chunk_x, chunk_z).sections.section_mut(sec_idx)
     }
 
     #[inline]
     pub(crate) fn is_adjacent_to_air_direct(&self, pos: BlockPos) -> bool {
-        for dir in crate::feature::Direction::VALUES {
-            if FeatureLevel::get_block_state(self, crate::feature::PosExt::relative(pos, dir)).is_air() {
+        let min_wy = self.level_min_y;
+        let max_wy = min_wy + self.level_height - 1;
+        let check = |x: i32, y: i32, z: i32| -> bool {
+            if y < min_wy || y > max_wy {
                 return true;
             }
-        }
-        false
+            let cx = x >> 4;
+            let cz = z >> 4;
+            if self.in_region(cx, cz) {
+                self.chunk_at(cx, cz)
+                    .sections
+                    .get((x & 15) as usize, y, (z & 15) as usize)
+                    .is_air()
+            } else {
+                FeatureLevel::get_block_state(self, BlockPos::new(x, y, z)).is_air()
+            }
+        };
+        check(pos.x, pos.y - 1, pos.z)
+            || check(pos.x, pos.y + 1, pos.z)
+            || check(pos.x, pos.y, pos.z - 1)
+            || check(pos.x, pos.y, pos.z + 1)
+            || check(pos.x - 1, pos.y, pos.z)
+            || check(pos.x + 1, pos.y, pos.z)
     }
 
     /// The live heightmap of a chunk (`ChunkAccess.getHeight`,
@@ -722,15 +813,19 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
     }
 
     fn light_initialised_at(&self, pos: BlockPos) -> bool {
-        match &self.decorated_before {
+        match self.decorated_before {
             None => true,
-            Some(before) => {
-                let chunk = (pos.x >> 4, pos.z >> 4);
-                // The pass's own chunk is not light-initialised until its features are done.
-                if chunk == (self.center_x, self.center_z) {
+            Some(mask) => {
+                let dx = (pos.x >> 4) - self.center_x;
+                let dz = (pos.z >> 4) - self.center_z;
+                if dx == 0 && dz == 0 {
                     return false;
                 }
-                before.contains(&chunk)
+                if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+                    (mask & (1u16 << ((dz + 1) * 3 + (dx + 1)))) != 0
+                } else {
+                    false
+                }
             }
         }
     }
@@ -756,8 +851,8 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
                 }
             };
         }
-        let chunk = self.source.chunk(chunk_x, chunk_z);
-        if !chunk.sections.is_inside_build_height(pos.y) {
+        let chunk = self.chunk_at(chunk_x, chunk_z);
+        if pos.y < self.level_min_y || pos.y >= self.level_min_y + self.level_height {
             return mc_data::block::BlockState::AIR;
         }
         chunk
@@ -795,14 +890,103 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
         ))
     }
 
+    fn max_ocean_floor_wg_in_box(
+        &self,
+        x_min: i32,
+        x_max: i32,
+        z_min: i32,
+        z_max: i32,
+    ) -> Option<i32> {
+        let cx0 = x_min >> 4;
+        let cx1 = x_max >> 4;
+        let cz0 = z_min >> 4;
+        let cz1 = z_max >> 4;
+        if !self.in_region(cx0, cz0) || !self.in_region(cx1, cz1) {
+            return None;
+        }
+        let mut max_h = self.level_min_y;
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let h = self.chunk_at(cx, cz).sections.max_ocean_floor_wg();
+                if h > max_h {
+                    max_h = h;
+                }
+            }
+        }
+        Some(max_h)
+    }
+
+    fn can_skip_freeze_top_layer(
+        &mut self,
+        origin: BlockPos,
+        climates: &[crate::biome_source::BiomeClimate],
+        sea_level: i32,
+    ) -> bool {
+        let cx = origin.x >> 4;
+        let cz = origin.z >> 4;
+        if (origin.x & 15) != 0 || (origin.z & 15) != 0 || cx != self.center_x || cz != self.center_z {
+            return false;
+        }
+        let mut max_y = self.level_min_y;
+        {
+            let center = self.chunk_at_mut(cx, cz);
+            center.heightmaps.prime_all(&center.sections);
+            let Some(mb) = center.heightmaps.primed_values(HeightmapType::MotionBlocking) else {
+                return false;
+            };
+            for &v in mb.iter() {
+                if v > max_y {
+                    max_y = v;
+                }
+            }
+        }
+        let snow_level = sea_level + 17;
+        let max_cooling = if max_y > snow_level {
+            (16.0f32 + (max_y - snow_level) as f32) * (0.05f32 / 40.0f32)
+        } else {
+            0.0f32
+        };
+        let threshold = 0.15f32 + max_cooling;
+        let mut mask = [0u64; 4];
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let (m, overflow) = self.chunk_at(cx + dx, cz + dz).sections.present_biomes_mask();
+                for wi in 0..4 {
+                    mask[wi] |= m[wi];
+                }
+                for &b in overflow {
+                    let Some(c) = climates.get(b as usize) else {
+                        return false;
+                    };
+                    if c.frozen || c.temperature < threshold {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (wi, &word) in mask.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let b = (wi << 6) | bit;
+                let Some(c) = climates.get(b) else {
+                    return false;
+                };
+                if c.frozen || c.temperature < threshold {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// `ticks.scheduleTick(pos, LeavesBlock, 1)` (`LeavesBlock`):
     /// recorded on the chunk that holds the leaf, for the post-tick relaxation.
     fn schedule_leaf_tick(&mut self, pos: BlockPos) {
-        if self.in_region(pos.x >> 4, pos.z >> 4) {
-            self.source
-                .chunk_mut(pos.x >> 4, pos.z >> 4)
-                .pending_leaf_ticks
-                .push(pos);
+        let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+        if self.in_region(cx, cz) {
+            self.chunk_at_mut(cx, cz).pending_leaf_ticks.push(pos);
         }
     }
 
@@ -839,10 +1023,12 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
             return false;
         }
         crate::feature::trace::write_state(pos, state);
-        let chunk = self.source.chunk_mut(chunk_x, chunk_z);
-        if !chunk.sections.is_inside_build_height(pos.y) {
+        let min_y = self.level_min_y;
+        let max_y_excl = min_y + self.level_height;
+        if pos.y < min_y || pos.y >= max_y_excl {
             return false;
         }
+        let chunk = self.chunk_at_mut(chunk_x, chunk_z);
         let local_x = (pos.x & 15) as usize;
         let local_z = (pos.z & 15) as usize;
         let old = chunk.sections.get(local_x, pos.y, local_z);
@@ -940,9 +1126,21 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
     /// and the generator's raw source answers outside it
     /// (`getUncachedNoiseBiome`, `ServerLevel`).
     fn get_biome(&self, pos: BlockPos) -> u16 {
-        let (qx, qy, qz) = self.biome_manager.zoom_quart(pos.x, pos.y, pos.z);
+        let mut memo = self.zoom_memo.get();
+        let (qx, qy, qz) = crate::biome_manager::zoom_quart_memo(
+            &mut memo,
+            self.biome_manager.zoom_seed(),
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        self.zoom_memo.set(memo);
         let (chunk_x, chunk_z) = (qx >> 2, qz >> 2);
-        if self.source.has_chunk(chunk_x, chunk_z) {
+        if self.in_region(chunk_x, chunk_z) {
+            self.chunk_at(chunk_x, chunk_z)
+                .sections
+                .get_noise_biome(qx, qy, qz)
+        } else if self.direct.is_none() && self.source.has_chunk(chunk_x, chunk_z) {
             self.source
                 .chunk(chunk_x, chunk_z)
                 .sections
@@ -1040,11 +1238,9 @@ impl StructureLevel for FeatureRegion<'_, '_, '_> {
     /// (`WorldGenRegion`) and run after promotion; recorded on
     /// the chunk that holds the leaf for the post-tick relaxation.
     fn schedule_leaf_tick(&mut self, pos: BlockPos) {
-        if self.in_region(pos.x >> 4, pos.z >> 4) {
-            self.source
-                .chunk_mut(pos.x >> 4, pos.z >> 4)
-                .pending_leaf_ticks
-                .push(pos);
+        let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+        if self.in_region(cx, cz) {
+            self.chunk_at_mut(cx, cz).pending_leaf_ticks.push(pos);
         }
     }
 

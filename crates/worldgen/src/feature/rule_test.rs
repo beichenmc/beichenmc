@@ -94,6 +94,52 @@ pub enum RuleTest {
 }
 
 impl RuleTest {
+    /// True iff `test_at` never consumes `random` (safe to memoize by `(BlockState, y)`).
+    pub fn is_deterministic(&self) -> bool {
+        match self {
+            RuleTest::AlwaysTrue
+            | RuleTest::BlockMatch(_)
+            | RuleTest::BlockStateMatch(_)
+            | RuleTest::TagMatch(_)
+            | RuleTest::HeightMatch { .. } => true,
+            RuleTest::RandomBlockMatch { .. } | RuleTest::RandomBlockStateMatch { .. } => false,
+            RuleTest::AnyOf(rules) | RuleTest::AllOf(rules) => {
+                rules.iter().all(RuleTest::is_deterministic)
+            }
+            RuleTest::Not(rule) => rule.is_deterministic(),
+        }
+    }
+
+    /// True iff `test_at(BlockState::AIR, pos, random)` is guaranteed to return `false`
+    /// for every `pos` without consuming any RNG draws (`EG3` all-air section skip).
+    pub fn is_deterministic_false_for_air(&self) -> bool {
+        let air = BlockState::AIR;
+        let air_block = air.block();
+        match self {
+            RuleTest::AlwaysTrue | RuleTest::HeightMatch { .. } => false,
+            RuleTest::BlockMatch(block) => *block != air_block,
+            RuleTest::BlockStateMatch(expected) => *expected != air,
+            RuleTest::TagMatch(blocks) => !blocks.contains(air_block),
+            RuleTest::RandomBlockMatch { block, .. } => *block != air_block,
+            RuleTest::RandomBlockStateMatch { state, .. } => *state != air,
+            RuleTest::AllOf(rules) => {
+                // If any child before a non-deterministic child is guaranteed false on AIR,
+                // short-circuit `all` returns false without drawing RNG.
+                for r in rules {
+                    if r.is_deterministic_false_for_air() {
+                        return true;
+                    }
+                    if !r.is_deterministic() {
+                        return false;
+                    }
+                }
+                false
+            }
+            RuleTest::AnyOf(rules) => rules.iter().all(RuleTest::is_deterministic_false_for_air),
+            RuleTest::Not(_) => false,
+        }
+    }
+
     /// `RuleTest.test(BlockState, BlockPos, RandomSource)`
     /// (26.3 signature).
     #[inline]

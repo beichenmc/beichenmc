@@ -74,12 +74,19 @@ fn typed_particle(
     data: wt::ParticleData,
 ) -> Option<mc_protocol::metadata::ParticleOptions> {
     use mc_protocol::metadata::ParticleData as P;
-    let full = if particle.contains(':') {
-        particle.to_string()
+    let mut stack_buf = [0u8; 96];
+    let owned;
+    let full: &str = if particle.contains(':') {
+        particle
+    } else if particle.len() <= 86 {
+        stack_buf[..10].copy_from_slice(b"minecraft:");
+        stack_buf[10..10 + particle.len()].copy_from_slice(particle.as_bytes());
+        std::str::from_utf8(&stack_buf[..10 + particle.len()]).ok()?
     } else {
-        format!("minecraft:{particle}")
+        owned = format!("minecraft:{particle}");
+        &owned
     };
-    let short = full.strip_prefix("minecraft:").unwrap_or(&full);
+    let short = full.strip_prefix("minecraft:").unwrap_or(full);
     // A NaN or infinite payload float (dust scale, spell or dragon-breath power) is refused like a payload of the wrong kind.
     let payload_finite = match &data {
         wt::ParticleData::Dust((_, v))
@@ -127,7 +134,7 @@ fn typed_particle(
         _ => return None,
     };
     Some(mc_protocol::metadata::ParticleOptions {
-        particle_type: mc_data::registry::protocol_id("minecraft:particle_type", &full)?,
+        particle_type: mc_data::registry::protocol_id("minecraft:particle_type", full)?,
         data,
     })
 }
@@ -166,8 +173,9 @@ impl ApiR<'_> {
     }
 
     fn player_info_of(&self, eid: i32, p: &beichen_player::Player) -> wt::PlayerInfo {
+        let mut uuid_buf = [0u8; 36];
         wt::PlayerInfo {
-            uuid: p.identity.uuid.to_string(),
+            uuid: p.identity.uuid.hyphenated().encode_lower(&mut uuid_buf).to_owned(),
             name: p.identity.name.clone(),
             eid,
             ping_ms: p.keepalive.latency.max(0) as u32,
@@ -178,7 +186,7 @@ impl ApiR<'_> {
                 _ => "survival",
             }
             .to_string(),
-            world: self.server.level(p.level).dimension.to_string(),
+            world: self.server.level(p.level).dimension_name.clone(),
             x: p.pos.x,
             y: p.pos.y,
             z: p.pos.z,
@@ -228,11 +236,27 @@ impl Api<'_> {
                 }
             }
             ChatScope::All => {
-                let eids: Vec<i32> = self.server.players().players.keys().copied().collect();
-                for eid in eids {
-                    if let Some(p) = self.server.players().players.get(&eid) {
-                        self.sound_packet_to(p, sound, volume, pitch);
-                    }
+                // FT2: resolve `SoundEvent` once outside the loop and encode directly
+                // via `frame_fill`/`send_frame` with zero `eids: Vec` allocation.
+                let ev = sound_event(sound);
+                let threshold = self.server.play_threshold();
+                for p in self.server.players().players.values() {
+                    let pkt = wp::Sound {
+                        sound: ev.clone(),
+                        source: 0,
+                        x: (p.pos.x * 8.0) as i32,
+                        y: (p.pos.y * 8.0) as i32,
+                        z: (p.pos.z * 8.0) as i32,
+                        volume,
+                        pitch,
+                        seed: self.server.rand_u64() as i64,
+                    };
+                    let frame = beichen_net::frame_fill(
+                        wp::Sound::ID,
+                        |b| mc_protocol::Encode::encode(&pkt, b),
+                        threshold,
+                    );
+                    p.conn.send_frame(&frame);
                 }
             }
         }
@@ -318,10 +342,21 @@ impl Api<'_> {
             pitch,
             seed: self.server.rand_u64() as i64,
         };
+        // FT2: encode and frame the broadcast sound packet at most once across all in-range viewers.
+        let threshold = self.server.play_threshold();
+        let range_sq = range * range;
+        let mut shared_frame: Option<bytes::Bytes> = None;
         for p in self.server.players().players.values() {
             let (dx, dy, dz) = (p.pos.x - pos.x, p.pos.y - pos.y, p.pos.z - pos.z);
-            if p.level == level && dx * dx + dy * dy + dz * dz < range * range {
-                p.conn.send(wp::Sound::ID, &packet);
+            if p.level == level && dx * dx + dy * dy + dz * dz < range_sq {
+                let frame = shared_frame.get_or_insert_with(|| {
+                    beichen_net::frame_fill(
+                        wp::Sound::ID,
+                        |b| mc_protocol::Encode::encode(&packet, b),
+                        threshold,
+                    )
+                });
+                p.conn.send_frame(frame);
             }
         }
     }
@@ -754,6 +789,9 @@ impl wit::server::Host for ServerCtx {
         };
         let previous = api.shared.perm_cache.write().expect("permission cache")
             .entry(uuid).or_default().insert(node, value);
+        api.shared
+            .perm_cache_nonempty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if previous != Some(value) && let Some(&eid) = api.server.players().player_uuid_index.get(&uuid) {
             api.server.send_permission_level(eid);
         }

@@ -105,8 +105,6 @@ pub fn hurt_nonplayers(
     // source exclusion is vanilla and unconditional (`ServerExplosion`).
     let lk = server.level_knobs(level);
     let paper_filters = lk.base != beichen_paper::KnobBase::Vanilla;
-    // Paper `ServerExplosion` #8 (`environment.optimize-explosions`).
-    let optimize = paper_filters && lk.paper_world.optimize_explosions;
     let ty = damage::damage_type(damage_type_name)
         .or_else(|| damage::damage_type("minecraft:generic"))
         .unwrap();
@@ -250,25 +248,24 @@ pub fn hurt_nonplayers(
         };
         let eye = Vec3::new(feet.x, feet.y + eye_height(e, kind), feet.z);
         let world = &server.level(level).world;
+        let cached = beichen_world::state::CachedWorld4x4::new(world);
         let mut clip = |from: Vec3, to: Vec3| {
             mc_physics::clip_blocks(
                 from,
                 to,
-                &beichen_player::entity::store::PhysicsWorld { world },
+                &cached,
                 mc_physics::clip::ShapeMode::Collider,
                 mc_physics::clip::FluidMode::None,
             )
             .is_none()
         };
-        let exposure = if optimize {
-            density.get_seen_percent(center, &aabb, &mut clip)
-        } else {
-            explosion::get_seen_percent(center, &aabb, &mut clip)
-        };
+        // `DensityCache` is keyed bitwise by `(center, aabb)` within this single blast,
+        // returning the exact `explosion::get_seen_percent` value with zero approximation.
+        let exposure = density.get_seen_percent(center, &aabb, &mut clip);
         // `getAttributeValue(EXPLOSION_KNOCKBACK_RESISTANCE)` (`ServerExplosion`):
         // a `LivingEntity` target's blast-protection resistance (non-mobs: 0.0).
         let kb_resist = match &e.data {
-            EntData::Mob(m) => m.living.attributes.value_now("explosion_knockback_resistance"),
+            EntData::Mob(m) => m.living.attributes.value_of_now(&mc_rules::attributes::EXPLOSION_KNOCKBACK_RESISTANCE),
             _ => 0.0,
         };
         let Some(hit) = explosion::hurt_entity(

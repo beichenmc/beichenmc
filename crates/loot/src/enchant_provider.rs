@@ -251,16 +251,17 @@ fn enchantment_levels(name: &str) -> (i32, i32) {
 
 /// The embedded registry: id (e.g. `minecraft:raid/vindicator`) → provider.
 static PROVIDERS: LazyLock<HashMap<String, EnchantmentProvider>> = LazyLock::new(|| {
-    let providers = crate::tables_data::assets().enchantment_providers;
+    let providers = crate::tables_data::load_enchantment_providers()
+        .unwrap_or_else(|e| panic!("failed to load enchantment_provider assets: {e}"));
     let mut map = HashMap::with_capacity(providers.len());
     for (id, body) in providers {
-        match serde_json::from_str::<serde_json::Value>(body)
+        match serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|json| mc_nbt::json::json_to_nbt(&json).as_compound().cloned())
             .and_then(|c| parse_provider(&c))
         {
             Some(p) => {
-                map.insert((*id).to_string(), p);
+                map.insert(id, p);
             }
             // A shipped asset that fails to decode is a build-time bug; the
             // registry simply omits it, and `get` returns `None` (the vanilla

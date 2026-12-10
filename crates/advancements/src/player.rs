@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
 use crate::model::ParseError;
@@ -72,16 +73,56 @@ pub struct AdvancementUpdate {
     pub show_advancements: bool,
 }
 
+#[derive(Debug, Clone)]
+struct BitSet {
+    words: Box<[u64]>,
+}
+
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0u64; bits.div_ceil(64)].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, bit: usize) -> bool {
+        let word = bit >> 6;
+        self.words
+            .get(word)
+            .is_some_and(|&w| (w & (1u64 << (bit & 63))) != 0)
+    }
+
+    #[inline]
+    fn set(&mut self, bit: usize, value: bool) {
+        let word = bit >> 6;
+        let mask = 1u64 << (bit & 63);
+        if value {
+            self.words[word] |= mask;
+        } else {
+            self.words[word] &= !mask;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PlayerAdvancements {
-    /// Started progress indexed densely by `AdvancementTree` node index (`PlayerAdvancements.progress`).
-    progress: Vec<Option<AdvancementProgress>>,
-    /// Dense visibility bit-vector indexed by `AdvancementTree` node index (`PlayerAdvancements.visible`).
-    visible: Vec<bool>,
+    /// Sparse progress map keyed by `AdvancementTree` node index (`PlayerAdvancements.progress`).
+    /// Untouched advancements occupy zero bytes.
+    progress: FxHashMap<u32, AdvancementProgress>,
+    /// Compact bitset of completed advancements, indexed by tree node index.
+    done_advs: BitSet,
+    /// Compact bitset of completed criteria across the tree (`tree.criterion_bit(idx, ord)`).
+    done_criteria: BitSet,
+    /// Compact bitset of client-visible advancements (`PlayerAdvancements.visible`).
+    visible: BitSet,
     /// Dense indices whose progress must be sent (`progressChanged`), deduplicated by `progress_changed_mask`.
-    progress_changed: Vec<usize>,
-    /// Deduplication mask for `progress_changed`, indexed by node index.
-    progress_changed_mask: Vec<bool>,
+    progress_changed: Vec<u32>,
+    /// Compact deduplication bitset for `progress_changed`, indexed by node index.
+    progress_changed_mask: BitSet,
+    /// O(1) per-trigger-kind open listener counts, derived from `tree.default_listener_counts()`
+    /// and updated incrementally on criterion grant/revoke.
+    open_counts: [u32; TriggerKind::COUNT],
     /// Shared id → node index map from `AdvancementTree` for string-keyed queries (`progress`, `is_visible`).
     id_index: Arc<HashMap<String, usize>>,
     /// Reusable scratch buffer for `update_tree_visibility` verdicts (zero per-call allocation).
@@ -94,66 +135,72 @@ pub struct PlayerAdvancements {
     is_first_packet: bool,
     /// `lastSelectedTab`: a root id the client has open.
     last_selected_tab: Option<String>,
-    /// `activeTriggers`: per trigger kind, the open criteria as `(tree index, criterion ordinal)`,
-    /// the ordinal being the position in `AdvancementNode::triggers`. A criterion is listed while its
-    /// advancement and the criterion are both not done.
-    listeners: [BTreeSet<(usize, usize)>; TriggerKind::COUNT],
 }
 
 impl PlayerAdvancements {
     /// `new PlayerAdvancements(...)` with no save file: nothing started, the first flush is a
-    /// reset, and every open criterion of the tree is listened for (`registerListeners(manager)`).
+    /// reset, and every open criterion of the tree is listened for via the tree's shared
+    /// immutable listener tables (O(1) join allocation, ~1.1 KiB per player).
     pub fn new(tree: &AdvancementTree) -> Self {
         let len = tree.len();
-        let mut pa = PlayerAdvancements {
-            progress: vec![None; len],
-            visible: vec![false; len],
+        PlayerAdvancements {
+            progress: FxHashMap::default(),
+            done_advs: BitSet::new(len),
+            done_criteria: BitSet::new(tree.total_criteria()),
+            visible: BitSet::new(len),
             progress_changed: Vec::new(),
-            progress_changed_mask: vec![false; len],
+            progress_changed_mask: BitSet::new(len),
+            open_counts: tree.default_listener_counts(),
             id_index: tree.id_index(),
             verdicts_buf: Vec::new(),
             vis_stack_buf: Vec::new(),
             roots_to_update: BTreeSet::new(),
             is_first_packet: true,
             last_selected_tab: None,
-            listeners: std::array::from_fn(|_| BTreeSet::new()),
-        };
-        for idx in 0..len {
-            pa.sync_listeners(tree, idx);
         }
-        pa
     }
 
     #[inline]
     fn mark_progress_changed(&mut self, idx: usize) {
-        if !self.progress_changed_mask[idx] {
-            self.progress_changed_mask[idx] = true;
-            self.progress_changed.push(idx);
+        if !self.progress_changed_mask.get(idx) {
+            self.progress_changed_mask.set(idx, true);
+            self.progress_changed.push(idx as u32);
         }
     }
 
-    /// `PlayerAdvancements.registerListeners` / `unregisterListeners` for one advancement: list
-    /// the criteria that are open (advancement not done, criterion not done, kind dispatched).
+    /// `PlayerAdvancements.registerListeners` / `unregisterListeners` for one advancement: sync
+    /// the compact `done_advs` / `done_criteria` bitsets and `open_counts` against `progress[idx]`.
     fn sync_listeners(&mut self, tree: &AdvancementTree, idx: usize) {
         let n = tree.node(idx);
-        let progress = self.progress[idx].as_ref();
-        let adv_done = progress.is_some_and(|p| p.is_done(&n.advancement.requirements));
+        let progress = self.progress.get(&(idx as u32));
+        let old_adv_done = self.done_advs.get(idx);
+        let new_adv_done = progress.is_some_and(|p| p.is_done(&n.advancement.requirements));
+        if new_adv_done != old_adv_done {
+            self.done_advs.set(idx, new_adv_done);
+        }
         for (ord, (name, inst)) in n.triggers.iter().enumerate() {
-            let open = !adv_done
-                && inst.kind.is_listened()
-                && !progress.is_some_and(|p| p.is_criterion_done(name));
-            let set = &mut self.listeners[inst.kind.index()];
-            if open {
-                set.insert((idx, ord));
-            } else {
-                set.remove(&(idx, ord));
+            let bit = tree.criterion_bit(idx, ord);
+            let old_crit_done = self.done_criteria.get(bit);
+            let new_crit_done = progress.is_some_and(|p| p.is_criterion_done(name));
+            if new_crit_done != old_crit_done {
+                self.done_criteria.set(bit, new_crit_done);
+            }
+            if inst.kind.is_listened() {
+                let was_open = !old_adv_done && !old_crit_done;
+                let now_open = !new_adv_done && !new_crit_done;
+                match (was_open, now_open) {
+                    (true, false) => self.open_counts[inst.kind.index()] -= 1,
+                    (false, true) => self.open_counts[inst.kind.index()] += 1,
+                    _ => {}
+                }
             }
         }
     }
 
     /// Open criteria of `kind` for this player (the O(1) fast path before any predicate runs).
+    #[inline]
     pub fn listener_count(&self, kind: TriggerKind) -> usize {
-        self.listeners[kind.index()].len()
+        self.open_counts[kind.index()] as usize
     }
 
     /// `SimpleCriterionTrigger.trigger`: the open criteria of `kind` whose trigger accepts the
@@ -164,8 +211,16 @@ impl PlayerAdvancements {
         kind: TriggerKind,
         mut accepts: impl FnMut(&TriggerInstance) -> bool,
     ) -> Vec<(usize, &'t str)> {
+        if self.open_counts[kind.index()] == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for &(idx, ord) in &self.listeners[kind.index()] {
+        for &(idx, ord) in tree.default_listeners(kind) {
+            let idx = idx as usize;
+            let ord = ord as usize;
+            if self.done_advs.get(idx) || self.done_criteria.get(tree.criterion_bit(idx, ord)) {
+                continue;
+            }
             let (name, inst) = &tree.node(idx).triggers[ord];
             if accepts(inst) {
                 out.push((idx, name.as_str()));
@@ -184,14 +239,17 @@ impl PlayerAdvancements {
         recipe: &str,
         mut accepts: impl FnMut(&TriggerInstance) -> bool,
     ) -> Vec<(usize, &'t str)> {
-        let open = &self.listeners[TriggerKind::RecipeUnlocked.index()];
+        if self.open_counts[TriggerKind::RecipeUnlocked.index()] == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for &(idx, ord) in tree.recipe_listeners(recipe) {
-            if open.contains(&(idx, ord)) {
-                let (name, inst) = &tree.node(idx).triggers[ord];
-                if accepts(inst) {
-                    out.push((idx, name.as_str()));
-                }
+            if self.done_advs.get(idx) || self.done_criteria.get(tree.criterion_bit(idx, ord)) {
+                continue;
+            }
+            let (name, inst) = &tree.node(idx).triggers[ord];
+            if accepts(inst) {
+                out.push((idx, name.as_str()));
             }
         }
         out
@@ -220,7 +278,7 @@ impl PlayerAdvancements {
             let mut progress =
                 AdvancementProgress::from_json(v).map_err(|e| ParseError(format!("{id}: {e}")))?;
             progress.update(&tree.node(idx).advancement.requirements);
-            pa.progress[idx] = Some(progress);
+            pa.progress.insert(idx as u32, progress);
             pa.mark_progress_changed(idx);
             pa.roots_to_update.insert(tree.root_of(idx));
             pa.sync_listeners(tree, idx);
@@ -233,12 +291,14 @@ impl PlayerAdvancements {
     pub fn to_save(&self, tree: &AdvancementTree, data_version: i32) -> Value {
         let mut o = Map::new();
         o.insert("DataVersion".into(), Value::from(data_version));
-        for (idx, slot) in self.progress.iter().enumerate() {
-            let Some(p) = slot else { continue };
+        let mut keys: Vec<u32> = self.progress.keys().copied().collect();
+        keys.sort_unstable();
+        for idx in keys {
+            let p = &self.progress[&idx];
             if !p.has_progress() {
                 continue;
             }
-            let n = tree.node(idx);
+            let n = tree.node(idx as usize);
             let done = p.is_done(&n.advancement.requirements);
             o.insert(n.id.clone(), p.to_json(done));
         }
@@ -248,31 +308,28 @@ impl PlayerAdvancements {
     /// Progress already started for `id` (`getOrStartProgress` without starting).
     pub fn progress(&self, id: &str) -> Option<&AdvancementProgress> {
         let &idx = self.id_index.get(id)?;
-        self.progress.get(idx).and_then(Option::as_ref)
+        self.progress.get(&(idx as u32))
     }
 
     /// `isDone` of the advancement at `idx` (not started counts as not done).
     #[inline]
     pub fn is_done(&self, tree: &AdvancementTree, idx: usize) -> bool {
-        let n = tree.node(idx);
-        self.progress[idx]
-            .as_ref()
-            .is_some_and(|p| p.is_done(&n.advancement.requirements))
+        let _ = tree;
+        self.done_advs.get(idx)
     }
 
     /// Whether the client currently knows the advancement at `id`.
     pub fn is_visible(&self, id: &str) -> bool {
         self.id_index
             .get(id)
-            .and_then(|&idx| self.visible.get(idx).copied())
-            .unwrap_or(false)
+            .is_some_and(|&idx| self.visible.get(idx))
     }
 
     /// `getOrStartProgress`: the progress of `idx`, created (with all criteria) on first use.
     #[inline]
     pub fn get_or_start(&mut self, tree: &AdvancementTree, idx: usize) -> &mut AdvancementProgress {
         let n = tree.node(idx);
-        self.progress[idx].get_or_insert_with(|| {
+        self.progress.entry(idx as u32).or_insert_with(|| {
             let mut p = AdvancementProgress::new();
             p.update(&n.advancement.requirements);
             p
@@ -327,15 +384,25 @@ impl PlayerAdvancements {
         }
         if self.progress_changed.len() > 1 {
             self.progress_changed
-                .sort_unstable_by(|&a, &b| tree.node(a).id.cmp(&tree.node(b).id));
+                .sort_unstable_by(|&a, &b| tree.node(a as usize).id.cmp(&tree.node(b as usize).id));
         }
         let mut progress = Vec::new();
-        for idx in self.progress_changed.drain(..) {
-            self.progress_changed_mask[idx] = false;
-            if self.visible[idx]
-                && let Some(p) = &self.progress[idx]
-            {
-                progress.push((tree.node(idx).id.clone(), p.clone()));
+        for idx_u32 in self.progress_changed.drain(..) {
+            let idx = idx_u32 as usize;
+            self.progress_changed_mask.set(idx, false);
+            if self.visible.get(idx) {
+                let n = tree.node(idx);
+                let p = match self.progress.get(&idx_u32) {
+                    Some(p) => p.clone(),
+                    None => {
+                        // Newly visible unstarted node: synthesize vanilla's empty
+                        // criteria progress without retaining it permanently in `self.progress`.
+                        let mut empty = AdvancementProgress::new();
+                        empty.update(&n.advancement.requirements);
+                        empty
+                    }
+                };
+                progress.push((n.id.clone(), p));
             }
         }
         self.is_first_packet = false;
@@ -346,8 +413,8 @@ impl PlayerAdvancements {
         Some(AdvancementUpdate { reset: first, added, removed, progress, show_advancements })
     }
 
-    /// `updateTreeVisibility(root)`: starts progress for every node of the tab (vanilla's
-    /// `getOrStartProgress` inside the evaluator), then diffs the visible set.
+    /// `updateTreeVisibility(root)`: evaluates visibility from `done_advs` without
+    /// allocating empty `AdvancementProgress` entries for untouched nodes, then diffs `visible`.
     fn update_tree_visibility(
         &mut self,
         tree: &AdvancementTree,
@@ -357,17 +424,9 @@ impl PlayerAdvancements {
     ) {
         self.verdicts_buf.clear();
         {
-            let progress = &mut self.progress;
+            let done_advs = &self.done_advs;
             let verdicts = &mut self.verdicts_buf;
-            let mut is_done = |idx: usize| {
-                let n = tree.node(idx);
-                let p = progress[idx].get_or_insert_with(|| {
-                    let mut p = AdvancementProgress::new();
-                    p.update(&n.advancement.requirements);
-                    p
-                });
-                p.is_done(&n.advancement.requirements)
-            };
+            let mut is_done = |idx: usize| done_advs.get(idx);
             let mut output = |idx: usize, visible: bool| verdicts.push((idx, visible));
             evaluate_visibility_with_stack(
                 tree,
@@ -380,15 +439,13 @@ impl PlayerAdvancements {
         for i in 0..self.verdicts_buf.len() {
             let (idx, should_be_visible) = self.verdicts_buf[i];
             if should_be_visible {
-                if !self.visible[idx] {
-                    self.visible[idx] = true;
+                if !self.visible.get(idx) {
+                    self.visible.set(idx, true);
                     added.push(idx);
-                    // The node's progress was started during evaluation, so vanilla's
-                    // `progress.containsKey` is always true here.
                     self.mark_progress_changed(idx);
                 }
-            } else if self.visible[idx] {
-                self.visible[idx] = false;
+            } else if self.visible.get(idx) {
+                self.visible.set(idx, false);
                 removed.push(tree.node(idx).id.clone());
             }
         }
@@ -410,5 +467,52 @@ impl PlayerAdvancements {
 
     pub fn selected_tab(&self) -> Option<&str> {
         self.last_selected_tab.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::model::Advancement;
+
+    #[test]
+    fn tree_drops_raw_conditions_and_bitset_listeners_track_or_requirements() {
+        let adv_json = serde_json::json!({
+            "criteria": {
+                "a": { "trigger": "minecraft:inventory_changed", "conditions": {} },
+                "b": { "trigger": "minecraft:inventory_changed", "conditions": {} }
+            },
+            "requirements": [["a", "b"]]
+        });
+        let adv = Advancement::from_json(&adv_json).unwrap();
+        let tree = AdvancementTree::build(vec![("minecraft:test/or".into(), adv)]).unwrap();
+        assert!(
+            tree.node(0).advancement.criteria.values().all(|c| c.conditions.is_none()),
+            "raw Criterion.conditions JSON must be cleared after TriggerInstance::parse"
+        );
+
+        let mut pa = PlayerAdvancements::new(&tree);
+        assert!(pa.progress.is_empty(), "fresh player must allocate zero progress entries");
+        assert_eq!(pa.listener_count(TriggerKind::InventoryChanged), 2);
+        assert_eq!(
+            pa.matching(&tree, TriggerKind::InventoryChanged, |_| true),
+            vec![(0, "a"), (0, "b")]
+        );
+
+        // Awarding one branch of an OR requirement completes the advancement and closes BOTH listeners.
+        let out = pa.award(&tree, 0, "a", 1000);
+        assert_eq!(out, AwardOutcome { granted: true, completed: true });
+        assert!(pa.is_done(&tree, 0));
+        assert_eq!(pa.listener_count(TriggerKind::InventoryChanged), 0);
+        assert!(pa.matching(&tree, TriggerKind::InventoryChanged, |_| true).is_empty());
+
+        // Revoking re-opens both listeners.
+        assert!(pa.revoke(&tree, 0, "a"));
+        assert!(!pa.is_done(&tree, 0));
+        assert_eq!(pa.listener_count(TriggerKind::InventoryChanged), 2);
+        assert_eq!(
+            pa.matching(&tree, TriggerKind::InventoryChanged, |_| true),
+            vec![(0, "a"), (0, "b")]
+        );
     }
 }

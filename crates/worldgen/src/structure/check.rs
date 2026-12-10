@@ -70,10 +70,13 @@ impl StructureCheck {
         if !placement.apply_additional_chunk_restrictions(pos.x, pos.z, seed) {
             return StructureCheckResult::StartNotPresent;
         }
-        let checks = self
-            .feature_checks
-            .entry(structure_id.to_string())
-            .or_default();
+        let checks = if let Some(existing) = self.feature_checks.get_mut(structure_id) {
+            existing
+        } else {
+            self.feature_checks
+                .entry(structure_id.to_string())
+                .or_default()
+        };
         let is_feature_chunk = match checks.get(&pos_key) {
             Some(&known) => known,
             None => {
@@ -328,6 +331,16 @@ pub fn resolve_structure_placement(
     refs: &[(String, Vec<i64>)],
     start_of: impl Fn(ChunkPos, &str) -> Option<std::sync::Arc<parking_lot::Mutex<StructureStart>>>,
 ) -> StructurePlacement {
+    // Fast path (`FG7`): ~90% of chunks carry zero structure references. Skipping the
+    // 35-structure registry walk saves per-chunk String/Vec allocations with bit-exact
+    // RNG parity because `decoration.rs` reseeds `random.set_feature_seed(...)` absolutely
+    // for every structure and every feature.
+    if refs.is_empty() {
+        return StructurePlacement {
+            steps: Vec::new(),
+            generate: false,
+        };
+    }
     let reference_map: FxHashMap<&str, &Vec<i64>> =
         refs.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let mut step_entries: Vec<(

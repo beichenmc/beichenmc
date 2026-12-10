@@ -192,6 +192,10 @@ pub struct PalettedContainer {
     palette: Palette,
     kind: ContainerKind,
     config: Config,
+    /// True iff `!is_quart_biomes && !palette.is_global() && config.bits_memory == config.bits_storage`
+    /// and every palette entry `0..palette.len()` is used with strictly ascending first-seen order in
+    /// storage (`0..N`), so [`Self::pack_raw`] can copy `palette` + `storage.raw()` with zero repacking.
+    compact_first_seen: bool,
 }
 
 impl PalettedContainer {
@@ -205,61 +209,115 @@ impl PalettedContainer {
             config,
             storage: BitStorage::new(config.bits_memory, kind.entry_count()),
             palette,
+            compact_first_seen: false,
         }
     }
 
-    /// Build a 16×16×16 biome container by expanding 4×4×4 quart biomes
-    /// (indexed `(qy << 4) | (qz << 2) | qx`) into their 4×4×4 block cubes.
-    /// Uniform sections take an O(64) fast path straight to `Single`.
-    pub fn from_quart_biomes(quarts: &[u16; 64]) -> Self {
-        let first = quarts[0];
-        if quarts.iter().all(|&b| b == first) {
-            return Self::new(ContainerKind::Biomes, first);
+    /// True when this is a 4×4×4 quart-compressed biome container (64 entries in RAM,
+    /// expanded on-the-fly to 16×16×16 for MC 26.4 wire/Anvil serialization and
+    /// transparently upgraded to 4,096 entries on any sub-quart mutation).
+    #[inline(always)]
+    pub fn is_quart_biomes(&self) -> bool {
+        self.kind == ContainerKind::Biomes && self.storage.size() == 64 && self.storage.bits() > 0
+    }
+
+    /// Upgrade a 64-entry quart biome container in place to a full 4096-entry container.
+    fn expand_quarts_to_full(&mut self) {
+        if !self.is_quart_biomes() {
+            return;
         }
-        let mut expanded = [0u16; 4096];
+        let mut quart_ids = [0u32; 64];
+        self.storage.unpack(&mut quart_ids);
+        let mut full_ids = [0u32; 4096];
         for qy in 0..4usize {
             let y_base = qy << 2;
             for qz in 0..4usize {
                 let z_base = qz << 2;
                 for qx in 0..4usize {
-                    let biome = quarts[(qy << 4) | (qz << 2) | qx];
+                    let id = quart_ids[(qy << 4) | (qz << 2) | qx];
                     let x_base = qx << 2;
                     for dy in 0..4usize {
                         let y_off = (y_base + dy) << 8;
                         for dz in 0..4usize {
                             let row = y_off | ((z_base + dz) << 4) | x_base;
-                            expanded[row..row + 4].fill(biome);
+                            full_ids[row..row + 4].fill(id);
                         }
                     }
                 }
             }
         }
-        Self::from_yzx_slice(ContainerKind::Biomes, first, &expanded)
+        self.storage = BitStorage::from_values(self.config.bits_memory, &full_ids);
+        self.compact_first_seen = false;
+    }
+
+    /// Build a compact 4×4×4 quart biome container directly over the 64 quart biomes
+    /// (indexed `(qy << 4) | (qz << 2) | qx`). Uniform sections take an O(64) fast path
+    /// straight to `Single`; non-uniform sections keep 64-entry storage (~8–24 B instead
+    /// of 512–1,024 B) and expand on-the-fly on wire/save or sub-quart mutation.
+    pub fn from_quart_biomes(quarts: &[u16; 64]) -> Self {
+        let first = quarts[0];
+        if quarts.iter().all(|&b| b == first) {
+            return Self::new(ContainerKind::Biomes, first);
+        }
+        let mut entries = Vec::with_capacity(8);
+        let mut ids = [0u32; 64];
+        for (i, &b) in quarts.iter().enumerate() {
+            let id = match entries.iter().position(|&e| e == b) {
+                Some(idx) => idx as u32,
+                None => {
+                    let idx = entries.len() as u32;
+                    entries.push(b);
+                    idx
+                }
+            };
+            ids[i] = id;
+        }
+        let config = ContainerKind::Biomes.config_for_palette_size(entries.len());
+        let storage = if config.factory == Factory::Global {
+            let global_ids: [u32; 64] = std::array::from_fn(|i| u32::from(quarts[i]));
+            BitStorage::from_values(config.bits_memory, &global_ids)
+        } else {
+            BitStorage::from_values(config.bits_memory, &ids)
+        };
+        let palette = config.palette(&entries);
+        Self {
+            kind: ContainerKind::Biomes,
+            config,
+            storage,
+            palette,
+            compact_first_seen: false,
+        }
     }
 
     /// Build the same container as `new(kind, initial)` followed by sequential
-    /// `set` calls in y/z/x order, without building any intermediate palettes.
-    pub fn from_yzx_slice<const N: usize>(
+    /// `set` calls in y/z/x order in a single pass, simultaneously tallying
+    /// per-palette occurrence counts (`counts[pid]`) for indirect palettes.
+    /// When `values[0] == initial` and `initial_at == 0`, the resulting palette is
+    /// strictly compact first-seen order (`compact_first_seen = true`), allowing
+    /// subsequent Anvil saves via [`Self::pack_raw`] to skip unpacking/hashing.
+    pub(crate) fn from_yzx_slice_with_counts<const N: usize>(
         kind: ContainerKind,
         initial: u16,
         values: &[u16; N],
-    ) -> Self {
+    ) -> (Self, Option<[u16; 256]>) {
         assert_eq!(N, kind.entry_count());
         let Some(first_change) = values.iter().position(|&value| value != initial) else {
-            return Self::new(kind, initial);
+            return (Self::new(kind, initial), None);
         };
 
         // Indirect palettes hold at most 256 entries (up to 8 bits) for both
         // block states and 26.4 biomes. Use a half-full stack table of
-        // (value, nonzero provisional id).
+        // (value, nonzero provisional id) and L1-resident `[u8; N]`.
         let limit = 256usize;
         let mut table = [0u32; 512];
         let mut entries = [initial; 256];
-        let mut ids = [0u32; N];
+        let mut counts = [0u16; 256];
+        let mut ids = [0u8; N];
+        counts[0] = first_change as u16;
         let mut len = 1;
         let mut initial_at = if first_change == 0 { usize::MAX } else { 0 };
         let mut last_value = initial;
-        let mut last_id = 0;
+        let mut last_id = 0u8;
         for i in first_change..N {
             let value = values[i];
             if value != last_value {
@@ -277,29 +335,35 @@ impl PalettedContainer {
                         if len == limit {
                             // Translate the prefix from provisional ids and
                             // read the untouched suffix directly as global ids.
-                            for id in &mut ids[..i] {
-                                *id = u32::from(entries[*id as usize]);
+                            let mut global_ids = [0u32; N];
+                            for k in 0..i {
+                                global_ids[k] = u32::from(entries[ids[k] as usize]);
                             }
-                            ids[i] = u32::from(value);
-                            for (id, &value) in ids[i + 1..].iter_mut().zip(&values[i + 1..]) {
+                            global_ids[i] = u32::from(value);
+                            for (id, &value) in global_ids[i + 1..].iter_mut().zip(&values[i + 1..]) {
                                 *id = u32::from(value);
                             }
                             let config = kind.config_for_palette_size(len + 1);
-                            return Self {
-                                kind,
-                                config,
-                                storage: BitStorage::from_values(config.bits_memory, &ids),
-                                palette: Palette::global(),
-                            };
+                            return (
+                                Self {
+                                    kind,
+                                    config,
+                                    storage: BitStorage::from_values(config.bits_memory, &global_ids),
+                                    palette: Palette::global(),
+                                    compact_first_seen: false,
+                                },
+                                None,
+                            );
                         }
                         table[slot] = key | len as u32;
                         entries[len] = value;
                         len += 1;
                     }
-                    last_id = table[slot] & 0xffff;
+                    last_id = (table[slot] & 0xffff) as u8;
                 }
             }
             ids[i] = last_id;
+            counts[last_id as usize] += 1;
         }
 
         let config = kind.config_for_palette_size(len);
@@ -314,23 +378,47 @@ impl PalettedContainer {
         let initial_at = initial_at.min(before_resize);
         if initial_at != 0 {
             entries[..=initial_at].rotate_left(1);
+            counts[..=initial_at].rotate_left(1);
+            let at = initial_at as u8;
             for id in &mut ids {
-                let i = *id as usize;
-                *id = if i == 0 { initial_at as u32 } else { *id - u32::from(i <= initial_at) };
+                let v = *id;
+                *id = if v == 0 { at } else { v - u8::from(v <= at) };
             }
         }
-        Self {
-            kind,
-            config,
-            storage: BitStorage::from_values(config.bits_memory, &ids),
-            palette: config.palette(&entries[..len]),
-        }
+        let compact_first_seen = first_change > 0
+            && initial_at == 0
+            && config.factory != Factory::Global
+            && config.bits_memory == config.bits_storage;
+        (
+            Self {
+                kind,
+                config,
+                storage: BitStorage::from_u8_values(config.bits_memory, &ids),
+                palette: config.palette(&entries[..len]),
+                compact_first_seen,
+            },
+            Some(counts),
+        )
     }
 
-    /// `(y << axis_bits | z) << axis_bits | x`
+    /// Build the same container as `new(kind, initial)` followed by sequential
+    /// `set` calls in y/z/x order, without building any intermediate palettes.
+    pub fn from_yzx_slice<const N: usize>(
+        kind: ContainerKind,
+        initial: u16,
+        values: &[u16; N],
+    ) -> Self {
+        Self::from_yzx_slice_with_counts(kind, initial, values).0
+    }
+
+    /// `(y << axis_bits | z) << axis_bits | x` (or 4×4×4 quart index for quart-compressed biomes)
     #[inline(always)]
     pub fn index(&self, x: usize, y: usize, z: usize) -> usize {
-        self.kind.index(x, y, z)
+        if self.is_quart_biomes() {
+            ((y >> 2) << 4) | ((z >> 2) << 2) | (x >> 2)
+        } else {
+            self.kind.index(x, y, z)
+        }
     }
 
     #[inline(always)]
@@ -423,6 +511,12 @@ impl PalettedContainer {
     #[inline(always)]
     pub(crate) fn indirect_palette_len(&self) -> usize {
         self.palette.entries().len()
+    }
+
+    /// Current indirect palette entries (empty for `Single` / `Global`).
+    #[inline(always)]
+    pub(crate) fn indirect_palette_entries(&self) -> &[u16] {
+        self.palette.entries()
     }
 
     /// Fast masked block lookup for random-tick sampling: when `palette_mask != u64::MAX`,
@@ -576,15 +670,26 @@ impl PalettedContainer {
             palette,
             kind,
             config,
+            compact_first_seen: false,
         })
     }
 
     /// `getAndSet` — returns the previous value.
     #[inline]
     pub fn get_and_set(&mut self, x: usize, y: usize, z: usize, value: u16) -> u16 {
+        if self.is_quart_biomes() {
+            let cur = self.get(x, y, z);
+            if cur == value {
+                return cur;
+            }
+            self.expand_quarts_to_full();
+        }
         let index = self.index(x, y, z);
         let id = self.id_for(value);
         let old_id = self.storage.get_and_set(index, id);
+        if old_id != id {
+            self.compact_first_seen = false;
+        }
         self.palette.value_for(old_id)
     }
 
@@ -593,8 +698,15 @@ impl PalettedContainer {
         if self.palette.single_value() == Some(value) {
             return;
         }
+        if self.is_quart_biomes() {
+            if self.get(x, y, z) == value {
+                return;
+            }
+            self.expand_quarts_to_full();
+        }
         let index = self.index(x, y, z);
         let id = self.id_for(value);
+        self.compact_first_seen = false;
         self.storage.set(index, id);
     }
     /// `PalettedContainer.maybeHas` (PalettedContainer) — palette-
@@ -635,17 +747,19 @@ impl PalettedContainer {
             self.storage.set(i, id);
         }
         self.config = new_config;
+        self.compact_first_seen = false;
         self.palette.id_for_existing(value)
     }
 
     /// `PalettedContainer.count` — visit each distinct value with its count.
     pub fn count(&self, mut f: impl FnMut(u16, u32)) {
         if self.palette.len() == 1 {
-            f(self.palette.value_for(0), self.storage.size() as u32);
+            f(self.palette.value_for(0), self.kind.entry_count() as u32);
             return;
         }
+        let scale = if self.is_quart_biomes() { 64u32 } else { 1u32 };
         let mut counts: FxHashMap32 = FxHashMap32::default();
-        self.storage.for_each_id(|id| *counts.entry(id).or_insert(0) += 1);
+        self.storage.for_each_id(|id| *counts.entry(id).or_insert(0) += scale);
         // Iteration order is not observable downstream (fed into counters).
         for (id, n) in counts {
             f(self.palette.value_for(id), n);
@@ -676,15 +790,48 @@ impl PalettedContainer {
     /// states, the registry order index for biomes — our stored values are
     /// already those indexes).
     pub fn write_network(&self, out: &mut Vec<u8>, mut id_of: impl FnMut(u16) -> i32) {
-        out.push(self.storage.bits());
+        let bits = self.storage.bits();
+        out.push(bits);
         self.palette
             .write(out, |v, out| codec::write_varint(out, id_of(v)));
-        codec::write_longs_be(out, self.storage.raw());
+        if self.is_quart_biomes() {
+            // Expand 4×4×4 quart palette IDs to 16×16×16 on the fly on the stack.
+            let mut quart_ids = [0u32; 64];
+            self.storage.unpack(&mut quart_ids);
+            let mut full_ids = [0u32; 4096];
+            for qy in 0..4usize {
+                let y_base = qy << 2;
+                for qz in 0..4usize {
+                    let z_base = qz << 2;
+                    for qx in 0..4usize {
+                        let id = quart_ids[(qy << 4) | (qz << 2) | qx];
+                        let x_base = qx << 2;
+                        for dy in 0..4usize {
+                            let y_off = (y_base + dy) << 8;
+                            for dz in 0..4usize {
+                                let row = y_off | ((z_base + dz) << 4) | x_base;
+                                full_ids[row..row + 4].fill(id);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut longs = Vec::with_capacity(BitStorage::raw_len(bits, 4096));
+            BitStorage::pack_values_into(bits, &full_ids, &mut longs);
+            codec::write_longs_be(out, &longs);
+        } else {
+            codec::write_longs_be(out, self.storage.raw());
+        }
     }
 
     /// `getSerializedSize` — exact byte count of `write_network`.
     pub fn serialized_size(&self, mut id_len: impl FnMut(u16) -> usize) -> usize {
-        1 + self.palette.serialized_size(&mut id_len) + self.storage.raw().len() * 8
+        let longs_len = if self.is_quart_biomes() {
+            BitStorage::raw_len(self.storage.bits(), 4096)
+        } else {
+            self.storage.raw().len()
+        };
+        1 + self.palette.serialized_size(&mut id_len) + longs_len * 8
     }
 
     /// `PalettedContainerRO.bitsPerEntry`.
@@ -703,7 +850,271 @@ impl PalettedContainer {
             scratch.palette.push(self.palette.value_for(0));
             return;
         }
-        let mut remapped = [u32::MAX; 256];
+        // Fast path: container was built in exact first-seen order at storage bit-width.
+        if self.compact_first_seen {
+            debug_assert!(!self.is_quart_biomes());
+            debug_assert!(!self.palette.is_global());
+            debug_assert_eq!(self.config.bits_memory, self.config.bits_storage);
+            scratch.palette.extend_from_slice(self.palette.entries());
+            scratch.longs.extend_from_slice(self.storage.raw());
+            return;
+        }
+        if self.is_quart_biomes() {
+            // Fast 64-quart remap + 16-row direct word expansion (exact y/z/x first-seen order).
+            let mut quart_ids = [0u32; 64];
+            self.storage.unpack(&mut quart_ids);
+            let mut q_mapped = [0u8; 64];
+            let mut id_remap = [u8::MAX; 256];
+            let is_global = self.palette.is_global();
+            if is_global {
+                scratch.ids.clear();
+            }
+            for qi in 0..64usize {
+                let id = quart_ids[qi];
+                let mapped = if !is_global && (id as usize) < 256 {
+                    let slot = &mut id_remap[id as usize];
+                    if *slot == u8::MAX {
+                        let v = self.palette.indirect_value(id);
+                        let pos = scratch
+                            .palette
+                            .iter()
+                            .position(|&e| e == v)
+                            .unwrap_or_else(|| {
+                                let n = scratch.palette.len();
+                                scratch.palette.push(v);
+                                n
+                            });
+                        *slot = pos as u8;
+                    }
+                    *slot
+                } else {
+                    let v = self.palette.value_for(id);
+                    let pos = *scratch.ids.entry(v).or_insert_with(|| {
+                        let n = scratch.palette.len() as u32;
+                        scratch.palette.push(v);
+                        n
+                    });
+                    pos as u8
+                };
+                q_mapped[qi] = mapped;
+            }
+            let bits_on_disc = self
+                .kind
+                .config_for_palette_size(scratch.palette.len())
+                .bits_storage;
+            if bits_on_disc == 0 {
+                return;
+            }
+            // Direct 16-row u64 packing for the 99.9% cases (bits 1, 2, 4 divide 64 evenly).
+            match bits_on_disc {
+                1 => {
+                    scratch.longs.reserve(64);
+                    for qy in 0..4usize {
+                        let mut y_words = [0u64; 4];
+                        for qz in 0..4usize {
+                            let base = (qy << 4) | (qz << 2);
+                            let r0 = u16::from(q_mapped[base] & 1) * 0x000F;
+                            let r1 = u16::from(q_mapped[base + 1] & 1) * 0x00F0;
+                            let r2 = u16::from(q_mapped[base + 2] & 1) * 0x0F00;
+                            let r3 = u16::from(q_mapped[base + 3] & 1) * 0xF000;
+                            let row16 = u64::from(r0 | r1 | r2 | r3);
+                            // 4 identical Z rows pack into one 64-bit word.
+                            y_words[qz] = row16 | (row16 << 16) | (row16 << 32) | (row16 << 48);
+                        }
+                        for _ in 0..4 {
+                            scratch.longs.extend_from_slice(&y_words);
+                        }
+                    }
+                    return;
+                }
+                2 => {
+                    scratch.longs.reserve(128);
+                    for qy in 0..4usize {
+                        let mut y_words = [0u64; 8];
+                        for qz in 0..4usize {
+                            let base = (qy << 4) | (qz << 2);
+                            let r0 = u32::from(q_mapped[base] & 3) * 0x0000_0055;
+                            let r1 = u32::from(q_mapped[base + 1] & 3) * 0x0000_5500;
+                            let r2 = u32::from(q_mapped[base + 2] & 3) * 0x0055_0000;
+                            let r3 = u32::from(q_mapped[base + 3] & 3) * 0x5500_0000;
+                            let row32 = u64::from(r0 | r1 | r2 | r3);
+                            let two_rows = row32 | (row32 << 32);
+                            y_words[qz * 2] = two_rows;
+                            y_words[qz * 2 + 1] = two_rows;
+                        }
+                        for _ in 0..4 {
+                            scratch.longs.extend_from_slice(&y_words);
+                        }
+                    }
+                    return;
+                }
+                4 => {
+                    scratch.longs.reserve(256);
+                    for qy in 0..4usize {
+                        let mut y_words = [0u64; 16];
+                        for qz in 0..4usize {
+                            let base = (qy << 4) | (qz << 2);
+                            let r0 = u64::from(q_mapped[base] & 0xF) * 0x0000_0000_0000_1111;
+                            let r1 = u64::from(q_mapped[base + 1] & 0xF) * 0x0000_0000_1111_0000;
+                            let r2 = u64::from(q_mapped[base + 2] & 0xF) * 0x0000_1111_0000_0000;
+                            let r3 = u64::from(q_mapped[base + 3] & 0xF) * 0x1111_0000_0000_0000;
+                            let row64 = r0 | r1 | r2 | r3;
+                            y_words[qz * 4..qz * 4 + 4].fill(row64);
+                        }
+                        for _ in 0..4 {
+                            scratch.longs.extend_from_slice(&y_words);
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    let mut full_u8 = [0u8; 4096];
+                    for qy in 0..4usize {
+                        let mut plane = [0u8; 256];
+                        for qz in 0..4usize {
+                            let base = (qy << 4) | (qz << 2);
+                            let mut row = [0u8; 16];
+                            row[0..4].fill(q_mapped[base]);
+                            row[4..8].fill(q_mapped[base + 1]);
+                            row[8..12].fill(q_mapped[base + 2]);
+                            row[12..16].fill(q_mapped[base + 3]);
+                            for dz in 0..4usize {
+                                let off = (qz * 4 + dz) * 16;
+                                plane[off..off + 16].copy_from_slice(&row);
+                            }
+                        }
+                        for dy in 0..4usize {
+                            let off = (qy * 4 + dy) * 256;
+                            full_u8[off..off + 256].copy_from_slice(&plane);
+                        }
+                    }
+                    BitStorage::pack_u8_into(bits_on_disc, &full_u8, &mut scratch.longs);
+                    return;
+                }
+            }
+        }
+
+        // Fast indirect path (`<= 256` palette entries, zero FxHashMap hashing).
+        if !self.palette.is_global() {
+            let entries = self.kind.entry_count();
+            debug_assert_eq!(entries, 4096);
+            let mut remapped = [u8::MAX; 256];
+            let mut last_read = u32::MAX;
+            let mut last_written = 0u8;
+
+            // Specialized 4-bit indirect path: scan first-seen order without unpacking 4096 entries,
+            // then either memcpy (identity) or AVX2-remap raw u64 words directly!
+            if self.storage.bits() == 4 && self.palette.entries().len() <= 16 {
+                let mut lut = [u8::MAX; 16];
+                let mut is_identity = true;
+                let mut count = 0usize;
+                for &word in self.storage.raw() {
+                    let mut cv = word;
+                    for _ in 0..16 {
+                        let id = (cv & 0xF) as u32;
+                        cv >>= 4;
+                        if id != last_read {
+                            last_read = id;
+                            let slot = &mut lut[id as usize];
+                            if *slot == u8::MAX {
+                                let v = self.palette.indirect_value(id);
+                                let mapped = scratch
+                                    .palette
+                                    .iter()
+                                    .position(|&e| e == v)
+                                    .unwrap_or_else(|| {
+                                        let n = scratch.palette.len();
+                                        scratch.palette.push(v);
+                                        n
+                                    }) as u8;
+                                *slot = mapped;
+                                if mapped != id as u8 {
+                                    is_identity = false;
+                                }
+                            }
+                        }
+                        count += 1;
+                        if count >= entries {
+                            break;
+                        }
+                    }
+                }
+                let bits_on_disc = self
+                    .kind
+                    .config_for_palette_size(scratch.palette.len())
+                    .bits_storage;
+                if bits_on_disc == 0 {
+                    return;
+                }
+                if bits_on_disc == 4 {
+                    if is_identity {
+                        scratch.longs.extend_from_slice(self.storage.raw());
+                    } else {
+                        for b in &mut lut {
+                            if *b == u8::MAX {
+                                *b = 0;
+                            }
+                        }
+                        BitStorage::remap_4bit_raw_into(self.storage.raw(), &lut, &mut scratch.longs);
+                    }
+                    return;
+                }
+                // Rare case: Biome container stored at 4 bits but compacted to 1..3 bits.
+                let mut buf = [0u8; 4096];
+                let mut idx = 0usize;
+                for &word in self.storage.raw() {
+                    let mut cv = word;
+                    for _ in 0..16 {
+                        if idx >= entries {
+                            break;
+                        }
+                        buf[idx] = lut[(cv & 0xF) as usize];
+                        cv >>= 4;
+                        idx += 1;
+                    }
+                }
+                BitStorage::pack_u8_into(bits_on_disc, &buf[..entries], &mut scratch.longs);
+                return;
+            }
+
+            let mut buf = [0u8; 4096];
+            let mut idx = 0usize;
+            self.storage.for_each_id(|id| {
+                let w = if id == last_read {
+                    last_written
+                } else {
+                    last_read = id;
+                    let slot = &mut remapped[id as usize];
+                    if *slot == u8::MAX {
+                        let v = self.palette.indirect_value(id);
+                        let mapped = scratch
+                            .palette
+                            .iter()
+                            .position(|&e| e == v)
+                            .unwrap_or_else(|| {
+                                let n = scratch.palette.len();
+                                scratch.palette.push(v);
+                                n
+                            }) as u8;
+                        *slot = mapped;
+                    }
+                    last_written = *slot;
+                    last_written
+                };
+                buf[idx] = w;
+                idx += 1;
+            });
+            let bits_on_disc = self
+                .kind
+                .config_for_palette_size(scratch.palette.len())
+                .bits_storage;
+            if bits_on_disc != 0 {
+                BitStorage::pack_u8_into(bits_on_disc, &buf[..entries], &mut scratch.longs);
+            }
+            return;
+        }
+
+        // Global palette fallback (`> 256` distinct entries).
         scratch.ids.clear();
         let entries = self.kind.entry_count();
         scratch.contents.resize(entries, 0);
@@ -715,24 +1126,12 @@ impl PalettedContainer {
                 last_written
             } else {
                 last_read = id;
-                last_written = if let Some(mapped) = remapped.get_mut(id as usize) {
-                    if *mapped == u32::MAX {
-                        let v = self.palette.value_for(id);
-                        *mapped = *scratch.ids.entry(v).or_insert_with(|| {
-                            let n = scratch.palette.len() as u32;
-                            scratch.palette.push(v);
-                            n
-                        });
-                    }
-                    *mapped
-                } else {
-                    let v = self.palette.value_for(id);
-                    *scratch.ids.entry(v).or_insert_with(|| {
-                        let n = scratch.palette.len() as u32;
-                        scratch.palette.push(v);
-                        n
-                    })
-                };
+                let v = self.palette.value_for(id);
+                last_written = *scratch.ids.entry(v).or_insert_with(|| {
+                    let n = scratch.palette.len() as u32;
+                    scratch.palette.push(v);
+                    n
+                });
                 last_written
             };
             scratch.contents[idx] = w;
@@ -778,34 +1177,63 @@ impl PalettedContainer {
         let mut last_read = u32::MAX;
         let mut last_written = 0u32;
         let mut idx = 0usize;
-        self.storage.for_each_id(|id| {
-            let w = if id == last_read {
-                last_written
-            } else {
-                last_read = id;
-                last_written = if let Some(mapped) = remapped.get_mut(id as usize) {
-                    if *mapped == u32::MAX {
+        if self.is_quart_biomes() {
+            let mut quart_ids = [0u32; 64];
+            self.storage.unpack(&mut quart_ids);
+            let mut q_remap = [u32::MAX; 64];
+            for y in 0..16usize {
+                let qy = (y >> 2) << 4;
+                for z in 0..16usize {
+                    let qyz = qy | ((z >> 2) << 2);
+                    for x in 0..16usize {
+                        let qi = qyz | (x >> 2);
+                        let w = if q_remap[qi] != u32::MAX {
+                            q_remap[qi]
+                        } else {
+                            let v = self.palette.value_for(quart_ids[qi]);
+                            let mapped = *ids.entry(v).or_insert_with(|| {
+                                let n = new_palette.len() as u32;
+                                new_palette.push(v);
+                                n
+                            });
+                            q_remap[qi] = mapped;
+                            mapped
+                        };
+                        contents[idx] = w;
+                        idx += 1;
+                    }
+                }
+            }
+        } else {
+            self.storage.for_each_id(|id| {
+                let w = if id == last_read {
+                    last_written
+                } else {
+                    last_read = id;
+                    last_written = if let Some(mapped) = remapped.get_mut(id as usize) {
+                        if *mapped == u32::MAX {
+                            let v = self.palette.value_for(id);
+                            *mapped = *ids.entry(v).or_insert_with(|| {
+                                let n = new_palette.len() as u32;
+                                new_palette.push(v);
+                                n
+                            });
+                        }
+                        *mapped
+                    } else {
                         let v = self.palette.value_for(id);
-                        *mapped = *ids.entry(v).or_insert_with(|| {
+                        *ids.entry(v).or_insert_with(|| {
                             let n = new_palette.len() as u32;
                             new_palette.push(v);
                             n
-                        });
-                    }
-                    *mapped
-                } else {
-                    let v = self.palette.value_for(id);
-                    *ids.entry(v).or_insert_with(|| {
-                        let n = new_palette.len() as u32;
-                        new_palette.push(v);
-                        n
-                    })
+                        })
+                    };
+                    last_written
                 };
-                last_written
-            };
-            contents[idx] = w;
-            idx += 1;
-        });
+                contents[idx] = w;
+                idx += 1;
+            });
+        }
         let bits_on_disc = self
             .kind
             .config_for_palette_size(new_palette.len())
@@ -855,6 +1283,7 @@ impl PalettedContainer {
                 config: stored,
                 storage: BitStorage::new(0, entry_count),
                 palette: stored.palette(&palette_entries),
+                compact_first_seen: false,
             });
         }
 
@@ -891,16 +1320,56 @@ impl PalettedContainer {
         }
 
         if !stored.repack && stored.bits_memory == bits_on_disc {
+            let storage = BitStorage::with_data(bits_on_disc, entry_count, longs_u64)
+                .map_err(|_| ContainerError::BadDataLen {
+                    got: longs.len(),
+                    expected,
+                })?;
+            // For MC 26.4 4096-entry biome containers whose 4×4×4 quart cubes are uniform
+            // (true for 100% of worldgen/vanilla chunks), collapse to compact 64-entry quart
+            // storage in RAM (~8–24 B vs 512–1,024 B) while keeping wire/save bit-identical.
+            if kind == ContainerKind::Biomes {
+                let mut raw_full = [0u32; 4096];
+                storage.unpack(&mut raw_full);
+                let mut quart_uniform = true;
+                let mut quarts = [default; 64];
+                'outer: for qy in 0..4usize {
+                    let y_base = qy << 2;
+                    for qz in 0..4usize {
+                        let z_base = qz << 2;
+                        for qx in 0..4usize {
+                            let x_base = qx << 2;
+                            let first_id = raw_full[(y_base << 8) | (z_base << 4) | x_base];
+                            for dy in 0..4usize {
+                                let y_off = (y_base + dy) << 8;
+                                for dz in 0..4usize {
+                                    let row = y_off | ((z_base + dz) << 4) | x_base;
+                                    if raw_full[row] != first_id
+                                        || raw_full[row + 1] != first_id
+                                        || raw_full[row + 2] != first_id
+                                        || raw_full[row + 3] != first_id
+                                    {
+                                        quart_uniform = false;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            quarts[(qy << 4) | (qz << 2) | qx] =
+                                palette_entries.get(first_id as usize).copied().unwrap_or(default);
+                        }
+                    }
+                }
+                if quart_uniform {
+                    return Ok(Self::from_quart_biomes(&quarts));
+                }
+            }
             // Direct reuse: same bit width and palette kind.
             return Ok(Self {
                 kind,
                 config: stored,
-                storage: BitStorage::with_data(bits_on_disc, entry_count, longs_u64)
-                    .map_err(|_| ContainerError::BadDataLen {
-                        got: longs.len(),
-                        expected,
-                    })?,
+                storage,
                 palette: stored.palette(&palette_entries),
+                compact_first_seen: false,
             });
         }
 
@@ -929,6 +1398,7 @@ impl PalettedContainer {
             config: stored,
             storage: BitStorage::from_values(stored.bits_memory, &new_contents),
             palette: new_palette,
+            compact_first_seen: false,
         })
     }
 }
@@ -1155,6 +1625,80 @@ mod tests {
         let c = PalettedContainer::from_yzx_slice(ContainerKind::Biomes, 0, &values);
         assert!(c.palette.is_global());
         assert!(c.bits_per_entry() >= 9);
+    }
+
+    #[test]
+    fn quart_biomes_stay_compact_and_match_4096_wire_and_nbt_bit_for_bit() {
+        for distinct in [2usize, 3, 5, 9, 17, 33] {
+            let quarts: [u16; 64] = std::array::from_fn(|i| ((i * 7 + 3) % distinct) as u16);
+            let compact = PalettedContainer::from_quart_biomes(&quarts);
+            assert!(compact.is_quart_biomes(), "distinct={distinct} should stay 64-entry quart");
+            assert!(
+                compact.heap_bytes() < 128,
+                "distinct={distinct} quart heap too large: {}",
+                compact.heap_bytes()
+            );
+
+            // Build reference 4096-entry container directly.
+            let mut expanded = [0u16; 4096];
+            for qy in 0..4usize {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let b = quarts[(qy << 4) | (qz << 2) | qx];
+                        for dy in 0..4 {
+                            for dz in 0..4 {
+                                for dx in 0..4 {
+                                    expanded[((qy * 4 + dy) << 8) | ((qz * 4 + dz) << 4) | (qx * 4 + dx)] = b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let full = PalettedContainer::from_yzx_slice(ContainerKind::Biomes, expanded[0], &expanded);
+
+            // 1. Wire encoding must be bit-identical.
+            let mut wire_compact = Vec::new();
+            let mut wire_full = Vec::new();
+            compact.write_network(&mut wire_compact, i32::from);
+            full.write_network(&mut wire_full, i32::from);
+            assert_eq!(wire_compact, wire_full, "wire mismatch distinct={distinct}");
+            assert_eq!(
+                compact.serialized_size(|v| codec::varint_len(v as i32)),
+                wire_compact.len()
+            );
+
+            // 2. NBT pack & pack_raw must be bit-identical.
+            assert_eq!(compact.pack(|v| v), full.pack(|v| v), "pack mismatch distinct={distinct}");
+            let mut s1 = PackScratch::default();
+            let mut s2 = PackScratch::default();
+            compact.pack_raw(&mut s1);
+            full.pack_raw(&mut s2);
+            assert_eq!(s1.palette, s2.palette);
+            assert_eq!(s1.longs, s2.longs);
+
+            // 3. Unpacking 4096-entry quart-uniform NBT collapses back to compact quart mode.
+            let (pal, data) = full.pack(|v| v);
+            let unpacked = PalettedContainer::unpack(
+                ContainerKind::Biomes,
+                &pal,
+                data.as_deref(),
+                |&v| Some(v),
+                0,
+                "test",
+            )
+            .unwrap();
+            assert!(unpacked.is_quart_biomes(), "4096-entry quart-uniform unpack should stay compact");
+
+            // 4. Sub-quart mutation transparently upgrades to 4096-entry mode.
+            let mut mutated = compact.clone();
+            let old = mutated.get(1, 2, 3);
+            let new_val = old.wrapping_add(100);
+            mutated.set(1, 2, 3, new_val);
+            assert!(!mutated.is_quart_biomes());
+            assert_eq!(mutated.get(1, 2, 3), new_val);
+            assert_eq!(mutated.get(0, 2, 3), old);
+        }
     }
 
     #[test]
@@ -1401,6 +1945,83 @@ mod tests {
                 let y = (i >> 8) & 15;
                 assert_eq!(b.get(x, y, z), model[i], "biomes get distinct={distinct} i={i}");
             }
+        }
+    }
+
+    #[test]
+    fn first_seen_and_pack_raw_fast_paths_match_reference_pack() {
+        // 1. Test `from_yzx_slice_with_counts` across 1..300 distinct states, both air-leading
+        // (`compact_first_seen = true`) and non-zero-leading (exercising `initial_at` rotation),
+        // verifying counts, `pack_raw` vs `pack`, and `compact_first_seen` invalidation on `set`.
+        let mut scratch = PackScratch::default();
+        for air_leading in [true, false] {
+            for distinct in [1usize, 2, 4, 15, 16, 17, 32, 64, 128, 255, 300] {
+                let mut states = [0u16; 4096];
+                let mut expected_counts = std::collections::HashMap::<u16, u16>::new();
+                for (i, slot) in states.iter_mut().enumerate() {
+                    let v = if air_leading && i == 0 {
+                        0
+                    } else if air_leading {
+                        ((i.wrapping_mul(37).wrapping_add(13)) % distinct) as u16
+                    } else {
+                        10 + ((i.wrapping_mul(37).wrapping_add(13)) % distinct) as u16
+                    };
+                    *slot = v;
+                    *expected_counts.entry(v).or_insert(0) += 1;
+                }
+                let (mut c, counts) =
+                    PalettedContainer::from_yzx_slice_with_counts(ContainerKind::Blocks, 0, &states);
+                if let Some(hist) = counts {
+                    let pal = c.indirect_palette_entries();
+                    for (pid, &val) in pal.iter().enumerate() {
+                        assert_eq!(
+                            hist[pid],
+                            expected_counts.get(&val).copied().unwrap_or(0),
+                            "count mismatch air_leading={air_leading} distinct={distinct} pid={pid}"
+                        );
+                    }
+                }
+                // Verify `pack_raw` matches reference `pack` bit-for-bit before mutation.
+                c.pack_raw(&mut scratch);
+                let (packed_pal, packed_data) = c.pack(|v| v);
+                assert_eq!(scratch.palette, packed_pal, "palette mismatch distinct={distinct}");
+                let got_i64: Vec<i64> = scratch.longs.iter().map(|&w| w as i64).collect();
+                assert_eq!(
+                    got_i64.as_slice(),
+                    packed_data.as_deref().unwrap_or(&[]),
+                    "data mismatch distinct={distinct}"
+                );
+
+                // Mutate index 0 to invalidate `compact_first_seen`, re-verify `pack_raw` vs `pack`.
+                c.set(0, 0, 0, states[4095].wrapping_add(1));
+                c.pack_raw(&mut scratch);
+                let (packed2_pal, packed2_data) = c.pack(|v| v);
+                assert_eq!(scratch.palette, packed2_pal, "post-set palette mismatch distinct={distinct}");
+                let got2_i64: Vec<i64> = scratch.longs.iter().map(|&w| w as i64).collect();
+                assert_eq!(
+                    got2_i64.as_slice(),
+                    packed2_data.as_deref().unwrap_or(&[]),
+                    "post-set data mismatch distinct={distinct}"
+                );
+            }
+        }
+
+        // 2. Test quart-biome `pack_raw` (1, 2, 3, 4, 5, 6 bit widths) vs `pack`.
+        for distinct in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64] {
+            let mut quarts = [0u16; 64];
+            for (i, q) in quarts.iter_mut().enumerate() {
+                *q = 3 + ((i * 7 + 5) % distinct) as u16;
+            }
+            let b = PalettedContainer::from_quart_biomes(&quarts);
+            b.pack_raw(&mut scratch);
+            let (packed_pal, packed_data) = b.pack(|v| v);
+            assert_eq!(scratch.palette, packed_pal, "quart biome palette distinct={distinct}");
+            let got_i64: Vec<i64> = scratch.longs.iter().map(|&w| w as i64).collect();
+            assert_eq!(
+                got_i64.as_slice(),
+                packed_data.as_deref().unwrap_or(&[]),
+                "quart biome data distinct={distinct}"
+            );
         }
     }
 }

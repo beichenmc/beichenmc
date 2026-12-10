@@ -40,6 +40,91 @@ use crate::host::CombatOps as _;
 #[allow(unused_imports)]
 use super::*;
 
+use std::sync::LazyLock;
+
+use beichen_world::state::CachedWorld4x4;
+
+/// Packed per-`BlockState` environment-contact flags (~28 KiB L1-resident LUT)
+/// for [`tick_env`], eliminating 11 separate world scans and per-block string
+/// comparisons on every player tick.
+const ENV_WATER_NOT_BUBBLE: u16 = 1 << 0;
+const ENV_LAVA: u16 = 1 << 1;
+const ENV_FIRE: u16 = 1 << 2;
+const ENV_BIG_DRIPLEAF: u16 = 1 << 3;
+const ENV_BUBBLE_COLUMN: u16 = 1 << 4;
+const ENV_POWDER_SNOW: u16 = 1 << 5;
+const ENV_SWEET_BERRY_BUSH: u16 = 1 << 6;
+const ENV_COBWEB: u16 = 1 << 7;
+const ENV_HONEY_BLOCK: u16 = 1 << 8;
+const ENV_PRESSURE_PLATE: u16 = 1 << 9;
+const ENV_TRIPWIRE: u16 = 1 << 10;
+const ENV_CACTUS: u16 = 1 << 11;
+const ENV_LIT_CAMPFIRE: u16 = 1 << 12;
+const ENV_LIT_SOUL_CAMPFIRE: u16 = 1 << 13;
+const ENV_WITHER_ROSE: u16 = 1 << 14;
+
+const ENV_HITBOX_ANY: u16 = ENV_COBWEB
+    | ENV_HONEY_BLOCK
+    | ENV_PRESSURE_PLATE
+    | ENV_TRIPWIRE
+    | ENV_CACTUS
+    | ENV_LIT_CAMPFIRE
+    | ENV_LIT_SOUL_CAMPFIRE;
+
+static ENV_BLOCK_LUT: LazyLock<Box<[u16]>> = LazyLock::new(|| {
+    let count = mc_data::block::state_count();
+    let water_id = beichen_world::fluid::FluidKind::WATER.id();
+    let lava_id = beichen_world::fluid::FluidKind::LAVA.id();
+    let mut lut = vec![0u16; count];
+    for id in 0..count {
+        let state = mc_data::block::BlockState(id as u16);
+        let phys = state.physics();
+        let name = state.block().name();
+        let mut bits = 0u16;
+        if phys.has_fluid {
+            if phys.fluid_type == water_id && name != "minecraft:bubble_column" {
+                bits |= ENV_WATER_NOT_BUBBLE;
+            }
+            if phys.fluid_type == lava_id {
+                bits |= ENV_LAVA;
+            }
+        }
+        match name {
+            "minecraft:fire" | "minecraft:soul_fire" => bits |= ENV_FIRE,
+            "minecraft:big_dripleaf" => bits |= ENV_BIG_DRIPLEAF,
+            "minecraft:bubble_column" => bits |= ENV_BUBBLE_COLUMN,
+            "minecraft:powder_snow" => bits |= ENV_POWDER_SNOW,
+            "minecraft:sweet_berry_bush" => bits |= ENV_SWEET_BERRY_BUSH,
+            "minecraft:cobweb" => bits |= ENV_COBWEB,
+            "minecraft:honey_block" => bits |= ENV_HONEY_BLOCK,
+            "minecraft:cactus" => bits |= ENV_CACTUS,
+            "minecraft:campfire" if state.property("lit") == Some("true") => bits |= ENV_LIT_CAMPFIRE,
+            "minecraft:soul_campfire" if state.property("lit") == Some("true") => bits |= ENV_LIT_SOUL_CAMPFIRE,
+            "minecraft:wither_rose" => bits |= ENV_WITHER_ROSE,
+            _ => {}
+        }
+        if beichen_world::blocks::misc::is_pressure_plate_name(name) {
+            bits |= ENV_PRESSURE_PLATE;
+        }
+        if beichen_world::blocks::tripwire::is_string(state) {
+            bits |= ENV_TRIPWIRE;
+        }
+        lut[id] = bits;
+    }
+    lut.into_boxed_slice()
+});
+
+#[inline(always)]
+fn env_flags(state: mc_data::block::BlockState) -> u16 {
+    ENV_BLOCK_LUT.get(state.0 as usize).copied().unwrap_or(0)
+}
+
+static EFFECT_INVISIBILITY: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:invisibility"));
+static EFFECT_GLOWING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:glowing"));
+static EFFECT_WEAVING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:weaving"));
+static EFFECT_WATER_BREATHING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:water_breathing"));
+static EFFECT_CONDUIT_POWER: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:conduit_power"));
+
 // ---------------------------------------------------------------------------
 // Per-tick vitals (`Player.tick` + `LivingEntity.aiStep` subsets)
 // ---------------------------------------------------------------------------
@@ -443,21 +528,27 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
 /// effects), so a pre-pass snapshot must never overwrite or expire the new state.
 /// `TickAction`s (heal/damage/exhaust/eat) and expiry removal are unchanged.
 pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
-    // Collect ids only: each instance is read from the live map when its turn
-    // comes. `entity_age` is the player's own `Entity.tickCount`, not the
-    // server's global tick: infinite effects key their cadence on it
-    // (`MobEffectInstance`, `target.tickCount`).
-    let (ids, entity_age): (Vec<u16>, i32) = {
+    // `entity_age` is the player's own `Entity.tickCount`, not the server's
+    // global tick: infinite effects key their cadence on it (`target.tickCount`).
+    let entity_age: i32 = {
         let Some(p) = server.players().players.get(&eid) else { return };
-        (p.effects.keys().copied().collect(), p.tick_count)
+        if p.effects.is_empty() {
+            return;
+        }
+        p.tick_count
+    };
+    // `BadOmenMobEffect.applyEffectTick` — the village conversion is world
+    // logic and runs before the engine pass; a conversion removes bad omen and
+    // installs raid omen (600 ticks). Snapshot `ids` and `expected_ids` after
+    // this step so a conversion does not abort the rest of the effect pass.
+    server.raids_bad_omen_tick(eid);
+    let ids: Vec<u16> = {
+        let Some(p) = server.players().players.get(&eid) else { return };
+        p.effects.keys().copied().collect()
     };
     if ids.is_empty() {
         return;
     }
-    // `BadOmenMobEffect.applyEffectTick` (`BadOmenMobEffect`) — the
-    // village conversion is world logic and runs before the engine pass; a
-    // conversion removes bad omen and installs raid omen (600 ticks).
-    server.raids_bad_omen_tick(eid);
     let mut expected_ids = ids.clone();
     for id in ids.iter().copied() {
         let Some(mut inst) = server
@@ -551,10 +642,11 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
         if matches!(outcome, TickOutcome::Expire | TickOutcome::AppliedAndExpire(_)) && !still_present {
             expected_ids.retain(|&x| x != id);
         }
-        let unchanged = server.players().players.get(&eid).is_some_and(|p| {
-            p.effects.len() == expected_ids.len()
-                && p.effects.keys().copied().eq(expected_ids.iter().copied())
-        });
+        let unchanged = server
+            .players()
+            .players
+            .get(&eid)
+            .is_some_and(|p| effect_map_unchanged(&p.effects, &expected_ids));
         if !unchanged {
             break;
         }
@@ -563,6 +655,12 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
     // Push the effect-particles metadata (`EFFECT_PARTICLES` +
     // `EFFECT_AMBIENCE` — LivingEntity.updateInvisibleStatus path).
     update_invisibility_status(server, eid);
+}
+
+#[inline]
+fn effect_map_unchanged(effects: &mc_rules::effects::EffectMap, expected_ids: &[u16]) -> bool {
+    effects.len() == expected_ids.len()
+        && effects.keys().copied().eq(expected_ids.iter().copied())
 }
 
 /// `ClientboundUpdateMobEffectPacket` body for `inst` on `eid`. `blend` is `onEffectAdded`'s new-instance flag
@@ -663,13 +761,15 @@ pub fn update_invisibility_status(server: &mut ServerState, eid: i32) {
         )
     };
     let (want_invisible, want_glowing) = {
-        let invis = effect_id("minecraft:invisibility");
-        let glowing = effect_id("minecraft:glowing");
         let Some(p) = server.players().players.get(&eid) else { return };
-        (
-            spectator || (!p.effects.is_empty() && p.effects.contains_key(&invis)),
-            p.effects.contains_key(&glowing),
-        )
+        if p.effects.is_empty() {
+            (spectator, false)
+        } else {
+            (
+                spectator || p.effects.contains_key(&*EFFECT_INVISIBILITY),
+                p.effects.contains_key(&*EFFECT_GLOWING),
+            )
+        }
     };
     if let Some(p) = server.players_mut().players.get_mut(&eid) {
         let (inv, glo) = (beichen_player::shared_flags::INVISIBLE, beichen_player::shared_flags::GLOWING);
@@ -758,169 +858,196 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     let head = Vec3 { x: pos.x, y: pos.y + 1.62, z: pos.z };
     let head_block = block_pos_of(head);
     let feet_block = block_pos_of(pos);
+    let above_feet = BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z);
     // `Entity.applyEffectsFromBlocks` (`Entity`): `wasOnFire` is read
     // BEFORE the inside-block collector runs (powder snow, fire, lava — and a
     // death the lava causes, whose `clearFire` puts it out). The extinguish
     // sound is decided against it after the rain clear, at the end of the
     // collector section below.
-    let (was_on_fire, hidden) = server.players().players.get(&eid).map_or((false, false), |p| (p.fire_ticks > 0, p.hidden_by_default));
+    let (level, was_on_fire, hidden, spectator) = match server.players().players.get(&eid) {
+        Some(p) => (
+            p.level,
+            p.fire_ticks > 0,
+            p.hidden_by_default,
+            p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
+        ),
+        None => return,
+    };
     // `ServerPlayer.onInsideBlock` → `CriteriaTriggers.ENTER_BLOCK`
     // (`ServerPlayer`, called from `Entity.checkInsideBlocks`
     // `Entity`): every non-air block the player's box is inside.
-    // This scan visits the feet and head cells, the same approximation as the
-    // bubble-column/powder-snow passes below; the helper checks the listener
-    // count before reading any block.
     server.adv_entered_block_cells(eid, &[feet_block, head_block]);
-    // `isEyeInFluid(WATER)`: water family (fluid types 1|2, incl.
-    // waterlogged blocks) at the eye block. There is no `minecraft:water`
-    // block tag, so a tag read would never match.
-    // `in_water` only feeds the drowning pass below, which is `LivingEntity.baseTick`'s
-    // `isEyeInFluid(WATER) && !getBlockState(eye).is(Blocks.BUBBLE_COLUMN)` gate: a bubble column
-    // is water to the fluid scan but refills the air supply instead of draining it.
-    let in_water = {
-        let state = server.level(server.player_level(eid)).world.block_state(head_block);
-        let phys = state.physics();
-        phys.has_fluid && phys.fluid_type == beichen_world::fluid::FluidKind::WATER.id() && state.block().name() != "minecraft:bubble_column"
-    };
-    // `Entity.isInLava` (Entity): the `LAVA` fluid AABB scan over
-    // the entity box (`EntityFluidInteraction.isInFluid`), not a single
-    // block-tag read. Block tags have NO `minecraft:lava` entry (only blocks
-    // like `minecraft:fire`), so `block_contains("minecraft:lava", …)` is
-    // always false and standing in lava never hurt — use the fluid table
-    // (`has_fluid` + `fluid_type` family) at the feet block.
-    let in_lava = {
-        let s = server.level(server.player_level(eid)).world.block_state(feet_block);
-        let phys = s.physics();
-        phys.has_fluid && phys.fluid_type == beichen_world::fluid::FluidKind::LAVA.id()
-    };
-    let on_fire = {
-        let s = server.level(server.player_level(eid)).world.block_state(feet_block);
-        let above = server.level(server.player_level(eid)).world.block_state(BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z));
-        // Fire blocks by name (`minecraft:fire` tag = fire + soul_fire).
-        let is_fire = |b: mc_data::block::Block| {
-            b.name() == "minecraft:fire" || b.name() == "minecraft:soul_fire"
-        };
-        is_fire(s.block()) || is_fire(above.block()) || in_lava
-    };
-    // `BigDripleafBlock.entityInside` (`BigDripleafBlock`) on
-    // the player: the leaf's collision top is 15/16 (`SHAPE_LEAF`,
-    // ), so a player standing ON the leaf still has its feet cell
-    // (`block_pos_of(pos)`) inside the leaf cell — the
-    // `canEntityTilt` feet Y check reads `pos.y` here.
-    // SuperVanish's NoDripLeafTilt cancels the player contact, not projectile or mob tilt.
-    if !hidden {
-        let level = server.player_level(eid);
-        let state = server.level(level).world.block_state(feet_block);
-        if state.block().name() == "minecraft:big_dripleaf" {
-            server.big_dripleaf_entity_tilt(
-                level,
-                feet_block,
-                pos.y,
-                on_ground,
-            );
-        }
-    }
-    // `BubbleColumnBlock.entityInside` (`BubbleColumnBlock`) on
-    // the two cells the player box covers (feet + the one above — same
-    // feet/head approximation as the fire check): the `isPrecise` gate is
-    // satisfied by the box overlap (`Entity`), then
-    // `handleOnAboveBubbleColumn`/`handleOnInsideBubbleColumn`
-    // (`Entity`) rewrite `Player.delta`'s y and the inside
-    // variant resets the fall distance (`resetFallDistance`,
-    // `Entity`). No motion packet: vanilla's ServerPlayer
-    // has no `ServerEntity`, and the vanilla client applies the same
-    // `entityInside` locally to its own player.
-    for cell in [feet_block, BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z)] {
-        let level = server.player_level(eid);
-        let state = server.level(level).world.block_state(cell);
-        if state.block().name() != "minecraft:bubble_column" {
-            continue;
-        }
-        let above = server
-            .level(level)
-            .world
-            .block_state(BlockPos::new(cell.x, cell.y + 1, cell.z));
-        let nothing_above = above.collision_shape().is_empty() && !above.physics().has_fluid;
-        let drag_down = state.property("drag") == Some("true");
-        let Some(p) = server.players_mut().players.get_mut(&eid) else { break };
-        if nothing_above {
-            p.delta.y = beichen_state::entity_util::above_bubble_column_y(p.delta.y, drag_down);
+
+    // Single fused `CachedWorld4x4` scan for feet/above-feet/head AND the deflated
+    // player hitbox, using the ~28 KiB L1-resident `ENV_BLOCK_LUT` instead of
+    // 11 separate world scans and per-block string comparisons.
+    let hitbox = player_hitbox(pos);
+    let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
+    let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
+    let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
+    let y1 = (hitbox.max_y - 1.0e-5).floor() as i32;
+    let z0 = (hitbox.min_z + 1.0e-5).floor() as i32;
+    let z1 = (hitbox.max_z - 1.0e-5).floor() as i32;
+
+    let (
+        feet_st,
+        above_st,
+        feet_flags,
+        above_flags,
+        head_flags,
+        mut cobweb_state,
+        mut honey_cells,
+        mut plate_cells,
+        mut wire_cells,
+        mut cactus,
+        mut campfire_damage,
+    ) = {
+        let cached = CachedWorld4x4::new(&server.level(level).world);
+        let feet_st = cached.block_state(feet_block);
+        let above_st = cached.block_state(above_feet);
+        let head_st = if head_block == above_feet {
+            above_st
+        } else if head_block == feet_block {
+            feet_st
         } else {
-            p.delta.y = beichen_state::entity_util::inside_bubble_column_y(p.delta.y, drag_down);
-            p.fall_distance = 0.0;
-            p.last_fall_distance = 0.0;
-        }
-    }
-    // `PowderSnowBlock.entityInside` (`PowderSnowBlock`) on the
-    // two cells the player box covers (the same feet/head approximation as
-    // the bubble column above; vanilla walks the whole box through
-    // `InsideBlockEffectApplier`, `InsideBlockEffectApplier`):
-    // `makeStuckInBlock` (`Entity` — `resetFallDistance` +
-    // the `stuckSpeedMultiplier` consumed by the next `Entity.move`,
-    // `Entity`; the `getInBlockState().is(this)` gate,
-    // `PowderSnowBlock`, reduces to the feet cell), the
-    // burning-destroy ( — `mobGriefing || e instanceof Player`, so
-    // a burning player always eats the block), and the deduplicated
-    // `FREEZE`/`EXTINGUISH` effects (`InsideBlockEffectType`).
-    {
-        let level = server.player_level(eid);
-        let feet_is_powder = server.level(level).world.block_state(feet_block).block().name()
-            == "minecraft:powder_snow";
-        let mut in_powder: Vec<BlockPos> = Vec::new();
-        for cell in [feet_block, BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z)] {
-            if server.level(level).world.block_state(cell).block().name() == "minecraft:powder_snow" {
-                in_powder.push(cell);
-            }
-        }
-        if !in_powder.is_empty() {
-            let can_freeze = player_can_freeze(server, eid);
-            let on_fire = server.players().players.get(&eid).map(|p| p.fire_ticks > 0).unwrap_or(false);
-            for cell in &in_powder {
-                if on_fire {
-                    server.destroy_block_in_level(
-                        level,
-                        *cell,
-                        false,
-                        None,
-                    );
+            cached.block_state(head_block)
+        };
+        let feet_flags = env_flags(feet_st);
+        let above_flags = env_flags(above_st);
+        let head_flags = env_flags(head_st);
+
+        let mut cobweb_state = None;
+        let mut honey_cells: Vec<(BlockPos, mc_data::block::BlockState)> = Vec::new();
+        let mut plate_cells: Vec<BlockPos> = Vec::new();
+        let mut wire_cells: Vec<BlockPos> = Vec::new();
+        let mut cactus = false;
+        let mut campfire_damage = 0.0_f32;
+
+        let scan_plates_or_damage = !hidden || !spectator;
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let cell = BlockPos::new(x, y, z);
+                    let st = cached.block_state(cell);
+                    let f = env_flags(st);
+                    if (f & ENV_HITBOX_ANY) == 0 {
+                        continue;
+                    }
+                    if cobweb_state.is_none() && (f & ENV_COBWEB) != 0 {
+                        cobweb_state = Some(st);
+                    }
+                    if (f & ENV_HONEY_BLOCK) != 0 {
+                        honey_cells.push((cell, st));
+                    }
+                    if scan_plates_or_damage {
+                        if (f & ENV_PRESSURE_PLATE) != 0 {
+                            if !hidden {
+                                plate_cells.push(cell);
+                            }
+                        } else if !spectator && !hidden && (f & ENV_TRIPWIRE) != 0 {
+                            wire_cells.push(cell);
+                        } else if !spectator {
+                            if (f & ENV_CACTUS) != 0 {
+                                cactus = true;
+                            } else if (f & ENV_LIT_SOUL_CAMPFIRE) != 0 {
+                                campfire_damage = campfire_damage.max(2.0);
+                            } else if (f & ENV_LIT_CAMPFIRE) != 0 {
+                                campfire_damage = campfire_damage.max(1.0);
+                            }
+                        }
+                    }
                 }
             }
+        }
+        (
+            feet_st,
+            above_st,
+            feet_flags,
+            above_flags,
+            head_flags,
+            cobweb_state,
+            honey_cells,
+            plate_cells,
+            wire_cells,
+            cactus,
+            campfire_damage,
+        )
+    };
+    let _ = (&mut cobweb_state, &mut honey_cells, &mut plate_cells, &mut wire_cells, &mut cactus, &mut campfire_damage);
+
+    let in_water = (head_flags & ENV_WATER_NOT_BUBBLE) != 0;
+    let in_lava = (feet_flags & ENV_LAVA) != 0;
+    let on_fire = ((feet_flags | above_flags) & ENV_FIRE) != 0 || in_lava;
+
+    // `BigDripleafBlock.entityInside` (`BigDripleafBlock`) on the player.
+    if !hidden && (feet_flags & ENV_BIG_DRIPLEAF) != 0 {
+        server.big_dripleaf_entity_tilt(level, feet_block, pos.y, on_ground);
+    }
+
+    // `BubbleColumnBlock.entityInside` (`BubbleColumnBlock`) on feet + above_feet.
+    if ((feet_flags | above_flags) & ENV_BUBBLE_COLUMN) != 0 {
+        for (cell, state, flags) in [(feet_block, feet_st, feet_flags), (above_feet, above_st, above_flags)] {
+            if (flags & ENV_BUBBLE_COLUMN) == 0 {
+                continue;
+            }
+            let above = server
+                .level(level)
+                .world
+                .block_state(BlockPos::new(cell.x, cell.y + 1, cell.z));
+            let nothing_above = above.collision_shape().is_empty() && !above.physics().has_fluid;
+            let drag_down = state.property("drag") == Some("true");
+            let Some(p) = server.players_mut().players.get_mut(&eid) else { break };
+            if nothing_above {
+                p.delta.y = beichen_state::entity_util::above_bubble_column_y(p.delta.y, drag_down);
+            } else {
+                p.delta.y = beichen_state::entity_util::inside_bubble_column_y(p.delta.y, drag_down);
+                p.fall_distance = 0.0;
+                p.last_fall_distance = 0.0;
+            }
+        }
+    }
+
+    // `PowderSnowBlock.entityInside` (`PowderSnowBlock`) on feet + above_feet.
+    if ((feet_flags | above_flags) & ENV_POWDER_SNOW) != 0 {
+        let feet_is_powder = (feet_flags & ENV_POWDER_SNOW) != 0;
+        let above_is_powder = (above_flags & ENV_POWDER_SNOW) != 0;
+        let can_freeze = player_can_freeze(server, eid);
+        let burning_now = server.players().players.get(&eid).is_some_and(|p| p.fire_ticks > 0);
+        if burning_now {
             if feet_is_powder {
-                // `Entity.makeStuckInBlock` (`Entity`).
-                let mult = mc_physics::stuck_modifiers(
-                    server.level(level).world.block_state(in_powder[0]),
-                    false,
-                    true,
-                )
-                .unwrap_or_default();
-                if let Some(p) = server.players_mut().players.get_mut(&eid) {
-                    p.fall_distance = 0.0;
-                    p.last_fall_distance = 0.0;
-                    p.stuck_speed_multiplier = mult;
-                }
+                server.destroy_block_in_level(level, feet_block, false, None);
             }
-            if let Some(p) = server.players_mut().players.get_mut(&eid) {
-                p.is_in_powder_snow = true;
-                if can_freeze {
-                    p.ticks_frozen = (p.ticks_frozen + 1)
-                        .min(beichen_state::entity_util::BASE_TICKS_REQUIRED_TO_FREEZE);
-                }
-                // `InsideBlockEffectType.EXTINGUISH` = `clearFire`.
-                p.fire_ticks = 0;
+            if above_is_powder {
+                server.destroy_block_in_level(level, above_feet, false, None);
             }
         }
+        if feet_is_powder {
+            let mult = mc_physics::stuck_modifiers(
+                server.level(level).world.block_state(feet_block),
+                false,
+                true,
+            )
+            .unwrap_or_default();
+            if let Some(p) = server.players_mut().players.get_mut(&eid) {
+                p.fall_distance = 0.0;
+                p.last_fall_distance = 0.0;
+                p.stuck_speed_multiplier = mult;
+            }
+        }
+        if let Some(p) = server.players_mut().players.get_mut(&eid) {
+            p.is_in_powder_snow = true;
+            if can_freeze {
+                p.ticks_frozen = (p.ticks_frozen + 1)
+                    .min(beichen_state::entity_util::BASE_TICKS_REQUIRED_TO_FREEZE);
+            }
+            p.fire_ticks = 0;
+        }
     }
-    // `SweetBerryBushBlock.entityInside` (`SweetBerryBushBlock`)
-    // on the player (feet/head approximation like the arms above): the
-    // `makeStuckInBlock(0.8, 0.75, 0.8)` multiplier and 1.0
-    // `sweet_berry_bush` damage while moving through a bush of `AGE != 0`
-    // (`isClientAuthoritative → getKnownMovement()` is the
-    // player's claimed move delta).
-    {
-        let level = server.player_level(eid);
-        for cell in [feet_block, BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z)] {
-            let st = server.level(level).world.block_state(cell);
-            if st.block().name() != "minecraft:sweet_berry_bush" {
+
+    // `SweetBerryBushBlock.entityInside` (`SweetBerryBushBlock`) on feet + above_feet.
+    if ((feet_flags | above_flags) & ENV_SWEET_BERRY_BUSH) != 0 {
+        for (st, flags) in [(feet_st, feet_flags), (above_st, above_flags)] {
+            if (flags & ENV_SWEET_BERRY_BUSH) == 0 {
                 continue;
             }
             let age = st.property("age").and_then(|a| a.parse::<u32>().ok()).unwrap_or(0);
@@ -940,79 +1067,25 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             }
         }
     }
-    // Cobweb `entityInside` on the player: scan every block cell intersected
-    // by the player's deflated hitbox (matching honey-block overlap below), so
-    // touching a cobweb with the hitbox edge still zeroes `fall_distance` and
-    // applies the stuck-speed multiplier (`(0.5, 0.25, 0.5)` under `WEAVING`,
-    // `(0.25, 0.05, 0.25)` otherwise).
-    {
-        let level = server.player_level(eid);
-        let hitbox = player_hitbox(pos);
-        let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
-        let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
-        let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
-        let y1 = (hitbox.max_y - 1.0e-5).floor() as i32;
-        let z0 = (hitbox.min_z + 1.0e-5).floor() as i32;
-        let z1 = (hitbox.max_z - 1.0e-5).floor() as i32;
-        let mut cobweb_state = None;
-        'web: for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    let st = server.level(level).world.block_state(BlockPos::new(x, y, z));
-                    if st.block().name() == "minecraft:cobweb" {
-                        cobweb_state = Some(st);
-                        break 'web;
-                    }
-                }
-            }
-        }
-        if let Some(st) = cobweb_state {
-            let weaving = server
-                .players().players
-                .get(&eid)
-                .map(|p| p.effects.contains_key(&effect_id("minecraft:weaving")))
-                .unwrap_or(false);
-            if let Some(mult) = mc_physics::stuck_modifiers(st, weaving, true) {
-                if let Some(p) = server.players_mut().players.get_mut(&eid) {
-                    p.fall_distance = 0.0;
-                    p.last_fall_distance = 0.0;
-                    p.stuck_speed_multiplier = mult;
-                }
+
+    // Cobweb `entityInside` on the player.
+    if let Some(st) = cobweb_state {
+        let weaving = server
+            .players().players
+            .get(&eid)
+            .is_some_and(|p| !p.effects.is_empty() && p.effects.contains_key(&*EFFECT_WEAVING));
+        if let Some(mult) = mc_physics::stuck_modifiers(st, weaving, true) {
+            if let Some(p) = server.players_mut().players.get_mut(&eid) {
+                p.fall_distance = 0.0;
+                p.last_fall_distance = 0.0;
+                p.stuck_speed_multiplier = mult;
             }
         }
     }
-    // `HoneyBlock.entityInside` (`HoneyBlock`) on the player: `isSlidingDown`
-    //  → `maybeDoSlideAchievement` (SLIDE_DOWN_BLOCK every 20 game ticks
-    // with the inside block's state) → `doSlideMovement` + `maybeDoSlideEffects`
-    // . The store-entity arm lives in `entities::honey_block_entity_inside`; players
-    // are server-side entities here, so the same slide runs over every cell the player's box
-    // intersects (`Entity.checkInsideBlocks`, `Entity`) — sliding down the *side*
-    // of a column means the honey is in the neighbouring cell, which a feet/head-only scan
-    // never sees.
-    {
-        let level = server.player_level(eid);
+
+    // `HoneyBlock.entityInside` (`HoneyBlock`) on the player.
+    if !honey_cells.is_empty() {
         let game_time = server.level(level).world_ticks.game_time();
-        let hitbox = player_hitbox(pos);
-        // `Entity.checkInsideBlocks` (`Entity`): the target box deflated by 1e-5,
-        // enumerated with `BlockPos.betweenClosed`.
-        let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
-        let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
-        let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
-        let y1 = (hitbox.max_y - 1.0e-5).floor() as i32;
-        let z0 = (hitbox.min_z + 1.0e-5).floor() as i32;
-        let z1 = (hitbox.max_z - 1.0e-5).floor() as i32;
-        let mut honey_cells: Vec<(BlockPos, mc_data::block::BlockState)> = Vec::new();
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    let cell = BlockPos::new(x, y, z);
-                    let st = server.level(level).world.block_state(cell);
-                    if st.block().name() == "minecraft:honey_block" {
-                        honey_cells.push((cell, st));
-                    }
-                }
-            }
-        }
         for (cell, st) in honey_cells {
             let Some((feet_y, x, z, on_ground, vel)) = server
                 .players().players
@@ -1021,7 +1094,6 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             else {
                 break;
             };
-            // `EntityType.PLAYER`'s box is 0.6 wide (`EntityType`).
             if !beichen_world::blocks::misc::honey_is_sliding_down(cell, feet_y, x, z, on_ground, vel.y, 0.6) {
                 continue;
             }
@@ -1033,8 +1105,6 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
                 p.fall_distance = 0.0;
                 p.last_fall_distance = 0.0;
             }
-            // `maybeDoSlideEffects`: a living entity (a player) rolls 1/5 for the
-            // slide sound off `Level.getRandom()`.
             if server.level_mut(level).world_ticks.random.next_int_bound(5) == 0 {
                 server.broadcast_actor_sound(
                     level,
@@ -1048,67 +1118,16 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             }
         }
     }
-    // `BasePressurePlateBlock.entityInside` (`BasePressurePlateBlock:entityInside`) and
-    // `TripWireBlock.entityInside` (`TripWireBlock`) on the player: every plate and tripwire cell the
-    // player's box intersects (`Entity.checkInsideBlocks`, `Entity`), walked with the same deflated box
-    // as the honey pass. The cells are collected first, then run, so a cell's own writes do not change the walk. A
-    // spectator is `noPhysics` (`Player`), so block effects skip it; it is not a tripwire trigger.
-    // SuperVanish's PlayerBlockModifyListener cancels PHYSICAL contact for vanished players.
-    // The level's occupancy queries also skip them when a mob or a scheduled recheck runs.
-    //
-    // The same single cell walk also finds the `CactusBlock.entityInside` (`CactusBlock`,
-    // `hurtServer(cactus, 1.0)`) and lit `CampfireBlock.entityInside` (`CampfireBlock`, `FIRE_IGNITE` then
-    // `hurtServer(campfire, fireDamage)` — 1.0, soul campfire 2.0) cells, so those cost no second scan. They are
-    // block damage, not SuperVanish plate/wire contact, so they run for a hidden player too; a spectator is
-    // `noPhysics` and skips every block effect.
-    let spectator = server.players().players.get(&eid).is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_SPECTATOR);
-    if !hidden || !spectator {
-        let level = server.player_level(eid);
-        let hitbox = player_hitbox(pos);
-        let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
-        let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
-        let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
-        let y1 = (hitbox.max_y - 1.0e-5).floor() as i32;
-        let z0 = (hitbox.min_z + 1.0e-5).floor() as i32;
-        let z1 = (hitbox.max_z - 1.0e-5).floor() as i32;
-        let mut plate_cells: Vec<BlockPos> = Vec::new();
-        let mut wire_cells: Vec<BlockPos> = Vec::new();
-        let mut cactus = false;
-        let mut campfire_damage = 0.0_f32;
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    let cell = BlockPos::new(x, y, z);
-                    let state = server.level(level).world.block_state(cell);
-                    let name = state.block().name();
-                    if beichen_world::blocks::misc::is_pressure_plate_name(name) {
-                        if !hidden {
-                            plate_cells.push(cell);
-                        }
-                    } else if !spectator && !hidden && beichen_world::blocks::tripwire::is_string(state) {
-                        wire_cells.push(cell);
-                    } else if spectator {
-                        // noPhysics: no cactus/campfire contact.
-                    } else if name == "minecraft:cactus" {
-                        cactus = true;
-                    } else if (name == "minecraft:campfire" || name == "minecraft:soul_campfire")
-                        && state.property("lit") == Some("true")
-                    {
-                        campfire_damage = campfire_damage.max(if name == "minecraft:campfire" { 1.0 } else { 2.0 });
-                    }
-                }
-            }
-        }
-        if cactus {
-            hurt_player(server, eid, mk_simple_source("minecraft:cactus"), 1.0, None);
-        }
-        if campfire_damage > 0.0 {
-            // `InsideBlockEffectType.FIRE_IGNITE` (the same ramp/`igniteForSeconds(8)` the fire-block pass below
-            // applies), then the campfire hit after it.
-            player_fire_ignite(server, eid);
-            hurt_player(server, eid, mk_simple_source("minecraft:campfire"), campfire_damage, None);
-        }
-        // A player's own plates and wires: their clicks are the player's (`Level::acting`).
+
+    // `BasePressurePlateBlock`, `TripWireBlock`, `CactusBlock`, and lit `CampfireBlock`.
+    if cactus {
+        hurt_player(server, eid, mk_simple_source("minecraft:cactus"), 1.0, None);
+    }
+    if campfire_damage > 0.0 {
+        player_fire_ignite(server, eid);
+        hurt_player(server, eid, mk_simple_source("minecraft:campfire"), campfire_damage, None);
+    }
+    if !plate_cells.is_empty() || !wire_cells.is_empty() {
         crate::host::with_acting(server, eid, |server| {
             for cell in plate_cells {
                 server.pressure_plate_entity_inside(level, cell, Some(eid));
@@ -1118,14 +1137,11 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             }
         });
     }
-    // `WitherRoseBlock.entityInside` (`WitherRoseBlock`) on the
-    // player: `getBeeInteractionEffect` ( — the `WITHER` effect for
-    // 40 ticks) outside PEACEFUL for a player who is not invulnerable to
-    // the `wither` source (creative/`isInvulnerableTo`).
-    if server.core().config.difficulty != "peaceful" {
-        let level = server.player_level(eid);
-        for cell in [feet_block, BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z)] {
-            if server.level(level).world.block_state(cell).block().name() != "minecraft:wither_rose" {
+
+    // `WitherRoseBlock.entityInside` (`WitherRoseBlock`) on feet + above_feet.
+    if ((feet_flags | above_flags) & ENV_WITHER_ROSE) != 0 && server.core().config.difficulty != "peaceful" {
+        for flags in [feet_flags, above_flags] {
+            if (flags & ENV_WITHER_ROSE) == 0 {
                 continue;
             }
             let immune = server
@@ -1143,60 +1159,50 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             apply_effect(server, eid, mc_rules::effects::MobEffectInstance::new(effect, 40));
         }
     }
+
     // `LivingEntity.aiStep`'s freezing section (`LivingEntity`):
-    // thaw 2/tick outside powder snow (or unfreezable), and 1.0 `freeze`
-    // every 40 ticks once fully frozen (`FREEZE_HURT_FREQUENCY`,
-    // `Entity`).
+    // Only evaluate `player_can_freeze` (4 armor tag probes) when `ticks > 0 || in_powder`:
+    // when both are false, `freezing_step(0, false, _, _)` always returns `(0, false)`.
     {
         let (ticks, in_powder, tick_count) = match server.players().players.get(&eid) {
             Some(p) => (p.ticks_frozen, p.is_in_powder_snow, p.tick_count),
             None => return,
         };
-        let can_freeze = player_can_freeze(server, eid);
-        let (new_ticks, hurt) =
-            beichen_state::entity_util::freezing_step(ticks, in_powder, can_freeze, tick_count);
-        if let Some(p) = server.players_mut().players.get_mut(&eid) {
-            p.ticks_frozen = new_ticks;
-            p.is_in_powder_snow = false;
-            if new_ticks != ticks {
-                // The `ticks frozen` synched value (`Entity`, id 7).
-                p.meta_dirty = true;
-                p.meta_queue
-                    .push(mc_protocol::metadata::EntityDataItem::new(
-                        7,
-                        mc_protocol::metadata::EntityDataValue::Int(new_ticks),
-                    ));
+        if ticks > 0 || in_powder {
+            let can_freeze = player_can_freeze(server, eid);
+            let (new_ticks, hurt) =
+                beichen_state::entity_util::freezing_step(ticks, in_powder, can_freeze, tick_count);
+            if let Some(p) = server.players_mut().players.get_mut(&eid) {
+                p.ticks_frozen = new_ticks;
+                p.is_in_powder_snow = false;
+                if new_ticks != ticks {
+                    p.meta_dirty = true;
+                    p.meta_queue
+                        .push(mc_protocol::metadata::EntityDataItem::new(
+                            7,
+                            mc_protocol::metadata::EntityDataValue::Int(new_ticks),
+                        ));
+                }
+            }
+            if hurt {
+                hurt_player(server, eid, mk_simple_source("minecraft:freeze"), 1.0, None);
             }
         }
-        if hurt {
-            hurt_player(server, eid, mk_simple_source("minecraft:freeze"), 1.0, None);
-        }
     }
-    // `Block.stepOn` runs from `applyEffectsFromBlocks` (`Entity:
-    // 956-961`) in `tick_step_on` above — the shared table covers the magma
-    // `hot_floor` damage (`MagmaBlock`), the redstone-ore light,
-    // the slime damping, turtle eggs and both sculk blocks. `hot_floor` is
-    // still `#minecraft:is_fire`, so fire resistance runs through the usual
-    // damage pipeline.
-    // Drowning (`LivingEntity.aiStep` — air -4/tick underwater, damage
+
+    // Drowning (`LivingEntity.aiStep` — air -1/tick underwater, damage
     // every 20 ticks once air hits -20; `drowning_damage` gamerule gates).
-    // `MobEffectUtil.hasWaterBreathing` (`MobEffectUtil`): `WATER_BREATHING` OR `CONDUIT_POWER`.
-    let water_breathing = server
-        .players().players
-        .get(&eid)
-        .map(|p| {
-            p.effects.contains_key(&effect_id("minecraft:water_breathing"))
-                || p.effects.contains_key(&effect_id("minecraft:conduit_power"))
-        })
-        .unwrap_or(false);
-    // `LivingEntity.decreaseAirSupply` (`LivingEntity`): with `OXYGEN_BONUS` (Respiration) > 0 the
-    // drain is skipped unless `random.nextDouble() < 1 / (bonus + 1)`; the RNG is only touched when
-    // the attribute is positive, so an unenchanted diver costs one map lookup per underwater tick.
+    let water_breathing = in_water
+        && server.players().players.get(&eid).is_some_and(|p| {
+            !p.effects.is_empty()
+                && (p.effects.contains_key(&*EFFECT_WATER_BREATHING)
+                    || p.effects.contains_key(&*EFFECT_CONDUIT_POWER))
+        });
     let skip_drain = in_water && !water_breathing && {
         let bonus = server
             .players().players
             .get(&eid)
-            .map(|p| p.attributes.value_now("oxygen_bonus"))
+            .map(|p| p.attributes.value_of_now(&attributes::OXYGEN_BONUS))
             .unwrap_or(0.0);
         bonus > 0.0 && server.game_rng().next_f64() >= 1.0 / (bonus + 1.0)
     };
@@ -1282,31 +1288,26 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             hurt_player(server, eid, mk_simple_source("minecraft:in_fire"), 1.0, None);
         }
     }
-    // `LayeredCauldronBlock.entityInside` (`LayeredCauldronBlock`) and `WaterFluid.entityInside`
-    // (`WaterFluid`) both apply `EXTINGUISH` → `clearFire` (`InsideBlockEffectType`,
-    // `Entity`) to the player's box: any water the box touches, from the fluid branch of
-    // `checkInsideBlocks` (`Entity`), and any water or powder-snow cauldron cell it reaches. A burning
-    // player in such a cauldron lowers its fill level first (`handleEntityOnFireInside`). The collector applies it after
-    // the lava and fire ignites (`InsideBlockEffectType`), so the rain clear and the extinguish sound below see
-    // it. Bubble columns are water too.
+    // `LayeredCauldronBlock.entityInside` and `WaterFluid.entityInside` both only
+    // act on burning players (`EXTINGUISH` + lower cauldron fill level when burning).
     {
-        let level = server.player_level(eid);
-        let half = beichen_player::movement::PLAYER_WIDTH / 2.0;
-        let body = Aabb::new(
-            pos.x - half,
-            pos.y,
-            pos.z - half,
-            pos.x + half,
-            pos.y + beichen_player::movement::PLAYER_HEIGHT,
-            pos.z + half,
-        );
         let burning = server.players().players.get(&eid).is_some_and(|p| p.fire_ticks > 0);
-        let in_cauldron = server.layered_cauldron_inside(level, body, burning);
-        if burning
-            && (in_cauldron || mc_physics::is_in_water(body, &beichen_player::entity::store::PhysicsWorld { world: &server.level(level).world }))
-            && let Some(p) = server.players_mut().players.get_mut(&eid)
-        {
-            p.fire_ticks = p.fire_ticks.min(0);
+        if burning {
+            let half = beichen_player::movement::PLAYER_WIDTH / 2.0;
+            let body = Aabb::new(
+                pos.x - half,
+                pos.y,
+                pos.z - half,
+                pos.x + half,
+                pos.y + beichen_player::movement::PLAYER_HEIGHT,
+                pos.z + half,
+            );
+            let in_cauldron = server.layered_cauldron_inside(level, body, true);
+            if (in_cauldron || mc_physics::is_in_water(body, &CachedWorld4x4::new(&server.level(level).world)))
+                && let Some(p) = server.players_mut().players.get_mut(&eid)
+            {
+                p.fire_ticks = p.fire_ticks.min(0);
+            }
         }
     }
     // `Entity.applyEffectsFromBlocks` (`Entity`): after the
@@ -1788,5 +1789,95 @@ pub fn tick_player_shim(server: &mut ServerState) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_rules::effects::{EffectMap, EffectTickCtx, MobEffectInstance, TickAction, TickOutcome};
+
+    fn inst(name: &str, duration: i32, amplifier: i32) -> (u16, MobEffectInstance) {
+        let eff = effects::MobEffect::from_name(name).expect("known vanilla effect");
+        (
+            eff.id,
+            MobEffectInstance::with_details(eff, duration, amplifier, false, true, true),
+        )
+    }
+
+    #[test]
+    fn effect_map_unchanged_tracks_mid_pass_expiry_and_multi_effect_coexistence() {
+        // Speed, Strength, Regeneration, Poison — higher-index effects must
+        // keep ticking alongside lower-index buffs and after one expires.
+        let mut map = EffectMap::new();
+        let (speed_id, speed) = inst("minecraft:speed", 100, 1);
+        let (str_id, strength) = inst("minecraft:strength", 1, 0);
+        let (regen_id, regen) = inst("minecraft:regeneration", 100, 0);
+        let (poison_id, poison) = inst("minecraft:poison", 100, 0);
+        map.insert(speed_id, speed);
+        map.insert(str_id, strength);
+        map.insert(regen_id, regen);
+        map.insert(poison_id, poison);
+
+        let ids: Vec<u16> = map.keys().copied().collect();
+        let mut expected_ids = ids.clone();
+        let mut regen_healed = false;
+        let mut poison_damaged = false;
+
+        for id in ids {
+            let mut cur = map.get(&id).cloned().expect("effect present");
+            let ctx = EffectTickCtx {
+                entity_tick_count: 50,
+                health: 10.0,
+                max_health: 20.0,
+                absorption: 0.0,
+                inverted_heal_and_harm: false,
+                is_player: true,
+                has_raid_omen_position: false,
+                is_spectator: false,
+            };
+            let (outcome, _) = cur.tick_server(&ctx);
+            *map.get_mut(&id).unwrap() = cur;
+            match outcome {
+                TickOutcome::Applied(TickAction::Heal(_))
+                | TickOutcome::AppliedAndExpire(TickAction::Heal(_)) => regen_healed = true,
+                TickOutcome::Applied(TickAction::Damage { .. })
+                | TickOutcome::AppliedAndExpire(TickAction::Damage { .. }) => poison_damaged = true,
+                _ => {}
+            }
+            if matches!(outcome, TickOutcome::Expire | TickOutcome::AppliedAndExpire(_)) {
+                map.remove(&id);
+                expected_ids.retain(|&x| x != id);
+            }
+            assert!(
+                effect_map_unchanged(&map, &expected_ids),
+                "effect pass must not abort at effect id {id}"
+            );
+        }
+
+        assert!(regen_healed, "Regeneration must heal even with Speed/Strength active");
+        assert!(poison_damaged, "Poison must tick even with Speed/Strength/Regen active");
+        assert!(!map.contains_key(&str_id), "Strength (duration 1) should have expired");
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn effect_map_unchanged_detects_structural_mutation() {
+        let mut map = EffectMap::new();
+        let (speed_id, speed) = inst("minecraft:speed", 100, 0);
+        let (regen_id, regen) = inst("minecraft:regeneration", 100, 0);
+        map.insert(speed_id, speed);
+        map.insert(regen_id, regen);
+        let expected: Vec<u16> = map.keys().copied().collect();
+        assert!(effect_map_unchanged(&map, &expected));
+
+        // Simulate a totem clearing effects and installing Regeneration + Absorption.
+        map.clear();
+        let (regen2_id, regen2) = inst("minecraft:regeneration", 900, 1);
+        let (abs_id, abs) = inst("minecraft:absorption", 100, 1);
+        map.insert(regen2_id, regen2);
+        map.insert(abs_id, abs);
+        assert!(!effect_map_unchanged(&map, &expected));
+    }
+}
+
 
 

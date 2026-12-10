@@ -509,15 +509,16 @@ fn walk(cells: &[(Cell, u32)], (x0, x1, z0, z1): (i32, i32, i32, i32), mut visit
         }
         return;
     }
+    // Cells are sorted lexicographically by `(x, z)`, so one binary search per
+    // `x` column to `(x, z0)` followed by a linear scan up to `(x, z1)` avoids
+    // `span_z` redundant binary searches across the full table.
     for x in x0..=x1 {
-        for z in z0..=z1 {
-            let start = cells.partition_point(|&(c, _)| c < (x, z));
-            for &(c, key) in &cells[start..] {
-                if c != (x, z) {
-                    break;
-                }
-                visit(key);
+        let start = cells.partition_point(|&(c, _)| c < (x, z0));
+        for &(c, key) in &cells[start..] {
+            if c.0 != x || c.1 > z1 {
+                break;
             }
+            visit(key);
         }
     }
 }

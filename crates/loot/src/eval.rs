@@ -18,6 +18,7 @@ use mc_data::item::Item;
 use mc_data::{registry, synced, tags};
 use mc_protocol::item::{DataComponent, DataComponentPatch, ItemStack, PotionContents};
 use rand::Rng;
+use smallvec::SmallVec;
 
 use crate::model::*;
 use crate::{ns_of, LootTables};
@@ -862,10 +863,15 @@ impl std::fmt::Debug for LootContext<'_> {
 /// value stored in `DataComponent::Enchantments` is this plain index
 /// (`Enchantment.STREAM_CODEC` = `ByteBufCodecs.holderRegistry`, which writes
 /// the raw id).
+#[inline]
 fn enchantment_id(name: &str) -> Option<u16> {
-    mc_rules::enchant::active_registry()
-        .id_of(&ns_of(name))
-        .and_then(|id| u16::try_from(id).ok())
+    let reg = mc_rules::enchant::active_registry();
+    let id = if name.contains(':') {
+        reg.id_of(name)?
+    } else {
+        reg.id_of(&ns_of(name))?
+    };
+    u16::try_from(id).ok()
 }
 
 fn enchantment_name(entry_id: i32) -> Option<&'static str> {
@@ -889,11 +895,14 @@ fn enchantment_pairs(stack: &ItemStack, component: &str) -> Vec<(String, i32)> {
 /// `EnchantmentHelper.getItemEnchantmentLevel(ench, tool)` — reads the
 /// `minecraft:enchantments` component.
 pub fn enchantment_level(stack: &ItemStack, enchantment: &str) -> i32 {
+    if stack.patch.is_empty() {
+        return 0;
+    }
     stack
         .patch
         .get(mc_data::components::ENCHANTMENTS)
         .and_then(|c| match c {
-            DataComponent::Enchantments(list) => Some(list),
+            DataComponent::Enchantments(list) if !list.is_empty() => Some(list),
             _ => None,
         })
         .and_then(|list| {
@@ -1133,25 +1142,28 @@ struct Leaf<'m> {
     functions: &'m [LootFunction],
     /// The `modifier` of every composite entry above this leaf, innermost first (`adjustOutput` runs
     /// once per enclosing container). Applied after the leaf's own functions and before the pool's.
-    ancestors: Vec<&'m [LootFunction]>,
+    ancestors: SmallVec<[&'m [LootFunction]; 2]>,
     kind: LeafKind<'m>,
 }
 
 /// The composite `modifier` chain a child of a composite entry sees (`LootPoolEntryContainer.adjustOutput`): the composite's own functions in front of the chain it sits in,
 /// innermost first. `None` when the composite has no modifier, so its children keep the chain they have.
-fn child_ancestors<'e>(functions: &'e [LootFunction], anc: &[&'e [LootFunction]]) -> Option<Vec<&'e [LootFunction]>> {
+fn child_ancestors<'e>(
+    functions: &'e [LootFunction],
+    anc: &[&'e [LootFunction]],
+) -> Option<SmallVec<[&'e [LootFunction]; 2]>> {
     if functions.is_empty() {
         return None;
     }
-    let mut chain = Vec::with_capacity(anc.len() + 1);
+    let mut chain = SmallVec::with_capacity(anc.len() + 1);
     chain.push(functions);
     chain.extend_from_slice(anc);
     Some(chain)
 }
 
 enum LeafKind<'m> {
-    /// `minecraft:item` — produces `new ItemStack(item)`.
-    Item(&'m str),
+    /// `minecraft:item` — pre-resolved `Item`, produces `new ItemStack(item)`.
+    Item(Option<Item>),
     /// `minecraft:empty` — produces nothing (still consumes the roll).
     Empty,
     /// `minecraft:dynamic` — `context.addDynamicDrops(name, output)`.
@@ -1201,10 +1213,12 @@ pub fn vanilla_predicate(name: &str) -> Option<&'static LootCondition> {
     static VANILLA_PREDICATES: std::sync::LazyLock<rustc_hash::FxHashMap<String, LootCondition>> =
         std::sync::LazyLock::new(|| {
             let mut map = rustc_hash::FxHashMap::default();
-            for &(id, json) in crate::tables_data::assets().predicates {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
-                    if let Ok(cond) = crate::model::parse_condition(&v) {
-                        map.insert(id.to_string(), cond);
+            if let Ok(preds) = crate::tables_data::load_predicates() {
+                for (id, json) in preds {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                        if let Ok(cond) = crate::model::parse_condition(&v) {
+                            map.insert(id, cond);
+                        }
                     }
                 }
             }
@@ -1363,8 +1377,8 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
         let count =
             self.get_int(&pool.rolls) + Self::mth_floor(self.get_float(&pool.bonus_rolls) * self.ctx.luck);
         // pipeline for this pool: pool fns → table fns → outer
-        let mut pipeline: Vec<&'e [LootFunction]> =
-            Vec::with_capacity(outer.len() + 2);
+        let mut pipeline: SmallVec<[&'e [LootFunction]; 4]> =
+            SmallVec::with_capacity(outer.len() + 2);
         pipeline.push(pool.functions.as_slice());
         pipeline.push(table_fns);
         pipeline.extend_from_slice(outer);
@@ -1376,7 +1390,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
     /// `LootPool.addRandomItem`: expand entries, collect positive weights,
     /// pick weighted, create.
     fn add_random_item<'e>(&mut self, pool: &'e LootPool, pipeline: &[&'e [LootFunction]]) {
-        let mut valid: Vec<Leaf<'e>> = Vec::with_capacity(pool.entries.len());
+        let mut valid: SmallVec<[Leaf<'e>; 4]> = SmallVec::new();
         for entry in &pool.entries {
             self.expand(entry, &mut valid);
         }
@@ -1416,7 +1430,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
     }
 
     /// `ComposableEntryContainer.expand`.
-    fn expand<'e>(&mut self, entry: &'e Entry, out: &mut Vec<Leaf<'e>>) {
+    fn expand<'e>(&mut self, entry: &'e Entry, out: &mut SmallVec<[Leaf<'e>; 4]>) {
         self.expand_check(entry, out, &[]);
     }
 
@@ -1424,9 +1438,14 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
     /// semantics: `AlternativesEntry`/`SequentialEntry` compose children with
     /// short-circuit; `EntryGroup` ignores results and is always true). `anc` is the chain of
     /// composite `modifier`s above `entry`, innermost first (see [`child_ancestors`]).
-    fn expand_check<'e>(&mut self, entry: &'e Entry, out: &mut Vec<Leaf<'e>>, anc: &[&'e [LootFunction]]) -> bool {
+    fn expand_check<'e>(
+        &mut self,
+        entry: &'e Entry,
+        out: &mut SmallVec<[Leaf<'e>; 4]>,
+        anc: &[&'e [LootFunction]],
+    ) -> bool {
         match entry {
-            Entry::Item(s) => self.leaf(s, LeafKind::Item(s.inner.as_str()), out, anc),
+            Entry::Item(s) => self.leaf(s, LeafKind::Item(s.inner.item), out, anc),
             Entry::Empty(s) => self.leaf(s, LeafKind::Empty, out, anc),
             Entry::Dynamic(s) => self.leaf(s, LeafKind::Dynamic(s.inner.as_str()), out, anc),
             Entry::Tag(s) => {
@@ -1441,7 +1460,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
                             weight: s.weight,
                             quality: s.quality,
                             functions: s.functions.as_slice(),
-                            ancestors: anc.to_vec(),
+                            ancestors: SmallVec::from_slice(anc),
                             kind: LeafKind::ExpandedItem(item),
                         });
                     }
@@ -1451,7 +1470,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
                         weight: s.weight,
                         quality: s.quality,
                         functions: s.functions.as_slice(),
-                        ancestors: anc.to_vec(),
+                        ancestors: SmallVec::from_slice(anc),
                         kind: LeafKind::Tag(&s.inner.tag),
                     });
                     true
@@ -1469,7 +1488,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
                             weight: s.weight,
                             quality: s.quality,
                             functions: s.functions.as_slice(),
-                            ancestors: anc.to_vec(),
+                            ancestors: SmallVec::from_slice(anc),
                             kind: LeafKind::TableRef(table),
                         });
                     }
@@ -1480,7 +1499,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
                         weight: s.weight,
                         quality: s.quality,
                         functions: s.functions.as_slice(),
-                        ancestors: anc.to_vec(),
+                        ancestors: SmallVec::from_slice(anc),
                         kind: LeafKind::TableRef(&s.inner.table),
                     });
                 }
@@ -1535,7 +1554,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
         &mut self,
         s: &'e Singleton<T>,
         kind: LeafKind<'e>,
-        out: &mut Vec<Leaf<'e>>,
+        out: &mut SmallVec<[Leaf<'e>; 4]>,
         anc: &[&'e [LootFunction]],
     ) -> bool {
         if self.test_all(&s.conditions) {
@@ -1543,7 +1562,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
                 weight: s.weight,
                 quality: s.quality,
                 functions: s.functions.as_slice(),
-                ancestors: anc.to_vec(),
+                ancestors: SmallVec::from_slice(anc),
                 kind,
             });
             true
@@ -1556,12 +1575,10 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
     /// each through `leaf_fns → pipeline`.
     fn create<'e>(&mut self, leaf: &Leaf<'e>, pipeline: &[&'e [LootFunction]]) {
         match leaf.kind {
-            LeafKind::Item(name) => {
-                if let Some(item) = Item::from_name(name) {
-                    self.produce(leaf, pipeline, fresh_stack(item));
-                }
+            LeafKind::Item(Some(item)) => {
+                self.produce(leaf, pipeline, fresh_stack(item));
             }
-            LeafKind::Empty => {}
+            LeafKind::Item(None) | LeafKind::Empty => {}
             LeafKind::Dynamic(name) => {
                 if let Some(f) = self.ctx.dynamic_drop {
                     let mut produced = Vec::new();
@@ -1637,12 +1654,10 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
             split_stack(stack, out, keep);
         };
         match leaf.kind {
-            LeafKind::Item(name) => {
-                if let Some(item) = Item::from_name(name) {
-                    collect(self, fresh_stack(item));
-                }
+            LeafKind::Item(Some(item)) => {
+                collect(self, fresh_stack(item));
             }
-            LeafKind::Empty => {}
+            LeafKind::Item(None) | LeafKind::Empty => {}
             LeafKind::Dynamic(name) => {
                 if let Some(f) = self.ctx.dynamic_drop {
                     let mut produced = Vec::new();
@@ -1695,9 +1710,7 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
         for fns in pipeline {
             stack = self.apply_all(fns, stack);
         }
-        let mut split = Vec::new();
-        split_stack(stack, &mut split, self.keep_empty);
-        self.out.extend(split);
+        split_stack(stack, &mut self.out, self.keep_empty);
     }
 
     fn apply_all(&mut self, fns: &[LootFunction], mut stack: ItemStack) -> ItemStack {
@@ -3042,11 +3055,11 @@ pub fn effective_component(stack: &ItemStack, name: &str) -> Option<DataComponen
 
 fn smelt_result(item: Item) -> Option<(Item, i32)> {
     let name = item.name();
-    let rows: &[(&str, &str)] = crate::tables_data::assets().smelting;
+    let rows = crate::tables_data::smelting();
     let i = rows
-        .binary_search_by(|(k, _)| k.cmp(&name))
+        .binary_search_by(|(k, _)| k.as_ref().cmp(name))
         .ok()?;
-    Some((Item::from_name(rows[i].1)?, 1))
+    Some((Item::from_name(&rows[i].1)?, 1))
 }
 
 // ---------------------------------------------------------------------------

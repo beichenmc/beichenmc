@@ -13,8 +13,6 @@
 //! they can act on the level the same way vanilla behaviors do
 //! (`Behavior.tryStart(ServerLevel, E, long)`).
 
-use std::collections::BTreeMap;
-
 use indexmap::IndexMap;
 use mc_data::math::{BlockPos, Vec3};
 
@@ -597,16 +595,43 @@ impl Sensor for DummySensor {
     }
 }
 
+/// One flattened behavior slot in priority + activity-insertion + registration order.
+struct FlatBehavior {
+    priority: i32,
+    activity_bit: u32,
+    activity_rank: u32,
+    seq: u32,
+    control: Box<dyn BehaviorControl>,
+}
+
 /// `Brain` — `Brain`.
 pub struct Brain {
     pub memories: IndexMap<MemoryModuleType, MemorySlot>,
+    /// Bit `ty as u8` is set when `ty` is registered in `memories`.
+    registered_mask: u128,
+    /// Bit `ty as u8` is set when `memories[ty].value.is_some()`.
+    present_mask: u128,
+    /// Bit `idx` is set when `memories.get_index(idx)` has a finite TTL (`< 64` fast path).
+    expiring_slot_mask: u64,
+    /// Fallback flag if a brain ever registers >= 64 memories and an index >= 64 has a TTL.
+    expiring_overflow: bool,
     pub sensors: Vec<(Box<dyn Sensor>, i64)>,
-    /// TreeMap<priority, HashMap<Activity, LinkedHashSet<behavior>>>
-    pub behaviors: BTreeMap<i32, IndexMap<Activity, Vec<Box<dyn BehaviorControl>>>>,
+    /// Flattened behavior table ordered identically to `TreeMap<priority, LinkedHashMap<Activity, Vec<Behavior>>>`.
+    flat_behaviors: Vec<FlatBehavior>,
+    /// Insertion rank per `(priority, activity)` for exact `LinkedHashMap` ordering.
+    behavior_activity_ranks: Vec<(i32, Activity, u32)>,
+    next_behavior_seq: u32,
+    /// Bitmask of currently running behaviors in `flat_behaviors[..128]`.
+    running_mask: u128,
+    /// True if any behavior at index >= 128 is running.
+    running_overflow: bool,
     pub activity_requirements: IndexMap<Activity, Vec<(MemoryModuleType, MemoryStatus)>>,
     pub erase_when_stopped: IndexMap<Activity, Vec<MemoryModuleType>>,
     pub core_activities: Vec<Activity>,
     pub active_activities: Vec<Activity>,
+    /// Bitmask mirror of `active_activities` (`1u32 << (activity as u8)`) for
+    /// zero-allocation O(1) checks during `Brain::tick`.
+    active_mask: u32,
     pub default_activity: Activity,
     /// `Brain.lastScheduleUpdate` (`Brain`) — `-9999` so the first
     /// `update_activity_from_schedule` always evaluates.
@@ -615,14 +640,29 @@ pub struct Brain {
 
 impl Brain {
     pub fn new() -> Self {
+        const {
+            assert!(
+                (MemoryModuleType::SpearFleeingPosition as usize) < 128,
+                "MemoryModuleType count must fit in u128 bitmask"
+            );
+        }
         let mut b = Self {
             memories: IndexMap::new(),
+            registered_mask: 0,
+            present_mask: 0,
+            expiring_slot_mask: 0,
+            expiring_overflow: false,
             sensors: Vec::new(),
-            behaviors: BTreeMap::new(),
+            flat_behaviors: Vec::new(),
+            behavior_activity_ranks: Vec::new(),
+            next_behavior_seq: 0,
+            running_mask: 0,
+            running_overflow: false,
             activity_requirements: IndexMap::new(),
             erase_when_stopped: IndexMap::new(),
             core_activities: vec![Activity::Core],
             active_activities: Vec::new(),
+            active_mask: 0,
             default_activity: Activity::Idle,
             last_schedule_update: -9999,
         };
@@ -630,8 +670,52 @@ impl Brain {
         b
     }
 
+    #[inline]
+    fn mem_bit(ty: MemoryModuleType) -> u128 {
+        1u128 << (ty as u8)
+    }
+
+    #[inline]
+    fn set_expiring_slot(&mut self, slot_idx: usize, expiring: bool) {
+        if slot_idx < 64 {
+            let bit = 1u64 << slot_idx;
+            if expiring {
+                self.expiring_slot_mask |= bit;
+            } else {
+                self.expiring_slot_mask &= !bit;
+            }
+        } else if expiring {
+            self.expiring_overflow = true;
+        }
+    }
+
     pub fn register_memory(&mut self, ty: MemoryModuleType) {
+        let bit = Self::mem_bit(ty);
+        if (self.registered_mask & bit) != 0 {
+            return;
+        }
         self.memories.entry(ty).or_insert_with(MemorySlot::empty);
+        self.registered_mask |= bit;
+    }
+
+    /// Snapshot all memory slots for brain rebuild (`Villager.refreshBrain`).
+    pub fn pack_memories(&self) -> Vec<(MemoryModuleType, MemorySlot)> {
+        self.memories.iter().map(|(k, v)| (*k, v.clone())).collect()
+    }
+
+    /// Restore one packed memory slot while keeping bitmasks synchronized.
+    pub fn restore_memory(&mut self, ty: MemoryModuleType, slot: MemorySlot) {
+        let bit = Self::mem_bit(ty);
+        let has_val = slot.has_value();
+        let can_exp = has_val && slot.can_expire();
+        let (slot_idx, _) = self.memories.insert_full(ty, slot);
+        self.registered_mask |= bit;
+        if has_val {
+            self.present_mask |= bit;
+        } else {
+            self.present_mask &= !bit;
+        }
+        self.set_expiring_slot(slot_idx, can_exp);
     }
 
     /// `Brain.addSensor` (`Brain`): registers the sensor and every
@@ -643,22 +727,30 @@ impl Brain {
         self.sensors.push((sensor, 0));
     }
 
+    #[inline]
     pub fn check_memory(&self, ty: MemoryModuleType, status: MemoryStatus) -> bool {
-        let Some(slot) = self.memories.get(&ty) else {
+        let bit = Self::mem_bit(ty);
+        if (self.registered_mask & bit) == 0 {
             return false;
-        };
+        }
         match status {
             MemoryStatus::Registered => true,
-            MemoryStatus::ValuePresent => slot.has_value(),
-            MemoryStatus::ValueAbsent => !slot.has_value(),
+            MemoryStatus::ValuePresent => (self.present_mask & bit) != 0,
+            MemoryStatus::ValueAbsent => (self.present_mask & bit) == 0,
         }
     }
 
+    #[inline]
     pub fn has_memory(&self, ty: MemoryModuleType) -> bool {
-        self.check_memory(ty, MemoryStatus::ValuePresent)
+        let bit = Self::mem_bit(ty);
+        (self.registered_mask & bit) != 0 && (self.present_mask & bit) != 0
     }
 
+    #[inline]
     pub fn get(&self, ty: MemoryModuleType) -> Option<&MemoryValue> {
+        if (self.present_mask & Self::mem_bit(ty)) == 0 {
+            return None;
+        }
         self.memories.get(&ty).and_then(|s| s.value.as_ref())
     }
 
@@ -670,8 +762,18 @@ impl Brain {
     }
 
     pub fn set(&mut self, ty: MemoryModuleType, v: MemoryValue) {
-        self.register_memory(ty);
-        self.memories.get_mut(&ty).unwrap().set(v);
+        let bit = Self::mem_bit(ty);
+        let slot_idx = if let Some((idx, _, slot)) = self.memories.get_full_mut(&ty) {
+            slot.set(v);
+            idx
+        } else {
+            let mut slot = MemorySlot::empty();
+            slot.set(v);
+            self.memories.insert_full(ty, slot).0
+        };
+        self.registered_mask |= bit;
+        self.present_mask |= bit;
+        self.set_expiring_slot(slot_idx, false);
     }
 
     /// `MemoryAccessor.setOrErase` — `set` when `Some`, `erase` when `None`.
@@ -683,13 +785,30 @@ impl Brain {
     }
 
     pub fn set_with_expiry(&mut self, ty: MemoryModuleType, v: MemoryValue, ttl: i64) {
-        self.register_memory(ty);
-        self.memories.get_mut(&ty).unwrap().set_with_expiry(v, ttl);
+        let bit = Self::mem_bit(ty);
+        let can_exp = ttl != MemorySlot::NEVER;
+        let slot_idx = if let Some((idx, _, slot)) = self.memories.get_full_mut(&ty) {
+            slot.set_with_expiry(v, ttl);
+            idx
+        } else {
+            let mut slot = MemorySlot::empty();
+            slot.set_with_expiry(v, ttl);
+            self.memories.insert_full(ty, slot).0
+        };
+        self.registered_mask |= bit;
+        self.present_mask |= bit;
+        self.set_expiring_slot(slot_idx, can_exp);
     }
 
     pub fn erase(&mut self, ty: MemoryModuleType) {
-        if let Some(s) = self.memories.get_mut(&ty) {
+        let bit = Self::mem_bit(ty);
+        if (self.present_mask & bit) == 0 {
+            return;
+        }
+        if let Some((idx, _, s)) = self.memories.get_full_mut(&ty) {
             s.clear();
+            self.present_mask &= !bit;
+            self.set_expiring_slot(idx, false);
         }
     }
 
@@ -774,14 +893,20 @@ impl Brain {
             }
         }
         self.active_activities.clear();
-        self.active_activities.extend_from_slice(&self.core_activities);
-        if !self.active_activities.contains(&activity) {
+        self.active_mask = 0;
+        for &c in &self.core_activities {
+            self.active_activities.push(c);
+            self.active_mask |= 1u32 << (c as u8);
+        }
+        if (self.active_mask & (1u32 << (activity as u8))) == 0 {
             self.active_activities.push(activity);
+            self.active_mask |= 1u32 << (activity as u8);
         }
     }
 
+    #[inline]
     pub fn is_active(&self, a: Activity) -> bool {
-        self.active_activities.contains(&a)
+        (self.active_mask & (1u32 << (a as u8))) != 0
     }
 
     pub fn add_activity(
@@ -795,16 +920,56 @@ impl Brain {
         if !erase.is_empty() {
             self.erase_when_stopped.insert(activity, erase);
         }
+        let activity_bit = 1u32 << (activity as u8);
+        let had_any = !pairs.is_empty();
         for (prio, b) in pairs {
             for m in b.required_memories() {
                 self.register_memory(m);
             }
-            self.behaviors
-                .entry(prio)
-                .or_default()
-                .entry(activity)
-                .or_default()
-                .push(b);
+            let activity_rank = match self
+                .behavior_activity_ranks
+                .iter()
+                .find(|&&(p, a, _)| p == prio && a == activity)
+            {
+                Some(&(_, _, r)) => r,
+                None => {
+                    let r = self
+                        .behavior_activity_ranks
+                        .iter()
+                        .filter(|&&(p, _, _)| p == prio)
+                        .count() as u32;
+                    self.behavior_activity_ranks.push((prio, activity, r));
+                    r
+                }
+            };
+            let seq = self.next_behavior_seq;
+            self.next_behavior_seq += 1;
+            self.flat_behaviors.push(FlatBehavior {
+                priority: prio,
+                activity_bit,
+                activity_rank,
+                seq,
+                control: b,
+            });
+        }
+        if had_any {
+            self.flat_behaviors
+                .sort_by_key(|fb| (fb.priority, fb.activity_rank, fb.seq));
+            self.rebuild_running_mask();
+        }
+    }
+
+    fn rebuild_running_mask(&mut self) {
+        self.running_mask = 0;
+        self.running_overflow = false;
+        for (idx, fb) in self.flat_behaviors.iter().enumerate() {
+            if fb.control.status() == BehaviorStatus::Running {
+                if idx < 128 {
+                    self.running_mask |= 1u128 << idx;
+                } else {
+                    self.running_overflow = true;
+                }
+            }
         }
     }
 
@@ -829,55 +994,119 @@ impl Brain {
     /// `Brain.tick` — `Brain`.
     pub fn tick(&mut self, mob: &mut PathMob, env: &mut BrainEnv<'_>) {
         let time = env.world.game_time();
-        for slot in self.memories.values_mut() {
-            slot.tick();
+        self.tick_expiring_memories();
+        // sensors — take Vec once instead of O(S^2) remove(i)/insert(i) shifts.
+        let mut sensors = std::mem::take(&mut self.sensors);
+        let world = env.world;
+        for (sensor, t) in &mut sensors {
+            sensor.tick(self, mob, world, t, env.rng);
         }
-        // sensors
-        let mut i = 0;
-        while i < self.sensors.len() {
-            let (mut sensor, mut t) = {
-                let (s, t) = self.sensors.remove(i);
-                (s, t)
-            };
-            let world = env.world;
-            sensor.tick(self, mob, world, &mut t, env.rng);
-            self.sensors.insert(i, (sensor, t));
-            i += 1;
-        }
+        self.sensors = sensors;
         self.start_each_non_running(mob, env, time);
         self.tick_each_running(mob, env, time);
     }
 
-    fn start_each_non_running(&mut self, mob: &mut PathMob, env: &mut BrainEnv<'_>, time: i64) {
-        let mut behaviors = std::mem::take(&mut self.behaviors);
-        let active = self.active_activities.clone();
-        for map in behaviors.values_mut() {
-            for (activity, list) in map.iter_mut() {
-                if !active.contains(activity) {
-                    continue;
+    #[inline]
+    fn tick_expiring_memories(&mut self) {
+        let mut mask = self.expiring_slot_mask;
+        if mask != 0 {
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some((&ty, slot)) = self.memories.get_index_mut(idx) {
+                    slot.tick();
+                    if !slot.has_value() {
+                        self.present_mask &= !Self::mem_bit(ty);
+                        self.expiring_slot_mask &= !(1u64 << idx);
+                    }
+                } else {
+                    self.expiring_slot_mask &= !(1u64 << idx);
                 }
-                for b in list.iter_mut() {
-                    if b.status() == BehaviorStatus::Stopped {
-                        b.try_start(self, mob, env, time);
+            }
+        }
+        if self.expiring_overflow {
+            let mut any_over = false;
+            for idx in 64..self.memories.len() {
+                if let Some((&ty, slot)) = self.memories.get_index_mut(idx) {
+                    if slot.has_value() && slot.can_expire() {
+                        slot.tick();
+                        if !slot.has_value() {
+                            self.present_mask &= !Self::mem_bit(ty);
+                        } else {
+                            any_over = true;
+                        }
+                    }
+                }
+            }
+            self.expiring_overflow = any_over;
+        }
+    }
+
+    fn start_each_non_running(&mut self, mob: &mut PathMob, env: &mut BrainEnv<'_>, time: i64) {
+        let mut behaviors = std::mem::take(&mut self.flat_behaviors);
+        let active_mask = self.active_mask;
+        let mut running_mask = self.running_mask;
+        let mut running_overflow = self.running_overflow;
+        for (idx, fb) in behaviors.iter_mut().enumerate() {
+            if (active_mask & fb.activity_bit) == 0 {
+                continue;
+            }
+            let is_running = if idx < 128 {
+                (running_mask & (1u128 << idx)) != 0
+            } else {
+                fb.control.status() == BehaviorStatus::Running
+            };
+            if !is_running && fb.control.status() == BehaviorStatus::Stopped {
+                fb.control.try_start(self, mob, env, time);
+                if fb.control.status() == BehaviorStatus::Running {
+                    if idx < 128 {
+                        running_mask |= 1u128 << idx;
+                    } else {
+                        running_overflow = true;
                     }
                 }
             }
         }
-        self.behaviors = behaviors;
+        self.flat_behaviors = behaviors;
+        self.running_mask = running_mask;
+        self.running_overflow = running_overflow;
     }
 
     fn tick_each_running(&mut self, mob: &mut PathMob, env: &mut BrainEnv<'_>, timestamp: i64) {
-        let mut behaviors = std::mem::take(&mut self.behaviors);
-        for map in behaviors.values_mut() {
-            for list in map.values_mut() {
-                for b in list.iter_mut() {
-                    if b.status() == BehaviorStatus::Running {
-                        b.tick_or_stop(self, mob, env, timestamp);
+        let mut mask = self.running_mask;
+        if mask == 0 && !self.running_overflow {
+            return;
+        }
+        let mut behaviors = std::mem::take(&mut self.flat_behaviors);
+        let mut next_mask = self.running_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(fb) = behaviors.get_mut(idx) {
+                if fb.control.status() == BehaviorStatus::Running {
+                    fb.control.tick_or_stop(self, mob, env, timestamp);
+                }
+                if fb.control.status() != BehaviorStatus::Running {
+                    next_mask &= !(1u128 << idx);
+                }
+            } else {
+                next_mask &= !(1u128 << idx);
+            }
+        }
+        let mut next_overflow = false;
+        if self.running_overflow {
+            for fb in behaviors.iter_mut().skip(128) {
+                if fb.control.status() == BehaviorStatus::Running {
+                    fb.control.tick_or_stop(self, mob, env, timestamp);
+                    if fb.control.status() == BehaviorStatus::Running {
+                        next_overflow = true;
                     }
                 }
             }
         }
-        self.behaviors = behaviors;
+        self.flat_behaviors = behaviors;
+        self.running_mask = next_mask;
+        self.running_overflow = next_overflow;
     }
 }
 

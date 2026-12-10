@@ -182,6 +182,18 @@ pub fn name_host_call(name: &'static str) {
     HOST_NAME.with(|n| n.set(name));
 }
 
+/// Whether the current thread has a named host call active (zero syscalls).
+#[inline]
+pub(crate) fn has_host_name() -> bool {
+    HOST_NAME.with(|n| !n.get().is_empty())
+}
+
+/// Clear any stale named host call before starting a fresh guest call window.
+#[inline]
+pub(crate) fn clear_host_name() {
+    HOST_NAME.with(|n| n.set(""));
+}
+
 /// Fold a finished host window into the tick's longest one. The store's call hook calls it when control returns to the guest, and
 /// the window's name is whatever `name_host_call` set during it.
 #[inline]

@@ -162,12 +162,20 @@ pub use model::{
     TagCheck, TagEntryData, TypeSpecificPredicate,
 };
 
-/// Loot table registry: either the process-wide vanilla set (`base: None`) or
-/// a zero-copy datapack overlay (`base: Some(&'static VANILLA)`) whose
+/// Loot table registry: either the process-wide vanilla set (`is_vanilla_root`) or
+/// a lazy zero-copy datapack overlay (`use_vanilla: true`) whose
 /// `overrides` map holds only pack-added/overridden tables (`Some(table)`) and
 /// `pack.mcmeta` `filter.block` tombstones (`None`).
 pub struct LootTables {
-    base: Option<&'static LootTables>,
+    /// True for the singleton `VANILLA` table itself.
+    is_vanilla_root: bool,
+    /// True when lookups fall through to `LootTables::vanilla()` (resolved lazily
+    /// on first access so constructing a default/overlay registry never forces
+    /// eager parsing of all ~1,400 vanilla loot JSON files).
+    use_vanilla: bool,
+    /// True when `overrides` contains any `minecraft:blocks/*` key (gates the O(1)
+    /// `VANILLA_BLOCK_LUT` fast-path in [`Self::for_block`]).
+    has_block_overrides: bool,
     overrides: FxHashMap<String, Option<LootTable>>,
 }
 
@@ -176,19 +184,13 @@ pub(crate) mod tables_data {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    pub(crate) struct LootAssets {
-        pub tables: &'static [(&'static str, &'static str)],
-        pub smelting: &'static [(&'static str, &'static str)],
-        pub predicates: &'static [(&'static str, &'static str)],
+    pub(crate) struct ContextProvidersAssets {
         pub context_int_providers: &'static [(&'static str, &'static str)],
         pub context_float_providers: &'static [(&'static str, &'static str)],
-        pub villager_trades: &'static [(&'static str, &'static str)],
-        pub trade_sets: &'static [(&'static str, &'static str)],
-        pub trade_tags: &'static [(&'static str, &'static str)],
-        pub enchantment_providers: &'static [(&'static str, &'static str)],
     }
 
-    static ASSETS: OnceLock<LootAssets> = OnceLock::new();
+    static SMELTING: OnceLock<Box<[(Box<str>, Box<str>)]>> = OnceLock::new();
+    static CONTEXT_PROVIDERS: OnceLock<ContextProvidersAssets> = OnceLock::new();
 
     fn walk_json(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), mc_data::DataError> {
         let entries = fs::read_dir(dir)
@@ -250,11 +252,15 @@ pub(crate) mod tables_data {
         )
     }
 
+    /// Validates that the runtime loot asset directories exist without eagerly
+    /// reading or leaking raw JSON strings into process-global memory.
     pub(crate) fn init() -> Result<(), mc_data::DataError> {
-        if ASSETS.get().is_some() {
-            return Ok(());
-        }
+        let _ = loot_path("blocks")?;
+        let _ = loot_path("smelting.json")?;
+        Ok(())
+    }
 
+    pub(crate) fn load_tables() -> Result<Vec<(String, String)>, mc_data::DataError> {
         let mut table_rows = Vec::new();
         for (sub, prefix) in [
             ("blocks", "minecraft:blocks"),
@@ -276,86 +282,136 @@ pub(crate) mod tables_data {
         ] {
             collect_dir(&loot_path(sub)?, prefix, '/', &mut table_rows)?;
         }
+        table_rows.sort();
+        Ok(table_rows)
+    }
 
-        let smelt_path = loot_path("smelting.json")?;
-        let smelt_text = fs::read_to_string(&smelt_path)
-            .map_err(|e| mc_data::DataError(format!("read `{}`: {e}", smelt_path.display())))?;
-        let smelt_val: serde_json::Value = serde_json::from_str(&smelt_text)
-            .map_err(|e| mc_data::DataError(format!("parse `{}`: {e}", smelt_path.display())))?;
-        let smelt_obj = smelt_val.as_object().ok_or_else(|| {
-            mc_data::DataError(format!("`{}` must be a JSON object", smelt_path.display()))
-        })?;
-        let mut smelting_rows = Vec::with_capacity(smelt_obj.len());
-        for (k, v) in smelt_obj {
-            let res = v.as_str().ok_or_else(|| {
-                mc_data::DataError(format!("smelting result for `{k}` must be a string"))
-            })?;
-            smelting_rows.push((k.clone(), res.to_string()));
-        }
-
+    pub(crate) fn load_predicates() -> Result<Vec<(String, String)>, mc_data::DataError> {
         let mut predicates = Vec::new();
         collect_dir(&loot_path("predicate")?, "minecraft", ':', &mut predicates)?;
+        predicates.sort();
+        Ok(predicates)
+    }
 
-        let mut context_int = Vec::new();
-        collect_dir(&loot_path("context_int_provider")?, "minecraft", ':', &mut context_int)?;
+    pub(crate) fn load_enchantment_providers() -> Result<Vec<(String, String)>, mc_data::DataError> {
+        let mut providers = Vec::new();
+        collect_dir(&loot_path("enchantment_provider")?, "minecraft", ':', &mut providers)?;
+        providers.sort();
+        Ok(providers)
+    }
 
-        let mut context_float = Vec::new();
-        collect_dir(&loot_path("context_float_provider")?, "minecraft", ':', &mut context_float)?;
-
+    pub(crate) fn load_trade_assets(
+    ) -> Result<(Vec<(String, String)>, Vec<(String, String)>, Vec<(String, String)>), mc_data::DataError>
+    {
         let mut trades = Vec::new();
         collect_dir(&loot_path("trades")?, "minecraft", '/', &mut trades)?;
+        trades.sort();
 
         let mut trade_sets = Vec::new();
         collect_dir(&loot_path("trade_sets")?, "minecraft", '/', &mut trade_sets)?;
+        trade_sets.sort();
 
         let mut trade_tags = Vec::new();
         collect_dir(&loot_path("trade_tags")?, "minecraft", '/', &mut trade_tags)?;
+        trade_tags.sort();
 
-        let mut providers = Vec::new();
-        collect_dir(&loot_path("enchantment_provider")?, "minecraft", ':', &mut providers)?;
-
-        let loaded = LootAssets {
-            tables: leak_rows(table_rows),
-            smelting: leak_rows(smelting_rows),
-            predicates: leak_rows(predicates),
-            context_int_providers: leak_rows(context_int),
-            context_float_providers: leak_rows(context_float),
-            villager_trades: leak_rows(trades),
-            trade_sets: leak_rows(trade_sets),
-            trade_tags: leak_rows(trade_tags),
-            enchantment_providers: leak_rows(providers),
-        };
-        let _ = ASSETS.set(loaded);
-        Ok(())
+        Ok((trades, trade_sets, trade_tags))
     }
 
-    pub(crate) fn assets() -> &'static LootAssets {
-        if let Some(a) = ASSETS.get() {
-            return a;
-        }
-        if let Err(e) = init() {
-            panic!("failed to load loot runtime data: {e}");
-        }
-        ASSETS.get().expect("loot assets initialized")
+    pub(crate) fn smelting() -> &'static [(Box<str>, Box<str>)] {
+        SMELTING.get_or_init(|| {
+            let smelt_path = loot_path("smelting.json")
+                .unwrap_or_else(|e| panic!("failed to locate smelting.json: {e}"));
+            let smelt_text = fs::read_to_string(&smelt_path)
+                .unwrap_or_else(|e| panic!("read `{}`: {e}", smelt_path.display()));
+            let smelt_val: serde_json::Value = serde_json::from_str(&smelt_text)
+                .unwrap_or_else(|e| panic!("parse `{}`: {e}", smelt_path.display()));
+            let smelt_obj = smelt_val
+                .as_object()
+                .unwrap_or_else(|| panic!("`{}` must be a JSON object", smelt_path.display()));
+            let mut rows: Vec<(Box<str>, Box<str>)> = Vec::with_capacity(smelt_obj.len());
+            for (k, v) in smelt_obj {
+                let res = v
+                    .as_str()
+                    .unwrap_or_else(|| panic!("smelting result for `{k}` must be a string"));
+                rows.push((k.clone().into_boxed_str(), res.into()));
+            }
+            rows.sort();
+            rows.into_boxed_slice()
+        })
+    }
+
+    pub(crate) fn context_providers() -> &'static ContextProvidersAssets {
+        CONTEXT_PROVIDERS.get_or_init(|| {
+            let mut context_int = Vec::new();
+            collect_dir(
+                &loot_path("context_int_provider").expect("context_int_provider path"),
+                "minecraft",
+                ':',
+                &mut context_int,
+            )
+            .expect("load context_int_provider");
+
+            let mut context_float = Vec::new();
+            collect_dir(
+                &loot_path("context_float_provider").expect("context_float_provider path"),
+                "minecraft",
+                ':',
+                &mut context_float,
+            )
+            .expect("load context_float_provider");
+
+            ContextProvidersAssets {
+                context_int_providers: leak_rows(context_int),
+                context_float_providers: leak_rows(context_float),
+            }
+        })
     }
 }
 
-/// Eagerly loads loot tables and registries from the active runtime data directory.
+/// Validates loot runtime data availability and initializes tool harvest flags.
 pub fn init() -> Result<(), mc_data::DataError> {
     tables_data::init()?;
     tool::init()
 }
 
 static VANILLA: LazyLock<Result<LootTables, ParseError>> = LazyLock::new(|| {
-    let tables = tables_data::assets().tables;
+    let tables = tables_data::load_tables()
+        .map_err(|e| ParseError(format!("failed to load loot runtime data: {e}")))?;
     let mut overrides = FxHashMap::with_capacity_and_hasher(tables.len(), Default::default());
     for (name, json) in tables {
-        let v: serde_json::Value = serde_json::from_str(json)
+        let v: serde_json::Value = serde_json::from_str(&json)
             .map_err(|e| ParseError(format!("{name}: {e}")))?;
-        overrides.insert((*name).to_string(), Some(parse_table(&v)?));
+        overrides.insert(name, Some(parse_table(&v)?));
     }
-    Ok(LootTables { base: None, overrides })
+    Ok(LootTables {
+        is_vanilla_root: true,
+        use_vanilla: false,
+        has_block_overrides: false,
+        overrides,
+    })
 });
+
+/// O(1) lookup table from `Block.0` to vanilla `minecraft:blocks/*` [`LootTable`].
+static VANILLA_BLOCK_LUT: LazyLock<Box<[Option<&'static LootTable>]>> = LazyLock::new(|| {
+    let count = mc_data::block::Block::count();
+    let mut lut = vec![None; count];
+    if let Ok(vanilla) = LootTables::vanilla() {
+        for id in 0..count {
+            let state = mc_data::block::Block(id as u16).default_state();
+            let key = format!("minecraft:blocks/{}", block_path(state));
+            lut[id] = vanilla.overrides.get(&key).and_then(|s| s.as_ref());
+        }
+    }
+    lut.into_boxed_slice()
+});
+
+#[inline]
+fn map_has_block_override(overrides: &FxHashMap<String, Option<LootTable>>) -> bool {
+    overrides
+        .keys()
+        .any(|k| k.starts_with("minecraft:blocks/") || k.starts_with("blocks/"))
+}
 
 impl Default for LootTables {
     fn default() -> Self {
@@ -369,11 +425,23 @@ impl LootTables {
         VANILLA.as_ref().map_err(|e| e)
     }
 
-    /// Zero-copy overlay over the vanilla loot tables with no pack overrides.
+    /// Lazy zero-copy overlay over the vanilla loot tables with no pack overrides.
+    /// Does not trigger parsing of `VANILLA` until the first lookup.
     pub fn vanilla_overlay() -> Self {
         Self {
-            base: Self::vanilla().ok(),
+            is_vanilla_root: false,
+            use_vanilla: true,
+            has_block_overrides: false,
             overrides: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn vanilla_base(&self) -> Option<&'static LootTables> {
+        if self.use_vanilla {
+            Self::vanilla().ok()
+        } else {
+            None
         }
     }
 
@@ -381,8 +449,11 @@ impl LootTables {
     /// vanilla table) on top of the embedded vanilla tables without cloning
     /// vanilla entries.
     pub fn with_overlay(overrides: FxHashMap<String, Option<LootTable>>) -> Self {
+        let has_block_overrides = map_has_block_override(&overrides);
         Self {
-            base: Self::vanilla().ok(),
+            is_vanilla_root: false,
+            use_vanilla: true,
+            has_block_overrides,
             overrides,
         }
     }
@@ -395,10 +466,10 @@ impl LootTables {
     ///
     /// Malformed pack tables are logged and skipped rather than aborting load.
     pub fn load_from_stack(stack: &PackStack) -> Self {
-        let base = Self::vanilla().ok();
         if stack.is_empty() {
-            return Self { base, overrides: FxHashMap::default() };
+            return Self::vanilla_overlay();
         }
+        let base = Self::vanilla().ok();
         // Collect pack context number providers so custom loot tables can
         // reference pack-defined `context_int_provider` / `context_float_provider`.
         let mut extra_providers: FxHashMap<String, serde_json::Value> = FxHashMap::default();
@@ -461,7 +532,13 @@ impl LootTables {
             }
         }
 
-        Self { base, overrides }
+        let has_block_overrides = map_has_block_override(&overrides);
+        Self {
+            is_vanilla_root: false,
+            use_vanilla: base.is_some(),
+            has_block_overrides,
+            overrides,
+        }
     }
 
     /// Number of pack overrides (adds, replacements, and filter tombstones).
@@ -483,7 +560,7 @@ impl LootTables {
                 }
             }
         }
-        if let Some(base) = self.base {
+        if let Some(base) = self.vanilla_base() {
             if let Some(t) = base.get(name) {
                 return Some(t);
             }
@@ -495,7 +572,14 @@ impl LootTables {
     }
 
     /// The table bound to this block state (`minecraft:blocks/<block path>`).
+    /// O(1) LUT indexed by `Block.0` when no datapack overrides block tables.
     pub fn for_block(&self, state: BlockState) -> Option<&LootTable> {
+        if !self.has_block_overrides && (self.is_vanilla_root || self.use_vanilla) {
+            return VANILLA_BLOCK_LUT
+                .get(state.block().0 as usize)
+                .copied()
+                .flatten();
+        }
         self.get(&format!("minecraft:blocks/{}", block_path(state)))
     }
 
@@ -525,7 +609,7 @@ impl LootTables {
     /// Number of active tables in the merged view.
     pub fn len(&self) -> usize {
         let own = self.overrides.values().filter(|v| v.is_some()).count();
-        let Some(base) = self.base else {
+        let Some(base) = self.vanilla_base() else {
             return own;
         };
         let inherited = base
@@ -547,7 +631,7 @@ impl LootTables {
             .overrides
             .iter()
             .filter_map(|(k, v)| v.as_ref().map(|t| (k.as_str(), t)));
-        let base_iter = self.base.into_iter().flat_map(move |b| {
+        let base_iter = self.vanilla_base().into_iter().flat_map(move |b| {
             b.overrides.iter().filter_map(move |(k, v)| {
                 if self.overrides.contains_key(k.as_str()) {
                     None
@@ -1152,4 +1236,22 @@ pub fn entity_table_random_sequence(entity_type: &str) -> Option<String> {
 pub fn named_table_random_sequence(name: &str) -> Option<String> {
     let tables = LootTables::vanilla().ok()?;
     tables.get(name)?.random_sequence.clone()
+}
+
+#[cfg(test)]
+mod block_lut_tests {
+    use super::*;
+
+    #[test]
+    fn block_lut_matches_string_lookup_for_every_block() {
+        let vanilla = LootTables::vanilla().expect("vanilla loot");
+        let overlay = LootTables::vanilla_overlay();
+        for id in 0..mc_data::block::Block::count() {
+            let state = mc_data::block::Block(id as u16).default_state();
+            let key = format!("minecraft:blocks/{}", block_path(state));
+            let expected = vanilla.get(&key).map(|t| t as *const LootTable);
+            assert_eq!(vanilla.for_block(state).map(|t| t as *const LootTable), expected);
+            assert_eq!(overlay.for_block(state).map(|t| t as *const LootTable), expected);
+        }
+    }
 }

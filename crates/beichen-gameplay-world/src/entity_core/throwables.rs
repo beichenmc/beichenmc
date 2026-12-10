@@ -111,12 +111,11 @@ pub(super) fn tick_llama_spit(server: &mut beichen_state::ServerState, eid: i32,
 /// `ProjectileUtil.getEntityHitResult` over the spit's move vector:
 /// every living entity whose box the swept spit box crosses, nearest
 /// first (players and mobs; the owner is skipped until it has left, `Projectile.canHitEntity`).
-pub(super) fn spit_entity_hit(server: &beichen_state::ServerState, eid: i32) -> Option<i32> {
+pub(super) fn spit_entity_hit(server: &mut beichen_state::ServerState, eid: i32) -> Option<i32> {
     let (pos, vel, owner, left_owner, tick_count, level) = {
         let e = server.entity_of(eid)?;
         (e.pos, e.vel, e.owner, e.left_owner, e.tick_count(), e.level)
     };
-    let blocked = OwnerBlock::new(server, owner, left_owner);
     let prev = Vec3::new(pos.x - vel.x, pos.y - vel.y, pos.z - vel.z);
     let margin = mc_physics::spawn_margin(tick_count) as f64;
     let sweep = mc_data::math::Aabb::new(
@@ -127,38 +126,55 @@ pub(super) fn spit_entity_hit(server: &beichen_state::ServerState, eid: i32) -> 
         prev.y.max(pos.y) + 0.125 + margin,
         prev.z.max(pos.z) + 0.125 + margin,
     );
+    let nearby = server.level_mut(level).entities.nearby_entity_eids_in_order(sweep);
+    let blocked = OwnerBlock::new(server, owner, left_owner);
     let mut best: Option<(i32, f64)> = None;
-    for e in server.level(level).entities.iter() {
-        if e.removed || e.eid == eid || blocked.blocks(server, e.eid) {
-            continue;
-        }
-        if !e.kind.is_mob() {
-            continue;
-        }
-        if !crate::vehicle::entity_aabb_of(e.kind, e.pos).intersects(&sweep) {
-            continue;
-        }
-        let dd = (e.pos.x - pos.x).powi(2) + (e.pos.y - pos.y).powi(2) + (e.pos.z - pos.z).powi(2);
-        if best.map(|(_, b)| dd < b).unwrap_or(true) {
-            best = Some((e.eid, dd));
-        }
-    }
-    for p in server.players().players.values() {
-        if p.level != level
-            || p.dead
-            || blocked.blocks(server, p.eid)
-            || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
-        {
-            continue;
-        }
-        if !beichen_combat::health::player_hitbox(p.pos).intersects(&sweep) {
-            continue;
-        }
-        let dd = (p.pos.x - pos.x).powi(2) + (p.pos.y - pos.y).powi(2) + (p.pos.z - pos.z).powi(2);
-        if best.map(|(_, b)| dd < b).unwrap_or(true) {
-            best = Some((p.eid, dd));
+    {
+        let srv = &*server;
+        let entities = &srv.level(level).entities;
+        for id in nearby {
+            let Some(e) = entities.get(id) else { continue };
+            if e.removed || e.eid == eid || blocked.blocks(srv, e.eid) {
+                continue;
+            }
+            if !e.kind.is_mob() {
+                continue;
+            }
+            if !crate::vehicle::entity_aabb_of(e.kind, e.pos).intersects(&sweep) {
+                continue;
+            }
+            let dd = (e.pos.x - pos.x).powi(2) + (e.pos.y - pos.y).powi(2) + (e.pos.z - pos.z).powi(2);
+            if best.map(|(_, b)| dd < b).unwrap_or(true) {
+                best = Some((e.eid, dd));
+            }
         }
     }
+    crate::host::find_nearby_player_position(
+        server,
+        level,
+        (sweep.min_x - 0.3, sweep.min_z - 0.3),
+        (sweep.max_x + 0.3, sweep.max_z + 0.3),
+        |pid, _, _, srv| {
+            let p = srv.players().players.get(&pid)?;
+            if p.level != level
+                || p.dead
+                || p.pos.y + 1.8 < sweep.min_y
+                || p.pos.y > sweep.max_y
+                || blocked.blocks(srv, p.eid)
+                || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
+            {
+                return None::<()>;
+            }
+            if !beichen_combat::health::player_hitbox(p.pos).intersects(&sweep) {
+                return None::<()>;
+            }
+            let dd = (p.pos.x - pos.x).powi(2) + (p.pos.y - pos.y).powi(2) + (p.pos.z - pos.z).powi(2);
+            if best.map(|(_, b)| dd < b).unwrap_or(true) {
+                best = Some((p.eid, dd));
+            }
+            None::<()>
+        },
+    );
     best.map(|(eid, _)| eid)
 }
 
@@ -259,35 +275,67 @@ pub(super) fn tick_throwable(server: &mut beichen_state::ServerState, eid: i32, 
 /// `ProjectileUtil.getEntityHitResult` (`ProjectileUtil`)
 /// queries the projectile's own level. Players precede store entities here; nearest hit wins.
 /// The exact clip point is `HitResult.getLocation()`, where `ThrownExperienceBottle.onHit` awards XP.
-pub(super) fn throwable_entity_hit(server: &beichen_state::ServerState, eid: i32) -> Option<(i32, Vec3)> {
-    let (pos, vel, owner, left_owner, tick_count) = {
+pub(super) fn throwable_entity_hit(server: &mut beichen_state::ServerState, eid: i32) -> Option<(i32, Vec3)> {
+    let (pos, vel, owner, left_owner, tick_count, wind_charge) = {
         let e = server.entity_of(eid)?;
-        (e.pos, e.vel, e.owner, e.left_owner, e.tick_count())
+        let wind_charge = matches!(
+            &e.data,
+            EntData::Throwable { kind: ThrowableKind::WindCharge | ThrowableKind::BreezeWindCharge, .. }
+        );
+        (e.pos, e.vel, e.owner, e.left_owner, e.tick_count(), wind_charge)
     };
-    let blocked = OwnerBlock::new(server, owner, left_owner);
     let level = server.entity_level(eid);
     let prev = Vec3::new(pos.x - vel.x, pos.y - vel.y, pos.z - vel.z);
-    let margin = mc_physics::spawn_margin(tick_count) as f64;
-    // `AbstractWindCharge.canHitEntity` (`AbstractWindCharge`): a wind charge never
-    // hits an end crystal (and refuses other charges, which `can_be_hit_by_projectile` already does).
-    let wind_charge = matches!(
-        server.entity_of(eid).map(|e| &e.data),
-        Some(EntData::Throwable { kind: ThrowableKind::WindCharge | ThrowableKind::BreezeWindCharge, .. })
+    let margin = f64::from(mc_physics::spawn_margin(tick_count));
+    let sweep = Aabb::new(
+        prev.x.min(pos.x),
+        prev.y.min(pos.y),
+        prev.z.min(pos.z),
+        prev.x.max(pos.x),
+        prev.y.max(pos.y),
+        prev.z.max(pos.z),
+    )
+    .inflated_uniform(margin + mc_physics::EPS);
+    let nearby = server.level_mut(level).entities.nearby_entity_eids_in_order(sweep);
+    let blocked = OwnerBlock::new(server, owner, left_owner);
+    let mut nearest = f64::INFINITY;
+    let mut hit: Option<(i32, Vec3)> = None;
+    let mut consider = |id: i32, bounds: Aabb| {
+        if let Some((point, _)) = bounds.inflated_uniform(margin).clip(prev, pos) {
+            let dx = point.x - prev.x;
+            let dy = point.y - prev.y;
+            let dz = point.z - prev.z;
+            let distance = dx * dx + dy * dy + dz * dz;
+            if distance < nearest {
+                nearest = distance;
+                hit = Some((id, point));
+            }
+        }
+    };
+    crate::host::find_nearby_player_position(
+        server,
+        level,
+        (sweep.min_x - 0.3, sweep.min_z - 0.3),
+        (sweep.max_x + 0.3, sweep.max_z + 0.3),
+        |pid, _, _, srv| {
+            let p = srv.players().players.get(&pid)?;
+            if p.level == level
+                && p.gamemode != beichen_player::GAMEMODE_SPECTATOR
+                && !p.dead
+                && p.pos.y + 1.8 >= sweep.min_y
+                && p.pos.y <= sweep.max_y
+                && !blocked.blocks(srv, pid)
+            {
+                consider(pid, player_aabb(p.pos));
+            }
+            None::<()>
+        },
     );
-    let mut candidates = Vec::new();
-    for (pid, p) in server.players().players.iter() {
-        if p.level != level || p.gamemode == beichen_player::GAMEMODE_SPECTATOR || p.dead {
-            continue;
-        }
-        if blocked.blocks(server, *pid) {
-            continue;
-        }
-        // `ProjectileUtil.getEntityHitResult` inflates each box by the margin once (`entity_hit` does it).
-        let bb = player_aabb(p.pos);
-        candidates.push((*pid as u64, bb));
-    }
-    for e in server.level(level).entities.iter() {
-        if e.eid == eid || blocked.blocks(server, e.eid) {
+    let srv = &*server;
+    let entities = &srv.level(level).entities;
+    for id in nearby {
+        let Some(e) = entities.get(id) else { continue };
+        if e.eid == eid || blocked.blocks(srv, e.eid) {
             continue;
         }
         if wind_charge && matches!(e.data, EntData::Crystal(_)) {
@@ -296,9 +344,9 @@ pub(super) fn throwable_entity_hit(server: &beichen_state::ServerState, eid: i32
         if !beichen_state::entity_util::can_be_hit_by_projectile(e) {
             continue;
         }
-        candidates.push((e.eid as u64, beichen_state::entity_util::store_box(e)));
+        consider(e.eid, beichen_state::entity_util::store_box(e));
     }
-    mc_physics::entity_hit(prev, pos, candidates, margin as f32).map(|(id, loc)| (id as i32, loc))
+    hit
 }
 
 /// Per-kind `onHitEntity` for throwables. `location` is the entity clip's
@@ -362,7 +410,9 @@ pub(super) fn throwable_hit_entity(server: &mut beichen_state::ServerState, eid:
                 amount,
                 owner,
             );
-            if let Some(shooter) = owner {
+            if let Some(shooter) = owner
+                && server.listens(beichen_state::hooks::EventKind::ProjectileHit)
+            {
                 let mut g = server.take_game_slot();
                 if let Some(g) = g.as_mut() {
                     g.on_projectile_hit(server.as_host_ops_mut(), shooter, victim);
@@ -414,7 +464,9 @@ pub(super) fn throwable_hit_entity(server: &mut beichen_state::ServerState, eid:
             // `ProjectileHitEvent` fires for egg entity hits too
             // (`ThrownEgg.onHitEntity` → `hitTargetOrDeflectSelf`) — the
             // SWITCHEROO scenario hook must see them like snowballs.
-            if let Some(shooter) = owner {
+            if let Some(shooter) = owner
+                && server.listens(beichen_state::hooks::EventKind::ProjectileHit)
+            {
                 let mut g = server.take_game_slot();
                 if let Some(g) = g.as_mut() {
                     g.on_projectile_hit(server.as_host_ops_mut(), shooter, victim);
@@ -458,7 +510,9 @@ pub(super) fn throwable_hit_entity(server: &mut beichen_state::ServerState, eid:
                 0.0,
                 owner,
             );
-            if let Some(shooter) = owner {
+            if let Some(shooter) = owner
+                && server.listens(beichen_state::hooks::EventKind::ProjectileHit)
+            {
                 let mut g = server.take_game_slot();
                 if let Some(g) = g.as_mut() {
                     g.on_projectile_hit(server.as_host_ops_mut(), shooter, victim);
@@ -559,13 +613,13 @@ pub(super) fn throwable_hit_block(server: &mut beichen_state::ServerState, eid: 
     let (kind, owner, item_name) =
         match server.entity_of(eid).map(|e| (&e.data, e.owner)) {
             Some((EntData::Throwable { kind, stack, .. }, owner)) => {
-                (*kind, owner, stack.item.name().to_string())
+                (*kind, owner, stack.item.name())
             }
             _ => return,
         };
     // `ProjectileHitEvent` block half — mode hook (snowball block drops /
     // cobweb balls / mystery eggs) before the per-kind `onHitBlock` runs.
-    {
+    if server.listens(beichen_state::hooks::EventKind::ProjectileHitBlock) {
         let shooter = owner.and_then(|o| {
             if server.players().players.contains_key(&o) {
                 Some(o)
@@ -575,7 +629,7 @@ pub(super) fn throwable_hit_block(server: &mut beichen_state::ServerState, eid: 
         });
         let mut g = server.take_game_slot();
         if let Some(g) = g.as_mut() {
-            g.on_projectile_hit_block(server.as_host_ops_mut(), shooter, at, &item_name);
+            g.on_projectile_hit_block(server.as_host_ops_mut(), shooter, at, item_name);
         }
         let _ = server.swap_game_slot(g);
     }
@@ -1061,18 +1115,23 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
     // Duel-dome containment (`DuelManager.onDuelTeleport` — pearls land inside
     // the dome or not at all). Denied: skip `teleport_player` (pearl is still
     // consumed, 5.0 damage + sound still apply as today).
-    let mut g = server.take_game_slot();
-    let allow = g
-        .as_mut()
-        .map(|g| g.on_teleport_allowed(server.as_host_ops_mut(), owner, dest))
-        .unwrap_or(true);
-    if !allow {
-        if let Some(g) = g.as_mut() {
-            g.on_teleport_denied(server.as_host_ops_mut(), owner);
+    let allow = if server.listens(beichen_state::hooks::EventKind::TeleportAllowed) {
+        let mut g = server.take_game_slot();
+        let allow = g
+            .as_mut()
+            .map(|g| g.on_teleport_allowed(server.as_host_ops_mut(), owner, dest))
+            .unwrap_or(true);
+        if !allow {
+            if let Some(g) = g.as_mut() {
+                g.on_teleport_denied(server.as_host_ops_mut(), owner);
+            }
         }
         let _ = server.swap_game_slot(g);
+        allow
     } else {
-        let _ = server.swap_game_slot(g);
+        true
+    };
+    if allow {
         // `ThrownEnderpearl.onHit` (`ThrownEnderpearl`): the
         // owner travels to the PEARL's level — a pearl that crossed a portal
         // drags its owner through the same dimension change.
@@ -2103,10 +2162,16 @@ pub fn explode_effect(
         server.put_level_random(level, shuffle_random);
         let decay = matches!(interaction, explosion::BlockInteraction::DestroyWithDecay);
         let indirect = explosion_indirect_source(server, attribute_entity, owner);
-        let mut stacks: Vec<ExplosionStack> = Vec::new();
-        for pos in &blocks {
-            explosion_block_hit(server, level, *pos, decay, radius, damage_type.unwrap_or("minecraft:explosion"), attribute_entity, indirect, &mut stacks);
-        }
+        let stacks = explosion_destroy_blocks(
+            server,
+            level,
+            &blocks,
+            decay,
+            radius,
+            damage_type.unwrap_or("minecraft:explosion"),
+            attribute_entity,
+            indirect,
+        );
         // `ServerExplosion.interactWithBlocks` pops the merged stacks after every block is hit (ServerExplosion).
         for c in stacks {
             spawn_item_at(server, level, block_center(c.pos), c.stack);

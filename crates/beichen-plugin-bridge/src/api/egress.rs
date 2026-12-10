@@ -55,14 +55,16 @@ impl Api<'_> {
 // ---------------------------------------------------------------------------
 
 impl PluginState {
-    /// This plugin's parsed `[egress] allow-hosts` — the manifest list is
-    /// raw strings; each parse warns once per call when an entry is junk
-    /// (the load-time WARN already names it).
-    fn egress_entries(&self, plugin: &str) -> Vec<AllowEntry> {
-        self.egress_allow
-            .iter()
-            .filter_map(|e| parse_allow_entry(e, plugin))
-            .collect()
+    /// This plugin's parsed `[egress] allow-hosts`, cached after first parse so
+    /// repeated `http-post`/`http-deliver` calls do not re-parse CIDR/hostname lists.
+    fn egress_entries(&mut self, plugin: &str) -> &[AllowEntry] {
+        let allow = &self.egress_allow;
+        self.egress_allow_parsed.get_or_insert_with(|| {
+            allow
+                .iter()
+                .filter_map(|e| parse_allow_entry(e, plugin))
+                .collect()
+        })
     }
 
     /// `egress.http-post` — fire-and-forget POST on this plugin's
@@ -74,14 +76,19 @@ impl PluginState {
             tracing::warn!("[{plugin}] http-post body too large ({} B), dropped", body.len());
             return;
         }
-        let allow = self.egress_entries(plugin);
-        if let Err(e) = check_url(url, &allow) {
+        let check_res = check_url(url, self.egress_entries(plugin));
+        if let Err(e) = check_res {
             tracing::warn!("[{plugin}] http-post {url}: {e}");
             return;
         }
+        let allow_for_start = if self.http.is_none() {
+            Some(self.egress_entries(plugin).to_vec())
+        } else {
+            None
+        };
         let accepted = self
             .http
-            .get_or_insert_with(|| HttpEgress::start(plugin, allow))
+            .get_or_insert_with(|| HttpEgress::start(plugin, allow_for_start.unwrap_or_default()))
             .post(crate::http_worker::HttpRequest {
                 method: "POST".to_string(),
                 url: url.to_string(),
@@ -109,13 +116,20 @@ impl PluginState {
         mut requests: Vec<crate::http_worker::HttpRequest>,
         mut retry: crate::http_worker::HttpRetry,
     ) -> Result<u64, String> {
-        let allow = self.egress_entries(plugin);
         bound_batch(&mut requests, &mut retry)?;
-        for req in &requests {
-            check_url(&req.url, &allow)?;
+        {
+            let allow = self.egress_entries(plugin);
+            for req in &requests {
+                check_url(&req.url, allow)?;
+            }
         }
+        let allow_for_start = if self.http.is_none() {
+            Some(self.egress_entries(plugin).to_vec())
+        } else {
+            None
+        };
         self.http
-            .get_or_insert_with(|| HttpEgress::start(plugin, allow))
+            .get_or_insert_with(|| HttpEgress::start(plugin, allow_for_start.unwrap_or_default()))
             .deliver(requests, retry)
     }
 

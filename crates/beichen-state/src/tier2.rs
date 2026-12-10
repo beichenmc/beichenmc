@@ -32,8 +32,8 @@ use rustc_hash::FxHashSet;
 
 use crate::effects::EffectBatch;
 
-/// Lower bound for auto-detected Tier 2 worker threads.
-pub const DEFAULT_MIN_THREADS: usize = 2;
+/// Lower bound for auto-detected Tier 2 worker threads (`1` = serial fallback on `<= 2` vCPU hosts).
+pub const DEFAULT_MIN_THREADS: usize = 1;
 /// Upper bound for auto-detected Tier 2 worker threads (prevents oversubscription
 /// alongside Tokio I/O, chunkgen, and region I/O pools).
 pub const DEFAULT_MAX_THREADS: usize = 8;
@@ -302,10 +302,100 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// Clamp a detected physical-core count into `[DEFAULT_MIN_THREADS, DEFAULT_MAX_THREADS]`.
+/// Map a detected effective core count into Tier 2's default thread count.
+///
+/// Containers or hosts with `<= 2` effective vCPUs default to `1` (serial) so
+/// Tier 2 workers do not contend with Tokio I/O, region I/O, or chunkgen on
+/// the same two vCPUs; larger hosts use `effective_cores.min(DEFAULT_MAX_THREADS)`.
 #[inline]
 pub fn clamp_default_threads(physical_cores: usize) -> usize {
-    physical_cores.clamp(DEFAULT_MIN_THREADS, DEFAULT_MAX_THREADS)
+    if physical_cores <= 2 {
+        DEFAULT_MIN_THREADS
+    } else {
+        physical_cores.min(DEFAULT_MAX_THREADS)
+    }
+}
+
+/// Parse a cgroup v2 `cpu.max` file (`"<quota_us> <period_us>"` or `"max <period_us>"`).
+/// Returns the integer vCPU ceiling (`>= 1`) when a finite quota is configured,
+/// or `None` when unlimited (`max`) or unparseable.
+pub fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
+    let mut parts = content.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let period_str = parts.next()?;
+    let quota: u64 = quota_str.parse().ok()?;
+    let period: u64 = period_str.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(((quota / period) as usize).max(1))
+}
+
+/// Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` strings.
+/// Returns `None` when unlimited (`quota <= 0`) or unparseable.
+pub fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
+    let quota: i64 = quota_raw.trim().parse().ok()?;
+    let period: i64 = period_raw.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    Some(((quota / period) as usize).max(1))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    let mut tightest: Option<usize> = None;
+    let mut record = |limit: Option<usize>| {
+        if let Some(v) = limit {
+            tightest = Some(tightest.map_or(v, |cur| cur.min(v)));
+        }
+    };
+
+    // 1) cgroup v2: walk from process's own cgroup up to `/sys/fs/cgroup/cpu.max`
+    //    so quotas set on either the container leaf or a parent slice are respected.
+    if let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in proc_cg.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let rel_trimmed = rel.trim().trim_start_matches('/');
+                let root = Path::new("/sys/fs/cgroup");
+                let mut cur = if rel_trimmed.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(rel_trimmed)
+                };
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(cur.join("cpu.max")) {
+                        record(parse_cgroup_v2_cpu_max(&raw));
+                    }
+                    if cur == root {
+                        break;
+                    }
+                    if !cur.pop() || !cur.starts_with(root) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        record(parse_cgroup_v2_cpu_max(&raw));
+    }
+
+    // 2) cgroup v1 fallback: `/sys/fs/cgroup/cpu` and `/sys/fs/cgroup/cpu,cpuacct`.
+    for dir in ["/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"] {
+        let base = Path::new(dir);
+        if let (Ok(q), Ok(p)) = (
+            std::fs::read_to_string(base.join("cpu.cfs_quota_us")),
+            std::fs::read_to_string(base.join("cpu.cfs_period_us")),
+        ) {
+            record(parse_cgroup_v1_cpu_quota(&q, &p));
+        }
+    }
+
+    tightest
 }
 
 /// Parse unique physical `(package_id, core_id)` pairs from a Linux sysfs CPU
@@ -341,21 +431,34 @@ pub fn parse_sysfs_physical_cores(cpu_root: &Path) -> Option<usize> {
     (!cores.is_empty()).then_some(cores.len())
 }
 
-/// Detect physical CPU cores on this host.
+/// Detect effective CPU cores available to this process.
 ///
-/// On Linux reads `/sys/devices/system/cpu/cpu*/topology/core_id`; falls back
-/// to `available_parallelism() / 2` on non-Linux hosts or restricted containers.
+/// On Linux computes `min(sysfs_physical_cores, available_parallelism(), cgroup_cpu_quota)`
+/// so containerized 1–2 vCPU VPS nodes on high-core hosts never oversubscribe;
+/// falls back to `(available_parallelism() / 2).max(1)` on non-Linux hosts.
 pub fn detect_physical_cores() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(DEFAULT_MIN_THREADS);
     #[cfg(target_os = "linux")]
-    if let Some(phys) = parse_sysfs_physical_cores(Path::new("/sys/devices/system/cpu")) {
-        return phys;
+    {
+        let mut effective = avail;
+        if let Some(quota) = detect_cgroup_cpu_quota() {
+            effective = effective.min(quota);
+        }
+        if let Some(phys) = parse_sysfs_physical_cores(Path::new("/sys/devices/system/cpu")) {
+            effective = effective.min(phys);
+        }
+        return effective.max(1);
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get() / 2)
-        .unwrap_or(DEFAULT_MIN_THREADS)
+    #[cfg(not(target_os = "linux"))]
+    {
+        (avail / 2).max(1)
+    }
 }
 
-/// Default Tier 2 thread count for this host: physical cores clamped to `[2, 8]`.
+/// Default Tier 2 thread count for this host (`1` serial on `<= 2` effective vCPUs,
+/// otherwise effective cores capped at `DEFAULT_MAX_THREADS`).
 pub fn default_tier2_threads() -> usize {
     clamp_default_threads(detect_physical_cores())
 }
@@ -564,10 +667,11 @@ mod tests {
     }
 
     #[test]
-    fn physical_core_default_is_clamped_to_2_through_8() {
-        assert_eq!(clamp_default_threads(0), 2);
-        assert_eq!(clamp_default_threads(1), 2);
-        assert_eq!(clamp_default_threads(2), 2);
+    fn physical_core_default_is_clamped_and_serial_on_small_hosts() {
+        assert_eq!(clamp_default_threads(0), 1);
+        assert_eq!(clamp_default_threads(1), 1);
+        assert_eq!(clamp_default_threads(2), 1);
+        assert_eq!(clamp_default_threads(3), 3);
         assert_eq!(clamp_default_threads(4), 4);
         assert_eq!(clamp_default_threads(8), 8);
         assert_eq!(clamp_default_threads(16), 8);
@@ -578,6 +682,25 @@ mod tests {
             (DEFAULT_MIN_THREADS..=DEFAULT_MAX_THREADS).contains(&host_default),
             "default_tier2_threads={host_default} outside [{DEFAULT_MIN_THREADS}, {DEFAULT_MAX_THREADS}]"
         );
+    }
+
+    #[test]
+    fn cgroup_cpu_quota_parsers_handle_v1_and_v2() {
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000\n"), Some(2));
+        assert_eq!(parse_cgroup_v2_cpu_max("50000 100000"), Some(1));
+        assert_eq!(parse_cgroup_v2_cpu_max("450000 100000"), Some(4));
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("bad"), None);
+
+        assert_eq!(parse_cgroup_v1_cpu_quota("200000\n", "100000\n"), Some(2));
+        assert_eq!(parse_cgroup_v1_cpu_quota("50000", "100000"), Some(1));
+        assert_eq!(parse_cgroup_v1_cpu_quota("-1\n", "100000\n"), None);
+        assert_eq!(parse_cgroup_v1_cpu_quota("200000", "0"), None);
+
+        // 2-vCPU cgroup quota must resolve to serial (1 thread).
+        assert_eq!(clamp_default_threads(parse_cgroup_v2_cpu_max("200000 100000").unwrap()), 1);
+        // 4-vCPU cgroup quota stays parallel at 4 threads.
+        assert_eq!(clamp_default_threads(parse_cgroup_v2_cpu_max("400000 100000").unwrap()), 4);
     }
 
     #[test]

@@ -507,3 +507,31 @@ fn runtime_tuning_0_1_0_exposes_expected_additive_surface() {
         );
     }
 }
+
+#[test]
+fn fast_batch_0_1_0_exposes_expected_additive_surface() {
+    let wit_text = fs::read_to_string(
+        repo()
+            .join("crates")
+            .join("plugin-host")
+            .join("wit-fast-batch")
+            .join("fast-batch.wit"),
+    )
+    .expect("read wit-fast-batch/fast-batch.wit");
+    for expected in [
+        "package beichenmc:fast-batch@0.1.0;",
+        "interface fast-host",
+        "record light-player-state",
+        "record item-summary",
+        "online-player-states: func() -> list<light-player-state>;",
+        "has-permissions-batch: func(player: string, nodes: list<string>) -> list<bool>;",
+        "has-permissions-mask: func(player: string, nodes: list<string>) -> u64;",
+        "get-item-summaries: func(player: string) -> list<item-summary>;",
+        "set-handler-listening: func(handler: u32, listening: bool);",
+    ] {
+        assert!(
+            wit_text.contains(expected),
+            "wit-fast-batch/fast-batch.wit missing expected declaration: {expected}"
+        );
+    }
+}

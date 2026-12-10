@@ -332,8 +332,10 @@ pub struct NoiseBasedAquifer {
     /// True iff all four aquifer channels (`barrier`, `floodedness`, `spread`,
     /// `lava`) have no `CacheOnce` or stateful wrapper side effects.
     channels_pure: bool,
-    /// `aquifers.exclusion` (`Aquifer.Config.exclusion`), evaluated at points.
-    exclusion: crate::density::DensityFunction,
+    /// `aquifers.exclusion` (`Aquifer.Config.exclusion`), evaluated at points
+    /// through a `PointDensitySampler` so Y-invariant subtrees (`erosion`,
+    /// `shift_x`, `shift_z`) and quart corners are cached across aquifer cells.
+    exclusion: crate::density_sampler::PointDensitySampler,
     positional: PositionalRandomFactory,
     aquifer_cache: Vec<Option<FluidStatus>>,
     aquifer_location_cache: Vec<i64>,
@@ -348,6 +350,17 @@ pub struct NoiseBasedAquifer {
     /// 8-slot direct-mapped cache indexed by `(x&1, y&1, z&1)` parity so a
     /// `4×8×4` cell never thrashes across anchor boundaries.
     anchor_slots: [AnchorSlot; 8],
+}
+
+/// Certified uniform (or Y-split) fluid status for a noise cell (`EG6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UniformCellStatus {
+    Uniform(FluidStatus),
+    SplitY {
+        split_y: i32,
+        lo: FluidStatus,
+        hi: FluidStatus,
+    },
 }
 
 impl NoiseBasedAquifer {
@@ -383,7 +396,7 @@ impl NoiseBasedAquifer {
             lava_fn: lava,
             barrier_max_abs,
             channels_pure,
-            exclusion,
+            exclusion: crate::density_sampler::PointDensitySampler::for_quart_columns(exclusion),
             positional,
             aquifer_cache: vec![None; total],
             aquifer_location_cache: vec![i64::MAX; total],
@@ -489,6 +502,9 @@ impl NoiseBasedAquifer {
     ///   `d_b - d_1 >= 69 - 24 = 45 > 44`). If all remaining active anchors have
     ///   identical `FluidStatus == S`, barriers return `0.0` and no fluid update
     ///   can trigger.
+    /// Certify whether every `density <= 0.0` block in the cell `[x0..x0+w) × [y0..y0+h) × [z0..z0+w)`
+    /// resolves to a single `FluidStatus` (or two Y-bands split at `Y_SPACING = 12` boundary) with
+    /// `should_schedule == false`, avoiding per-block Voronoi + barrier sampling (`EG6`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_uniform_cell_status<S: AquiferSampler + ?Sized>(
         &mut self,
@@ -498,14 +514,14 @@ impl NoiseBasedAquifer {
         w: i32,
         h: i32,
         sampler: &mut S,
-    ) -> Option<FluidStatus> {
+    ) -> Option<UniformCellStatus> {
         if !self.channels_pure || is_lava(self.global.default_fluid, self.global.lava) {
             return None;
         }
         let x1 = x0 + w - 1;
         let y1 = y0 + h - 1;
         let z1 = z0 + w - 1;
-        if y1 > self.skip_sampling_above_y || y0 <= (-54).min(self.global.sea_level) {
+        if y1 > self.skip_sampling_above_y || y0 < (-54).min(self.global.sea_level) {
             return None;
         }
         if x0 < SAFE_BLOCKPOS_XZ_MIN
@@ -552,10 +568,41 @@ impl NoiseBasedAquifer {
         }
         if union_uniform && !any_uncached {
             if let Some(s) = seen {
-                return Some(s);
+                return Some(UniformCellStatus::Uniform(s));
             }
         }
-        if union_uniform && !single_anchor {
+        if single_anchor {
+            return self
+                .try_uniform_single_anchor(xa0, ya0, za0, x0, y0, z0, w, h, sampler)
+                .map(UniformCellStatus::Uniform);
+        }
+        // `EG6`: 66.7% of Y-cells cross a `Y_SPACING = 12` boundary (`ya1 == ya0 + 1`).
+        // Split along `y_split = ya1 * Y_SPACING - SAMPLE_OFFSET_Y` into two single-anchor
+        // sub-boxes when XZ is single-anchor, certifying either `Uniform` or `SplitY`.
+        if xa0 == xa1 && za0 == za1 && ya1 == ya0 + 1 {
+            let y_split = ya1 * Y_SPACING - SAMPLE_OFFSET_Y;
+            if y_split > y0 && y_split <= y1 {
+                let lo_s = self.try_uniform_single_anchor(
+                    xa0, ya0, za0, x0, y0, z0, w, y_split - y0, sampler,
+                );
+                if let Some(lo) = lo_s {
+                    if let Some(hi) = self.try_uniform_single_anchor(
+                        xa0, ya1, za0, x0, y_split, z0, w, y1 - y_split + 1, sampler,
+                    ) {
+                        return Some(if lo == hi {
+                            UniformCellStatus::Uniform(lo)
+                        } else {
+                            UniformCellStatus::SplitY {
+                                split_y: y_split,
+                                lo,
+                                hi,
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if union_uniform {
             // Multi-anchor cell where all cached union entries agree: lazily
             // resolve remaining entries (bailing on the first mismatch).
             let mut first = seen;
@@ -579,19 +626,99 @@ impl NoiseBasedAquifer {
                     }
                 }
             }
-            return first;
+            return first.map(UniformCellStatus::Uniform);
         }
-        if !single_anchor {
-            return None;
+        // Multi-anchor XZ/Y split: check each single-anchor sub-box; if every sub-box
+        // certifies the same `FluidStatus`, the whole cell is uniform.
+        if xa1 - xa0 <= 1 && ya1 - ya0 <= 1 && za1 - za0 <= 1 {
+            let x_split = if xa1 > xa0 { xa1 * X_SPACING - SAMPLE_OFFSET_X } else { x1 + 1 };
+            let y_split = if ya1 > ya0 { ya1 * Y_SPACING - SAMPLE_OFFSET_Y } else { y1 + 1 };
+            let z_split = if za1 > za0 { za1 * Z_SPACING - SAMPLE_OFFSET_Z } else { z1 + 1 };
+            let mut agreed: Option<FluidStatus> = None;
+            for (ya, by0, by1) in [
+                (ya0, y0, (y_split - 1).min(y1)),
+                (ya1, y_split, y1),
+            ] {
+                if by0 > by1 {
+                    continue;
+                }
+                for (xa, bx0, bx1) in [
+                    (xa0, x0, (x_split - 1).min(x1)),
+                    (xa1, x_split, x1),
+                ] {
+                    if bx0 > bx1 {
+                        continue;
+                    }
+                    for (za, bz0, bz1) in [
+                        (za0, z0, (z_split - 1).min(z1)),
+                        (za1, z_split, z1),
+                    ] {
+                        if bz0 > bz1 {
+                            continue;
+                        }
+                        let st = self.try_uniform_single_anchor_rect(
+                            xa,
+                            ya,
+                            za,
+                            bx0,
+                            by0,
+                            bz0,
+                            bx1 - bx0 + 1,
+                            by1 - by0 + 1,
+                            bz1 - bz0 + 1,
+                            sampler,
+                        )?;
+                        match agreed {
+                            None => agreed = Some(st),
+                            Some(prev) if prev != st => return None,
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            return agreed.map(UniformCellStatus::Uniform);
         }
+        None
+    }
 
-        let slot_i = self.ensure_anchor_slot(xa0, ya0, za0);
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_uniform_single_anchor<S: AquiferSampler + ?Sized>(
+        &mut self,
+        xa: i32,
+        ya: i32,
+        za: i32,
+        x0: i32,
+        y0: i32,
+        z0: i32,
+        w: i32,
+        h: i32,
+        sampler: &mut S,
+    ) -> Option<FluidStatus> {
+        self.try_uniform_single_anchor_rect(xa, ya, za, x0, y0, z0, w, h, w, sampler)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_uniform_single_anchor_rect<S: AquiferSampler + ?Sized>(
+        &mut self,
+        xa: i32,
+        ya: i32,
+        za: i32,
+        x0: i32,
+        y0: i32,
+        z0: i32,
+        wx_len: i32,
+        hy_len: i32,
+        wz_len: i32,
+        sampler: &mut S,
+    ) -> Option<FluidStatus> {
+        let slot_i = self.ensure_anchor_slot(xa, ya, za);
         let slot = self.anchor_slots[slot_i];
 
-        // Pick the anchor closest to the cell midpoint as the reference candidate `a`.
-        let mx = x0 + (w >> 1);
-        let my = y0 + (h >> 1);
-        let mz = z0 + (w >> 1);
+        // Pick the anchor closest to the sub-box midpoint as the reference candidate `a`.
+        let mx = x0 + (wx_len >> 1);
+        let my = y0 + (hy_len >> 1);
+        let mz = z0 + (wz_len >> 1);
         let mut best_a = 0usize;
         let mut best_d = i32::MAX;
         for k in 0..12 {
@@ -609,8 +736,9 @@ impl NoiseBasedAquifer {
         let ay = slot.ly[best_a] - y0;
         let az = slot.lz[best_a] - z0;
         let an2 = ax * ax + ay * ay + az * az;
-        let wx = w - 1;
-        let hy = h - 1;
+        let wx = wx_len - 1;
+        let hy = hy_len - 1;
+        let wz = wz_len - 1;
 
         let mut min_margin = i32::MAX;
         let mut active_mask = 0u16;
@@ -623,7 +751,7 @@ impl NoiseBasedAquifer {
             let bz = slot.lz[b] - z0;
             let min_diff = (bx * bx + by * by + bz * bz)
                 - an2
-                - 2 * ((bx - ax).max(0) * wx + (by - ay).max(0) * hy + (bz - az).max(0) * wx);
+                - 2 * ((bx - ax).max(0) * wx + (by - ay).max(0) * hy + (bz - az).max(0) * wz);
             if min_diff < min_margin {
                 min_margin = min_diff;
             }
@@ -1061,7 +1189,7 @@ impl NoiseBasedAquifer {
     }
 
     fn compute_surface_level<S: AquiferSampler + ?Sized>(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         z: i32,
@@ -1074,7 +1202,7 @@ impl NoiseBasedAquifer {
         // `this.exclusion.sampleValue(x, y, z) > 0.0` (`Aquifer`, `computeSurfaceLevel`,
         // 26.3): the `aquifers.exclusion` function, `min(-0.225 - erosion, max(depth - 0.9, 0))`,
         // evaluated at the point. Through the chunk's cell-cached wrappers it read a stale erosion.
-        let exclusion = f64::from(self.exclusion.compute(context));
+        let exclusion = f64::from(self.exclusion.sample(context));
         let (partial, full) = if exclusion > 0.0 {
             (-1.0, -1.0)
         } else {

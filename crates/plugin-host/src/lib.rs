@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::JoinHandle;
 
@@ -93,6 +93,16 @@ pub fn release_free_heap() {
     }
 }
 
+/// Cranelift optimization preset for AOT `.cwasm` compilation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompileOptLevel {
+    /// Default (`OptLevel::Speed`): matches `v0.3.2` `compat_key`.
+    #[default]
+    Speed,
+    /// Smaller `.cwasm` code size (`OptLevel::SpeedAndSize`).
+    SpeedAndSize,
+}
+
 /// Options for constructing a Wasmtime [`Config`] shared across [`PluginHost`],
 /// [`anticheat_host::AnticheatGuestHost`], and the standalone `beichen-plugin-compile`
 /// CLI so precompiled `.cwasm` artifacts are 100% config-compatible at deserialize time.
@@ -112,6 +122,11 @@ pub struct EngineConfigOptions<'a> {
     /// Opt in to `/tmp/perf-<pid>.map` when [`enable_perf_map`] has been called.
     /// Runtime-only; does not affect `.cwasm` serialization compatibility.
     pub allow_perf_map: bool,
+    /// Cranelift optimization level (default `Speed`; only applied when `compiler` is enabled).
+    pub opt_level: CompileOptLevel,
+    /// Strip native unwind info (Linux) and guest address maps during AOT compilation
+    /// to shrink `.cwasm` artifacts (default `false`, preserving `v0.3.2` `compat_key`).
+    pub strip_unwind: bool,
 }
 
 impl<'a> EngineConfigOptions<'a> {
@@ -122,6 +137,8 @@ impl<'a> EngineConfigOptions<'a> {
             target: None,
             target_cpu: None,
             allow_perf_map: true,
+            opt_level: CompileOptLevel::Speed,
+            strip_unwind: false,
         }
     }
 
@@ -132,6 +149,8 @@ impl<'a> EngineConfigOptions<'a> {
             target: None,
             target_cpu: None,
             allow_perf_map: false,
+            opt_level: CompileOptLevel::Speed,
+            strip_unwind: false,
         }
     }
 }
@@ -207,14 +226,31 @@ pub fn build_engine_config(opts: &EngineConfigOptions<'_>) -> wasmtime::Result<C
         config.memory_may_move(false);
         config.memory_init_cow(true);
     }
+    // Runtime-only tweak: skip capturing guest WASM backtrace frames on traps
+    // unless `BEICHEN_WASM_BACKTRACES` is set (zero `.cwasm` ABI impact).
+    if std::env::var_os("BEICHEN_WASM_BACKTRACES").is_none() {
+        config.wasm_backtrace_max_frames(None);
+    }
     // Enable Cranelift cross-module & intra-module function inlining so
     // Component Model adapter calls inline away in `.cwasm` AOT output.
     // Set unconditionally (even when `compiler` is disabled) because Wasmtime
     // serializes `tunables.inlining` and checks it on `.cwasm` deserialization.
+    // Keep Wasmtime's default `generate_address_map` and `native_unwind_info`
+    // unless `opts.strip_unwind` is explicitly requested: Wasmtime's
+    // `HashedEngineCompileEnv` (`precompile_compatibility_hash`) hashes both
+    // fields, so flipping them unconditionally invalidates existing `.cwasm` caches.
     config.compiler_inlining(wasmtime::Inlining::Yes);
+    if opts.strip_unwind {
+        #[cfg(target_os = "linux")]
+        config.native_unwind_info(false);
+        config.generate_address_map(false);
+    }
     #[cfg(feature = "compiler")]
     {
-        config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        config.cranelift_opt_level(match opts.opt_level {
+            CompileOptLevel::Speed => wasmtime::OptLevel::Speed,
+            CompileOptLevel::SpeedAndSize => wasmtime::OptLevel::SpeedAndSize,
+        });
     }
     // Name compiled guest functions in /tmp/perf-<pid>.map so the
     // built-in sampling profiler can attribute their frames (Wasmtime 49
@@ -287,8 +323,27 @@ pub fn build_engine_config(opts: &EngineConfigOptions<'_>) -> wasmtime::Result<C
     Ok(config)
 }
 
-fn engine_config(fuel: bool) -> wasmtime::Result<Config> {
-    build_engine_config(&EngineConfigOptions::runtime(fuel))
+/// Runtime-only [`Config`]: disables Cranelift on long-lived host engines even
+/// when the `compiler` feature is compiled in, so Cranelift compiler tables stay
+/// completely unallocated during normal `.cwasm` operation.
+pub(crate) fn runtime_engine_config(opts: &EngineConfigOptions<'_>) -> wasmtime::Result<Config> {
+    #[allow(unused_mut)]
+    let mut cfg = build_engine_config(opts)?;
+    #[cfg(feature = "compiler")]
+    {
+        cfg.enable_compiler(false);
+    }
+    Ok(cfg)
+}
+
+/// Throwaway compiler [`Config`]: disables Wasmtime's global `rayon` parallel
+/// compilation pool so cold `.wasm` compiles never leave permanent idle worker
+/// threads behind in the server process.
+#[cfg(feature = "compiler")]
+pub(crate) fn compiler_engine_config(opts: &EngineConfigOptions<'_>) -> wasmtime::Result<Config> {
+    let mut cfg = build_engine_config(opts)?;
+    cfg.parallel_compilation(false);
+    Ok(cfg)
 }
 
 /// [`Engine::precompile_compatibility_hash`] as an artifact-name fragment:
@@ -300,6 +355,29 @@ fn compat_key(engine: &Engine) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     engine.precompile_compatibility_hash().hash(&mut h);
     h.finish() & 0xffff_ffff
+}
+
+/// Cached [`compat_key`] for the compiler engine matching `fuel`, computed via
+/// a throwaway compiler [`Engine`] so long-lived runtime engines built with
+/// `enable_compiler(false)` still resolve the exact same `.compiled/` artifact
+/// names written by [`precompile_files`].
+#[cfg(feature = "compiler")]
+fn compat_key_for(fuel: bool) -> wasmtime::Result<u64> {
+    static CACHE: [std::sync::OnceLock<u64>; 2] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    let slot = &CACHE[usize::from(fuel)];
+    if let Some(&key) = slot.get() {
+        return Ok(key);
+    }
+    let cfg = compiler_engine_config(&EngineConfigOptions::runtime(fuel))?;
+    let engine = Engine::new(&cfg)?;
+    let key = compat_key(&engine);
+    drop(engine);
+    release_free_heap();
+    let _ = slot.set(key);
+    Ok(key)
 }
 
 /// `<dir>/<stem>-<sha256(wasm)[], hex>-<compat, 8 hex>.cwasm`: the guest
@@ -431,11 +509,76 @@ fn read_manifest_unlocked(dir: &Path) -> std::collections::BTreeMap<String, Stri
         .collect()
 }
 
+/// Pre-parsed `<dir>/manifest.txt` lookup table so batch verification across
+/// N plugins parses the manifest once instead of N times.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestIndex {
+    entries: std::collections::BTreeMap<String, String>,
+}
+
+impl ManifestIndex {
+    /// Load `<dir>/manifest.txt` once under `MANIFEST_LOCK`.
+    pub fn load(dir: &Path) -> Self {
+        Self {
+            entries: read_manifest(dir),
+        }
+    }
+
+    /// Expected lowercase SHA-256 hex digest for `file_name`, if recorded.
+    #[inline]
+    pub fn get(&self, file_name: &str) -> Option<&str> {
+        self.entries.get(file_name).map(String::as_str)
+    }
+
+    /// Number of valid manifest entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True if no valid entries were loaded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Read `<dir>/manifest.txt` as `artifact file name -> lowercase SHA-256 hex`.
 /// Missing, unreadable, or malformed lines are skipped so untrusted entries never verify.
 pub fn read_manifest(dir: &Path) -> std::collections::BTreeMap<String, String> {
     let _guard = MANIFEST_LOCK.lock();
     read_manifest_unlocked(dir)
+}
+
+/// Record multiple `(artifact_path, sha256_hex)` entries into `<dir>/manifest.txt`
+/// in a single atomic read-modify-write (pruning entries whose files no longer exist).
+pub fn record_manifest_artifacts_batch(
+    dir: &Path,
+    entries: &[(&Path, &str)],
+) -> std::io::Result<()> {
+    let mut parsed = Vec::with_capacity(entries.len());
+    for &(artifact, digest) in entries {
+        let name = artifact
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::other("artifact has no file name"))?
+            .to_owned();
+        parsed.push((name, digest.to_ascii_lowercase()));
+    }
+    let _guard = MANIFEST_LOCK.lock();
+    let mut manifest = read_manifest_unlocked(dir);
+    manifest.retain(|n, _| dir.join(n).is_file());
+    for (name, digest) in parsed {
+        manifest.insert(name, digest);
+    }
+    let mut text = String::with_capacity(manifest.len() * 96);
+    for (n, hash) in &manifest {
+        text.push_str(hash);
+        text.push_str("  ");
+        text.push_str(n);
+        text.push('\n');
+    }
+    write_artifact(&dir.join(MANIFEST_FILE), text.as_bytes())
 }
 
 /// Record `artifact` (whose bytes are `bytes`) in `<dir>/manifest.txt` atomically.
@@ -445,24 +588,8 @@ pub fn record_manifest_artifact(
     artifact: &Path,
     bytes: &[u8],
 ) -> std::io::Result<String> {
-    let name = artifact
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::other("artifact has no file name"))?
-        .to_owned();
     let digest = sha256_hex(bytes);
-    let _guard = MANIFEST_LOCK.lock();
-    let mut manifest = read_manifest_unlocked(dir);
-    manifest.retain(|n, _| dir.join(n).is_file());
-    manifest.insert(name, digest.clone());
-    let mut text = String::new();
-    for (n, hash) in &manifest {
-        text.push_str(hash);
-        text.push_str("  ");
-        text.push_str(n);
-        text.push('\n');
-    }
-    write_artifact(&dir.join(MANIFEST_FILE), text.as_bytes())?;
+    record_manifest_artifacts_batch(dir, &[(artifact, digest.as_str())])?;
     Ok(digest)
 }
 
@@ -495,12 +622,16 @@ impl std::fmt::Display for ArtifactVerifyError {
 
 impl std::error::Error for ArtifactVerifyError {}
 
-/// Open `artifact` once with `O_NOFOLLOW`, verify its SHA-256 against `<dir>/manifest.txt`,
-/// and return the exact verified bytes so deserialization has zero open-close-open TOCTOU window.
-fn read_verified_manifest_artifact(
+/// Open `artifact` once with `O_NOFOLLOW`, verify its SHA-256 against
+/// `index` (or `<dir>/manifest.txt` when `index` is `None`) using a streaming
+/// 64 KiB buffer (zero whole-file heap allocation), and return the verified
+/// open file handle positioned at offset 0.
+fn open_verified_manifest_artifact_with_index(
     dir: &Path,
     artifact: &Path,
-) -> Result<Vec<u8>, ArtifactVerifyError> {
+    index: Option<&ManifestIndex>,
+) -> Result<std::fs::File, ArtifactVerifyError> {
+    use std::io::{Seek, SeekFrom};
     let mut file = match open_regular_nofollow(artifact) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -511,31 +642,61 @@ fn read_verified_manifest_artifact(
     let Some(name) = artifact.file_name().and_then(|n| n.to_str()) else {
         return Err(ArtifactVerifyError::InvalidFileName);
     };
-    let recorded = {
-        let _guard = MANIFEST_LOCK.lock();
-        read_manifest_unlocked(dir).remove(name)
+    let recorded = match index {
+        Some(idx) => idx.get(name).map(str::to_owned),
+        None => {
+            let _guard = MANIFEST_LOCK.lock();
+            read_manifest_unlocked(dir).remove(name)
+        }
     };
     let Some(expected) = recorded else {
         return Err(ArtifactVerifyError::MissingFromManifest);
     };
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(ArtifactVerifyError::Io)?;
-    let actual = sha256_hex(&bytes);
+    let actual = sha256_reader_hex(&mut file).map_err(ArtifactVerifyError::Io)?;
     if actual != expected {
         return Err(ArtifactVerifyError::HashMismatch { expected, actual });
     }
+    file.seek(SeekFrom::Start(0))
+        .map_err(ArtifactVerifyError::Io)?;
+    Ok(file)
+}
+
+/// Open `artifact` once with `O_NOFOLLOW`, verify its SHA-256 against `<dir>/manifest.txt`,
+/// and return the exact verified bytes so deserialization has zero open-close-open TOCTOU window.
+#[cfg(not(target_os = "linux"))]
+fn read_verified_manifest_artifact_with_index(
+    dir: &Path,
+    artifact: &Path,
+    index: Option<&ManifestIndex>,
+) -> Result<Vec<u8>, ArtifactVerifyError> {
+    let mut file = open_verified_manifest_artifact_with_index(dir, artifact, index)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(ArtifactVerifyError::Io)?;
     Ok(bytes)
+}
+
+/// Verify that `artifact` exists (non-symlink) and its SHA-256 matches `index`.
+pub fn verify_manifest_artifact_with_index(
+    dir: &Path,
+    artifact: &Path,
+    index: &ManifestIndex,
+) -> Result<(), ArtifactVerifyError> {
+    open_verified_manifest_artifact_with_index(dir, artifact, Some(index)).map(|_| ())
 }
 
 /// Verify that `artifact` exists (non-symlink) and its SHA-256 matches `<dir>/manifest.txt`.
 pub fn verify_manifest_artifact(dir: &Path, artifact: &Path) -> Result<(), ArtifactVerifyError> {
-    read_verified_manifest_artifact(dir, artifact).map(|_| ())
+    open_verified_manifest_artifact_with_index(dir, artifact, None).map(|_| ())
 }
 
 #[cfg(feature = "compiler")]
-fn verified_artifact(dir: &Path, artifact: &Path) -> bool {
-    match verify_manifest_artifact(dir, artifact) {
-        Ok(()) => true,
+fn verified_artifact_with_index(
+    dir: &Path,
+    artifact: &Path,
+    index: Option<&ManifestIndex>,
+) -> bool {
+    match open_verified_manifest_artifact_with_index(dir, artifact, index) {
+        Ok(_) => true,
         Err(ArtifactVerifyError::NotFound) => false,
         Err(err) => {
             tracing::warn!(
@@ -548,30 +709,108 @@ fn verified_artifact(dir: &Path, artifact: &Path) -> bool {
     }
 }
 
-/// Verify `cwasm_path` against `<parent>/manifest.txt` from a single `O_NOFOLLOW` handle
-/// and deserialize directly from the verified bytes (eliminating open-close-open TOCTOU).
-pub(crate) fn deserialize_verified_cwasm(
+#[cfg(target_os = "linux")]
+fn advise_component_random(component: &Component) {
+    let range = component.image_range();
+    let start = range.start as usize;
+    let end = range.end as usize;
+    if end <= start {
+        return;
+    }
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    if page == 0 || !page.is_power_of_two() {
+        return;
+    }
+    let aligned_start = start & !(page - 1);
+    let len = end.saturating_sub(aligned_start);
+    if len > 0 {
+        // SAFETY: `MADV_RANDOM` is an advisory hint on the live mapped code image.
+        unsafe {
+            let _ = libc::madvise(aligned_start as *mut libc::c_void, len, libc::MADV_RANDOM);
+        }
+    }
+}
+
+/// Verify `cwasm_path` against `<parent>/manifest.txt` (or pre-parsed `index`)
+/// from a single `O_NOFOLLOW` handle and deserialize with zero open-close-open TOCTOU.
+///
+/// On Linux, verifies with a streaming 64 KiB SHA-256 pass, drops those cold read
+/// pages via `POSIX_FADV_DONTNEED`, and maps the exact verified open file descriptor
+/// via `/proc/self/fd/{fd}` (`Component::deserialize_file`) + `MADV_RANDOM`, keeping
+/// compiled code and CoW linear memory backing in `RssFile` rather than `RssAnon`.
+pub(crate) fn deserialize_verified_cwasm_with_index(
     engine: &Engine,
     cwasm_path: &Path,
     label: &str,
+    index: Option<&ManifestIndex>,
 ) -> wasmtime::Result<Component> {
     let dir = match cwasm_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let bytes = match read_verified_manifest_artifact(dir, cwasm_path) {
-        Ok(b) => b,
-        Err(err) => {
-            return Err(wasmtime::Error::msg(format!(
-                "{label}: refusing to deserialize unverified artifact '{}' ({err}); rebuild with `beichen-plugin-compile`",
-                cwasm_path.display()
-            )));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut file = match open_verified_manifest_artifact_with_index(dir, cwasm_path, index) {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(wasmtime::Error::msg(format!(
+                    "{label}: refusing to deserialize unverified artifact '{}' ({err}); rebuild with `beichen-plugin-compile`",
+                    cwasm_path.display()
+                )));
+            }
+        };
+        let fd = file.as_raw_fd();
+        // Evict cold `.cwasm` pages just read during streaming SHA-256 verification
+        // BEFORE `Component::deserialize_file` mmaps the file, and disable sequential
+        // readahead so only hot executed pages fault into RssFile.
+        // SAFETY: `fd` is a valid open regular-file descriptor.
+        unsafe {
+            let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+            let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
         }
-    };
-    // SAFETY: `bytes` were read from a single `O_NOFOLLOW` regular-file handle and their SHA-256
-    // matched `<dir>/manifest.txt` in memory with zero TOCTOU window between verification and
-    // deserialization. Wasmtime also verifies target, ISA flags, and engine tunables.
-    unsafe { Component::deserialize(engine, &bytes) }
+        let fd_path = format!("/proc/self/fd/{fd}");
+        if Path::new("/proc/self/fd").is_dir() {
+            // SAFETY: `file` was opened with `O_NOFOLLOW`, verified as a regular file, and its
+            // streaming SHA-256 matched `<dir>/manifest.txt`. Opening `/proc/self/fd/{fd}`
+            // re-opens the exact verified inode (zero path TOCTOU) while `file` remains open.
+            let component = unsafe { Component::deserialize_file(engine, &fd_path) }?;
+            drop(file);
+            advise_component_random(&component);
+            return Ok(component);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        // SAFETY: `bytes` were read from the exact verified `O_NOFOLLOW` regular-file handle.
+        let component = unsafe { Component::deserialize(engine, &bytes) }?;
+        advise_component_random(&component);
+        Ok(component)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let bytes = match read_verified_manifest_artifact_with_index(dir, cwasm_path, index) {
+            Ok(b) => b,
+            Err(err) => {
+                return Err(wasmtime::Error::msg(format!(
+                    "{label}: refusing to deserialize unverified artifact '{}' ({err}); rebuild with `beichen-plugin-compile`",
+                    cwasm_path.display()
+                )));
+            }
+        };
+        // SAFETY: `bytes` were read from a single `O_NOFOLLOW` regular-file handle and their SHA-256
+        // matched `<dir>/manifest.txt` in memory with zero TOCTOU window between verification and
+        // deserialization. Wasmtime also verifies target, ISA flags, and engine tunables.
+        unsafe { Component::deserialize(engine, &bytes) }
+    }
+}
+
+pub(crate) fn deserialize_verified_cwasm(
+    engine: &Engine,
+    cwasm_path: &Path,
+    label: &str,
+) -> wasmtime::Result<Component> {
+    deserialize_verified_cwasm_with_index(engine, cwasm_path, label, None)
 }
 
 /// Remove this stem's other cache entries — artifacts of older guest
@@ -600,30 +839,33 @@ fn gc_artifacts(dir: &Path, stem: &str, keep: &Path) {
 /// `dir` with an engine configured exactly like a host's ([`build_engine_config`],
 /// `fuel` mirroring the host's fuel-metering flag), so `load_file*` later
 /// pays only a `deserialize`. Entries already cached and matching the manifest report `false`;
-/// per-file errors never abort the batch. Ordering is sequential — wasmtime
-/// already spreads one component's compile over the rayon pool.
+/// per-file errors never abort the batch. On a warm cache, zero Cranelift `Engine`
+/// is constructed and `manifest.txt` is parsed only once.
 #[cfg(feature = "compiler")]
 pub fn precompile_files(
     dir: &Path,
     files: &[PathBuf],
     fuel: bool,
 ) -> Vec<(PathBuf, wasmtime::Result<bool>)> {
-    let engine = match engine_config(fuel).and_then(|cfg| Engine::new(&cfg)) {
-        Ok(e) => e,
+    let compat = match compat_key_for(fuel) {
+        Ok(k) => k,
         Err(e) => {
             return files
                 .iter()
                 .map(|f| {
                     (
                         f.clone(),
-                        Err(wasmtime::Error::msg(format!("precompile engine: {e:#}"))),
+                        Err(wasmtime::Error::msg(format!("precompile compat key: {e:#}"))),
                     )
                 })
                 .collect();
         }
     };
-    let compat = compat_key(&engine);
-    files
+    let manifest_index = ManifestIndex::load(dir);
+    let mut compile_engine: Option<Engine> = None;
+    let mut manifest_updates: Vec<(PathBuf, String)> = Vec::new();
+
+    let mut out: Vec<(PathBuf, wasmtime::Result<bool>)> = files
         .iter()
         .map(|file| {
             let name = file
@@ -633,18 +875,370 @@ pub fn precompile_files(
             let result = (|| -> wasmtime::Result<bool> {
                 let bytes = std::fs::read(file)?;
                 let artifact = artifact_path(dir, &name, &bytes, compat);
-                if verified_artifact(dir, &artifact) {
+                if verified_artifact_with_index(dir, &artifact, Some(&manifest_index)) {
                     return Ok(false);
                 }
+                let engine = match compile_engine.as_ref() {
+                    Some(e) => e,
+                    None => {
+                        let cfg = compiler_engine_config(&EngineConfigOptions::runtime(fuel))?;
+                        let e = Engine::new(&cfg)?;
+                        compile_engine.insert(e)
+                    }
+                };
                 let compiled = engine.precompile_component(&bytes)?;
                 write_artifact(&artifact, &compiled)?;
-                record_manifest_artifact(dir, &artifact, &compiled)?;
+                let digest = sha256_hex(&compiled);
                 gc_artifacts(dir, &name, &artifact);
+                manifest_updates.push((artifact, digest));
                 Ok(true)
             })();
             (file.clone(), result)
         })
-        .collect()
+        .collect();
+
+    if !manifest_updates.is_empty() {
+        let refs: Vec<(&Path, &str)> = manifest_updates
+            .iter()
+            .map(|(p, h)| (p.as_path(), h.as_str()))
+            .collect();
+        if let Err(err) = record_manifest_artifacts_batch(dir, &refs) {
+            tracing::warn!(
+                dir = %dir.display(),
+                "failed to update plugin cache manifest: {err}"
+            );
+            for (_, res) in &mut out {
+                if matches!(res, Ok(true)) {
+                    *res = Err(wasmtime::Error::msg(format!(
+                        "update plugin cache manifest: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(engine) = compile_engine {
+        drop(engine);
+        release_free_heap();
+    }
+    out
+}
+
+/// Shared runtime [`Engine`] plus pre-verified, parallel-deserialized [`Component`]s
+/// produced on the background `plugin-prewarm` thread while server levels open.
+///
+/// Adopted directly by [`PluginHost::with_prewarmed_engine`] so warm boots do:
+/// - zero second `.wasm` read / SHA-256
+/// - zero second `.cwasm` SHA-256
+/// - zero second `manifest.txt` read
+/// - zero Cranelift `Engine` construction when all artifacts are cached
+pub struct PrewarmedBundle {
+    pub engine: Engine,
+    pub fuel: bool,
+    pub components: HashMap<PathBuf, Component>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+/// Pre-verify, compile any misses (when `compiler` is enabled), and parallel-deserialize
+/// plugin components into a single shared runtime [`Engine`] (`enable_compiler(false)`).
+pub fn prewarm_bundle(
+    plugins_dir: &Path,
+    cache_dir: &Path,
+    files: &[PathBuf],
+    fuel: bool,
+) -> wasmtime::Result<PrewarmedBundle> {
+    let rt_cfg = runtime_engine_config(&EngineConfigOptions::runtime(fuel))?;
+    let engine = Engine::new(&rt_cfg)?;
+    if files.is_empty() {
+        return Ok(PrewarmedBundle {
+            engine,
+            fuel,
+            components: HashMap::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+        });
+    }
+
+    let dir_index = ManifestIndex::load(plugins_dir);
+    let cache_index = ManifestIndex::load(cache_dir);
+    #[cfg(feature = "compiler")]
+    let compat = compat_key_for(fuel)?;
+
+    enum Candidate<'a> {
+        Hit {
+            file: PathBuf,
+            name: String,
+            cwasm: PathBuf,
+            index: &'a ManifestIndex,
+            #[cfg(feature = "compiler")]
+            fallback_wasm: Option<(Vec<u8>, PathBuf)>,
+        },
+        #[cfg(feature = "compiler")]
+        Miss {
+            file: PathBuf,
+            name: String,
+            wasm: Vec<u8>,
+            artifact: PathBuf,
+        },
+    }
+
+    // Step 1: Resolve candidate `.cwasm` paths in parallel (including hashing raw `.wasm`
+    // files once under `compiler` so we never read/hash `.wasm` a second time).
+    let classified: Vec<Option<Candidate<'_>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(files.len());
+        for file in files {
+            let dir_idx = &dir_index;
+            let cache_idx = &cache_index;
+            handles.push(s.spawn(move || -> Option<Candidate<'_>> {
+                let name = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "plugin".into());
+                if file.extension().is_some_and(|x| x == "cwasm") {
+                    return Some(Candidate::Hit {
+                        file: file.clone(),
+                        name,
+                        cwasm: file.clone(),
+                        index: dir_idx,
+                        #[cfg(feature = "compiler")]
+                        fallback_wasm: None,
+                    });
+                }
+                let sibling_cwasm = file.with_extension("cwasm");
+                if sibling_cwasm.is_file() {
+                    return Some(Candidate::Hit {
+                        file: file.clone(),
+                        name,
+                        cwasm: sibling_cwasm,
+                        index: dir_idx,
+                        #[cfg(feature = "compiler")]
+                        fallback_wasm: None,
+                    });
+                }
+                let precompiled = cache_dir.join(format!("{name}.cwasm"));
+                if precompiled.is_file() {
+                    return Some(Candidate::Hit {
+                        file: file.clone(),
+                        name,
+                        cwasm: precompiled,
+                        index: cache_idx,
+                        #[cfg(feature = "compiler")]
+                        fallback_wasm: None,
+                    });
+                }
+                #[cfg(feature = "compiler")]
+                {
+                    let Ok(bytes) = std::fs::read(file) else {
+                        return None;
+                    };
+                    let artifact = artifact_path(cache_dir, &name, &bytes, compat);
+                    if artifact.is_file() {
+                        Some(Candidate::Hit {
+                            file: file.clone(),
+                            name,
+                            cwasm: artifact.clone(),
+                            index: cache_idx,
+                            fallback_wasm: Some((bytes, artifact)),
+                        })
+                    } else {
+                        Some(Candidate::Miss {
+                            file: file.clone(),
+                            name,
+                            wasm: bytes,
+                            artifact,
+                        })
+                    }
+                }
+                #[cfg(not(feature = "compiler"))]
+                {
+                    None
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    let mut hit_candidates = Vec::new();
+    #[cfg(feature = "compiler")]
+    let mut misses: Vec<(PathBuf, String, Vec<u8>, PathBuf)> = Vec::new();
+
+    for item in classified.into_iter().flatten() {
+        match item {
+            Candidate::Hit {
+                file,
+                name,
+                cwasm,
+                index,
+                #[cfg(feature = "compiler")]
+                fallback_wasm,
+            } => hit_candidates.push((
+                file,
+                name,
+                cwasm,
+                index,
+                #[cfg(feature = "compiler")]
+                fallback_wasm,
+            )),
+            #[cfg(feature = "compiler")]
+            Candidate::Miss {
+                file,
+                name,
+                wasm,
+                artifact,
+            } => misses.push((file, name, wasm, artifact)),
+        }
+    }
+
+    // Step 2: Parallel SHA-256 verification + `Component::deserialize_file` for all hits.
+    let mut components: HashMap<PathBuf, Component> = HashMap::with_capacity(files.len());
+    let mut cache_hits = 0u64;
+    #[cfg_attr(not(feature = "compiler"), allow(unused_mut))]
+    let mut cache_misses = 0u64;
+
+    let hit_results: Vec<_> = std::thread::scope(|s| {
+        let eng = &engine;
+        let mut handles = Vec::with_capacity(hit_candidates.len());
+        for cand in hit_candidates {
+            handles.push(s.spawn(move || {
+                #[cfg(feature = "compiler")]
+                let (file, name, cwasm, index, fallback_wasm) = cand;
+                #[cfg(not(feature = "compiler"))]
+                let (file, name, cwasm, index) = cand;
+                let res = deserialize_verified_cwasm_with_index(eng, &cwasm, &name, Some(index));
+                #[cfg(feature = "compiler")]
+                {
+                    (file, name, res, fallback_wasm)
+                }
+                #[cfg(not(feature = "compiler"))]
+                {
+                    (file, name, res)
+                }
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    for item in hit_results {
+        #[cfg(feature = "compiler")]
+        let (file, name, res, fallback_wasm) = item;
+        #[cfg(not(feature = "compiler"))]
+        let (file, name, res) = item;
+        match res {
+            Ok(component) => {
+                components.insert(file, component);
+                cache_hits += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    plugin = %name,
+                    "prewarm artifact unusable ({err:#})"
+                );
+                #[cfg(feature = "compiler")]
+                if let Some((wasm, artifact)) = fallback_wasm {
+                    misses.push((file, name, wasm, artifact));
+                }
+            }
+        }
+    }
+
+    // Step 3 (cold misses only, `compiler` feature): lazily construct ONE Cranelift
+    // engine, compile misses, batch-update `manifest.txt`, drop engine + trim heap,
+    // and deserialize newly written `.cwasm` files into `engine`.
+    #[cfg(feature = "compiler")]
+    if !misses.is_empty() {
+        let compile_cfg = compiler_engine_config(&EngineConfigOptions::runtime(fuel))?;
+        let compile_engine = Engine::new(&compile_cfg)?;
+        let mut manifest_updates: Vec<(PathBuf, String)> = Vec::new();
+        let mut compiled_files: Vec<(PathBuf, String, PathBuf, Option<Vec<u8>>)> = Vec::new();
+
+        for (file, name, wasm, artifact) in misses {
+            match compile_engine.precompile_component(&wasm) {
+                Ok(compiled) => {
+                    cache_misses += 1;
+                    match write_artifact(&artifact, &compiled) {
+                        Ok(()) => {
+                            let digest = sha256_hex(&compiled);
+                            gc_artifacts(cache_dir, &name, &artifact);
+                            manifest_updates.push((artifact.clone(), digest));
+                            compiled_files.push((file, name, artifact, None));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                plugin = %name,
+                                artifact = %artifact.display(),
+                                "prewarm cache write failed: {err}"
+                            );
+                            compiled_files.push((file, name, artifact, Some(compiled)));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        plugin = %name,
+                        "plugin precompile failed {}: {err:#}",
+                        file.display()
+                    );
+                }
+            }
+        }
+        drop(compile_engine);
+
+        let manifest_ok = if !manifest_updates.is_empty() {
+            let refs: Vec<(&Path, &str)> = manifest_updates
+                .iter()
+                .map(|(p, h)| (p.as_path(), h.as_str()))
+                .collect();
+            match record_manifest_artifacts_batch(cache_dir, &refs) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %cache_dir.display(),
+                        "prewarm manifest batch write failed: {err}"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+
+        let fresh_index = ManifestIndex::load(cache_dir);
+        for (file, name, artifact, fallback_bytes) in compiled_files {
+            let comp = if manifest_ok && fallback_bytes.is_none() {
+                deserialize_verified_cwasm_with_index(&engine, &artifact, &name, Some(&fresh_index))
+            } else if let Some(bytes) = fallback_bytes {
+                // SAFETY: `bytes` were just produced by our matching compiler engine.
+                unsafe { Component::deserialize(&engine, &bytes) }
+            } else {
+                continue;
+            };
+            match comp {
+                Ok(c) => {
+                    tracing::info!("plugin precompiled: {}", file.display());
+                    components.insert(file, c);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        plugin = %name,
+                        "prewarm deserialize after compile failed: {err:#}"
+                    );
+                }
+            }
+        }
+        release_free_heap();
+    }
+
+    Ok(PrewarmedBundle {
+        engine,
+        fuel,
+        components,
+        cache_hits,
+        cache_misses,
+    })
 }
 use std::time::Duration;
 
@@ -652,8 +1246,155 @@ use parking_lot::Mutex;
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+/// RAII guard marking that a guest WASM call is actively executing on this host.
+/// The epoch ticker thread skips `engine.increment_epoch()` while idle so zero
+/// cross-core atomic writes happen between guest calls.
+pub(crate) struct GuestGuard<'a>(&'a AtomicBool);
+
+impl<'a> GuestGuard<'a> {
+    #[inline]
+    pub(crate) fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for GuestGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct CappedPipeInner {
+    dirty: AtomicBool,
+    total_written: AtomicUsize,
+    cap: usize,
+    buf: Mutex<Vec<u8>>,
+}
+
+/// Dirty-flagged bounded output pipe replacing `MemoryOutputPipe` for guest stdio.
+///
+/// Quiet guest calls check a single `AtomicBool` (0 locks, 0 allocations, 0 buffer
+/// copies). Draining moves pending bytes out instead of cloning historical output.
+#[derive(Clone)]
+struct CappedOutputPipe(Arc<CappedPipeInner>);
+
+impl CappedOutputPipe {
+    fn new(cap: usize) -> Self {
+        Self(Arc::new(CappedPipeInner {
+            dirty: AtomicBool::new(false),
+            total_written: AtomicUsize::new(0),
+            cap,
+            buf: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn write_slice(&self, data: &[u8]) -> Result<usize, wasmtime_wasi::p2::StreamError> {
+        let mut buf = self.0.buf.lock();
+        let total = self.0.total_written.load(Ordering::Relaxed);
+        let remaining = self.0.cap.saturating_sub(total);
+        if data.len() > remaining {
+            return Err(wasmtime_wasi::p2::StreamError::Trap(wasmtime::format_err!(
+                "write beyond capacity of CappedOutputPipe"
+            )));
+        }
+        if !data.is_empty() {
+            buf.extend_from_slice(data);
+            self.0
+                .total_written
+                .store(total + data.len(), Ordering::Relaxed);
+            self.0.dirty.store(true, Ordering::Release);
+        }
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn take_if_dirty(&self) -> Option<Vec<u8>> {
+        if !self.0.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let mut buf = self.0.buf.lock();
+        if buf.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut *buf))
+    }
+}
+
+impl wasmtime_wasi::cli::IsTerminal for CappedOutputPipe {
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl wasmtime_wasi::cli::StdoutStream for CappedOutputPipe {
+    fn p2_stream(&self) -> Box<dyn wasmtime_wasi::p2::OutputStream> {
+        Box::new(self.clone())
+    }
+
+    fn async_stream(&self) -> Box<dyn tokio::io::AsyncWrite + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+#[wasmtime_wasi::async_trait]
+impl wasmtime_wasi::p2::Pollable for CappedOutputPipe {
+    async fn ready(&mut self) {}
+}
+
+impl wasmtime_wasi::p2::OutputStream for CappedOutputPipe {
+    fn write(&mut self, bytes: bytes::Bytes) -> wasmtime_wasi::p2::StreamResult<()> {
+        self.write_slice(&bytes).map(|_| ())
+    }
+
+    fn flush(&mut self) -> wasmtime_wasi::p2::StreamResult<()> {
+        Ok(())
+    }
+
+    fn check_write(&mut self) -> wasmtime_wasi::p2::StreamResult<usize> {
+        let total = self.0.total_written.load(Ordering::Relaxed);
+        if total < self.0.cap {
+            Ok(self.0.cap - total)
+        } else {
+            Err(wasmtime_wasi::p2::StreamError::Closed)
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for CappedOutputPipe {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut buf = self.0.buf.lock();
+        let total = self.0.total_written.load(Ordering::Relaxed);
+        let amt = data.len().min(self.0.cap.saturating_sub(total));
+        if amt > 0 {
+            buf.extend_from_slice(&data[..amt]);
+            self.0.total_written.store(total + amt, Ordering::Relaxed);
+            self.0.dirty.store(true, Ordering::Release);
+        }
+        std::task::Poll::Ready(Ok(amt))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
 
 pub mod anticheat_host;
 pub mod events;
@@ -778,15 +1519,51 @@ pub mod runtime_tuning {
     });
 }
 
+/// Optional host import (`beichenmc:fast-batch@0.1.0`) exposing batched,
+/// lightweight player state, permission checks, inventory summaries, and
+/// per-handler listening toggles without modifying the frozen `0.14.0` WIT surface.
+pub mod fast_batch {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-fast-batch",
+        imports: { default: trappable },
+    });
+}
+
 use arena::beichenmc::arena::arena as arena_wit;
 use bedrock::beichenmc::bedrock::host as bedrock_wit;
 use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
+use fast_batch::beichenmc::fast_batch::fast_host as fast_host_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
 use runtime_tuning::beichenmc::runtime_tuning::runtime_tuning as runtime_tuning_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
+
+pub use fast_host_wit::{ItemSummary, LightPlayerState};
+
+/// Host-side lookup methods backing `beichenmc:fast-batch@0.1.0/fast-host`.
+///
+/// Default implementations return empty/false/0 so synthetic test contexts stay
+/// concise while production `ServerCtx` provides direct zero-overhead implementations.
+pub trait FastHostLookup {
+    fn fast_online_player_states(&mut self) -> Vec<LightPlayerState> {
+        Vec::new()
+    }
+
+    fn fast_has_permissions_batch(&mut self, _player: &str, nodes: &[String]) -> Vec<bool> {
+        vec![false; nodes.len()]
+    }
+
+    fn fast_has_permissions_mask(&mut self, _player: &str, _nodes: &[String]) -> u64 {
+        0
+    }
+
+    fn fast_get_item_summaries(&mut self, _player: &str) -> Vec<ItemSummary> {
+        Vec::new()
+    }
+}
 
 /// Identity captured from the exact open menu an event was raised for.
 #[derive(Clone, Debug)]
@@ -925,6 +1702,7 @@ pub trait PluginCtx:
     Send
     + 'static
     + GuiInstanceLookup
+    + FastHostLookup
     + arena_wit::Host
     + bedrock_wit::Host
     + bedrock_types_wit::Host
@@ -961,6 +1739,7 @@ impl<T> PluginCtx for T where
     T: Send
         + 'static
         + GuiInstanceLookup
+        + FastHostLookup
         + arena_wit::Host
         + bedrock_wit::Host
         + bedrock_types_wit::Host
@@ -1035,7 +1814,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            epoch_tick: Duration::from_millis(1),
+            epoch_tick: Duration::from_millis(5),
             call_budget: Duration::from_millis(25),
             // Guest CPU, not wall time: instantiation's component start plus a
             // `on-enable` that fills tables and registers handlers can burn real
@@ -1126,12 +1905,65 @@ struct Task {
     period: Option<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Scheduler {
     tasks: Vec<Task>,
     /// Per-plugin next task id.
     next_id: HashMap<usize, u32>,
     tick: u64,
+    /// Earliest `due` tick across `tasks` (`u64::MAX` when empty) for O(1) idle skip.
+    next_due_tick: u64,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self {
+            tasks: Vec::new(),
+            next_id: HashMap::new(),
+            tick: 0,
+            next_due_tick: u64::MAX,
+        }
+    }
+}
+
+impl Scheduler {
+    #[inline]
+    fn recompute_next_due(&mut self) {
+        self.next_due_tick = self.tasks.iter().map(|t| t.due).min().unwrap_or(u64::MAX);
+    }
+
+    /// Advance `tick` by 1 and take all due tasks in `(id, plugin)` order as `(plugin, id)`.
+    fn take_due(&mut self) -> Vec<(usize, u32)> {
+        self.tick += 1;
+        let tick = self.tick;
+        if tick < self.next_due_tick {
+            return Vec::new();
+        }
+        let mut due: Vec<(usize, u32)> = Vec::new();
+        let mut next_due = u64::MAX;
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if self.tasks[i].due <= tick {
+                let t = &mut self.tasks[i];
+                due.push((t.plugin, t.id));
+                if let Some(period) = t.period {
+                    t.due = tick + period as u64;
+                    next_due = next_due.min(t.due);
+                    i += 1;
+                } else {
+                    self.tasks.swap_remove(i);
+                }
+            } else {
+                next_due = next_due.min(self.tasks[i].due);
+                i += 1;
+            }
+        }
+        self.next_due_tick = next_due;
+        if due.len() > 1 {
+            due.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        due
+    }
 }
 
 /// Per-plugin store data. `C` is the server's per-plugin host context
@@ -1146,10 +1978,8 @@ pub struct StoreData<C> {
     table: ResourceTable,
     limits: StoreLimits,
     /// Guest stdout/stderr capture, drained to `log::Host::log` after calls.
-    stdout_pipe: MemoryOutputPipe,
-    stderr_pipe: MemoryOutputPipe,
-    stdout_read: usize,
-    stderr_read: usize,
+    stdout_pipe: CappedOutputPipe,
+    stderr_pipe: CappedOutputPipe,
     /// Shared handler registry (written by `events.register`).
     registry: Arc<Mutex<Registry>>,
     /// Shared scheduler (written by the `scheduler` imports).
@@ -1166,11 +1996,14 @@ pub struct StoreData<C> {
     /// safety cap bounds that undercount.
     ///
     /// `call_cpu_start` snapshots `(thread_cpu, host_wall_at_snapshot)` lazily on the first epoch tick
-    /// (or eagerly at `arm` when profiling or when `budget <= 2ms`); `call_start` snapshots the call's start;
+    /// (or eagerly at `arm` when profiling or when `budget <= 2ms`); `call_start` snapshots the call's start
+    /// lazily on the first epoch tick (or eagerly when profiling or `budget <= 2ms`) so sub-5 ms calls pay
+    /// zero `clock_gettime` syscalls; `last_epoch_check` tracks `(wall, cpu)` between consecutive epoch ticks;
     /// `host_wall` is the sum of the outermost host-import windows (`host_started` is the open one; `host_depth`
     /// tracks nested guest round-trips from host code); `budget` is the guest-only grant.
     call_cpu_start: Option<(Duration, Duration)>,
-    call_start: std::time::Instant,
+    call_start: Option<std::time::Instant>,
+    last_epoch_check: Option<(std::time::Instant, Duration)>,
     budget: Duration,
     host_wall: Duration,
     host_depth: u32,
@@ -1188,20 +2021,19 @@ impl<C: Send + 'static> WasiView for StoreData<C> {
 
 impl<C: PluginCtx> StoreData<C> {
     /// Forward any bytes the guest printed since the last call to the log.
-    /// `MemoryOutputPipe` is append-only and capped; we track a read offset.
+    /// Quiet calls pay only two atomic flag loads (zero locks, zero allocations).
+    #[inline]
     fn drain_stdio(&mut self) {
         for is_err in [false, true] {
-            let (read, buf) = if is_err {
-                (&mut self.stderr_read, self.stderr_pipe.contents())
+            let Some(bytes) = (if is_err {
+                self.stderr_pipe.take_if_dirty()
             } else {
-                (&mut self.stdout_read, self.stdout_pipe.contents())
-            };
-            if buf.len() <= *read {
+                self.stdout_pipe.take_if_dirty()
+            }) else {
                 continue;
-            }
-            let chunk = String::from_utf8_lossy(&buf[*read..]);
-            let chunk = chunk.trim_end().to_owned();
-            *read = buf.len();
+            };
+            let chunk = String::from_utf8_lossy(&bytes);
+            let chunk = chunk.trim_end();
             if chunk.is_empty() {
                 continue;
             }
@@ -1231,6 +2063,47 @@ impl<C: PluginCtx> gui_context_wit::Host for StoreData<C> {
     }
 }
 
+impl<C: PluginCtx> fast_host_wit::Host for StoreData<C> {
+    fn online_player_states(&mut self) -> wasmtime::Result<Vec<LightPlayerState>> {
+        Ok(self.ctx.fast_online_player_states())
+    }
+
+    fn has_permissions_batch(
+        &mut self,
+        player: String,
+        nodes: Vec<String>,
+    ) -> wasmtime::Result<Vec<bool>> {
+        Ok(self.ctx.fast_has_permissions_batch(&player, &nodes))
+    }
+
+    fn has_permissions_mask(
+        &mut self,
+        player: String,
+        nodes: Vec<String>,
+    ) -> wasmtime::Result<u64> {
+        Ok(self.ctx.fast_has_permissions_mask(&player, &nodes))
+    }
+
+    fn get_item_summaries(&mut self, player: String) -> wasmtime::Result<Vec<ItemSummary>> {
+        Ok(self.ctx.fast_get_item_summaries(&player))
+    }
+
+    fn set_handler_listening(&mut self, handler: u32, listening: bool) -> wasmtime::Result<()> {
+        let mut reg = self.registry.lock();
+        let mut changed = false;
+        for h in &mut reg.handlers {
+            if h.plugin == self.plugin_idx && h.id == handler && h.listening != listening {
+                h.listening = listening;
+                changed = true;
+            }
+        }
+        if changed {
+            reg.muted_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 impl<C: Send + 'static> wit::events::Host for StoreData<C> {
     fn register(
         &mut self,
@@ -1254,6 +2127,7 @@ impl<C: Send + 'static> wit::events::Host for StoreData<C> {
             priority,
             ignore_cancelled,
             id,
+            listening: true,
         });
         Ok(id)
     }
@@ -1310,6 +2184,7 @@ impl<C: Send + 'static> wit::scheduler::Host for StoreData<C> {
             due,
             period: None,
         });
+        sched.next_due_tick = sched.next_due_tick.min(due);
         Ok(id)
     }
 
@@ -1318,21 +2193,35 @@ impl<C: Send + 'static> wit::scheduler::Host for StoreData<C> {
         let id = sched.next_id.entry(self.plugin_idx).or_insert(0);
         let id = *id;
         *sched.next_id.get_mut(&self.plugin_idx).unwrap() = id + 1;
-        let due = sched.tick + delay_ticks as u64;
+        let period = period_ticks.max(1);
+        // C2: stagger periodic timers across plugins when `period >= 10 && delay == period`
+        // so multi-plugin fleets spread across ticks instead of colliding on `% 20 == 0` / `% 100 == 0`.
+        // `plugin_idx == 0` adds 0, preserving exact tick timing for single-plugin tests.
+        let stagger = if period >= 10 && delay_ticks == period {
+            (self.plugin_idx as u64) % (period as u64)
+        } else {
+            0
+        };
+        let due = sched.tick + delay_ticks as u64 + stagger;
         sched.tasks.push(Task {
             plugin: self.plugin_idx,
             id,
             due,
-            period: Some(period_ticks.max(1)),
+            period: Some(period),
         });
+        sched.next_due_tick = sched.next_due_tick.min(due);
         Ok(id)
     }
 
     fn cancel_task(&mut self, task: u32) -> wasmtime::Result<()> {
         let mut sched = self.scheduler.lock();
+        let before = sched.tasks.len();
         sched
             .tasks
             .retain(|t| !(t.plugin == self.plugin_idx && t.id == task));
+        if sched.tasks.len() != before {
+            sched.recompute_next_due();
+        }
         Ok(())
     }
 }
@@ -1367,6 +2256,8 @@ struct LoadedPlugin<C: 'static> {
     tick_batch: Option<tick_batch::Extension>,
     /// Optional `beichenmc:block-physics@0.1.0` guest export (`None` for legacy guests).
     block_physics: Option<block_physics::BlockPhysicsExtension>,
+    /// Whether `store.call_hook(...)` has been installed (lazy: only when profiling is enabled).
+    call_hook_installed: bool,
     name: String,
     file: PathBuf,
     enabled: bool,
@@ -1375,6 +2266,14 @@ struct LoadedPlugin<C: 'static> {
     /// Per-plugin [`Limits`] (manifest `[limits]`); every guest call arms
     /// the store with these, not the host defaults.
     limits: Limits,
+}
+
+/// Pre-linked component (`Component` + `InstancePre`) produced in parallel via
+/// [`PluginHost::prepare_components_parallel`] and consumed by
+/// [`PluginHost::load_prepared_with_limits`].
+pub struct PreparedComponent<C: 'static> {
+    component: Component,
+    pre: wasmtime::component::InstancePre<StoreData<C>>,
 }
 
 /// The plugin host. Owns one wasmtime [`Engine`], the epoch ticker thread,
@@ -1397,6 +2296,13 @@ pub struct PluginHost<C: 'static> {
     kind_bands: Vec<[std::ops::Range<usize>; 3]>,
     /// Bitmask (`1u128 << kind_index`) of kinds in `enabled_kinds` for O(1) `has_enabled_handler`.
     enabled_kind_mask: u128,
+    /// Bitmask (`1u128 << kind_index`) of kinds handled by at least one enabled, unmuted
+    /// plugin that does NOT export `beichenmc:tick-batch@0.1.0` (O(1) `has_unbatched_handler`).
+    unbatched_kind_mask: u128,
+    /// Cached `any_supports_tick_batch` flag (updated in `rebuild_enabled_kinds`).
+    has_tick_batch: bool,
+    /// Cached `any_supports_block_physics` flag (updated in `rebuild_enabled_kinds`).
+    has_block_physics: bool,
     /// Monotonic counter bumped whenever `enabled_kinds` changes (so `Plugins::publish_listen` skips no-ops).
     listen_version: u64,
     /// The [`EventKind`]s with at least one handler on an *enabled* plugin
@@ -1415,6 +2321,8 @@ pub struct PluginHost<C: 'static> {
     registry: Arc<Mutex<Registry>>,
     scheduler: Arc<Mutex<Scheduler>>,
     ticker_stop: Arc<AtomicBool>,
+    /// True while a guest WASM call is actively executing; gates `increment_epoch`.
+    in_guest: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
     /// Compiled-artifact cache (`<plugins>/.compiled` on the server): when
     /// set, `component_for` deserializes a warm artifact instead of
@@ -1450,10 +2358,27 @@ impl<C: PluginCtx> PluginHost<C> {
         factory: impl FnMut(&str) -> C + Send + 'static,
         limits: Limits,
     ) -> wasmtime::Result<Self> {
-        let cfg = engine_config(limits.fuel_per_call.is_some())?;
+        let metered = limits.fuel_per_call.is_some();
+        let cfg = runtime_engine_config(&EngineConfigOptions::runtime(metered))?;
         let engine = Engine::new(&cfg)?;
+        Self::with_prewarmed_engine(factory, limits, engine, 0, 0)
+    }
+
+    /// Create a host adopting an already-constructed runtime [`Engine`] (e.g.
+    /// from [`prewarm_bundle`]) so pre-deserialized [`Component`]s link and
+    /// instantiate without a second Engine or second `.cwasm` verification pass.
+    pub fn with_prewarmed_engine(
+        factory: impl FnMut(&str) -> C + Send + 'static,
+        limits: Limits,
+        engine: Engine,
+        cache_hits: u64,
+        cache_misses: u64,
+    ) -> wasmtime::Result<Self> {
+        let metered = limits.fuel_per_call.is_some();
         #[cfg(feature = "compiler")]
-        let compat = compat_key(&engine);
+        let compat = compat_key_for(metered)?;
+        #[cfg(not(feature = "compiler"))]
+        let _ = metered;
 
         type S<C> = StoreData<C>;
         let mut linker = Linker::<StoreData<C>>::new(&engine);
@@ -1464,6 +2389,7 @@ impl<C: PluginCtx> PluginHost<C> {
         wit::events::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
         wit::scheduler::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
         gui_context_wit::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
+        fast_host_wit::add_to_linker::<S<C>, HasSelf<S<C>>>(&mut linker, |d| d)?;
         // Server-facing interfaces: registered against the context.
         arena_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         bedrock_types_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -1496,16 +2422,20 @@ impl<C: PluginCtx> PluginHost<C> {
         wit::region_jobs::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
 
         let ticker_stop = Arc::new(AtomicBool::new(false));
+        let in_guest = Arc::new(AtomicBool::new(false));
         let ticker = {
             let engine = engine.clone();
             let stop = ticker_stop.clone();
+            let active = in_guest.clone();
             let tick = limits.epoch_tick;
             std::thread::Builder::new()
                 .name("beichen-plugin-epoch".into())
                 .spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(tick);
-                        engine.increment_epoch();
+                        if active.load(Ordering::Acquire) {
+                            engine.increment_epoch();
+                        }
                     }
                 })
                 .map_err(|e| wasmtime::Error::msg(format!("spawn epoch ticker: {e}")))?
@@ -1525,6 +2455,9 @@ impl<C: PluginCtx> PluginHost<C> {
             active_handlers: Vec::new(),
             kind_bands: vec![[0..0, 0..0, 0..0]; events::NUM_KINDS],
             enabled_kind_mask: 0,
+            unbatched_kind_mask: 0,
+            has_tick_batch: false,
+            has_block_physics: false,
             listen_version: 1,
             enabled_kinds: Arc::from(Vec::new()),
             muted: Vec::new(),
@@ -1533,14 +2466,85 @@ impl<C: PluginCtx> PluginHost<C> {
             registry: Arc::new(Mutex::new(registry)),
             scheduler: Arc::new(Mutex::new(Scheduler::default())),
             ticker_stop,
+            in_guest,
             ticker: Some(ticker),
             cache_dir: None,
             vanilla_data_dir: None,
             #[cfg(feature = "compiler")]
             compat,
-            cache_hits: 0,
-            cache_misses: 0,
+            cache_hits,
+            cache_misses,
         })
+    }
+
+    /// Pre-link a batch of prewarmed components in parallel (`linker.instantiate_pre`)
+    /// so sequential `on-enable` calls skip redundant component typechecking/linking.
+    pub fn prepare_components_parallel(
+        &self,
+        components: HashMap<PathBuf, Component>,
+    ) -> HashMap<PathBuf, wasmtime::Result<PreparedComponent<C>>> {
+        if components.is_empty() {
+            return HashMap::new();
+        }
+        std::thread::scope(|s| {
+            let linker = &self.linker;
+            let mut handles = Vec::with_capacity(components.len());
+            for (path, component) in components {
+                handles.push(s.spawn(move || {
+                    let res = linker
+                        .instantiate_pre(&component)
+                        .map(|pre| PreparedComponent { component, pre });
+                    (path, res)
+                }));
+            }
+            let mut out = HashMap::with_capacity(handles.len());
+            for h in handles {
+                if let Ok((path, res)) = h.join() {
+                    out.insert(path, res);
+                }
+            }
+            out
+        })
+    }
+
+    /// Load a plugin from a [`PreparedComponent`] produced by [`Self::prepare_components_parallel`],
+    /// skipping file I/O, SHA-256 verification, deserialization, and linking.
+    pub fn load_prepared_with_limits(
+        &mut self,
+        file: impl AsRef<Path>,
+        prepared: PreparedComponent<C>,
+        limits: Limits,
+        prepare: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
+        let file = file.as_ref();
+        let name = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "plugin".into());
+        if self.slot_of(&name).is_some() {
+            return Err(wasmtime::Error::msg(format!(
+                "{name}: plugin is already loaded (use reload)"
+            )));
+        }
+        if limits.fuel_per_call.is_some() && self.limits.fuel_per_call.is_none() {
+            return Err(wasmtime::Error::msg(format!(
+                "{name}: manifest sets fuel_per_call but this host was built without fuel metering"
+            )));
+        }
+        let slot_idx = self
+            .plugins
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.plugins.len());
+        self.load_component_into_slot_inner(
+            slot_idx,
+            file,
+            name,
+            prepared.component,
+            Some(prepared.pre),
+            limits,
+            prepare,
+        )
     }
 
     /// Compiled-artifact cache directory (`<plugins>/.compiled` in
@@ -1622,8 +2626,18 @@ impl<C: PluginCtx> PluginHost<C> {
 
         #[cfg(feature = "compiler")]
         {
+            let metered = self.limits.fuel_per_call.is_some();
             let Some(dir) = self.cache_dir.clone() else {
-                return Component::from_file(&self.engine, file);
+                let bytes = std::fs::read(file)?;
+                let compile_cfg = compiler_engine_config(&EngineConfigOptions::runtime(metered))?;
+                let compile_engine = Engine::new(&compile_cfg)?;
+                let compiled = compile_engine.precompile_component(&bytes)?;
+                drop(compile_engine);
+                // SAFETY: `compiled` was just produced by a matching Wasmtime compiler engine.
+                let component = unsafe { Component::deserialize(&self.engine, &compiled) }?;
+                drop(compiled);
+                release_free_heap();
+                return Ok(component);
             };
             let bytes = std::fs::read(file)?;
             let artifact = artifact_path(&dir, name, &bytes, self.compat);
@@ -1643,20 +2657,37 @@ impl<C: PluginCtx> PluginHost<C> {
                 }
             }
             self.cache_misses += 1;
-            let component = Component::new(&self.engine, &bytes)?;
-            if let Ok(compiled) = component.serialize() {
-                let stored = write_artifact(&artifact, &compiled)
-                    .and_then(|()| record_manifest_artifact(&dir, &artifact, &compiled).map(|_| ()));
-                if let Err(e) = stored {
+            let compile_cfg = compiler_engine_config(&EngineConfigOptions::runtime(metered))?;
+            let compile_engine = Engine::new(&compile_cfg)?;
+            let compiled = compile_engine.precompile_component(&bytes)?;
+            drop(compile_engine);
+            let stored = write_artifact(&artifact, &compiled)
+                .and_then(|()| record_manifest_artifact(&dir, &artifact, &compiled).map(|_| ()));
+            let component = match stored {
+                Ok(()) => {
+                    gc_artifacts(&dir, name, &artifact);
+                    // Prefer deserializing from the verified `.cwasm` file so Linux gets
+                    // file-backed `RssFile` + `memory_init_cow` even on a cold boot.
+                    match deserialize_verified_cwasm(&self.engine, &artifact, name) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            // SAFETY: `compiled` was just produced by a matching compiler engine.
+                            unsafe { Component::deserialize(&self.engine, &compiled) }?
+                        }
+                    }
+                }
+                Err(e) => {
                     tracing::warn!(
                         plugin = %name,
                         artifact = %artifact.display(),
                         "plugin cache write failed: {e}"
                     );
-                } else {
-                    gc_artifacts(&dir, name, &artifact);
+                    // SAFETY: `compiled` was just produced by a matching compiler engine.
+                    unsafe { Component::deserialize(&self.engine, &compiled) }?
                 }
-            }
+            };
+            drop(compiled);
+            release_free_heap();
             Ok(component)
         }
 
@@ -1825,9 +2856,13 @@ impl<C: PluginCtx> PluginHost<C> {
         if let Some(mut p) = self.plugins[slot_idx].take() {
             let name = p.name.clone();
             if p.enabled {
+                let metered = self.limits.fuel_per_call.is_some();
                 before_disable(&mut p.store.data_mut().ctx);
-                Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-                let res = p.bindings.call_on_disable(&mut p.store);
+                Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+                let res = {
+                    let _guest = GuestGuard::enter(&self.in_guest);
+                    p.bindings.call_on_disable(&mut p.store)
+                };
                 p.store.data_mut().drain_stdio();
                 if let Err(e) = res {
                     tracing::warn!(plugin = %name, "wasm plugin on-disable trapped during unload: {e:#}");
@@ -1841,12 +2876,62 @@ impl<C: PluginCtx> PluginHost<C> {
         self.refresh_handlers();
     }
 
+    /// Install the profiling `call_hook` on `store` (lazy: only attached when
+    /// `stats::profiling()` is turned on so normal unprofiled execution takes
+    /// Wasmtime's inline `self.call_hook.is_none()` fast path with zero `clock_gettime`).
+    fn install_call_hook(store: &mut Store<StoreData<C>>) {
+        store.call_hook(
+            move |mut store: wasmtime::StoreContextMut<'_, StoreData<C>>,
+                  hook: wasmtime::CallHook| {
+                if !stats::profiling() {
+                    return Ok(());
+                }
+                if hook.entering_host() {
+                    let d = store.data_mut();
+                    if d.host_depth == 0 {
+                        d.host_started = Some(std::time::Instant::now());
+                    }
+                    d.host_depth += 1;
+                } else if hook.exiting_host() {
+                    let d = store.data_mut();
+                    if d.host_depth > 0 {
+                        d.host_depth -= 1;
+                        if d.host_depth == 0 {
+                            if let Some(t) = d.host_started.take() {
+                                let elapsed = t.elapsed();
+                                d.host_wall += elapsed;
+                                if elapsed >= Duration::from_micros(50) || stats::profiling() {
+                                    stats::record_host_window(elapsed);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
     fn load_component_into_slot(
         &mut self,
         plugin_idx: usize,
         file: &Path,
         name: String,
         component: Component,
+        limits: Limits,
+        prepare: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
+        self.load_component_into_slot_inner(plugin_idx, file, name, component, None, limits, prepare)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_component_into_slot_inner(
+        &mut self,
+        plugin_idx: usize,
+        file: &Path,
+        name: String,
+        component: Component,
+        pre: Option<wasmtime::component::InstancePre<StoreData<C>>>,
         limits: Limits,
         prepare: impl FnOnce(&mut C),
     ) -> wasmtime::Result<()> {
@@ -1861,8 +2946,8 @@ impl<C: PluginCtx> PluginHost<C> {
             &format!("plugin:{name}"),
         );
 
-        let stdout_pipe = MemoryOutputPipe::new(limits.stdio_bytes);
-        let stderr_pipe = MemoryOutputPipe::new(limits.stdio_bytes);
+        let stdout_pipe = CappedOutputPipe::new(limits.stdio_bytes);
+        let stderr_pipe = CappedOutputPipe::new(limits.stdio_bytes);
         let mut wasi_builder = WasiCtx::builder();
         wasi_builder
             .stdout(stdout_pipe.clone())
@@ -1916,12 +3001,11 @@ impl<C: PluginCtx> PluginHost<C> {
             limits: store_limits,
             stdout_pipe,
             stderr_pipe,
-            stdout_read: 0,
-            stderr_read: 0,
             registry: Arc::clone(&self.registry),
             scheduler: Arc::clone(&self.scheduler),
             call_cpu_start: None,
-            call_start: std::time::Instant::now(),
+            call_start: None,
+            last_epoch_check: None,
             budget: Duration::ZERO,
             host_wall: Duration::ZERO,
             host_depth: 0,
@@ -1929,51 +3013,49 @@ impl<C: PluginCtx> PluginHost<C> {
         };
         let mut store = Store::new(&self.engine, data);
         store.limiter(|d| &mut d.limits);
-        // Guest-only call budget (`Limits::call_budget`). The guest's CPU is the thread's CPU clock, read here at each epoch tick
-        // (`thread_cpu_now`), less the wall time of the host-import windows (`host_wall`, which stands in for their CPU, see
-        // `StoreData`). A healthy guest that is descheduled is not charged for the time it waited. A stalled or slow import never counts
-        // against the guest (`tests/host.rs` `slow_host_import_does_not_consume_the_call_budget`,
-        // `many_fast_host_imports_do_not_consume_the_call_budget`). Wall time is kept as a `WALL_SAFETY_FACTOR` × budget safety cap, so a
-        // hung guest still traps. Nested guest round-trips from host code (canonical-ABI `realloc`) re-enter wasm through the same
-        // transitions, so only the host-side windows are paused.
-        store.call_hook(
-            move |mut store: wasmtime::StoreContextMut<'_, StoreData<C>>,
-                  hook: wasmtime::CallHook| {
-                if hook.entering_host() {
-                    let d = store.data_mut();
-                    if d.host_depth == 0 {
-                        d.host_started = Some(std::time::Instant::now());
-                    }
-                    d.host_depth += 1;
-                } else if hook.exiting_host() {
-                    let d = store.data_mut();
-                    if d.host_depth > 0 {
-                        d.host_depth -= 1;
-                        if d.host_depth == 0 {
-                            if let Some(t) = d.host_started.take() {
-                                let elapsed = t.elapsed();
-                                d.host_wall += elapsed;
-                                stats::record_host_window(elapsed);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            },
-        );
+        // C1: attach `store.call_hook` lazily ONLY when profiling is active so
+        // unprofiled hot paths take Wasmtime's inline `call_hook.is_none()` fast path
+        // with zero `clock_gettime` and zero `Box<dyn FnMut>` dispatch per host import.
+        let call_hook_installed = if stats::profiling() {
+            Self::install_call_hook(&mut store);
+            true
+        } else {
+            false
+        };
         store.epoch_deadline_callback(move |mut store: wasmtime::StoreContextMut<'_, StoreData<C>>| {
             let d = store.data_mut();
-            let guest_wall = d.call_start.elapsed().saturating_sub(d.host_wall);
+            let now = std::time::Instant::now();
+            let cpu_now = thread_cpu_now();
+            if !stats::profiling() && stats::has_host_name() {
+                if let Some((prev_wall, prev_cpu)) = d.last_epoch_check {
+                    let wall_delta = now.saturating_duration_since(prev_wall);
+                    let cpu_delta = cpu_now.saturating_sub(prev_cpu);
+                    // Detect stalled/blocking host imports (wall jumped far past an epoch
+                    // tick while thread CPU barely moved) for slow-tick attribution without
+                    // needing a per-import `call_hook`.
+                    if wall_delta >= Duration::from_millis(20) && cpu_delta * 2 < wall_delta {
+                        stats::record_host_window(wall_delta);
+                    }
+                }
+            }
+            d.last_epoch_check = Some((now, cpu_now));
+            let guest_wall = match d.call_start {
+                Some(t0) => now.saturating_duration_since(t0).saturating_sub(d.host_wall),
+                None => {
+                    d.call_start = Some(now);
+                    Duration::ZERO
+                }
+            };
             let cap = d.budget.saturating_mul(WALL_SAFETY_FACTOR);
             let guest_cpu = match d.call_cpu_start {
-                Some((cpu_start, host_at_start)) => thread_cpu_now()
+                Some((cpu_start, host_at_start)) => cpu_now
                     .saturating_sub(cpu_start)
                     .saturating_sub(d.host_wall.saturating_sub(host_at_start)),
                 None => {
                     // Single thread: guest_cpu <= guest_wall. Latch thread CPU on the first
                     // epoch tick so spinning guests measure exact CPU from here while short calls
                     // avoid the CLOCK_THREAD_CPUTIME_ID syscall completely.
-                    d.call_cpu_start = Some((thread_cpu_now(), d.host_wall));
+                    d.call_cpu_start = Some((cpu_now, d.host_wall));
                     Duration::ZERO
                 }
             };
@@ -1993,9 +3075,16 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(wasmtime::UpdateDeadline::Continue(1))
             }
         });
-        Self::arm(&limits, &mut store, limits.load_budget);
+        let metered = self.limits.fuel_per_call.is_some();
+        Self::arm(&limits, metered, &mut store, limits.load_budget);
 
-        let instance = match self.linker.instantiate(&mut store, &component) {
+        let instance = match {
+            let _guest = GuestGuard::enter(&self.in_guest);
+            match pre {
+                Some(pre) => pre.instantiate(&mut store),
+                None => self.linker.instantiate(&mut store, &component),
+            }
+        } {
             Ok(inst) => inst,
             Err(e) => {
                 self.rollback_registrations(plugin_idx);
@@ -2021,14 +3110,17 @@ impl<C: PluginCtx> PluginHost<C> {
         // budget: instantiation (the component's start function) and
         // `on-enable` each get their own guest-CPU window, so an
         // instantiation that burns budget does not strangle enable.
-        Self::arm(&limits, &mut store, limits.load_budget);
+        Self::arm(&limits, metered, &mut store, limits.load_budget);
         prepare(&mut store.data_mut().ctx);
         {
             let mut reg = self.registry.lock();
             reg.in_enable = true;
             reg.enabling = Some(plugin_idx);
         }
-        let enable_res = bindings.call_on_enable(&mut store);
+        let enable_res = {
+            let _guest = GuestGuard::enter(&self.in_guest);
+            bindings.call_on_enable(&mut store)
+        };
         {
             let mut reg = self.registry.lock();
             reg.in_enable = false;
@@ -2057,6 +3149,7 @@ impl<C: PluginCtx> PluginHost<C> {
             bindings,
             tick_batch,
             block_physics,
+            call_hook_installed,
             name,
             file: file.to_path_buf(),
             enabled: true,
@@ -2087,19 +3180,63 @@ impl<C: PluginCtx> PluginHost<C> {
         self.rebuild_enabled_kinds(true);
     }
 
+    /// Toggle a single registered handler's listening flag on `plugin`.
+    pub fn set_handler_listening(&mut self, plugin: &str, handler_id: u32, listening: bool) {
+        let Some(plugin_idx) = self.slot_of(plugin) else {
+            return;
+        };
+        let mut changed = false;
+        {
+            let mut reg = self.registry.lock();
+            for h in &mut reg.handlers {
+                if h.plugin == plugin_idx && h.id == handler_id && h.listening != listening {
+                    h.listening = listening;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            for h in &mut self.handlers {
+                if h.plugin == plugin_idx && h.id == handler_id {
+                    h.listening = listening;
+                }
+            }
+            self.rebuild_enabled_kinds(true);
+        }
+    }
+
     /// Recompute [`Self::enabled_kinds`] (and optionally the `(kind, band)`
-    /// dispatch index) from the handler table and the plugins' enabled flags.
+    /// dispatch index), plus cached `has_tick_batch`, `has_block_physics`, and
+    /// `unbatched_kind_mask` from the handler table and the plugins' enabled flags.
     /// `rebuild_index` is `false` on trap-disable inside an active dispatch
     /// loop so in-flight slice indices remain valid (`!enabled` skips trapped
     /// plugins inline).
     fn rebuild_enabled_kinds(&mut self, rebuild_index: bool) {
         let mut kinds: Vec<EventKind> = Vec::new();
         let mut mask: u128 = 0;
+        let mut unbatched_mask: u128 = 0;
         let has_muted = !self.muted.is_empty();
         let mut counts = [[0usize; 3]; events::NUM_KINDS];
 
+        self.has_tick_batch = self
+            .plugins
+            .iter()
+            .flatten()
+            .any(|p| p.enabled && p.tick_batch.is_some());
+        self.has_block_physics = self
+            .plugins
+            .iter()
+            .flatten()
+            .any(|p| p.enabled && p.block_physics.is_some());
+
         for h in &self.handlers {
-            if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
+            if !h.listening {
+                continue;
+            }
+            let Some(p) = self.plugins.get(h.plugin).and_then(Option::as_ref) else {
+                continue;
+            };
+            if !p.enabled {
                 continue;
             }
             if has_muted && self.muted.contains(&(h.plugin, h.kind)) {
@@ -2111,11 +3248,15 @@ impl<C: PluginCtx> PluginHost<C> {
                 mask |= bit;
                 kinds.push(h.kind);
             }
+            if p.tick_batch.is_none() {
+                unbatched_mask |= bit;
+            }
             if rebuild_index {
                 counts[ki][events::band_index(h.priority)] += 1;
             }
         }
 
+        self.unbatched_kind_mask = unbatched_mask;
         if self.enabled_kinds.as_ref() != kinds.as_slice() {
             self.enabled_kinds = Arc::from(kinds);
             self.enabled_kind_mask = mask;
@@ -2141,6 +3282,9 @@ impl<C: PluginCtx> PluginHost<C> {
                 let dummy = self.handlers[0];
                 self.active_handlers.resize(offset, dummy);
                 for &h in &self.handlers {
+                    if !h.listening {
+                        continue;
+                    }
                     if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
                         continue;
                     }
@@ -2187,38 +3331,69 @@ impl<C: PluginCtx> PluginHost<C> {
         self.registry.lock().incoming.contains_key(channel)
     }
 
-    /// Re-read the guest's `set-listening` mutes from the registry and rebuild
-    /// [`Self::enabled_kinds`]. Runs after each guest command and task, the
-    /// two entry points that can toggle a scenario and so a listener.
+    /// Re-read the guest's `set-listening` / `fast-host.set-handler-listening`
+    /// mutes from the registry and rebuild [`Self::enabled_kinds`].
+    #[inline]
     fn sync_listening(&mut self) {
+        if !self.muted_dirty.load(Ordering::Acquire) {
+            return;
+        }
         if !self.muted_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.muted = self.registry.lock().muted.clone();
+        {
+            let reg = self.registry.lock();
+            self.muted = reg.muted.clone();
+            for h in &mut self.handlers {
+                if let Some(src) = reg
+                    .handlers
+                    .iter()
+                    .find(|r| r.plugin == h.plugin && r.id == h.id)
+                {
+                    h.listening = src.listening;
+                }
+            }
+        }
         self.rebuild_enabled_kinds(true);
     }
 
     /// Fuel + epoch deadline before a guest call. Static so callers holding
-    /// `&mut self.plugins[i]` only borrow `self.limits` immutably. Also
-    /// resets the guest-only budget accounting (see the `call_hook` and the
-    /// epoch-deadline callback installed in `load_file_with_limits`): the call
-    /// starts on the thread CPU clock (lazily on epoch tick unless profiling
-    /// or `budget <= 2ms`) and the monotonic clock, and host-import windows are
-    /// added to `host_wall`, so the guest's own time is
-    /// `cpu_elapsed - host_wall` (budget) and `wall_elapsed - host_wall` (safety cap).
-    fn arm(limits: &Limits, store: &mut Store<StoreData<C>>, budget: Duration) {
-        // Unbounded (`u64::MAX`) for a plugin without its own bound on a
-        // metered engine; a no-op error on an unmetered engine.
-        let _ = store.set_fuel(limits.fuel_per_call.unwrap_or(u64::MAX));
-        // The first deadline check is one epoch tick away; the callback re-arms it each tick.
-        store.set_epoch_deadline(1);
+    /// `&mut self.plugins[i]` only borrow `self.limits` immutably.
+    ///
+    /// C1: when `!stats::profiling()` and `budget > 2ms`, both `call_cpu_start`
+    /// and `call_start` stay `None` and latch lazily inside `epoch_deadline_callback`
+    /// on the first epoch tick, so normal sub-5 ms calls pay zero `clock_gettime` syscalls.
+    fn arm(limits: &Limits, metered: bool, store: &mut Store<StoreData<C>>, budget: Duration) {
+        if metered {
+            // Unbounded (`u64::MAX`) for a plugin without its own bound on a metered engine.
+            let _ = store.set_fuel(limits.fuel_per_call.unwrap_or(u64::MAX));
+        }
+        // Adaptive initial deadline: short healthy guest calls finish well before
+        // 2 epoch ticks (5–10 ms at the default 5 ms tick), avoiding spurious
+        // epoch callbacks and `CLOCK_THREAD_CPUTIME_ID` syscalls while spinning
+        // guests still enter the callback promptly and trap on CPU budget.
+        let initial_deadline = if budget >= Duration::from_millis(10)
+            && limits.epoch_tick <= Duration::from_millis(5)
+        {
+            2
+        } else {
+            1
+        };
+        store.set_epoch_deadline(initial_deadline);
+        stats::clear_host_name();
+        let eager = stats::profiling() || budget <= Duration::from_millis(2);
         let d = store.data_mut();
-        d.call_cpu_start = if stats::profiling() || budget <= Duration::from_millis(2) {
+        d.call_cpu_start = if eager {
             Some((thread_cpu_now(), Duration::ZERO))
         } else {
             None
         };
-        d.call_start = std::time::Instant::now();
+        d.call_start = if eager {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        d.last_epoch_check = None;
         d.budget = budget;
         d.host_wall = Duration::ZERO;
         d.host_depth = 0;
@@ -2240,6 +3415,25 @@ impl<C: PluginCtx> PluginHost<C> {
         self.dispatch_with_gui(event, None, inner)
     }
 
+    /// Hybrid `tick-batch` dispatch: deliver `event` synchronously ONLY to
+    /// legacy plugins that do NOT export `beichenmc:tick-batch@0.1.0`, while
+    /// opting-in `tick-batch` plugins receive `PlayerMove` / `ClientTickEnd`
+    /// once per tick via [`Self::dispatch_tick_batch`].
+    pub fn dispatch_unbatched_only(
+        &mut self,
+        mut event: Event,
+        inner: impl FnOnce(&mut Event),
+    ) -> Event {
+        let kind = kind_of(&event);
+        let ki = events::kind_index(kind);
+        self.dispatch_phase(kind, ki, 0, &mut event, None, true, true);
+        inner(&mut event);
+        self.dispatch_phase(kind, ki, 1, &mut event, None, true, true);
+        self.dispatch_phase(kind, ki, 2, &mut event, None, false, true);
+        self.sync_listening();
+        event
+    }
+
     /// As `dispatch`, but project GUI metadata for each receiving guest.
     pub fn dispatch_with_gui(
         &mut self,
@@ -2249,15 +3443,18 @@ impl<C: PluginCtx> PluginHost<C> {
     ) -> Event {
         let kind = kind_of(&event);
         let ki = events::kind_index(kind);
-        self.dispatch_phase(kind, ki, 0, &mut event, owner, true);
+        self.dispatch_phase(kind, ki, 0, &mut event, owner, true, false);
         inner(&mut event);
-        self.dispatch_phase(kind, ki, 1, &mut event, owner, true);
-        self.dispatch_phase(kind, ki, 2, &mut event, owner, false);
+        self.dispatch_phase(kind, ki, 1, &mut event, owner, true, false);
+        self.dispatch_phase(kind, ki, 2, &mut event, owner, false, false);
+        self.sync_listening();
         event
     }
 
     /// Run one priority band of the handler table for `kind`. `band` selects
-    /// `[pre, mid, monitor]`; `merge` is false for `monitor` (returns discarded).
+    /// `[pre, mid, monitor]`; `merge` is false for `monitor` (returns discarded);
+    /// `unbatched_only` skips plugins exporting `beichenmc:tick-batch@0.1.0`.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_phase(
         &mut self,
         kind: EventKind,
@@ -2266,17 +3463,28 @@ impl<C: PluginCtx> PluginHost<C> {
         event: &mut Event,
         owner: Option<&GuiOwner>,
         merge: bool,
+        unbatched_only: bool,
     ) {
         let range = self.kind_bands[kind_idx][band].clone();
         if range.is_empty() {
             return;
         }
+        let metered = self.limits.fuel_per_call.is_some();
         for hi in range {
             let h = self.active_handlers[hi];
-            if !self.plugins.get(h.plugin).and_then(Option::as_ref).is_some_and(|p| p.enabled) {
+            if !h.listening {
                 continue;
             }
-            if !plugin_takes_channel(&self.registry, h.plugin, event) {
+            let Some(p_ref) = self.plugins.get(h.plugin).and_then(Option::as_ref) else {
+                continue;
+            };
+            if !p_ref.enabled {
+                continue;
+            }
+            if unbatched_only && p_ref.tick_batch.is_some() {
+                continue;
+            }
+            if kind == EventKind::PluginMessage && !plugin_takes_channel(&self.registry, h.plugin, event) {
                 continue;
             }
             if h.ignore_cancelled && is_cancelled(event) {
@@ -2309,9 +3517,11 @@ impl<C: PluginCtx> PluginHost<C> {
             if instance.is_some() {
                 p.store.data_mut().gui_event_instance = instance;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p.bindings.call_on_event(&mut p.store, h.id, event);
-            let wall = p.store.data().call_start.elapsed();
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.bindings.call_on_event(&mut p.store, h.id, event)
+            };
             if instance.is_some() {
                 p.store.data_mut().gui_event_instance = None;
             }
@@ -2328,15 +3538,18 @@ impl<C: PluginCtx> PluginHost<C> {
                     _ => unreachable!(),
                 }
             }
-            if wall >= std::time::Duration::from_millis(100) {
-                let d = p.store.data();
-                tracing::warn!(
-                    plugin = %d.plugin,
-                    kind = ?h.kind,
-                    wall_ms = wall.as_millis() as u64,
-                    host_ms = d.host_wall.as_millis() as u64,
-                    "slow on-event call (wall vs host-import time)"
-                );
+            if let Some(t0) = p.store.data().call_start {
+                let wall = t0.elapsed();
+                if wall >= std::time::Duration::from_millis(100) {
+                    let d = p.store.data();
+                    tracing::warn!(
+                        plugin = %d.plugin,
+                        kind = ?h.kind,
+                        wall_ms = wall.as_millis() as u64,
+                        host_ms = d.host_wall.as_millis() as u64,
+                        "slow on-event call (wall vs host-import time)"
+                    );
+                }
             }
             match res {
                 Ok(returned) => {
@@ -2373,32 +3586,17 @@ impl<C: PluginCtx> PluginHost<C> {
         self.plugins.iter().filter(|p| p.is_some()).count()
     }
 
-    /// Whether at least one enabled plugin exports `on-tick-batch`.
+    /// Whether at least one enabled plugin exports `on-tick-batch` (O(1) cached).
     #[inline]
     pub fn any_supports_tick_batch(&self) -> bool {
-        self.plugins
-            .iter()
-            .flatten()
-            .any(|p| p.enabled && p.tick_batch.is_some())
+        self.has_tick_batch
     }
 
     /// Whether any enabled, unmuted handler for `kind` belongs to a legacy plugin
-    /// that does NOT export `on-tick-batch` (used by the bridge to decide whether
-    /// synchronous per-packet `PlayerMove` / `ClientTickEnd` dispatch is still required).
+    /// that does NOT export `on-tick-batch` (O(1) cached bitmask).
+    #[inline]
     pub fn has_unbatched_handler(&self, kind: EventKind) -> bool {
-        let ki = events::kind_index(kind);
-        for band in &self.kind_bands[ki] {
-            for hi in band.clone() {
-                let h = self.active_handlers[hi];
-                if let Some(p) = self.plugins.get(h.plugin).and_then(Option::as_ref)
-                    && p.enabled
-                    && p.tick_batch.is_none()
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        (self.unbatched_kind_mask & (1u128 << events::kind_index(kind))) != 0
     }
 
     /// Dispatch one tick's buffered `PlayerMove` items and `ClientTickEnd` player UUIDs
@@ -2416,30 +3614,35 @@ impl<C: PluginCtx> PluginHost<C> {
         if moves.is_empty() && tick_ends.is_empty() {
             return Vec::new();
         }
+        let metered = self.limits.fuel_per_call.is_some();
         let Some(p) = self.plugins.get_mut(plugin_idx).and_then(Option::as_mut) else {
             return Vec::new();
         };
         if !p.enabled || p.tick_batch.is_none() {
             return Vec::new();
         }
-        Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-        let res = p
-            .tick_batch
-            .as_ref()
-            .expect("checked is_some above")
-            .beichenmc_tick_batch_tick_batch()
-            .call_on_tick_batch(&mut p.store, moves, tick_ends);
-        let wall = p.store.data().call_start.elapsed();
-        if wall >= Duration::from_millis(100) {
-            let d = p.store.data();
-            tracing::warn!(
-                plugin = %d.plugin,
-                moves = moves.len(),
-                tick_ends = tick_ends.len(),
-                wall_ms = wall.as_millis() as u64,
-                host_ms = d.host_wall.as_millis() as u64,
-                "slow on-tick-batch call (wall vs host-import time)"
-            );
+        Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+        let res = {
+            let _guest = GuestGuard::enter(&self.in_guest);
+            p.tick_batch
+                .as_ref()
+                .expect("checked is_some above")
+                .beichenmc_tick_batch_tick_batch()
+                .call_on_tick_batch(&mut p.store, moves, tick_ends)
+        };
+        if let Some(t0) = p.store.data().call_start {
+            let wall = t0.elapsed();
+            if wall >= Duration::from_millis(100) {
+                let d = p.store.data();
+                tracing::warn!(
+                    plugin = %d.plugin,
+                    moves = moves.len(),
+                    tick_ends = tick_ends.len(),
+                    wall_ms = wall.as_millis() as u64,
+                    host_ms = d.host_wall.as_millis() as u64,
+                    "slow on-tick-batch call (wall vs host-import time)"
+                );
+            }
         }
         let out = match res {
             Ok(verdicts) => {
@@ -2472,23 +3675,37 @@ impl<C: PluginCtx> PluginHost<C> {
         if moves.is_empty() && tick_ends.is_empty() {
             return Vec::new();
         }
-        let mut combined = Vec::new();
+        // Single-plugin fast path: `dispatch_tick_batch_to` already bounds-checks,
+        // deduplicates, and sorts verdicts, so avoid a redundant `combined` Vec and
+        // second merge pass when only one opting-in guest is loaded.
+        let mut first: Option<Vec<MoveBatchVerdict>> = None;
+        let mut multi = false;
         for i in 0..self.plugins.len() {
             if !self.supports_tick_batch(i) {
                 continue;
             }
             let verdicts = self.dispatch_tick_batch_to(i, moves, tick_ends);
-            combined.extend(verdicts);
+            match &mut first {
+                None => first = Some(verdicts),
+                Some(combined) => {
+                    if !verdicts.is_empty() {
+                        combined.extend(verdicts);
+                        multi = true;
+                    }
+                }
+            }
         }
-        merge_tick_batch_verdicts(moves.len(), combined)
+        match first {
+            None => Vec::new(),
+            Some(verdicts) if !multi => verdicts,
+            Some(combined) => merge_tick_batch_verdicts(moves.len(), combined),
+        }
     }
 
-    /// True when at least one enabled plugin exports `beichenmc:block-physics@0.1.0`.
+    /// True when at least one enabled plugin exports `beichenmc:block-physics@0.1.0` (O(1) cached).
+    #[inline]
     pub fn any_supports_block_physics(&self) -> bool {
-        self.plugins
-            .iter()
-            .flatten()
-            .any(|p| p.enabled && p.block_physics.is_some())
+        self.has_block_physics
     }
 
     /// Dispatch a piston push/retract check to every enabled plugin exporting
@@ -2504,6 +3721,7 @@ impl<C: PluginCtx> PluginHost<C> {
         moved_to: &[BlockPhysicsPos],
         destroyed: &[BlockPhysicsPos],
     ) -> bool {
+        let metered = self.limits.fuel_per_call.is_some();
         let mut cancelled = false;
         for i in 0..self.plugins.len() {
             let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
@@ -2512,22 +3730,24 @@ impl<C: PluginCtx> PluginHost<C> {
             if !p.enabled || p.block_physics.is_none() {
                 continue;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p
-                .block_physics
-                .as_ref()
-                .expect("checked is_some above")
-                .beichenmc_block_physics_block_physics()
-                .call_on_block_piston(
-                    &mut p.store,
-                    world,
-                    piston,
-                    direction,
-                    extending,
-                    moved_from,
-                    moved_to,
-                    destroyed,
-                );
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.block_physics
+                    .as_ref()
+                    .expect("checked is_some above")
+                    .beichenmc_block_physics_block_physics()
+                    .call_on_block_piston(
+                        &mut p.store,
+                        world,
+                        piston,
+                        direction,
+                        extending,
+                        moved_from,
+                        moved_to,
+                        destroyed,
+                    )
+            };
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
@@ -2558,6 +3778,7 @@ impl<C: PluginCtx> PluginHost<C> {
         to: BlockPhysicsPos,
         fluid: &str,
     ) -> bool {
+        let metered = self.limits.fuel_per_call.is_some();
         let mut cancelled = false;
         for i in 0..self.plugins.len() {
             let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
@@ -2566,13 +3787,15 @@ impl<C: PluginCtx> PluginHost<C> {
             if !p.enabled || p.block_physics.is_none() {
                 continue;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p
-                .block_physics
-                .as_ref()
-                .expect("checked is_some above")
-                .beichenmc_block_physics_block_physics()
-                .call_on_block_from_to(&mut p.store, world, from, to, fluid);
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.block_physics
+                    .as_ref()
+                    .expect("checked is_some above")
+                    .beichenmc_block_physics_block_physics()
+                    .call_on_block_from_to(&mut p.store, world, from, to, fluid)
+            };
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
@@ -2603,6 +3826,7 @@ impl<C: PluginCtx> PluginHost<C> {
         target: BlockPhysicsPos,
         block: &str,
     ) -> bool {
+        let metered = self.limits.fuel_per_call.is_some();
         let mut cancelled = false;
         for i in 0..self.plugins.len() {
             let Some(p) = self.plugins.get_mut(i).and_then(Option::as_mut) else {
@@ -2611,13 +3835,15 @@ impl<C: PluginCtx> PluginHost<C> {
             if !p.enabled || p.block_physics.is_none() {
                 continue;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p
-                .block_physics
-                .as_ref()
-                .expect("checked is_some above")
-                .beichenmc_block_physics_block_physics()
-                .call_on_block_spread(&mut p.store, world, source, target, block);
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.block_physics
+                    .as_ref()
+                    .expect("checked is_some above")
+                    .beichenmc_block_physics_block_physics()
+                    .call_on_block_spread(&mut p.store, world, source, target, block)
+            };
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
@@ -2653,16 +3879,19 @@ impl<C: PluginCtx> PluginHost<C> {
         let Some(i) = self.slot_of(plugin) else {
             return false;
         };
+        let metered = self.limits.fuel_per_call.is_some();
         let Some(p) = self.plugins[i].as_mut() else {
             return false;
         };
         if !p.enabled {
             return false;
         }
-        Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-        let res = p
-            .bindings
-            .call_on_command(&mut p.store, sender, label, args);
+        Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+        let res = {
+            let _guest = GuestGuard::enter(&self.in_guest);
+            p.bindings
+                .call_on_command(&mut p.store, sender, label, args)
+        };
         let out = match res {
             Ok(handled) => {
                 p.calls += 1;
@@ -2694,16 +3923,19 @@ impl<C: PluginCtx> PluginHost<C> {
         let Some(i) = self.slot_of(plugin) else {
             return Vec::new();
         };
+        let metered = self.limits.fuel_per_call.is_some();
         let Some(p) = self.plugins[i].as_mut() else {
             return Vec::new();
         };
         if !p.enabled {
             return Vec::new();
         }
-        Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-        let res = p
-            .bindings
-            .call_on_tab_complete(&mut p.store, sender, label, args);
+        Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+        let res = {
+            let _guest = GuestGuard::enter(&self.in_guest);
+            p.bindings
+                .call_on_tab_complete(&mut p.store, sender, label, args)
+        };
         match res {
             Ok(completions) => {
                 p.calls += 1;
@@ -2724,28 +3956,7 @@ impl<C: PluginCtx> PluginHost<C> {
     /// Advance the scheduler clock and take the tasks due now, in id order, as `(plugin, id)`. Timers reschedule and
     /// one-shot tasks leave the table here; no guest runs. [`Self::run_tasks`] calls them.
     pub fn take_due_tasks(&mut self) -> Vec<(usize, u32)> {
-        let mut sched = self.scheduler.lock();
-        sched.tick += 1;
-        let tick = sched.tick;
-        let mut due: Vec<(u32, usize)> = sched
-            .tasks
-            .iter()
-            .filter(|t| t.due <= tick)
-            .map(|t| (t.id, t.plugin))
-            .collect();
-        if due.is_empty() {
-            return Vec::new();
-        }
-        due.sort_unstable();
-        for t in sched.tasks.iter_mut() {
-            if t.due <= tick {
-                if let Some(period) = t.period {
-                    t.due = tick + period as u64;
-                }
-            }
-        }
-        sched.tasks.retain(|t| t.period.is_some() || t.due > tick);
-        due.into_iter().map(|(id, plugin)| (plugin, id)).collect()
+        self.scheduler.lock().take_due()
     }
 
     /// Run the tasks [`Self::take_due_tasks`] returned (`on-task`), then re-sync the mirrored mutes. An empty list calls
@@ -2754,6 +3965,7 @@ impl<C: PluginCtx> PluginHost<C> {
         if due.is_empty() {
             return;
         }
+        let metered = self.limits.fuel_per_call.is_some();
         for (plugin, id) in due {
             // Defensive: a task tagged with an out-of-range plugin index
             // (a failed load whose rollback was bypassed) is skipped —
@@ -2763,8 +3975,11 @@ impl<C: PluginCtx> PluginHost<C> {
             if !p.enabled {
                 continue;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p.bindings.call_on_task(&mut p.store, id);
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.bindings.call_on_task(&mut p.store, id)
+            };
             match res {
                 Ok(()) => {
                     p.calls += 1;
@@ -2791,6 +4006,7 @@ impl<C: PluginCtx> PluginHost<C> {
     /// Call `on-disable` on every enabled plugin (flush mode-owned state),
     /// e.g. at server shutdown. Trapping plugins are disabled here too.
     pub fn shutdown(&mut self) {
+        let metered = self.limits.fuel_per_call.is_some();
         for i in 0..self.plugins.len() {
             let Some(p) = self.plugins[i].as_mut() else {
                 continue;
@@ -2798,8 +4014,11 @@ impl<C: PluginCtx> PluginHost<C> {
             if !p.enabled {
                 continue;
             }
-            Self::arm(&p.limits, &mut p.store, p.limits.call_budget);
-            let res = p.bindings.call_on_disable(&mut p.store);
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let res = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                p.bindings.call_on_disable(&mut p.store)
+            };
             p.store.data_mut().drain_stdio();
             if let Err(e) = res {
                 let why = format!("on-disable trapped: {e:#}");
@@ -2826,7 +4045,11 @@ impl<C: PluginCtx> PluginHost<C> {
         );
         self.newly_disabled.push(plugin);
         // Its tasks and handlers can never fire again.
-        self.scheduler.lock().tasks.retain(|t| t.plugin != index);
+        {
+            let mut sched = self.scheduler.lock();
+            sched.tasks.retain(|t| t.plugin != index);
+            sched.recompute_next_due();
+        }
         self.registry.lock().forget_channels(index);
         self.rebuild_enabled_kinds(false);
     }
@@ -2863,6 +4086,14 @@ impl<C: PluginCtx> PluginHost<C> {
     /// and each `stats::Stats::import` site under the import name.
     pub fn set_profiling(&mut self, on: bool) {
         stats::set_profiling(on);
+        if on {
+            for p in self.plugins.iter_mut().flatten() {
+                if !p.call_hook_installed {
+                    Self::install_call_hook(&mut p.store);
+                    p.call_hook_installed = true;
+                }
+            }
+        }
     }
 
     /// Drain the accumulated per-plugin stats — called when a profiler
@@ -2890,7 +4121,10 @@ impl<C: PluginCtx> PluginHost<C> {
                 .saturating_sub(host_wall.saturating_sub(host_at_start)),
             None => Duration::ZERO,
         };
-        let guest_wall = d.call_start.elapsed().saturating_sub(host_wall);
+        let guest_wall = d
+            .call_start
+            .map_or(Duration::ZERO, |t0| t0.elapsed())
+            .saturating_sub(host_wall);
         stats::record_call(plugin, entry, guest_cpu, guest_wall, host_wall);
     }
 
@@ -2927,6 +4161,7 @@ impl<C: PluginCtx> PluginHost<C> {
         let mut sched = self.scheduler.lock();
         sched.tasks.retain(|t| t.plugin != plugin_idx);
         sched.next_id.remove(&plugin_idx);
+        sched.recompute_next_due();
     }
 
     /// Scheduler tasks currently scheduled (all plugins) — diagnostics
@@ -3133,6 +4368,7 @@ mod tests {
             target: None,
             target_cpu: Some("x86-64-v3"),
             allow_perf_map: false,
+            ..Default::default()
         })
         .expect("x86-64-v3 engine config");
         let engine = Engine::new(&cfg).expect("x86-64-v3 engine");
@@ -3232,5 +4468,249 @@ mod tests {
             probe_tick_batch_extension(&mut store, &instance, "legacy").is_none(),
             "component without beichenmc:tick-batch export must cleanly probe None"
         );
+    }
+
+    #[test]
+    fn capped_output_pipe_dirty_fast_path_and_cap_enforcement() {
+        use wasmtime_wasi::p2::{OutputStream, StreamError};
+
+        let mut pipe = CappedOutputPipe::new(10);
+        // Quiet fast-path returns None without locking.
+        assert!(pipe.take_if_dirty().is_none());
+        assert_eq!(pipe.check_write().unwrap(), 10);
+
+        pipe.write(bytes::Bytes::from_static(b"hello")).unwrap();
+        assert_eq!(pipe.take_if_dirty().as_deref(), Some(&b"hello"[..]));
+        // Subsequent drain is quiet again and does not retain/re-clone old bytes.
+        assert!(pipe.take_if_dirty().is_none());
+        assert_eq!(pipe.check_write().unwrap(), 5);
+
+        pipe.write(bytes::Bytes::from_static(b"12345")).unwrap();
+        assert_eq!(pipe.take_if_dirty().as_deref(), Some(&b"12345"[..]));
+        assert!(matches!(pipe.check_write(), Err(StreamError::Closed)));
+        assert!(matches!(
+            pipe.write(bytes::Bytes::from_static(b"!")),
+            Err(StreamError::Trap(_))
+        ));
+    }
+
+    #[test]
+    fn scheduler_next_due_tick_fast_skip_ordering_and_reschedule() {
+        let mut sched = Scheduler::default();
+        assert_eq!(sched.next_due_tick, u64::MAX);
+        // Empty fast-skip.
+        assert!(sched.take_due().is_empty());
+        assert_eq!(sched.tick, 1);
+
+        // Schedule tasks at ticks 3 (one-shot id 2), 3 (timer id 1 period 2), and 5 (one-shot id 0).
+        sched.tasks.push(Task { plugin: 1, id: 2, due: 3, period: None });
+        sched.tasks.push(Task { plugin: 0, id: 1, due: 3, period: Some(2) });
+        sched.tasks.push(Task { plugin: 2, id: 0, due: 5, period: None });
+        sched.recompute_next_due();
+        assert_eq!(sched.next_due_tick, 3);
+
+        // Tick 2: fast skip (< next_due_tick).
+        assert!(sched.take_due().is_empty());
+        assert_eq!(sched.tick, 2);
+
+        // Tick 3: both tasks fire in (id, plugin) order -> (0, 1) then (1, 2).
+        // Timer reschedules to tick 5; one-shot leaves.
+        assert_eq!(sched.take_due(), vec![(0, 1), (1, 2)]);
+        assert_eq!(sched.next_due_tick, 5);
+        assert_eq!(sched.tasks.len(), 2);
+
+        // Tick 4: fast skip.
+        assert!(sched.take_due().is_empty());
+
+        // Tick 5: id 0 (plugin 2) before id 1 (plugin 0); timer reschedules to tick 7.
+        assert_eq!(sched.take_due(), vec![(2, 0), (0, 1)]);
+        assert_eq!(sched.next_due_tick, 7);
+        assert_eq!(sched.tasks.len(), 1);
+    }
+
+    #[test]
+    fn guest_guard_toggles_in_guest_flag() {
+        let flag = AtomicBool::new(false);
+        {
+            let _guard = GuestGuard::enter(&flag);
+            assert!(flag.load(Ordering::Acquire));
+        }
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn runtime_engine_without_compiler_deserializes_cwasm_and_matches_compat_key() {
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        let dir = temp_dir("runtime-no-compiler");
+
+        // Precompile with compiler_engine_config (parallel_compilation=false).
+        let compile_cfg = compiler_engine_config(&EngineConfigOptions::runtime(false)).unwrap();
+        let compile_engine = Engine::new(&compile_cfg).unwrap();
+        assert_eq!(
+            compat_key(&compile_engine),
+            compat_key_for(false).unwrap(),
+            "runtime compat_key_for must match precompile_files compiler engine"
+        );
+        let compiled = compile_engine.precompile_component(EMPTY_COMPONENT).unwrap();
+        drop(compile_engine);
+
+        let cwasm = dir.join("empty.cwasm");
+        write_artifact(&cwasm, &compiled).unwrap();
+        record_manifest_artifact(&dir, &cwasm, &compiled).unwrap();
+
+        // Runtime engine has enable_compiler(false) and must deserialize cleanly.
+        let rt_cfg = runtime_engine_config(&EngineConfigOptions::runtime(false)).unwrap();
+        let rt_engine = Engine::new(&rt_cfg).unwrap();
+        let component = deserialize_verified_cwasm(&rt_engine, &cwasm, "empty")
+            .expect("runtime engine with compiler disabled must load verified .cwasm");
+        drop(component);
+
+        // Also verify exact compat_key parity with default address-map / unwind-info
+        // settings so existing `.compiled/*.cwasm` caches hit without recompiling.
+        let mut legacy_cfg = build_engine_config(&EngineConfigOptions::runtime(false)).unwrap();
+        legacy_cfg.generate_address_map(true);
+        legacy_cfg.native_unwind_info(true);
+        let legacy_engine = Engine::new(&legacy_cfg).unwrap();
+        assert_eq!(
+            compat_key(&legacy_engine),
+            compat_key_for(false).unwrap(),
+            "compat_key_for must stay identical to default address-map/unwind-info .cwasm caches"
+        );
+        let legacy_compiled = legacy_engine.precompile_component(EMPTY_COMPONENT).unwrap();
+        let legacy_cwasm = dir.join("legacy.cwasm");
+        write_artifact(&legacy_cwasm, &legacy_compiled).unwrap();
+        record_manifest_artifact(&dir, &legacy_cwasm, &legacy_compiled).unwrap();
+        let legacy_comp = deserialize_verified_cwasm(&rt_engine, &legacy_cwasm, "legacy")
+            .expect("runtime engine must load existing .cwasm cleanly");
+        drop(legacy_comp);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn runtime_engine_deserializes_speed_and_size_and_checks_strip_unwind() {
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        let dir = temp_dir("opt-level-strip-unwind");
+
+        let rt_cfg = runtime_engine_config(&EngineConfigOptions::runtime(false)).unwrap();
+        let rt_engine = Engine::new(&rt_cfg).unwrap();
+
+        // 1. `--opt-level speed-and-size` MUST deserialize cleanly on the default runtime Engine.
+        let size_cfg = compiler_engine_config(&EngineConfigOptions {
+            opt_level: CompileOptLevel::SpeedAndSize,
+            ..EngineConfigOptions::runtime(false)
+        })
+        .unwrap();
+        let size_engine = Engine::new(&size_cfg).unwrap();
+        let size_compiled = size_engine.precompile_component(EMPTY_COMPONENT).unwrap();
+        drop(size_engine);
+        let size_cwasm = dir.join("size.cwasm");
+        write_artifact(&size_cwasm, &size_compiled).unwrap();
+        record_manifest_artifact(&dir, &size_cwasm, &size_compiled).unwrap();
+        let size_comp = deserialize_verified_cwasm(&rt_engine, &size_cwasm, "size")
+            .expect("runtime engine must deserialize SpeedAndSize .cwasm cleanly");
+        drop(size_comp);
+
+        // 2. `--strip-unwind` test against default runtime Engine AND matching runtime Engine.
+        let strip_opts = EngineConfigOptions {
+            strip_unwind: true,
+            ..EngineConfigOptions::runtime(false)
+        };
+        let strip_cfg = compiler_engine_config(&strip_opts).unwrap();
+        let strip_engine = Engine::new(&strip_cfg).unwrap();
+        let strip_compiled = strip_engine.precompile_component(EMPTY_COMPONENT).unwrap();
+        drop(strip_engine);
+        let strip_cwasm = dir.join("strip.cwasm");
+        write_artifact(&strip_cwasm, &strip_compiled).unwrap();
+        record_manifest_artifact(&dir, &strip_cwasm, &strip_compiled).unwrap();
+        let strip_res = deserialize_verified_cwasm(&rt_engine, &strip_cwasm, "strip");
+        assert!(
+            strip_res.is_ok(),
+            "runtime engine must deserialize --strip-unwind .cwasm cleanly: {:?}",
+            strip_res.err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_timer_stagger_spreads_periodic_plugins_and_preserves_plugin_zero() {
+        let mut sched = Scheduler::default();
+        // Simulate 4 plugins registering a `delay = 20, period = 20` timer at tick 0.
+        for plugin_idx in 0..4usize {
+            let period = 20u32;
+            let delay_ticks = 20u32;
+            let stagger = if period >= 10 && delay_ticks == period {
+                (plugin_idx as u64) % (period as u64)
+            } else {
+                0
+            };
+            let due = sched.tick + delay_ticks as u64 + stagger;
+            sched.tasks.push(Task {
+                plugin: plugin_idx,
+                id: 0,
+                due,
+                period: Some(period),
+            });
+            sched.next_due_tick = sched.next_due_tick.min(due);
+        }
+        // Ticks 1..19: nothing due.
+        for _ in 1..20 {
+            assert!(sched.take_due().is_empty());
+        }
+        // Ticks 20, 21, 22, 23: each plugin fires on its own staggered tick, starting with plugin 0 at exact tick 20.
+        assert_eq!(sched.take_due(), vec![(0, 0)]);
+        assert_eq!(sched.take_due(), vec![(1, 0)]);
+        assert_eq!(sched.take_due(), vec![(2, 0)]);
+        assert_eq!(sched.take_due(), vec![(3, 0)]);
+    }
+
+    #[test]
+    fn manifest_index_and_batch_record_work() {
+        let dir = temp_dir("manifest-batch");
+        let a = dir.join("a.cwasm");
+        let b = dir.join("b.cwasm");
+        write_artifact(&a, b"payload-a").unwrap();
+        write_artifact(&b, b"payload-b").unwrap();
+        let ha = sha256_hex(b"payload-a");
+        let hb = sha256_hex(b"payload-b");
+        record_manifest_artifacts_batch(&dir, &[(&a, ha.as_str()), (&b, hb.as_str())]).unwrap();
+
+        let idx = ManifestIndex::load(&dir);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.get("a.cwasm"), Some(ha.as_str()));
+        assert_eq!(idx.get("b.cwasm"), Some(hb.as_str()));
+        assert!(verify_manifest_artifact_with_index(&dir, &a, &idx).is_ok());
+        assert!(verify_manifest_artifact_with_index(&dir, &b, &idx).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn prewarm_bundle_warms_and_reuses_cached_components() {
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        let dir = temp_dir("prewarm-bundle");
+        let cache = dir.join(".compiled");
+        let p1 = dir.join("one.wasm");
+        let p2 = dir.join("two.wasm");
+        std::fs::write(&p1, EMPTY_COMPONENT).unwrap();
+        std::fs::write(&p2, EMPTY_COMPONENT).unwrap();
+
+        // Cold prewarm compiles both and returns both deserialized components.
+        let cold = prewarm_bundle(&dir, &cache, &[p1.clone(), p2.clone()], false).unwrap();
+        assert_eq!(cold.cache_hits, 0);
+        assert_eq!(cold.cache_misses, 2);
+        assert_eq!(cold.components.len(), 2);
+        drop(cold);
+
+        // Warm prewarm hits cache for both (zero compiles, parallel deserialize).
+        let warm = prewarm_bundle(&dir, &cache, &[p1.clone(), p2.clone()], false).unwrap();
+        assert_eq!(warm.cache_hits, 2);
+        assert_eq!(warm.cache_misses, 0);
+        assert_eq!(warm.components.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

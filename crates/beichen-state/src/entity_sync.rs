@@ -21,9 +21,8 @@ use crate::level::LevelId;
 
 /// Macro-cell shift (`2^6 = 64` blocks = 4x4 chunks), matching `MobQueryIndex`.
 const CELL_SHIFT: i32 = 6;
-/// Max `view_distance` supported by the stack bitset (`(2 * 32 + 3)^2 = 4489 <= 72 * 64 = 4608`).
+/// Max `view_distance` supported by the compact bitset (`(2 * 32 + 3)^2 = 4489 <= 72 * 64 = 4608`).
 const MAX_MASK_VD: i32 = 32;
-const MASK_WORDS: usize = 72;
 
 /// Number of chunks inside `TrackingView` for `vd = 0..=32`. Since `PlayerChunkSender` only ever inserts
 /// chunks inside `view` and removes leaving chunks via `TrackingView::difference`, `seen.len() == count`
@@ -65,127 +64,108 @@ pub fn cell_range(pos: Vec3, radius: f64) -> Option<(i32, i32, i32, i32)> {
     Some((min_x, max_x, min_z, max_z))
 }
 
+/// Compact variant backing [`ChunkSeenMask`]: avoids allocating or zero-filling
+/// a 576-byte `[u64; 72]` array on every player in the 99% `Empty` / `AllInView`
+/// steady state, allocating a right-sized `Box<[u64]>` only while chunks are
+/// actively streaming into a player's view.
+#[derive(Clone)]
+enum ChunkSeenMaskKind {
+    Empty,
+    AllInView(TrackingView),
+    Fallback,
+    Bits {
+        min_x: i32,
+        min_z: i32,
+        side: u16,
+        words: Box<[u64]>,
+    },
+}
+
 /// Fast `Player::is_chunk_tracked` predicate:
-/// - `all_in_view`: every chunk in `view` is in `chunk_sender.seen`, so `view.contains(cx, cz)` suffices.
-/// - `empty`: `chunk_sender.seen` is empty.
-/// - `words`: stack bitset of `view` built once per viewer while chunks are still streaming in.
+/// - `AllInView`: every chunk in `view` is in `chunk_sender.seen`, so `view.contains(cx, cz)` suffices.
+/// - `Empty`: `chunk_sender.seen` is empty.
+/// - `Bits`: right-sized boxed bitset of `view` built once per viewer while chunks are still streaming in.
 #[derive(Clone)]
 pub struct ChunkSeenMask {
-    view: TrackingView,
-    min_x: i32,
-    min_z: i32,
-    side: usize,
     pub empty: bool,
-    all_in_view: bool,
-    fallback: bool,
-    words: [u64; MASK_WORDS],
+    kind: ChunkSeenMaskKind,
 }
 
 impl ChunkSeenMask {
     pub fn from_player(p: &Player) -> Self {
         let vd = p.view.view_distance;
         if vd <= 0 || p.chunk_sender.seen.is_empty() {
-            return Self {
-                view: p.view,
-                min_x: 0,
-                min_z: 0,
-                side: 0,
-                empty: true,
-                all_in_view: false,
-                fallback: false,
-                words: [0; MASK_WORDS],
-            };
+            return Self { empty: true, kind: ChunkSeenMaskKind::Empty };
         }
         if view_chunk_count(vd).is_some_and(|full| p.chunk_sender.seen.len() == full) {
-            return Self {
-                view: p.view,
-                min_x: 0,
-                min_z: 0,
-                side: 0,
-                empty: false,
-                all_in_view: true,
-                fallback: false,
-                words: [0; MASK_WORDS],
-            };
+            return Self { empty: false, kind: ChunkSeenMaskKind::AllInView(p.view) };
         }
         if vd > MAX_MASK_VD {
-            return Self {
-                view: p.view,
-                min_x: 0,
-                min_z: 0,
-                side: 0,
-                empty: false,
-                all_in_view: false,
-                fallback: true,
-                words: [0; MASK_WORDS],
-            };
+            return Self { empty: false, kind: ChunkSeenMaskKind::Fallback };
         }
         let min_x = p.view.center.x - vd - 1;
         let min_z = p.view.center.z - vd - 1;
         let side = (2 * vd + 3) as usize;
         let n_words = (side * side).div_ceil(64);
-        let mut mask = Self {
-            view: p.view,
-            min_x,
-            min_z,
-            side,
-            empty: false,
-            all_in_view: false,
-            fallback: false,
-            words: [0; MASK_WORDS],
-        };
-        mask.words[..n_words].fill(0);
+        let mut words = vec![0u64; n_words].into_boxed_slice();
         let mut any = false;
-        for &pos in &p.chunk_sender.seen {
+        for pos in p.chunk_sender.seen.iter() {
             if p.view.contains(pos.x, pos.z) {
                 let dx = (pos.x - min_x) as usize;
                 let dz = (pos.z - min_z) as usize;
                 if dx < side && dz < side {
                     let idx = dx * side + dz;
-                    mask.words[idx >> 6] |= 1u64 << (idx & 63);
+                    words[idx >> 6] |= 1u64 << (idx & 63);
                     any = true;
                 }
             }
         }
-        mask.empty = !any;
-        mask
+        if !any {
+            return Self { empty: true, kind: ChunkSeenMaskKind::Empty };
+        }
+        Self {
+            empty: false,
+            kind: ChunkSeenMaskKind::Bits { min_x, min_z, side: side as u16, words },
+        }
     }
 
     #[inline(always)]
     pub fn contains(&self, pos: ChunkPos, player: &Player) -> bool {
-        if self.fallback {
-            return player.is_chunk_tracked(pos);
+        match &self.kind {
+            ChunkSeenMaskKind::Empty => false,
+            ChunkSeenMaskKind::AllInView(view) => view.contains(pos.x, pos.z),
+            ChunkSeenMaskKind::Fallback => player.is_chunk_tracked(pos),
+            ChunkSeenMaskKind::Bits { min_x, min_z, side, words } => {
+                Self::contains_bits(*min_x, *min_z, *side as usize, words, pos)
+            }
         }
-        self.contains_non_fallback(pos)
     }
 
     #[inline(always)]
     pub fn contains_or_lookup(&self, pos: ChunkPos, cid: i32, players: &FxHashMap<i32, Player>) -> bool {
-        if self.fallback {
-            return players.get(&cid).is_some_and(|p| p.is_chunk_tracked(pos));
+        match &self.kind {
+            ChunkSeenMaskKind::Empty => false,
+            ChunkSeenMaskKind::AllInView(view) => view.contains(pos.x, pos.z),
+            ChunkSeenMaskKind::Fallback => players.get(&cid).is_some_and(|p| p.is_chunk_tracked(pos)),
+            ChunkSeenMaskKind::Bits { min_x, min_z, side, words } => {
+                Self::contains_bits(*min_x, *min_z, *side as usize, words, pos)
+            }
         }
-        self.contains_non_fallback(pos)
     }
 
     #[inline(always)]
-    fn contains_non_fallback(&self, pos: ChunkPos) -> bool {
-        if self.empty {
-            return false;
-        }
-        if self.all_in_view {
-            return self.view.contains(pos.x, pos.z);
-        }
-        let dx = pos.x - self.min_x;
-        let dz = pos.z - self.min_z;
+    fn contains_bits(min_x: i32, min_z: i32, side: usize, words: &[u64], pos: ChunkPos) -> bool {
+        let dx = pos.x - min_x;
+        let dz = pos.z - min_z;
         if dx < 0 || dz < 0 {
             return false;
         }
         let (ux, uz) = (dx as usize, dz as usize);
-        if ux >= self.side || uz >= self.side {
+        if ux >= side || uz >= side {
             return false;
         }
-        let idx = ux * self.side + uz;
-        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+        let idx = ux * side + uz;
+        (words[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 }
 
@@ -377,7 +357,7 @@ impl EntitySyncIndex {
     }
 
     /// Reconcile `viewer_seeing` for an entity whose `tr.seen_by` was cleared or replaced externally.
-    pub fn reconcile_entity_seen(&mut self, eid: i32, actual: &FxHashSet<i32>) {
+    pub fn reconcile_entity_seen(&mut self, eid: i32, actual: &beichen_player::entity::SmallSeenBy) {
         for set in self.viewer_seeing.values_mut() {
             set.remove(&eid);
         }
@@ -422,7 +402,7 @@ impl EntitySyncIndex {
 /// [`beichen_player::entity::entity_changes`] on every `(eid, cid)` pair.
 pub fn entity_changes_indexed(
     e: &EntitySnap,
-    seen_by: Option<&FxHashSet<i32>>,
+    seen_by: Option<&beichen_player::entity::SmallSeenBy>,
     players: &FxHashMap<i32, Player>,
     sync: &EntitySyncIndex,
     out: &mut Vec<Change>,
@@ -450,36 +430,54 @@ pub fn entity_changes_indexed(
     }
     let search_r = min_finite_f64(e.range, sync.max_view_blocks);
     let Some((cx0, cx1, cz0, cz1)) = cell_range(e.pos, search_r) else { return };
+    let bc = e.broadcast();
+    let check_player = |ps: &PlayerSnap, out: &mut Vec<Change>| {
+        if ps.cid == e.eid {
+            return;
+        }
+        let mask = &sync.player_masks[ps.mask_idx as usize];
+        if mask.empty {
+            return;
+        }
+        let dx = ps.pos.x - e.pos.x;
+        let dz = ps.pos.z - e.pos.z;
+        let visible = min_finite_f64(e.range, ps.view_blocks);
+        if dx * dx + dz * dz > visible * visible {
+            return;
+        }
+        if seen_by.is_some_and(|s| s.contains(&ps.cid)) {
+            return;
+        }
+        let broadcast_ok = if ps.spectator { bc.to_spectators } else { bc.to_players };
+        if !broadcast_ok {
+            return;
+        }
+        if mask.contains_or_lookup(e.chunk, ps.cid, players)
+            && (!ps.has_hidden || players.get(&ps.cid).is_some_and(|p| !p.hides_entity(e.eid)))
+        {
+            out.push(Change { id: ps.cid, add: true });
+        }
+    };
+    // Player-linear fast path: when `entity-broadcast-range-percentage` is high (e.g. 300%),
+    // the spatial box spans 25-81 empty hash cells per dirty entity while `player_snaps` holds
+    // ~25 contiguous L1-resident entries. Scan `player_snaps` directly whenever it beats probing cells.
+    let cell_w = (cx1 as i64 - cx0 as i64 + 1).max(0) as usize;
+    let cell_h = (cz1 as i64 - cz0 as i64 + 1).max(0) as usize;
+    let cell_count = cell_w.saturating_mul(cell_h);
+    if sync.player_snaps.len() <= cell_count.saturating_mul(2) {
+        for ps in &sync.player_snaps {
+            if ps.level != e.level {
+                continue;
+            }
+            check_player(ps, out);
+        }
+        return;
+    }
     for cx in cx0..=cx1 {
         for cz in cz0..=cz1 {
             for &pidx in sync.player_grid.cell(e.level, cx, cz) {
                 let ps = &sync.player_snaps[pidx as usize];
-                if ps.cid == e.eid {
-                    continue;
-                }
-                let mask = &sync.player_masks[ps.mask_idx as usize];
-                if mask.empty {
-                    continue;
-                }
-                let dx = ps.pos.x - e.pos.x;
-                let dz = ps.pos.z - e.pos.z;
-                let visible = min_finite_f64(e.range, ps.view_blocks);
-                if dx * dx + dz * dz > visible * visible {
-                    continue;
-                }
-                if seen_by.is_some_and(|s| s.contains(&ps.cid)) {
-                    continue;
-                }
-                let bc = e.broadcast();
-                let broadcast_ok = if ps.spectator { bc.to_spectators } else { bc.to_players };
-                if !broadcast_ok {
-                    continue;
-                }
-                if mask.contains_or_lookup(e.chunk, ps.cid, players)
-                    && (!ps.has_hidden || players.get(&ps.cid).is_some_and(|p| !p.hides_entity(e.eid)))
-                {
-                    out.push(Change { id: ps.cid, add: true });
-                }
+                check_player(ps, out);
             }
         }
     }
@@ -648,9 +646,18 @@ mod tests {
         sync.record_unpair(1, 100);
         assert_eq!(sync.expected_seen_len.get(&100), Some(&1));
 
-        let empty = FxHashSet::default();
+        let empty = beichen_player::entity::SmallSeenBy::default();
         sync.reconcile_entity_seen(100, &empty);
         assert_eq!(sync.expected_seen_len.get(&100), Some(&0));
         assert!(sync.viewer_seeing.get(&2).is_some_and(|s| !s.contains(&100)));
+    }
+
+    #[test]
+    fn chunk_seen_mask_is_compact() {
+        assert!(
+            std::mem::size_of::<ChunkSeenMask>() <= 48,
+            "ChunkSeenMask must not inline 576B array: got {} B",
+            std::mem::size_of::<ChunkSeenMask>()
+        );
     }
 }

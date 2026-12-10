@@ -131,6 +131,9 @@ pub(super) fn firework_flight_duration(stack: &ItemStack) -> i32 {
     {
         return f.flight_duration;
     }
+    if stack.patch.removed().contains(&mc_data::components::FIREWORKS) {
+        return 0;
+    }
     let def = &beichen_menu::defaults::for_item(stack.item).patch;
     match def
         .get("fireworks")
@@ -532,14 +535,14 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
         age,
         duration,
         radius,
-        effects,
+        effects_empty,
         wait_time,
         reapplication_delay,
         radius_on_use,
         radius_per_tick,
         duration_on_use,
-        victims,
         pos,
+        level,
     ) = {
         let Some(e) = server.entity_of(eid) else {
             return;
@@ -555,20 +558,19 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
                 radius_on_use,
                 radius_per_tick,
                 duration_on_use,
-                victims,
                 ..
             } => (
                 *age,
                 *duration,
                 *radius,
-                effects.clone(),
+                effects.is_empty(),
                 *wait_time,
                 *reapplication_delay,
                 *radius_on_use,
                 *radius_per_tick,
                 *duration_on_use,
-                victims.clone(),
                 e.pos,
+                e.level,
             ),
             _ => return,
         }
@@ -600,7 +602,7 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
     }
     // Hologram stand-in: empty effects + zero radius must not discard
     // (plugins use radius-0 clouds as nametags).
-    if effects.is_empty() {
+    if effects_empty {
         if let Some(e) = server.entity_of_mut(eid) {
             if let EntData::AreaCloud { age: a, .. } = &mut e.data {
                 *a = tick_count;
@@ -625,7 +627,6 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
     let mut candidates: Vec<(i32, Option<bool>, f64, f64)> = Vec::new();
     if kind == consumables::CloudTick::Apply {
         let r = new_radius as f64;
-        let level = server.entity_level(eid);
         let cloud_box = mc_data::math::Aabb::new(
             pos.x - r,
             pos.y - 0.25,
@@ -634,39 +635,59 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
             pos.y + 0.25,
             pos.z + r,
         );
+        let mob_targets =
+            beichen_state::entity_util::potion_mob_targets_in(server.level_mut(level), &cloud_box);
+        let mut nearby_players: Vec<i32> = Vec::new();
+        crate::host::find_nearby_player_position(
+            server,
+            level,
+            (cloud_box.min_x - 0.3, cloud_box.min_z - 0.3),
+            (cloud_box.max_x + 0.3, cloud_box.max_z + 0.3),
+            |pid, _, _, _| {
+                nearby_players.push(pid);
+                None::<()>
+            },
+        );
+        let srv = &*server;
+        let Some((effects_ref, victims_ref)) = srv.entity_of(eid).and_then(|e| match &e.data {
+            EntData::AreaCloud { effects, victims, .. } => Some((effects.as_slice(), victims.as_slice())),
+            _ => None,
+        }) else {
+            return;
+        };
         let immune = |id: i32| {
-            victims
+            victims_ref
                 .iter()
                 .any(|(v, until)| *v == id && tick_count < *until)
         };
         let affected_by_any = |ty: Option<mc_data::entity::EntityType>| {
             ty.map(|t| {
-                effects
+                effects_ref
                     .iter()
                     .any(|inst| mc_rules::effects::can_be_affected(t, inst))
             })
             .unwrap_or(true)
         };
         let player_ty = mc_data::entity::EntityType::from_name("minecraft:player");
-        for (pid, p) in server.players().players.iter() {
-            if p.level != level || p.dead || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
-                continue;
+        if affected_by_any(player_ty) {
+            for pid in nearby_players {
+                let Some(p) = srv.players().players.get(&pid) else { continue };
+                if p.level != level || p.dead || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+                    continue;
+                }
+                if immune(pid)
+                    || !cloud_box.intersects(&beichen_combat::health::player_hitbox(p.pos))
+                {
+                    continue;
+                }
+                candidates.push((pid, None, p.pos.x, p.pos.z));
             }
-            if immune(*pid)
-                || !cloud_box.intersects(&beichen_combat::health::player_hitbox(p.pos))
-                || !affected_by_any(player_ty)
-            {
-                continue;
-            }
-            candidates.push((*pid, None, p.pos.x, p.pos.z));
         }
-        for (mid, mob_box, inverted) in
-            beichen_state::entity_util::potion_mob_targets_in(server.level_mut(level), &cloud_box)
-        {
+        for (mid, mob_box, inverted) in mob_targets {
             if immune(mid) {
                 continue;
             }
-            let ty = server.entity_of(mid).and_then(|e| match &e.data {
+            let ty = srv.entity_of(mid).and_then(|e| match &e.data {
                 EntData::Mob(m) => mc_data::entity::EntityType::from_name(m.type_name()),
                 _ => None,
             });
@@ -739,6 +760,10 @@ pub(super) fn tick_area_effect_cloud(server: &mut beichen_state::ServerState, ei
     if kind != consumables::CloudTick::Apply || hits.is_empty() {
         return;
     }
+    let effects = match server.entity_of(eid).map(|e| &e.data) {
+        Some(EntData::AreaCloud { effects, .. }) => effects.clone(),
+        _ => return,
+    };
     let contents = consumables::PotionContents {
         potion: None,
         custom_color: None,
@@ -841,5 +866,23 @@ pub fn spawn_creeper_cloud(
         0.0,
         Some(owner),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::firework_flight_duration;
+    use mc_protocol::item::{DataComponentPatch, ItemStack};
+
+    #[test]
+    fn removed_fireworks_component_clears_default_flight_duration() {
+        let mut rocket = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:firework_rocket").expect("firework_rocket"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        assert_eq!(firework_flight_duration(&rocket), 1);
+        rocket.patch.removed_mut().push(mc_data::components::FIREWORKS);
+        assert_eq!(firework_flight_duration(&rocket), 0);
+    }
 }
 

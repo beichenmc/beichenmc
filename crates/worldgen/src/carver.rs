@@ -14,11 +14,15 @@
 //! through `ProtoChunkSections::set_surface_block`, which updates both WG
 //! heightmaps exactly like `ChunkAccess.setBlockState(..., false)`.
 
+use std::sync::Arc;
+
 use mc_random::{RandomSource, WorldgenRandom};
+use rustc_hash::FxHasher;
 use serde_json::Value;
+use std::hash::{Hash, Hasher};
 
 use crate::biome_source::BiomeSource;
-use crate::chunk::{BiomePaletteCache, ProtoChunkSections};
+use crate::chunk::{BiomePaletteCache, GenerationalMemo, ProtoChunkSections};
 use crate::climate::Sampler;
 use crate::mth;
 use crate::noise_chunk::NoiseChunk;
@@ -572,7 +576,7 @@ fn chunk_middle(chunk_pos: (i32, i32)) -> (f64, f64) {
 /// `WorldCarver.carveEllipsoid` (26.3): marks every
 /// position of the ellipsoid that the skip checker does not reject.
 #[allow(clippy::too_many_arguments)]
-fn carve_ellipsoid(
+fn carve_ellipsoid<F: Fn(f64, f64, f64, i32) -> bool>(
     mask: &mut CarvingMask,
     chunk_pos: (i32, i32),
     x: f64,
@@ -580,7 +584,7 @@ fn carve_ellipsoid(
     z: f64,
     horizontal_radius: f64,
     vertical_radius: f64,
-    skip: &dyn Fn(f64, f64, f64, i32) -> bool,
+    skip: &F,
 ) {
     let (center_x, center_z) = chunk_middle(chunk_pos);
     let max_delta = 16.0 + horizontal_radius * 2.0;
@@ -713,7 +717,7 @@ fn cave_thickness(cave: &CaveCarver, random: &mut WorldgenRandom) -> f32 {
 
 /// `CaveWorldCarver.createRoom` (26.3).
 #[allow(clippy::too_many_arguments)]
-fn create_room(
+fn create_room<F: Fn(f64, f64, f64, i32) -> bool>(
     mask: &mut CarvingMask,
     chunk_pos: (i32, i32),
     x: f64,
@@ -721,7 +725,7 @@ fn create_room(
     z: f64,
     thickness: f32,
     y_scale: f64,
-    skip: &dyn Fn(f64, f64, f64, i32) -> bool,
+    skip: &F,
 ) {
     let horizontal_radius = 1.5 + (mth::sin(1.570_796_370_506_286_6) * thickness) as f64;
     let vertical_radius = horizontal_radius * y_scale;
@@ -1009,6 +1013,597 @@ impl ConfiguredCarver {
             }
         }
     }
+
+    /// Content fingerprint for [`CarverCache`] keys so different carvers or datapack
+    /// overrides never collide.
+    fn config_hash(&self) -> u64 {
+        #[inline]
+        fn hash_anchor(h: &mut FxHasher, a: VerticalAnchor) {
+            match a {
+                VerticalAnchor::Absolute(v) => { 0u8.hash(h); v.hash(h); }
+                VerticalAnchor::AboveBottom(v) => { 1u8.hash(h); v.hash(h); }
+                VerticalAnchor::BelowTop(v) => { 2u8.hash(h); v.hash(h); }
+                VerticalAnchor::RelativeToSeaLevel(v) => { 3u8.hash(h); v.hash(h); }
+            }
+        }
+        #[inline]
+        fn hash_fp(h: &mut FxHasher, f: FloatProvider) {
+            match f {
+                FloatProvider::Constant(v) => { 0u8.hash(h); v.to_bits().hash(h); }
+                FloatProvider::Uniform { min, max } => {
+                    1u8.hash(h); min.to_bits().hash(h); max.to_bits().hash(h);
+                }
+                FloatProvider::ClampedNormal { mean, deviation, min, max } => {
+                    2u8.hash(h);
+                    mean.to_bits().hash(h);
+                    deviation.to_bits().hash(h);
+                    min.to_bits().hash(h);
+                    max.to_bits().hash(h);
+                }
+                FloatProvider::Trapezoid { min, max, plateau } => {
+                    3u8.hash(h);
+                    min.to_bits().hash(h);
+                    max.to_bits().hash(h);
+                    plateau.to_bits().hash(h);
+                }
+            }
+        }
+        #[inline]
+        fn hash_ip(h: &mut FxHasher, i: IntProvider) {
+            match i {
+                IntProvider::Constant(v) => { 0u8.hash(h); v.hash(h); }
+                IntProvider::Uniform { min, max } => { 1u8.hash(h); min.hash(h); max.hash(h); }
+                IntProvider::VeryBiasedToBottom { min, max } => {
+                    2u8.hash(h); min.hash(h); max.hash(h);
+                }
+            }
+        }
+        let mut h = FxHasher::default();
+        self.probability.to_bits().hash(&mut h);
+        match self.y {
+            HeightProvider::Constant(a) => { 0u8.hash(&mut h); hash_anchor(&mut h, a); }
+            HeightProvider::Uniform { min, max } => {
+                1u8.hash(&mut h);
+                hash_anchor(&mut h, min);
+                hash_anchor(&mut h, max);
+            }
+        }
+        match &self.kind {
+            CarverKind::Cave(c) => {
+                0u8.hash(&mut h);
+                hash_ip(&mut h, c.count);
+                hash_fp(&mut h, c.thickness);
+                c.weird_thickness_bias.hash(&mut h);
+                hash_fp(&mut h, c.room_vertical_radius_multiplier);
+                hash_fp(&mut h, c.horizontal_radius_multiplier);
+                hash_fp(&mut h, c.vertical_radius_multiplier);
+                hash_fp(&mut h, c.start_vertical_radius_multiplier);
+                hash_fp(&mut h, c.floor_level);
+            }
+            CarverKind::Canyon(c) => {
+                1u8.hash(&mut h);
+                hash_fp(&mut h, c.vertical_rotation);
+                hash_fp(&mut h, c.shape.distance_factor);
+                hash_fp(&mut h, c.shape.thickness);
+                c.shape.width_smoothness.hash(&mut h);
+                hash_fp(&mut h, c.shape.horizontal_radius_factor);
+                c.shape.vertical_radius_default_factor.to_bits().hash(&mut h);
+                c.shape.vertical_radius_center_factor.to_bits().hash(&mut h);
+                hash_fp(&mut h, c.shape.y_scale);
+            }
+        }
+        h.finish()
+    }
+}
+
+// --------------------------------------------------- EG8: cached carver plans
+
+#[derive(Clone, Copy)]
+struct ChunkAabb {
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+}
+
+impl ChunkAabb {
+    const EMPTY: Self = Self {
+        min_cx: i32::MAX,
+        max_cx: i32::MIN,
+        min_cz: i32::MAX,
+        max_cz: i32::MIN,
+    };
+
+    #[inline(always)]
+    fn from_ellipsoid(x: f64, z: f64, h_rad: f64) -> Self {
+        let min_cx = (mth::floor(x - h_rad) - 1) >> 4;
+        let max_cx = mth::floor(x + h_rad) >> 4;
+        let min_cz = (mth::floor(z - h_rad) - 1) >> 4;
+        let max_cz = mth::floor(z + h_rad) >> 4;
+        if min_cx > max_cx || min_cz > max_cz {
+            Self::EMPTY
+        } else {
+            Self { min_cx, max_cx, min_cz, max_cz }
+        }
+    }
+
+    #[inline(always)]
+    fn union(&mut self, other: Self) {
+        if other.min_cx <= other.max_cx {
+            self.min_cx = self.min_cx.min(other.min_cx);
+            self.max_cx = self.max_cx.max(other.max_cx);
+            self.min_cz = self.min_cz.min(other.min_cz);
+            self.max_cz = self.max_cz.max(other.max_cz);
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, cx: i32, cz: i32) -> bool {
+        cx >= self.min_cx && cx <= self.max_cx && cz >= self.min_cz && cz <= self.max_cz
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CarverStep {
+    current_step: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+}
+
+struct CaveRoomPlan {
+    aabb: ChunkAabb,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+    floor_level: f64,
+}
+
+struct CaveTunnelPlan {
+    aabb: ChunkAabb,
+    thickness: f32,
+    dist: i32,
+    floor_level: f64,
+    steps: Vec<CarverStep>,
+    children: Option<Box<(CaveTunnelPlan, CaveTunnelPlan)>>,
+}
+
+impl CaveTunnelPlan {
+    fn replay(&self, chunk_pos: (i32, i32), mask: &mut CarvingMask) {
+        if !self.aabb.contains(chunk_pos.0, chunk_pos.1) {
+            return;
+        }
+        let floor_level = self.floor_level;
+        let skip = move |xd: f64, yd: f64, zd: f64, _y: i32| {
+            yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0
+        };
+        for s in &self.steps {
+            if !can_reach(chunk_pos, s.x, s.z, s.current_step, self.dist, self.thickness) {
+                return;
+            }
+            carve_ellipsoid(mask, chunk_pos, s.x, s.y, s.z, s.h_rad, s.v_rad, &skip);
+        }
+        if let Some(children) = &self.children {
+            children.0.replay(chunk_pos, mask);
+            children.1.replay(chunk_pos, mask);
+        }
+    }
+}
+
+enum CaveElem {
+    Room(CaveRoomPlan),
+    Tunnel(CaveTunnelPlan),
+}
+
+struct CanyonPlan {
+    aabb: ChunkAabb,
+    min_gen_y: i32,
+    thickness: f32,
+    distance: i32,
+    width_factors: Box<[f32]>,
+    steps: Vec<CarverStep>,
+}
+
+impl CanyonPlan {
+    fn replay(&self, chunk_pos: (i32, i32), mask: &mut CarvingMask) {
+        if !self.aabb.contains(chunk_pos.0, chunk_pos.1) {
+            return;
+        }
+        let min_gen_y = self.min_gen_y;
+        let wf = &self.width_factors;
+        let skip = move |xd: f64, yd: f64, zd: f64, world_y: i32| {
+            let width = wf[(world_y - min_gen_y - 1) as usize] as f64;
+            (xd * xd + zd * zd) * width + yd * yd / 6.0 >= 1.0
+        };
+        for s in &self.steps {
+            if !can_reach(chunk_pos, s.x, s.z, s.current_step, self.distance, self.thickness) {
+                return;
+            }
+            carve_ellipsoid(mask, chunk_pos, s.x, s.y, s.z, s.h_rad, s.v_rad, &skip);
+        }
+    }
+}
+
+enum CarverPlanKind {
+    Cave(Vec<CaveElem>),
+    Canyon(CanyonPlan),
+}
+
+struct CarverPlan {
+    aabb: ChunkAabb,
+    kind: CarverPlanKind,
+}
+
+impl CarverPlan {
+    #[inline(always)]
+    fn overlaps(&self, cx: i32, cz: i32) -> bool {
+        self.aabb.contains(cx, cz)
+    }
+
+    fn replay(&self, chunk_pos: (i32, i32), mask: &mut CarvingMask) {
+        if !self.aabb.contains(chunk_pos.0, chunk_pos.1) {
+            return;
+        }
+        match &self.kind {
+            CarverPlanKind::Cave(elems) => {
+                for elem in elems {
+                    match elem {
+                        CaveElem::Room(r) => {
+                            if r.aabb.contains(chunk_pos.0, chunk_pos.1) {
+                                let floor_level = r.floor_level;
+                                carve_ellipsoid(
+                                    mask,
+                                    chunk_pos,
+                                    r.x,
+                                    r.y,
+                                    r.z,
+                                    r.h_rad,
+                                    r.v_rad,
+                                    &move |xd, yd, zd, _y| {
+                                        yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0
+                                    },
+                                );
+                            }
+                        }
+                        CaveElem::Tunnel(t) => t.replay(chunk_pos, mask),
+                    }
+                }
+            }
+            CarverPlanKind::Canyon(c) => c.replay(chunk_pos, mask),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tunnel_plan(
+    tunnel_seed: i64,
+    mut x: f64,
+    mut y: f64,
+    mut z: f64,
+    horizontal_radius_multiplier: f64,
+    vertical_radius_multiplier: f64,
+    thickness: f32,
+    mut horizontal_rotation: f32,
+    mut vertical_rotation: f32,
+    step: i32,
+    dist: i32,
+    y_scale: f64,
+    floor_level: f64,
+) -> CaveTunnelPlan {
+    let mut random = WorldgenRandom::new(RandomSource::SingleThreaded(
+        mc_random::SingleThreadedRandomSource::new(tunnel_seed),
+    ));
+    let split_point = random.next_int_bound(dist / 2) + dist / 4;
+    let steep = random.next_int_bound(6) == 0;
+    let mut y_rota = 0.0f32;
+    let mut x_rota = 0.0f32;
+    let mut steps = Vec::with_capacity(((dist - step).max(0) as usize * 3) / 4 + 4);
+    let mut aabb = ChunkAabb::EMPTY;
+    let mut children = None;
+
+    for current_step in step..dist {
+        let horizontal_radius = 1.5
+            + (mth::sin((3.141_592_7_f32 * current_step as f32 / dist as f32) as f64) * thickness)
+                as f64;
+        let vertical_radius = horizontal_radius * y_scale;
+        let cos_x = mth::cos(vertical_rotation as f64);
+        x += (mth::cos(horizontal_rotation as f64) * cos_x) as f64;
+        y += mth::sin(vertical_rotation as f64) as f64;
+        z += (mth::sin(horizontal_rotation as f64) * cos_x) as f64;
+        vertical_rotation *= if steep { 0.92 } else { 0.7 };
+        vertical_rotation += x_rota * 0.1;
+        horizontal_rotation += y_rota * 0.1;
+        x_rota *= 0.9;
+        y_rota *= 0.75;
+        x_rota += (random.next_float() - random.next_float()) * random.next_float() * 2.0;
+        y_rota += (random.next_float() - random.next_float()) * random.next_float() * 4.0;
+        if current_step == split_point && thickness > 1.0 {
+            let seed1 = random.next_long();
+            let t1 = random.next_float() * 0.5 + 0.5;
+            let seed2 = random.next_long();
+            let t2 = random.next_float() * 0.5 + 0.5;
+            let c0 = build_tunnel_plan(
+                seed1,
+                x,
+                y,
+                z,
+                horizontal_radius_multiplier,
+                vertical_radius_multiplier,
+                t1,
+                horizontal_rotation - 1.570_796_4,
+                vertical_rotation / 3.0,
+                current_step,
+                dist,
+                1.0,
+                floor_level,
+            );
+            let c1 = build_tunnel_plan(
+                seed2,
+                x,
+                y,
+                z,
+                horizontal_radius_multiplier,
+                vertical_radius_multiplier,
+                t2,
+                horizontal_rotation + 1.570_796_4,
+                vertical_rotation / 3.0,
+                current_step,
+                dist,
+                1.0,
+                floor_level,
+            );
+            aabb.union(c0.aabb);
+            aabb.union(c1.aabb);
+            children = Some(Box::new((c0, c1)));
+            break;
+        }
+        if random.next_int_bound(4) == 0 {
+            continue;
+        }
+        let h_rad = horizontal_radius * horizontal_radius_multiplier;
+        let v_rad = vertical_radius * vertical_radius_multiplier;
+        aabb.union(ChunkAabb::from_ellipsoid(x, z, h_rad));
+        steps.push(CarverStep { current_step, x, y, z, h_rad, v_rad });
+    }
+
+    CaveTunnelPlan { aabb, thickness, dist, floor_level, steps, children }
+}
+
+fn build_carver_plan(
+    config: &ConfiguredCarver,
+    ctx: WorldGenerationContext,
+    random: &mut WorldgenRandom,
+    source: (i32, i32),
+) -> CarverPlan {
+    match &config.kind {
+        CarverKind::Cave(cave) => {
+            let max_distance = (RANGE * 2 - 1) * 16;
+            let cave_count = cave.count.sample(random);
+            let mut elems = Vec::with_capacity((cave_count.max(0) as usize) * 2);
+            let mut union_aabb = ChunkAabb::EMPTY;
+            for _ in 0..cave_count {
+                let x = (source.0 * 16 + random.next_int_bound(16)) as f64;
+                let y = config.y.sample(random, ctx.min_gen_y, ctx.gen_depth, ctx.sea_level) as f64;
+                let z = (source.1 * 16 + random.next_int_bound(16)) as f64;
+                let horizontal_radius_multiplier =
+                    cave.horizontal_radius_multiplier.sample(random) as f64;
+                let vertical_radius_multiplier =
+                    cave.vertical_radius_multiplier.sample(random) as f64;
+                let start_vertical_radius_multiplier =
+                    cave.start_vertical_radius_multiplier.sample(random) as f64;
+                let floor_level = cave.floor_level.sample(random) as f64;
+                let mut tunnels = 1;
+                if random.next_int_bound(4) == 0 {
+                    let y_scale = cave.room_vertical_radius_multiplier.sample(random) as f64;
+                    let thickness = 1.0 + random.next_float() * 6.0;
+                    let h_rad =
+                        1.5 + (mth::sin(1.570_796_370_506_286_6) * thickness) as f64;
+                    let v_rad = h_rad * y_scale;
+                    let rx = x + 1.0;
+                    let aabb = ChunkAabb::from_ellipsoid(rx, z, h_rad);
+                    union_aabb.union(aabb);
+                    elems.push(CaveElem::Room(CaveRoomPlan {
+                        aabb,
+                        x: rx,
+                        y,
+                        z,
+                        h_rad,
+                        v_rad,
+                        floor_level,
+                    }));
+                    tunnels += random.next_int_bound(4);
+                }
+                for _ in 0..tunnels {
+                    let horizontal_rotation = random.next_float() * 6.283_185_5;
+                    let vertical_rotation = (random.next_float() - 0.5) / 4.0;
+                    let thickness = cave_thickness(cave, random);
+                    let distance = max_distance - random.next_int_bound(max_distance / 4);
+                    let seed = random.next_long();
+                    let t = build_tunnel_plan(
+                        seed,
+                        x,
+                        y,
+                        z,
+                        horizontal_radius_multiplier,
+                        vertical_radius_multiplier,
+                        thickness,
+                        horizontal_rotation,
+                        vertical_rotation,
+                        0,
+                        distance,
+                        start_vertical_radius_multiplier,
+                        floor_level,
+                    );
+                    union_aabb.union(t.aabb);
+                    elems.push(CaveElem::Tunnel(t));
+                }
+            }
+            CarverPlan { aabb: union_aabb, kind: CarverPlanKind::Cave(elems) }
+        }
+        CarverKind::Canyon(canyon) => {
+            let max_distance = (RANGE * 2 - 1) * 16;
+            let mut x = (source.0 * 16 + random.next_int_bound(16)) as f64;
+            let mut y =
+                config.y.sample(random, ctx.min_gen_y, ctx.gen_depth, ctx.sea_level) as f64;
+            let mut z = (source.1 * 16 + random.next_int_bound(16)) as f64;
+            let mut horizontal_rotation = random.next_float() * 6.283_185_5;
+            let mut vertical_rotation = canyon.vertical_rotation.sample(random);
+            let y_scale = canyon.shape.y_scale.sample(random) as f64;
+            let thickness = canyon.shape.thickness.sample(random);
+            let distance =
+                (max_distance as f32 * canyon.shape.distance_factor.sample(random)) as i32;
+            let tunnel_seed = random.next_long();
+
+            let mut t_rng = WorldgenRandom::new(RandomSource::SingleThreaded(
+                mc_random::SingleThreadedRandomSource::new(tunnel_seed),
+            ));
+            let width_factors =
+                init_width_factors(canyon.shape.width_smoothness, ctx.gen_depth, &mut t_rng)
+                    .into_boxed_slice();
+            let mut y_rota = 0.0f32;
+            let mut x_rota = 0.0f32;
+            let mut steps = Vec::with_capacity((distance.max(0) as usize * 3) / 4 + 4);
+            let mut aabb = ChunkAabb::EMPTY;
+
+            for current_step in 0..distance {
+                let mut horizontal_radius = 1.5
+                    + (mth::sin((current_step as f32 * 3.141_592_7 / distance as f32) as f64)
+                        * thickness) as f64;
+                let mut vertical_radius = horizontal_radius * y_scale;
+                horizontal_radius *=
+                    canyon.shape.horizontal_radius_factor.sample(&mut t_rng) as f64;
+                vertical_radius = update_vertical_radius(
+                    &canyon.shape,
+                    &mut t_rng,
+                    vertical_radius,
+                    distance as f32,
+                    current_step as f32,
+                );
+                let xc = mth::cos(vertical_rotation as f64);
+                let xs = mth::sin(vertical_rotation as f64);
+                x += (mth::cos(horizontal_rotation as f64) * xc) as f64;
+                y += xs as f64;
+                z += (mth::sin(horizontal_rotation as f64) * xc) as f64;
+                vertical_rotation *= 0.7;
+                vertical_rotation += x_rota * 0.05;
+                horizontal_rotation += y_rota * 0.05;
+                x_rota *= 0.8;
+                y_rota *= 0.5;
+                x_rota += (t_rng.next_float() - t_rng.next_float()) * t_rng.next_float() * 2.0;
+                y_rota += (t_rng.next_float() - t_rng.next_float()) * t_rng.next_float() * 4.0;
+                if t_rng.next_int_bound(4) == 0 {
+                    continue;
+                }
+                aabb.union(ChunkAabb::from_ellipsoid(x, z, horizontal_radius));
+                steps.push(CarverStep {
+                    current_step,
+                    x,
+                    y,
+                    z,
+                    h_rad: horizontal_radius,
+                    v_rad: vertical_radius,
+                });
+            }
+            CarverPlan {
+                aabb,
+                kind: CarverPlanKind::Canyon(CanyonPlan {
+                    aabb,
+                    min_gen_y: ctx.min_gen_y,
+                    thickness,
+                    distance,
+                    width_factors,
+                    steps,
+                }),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CarverPlanKey {
+    seed: i64,
+    config_hash: u64,
+    source_x: i32,
+    source_z: i32,
+    index: u16,
+    min_gen_y: i16,
+    gen_depth: i16,
+    sea_level: i16,
+}
+
+const CARVER_CACHE_SHARDS: usize = 64;
+const CARVER_SHARD_GEN: usize = 16;
+
+/// 64-shard cache of precomputed [`CarverPlan`]s keyed by source chunk (`EG8`).
+/// Each source chunk's cave/canyon geometry is evaluated once and replayed for all
+/// target chunks within `±8` chunks whose chunk-AABB overlaps the tunnel/canyon.
+pub struct CarverCache {
+    shards: Box<[parking_lot::Mutex<GenerationalMemo<CarverPlanKey, Arc<CarverPlan>>>; CARVER_CACHE_SHARDS]>,
+}
+
+impl std::fmt::Debug for CarverCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarverCache").finish_non_exhaustive()
+    }
+}
+
+impl CarverCache {
+    pub fn new() -> Self {
+        let v: Vec<_> = (0..CARVER_CACHE_SHARDS)
+            .map(|_| parking_lot::Mutex::new(GenerationalMemo::new(CARVER_SHARD_GEN)))
+            .collect();
+        Self {
+            shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+        }
+    }
+
+    #[inline(always)]
+    fn shard_idx(source_x: i32, source_z: i32, index: u16) -> usize {
+        let h = (source_x as u32)
+            .wrapping_mul(0x9E37_79B1)
+            ^ (source_z as u32).wrapping_mul(0x85EB_CA77)
+            ^ (index as u32).wrapping_mul(0xC2B2_AE35);
+        ((h ^ (h >> 16)) as usize) & (CARVER_CACHE_SHARDS - 1)
+    }
+
+    /// Look up or build the plan for `(source_x, source_z, index)` and return it
+    /// ONLY if its union chunk-AABB overlaps `(pos_x, pos_z)`. Non-overlapping cache
+    /// hits return `None` without cloning the `Arc`.
+    fn get_overlapping(
+        &self,
+        key: CarverPlanKey,
+        pos_x: i32,
+        pos_z: i32,
+        config: &ConfiguredCarver,
+        ctx: WorldGenerationContext,
+        random: &mut WorldgenRandom,
+    ) -> Option<Arc<CarverPlan>> {
+        let shard = &self.shards[Self::shard_idx(key.source_x, key.source_z, key.index)];
+        {
+            let mut guard = shard.lock();
+            if let Some(plan) = guard.get(&key) {
+                return if plan.overlaps(pos_x, pos_z) {
+                    Some(Arc::clone(plan))
+                } else {
+                    None
+                };
+            }
+        }
+        let plan = Arc::new(build_carver_plan(config, ctx, random, (key.source_x, key.source_z)));
+        let overlaps = plan.overlaps(pos_x, pos_z);
+        shard.lock().insert(key, Arc::clone(&plan));
+        if overlaps { Some(plan) } else { None }
+    }
+}
+
+impl Default for CarverCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ------------------------------------------------------------ apply_carvers
@@ -1194,6 +1789,29 @@ pub fn apply_carvers_traced(
             for (index, carver) in carvers.iter().enumerate() {
                 random.set_large_feature_seed(seed + index as i64, source_x, source_z);
                 if carver.is_start_chunk(&mut random) {
+                    if trace.is_none() {
+                        let key = CarverPlanKey {
+                            seed,
+                            config_hash: carver.config_hash(),
+                            source_x,
+                            source_z,
+                            index: index as u16,
+                            min_gen_y: ctx.min_gen_y as i16,
+                            gen_depth: ctx.gen_depth as i16,
+                            sea_level: ctx.sea_level as i16,
+                        };
+                        if let Some(plan) = rs.carver_cache.get_overlapping(
+                            key,
+                            pos_x,
+                            pos_z,
+                            carver,
+                            ctx,
+                            &mut random,
+                        ) {
+                            plan.replay((pos_x, pos_z), &mut mask);
+                        }
+                        continue;
+                    }
                     let before = trace.as_ref().map(|_| mask.to_array());
                     mask.log = trace.as_ref().map(|_| Vec::new());
                     let carved = carver.carve(
@@ -1405,5 +2023,87 @@ mod anchor_sea_level_tests {
             );
         }
         assert_eq!(table.len(), names.len(), "the table covers the whole synced id space");
+    }
+
+    /// `EG8` parity: cached `CarverPlan` replay produces the exact same `CarvingMask`
+    /// words as direct `ConfiguredCarver::carve` across a 5×5 neighborhood of chunks.
+    #[test]
+    fn carver_plan_cache_matches_direct_carve_bit_exact() {
+        let table = embedded_carver_table();
+        let rs = RandomState::create("minecraft:overworld", 332303982);
+        let sampler = Sampler::from_router(rs.router());
+        let biome_source = BiomeSource::from_preset("minecraft:overworld");
+        let mut biome_cache = BiomePaletteCache::new();
+        let ctx = WorldGenerationContext { min_gen_y: -64, gen_depth: 384, sea_level: 63 };
+        let max_y = ctx.min_gen_y + ctx.gen_depth - 1 - 7;
+        let cache = CarverCache::new();
+        let mut rng_direct = WorldgenRandom::new(RandomSource::create(0));
+        let mut rng_cached = WorldgenRandom::new(RandomSource::create(0));
+        let mut non_empty_chunks = 0usize;
+
+        for pos_x in -2..=2 {
+            for pos_z in -2..=2 {
+                let mut mask_direct = CarvingMask::new(ctx.min_gen_y + 1, max_y);
+                let mut mask_cached = CarvingMask::new(ctx.min_gen_y + 1, max_y);
+                for dx in -8..=8 {
+                    for dz in -8..=8 {
+                        let source_x = pos_x + dx;
+                        let source_z = pos_z + dz;
+                        let biome = biome_cache.source_noise_biome(
+                            &biome_source,
+                            &sampler,
+                            source_x * 4,
+                            0,
+                            source_z * 4,
+                        );
+                        let carvers = table.get(biome as usize).map_or(&[][..], Vec::as_slice);
+                        for (index, carver) in carvers.iter().enumerate() {
+                            rng_direct.set_large_feature_seed(rs.seed + index as i64, source_x, source_z);
+                            if carver.is_start_chunk(&mut rng_direct) {
+                                carver.carve(
+                                    ctx,
+                                    &mut rng_direct,
+                                    (pos_x, pos_z),
+                                    (source_x, source_z),
+                                    &mut mask_direct,
+                                );
+                            }
+                            rng_cached.set_large_feature_seed(rs.seed + index as i64, source_x, source_z);
+                            if carver.is_start_chunk(&mut rng_cached) {
+                                let key = CarverPlanKey {
+                                    seed: rs.seed,
+                                    config_hash: carver.config_hash(),
+                                    source_x,
+                                    source_z,
+                                    index: index as u16,
+                                    min_gen_y: ctx.min_gen_y as i16,
+                                    gen_depth: ctx.gen_depth as i16,
+                                    sea_level: ctx.sea_level as i16,
+                                };
+                                if let Some(plan) = cache.get_overlapping(
+                                    key,
+                                    pos_x,
+                                    pos_z,
+                                    carver,
+                                    ctx,
+                                    &mut rng_cached,
+                                ) {
+                                    plan.replay((pos_x, pos_z), &mut mask_cached);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !mask_direct.is_empty() {
+                    non_empty_chunks += 1;
+                }
+                assert_eq!(
+                    mask_cached.words(),
+                    mask_direct.words(),
+                    "carver plan mismatch at chunk ({pos_x}, {pos_z})"
+                );
+            }
+        }
+        assert!(non_empty_chunks > 0, "expected at least one carved chunk");
     }
 }

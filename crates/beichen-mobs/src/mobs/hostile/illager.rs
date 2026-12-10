@@ -672,10 +672,8 @@ pub fn set_patrol_target_nearby(server: &mut beichen_state::ServerState, eid: i3
 }
 
 /// `Vex.VexMoveControl.tick` (`Vex`) — the custom flight
-/// control that pushes the velocity towards `wanted`, then faces the target
-/// (or the movement direction when there is none).
-pub fn vex_move_control(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some(e) = server.entity_of_mut(eid) else { return };
+/// Pure per-entity core of [`vex_move_control`] shared by serial and parallel travel.
+pub(crate) fn vex_move_control_entity(e: &mut beichen_player::entity::store::NonPlayerEntity) {
     let EntData::Mob(mob) = &mut e.data else { return };
     let (w, h) = mob.dims();
     let size = w.max(h) as f64;
@@ -723,13 +721,9 @@ pub fn vex_move_control(server: &mut beichen_state::ServerState, eid: i32) {
     e.y_rot = state.y_rot;
 }
 
-/// `Vex.tick`'s movement (`Vex`) — `noPhysics` is set for the
-/// whole tick, so `Entity.move` teleports the position by the velocity with
-/// no collision, and `travelInAir`'s tail applies the `(0.91, 0.98, 0.91)`
-/// friction. `noGravity` keeps the y term intact.
-pub fn travel_vex(server: &mut beichen_state::ServerState, eid: i32) {
-    vex_move_control(server, eid);
-    let Some(e) = server.entity_of_mut(eid) else { return };
+/// Pure per-entity core of [`travel_vex`] shared by serial and parallel travel.
+pub(crate) fn travel_vex_entity(e: &mut beichen_player::entity::store::NonPlayerEntity) {
+    vex_move_control_entity(e);
     let EntData::Mob(mob) = &mut e.data else { return };
     let (_, h) = mob.dims();
     let state = &mut mob.ai.state;
@@ -749,6 +743,24 @@ pub fn travel_vex(server: &mut beichen_state::ServerState, eid: i32) {
     e.vel = state.delta_movement;
     e.on_ground = false;
     state.on_ground = false;
+}
+
+/// control that pushes the velocity towards `wanted`, then faces the target
+/// (or the movement direction when there is none).
+pub fn vex_move_control(server: &mut beichen_state::ServerState, eid: i32) {
+    if let Some(e) = server.entity_of_mut(eid) {
+        vex_move_control_entity(e);
+    }
+}
+
+/// `Vex.tick`'s movement (`Vex`) — `noPhysics` is set for the
+/// whole tick, so `Entity.move` teleports the position by the velocity with
+/// no collision, and `travelInAir`'s tail applies the `(0.91, 0.98, 0.91)`
+/// friction. `noGravity` keeps the y term intact.
+pub fn travel_vex(server: &mut beichen_state::ServerState, eid: i32) {
+    if let Some(e) = server.entity_of_mut(eid) {
+        travel_vex_entity(e);
+    }
 }
 
 /// `EntityReference` resolution of a vex's owner (`Vex.getOwner`, `Vex`): a

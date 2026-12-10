@@ -185,6 +185,71 @@ fn is_water_at(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
     crate::feature::blocks::fluid_state_of(level.get_block_state(pos)).is_water()
 }
 
+/// Compute `(below_temp, top_temp, has_precipitation)` once for a column in `SnowAndFreezeFeature`
+/// (`FG6`), sharing `get_base_temperature_with` and `TEMPERATURE_NOISE` while letting the caller
+/// place `ice` before testing `snow_layer_can_survive` on the updated `below_pos`.
+#[inline]
+pub fn column_freeze_snow_temps_with(
+    climates: &[BiomeClimate],
+    biome: u16,
+    top_pos: BlockPos,
+    sea_level: i32,
+) -> (f32, f32, bool) {
+    let below_y = top_pos.y - 1;
+    let climate = climates[biome as usize];
+    let base_temp = get_base_temperature_with(climates, biome, top_pos.x, top_pos.z);
+    let snow_level = sea_level + 17;
+    let temp_noise = if top_pos.y > snow_level {
+        (TEMPERATURE_NOISE.get_value(
+            top_pos.x as f32 as f64 / 8.0,
+            top_pos.z as f32 as f64 / 8.0,
+            false,
+        ) * 8.0) as f32
+    } else {
+        0.0
+    };
+    let below_temp = if below_y > snow_level {
+        base_temp - (temp_noise + (below_y - snow_level) as f32) * 0.05 / 40.0
+    } else {
+        base_temp
+    };
+    let top_temp = if top_pos.y > snow_level {
+        base_temp - (temp_noise + (top_pos.y - snow_level) as f32) * 0.05 / 40.0
+    } else {
+        base_temp
+    };
+    (below_temp, top_temp, climate.has_precipitation)
+}
+
+/// Freeze check given precomputed `below_temp` (`check_neighbors == false`).
+#[inline]
+pub fn should_freeze_at_temp(level: &dyn FeatureLevel, pos: BlockPos, below_temp: f32) -> bool {
+    if below_temp >= 0.15 || level.is_outside_build_height(pos.y) {
+        return false;
+    }
+    let state = level.get_block_state(pos);
+    let fluid = crate::feature::blocks::fluid_state_of(state);
+    fluid.is_water()
+        && state.physics().fluid_source
+        && crate::feature::blocks::is_liquid_block(state)
+}
+
+/// Snow check given precomputed `(top_temp, has_precipitation)`.
+#[inline]
+pub fn should_snow_at_temp(
+    level: &dyn FeatureLevel,
+    pos: BlockPos,
+    top_temp: f32,
+    has_precipitation: bool,
+) -> bool {
+    if !has_precipitation || top_temp >= 0.15 || level.is_outside_build_height(pos.y) {
+        return false;
+    }
+    let state = level.get_block_state(pos);
+    (state.is_air() || crate::feature::blocks::is_block(state, "minecraft:snow"))
+        && snow_layer_can_survive(level, pos)
+}
+
 /// `Biome.shouldSnow` (`Biome`) with `getPrecipitationAt`
 /// (`Biome`) inlined.
 pub fn should_snow(level: &dyn FeatureLevel, biome: u16, pos: BlockPos, sea_level: i32) -> bool {

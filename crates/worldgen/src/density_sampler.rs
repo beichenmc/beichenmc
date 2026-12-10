@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use crate::density::{Axis, DensityFunction, FunctionContext, Node, TilingMode};
 
 type Position = (i32, i32, i32);
-type LerpMemo = (Position, [f32; 4]);
+type LerpMemo = (Position, [f32; 4], f32, f32);
 
 /// Dense corners for power-of-two cell sizes. A slice or another parent
 /// can sample the same node off-grid: those points keep the map path.
@@ -86,11 +86,629 @@ struct OreVeinAotState {
     sampler: worldgen_vanilla_aot::OreVeinAotSampler,
 }
 
+/// Runtime zero-asset fast evaluator for vanilla-shaped `ore_vein/{copper,iron}_density`
+/// density graphs, matched purely by inspecting `DensityFunction::nodes` at runtime
+/// (zero build-time Mojang assets; 100% EULA compliant and bit-exact to `sample_node`).
+#[derive(Clone, Debug)]
+struct RuntimeOreVeinFast {
+    is_iron: bool,
+    y_min: f32,
+    y_max: f32,
+    y_clamp_lo: i32,
+    y_clamp_hi: i32,
+    toggle_y_min: f32,
+    toggle_y_max: f32,
+    toggle_noise: u32,
+    toggle_scale: f64,
+    vein_a_noise: u32,
+    vein_b_noise: u32,
+    vein_scale: f64,
+    toggle_grid: CornerGrid,
+    toggle_lerp: Option<LerpMemo>,
+    vein_a_grid: CornerGrid,
+    vein_a_lerp: Option<LerpMemo>,
+    vein_b_grid: CornerGrid,
+    vein_b_lerp: Option<LerpMemo>,
+}
+
+impl RuntimeOreVeinFast {
+    fn reset(&mut self, origin: Position, height: i32) {
+        self.toggle_grid.reset(origin, height);
+        self.toggle_lerp = None;
+        self.vein_a_grid.reset(origin, height);
+        self.vein_a_lerp = None;
+        self.vein_b_grid.reset(origin, height);
+        self.vein_b_lerp = None;
+    }
+
+    /// Populate every in-band Y-corner of `(cx, *, cz)` in `grid` in one SIMD
+    /// `NoiseStack::get_column` batch (`EG7`: replaces 7–9 scalar `get()` calls per
+    /// column with a single AVX2/AVX-512 column evaluation).
+    fn fill_grid_column(
+        grid: &mut CornerGrid,
+        df: &DensityFunction,
+        noise_idx: u32,
+        scale: f64,
+        cx: i32,
+        cz: i32,
+        ty_min: f32,
+        ty_max: f32,
+        lo_c: i32,
+        hi_c: i32,
+        out_of_band_val: f32,
+    ) {
+        let [xz, y_shift] = grid.shifts;
+        let dx = match cx.checked_sub(grid.origin.0) {
+            Some(v) if (v & ((1 << xz) - 1)) == 0 => v,
+            _ => return,
+        };
+        let dz = match cz.checked_sub(grid.origin.2) {
+            Some(v) if (v & ((1 << xz) - 1)) == 0 => v,
+            _ => return,
+        };
+        let ix = (dx >> xz) as usize;
+        let iz = (dz >> xz) as usize;
+        let [nx, ny, nz] = grid.size;
+        if ix >= nx || iz >= nz || ny == 0 {
+            return;
+        }
+        if grid.values.is_empty() {
+            grid.values.resize(nx * ny * nz, f32::NAN);
+        }
+        let col_base = (iz * nx + ix) * ny;
+        let step_y = 1i32 << y_shift;
+        let mut active_iy = [0u16; 64];
+        let mut active_ys = [0.0f64; 64];
+        let mut active_len = 0usize;
+        for iy in 0..ny {
+            let cy = grid.origin.1 + (iy as i32) * step_y;
+            let cyf = cy.clamp(lo_c, hi_c) as f32;
+            if cyf >= ty_min && cyf < ty_max {
+                if active_len < 64 {
+                    active_iy[active_len] = iy as u16;
+                    active_ys[active_len] = cy as f64 * scale;
+                    active_len += 1;
+                } else {
+                    grid.values[col_base + iy] = df.noise_stack(noise_idx).get(
+                        cx as f64 * scale,
+                        cy as f64 * scale,
+                        cz as f64 * scale,
+                    );
+                }
+            } else {
+                grid.values[col_base + iy] = out_of_band_val;
+            }
+        }
+        if active_len > 0 {
+            let mut out = [0.0f32; 64];
+            df.noise_stack(noise_idx).get_column_ys(
+                cx as f64 * scale,
+                cz as f64 * scale,
+                &active_ys[..active_len],
+                &mut out[..active_len],
+            );
+            for k in 0..active_len {
+                grid.values[col_base + active_iy[k] as usize] = out[k];
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample_interp_4x8_batched(
+        grid: &mut CornerGrid,
+        lerp_memo: &mut Option<LerpMemo>,
+        df: &DensityFunction,
+        noise_idx: u32,
+        scale: f64,
+        ty_min: f32,
+        ty_max: f32,
+        lo_c: i32,
+        hi_c: i32,
+        out_of_band_val: f32,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> f32 {
+        let corner = |grid: &mut CornerGrid, cx: i32, cy: i32, cz: i32| -> f32 {
+            if let Some(v) = grid.get((cx, cy, cz)) {
+                return v;
+            }
+            Self::fill_grid_column(
+                grid,
+                df,
+                noise_idx,
+                scale,
+                cx,
+                cz,
+                ty_min,
+                ty_max,
+                lo_c,
+                hi_c,
+                out_of_band_val,
+            );
+            if let Some(v) = grid.get((cx, cy, cz)) {
+                return v;
+            }
+            let cyf = cy.clamp(lo_c, hi_c) as f32;
+            let v = if cyf >= ty_min && cyf < ty_max {
+                df.noise_stack(noise_idx)
+                    .get(cx as f64 * scale, cy as f64 * scale, cz as f64 * scale)
+            } else {
+                out_of_band_val
+            };
+            grid.insert((cx, cy, cz), v);
+            v
+        };
+        let (rx, ry, rz) = (x & 3, y & 7, z & 3);
+        if (rx | ry | rz) == 0 {
+            return corner(grid, x, y, z);
+        }
+        let (x0, y0, z0) = (x - rx, y - ry, z - rz);
+        let key = (x, y0, z0);
+        let [v00, v10, v01, v11] = match *lerp_memo {
+            Some((old, vals, _, _)) if old == key => vals,
+            _ => {
+                let ax = rx as f32 * 0.25f32;
+                let c000 = corner(grid, x0, y0, z0);
+                let c100 = corner(grid, x0 + 4, y0, z0);
+                let c010 = corner(grid, x0, y0 + 8, z0);
+                let c110 = corner(grid, x0 + 4, y0 + 8, z0);
+                let c001 = corner(grid, x0, y0, z0 + 4);
+                let c101 = corner(grid, x0 + 4, y0, z0 + 4);
+                let c011 = corner(grid, x0, y0 + 8, z0 + 4);
+                let c111 = corner(grid, x0 + 4, y0 + 8, z0 + 4);
+                let vals = [
+                    crate::mth::lerp_f32(ax, c000, c100),
+                    crate::mth::lerp_f32(ax, c010, c110),
+                    crate::mth::lerp_f32(ax, c001, c101),
+                    crate::mth::lerp_f32(ax, c011, c111),
+                ];
+                let lo = vals[0].min(vals[1]).min(vals[2].min(vals[3]));
+                let hi = vals[0].max(vals[1]).max(vals[2].max(vals[3]));
+                *lerp_memo = Some((key, vals, lo, hi));
+                vals
+            }
+        };
+        let ay = ry as f32 * 0.125f32;
+        let az = rz as f32 * 0.25f32;
+        crate::mth::lerp_f32(
+            az,
+            crate::mth::lerp_f32(ay, v00, v10),
+            crate::mth::lerp_f32(ay, v01, v11),
+        )
+    }
+
+    /// Conservative check whether ANY block in the 8-block Y cell `[y0, y0 + 8)`
+    /// (`y0 = y & !7`) at `(x, z)` can produce a positive ore-vein density (`EG6`).
+    /// Returns `false` only when guaranteed negative for all 8 Y levels (strict
+    /// convex-hull toggle bound with margin for IEEE-754 lerp rounding).
+    #[inline]
+    fn cell_can_have_vein(&mut self, df: &DensityFunction, x: i32, y0: i32, z: i32) -> bool {
+        debug_assert_eq!(y0 & 7, 0);
+        let y_lo_f = y0.clamp(self.y_clamp_lo, self.y_clamp_hi) as f32;
+        let y_hi_f = (y0 + 7).clamp(self.y_clamp_lo, self.y_clamp_hi) as f32;
+        if y_hi_f < self.y_min || y_lo_f >= self.y_max {
+            return false;
+        }
+        let (rx, rz) = (x & 3, z & 3);
+        let (_x0, z0) = (x - rx, z - rz);
+        let key = (x, y0, z0);
+        let (lo, hi) = match self.toggle_lerp {
+            Some((old, _, lo, hi)) if old == key => (lo, hi),
+            _ => {
+                // Force-populate `toggle_lerp` via `y0 + 1` (guaranteed non-corner so
+                // `toggle_lerp` caches all 4 X-interpolated edges for `[y0, y0 + 8)`).
+                let _ = Self::sample_interp_4x8_batched(
+                    &mut self.toggle_grid,
+                    &mut self.toggle_lerp,
+                    df,
+                    self.toggle_noise,
+                    self.toggle_scale,
+                    self.toggle_y_min,
+                    self.toggle_y_max,
+                    self.y_clamp_lo,
+                    self.y_clamp_hi,
+                    0.0f32,
+                    x,
+                    y0 + 1,
+                    z,
+                );
+                match self.toggle_lerp {
+                    Some((old, _, lo, hi)) if old == key => (lo, hi),
+                    _ => return true,
+                }
+            }
+        };
+        if !self.is_iron {
+            hi >= 0.399f32
+        } else {
+            lo <= -0.399f32
+        }
+    }
+
+    #[inline(always)]
+    fn cached_toggle_bounds(&self, x: i32, y: i32, z: i32) -> Option<(f32, f32)> {
+        let (rx, ry, rz) = (x & 3, y & 7, z & 3);
+        if (rx | ry | rz) == 0 {
+            return None;
+        }
+        let key = (x, y - ry, z - rz);
+        match self.toggle_lerp {
+            Some((old, _, lo, hi)) if old == key => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&mut self, df: &DensityFunction, x: i32, y: i32, z: i32) -> f32 {
+        let yf = y.clamp(self.y_clamp_lo, self.y_clamp_hi) as f32;
+        if !(yf >= self.y_min && yf < self.y_max) {
+            return -1.0f32;
+        }
+        if let Some((lo, hi)) = self.cached_toggle_bounds(x, y, z) {
+            if (!self.is_iron && hi < 0.399f32) || (self.is_iron && lo > -0.399f32) {
+                return -1.0f32;
+            }
+        }
+        let t = Self::sample_interp_4x8_batched(
+            &mut self.toggle_grid,
+            &mut self.toggle_lerp,
+            df,
+            self.toggle_noise,
+            self.toggle_scale,
+            self.toggle_y_min,
+            self.toggle_y_max,
+            self.y_clamp_lo,
+            self.y_clamp_hi,
+            0.0f32,
+            x,
+            y,
+            z,
+        );
+        if t >= -0.4f32 && t < 0.4f32 {
+            return -1.0f32;
+        }
+        let edge = crate::mth::clamp_f32((self.y_max - yf).min(yf - self.y_min), 0.0f32, 20.0f32);
+        let mul = if edge == 0.0f32 { 0.0f32 } else { edge * 0.01f32 };
+        let signed_t = if self.is_iron { -t } else { t };
+        let score = (signed_t - 0.4f32) + (mul + -0.2f32);
+        if !(score >= 0.0f32 && score < 1_000_000.0f32) {
+            return -1.0f32;
+        }
+        let a = Self::sample_interp_4x8_batched(
+            &mut self.vein_a_grid,
+            &mut self.vein_a_lerp,
+            df,
+            self.vein_a_noise,
+            self.vein_scale,
+            self.toggle_y_min,
+            self.toggle_y_max,
+            self.y_clamp_lo,
+            self.y_clamp_hi,
+            1.0f32,
+            x,
+            y,
+            z,
+        )
+        .abs();
+        if 0.08f32 - a < 0.0f32 {
+            return -1.0f32;
+        }
+        let b = Self::sample_interp_4x8_batched(
+            &mut self.vein_b_grid,
+            &mut self.vein_b_lerp,
+            df,
+            self.vein_b_noise,
+            self.vein_scale,
+            self.toggle_y_min,
+            self.toggle_y_max,
+            self.y_clamp_lo,
+            self.y_clamp_hi,
+            1.0f32,
+            x,
+            y,
+            z,
+        )
+        .abs();
+        let m = 0.08f32 - a.max(b);
+        if m >= 0.0f32 && m < 1_000_000.0f32 {
+            0.7f32
+        } else {
+            -1.0f32
+        }
+    }
+
+    /// Structurally match `overworld/ore_vein/{copper,iron}_density` directly from the runtime
+    /// `DensityFunction` AST (zero build-time assets). Returns `None` for any customized datapack.
+    fn try_match(df: &DensityFunction) -> Option<Self> {
+        use crate::density::{BinaryKind, UnaryKind};
+        fn peel_cache(df: &DensityFunction, mut idx: u32) -> u32 {
+            while let Node::Cache(inner) = *df.node(idx) {
+                idx = inner;
+            }
+            idx
+        }
+        fn match_y_grad(df: &DensityFunction, idx: u32) -> Option<(i32, i32)> {
+            let Node::Gradient {
+                axis: Axis::Y,
+                tiling: TilingMode::ClampToEdge,
+                from_coordinate,
+                to_coordinate,
+                from_value,
+                to_value,
+            } = *df.node(peel_cache(df, idx))
+            else {
+                return None;
+            };
+            if from_value == from_coordinate as f32 && to_value == to_coordinate as f32 {
+                Some((from_coordinate, to_coordinate))
+            } else {
+                None
+            }
+        }
+        fn match_interp_range_noise(
+            df: &DensityFunction,
+            idx: u32,
+            expected_out: f32,
+        ) -> Option<(u32, f64, f32, f32, i32, i32)> {
+            let Node::Interpolated {
+                input,
+                cell_size_xz: 4,
+                cell_size_y: 8,
+            } = *df.node(peel_cache(df, idx))
+            else {
+                return None;
+            };
+            let Node::RangeChoice {
+                input: y_in,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } = *df.node(peel_cache(df, input))
+            else {
+                return None;
+            };
+            if !matches!(*df.node(peel_cache(df, when_out_of_range)), Node::Constant(c) if c == expected_out) {
+                return None;
+            }
+            let (lo_c, hi_c) = match_y_grad(df, y_in)?;
+            let Node::Noise {
+                noise,
+                xz_scale,
+                y_scale,
+                shift_x: None,
+                shift_z: None,
+            } = *df.node(peel_cache(df, when_in_range))
+            else {
+                return None;
+            };
+            if xz_scale != y_scale {
+                return None;
+            }
+            Some((noise, xz_scale, min_inclusive, max_exclusive, lo_c, hi_c))
+        }
+
+        // Outer Y gate: RangeChoice(Y, y_min..y_max, mid_gate, -1.0)
+        // Vanilla 26.4 nests `mask_gate` outside `score_gate`, while custom graphs may
+        // order them either way; both are equivalent because both return `-1.0` when out of range.
+        let Node::RangeChoice {
+            input: outer_y,
+            min_inclusive: y_min,
+            max_exclusive: y_max,
+            when_in_range: mid_gate,
+            when_out_of_range: outer_out,
+        } = *df.node(peel_cache(df, df.root()))
+        else {
+            return None;
+        };
+        if !matches!(*df.node(peel_cache(df, outer_out)), Node::Constant(c) if c == -1.0f32) {
+            return None;
+        }
+        let (y_clamp_lo, y_clamp_hi) = match_y_grad(df, outer_y)?;
+
+        // Middle gate: RangeChoice(mid_input, 0.0..1_000_000.0, inner_gate, -1.0)
+        let Node::RangeChoice {
+            input: mid_input,
+            min_inclusive: mid_min,
+            max_exclusive: mid_max,
+            when_in_range: inner_gate,
+            when_out_of_range: mid_out,
+        } = *df.node(peel_cache(df, mid_gate))
+        else {
+            return None;
+        };
+        if mid_min != 0.0f32
+            || mid_max != 1_000_000.0f32
+            || !matches!(*df.node(peel_cache(df, mid_out)), Node::Constant(c) if c == -1.0f32)
+        {
+            return None;
+        }
+
+        // Inner gate: RangeChoice(inner_input, 0.0..1_000_000.0, 0.7, -1.0)
+        let Node::RangeChoice {
+            input: inner_input,
+            min_inclusive: in_min,
+            max_exclusive: in_max,
+            when_in_range: in_yes,
+            when_out_of_range: in_no,
+        } = *df.node(peel_cache(df, inner_gate))
+        else {
+            return None;
+        };
+        if in_min != 0.0f32
+            || in_max != 1_000_000.0f32
+            || !matches!(*df.node(peel_cache(df, in_yes)), Node::Constant(c) if c == 0.7f32)
+            || !matches!(*df.node(peel_cache(df, in_no)), Node::Constant(c) if c == -1.0f32)
+        {
+            return None;
+        }
+
+        // Determine which of (mid_input, inner_input) is `mask` vs `score`.
+        let (mask_node, score_node) = match *df.node(peel_cache(df, mid_input)) {
+            Node::RangeChoice { .. } => (mid_input, inner_input),
+            _ => (inner_input, mid_input),
+        };
+
+        // score = (signed_t - 0.4) + (clamp(min(y_max - y, y - y_min), 0, 20) * 0.01 + -0.2)
+        let Node::Binary(BinaryKind::Add, lhs, rhs) = *df.node(peel_cache(df, score_node)) else {
+            return None;
+        };
+        // LHS: sub(toggle_or_neg, 0.4) or add(toggle_or_neg, -0.4)
+        let toggle_expr = match *df.node(peel_cache(df, lhs)) {
+            Node::BinaryConst(BinaryKind::Sub, inner, c, false) if c == 0.4f32 => inner,
+            Node::BinaryConst(BinaryKind::Add, inner, c, false) if c == -0.4f32 => inner,
+            _ => return None,
+        };
+        let (is_iron, toggle_node) = match *df.node(peel_cache(df, toggle_expr)) {
+            Node::Unary(UnaryKind::Negate, inner) => (true, inner),
+            _ => (false, toggle_expr),
+        };
+        let (toggle_noise, toggle_scale, toggle_y_min, toggle_y_max, t_lo, t_hi) =
+            match_interp_range_noise(df, toggle_node, 0.0f32)?;
+        if t_lo != y_clamp_lo || t_hi != y_clamp_hi {
+            return None;
+        }
+
+        // Verify RHS edge fade: add(mul(clamp(min(y_max - y, y - y_min), 0, 20), 0.01), -0.2)
+        let Node::BinaryConst(BinaryKind::Add, mul_node, c_off, false) =
+            *df.node(peel_cache(df, rhs))
+        else {
+            return None;
+        };
+        if c_off != -0.2f32 {
+            return None;
+        }
+        let Node::BinaryConst(BinaryKind::Mul, clamp_node, c_mul, false) =
+            *df.node(peel_cache(df, mul_node))
+        else {
+            return None;
+        };
+        if c_mul != 0.01f32 {
+            return None;
+        }
+        let Node::Clamp {
+            input: min_node,
+            min: 0.0,
+            max: 20.0,
+        } = *df.node(peel_cache(df, clamp_node))
+        else {
+            return None;
+        };
+        let Node::Binary(BinaryKind::Min, e1, e2) = *df.node(peel_cache(df, min_node)) else {
+            return None;
+        };
+        let Node::BinaryConst(BinaryKind::Sub, e1_y, e1_c, true) = *df.node(peel_cache(df, e1))
+        else {
+            return None;
+        };
+        if e1_c != y_max || match_y_grad(df, e1_y) != Some((y_clamp_lo, y_clamp_hi)) {
+            return None;
+        }
+        // `y - y_min` may be folded to `y` when `y_min == 0.0` or rewritten as `y + (-y_min)`.
+        let e2_ok = match *df.node(peel_cache(df, e2)) {
+            Node::BinaryConst(BinaryKind::Sub, e2_y, e2_c, false) if e2_c == y_min => {
+                match_y_grad(df, e2_y) == Some((y_clamp_lo, y_clamp_hi))
+            }
+            Node::BinaryConst(BinaryKind::Add, e2_y, e2_c, false) if e2_c == -y_min => {
+                match_y_grad(df, e2_y) == Some((y_clamp_lo, y_clamp_hi))
+            }
+            _ if y_min == 0.0f32 => match_y_grad(df, e2) == Some((y_clamp_lo, y_clamp_hi)),
+            _ => false,
+        };
+        if !e2_ok {
+            return None;
+        }
+
+        // mask = RangeChoice(toggle, -0.4..0.4, -1.0, 0.08 - max(abs(vein_a), abs(vein_b)))
+        let Node::RangeChoice {
+            input: mt_in,
+            min_inclusive: mt_min,
+            max_exclusive: mt_max,
+            when_in_range: mt_in_r,
+            when_out_of_range: mt_out_r,
+        } = *df.node(peel_cache(df, mask_node))
+        else {
+            return None;
+        };
+        if mt_min != -0.4f32
+            || mt_max != 0.4f32
+            || !matches!(*df.node(peel_cache(df, mt_in_r)), Node::Constant(c) if c == -1.0f32)
+        {
+            return None;
+        }
+        let (mt_noise, mt_scale, mt_ymin, mt_ymax, _, _) =
+            match_interp_range_noise(df, mt_in, 0.0f32)?;
+        if mt_noise != toggle_noise
+            || mt_scale != toggle_scale
+            || mt_ymin != toggle_y_min
+            || mt_ymax != toggle_y_max
+        {
+            return None;
+        }
+        let Node::BinaryConst(BinaryKind::Sub, max_ab, c08, true) =
+            *df.node(peel_cache(df, mt_out_r))
+        else {
+            return None;
+        };
+        if c08 != 0.08f32 {
+            return None;
+        }
+        let Node::Binary(BinaryKind::Max, abs_a, abs_b) = *df.node(peel_cache(df, max_ab)) else {
+            return None;
+        };
+        let Node::Unary(UnaryKind::Abs, va_node) = *df.node(peel_cache(df, abs_a)) else {
+            return None;
+        };
+        let Node::Unary(UnaryKind::Abs, vb_node) = *df.node(peel_cache(df, abs_b)) else {
+            return None;
+        };
+        let (vein_a_noise, va_scale, va_ymin, va_ymax, va_lo, va_hi) =
+            match_interp_range_noise(df, va_node, 1.0f32)?;
+        let (vein_b_noise, vb_scale, vb_ymin, vb_ymax, vb_lo, vb_hi) =
+            match_interp_range_noise(df, vb_node, 1.0f32)?;
+        if va_scale != vb_scale
+            || va_ymin != toggle_y_min
+            || va_ymax != toggle_y_max
+            || vb_ymin != toggle_y_min
+            || vb_ymax != toggle_y_max
+            || va_lo != y_clamp_lo
+            || va_hi != y_clamp_hi
+            || vb_lo != y_clamp_lo
+            || vb_hi != y_clamp_hi
+        {
+            return None;
+        }
+
+        Some(Self {
+            is_iron,
+            y_min,
+            y_max,
+            y_clamp_lo,
+            y_clamp_hi,
+            toggle_y_min,
+            toggle_y_max,
+            toggle_noise,
+            toggle_scale,
+            vein_a_noise,
+            vein_b_noise,
+            vein_scale: va_scale,
+            toggle_grid: CornerGrid::new([2, 3]),
+            toggle_lerp: None,
+            vein_a_grid: CornerGrid::new([2, 3]),
+            vein_a_lerp: None,
+            vein_b_grid: CornerGrid::new([2, 3]),
+            vein_b_lerp: None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PointDensitySampler {
     function: DensityFunction,
     slots: Vec<Option<usize>>,
     caches: Vec<SampleCache>,
+    runtime_ore_vein: Option<Box<RuntimeOreVeinFast>>,
     #[cfg(feature = "vanilla-aot")]
     aot_ore_vein: Option<OreVeinAotState>,
 }
@@ -126,6 +744,7 @@ impl PointDensitySampler {
             function,
             slots,
             caches,
+            runtime_ore_vein: None,
             #[cfg(feature = "vanilla-aot")]
             aot_ore_vein: None,
         }
@@ -138,10 +757,21 @@ impl PointDensitySampler {
                 function,
                 slots: Vec::new(),
                 caches: Vec::new(),
+                runtime_ore_vein: None,
                 aot_ore_vein: Some(OreVeinAotState {
                     noises,
                     sampler: worldgen_vanilla_aot::OreVeinAotSampler::new(kind),
                 }),
+            };
+        }
+        if let Some(fast) = RuntimeOreVeinFast::try_match(&function) {
+            return Self {
+                function,
+                slots: Vec::new(),
+                caches: Vec::new(),
+                runtime_ore_vein: Some(Box::new(fast)),
+                #[cfg(feature = "vanilla-aot")]
+                aot_ore_vein: None,
             };
         }
         let mut sampler = Self::new(function);
@@ -218,6 +848,14 @@ impl PointDensitySampler {
         sampler
     }
 
+    /// Fast 8-block Y-cell vein presence check (`y0 = y & !7`) for `OverworldUndergroundFast` (`EG6`).
+    /// Returns `Some(false)` iff guaranteed negative for all `y in y0..y0+8` at `(x, z)`.
+    #[inline]
+    pub(crate) fn cell_can_have_vein(&mut self, x: i32, y0: i32, z: i32) -> Option<bool> {
+        let fast = self.runtime_ore_vein.as_mut()?;
+        Some(fast.cell_can_have_vein(&self.function, x, y0, z))
+    }
+
     /// `OreVeinRule.compile`'s density getters
     /// (`OreVeinRule`).
     /// A sampler's cache is never shared across worlds or seeds.
@@ -226,6 +864,9 @@ impl PointDensitySampler {
         if let Some(aot) = &mut self.aot_ore_vein {
             return sample_ore_vein_aot(&mut aot.sampler, aot.noises.as_ref(), ctx.x, ctx.y, ctx.z);
         }
+        if let Some(fast) = &mut self.runtime_ore_vein {
+            return fast.sample(&self.function, ctx.x, ctx.y, ctx.z);
+        }
         sample_node(&self.function, &self.slots, &mut self.caches, self.function.root(), ctx)
     }
 
@@ -233,6 +874,10 @@ impl PointDensitySampler {
         #[cfg(feature = "vanilla-aot")]
         if let Some(aot) = &mut self.aot_ore_vein {
             aot.sampler.reset(origin, height);
+            return;
+        }
+        if let Some(fast) = &mut self.runtime_ore_vein {
+            fast.reset(origin, height);
             return;
         }
         for cache in &mut self.caches {
@@ -313,7 +958,7 @@ fn sample_interpolated(
     let (x0, y0, z0) = (ctx.x - rx, ctx.y - ry, ctx.z - rz);
     let key = (ctx.x, y0, z0);
     let [v00, v10, v01, v11] = match last {
-        Some((old, values)) if old == key => values,
+        Some((old, values, _, _)) if old == key => values,
         _ => {
             let mut corner = |dx: i32, dy: i32, dz: i32| {
                 sample_node(function, slots, caches, input, FunctionContext::new(
@@ -328,7 +973,9 @@ fn sample_interpolated(
                 lerp_f32(ax, corner(0, 0, 1), corner(1, 0, 1)),
                 lerp_f32(ax, corner(0, 1, 1), corner(1, 1, 1)),
             ];
-            caches[slot] = SampleCache::Lerps(Some((key, values)));
+            let lo = values[0].min(values[1]).min(values[2].min(values[3]));
+            let hi = values[0].max(values[1]).max(values[2].max(values[3]));
+            caches[slot] = SampleCache::Lerps(Some((key, values, lo, hi)));
             values
         }
     };
@@ -403,6 +1050,10 @@ mod tests {
         for (field, band) in [("copper_density", 0..50), ("iron_density", -60..-8)] {
             let df = rs.named_density(&format!("minecraft:overworld/ore_vein/{field}")).unwrap();
             let sampler = PointDensitySampler::for_surface(df.clone());
+            assert!(
+                RuntimeOreVeinFast::try_match(&df).is_some(),
+                "RuntimeOreVeinFast must match vanilla 26.4 {field}"
+            );
             assert_eq!(sampler.positive_y_band().as_ref(), Some(&band));
             for y in (-64..64).chain([-4065, 4063]).filter(|y| !band.contains(y)) {
                 assert!(df.compute(FunctionContext::new(17, y, 19)) <= 0.0);

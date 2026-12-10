@@ -694,7 +694,7 @@ impl StructureProcessor for BlockAgeProcessor {
 /// the source state defines that the destination block also has.
 fn with_properties_of(new: BlockState, old: BlockState) -> BlockState {
     let mut out = new;
-    for &(name, value) in old.properties() {
+    for (name, value) in old.properties() {
         if let Some(s) = out.with_property(name, value) {
             out = s;
         }

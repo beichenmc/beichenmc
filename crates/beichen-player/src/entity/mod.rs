@@ -34,6 +34,218 @@ mod meta_defaults;
 mod meta_guard;
 
 
+/// Inline-first viewer set for [`TrackedEntity::seen_by`]: holds up to 8 viewer
+/// entity IDs inline (zero heap allocation for the 95%+ entities with <= 8
+/// viewers) and spills to a boxed `FxHashSet<i32>` when a 9th viewer pairs.
+///
+/// Mirrors `FxHashSet<i32>`'s query/mutation/iteration API so callers can
+/// switch `TrackedEntity::seen_by` with a 2-line closure annotation update.
+#[derive(Clone, Debug)]
+pub struct SmallSeenBy(SmallSeenByInner);
+
+const SMALL_SEEN_CAP: usize = 8;
+
+#[derive(Clone, Debug)]
+enum SmallSeenByInner {
+    Inline { items: [i32; SMALL_SEEN_CAP], len: u8 },
+    Spilled(Box<FxHashSet<i32>>),
+}
+
+impl Default for SmallSeenBy {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmallSeenBy {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(SmallSeenByInner::Inline { items: [0; SMALL_SEEN_CAP], len: 0 })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            SmallSeenByInner::Inline { len, .. } => *len as usize,
+            SmallSeenByInner::Spilled(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            SmallSeenByInner::Inline { len, .. } => *len = 0,
+            SmallSeenByInner::Spilled(set) => set.clear(),
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, cid: &i32) -> bool {
+        match &self.0 {
+            SmallSeenByInner::Inline { items, len } => items[..*len as usize].contains(cid),
+            SmallSeenByInner::Spilled(set) => set.contains(cid),
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, cid: i32) -> bool {
+        match &mut self.0 {
+            SmallSeenByInner::Inline { items, len } => {
+                let n = *len as usize;
+                if items[..n].contains(&cid) {
+                    return false;
+                }
+                if n < SMALL_SEEN_CAP {
+                    items[n] = cid;
+                    *len = (n + 1) as u8;
+                    return true;
+                }
+                let mut set = FxHashSet::with_capacity_and_hasher(SMALL_SEEN_CAP * 2, Default::default());
+                for &existing in &items[..n] {
+                    set.insert(existing);
+                }
+                set.insert(cid);
+                self.0 = SmallSeenByInner::Spilled(Box::new(set));
+                true
+            }
+            SmallSeenByInner::Spilled(set) => set.insert(cid),
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, cid: &i32) -> bool {
+        match &mut self.0 {
+            SmallSeenByInner::Inline { items, len } => {
+                let n = *len as usize;
+                if let Some(pos) = items[..n].iter().position(|x| x == cid) {
+                    let last = n - 1;
+                    items[pos] = items[last];
+                    *len = last as u8;
+                    true
+                } else {
+                    false
+                }
+            }
+            SmallSeenByInner::Spilled(set) => set.remove(cid),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SmallSeenByIter<'_> {
+        match &self.0 {
+            SmallSeenByInner::Inline { items, len } => SmallSeenByIter::Inline(items[..*len as usize].iter()),
+            SmallSeenByInner::Spilled(set) => SmallSeenByIter::Spilled(set.iter()),
+        }
+    }
+}
+
+impl PartialEq for SmallSeenBy {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|cid| other.contains(cid))
+    }
+}
+
+impl Eq for SmallSeenBy {}
+
+pub enum SmallSeenByIter<'a> {
+    Inline(std::slice::Iter<'a, i32>),
+    Spilled(std::collections::hash_set::Iter<'a, i32>),
+}
+
+impl<'a> Iterator for SmallSeenByIter<'a> {
+    type Item = &'a i32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline(it) => it.next(),
+            Self::Spilled(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline(it) => it.size_hint(),
+            Self::Spilled(it) => it.size_hint(),
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for SmallSeenByIter<'a> {}
+
+impl<'a> IntoIterator for &'a SmallSeenBy {
+    type Item = &'a i32;
+    type IntoIter = SmallSeenByIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub enum SmallSeenByIntoIter {
+    Inline { items: [i32; SMALL_SEEN_CAP], idx: u8, len: u8 },
+    Spilled(std::collections::hash_set::IntoIter<i32>),
+}
+
+impl Iterator for SmallSeenByIntoIter {
+    type Item = i32;
+
+    #[inline]
+    fn next(&mut self) -> Option<i32> {
+        match self {
+            Self::Inline { items, idx, len } => {
+                if *idx < *len {
+                    let v = items[*idx as usize];
+                    *idx += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            Self::Spilled(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for SmallSeenBy {
+    type Item = i32;
+    type IntoIter = SmallSeenByIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self.0 {
+            SmallSeenByInner::Inline { items, len } => SmallSeenByIntoIter::Inline { items, idx: 0, len },
+            SmallSeenByInner::Spilled(set) => SmallSeenByIntoIter::Spilled(set.into_iter()),
+        }
+    }
+}
+
+impl FromIterator<i32> for SmallSeenBy {
+    fn from_iter<T: IntoIterator<Item = i32>>(iter: T) -> Self {
+        let mut s = Self::new();
+        for cid in iter {
+            s.insert(cid);
+        }
+        s
+    }
+}
+
+impl Extend<i32> for SmallSeenBy {
+    fn extend<T: IntoIterator<Item = i32>>(&mut self, iter: T) {
+        for cid in iter {
+            self.insert(cid);
+        }
+    }
+}
+
 /// `EntityType.clientTrackingRange()` * 16 — blocks (26.1.2 EntityType
 /// builder calls; default is 5 chunks).
 pub fn tracking_range_for(entity_type: &str) -> f64 {
@@ -316,7 +528,7 @@ pub struct TrackedEntity {
     /// server's rider pass and read through [`TrackedEntity::effective_range`].
     pub rider_range: f64,
     /// `seenBy` — player conn ids currently paired.
-    pub seen_by: FxHashSet<i32>,
+    pub seen_by: SmallSeenBy,
     /// Last section the entity was in (for the periodic re-eval fast path).
     pub last_chunk: ChunkPos,
     /// `tickCount` — ServerEntity's own counter (mod updateInterval, %60, %400).
@@ -333,8 +545,6 @@ pub struct TrackedEntity {
     pub teleport_delay: u32,
     /// `lastSentMovement`.
     pub last_sent_movement: Vec3,
-    /// Last sent equipment (slot index → stack hash) — cheap diff.
-    pub last_equipment: FxHashMap<i32, u64>,
     /// Last sent metadata fingerprint — we rebuild the full dirty set when
     /// changed (metadata diffs arrive via `dirty_metadata` queue instead).
     pub needs_sync: bool,
@@ -396,7 +606,7 @@ impl TrackedEntity {
             track_delta: track_deltas_for(entity_type_name),
             range: tracking_range_for(entity_type_name),
             rider_range: 0.0,
-            seen_by: FxHashSet::default(),
+            seen_by: SmallSeenBy::default(),
             last_chunk: ChunkPos::new(pos.x.floor() as i32 >> 4, pos.z.floor() as i32 >> 4),
             tick_count: 0,
             codec: VecDeltaCodec::default(),
@@ -406,7 +616,6 @@ impl TrackedEntity {
             was_on_ground: true,
             teleport_delay: 0,
             last_sent_movement: Vec3::default(),
-            last_equipment: FxHashMap::default(),
             needs_sync: true,
             was_riding: false,
             sync_position: false,
@@ -902,7 +1111,7 @@ pub fn send_changes(
     self_conn: Option<i32>,
     dirty_meta: Option<Vec<EntityDataItem>>,
     is_passenger: bool,
-    mut emit: impl FnMut(&FxHashSet<i32>, i32, Bytes),
+    mut emit: impl FnMut(&SmallSeenBy, i32, Bytes),
 ) {
     send_changes_dyn(
         tr,
@@ -919,6 +1128,41 @@ pub fn send_changes(
     )
 }
 
+/// Run one entity's `sendChanges`, skipping packet encoding and allocation
+/// when `tr.seen_by.is_empty()` while still advancing all `TrackedEntity`
+/// state identically to [`send_changes`].
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn send_changes_if_viewed(
+    tr: &mut TrackedEntity,
+    pos: Vec3,
+    y_rot: f32,
+    x_rot: f32,
+    y_head_rot: f32,
+    on_ground: bool,
+    delta: Vec3,
+    self_conn: Option<i32>,
+    dirty_meta: Option<Vec<EntityDataItem>>,
+    is_passenger: bool,
+    mut emit: impl FnMut(&SmallSeenBy, i32, Bytes),
+) {
+    let encode_packets = !tr.seen_by.is_empty();
+    send_changes_inner(
+        tr,
+        pos,
+        y_rot,
+        x_rot,
+        y_head_rot,
+        on_ground,
+        delta,
+        self_conn,
+        dirty_meta,
+        is_passenger,
+        encode_packets,
+        &mut emit,
+    )
+}
+
 /// Non-generic core of [`send_changes`], compiled once inside `libbeichen_player.rlib`.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -930,10 +1174,42 @@ pub fn send_changes_dyn(
     y_head_rot: f32,
     on_ground: bool,
     delta: Vec3,
+    self_conn: Option<i32>,
+    dirty_meta: Option<Vec<EntityDataItem>>,
+    is_passenger: bool,
+    emit: &mut dyn FnMut(&SmallSeenBy, i32, Bytes),
+) {
+    send_changes_inner(
+        tr,
+        pos,
+        y_rot,
+        x_rot,
+        y_head_rot,
+        on_ground,
+        delta,
+        self_conn,
+        dirty_meta,
+        is_passenger,
+        true,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn send_changes_inner(
+    tr: &mut TrackedEntity,
+    pos: Vec3,
+    y_rot: f32,
+    x_rot: f32,
+    y_head_rot: f32,
+    on_ground: bool,
+    delta: Vec3,
     _self_conn: Option<i32>,
     dirty_meta: Option<Vec<EntityDataItem>>,
     is_passenger: bool,
-    emit: &mut dyn FnMut(&FxHashSet<i32>, i32, Bytes),
+    has_viewers: bool,
+    emit: &mut dyn FnMut(&SmallSeenBy, i32, Bytes),
 ) {
     let y_rot_b = pack_degrees(y_rot);
     let x_rot_b = pack_degrees(x_rot);
@@ -998,57 +1274,65 @@ pub fn send_changes_dyn(
         let mut sent_rotation = false;
         match kind {
             MovePacket::PositionSync => {
-                // `ClientboundEntityPositionSyncPacket.of` (ServerEntity, 229):
-                // the absolute position with the entity's float rotations.
-                let mut body = Vec::with_capacity(64);
-                wp::EntityPositionSync {
-                    id: tr.eid,
-                    position: path,
-                    y_rot,
-                    x_rot,
-                    y_head_rot: y_rot,
-                    on_ground,
+                if has_viewers {
+                    // `ClientboundEntityPositionSyncPacket.of` (ServerEntity, 229):
+                    // the absolute position with the entity's float rotations.
+                    let mut body = Vec::with_capacity(64);
+                    wp::EntityPositionSync {
+                        id: tr.eid,
+                        position: path,
+                        y_rot,
+                        x_rot,
+                        y_head_rot: y_rot,
+                        on_ground,
+                    }
+                    .encode(&mut body);
+                    packet = Some((wp::EntityPositionSync::ID, body));
                 }
-                .encode(&mut body);
-                packet = Some((wp::EntityPositionSync::ID, body));
                 sent_position = true;
                 sent_rotation = true;
             }
             MovePacket::Pos { delta, rot: true } => {
-                let mut body = Vec::with_capacity(24);
-                wp::MoveEntityPosRot {
-                    entity_id: tr.eid,
-                    delta,
-                    y_rot: Angle(y_rot_b),
-                    x_rot: Angle(x_rot_b),
-                    on_ground,
+                if has_viewers {
+                    let mut body = Vec::with_capacity(24);
+                    wp::MoveEntityPosRot {
+                        entity_id: tr.eid,
+                        delta,
+                        y_rot: Angle(y_rot_b),
+                        x_rot: Angle(x_rot_b),
+                        on_ground,
+                    }
+                    .encode(&mut body);
+                    packet = Some((wp::MoveEntityPosRot::ID, body));
                 }
-                .encode(&mut body);
-                packet = Some((wp::MoveEntityPosRot::ID, body));
                 sent_position = true;
                 sent_rotation = true;
             }
             MovePacket::Pos { delta, rot: false } => {
-                let mut body = Vec::with_capacity(16);
-                wp::MoveEntityPos {
-                    entity_id: tr.eid,
-                    delta,
-                    on_ground,
+                if has_viewers {
+                    let mut body = Vec::with_capacity(16);
+                    wp::MoveEntityPos {
+                        entity_id: tr.eid,
+                        delta,
+                        on_ground,
+                    }
+                    .encode(&mut body);
+                    packet = Some((wp::MoveEntityPos::ID, body));
                 }
-                .encode(&mut body);
-                packet = Some((wp::MoveEntityPos::ID, body));
                 sent_position = true;
             }
             MovePacket::Rot => {
-                let mut body = Vec::with_capacity(16);
-                wp::MoveEntityRot {
-                    entity_id: tr.eid,
-                    y_rot: Angle(y_rot_b),
-                    x_rot: Angle(x_rot_b),
-                    on_ground,
+                if has_viewers {
+                    let mut body = Vec::with_capacity(16);
+                    wp::MoveEntityRot {
+                        entity_id: tr.eid,
+                        y_rot: Angle(y_rot_b),
+                        x_rot: Angle(x_rot_b),
+                        on_ground,
+                    }
+                    .encode(&mut body);
+                    packet = Some((wp::MoveEntityRot::ID, body));
                 }
-                .encode(&mut body);
-                packet = Some((wp::MoveEntityRot::ID, body));
                 sent_rotation = true;
             }
             MovePacket::None => {}
@@ -1063,23 +1347,25 @@ pub fn send_changes_dyn(
             let moving = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
             if diff > 1.0e-7 || (diff > 0.0 && moving == 0.0) {
                 tr.last_sent_movement = delta;
-                let mut body = Vec::with_capacity(32);
-                wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
-                // `ServerEntity`: an `AbstractHurtingProjectile`
-                // sends its motion inside a `ClientboundBundlePacket` with the
-                // current `accelerationPower`; the client re-applies that push
-                // every tick (`AbstractHurtingProjectile.applyInertia`), so a
-                // deflection that changes it (a breeze's halving) has to reach
-                // the client with the new velocity or the two diverge.
-                if let Some(power) = tr.acceleration_power {
-                    emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
-                    emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
-                    let mut pbody = Vec::with_capacity(12);
-                    wp::ProjectilePower { id: tr.eid, power }.encode(&mut pbody);
-                    emit(&tr.seen_by, wp::ProjectilePower::ID, Bytes::from(pbody));
-                    emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
-                } else {
-                    emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+                if has_viewers {
+                    let mut body = Vec::with_capacity(32);
+                    wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
+                    // `ServerEntity`: an `AbstractHurtingProjectile`
+                    // sends its motion inside a `ClientboundBundlePacket` with the
+                    // current `accelerationPower`; the client re-applies that push
+                    // every tick (`AbstractHurtingProjectile.applyInertia`), so a
+                    // deflection that changes it (a breeze's halving) has to reach
+                    // the client with the new velocity or the two diverge.
+                    if let Some(power) = tr.acceleration_power {
+                        emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
+                        emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+                        let mut pbody = Vec::with_capacity(12);
+                        wp::ProjectilePower { id: tr.eid, power }.encode(&mut pbody);
+                        emit(&tr.seen_by, wp::ProjectilePower::ID, Bytes::from(pbody));
+                        emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
+                    } else {
+                        emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+                    }
                 }
             }
         }
@@ -1088,10 +1374,12 @@ pub fn send_changes_dyn(
             emit(&tr.seen_by, id, Bytes::from(body));
         }
         if let Some(items) = dirty_meta {
-            let mut body = Vec::with_capacity(64);
-            VarInt(tr.eid).encode(&mut body);
-            mc_protocol::metadata::encode_packed(&items, &mut body);
-            emit(&tr.seen_by, wp::SetEntityData::ID, Bytes::from(body));
+            if has_viewers {
+                let mut body = Vec::with_capacity(64);
+                VarInt(tr.eid).encode(&mut body);
+                mc_protocol::metadata::encode_packed(&items, &mut body);
+                emit(&tr.seen_by, wp::SetEntityData::ID, Bytes::from(body));
+            }
         }
         // Passenger branch: `positionCodec.setBase(currentPosition)` (ServerEntity).
         if sent_position || is_passenger {
@@ -1107,9 +1395,11 @@ pub fn send_changes_dyn(
         // `RotateHead` — head yaw to trackers (ServerEntity).
         let y_head_b = pack_degrees(y_head_rot);
         if y_head_b != tr.last_sent_y_head_rot {
-            let mut body = Vec::with_capacity(8);
-            wp::RotateHead { entity_id: tr.eid, y_head_rot: Angle(y_head_b) }.encode(&mut body);
-            emit(&tr.seen_by, wp::RotateHead::ID, Bytes::from(body));
+            if has_viewers {
+                let mut body = Vec::with_capacity(8);
+                wp::RotateHead { entity_id: tr.eid, y_head_rot: Angle(y_head_b) }.encode(&mut body);
+                emit(&tr.seen_by, wp::RotateHead::ID, Bytes::from(body));
+            }
             tr.last_sent_y_head_rot = y_head_b;
         }
         tr.needs_sync = false;
@@ -1120,9 +1410,11 @@ pub fn send_changes_dyn(
     // sent here; a player's own copy is written by the server's pass, which clears its `hurt_marked`.
     if tr.sync_velocity {
         tr.sync_velocity = false;
-        let mut body = Vec::with_capacity(16);
-        wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
-        emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+        if has_viewers {
+            let mut body = Vec::with_capacity(16);
+            wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
+            emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+        }
     }
 }
 
@@ -1741,5 +2033,40 @@ mod tracking_equivalence_tests {
                 world = old_w;
             }
         }
+        assert!(
+            std::mem::size_of::<SmallSeenBy>() <= 48,
+            "SmallSeenBy stays compact: {} B",
+            std::mem::size_of::<SmallSeenBy>()
+        );
+    }
+
+    #[test]
+    fn small_seen_by_inline_and_spill_parity() {
+        let mut s = SmallSeenBy::new();
+        assert!(s.is_empty());
+        for id in 1..=8 {
+            assert!(s.insert(id));
+            assert!(!s.insert(id));
+        }
+        assert_eq!(s.len(), 8);
+        assert!(s.contains(&5));
+        assert!(s.remove(&5));
+        assert!(!s.contains(&5));
+        assert_eq!(s.len(), 7);
+        // Spill past inline capacity (8)
+        for id in 9..=15 {
+            assert!(s.insert(id));
+        }
+        assert_eq!(s.len(), 14);
+        assert!(s.contains(&15));
+        assert!(s.remove(&1));
+        assert!(!s.contains(&1));
+        let mut collected: Vec<i32> = s.iter().copied().collect();
+        collected.sort_unstable();
+        assert_eq!(collected, vec![2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let owned: Vec<i32> = s.clone().into_iter().collect();
+        assert_eq!(owned.len(), 13);
+        s.clear();
+        assert!(s.is_empty());
     }
 }

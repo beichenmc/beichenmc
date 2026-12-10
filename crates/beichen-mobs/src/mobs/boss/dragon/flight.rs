@@ -240,7 +240,7 @@ pub fn find_path(
             }
             let tentative = nodes[open_idx].g + nodes[open_idx].distance_to(&nodes[i]);
             if !nodes[i].in_open_set() || tentative < nodes[i].g {
-                nodes[i].came_from = Some(open_idx);
+                nodes[i].set_came_from(Some(open_idx));
                 nodes[i].g = tentative;
                 nodes[i].h = nodes[i].distance_to(&nodes[end]);
                 if nodes[i].in_open_set() {
@@ -268,7 +268,7 @@ pub fn find_path(
 fn reconstruct_path(nodes: &[Node], to: usize) -> Vec<[i32; 3]> {
     let mut path = vec![[nodes[to].x, nodes[to].y, nodes[to].z]];
     let mut node = to;
-    while let Some(prev) = nodes[node].came_from {
+    while let Some(prev) = nodes[node].came_from() {
         node = prev;
         path.insert(0, [nodes[node].x, nodes[node].y, nodes[node].z]);
     }

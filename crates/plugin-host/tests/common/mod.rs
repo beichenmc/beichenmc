@@ -2842,3 +2842,11 @@ impl beichen_plugin_host::runtime_tuning::beichenmc::runtime_tuning::runtime_tun
         Ok(None)
     }
 }
+
+impl beichen_plugin_host::item_meta::beichenmc::item_meta::item_meta::Host for FakeCtx {
+    fn get_item_name(&mut self, _stack: Vec<u8>) -> R<Option<String>> {
+        Ok(None)
+    }
+}
+
+impl beichen_plugin_host::FastHostLookup for FakeCtx {}

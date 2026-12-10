@@ -402,10 +402,30 @@ impl Text {
         }
     }
 
+    /// Stream the network NBT representation (`NbtIo.writeAnyTag`) directly into `out`
+    /// without constructing an intermediate `mc_nbt::Compound` DOM.
+    ///
+    /// Output is guaranteed byte-identical to `mc_nbt::write_network(&self.to_nbt(), out)`.
+    pub fn write_network_direct(&self, out: &mut Vec<u8>) {
+        if let Some(s) = self.collapse_to_string() {
+            out.push(mc_nbt::tag_id::STRING);
+            let _ = mc_nbt::mutf8::write_utf(out, s);
+            return;
+        }
+        // `TextContent::Raw` can carry keys colliding with `extra`/style keys,
+        // so fall back to `to_nbt()` when present to preserve exact IndexMap overwrite semantics.
+        if matches!(self.content, TextContent::Raw(_)) {
+            let tag = self.to_nbt();
+            let _ = mc_nbt::write_network(&tag, out);
+            return;
+        }
+        out.push(mc_nbt::tag_id::COMPOUND);
+        write_text_compound_payload(self, out);
+    }
+
     /// Wire encode: network NBT form (`TRUSTED_STREAM_CODEC` shape).
     pub fn encode_wire(&self, out: &mut Vec<u8>) {
-        let tag = self.to_nbt();
-        let _ = mc_nbt::write_network(&tag, out);
+        self.write_network_direct(out);
     }
 
     /// Wire decode.
@@ -436,9 +456,449 @@ impl<'a> Decode<'a> for Text {
 /// `Style.Serializer.TRUSTED_STREAM_CODEC` for `StyledFormat` and
 /// `ChatTypeDecoration`).
 pub fn encode_style_nbt(style: &Style, out: &mut Vec<u8>) {
-    let mut c = Compound::new();
-    encode_style(style, &mut c);
-    let _ = mc_nbt::write_network(&Tag::Compound(c), out);
+    out.push(mc_nbt::tag_id::COMPOUND);
+    write_style_fields(style, out);
+    out.push(mc_nbt::tag_id::END);
+}
+
+#[inline]
+fn write_nbt_ascii_key(tag_id: u8, key: &'static str, out: &mut Vec<u8>) {
+    out.push(tag_id);
+    out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    out.extend_from_slice(key.as_bytes());
+}
+
+#[inline]
+fn write_nbt_str_field(key: &'static str, value: &str, out: &mut Vec<u8>) {
+    write_nbt_ascii_key(mc_nbt::tag_id::STRING, key, out);
+    let _ = mc_nbt::mutf8::write_utf(out, value);
+}
+
+#[inline]
+fn write_nbt_byte_field(key: &'static str, value: i8, out: &mut Vec<u8>) {
+    write_nbt_ascii_key(mc_nbt::tag_id::BYTE, key, out);
+    out.push(value as u8);
+}
+
+#[inline]
+fn write_nbt_int_field(key: &'static str, value: i32, out: &mut Vec<u8>) {
+    write_nbt_ascii_key(mc_nbt::tag_id::INT, key, out);
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+#[inline]
+fn write_nbt_identifier_value(id: &Identifier, out: &mut Vec<u8>) {
+    let total = id.namespace.len() + 1 + id.path.len();
+    if id.namespace.is_ascii() && id.path.is_ascii() && total <= u16::MAX as usize {
+        out.extend_from_slice(&(total as u16).to_be_bytes());
+        out.extend_from_slice(id.namespace.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(id.path.as_bytes());
+    } else {
+        let s = id.to_string();
+        let _ = mc_nbt::mutf8::write_utf(out, &s);
+    }
+}
+
+#[inline]
+fn write_nbt_color_value(color: TextColor, out: &mut Vec<u8>) {
+    match color {
+        TextColor::Named(name, _) => {
+            out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+        TextColor::Rgb(v) if v <= 0x00ff_ffff => {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let buf = [
+                b'#',
+                HEX[((v >> 20) & 0xF) as usize],
+                HEX[((v >> 16) & 0xF) as usize],
+                HEX[((v >> 12) & 0xF) as usize],
+                HEX[((v >> 8) & 0xF) as usize],
+                HEX[((v >> 4) & 0xF) as usize],
+                HEX[(v & 0xF) as usize],
+            ];
+            out.extend_from_slice(&(7u16).to_be_bytes());
+            out.extend_from_slice(&buf);
+        }
+        TextColor::Rgb(_) => {
+            let s = color.serialize();
+            let _ = mc_nbt::mutf8::write_utf(out, &s);
+        }
+    }
+}
+
+/// True iff `text.to_nbt()` produces a single-entry compound `{"": <v>}` that
+/// vanilla's heterogeneous `ListTag.wrapIfNeeded` double-wraps.
+fn is_single_empty_key_compound(text: &Text) -> bool {
+    match &text.content {
+        TextContent::Raw(c) => text.extra.is_empty() && text.style.is_empty() && c.len() == 1 && c.contains_key(""),
+        _ => false,
+    }
+}
+
+fn write_text_field(key: &'static str, text: &Text, out: &mut Vec<u8>) {
+    if let Some(s) = text.collapse_to_string() {
+        write_nbt_str_field(key, s, out);
+    } else if matches!(text.content, TextContent::Raw(_)) {
+        let tag = text.to_nbt();
+        write_nbt_ascii_key(tag.id(), key, out);
+        let _ = mc_nbt::binary::write_tag_payload(&tag, out);
+    } else {
+        write_nbt_ascii_key(mc_nbt::tag_id::COMPOUND, key, out);
+        write_text_compound_payload(text, out);
+    }
+}
+
+fn write_text_list_payload(items: &[Text], out: &mut Vec<u8>) {
+    let mut element_id = 0u8;
+    for item in items {
+        let id = if item.collapse_to_string().is_some() {
+            mc_nbt::tag_id::STRING
+        } else {
+            mc_nbt::tag_id::COMPOUND
+        };
+        if element_id == 0 {
+            element_id = id;
+        } else if element_id != id {
+            element_id = mc_nbt::tag_id::COMPOUND;
+            break;
+        }
+    }
+    out.push(element_id);
+    out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    if element_id == mc_nbt::tag_id::STRING {
+        for item in items {
+            let s = item.collapse_to_string().expect("homogeneous string list");
+            let _ = mc_nbt::mutf8::write_utf(out, s);
+        }
+    } else {
+        for item in items {
+            if let Some(s) = item.collapse_to_string() {
+                // Heterogeneous list wrap: `{"": <string>}`
+                out.push(mc_nbt::tag_id::STRING);
+                out.extend_from_slice(&0u16.to_be_bytes());
+                let _ = mc_nbt::mutf8::write_utf(out, s);
+                out.push(mc_nbt::tag_id::END);
+            } else if is_single_empty_key_compound(item) {
+                let tag = item.to_nbt();
+                out.push(tag.id());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                let _ = mc_nbt::binary::write_tag_payload(&tag, out);
+                out.push(mc_nbt::tag_id::END);
+            } else if matches!(item.content, TextContent::Raw(_)) {
+                let tag = item.to_nbt();
+                let _ = mc_nbt::binary::write_tag_payload(&tag, out);
+            } else {
+                write_text_compound_payload(item, out);
+            }
+        }
+    }
+}
+
+fn write_text_args_list_payload(args: &[TextArg], out: &mut Vec<u8>) {
+    let mut element_id = 0u8;
+    for arg in args {
+        let id = match arg {
+            TextArg::Primitive(t) => t.id(),
+            TextArg::Component(t) => {
+                if t.collapse_to_string().is_some() {
+                    mc_nbt::tag_id::STRING
+                } else {
+                    mc_nbt::tag_id::COMPOUND
+                }
+            }
+        };
+        if element_id == 0 {
+            element_id = id;
+        } else if element_id != id {
+            element_id = mc_nbt::tag_id::COMPOUND;
+            break;
+        }
+    }
+    out.push(element_id);
+    out.extend_from_slice(&(args.len() as i32).to_be_bytes());
+    for arg in args {
+        if element_id != mc_nbt::tag_id::COMPOUND {
+            match arg {
+                TextArg::Primitive(t) => {
+                    let _ = mc_nbt::binary::write_tag_payload(t, out);
+                }
+                TextArg::Component(t) => {
+                    let s = t.collapse_to_string().expect("homogeneous non-compound list");
+                    let _ = mc_nbt::mutf8::write_utf(out, s);
+                }
+            }
+        } else {
+            match arg {
+                TextArg::Primitive(t) => {
+                    let needs_wrap = !matches!(t, Tag::Compound(c) if !(c.len() == 1 && c.contains_key("")));
+                    if needs_wrap {
+                        out.push(t.id());
+                        if t.id() != mc_nbt::tag_id::END {
+                            out.extend_from_slice(&0u16.to_be_bytes());
+                            let _ = mc_nbt::binary::write_tag_payload(t, out);
+                        }
+                        out.push(mc_nbt::tag_id::END);
+                    } else {
+                        let _ = mc_nbt::binary::write_tag_payload(t, out);
+                    }
+                }
+                TextArg::Component(t) => {
+                    if let Some(s) = t.collapse_to_string() {
+                        out.push(mc_nbt::tag_id::STRING);
+                        out.extend_from_slice(&0u16.to_be_bytes());
+                        let _ = mc_nbt::mutf8::write_utf(out, s);
+                        out.push(mc_nbt::tag_id::END);
+                    } else if is_single_empty_key_compound(t) {
+                        let tag = t.to_nbt();
+                        out.push(tag.id());
+                        out.extend_from_slice(&0u16.to_be_bytes());
+                        let _ = mc_nbt::binary::write_tag_payload(&tag, out);
+                        out.push(mc_nbt::tag_id::END);
+                    } else if matches!(t.content, TextContent::Raw(_)) {
+                        let tag = t.to_nbt();
+                        let _ = mc_nbt::binary::write_tag_payload(&tag, out);
+                    } else {
+                        write_text_compound_payload(t, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_text_compound_payload(text: &Text, out: &mut Vec<u8>) {
+    match &text.content {
+        TextContent::Text(s) => {
+            write_nbt_str_field("text", s, out);
+        }
+        TextContent::Translatable { key, fallback, args } => {
+            write_nbt_str_field("translate", key, out);
+            if let Some(f) = fallback {
+                write_nbt_str_field("fallback", f, out);
+            }
+            if !args.is_empty() {
+                write_nbt_ascii_key(mc_nbt::tag_id::LIST, "with", out);
+                write_text_args_list_payload(args, out);
+            }
+        }
+        TextContent::Keybind(k) => {
+            write_nbt_str_field("keybind", k, out);
+        }
+        TextContent::Score { name, objective, value } => {
+            write_nbt_ascii_key(mc_nbt::tag_id::COMPOUND, "score", out);
+            write_nbt_str_field("name", name, out);
+            write_nbt_str_field("objective", objective, out);
+            if let Some(v) = value {
+                write_nbt_str_field("value", v, out);
+            }
+            out.push(mc_nbt::tag_id::END);
+        }
+        TextContent::Selector { selector, separator } => {
+            write_nbt_str_field("selector", selector, out);
+            if let Some(sep) = separator {
+                write_text_field("separator", sep, out);
+            }
+        }
+        TextContent::Nbt { path, interpret, separator, source } => {
+            write_nbt_str_field("nbt", path, out);
+            if *interpret {
+                write_nbt_byte_field("interpret", 1, out);
+            }
+            if let Some(sep) = separator {
+                write_text_field("separator", sep, out);
+            }
+            match source {
+                NbtDataSource::Entity(sel) => write_nbt_str_field("entity", sel, out),
+                NbtDataSource::Block(x, y, z) => {
+                    let s = format!("{x} {y} {z}");
+                    write_nbt_str_field("block", &s, out);
+                }
+                NbtDataSource::Storage(id) => {
+                    write_nbt_ascii_key(mc_nbt::tag_id::STRING, "storage", out);
+                    write_nbt_identifier_value(id, out);
+                }
+            }
+        }
+        TextContent::ObjectSprite { atlas, sprite, fallback } => {
+            if !(atlas.namespace == "minecraft" && atlas.path == "blocks") {
+                write_nbt_ascii_key(mc_nbt::tag_id::STRING, "atlas", out);
+                write_nbt_identifier_value(atlas, out);
+            }
+            write_nbt_ascii_key(mc_nbt::tag_id::STRING, "sprite", out);
+            write_nbt_identifier_value(sprite, out);
+            if let Some(f) = fallback {
+                write_text_field("fallback", f, out);
+            }
+        }
+        TextContent::ObjectPlayer { player, hat, fallback } => {
+            let ptag = player.to_nbt();
+            write_nbt_ascii_key(ptag.id(), "player", out);
+            let _ = mc_nbt::binary::write_tag_payload(&ptag, out);
+            if !hat {
+                write_nbt_byte_field("hat", 0, out);
+            }
+            if let Some(f) = fallback {
+                write_text_field("fallback", f, out);
+            }
+        }
+        TextContent::Raw(_) => unreachable!("Raw handled by caller"),
+    }
+    if !text.extra.is_empty() {
+        write_nbt_ascii_key(mc_nbt::tag_id::LIST, "extra", out);
+        write_text_list_payload(&text.extra, out);
+    }
+    write_style_fields(&text.style, out);
+    out.push(mc_nbt::tag_id::END);
+}
+
+fn write_style_fields(style: &Style, out: &mut Vec<u8>) {
+    if let Some(color) = style.color {
+        write_nbt_ascii_key(mc_nbt::tag_id::STRING, "color", out);
+        write_nbt_color_value(color, out);
+    }
+    if let Some(argb) = style.shadow_color {
+        write_nbt_int_field("shadow_color", argb, out);
+    }
+    if let Some(v) = style.bold {
+        write_nbt_byte_field("bold", v as i8, out);
+    }
+    if let Some(v) = style.italic {
+        write_nbt_byte_field("italic", v as i8, out);
+    }
+    if let Some(v) = style.underlined {
+        write_nbt_byte_field("underlined", v as i8, out);
+    }
+    if let Some(v) = style.strikethrough {
+        write_nbt_byte_field("strikethrough", v as i8, out);
+    }
+    if let Some(v) = style.obfuscated {
+        write_nbt_byte_field("obfuscated", v as i8, out);
+    }
+    if let Some(ev) = &style.click_event {
+        write_nbt_ascii_key(mc_nbt::tag_id::COMPOUND, "click_event", out);
+        write_click_event_payload(ev, out);
+    }
+    if let Some(ev) = &style.hover_event {
+        write_nbt_ascii_key(mc_nbt::tag_id::COMPOUND, "hover_event", out);
+        write_hover_event_payload(ev, out);
+    }
+    if let Some(s) = &style.insertion {
+        write_nbt_str_field("insertion", s, out);
+    }
+    if let Some(f) = &style.font {
+        write_nbt_ascii_key(mc_nbt::tag_id::STRING, "font", out);
+        write_nbt_identifier_value(f, out);
+    }
+}
+
+fn write_click_event_payload(ev: &ClickEvent, out: &mut Vec<u8>) {
+    match ev {
+        ClickEvent::OpenUrl(url) => {
+            write_nbt_str_field("action", "open_url", out);
+            write_nbt_str_field("url", url, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::OpenFile(path) => {
+            write_nbt_str_field("action", "open_file", out);
+            write_nbt_str_field("path", path, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::RunCommand(cmd) => {
+            write_nbt_str_field("action", "run_command", out);
+            write_nbt_str_field("command", cmd, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::SuggestCommand(cmd) => {
+            write_nbt_str_field("action", "suggest_command", out);
+            write_nbt_str_field("command", cmd, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::ShowDialog(tag) => {
+            write_nbt_str_field("action", "show_dialog", out);
+            out.push(tag.id());
+            if tag.id() != mc_nbt::tag_id::END {
+                out.extend_from_slice(&(6u16).to_be_bytes());
+                out.extend_from_slice(b"dialog");
+                let _ = mc_nbt::binary::write_tag_payload(tag, out);
+            }
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::ChangePage(page) => {
+            write_nbt_str_field("action", "change_page", out);
+            write_nbt_int_field("page", *page, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::CopyToClipboard(v) => {
+            write_nbt_str_field("action", "copy_to_clipboard", out);
+            write_nbt_str_field("value", v, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::Custom { id, payload } => {
+            write_nbt_str_field("action", "custom", out);
+            write_nbt_ascii_key(mc_nbt::tag_id::STRING, "id", out);
+            write_nbt_identifier_value(id, out);
+            if let Some(p) = payload {
+                out.push(p.id());
+                if p.id() != mc_nbt::tag_id::END {
+                    out.extend_from_slice(&(7u16).to_be_bytes());
+                    out.extend_from_slice(b"payload");
+                    let _ = mc_nbt::binary::write_tag_payload(p, out);
+                }
+            }
+            out.push(mc_nbt::tag_id::END);
+        }
+        ClickEvent::Raw(raw) => {
+            let _ = mc_nbt::binary::write_tag_payload(&Tag::Compound(raw.clone()), out);
+        }
+    }
+}
+
+fn write_hover_event_payload(ev: &HoverEvent, out: &mut Vec<u8>) {
+    match ev {
+        HoverEvent::ShowText(text) => {
+            write_nbt_str_field("action", "show_text", out);
+            write_text_field("value", text, out);
+            out.push(mc_nbt::tag_id::END);
+        }
+        HoverEvent::ShowItem(item) => {
+            // If `item` contains `"action"`, fall back to `encode_hover_event` to preserve exact IndexMap overwrite.
+            if item.contains_key("action") {
+                let c = encode_hover_event(ev);
+                let _ = mc_nbt::binary::write_tag_payload(&Tag::Compound(c), out);
+            } else {
+                write_nbt_str_field("action", "show_item", out);
+                for (k, v) in item.iter() {
+                    out.push(v.id());
+                    if v.id() != mc_nbt::tag_id::END {
+                        let _ = mc_nbt::mutf8::write_utf(out, k);
+                        let _ = mc_nbt::binary::write_tag_payload(v, out);
+                    }
+                }
+                out.push(mc_nbt::tag_id::END);
+            }
+        }
+        HoverEvent::ShowEntity { entity_type, uuid, name } => {
+            write_nbt_str_field("action", "show_entity", out);
+            write_nbt_ascii_key(mc_nbt::tag_id::STRING, "id", out);
+            write_nbt_identifier_value(entity_type, out);
+            write_nbt_ascii_key(mc_nbt::tag_id::INT_ARRAY, "uuid", out);
+            out.extend_from_slice(&4i32.to_be_bytes());
+            let b = uuid.as_u128();
+            out.extend_from_slice(&((b >> 96) as i32).to_be_bytes());
+            out.extend_from_slice(&((b >> 64) as i32).to_be_bytes());
+            out.extend_from_slice(&((b >> 32) as i32).to_be_bytes());
+            out.extend_from_slice(&(b as i32).to_be_bytes());
+            if let Some(n) = name {
+                write_text_field("name", n, out);
+            }
+            out.push(mc_nbt::tag_id::END);
+        }
+        HoverEvent::Raw(raw) => {
+            let _ = mc_nbt::binary::write_tag_payload(&Tag::Compound(raw.clone()), out);
+        }
+    }
 }
 
 /// Decode a `Style` NBT compound (the read side of
@@ -1265,5 +1725,140 @@ mod nesting_tests {
         };
         assert_eq!(uuid, Uuid::from_u128(0xFFFF_FFFF_FFFF_FFFE_FFFF_FFFD_FFFF_FFFC));
         assert_eq!(Some(uuid), nbt_to_uuid(&Tag::IntArray(vec![-1, -2, -3, -4])));
+    }
+
+    #[test]
+    fn write_network_direct_is_byte_exact_with_to_nbt_across_variants() {
+        let mut raw_item = Compound::new();
+        raw_item.insert("id", Tag::String("minecraft:diamond_sword".into()));
+        raw_item.insert("count", Tag::Int(1));
+
+        let mut custom_raw = Compound::new();
+        custom_raw.insert("custom_key", Tag::Int(42));
+
+        let cases: Vec<Text> = vec![
+            Text::literal("plain ascii"),
+            Text::literal("unicode 🌍 \u{0000} §ahello"),
+            Text::literal("styled")
+                .named("gold")
+                .bold()
+                .italic()
+                .underlined()
+                .strikethrough()
+                .obfuscated()
+                .insertion("ins"),
+            Text {
+                content: TextContent::Text("rgb + shadow + font".into()),
+                style: Style {
+                    color: Some(TextColor::rgb(0x12AB34)),
+                    shadow_color: Some(-0x00112233),
+                    font: Some(Identifier::new("minecraft", "alt")),
+                    click_event: Some(ClickEvent::RunCommand("/say hi".into())),
+                    hover_event: Some(HoverEvent::ShowText(Box::new(
+                        Text::literal("tip").named("aqua"),
+                    ))),
+                    ..Default::default()
+                },
+                extra: vec![
+                    Text::literal("plain child"),
+                    Text::literal("colored child").named("red").not_italic(),
+                    Text::literal("another plain"),
+                ],
+            },
+            // Homogeneous string extra list
+            Text::literal("root")
+                .named("green")
+                .then(Text::literal("a"))
+                .then(Text::literal("b")),
+            // Homogeneous compound extra list
+            Text::literal("root")
+                .then(Text::literal("a").bold())
+                .then(Text::literal("b").named("blue")),
+            // Translatable with mixed args (primitives + plain & styled components)
+            Text::translatable("chat.type.text")
+                .fallback("<%s> %s")
+                .arg(TextArg::Component(Box::new(Text::literal("Alice"))))
+                .arg(TextArg::Component(Box::new(Text::literal("hi").named("yellow"))))
+                .arg(TextArg::Primitive(Tag::Int(7)))
+                .arg(TextArg::Primitive(Tag::String("raw".into()))),
+            // Keybind, Score, Selector, Nbt, ObjectSprite, HoverEntity, HoverItem, ClickEvents, Raw
+            Text { content: TextContent::Keybind("key.jump".into()), ..Default::default() },
+            Text {
+                content: TextContent::Score {
+                    name: "Alice".into(),
+                    objective: "kills".into(),
+                    value: Some("9".into()),
+                },
+                ..Default::default()
+            },
+            Text {
+                content: TextContent::Selector {
+                    selector: "@a".into(),
+                    separator: Some(Box::new(Text::literal(", ").named("gray"))),
+                },
+                ..Default::default()
+            },
+            Text {
+                content: TextContent::Nbt {
+                    path: "Pos".into(),
+                    interpret: true,
+                    separator: Some(Box::new(Text::literal(" | "))),
+                    source: NbtDataSource::Block(1, 64, -3),
+                },
+                ..Default::default()
+            },
+            Text {
+                content: TextContent::ObjectSprite {
+                    atlas: Identifier::new("minecraft", "items"),
+                    sprite: Identifier::new("minecraft", "item/clock_00"),
+                    fallback: Some(Box::new(Text::literal("clock"))),
+                },
+                ..Default::default()
+            },
+            Text::literal("entity hover").hover(HoverEvent::ShowEntity {
+                entity_type: Identifier::vanilla("zombie"),
+                uuid: Uuid::from_u128(0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210),
+                name: Some(Box::new(Text::literal("Bob").bold())),
+            }),
+            Text::literal("item hover")
+                .click(ClickEvent::Custom {
+                    id: Identifier::new("beichen", "btn"),
+                    payload: Some(Tag::Int(123)),
+                })
+                .hover(HoverEvent::ShowItem(raw_item)),
+            Text { content: TextContent::Raw(custom_raw), ..Default::default() },
+        ];
+
+        for (idx, t) in cases.iter().enumerate() {
+            let mut expected = Vec::new();
+            let tag = t.to_nbt();
+            mc_nbt::write_network(&tag, &mut expected).unwrap();
+
+            let mut actual = Vec::new();
+            t.write_network_direct(&mut actual);
+
+            assert_eq!(actual, expected, "case {idx} diverged from to_nbt(): {t:?}");
+            let mut slice: &[u8] = &actual;
+            let roundtrip = Text::decode_wire(&mut slice).unwrap();
+            assert!(slice.is_empty());
+            assert_eq!(roundtrip.to_nbt(), tag, "case {idx} decode mismatch");
+        }
+
+        // Also check standalone `encode_style_nbt`
+        let style = Style {
+            color: Some(TextColor::rgb(0xFF00AA)),
+            shadow_color: Some(0x11223344),
+            bold: Some(true),
+            italic: Some(false),
+            font: Some(Identifier::vanilla("uniform")),
+            ..Default::default()
+        };
+        let mut expected_style = Vec::new();
+        let mut sc = Compound::new();
+        encode_style(&style, &mut sc);
+        mc_nbt::write_network(&Tag::Compound(sc), &mut expected_style).unwrap();
+        let mut actual_style = Vec::new();
+        encode_style_nbt(&style, &mut actual_style);
+        assert_eq!(actual_style, expected_style);
     }
 }

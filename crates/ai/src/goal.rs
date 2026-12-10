@@ -1,6 +1,8 @@
 //! `Goal`, `WrappedGoal`, `GoalSelector`.
 //! Vanilla `{Goal,WrappedGoal,GoalSelector}`.
 
+use std::cell::RefCell;
+
 use mc_data::math::Vec3;
 
 use crate::action::{AiAction, Hand, HeldItem};
@@ -8,6 +10,7 @@ use crate::control::Controls;
 use crate::mth;
 use crate::navigation::PathNavigation;
 use crate::random::RandomSource;
+use crate::sensing::Sensing;
 use crate::world::{EntityRef, MobWorld, PathMob};
 
 /// Everything a goal may touch for one call.
@@ -23,6 +26,9 @@ pub struct GoalCtx<'a> {
     pub controls: &'a mut Controls,
     pub actions: &'a mut Vec<AiAction>,
     pub random: &'a mut dyn RandomSource,
+    /// Per-tick `Sensing` line-of-sight cache (mirrors vanilla `Mob.getSensing()`).
+    /// `None` only in standalone unit tests that construct `GoalCtx` manually.
+    pub sensing: Option<&'a RefCell<Sensing>>,
 }
 
 impl<'a> GoalCtx<'a> {
@@ -114,10 +120,16 @@ impl<'a> GoalCtx<'a> {
         let dx = to.x - from.x;
         let dy = to.y - from.y;
         let dz = to.z - from.z;
-        if (dx * dx + dy * dy + dz * dz).sqrt() > 128.0 {
+        if dx * dx + dy * dy + dz * dz > 128.0 * 128.0 {
             return false;
         }
-        self.world.has_line_of_sight(from, to)
+        if let Some(sensing) = self.sensing {
+            sensing
+                .borrow_mut()
+                .has_line_of_sight(self.world, from, to, target.id)
+        } else {
+            self.world.has_line_of_sight(from, to)
+        }
     }
 
     pub fn eye_y_vec(&self) -> Vec3 {
@@ -284,30 +296,47 @@ pub fn reduced_tick_delay(ticks: i32) -> i32 {
 }
 
 /// `WrappedGoal` — `WrappedGoal`.
+/// Caches immutable goal metadata (`flags`, `interruptable`, `every_tick`, `is_panic`)
+/// inline so `GoalSelector::tick` avoids vtable dispatch and `Box<dyn Goal>` derefs on
+/// flag-blocked or non-running goals.
 pub struct WrappedGoal {
     pub goal: Box<dyn Goal>,
     pub priority: i32,
     pub running: bool,
+    flags: Flags,
+    interruptable: bool,
+    every_tick: bool,
+    is_panic: bool,
     id: u32,
 }
 
 impl WrappedGoal {
     pub fn new(priority: i32, goal: Box<dyn Goal>, id: u32) -> Self {
+        let flags = goal.flags();
+        let interruptable = goal.is_interruptable();
+        let every_tick = goal.requires_update_every_tick();
+        let is_panic = goal.is_panic_goal();
         Self {
             goal,
             priority,
             running: false,
+            flags,
+            interruptable,
+            every_tick,
+            is_panic,
             id,
         }
     }
 
     /// `WrappedGoal.canBeReplacedBy` — `WrappedGoal`.
+    #[inline]
     pub fn can_be_replaced_by(&self, other: &WrappedGoal) -> bool {
-        self.goal.is_interruptable() && other.priority < self.priority
+        self.interruptable && other.priority < self.priority
     }
 
+    #[inline]
     pub fn flags(&self) -> Flags {
-        self.goal.flags()
+        self.flags
     }
 
     pub fn start(&mut self, ctx: &mut GoalCtx<'_>) {
@@ -476,7 +505,7 @@ impl GoalSelector {
     /// `GoalSelector.tickRunningGoals` — `GoalSelector`.
     pub fn tick_running_goals(&mut self, force_all: bool, ctx: &mut GoalCtx<'_>) {
         for g in &mut self.available {
-            if g.running && (force_all || g.goal.requires_update_every_tick()) {
+            if g.running && (force_all || g.every_tick) {
                 g.tick(ctx);
             }
         }
@@ -532,10 +561,11 @@ impl GoalSelector {
 
     /// `PathfinderMob.isPanicking` (`PathfinderMob`): any running
     /// goal is a `PanicGoal`.
+    #[inline]
     pub fn is_panicking(&self) -> bool {
         self.available
             .iter()
-            .any(|g| g.running && g.goal.is_panic_goal())
+            .any(|g| g.running && g.is_panic)
     }
 }
 

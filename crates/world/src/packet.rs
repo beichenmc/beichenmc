@@ -25,9 +25,9 @@ use mc_nbt::{Compound, Tag};
 use mc_protocol::Encode;
 
 use crate::block_entity_update;
-use crate::chunk::Chunk;
+use crate::chunk::{BlockEntities, Chunk};
 use crate::codec::{write_long_array, write_varint};
-use crate::heightmap::{Heightmap, HEIGHTMAP_KINDS};
+use crate::heightmap::{Heightmap, Heightmaps, HEIGHTMAP_KINDS};
 use crate::light::{LightData, SectionLight, LAYER_BYTES};
 use crate::section::Section;
 
@@ -56,10 +56,10 @@ pub fn estimated_body_size(parts: PacketParts<'_>) -> usize {
     }
     let mut light_layers = 0usize;
     for l in parts.light {
-        if matches!(l.sky, LightData::Data(_) | LightData::Filled(_)) {
+        if matches!(l.sky, LightData::Data(_) | LightData::DataZero | LightData::Filled(_)) {
             light_layers += 1;
         }
-        if matches!(l.block, LightData::Data(_) | LightData::Filled(_)) {
+        if matches!(l.block, LightData::Data(_) | LightData::DataZero | LightData::Filled(_)) {
             light_layers += 1;
         }
     }
@@ -201,7 +201,7 @@ pub fn encode_packet_body_with_encoder(
     let (mut sky_count, mut block_count) = (0i32, 0i32);
     for (i, light) in parts.light.iter().enumerate() {
         match &light.sky {
-            LightData::Data(_) | LightData::Filled(_) => {
+            LightData::Data(_) | LightData::DataZero | LightData::Filled(_) => {
                 sky_mask |= 1 << i;
                 sky_count += 1;
             }
@@ -209,7 +209,7 @@ pub fn encode_packet_body_with_encoder(
             LightData::Absent => {}
         }
         match &light.block {
-            LightData::Data(_) | LightData::Filled(_) => {
+            LightData::Data(_) | LightData::DataZero | LightData::Filled(_) => {
                 block_mask |= 1 << i;
                 block_count += 1;
             }
@@ -248,6 +248,11 @@ fn write_light_layer(out: &mut Vec<u8>, light: &LightData) {
         LightData::Data(d) => {
             write_varint(out, LAYER_BYTES as i32);
             out.extend_from_slice(&d[..]);
+        }
+        LightData::DataZero => {
+            write_varint(out, LAYER_BYTES as i32);
+            let start = out.len();
+            out.resize(start + LAYER_BYTES, 0);
         }
         LightData::Filled(v) => {
             write_varint(out, LAYER_BYTES as i32);
@@ -314,15 +319,16 @@ fn write_empty_section(out: &mut Vec<u8>) {
 /// IO worker that frames it.
 #[derive(Clone)]
 pub struct PacketSnapshot {
-    heightmaps: [Heightmap; 4],
+    heightmaps: Heightmaps,
     sections: Vec<Option<Arc<Section>>>,
-    block_entities: Vec<(BlockPos, Compound)>,
+    block_entities: BlockEntities,
     light: Box<[SectionLight]>,
     min_y: i32,
 }
 
 impl PacketSnapshot {
     /// Copy the body encoder's fields of `chunk` as they are now.
+    /// `sections`, `block_entities`, and `light` data arrays are CoW `Arc`-cloned in O(1).
     pub fn of(chunk: &Chunk) -> Self {
         Self {
             heightmaps: chunk.heightmaps.clone(),
@@ -344,19 +350,17 @@ impl PacketSnapshot {
     }
 }
 
-/// Per-thread framing state. The payload buffer, output buffer, and zlib context
-/// are reused across frames; `FrameCompressor::encode` resets the context, so
-/// every frame's bytes equal a fresh encoder's while returning exact-sized `Bytes`.
+/// Per-thread framing state. The payload buffer and zlib context are reused
+/// across frames; `FrameCompressor::encode_to_bytes` frames directly into an
+/// exact-sized `Bytes` without an intermediate output `Vec` copy.
 struct FrameEncoder {
     payload: Vec<u8>,
-    out: Vec<u8>,
     zlib: mc_protocol::codec::FrameCompressor,
 }
 
 thread_local! {
     static FRAME_ENCODER: std::cell::RefCell<FrameEncoder> = std::cell::RefCell::new(FrameEncoder {
         payload: Vec::new(),
-        out: Vec::new(),
         zlib: mc_protocol::codec::FrameCompressor::new(),
     });
 }
@@ -384,9 +388,11 @@ pub fn frame_chunk_packet_with_encoder(
         pos.x.encode(payload);
         pos.z.encode(payload);
         encode_packet_body_with_encoder(parts, encoder, payload);
-        enc.out.clear();
-        enc.zlib.encode(payload, threshold, &mut enc.out);
-        bytes::Bytes::copy_from_slice(&enc.out)
+        let frame = enc.zlib.encode_to_bytes(payload, threshold);
+        if payload.capacity() > 256 * 1024 {
+            *payload = Vec::with_capacity(64 * 1024);
+        }
+        frame
     })
 }
 
@@ -464,7 +470,7 @@ mod tests {
             for y in 60..66 {
                 chunk.set_block(BlockPos { x: 1, y, z: 2 }, stone);
             }
-            chunk.block_entities = entries;
+            chunk.block_entities = entries.into();
             chunk.invalidate_cache();
             let mut buf = Vec::new();
             encode_chunk_packet_body(&chunk, &mut buf);
@@ -502,7 +508,7 @@ mod tests {
             for y in 60..66 {
                 chunk.set_block(BlockPos { x: 1, y, z: 2 }, stone);
             }
-            chunk.block_entities = vec![(BlockPos { x: 1, y: 64, z: 2 }, entry(id, stored))];
+            chunk.block_entities = vec![(BlockPos { x: 1, y: 64, z: 2 }, entry(id, stored))].into();
             chunk.invalidate_cache();
             let mut buf = Vec::new();
             encode_chunk_packet_body(&chunk, &mut buf);
@@ -535,7 +541,7 @@ mod tests {
             for (k, v) in stored.iter() {
                 tag.insert(k, v.clone());
             }
-            chunk.block_entities = vec![(BlockPos { x: 1, y: 64, z: 2 }, tag)];
+            chunk.block_entities = vec![(BlockPos { x: 1, y: 64, z: 2 }, tag)].into();
             chunk.invalidate_cache();
             let mut buf = Vec::new();
             encode_chunk_packet_body(&chunk, &mut buf);
@@ -727,7 +733,8 @@ mod tests {
             (BlockPos::new(pos.x * 16 + 2, 64, pos.z * 16 + 3), sign),
             (BlockPos::new(pos.x * 16 + 3, 64, pos.z * 16 + 3), unknown),
             (BlockPos::new(pos.x * 16 + 4, 64, pos.z * 16 + 3), chest),
-        ];
+        ]
+        .into();
         chunk.prime_heightmaps();
 
         let mut body = Vec::with_capacity(estimated_body_size(chunk.packet_parts()));

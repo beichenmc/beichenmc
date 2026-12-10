@@ -6,7 +6,7 @@ use mc_protocol::item::ItemStack;
 use mc_protocol::packets::play_clientbound_world as wp;
 use mc_protocol::text::Text;
 
-use super::super::ctx::{ServerCtx, json_text, stack_from_bytes, stack_to_bytes, uuid_by_any};
+use super::super::ctx::{ServerCtx, stack_from_bytes, stack_to_bytes, uuid_by_any};
 use super::Api;
 use beichen_player::conn::ConnExt;
 use std::sync::Arc;
@@ -377,11 +377,11 @@ impl wit::gui::Host for ServerCtx {
         rows: i32,
         items: Vec<wt::GuiItem>,
     ) -> R<()> {
+        let title = self.json_text_memo(&title);
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let title = json_text(&title);
         let items: Vec<(i32, ItemStack)> = items.into_iter().filter_map(wit_gui_item).collect();
         api.open_gui(uuid, &title, &items, rows);
         Ok(())
@@ -414,11 +414,11 @@ impl wit::gui::Host for ServerCtx {
         items: Vec<wt::GuiItem>,
         slots: Vec<wit::gui::GuiSlot>,
     ) -> R<()> {
+        let title = self.json_text_memo(&title);
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let title = json_text(&title);
         let items: Vec<(i32, ItemStack)> = items.into_iter().filter_map(wit_gui_item).collect();
         let kinds: Vec<(usize, beichen_menu::SlotKind)> = slots.into_iter().filter_map(wit_gui_slot).collect();
         api.open_free_gui_slots(uuid, &title, &items, rows, &kinds);
@@ -432,11 +432,11 @@ impl wit::gui::Host for ServerCtx {
         rows: i32,
         items: Vec<wt::GuiItem>,
     ) -> R<()> {
+        let title = self.json_text_memo(&title);
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let title = json_text(&title);
         let items: Vec<(i32, ItemStack)> = items.into_iter().filter_map(wit_gui_item).collect();
         api.open_free_gui(uuid, &title, &items, rows);
         Ok(())
@@ -450,11 +450,11 @@ impl wit::gui::Host for ServerCtx {
         rows: i32,
         items: Vec<wt::GuiItem>,
     ) -> R<()> {
+        let title = self.json_text_memo(&title);
         let mut api = self.api()?;
         let Some(uuid) = uuid_by_any(api.server, &player) else {
             return Ok(());
         };
-        let title = json_text(&title);
         let items: Vec<(i32, ItemStack)> = items.into_iter().filter_map(wit_gui_item).collect();
         api.open_team_inventory(uuid, &team, &title, &items, rows);
         Ok(())

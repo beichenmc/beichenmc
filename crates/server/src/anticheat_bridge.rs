@@ -122,6 +122,9 @@ pub fn on_player_join(server: &mut Server, eid: i32) {
         return;
     };
     server.0.services.telemetry.network().upsert_player(uuid, name);
+    if !server.0.services.anticheat.engine.config.enabled {
+        return;
+    }
     let pid = PlayerId(eid as u64);
     server.0.services.anticheat.engine.add_player(pid, pos, on_ground);
     // Seed initial version tier from native Bedrock protocol or Floodgate UUID convention
@@ -609,59 +612,119 @@ pub fn record_tick_poses(server: &mut Server) {
             track.last_heading_deg = Some(heading);
         }
     }
-    for lvl in &server.0.worlds.levels {
-        for ent in lvl.entities.iter() {
-            if ent.removed {
-                continue;
+    // DM2 + FM7: only record lag-comp poses for mobs within 16 blocks of at least one
+    // online player, reusing thread-local scratch buffers so every tick allocates zero Vecs/sets.
+    thread_local! {
+        static PLAYER_BOXES: std::cell::RefCell<Vec<(beichen_world::LevelId, Aabb)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static RECORDED_MOBS: std::cell::RefCell<rustc_hash::FxHashSet<i32>> =
+            std::cell::RefCell::new(rustc_hash::FxHashSet::default());
+        static EXPIRED_DECOYS: std::cell::RefCell<Vec<(i32, u32, i32)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PLAYER_BOXES.with(|pb_cell| {
+        RECORDED_MOBS.with(|rm_cell| {
+            let mut player_boxes = pb_cell.borrow_mut();
+            let mut recorded_mobs = rm_cell.borrow_mut();
+            player_boxes.clear();
+            recorded_mobs.clear();
+            for p in server.0.players.players.values() {
+                player_boxes.push((
+                    p.level,
+                    Aabb::new(
+                        p.pos.x - 16.0,
+                        p.pos.y - 16.0,
+                        p.pos.z - 16.0,
+                        p.pos.x + 16.0,
+                        p.pos.y + 16.0,
+                        p.pos.z + 16.0,
+                    ),
+                ));
             }
-            // Only track attackable living entities (mobs + ender dragon) — never items,
-            // projectiles, or displays, which churn heavily and caused `MH-050`.
-            if !ent.kind.is_mob() && ent.kind != crate::entity::store::EntityKind::EnderDragon {
-                continue;
+            for &(lvl_id, area) in player_boxes.iter() {
+                let entities = &mut server.0.worlds.levels[lvl_id.0 as usize].entities;
+                if entities.is_empty() {
+                    continue;
+                }
+                let nearby = entities.nearby_entity_eids_in_order(area);
+                for eid in nearby {
+                    if !recorded_mobs.insert(eid) {
+                        continue;
+                    }
+                    let Some(ent) = entities.get(eid) else {
+                        continue;
+                    };
+                    if ent.removed {
+                        continue;
+                    }
+                    if !ent.kind.is_mob() && ent.kind != crate::entity::store::EntityKind::EnderDragon {
+                        continue;
+                    }
+                    let half = mc_physics::Kinematics::default_half_extents(ent.kind.type_name());
+                    let (hw, h) = if ent.kind == crate::entity::store::EntityKind::EnderDragon {
+                        (8.0, 8.0)
+                    } else {
+                        (half.x.max(0.3), (half.y * 2.0).max(0.6))
+                    };
+                    let aabb = Aabb::new(
+                        ent.pos.x - hw,
+                        ent.pos.y,
+                        ent.pos.z - hw,
+                        ent.pos.x + hw,
+                        ent.pos.y + h,
+                        ent.pos.z + hw,
+                    );
+                    server
+                        .0
+                        .services
+                        .anticheat
+                        .engine
+                        .record_entity_pose(EntityId(ent.eid), tick, aabb);
+                }
             }
-            let half = mc_physics::Kinematics::default_half_extents(ent.kind.type_name());
-            let (hw, h) = if ent.kind == crate::entity::store::EntityKind::EnderDragon {
-                (8.0, 8.0)
-            } else {
-                (half.x.max(0.3), (half.y * 2.0).max(0.6))
-            };
-            let aabb = Aabb::new(
-                ent.pos.x - hw,
-                ent.pos.y,
-                ent.pos.z - hw,
-                ent.pos.x + hw,
-                ent.pos.y + h,
-                ent.pos.z + hw,
-            );
-            server.0
-                .services.anticheat
-                .engine
-                .record_entity_pose(EntityId(ent.eid), tick, aabb);
-        }
+            if player_boxes.capacity() > 512 {
+                player_boxes.clear();
+                player_boxes.shrink_to(128);
+            }
+            if recorded_mobs.capacity() > 1024 {
+                recorded_mobs.clear();
+                recorded_mobs.shrink_to(256);
+            }
+        });
+    });
+    if tick % 40 == 0 {
+        server
+            .0
+            .services
+            .anticheat
+            .engine
+            .prune_stale_entities(tick, 45);
     }
 
     // Expire client-only decoys cleanly.
     if !server.0.services.anticheat.decoys.is_empty() {
-        let expired: Vec<(i32, u32, i32)> = server.0
-            .services.anticheat
-            .decoys
-            .iter()
-            .filter_map(|(&(viewer_eid, decoy_id), d)| {
-                (tick >= d.expires_tick).then_some((viewer_eid, decoy_id, d.synthetic_eid))
-            })
-            .collect();
-        for (viewer_eid, decoy_id, synth_eid) in expired {
-            server.0.services.anticheat.decoys.remove(&(viewer_eid, decoy_id));
-            server.0.services.anticheat.decoy_by_eid.remove(&(viewer_eid, synth_eid));
-            if let Some(p) = server.0.players.players.get(&viewer_eid) {
-                p.conn.send(
-                    wp::RemoveEntities::ID,
-                    &wp::RemoveEntities {
-                        entity_ids: vec![synth_eid],
-                    },
-                );
+        EXPIRED_DECOYS.with(|ed_cell| {
+            let mut expired = ed_cell.borrow_mut();
+            expired.clear();
+            for (&(viewer_eid, decoy_id), d) in &server.0.services.anticheat.decoys {
+                if tick >= d.expires_tick {
+                    expired.push((viewer_eid, decoy_id, d.synthetic_eid));
+                }
             }
-        }
+            for &(viewer_eid, decoy_id, synth_eid) in expired.iter() {
+                server.0.services.anticheat.decoys.remove(&(viewer_eid, decoy_id));
+                server.0.services.anticheat.decoy_by_eid.remove(&(viewer_eid, synth_eid));
+                if let Some(p) = server.0.players.players.get(&viewer_eid) {
+                    p.conn.send(
+                        wp::RemoveEntities::ID,
+                        &wp::RemoveEntities {
+                            entity_ids: vec![synth_eid],
+                        },
+                    );
+                }
+            }
+            expired.clear();
+        });
     }
 
     // Flush batched combat samples to the guest sink periodically (never per-tick unbatched).
@@ -716,12 +779,36 @@ fn sync_guest_net_telemetry(server: &mut Server, eid: i32) {
     }
 }
 
-fn effect_level(p: &Player, name: &str) -> u8 {
-    let id = crate::gameplay::health::effect_id(name);
+#[inline]
+fn effect_level_by_id(p: &Player, id: u16) -> u8 {
     p.effects
         .get(&id)
         .map(|inst| (inst.amplifier.max(0) as u8).saturating_add(1))
         .unwrap_or(0)
+}
+
+struct AcEffectIds {
+    speed: u16,
+    slowness: u16,
+    jump_boost: u16,
+    levitation: u16,
+    slow_falling: u16,
+    dolphins_grace: u16,
+    weaving: u16,
+}
+
+#[inline]
+fn ac_effect_ids() -> &'static AcEffectIds {
+    static IDS: std::sync::OnceLock<AcEffectIds> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| AcEffectIds {
+        speed: crate::gameplay::health::effect_id("minecraft:speed"),
+        slowness: crate::gameplay::health::effect_id("minecraft:slowness"),
+        jump_boost: crate::gameplay::health::effect_id("minecraft:jump_boost"),
+        levitation: crate::gameplay::health::effect_id("minecraft:levitation"),
+        slow_falling: crate::gameplay::health::effect_id("minecraft:slow_falling"),
+        dolphins_grace: crate::gameplay::health::effect_id("minecraft:dolphins_grace"),
+        weaving: crate::gameplay::health::effect_id("minecraft:weaving"),
+    })
 }
 
 fn pose_half_extents(pose: i32) -> Vec3 {
@@ -792,15 +879,30 @@ fn build_player_context(p: &mut Player) -> PlayerContext {
         let j = p.attributes.value("jump_strength");
         if j.is_finite() && j >= 0.0 { j } else { 0.42 }
     };
+    let (speed_level, slowness_level, jump_boost_level, levitation_level, slow_falling, dolphins_grace, weaving) =
+        if p.effects.is_empty() {
+            (0, 0, 0, 0, false, false, false)
+        } else {
+            let ids = ac_effect_ids();
+            (
+                effect_level_by_id(p, ids.speed),
+                effect_level_by_id(p, ids.slowness),
+                effect_level_by_id(p, ids.jump_boost),
+                effect_level_by_id(p, ids.levitation),
+                effect_level_by_id(p, ids.slow_falling) > 0,
+                effect_level_by_id(p, ids.dolphins_grace) > 0,
+                effect_level_by_id(p, ids.weaving) > 0,
+            )
+        };
     PlayerContext {
         base_speed,
-        speed_level: effect_level(p, "minecraft:speed"),
-        slowness_level: effect_level(p, "minecraft:slowness"),
-        jump_boost_level: effect_level(p, "minecraft:jump_boost"),
-        levitation_level: effect_level(p, "minecraft:levitation"),
-        slow_falling: effect_level(p, "minecraft:slow_falling") > 0,
-        dolphins_grace: effect_level(p, "minecraft:dolphins_grace") > 0,
-        weaving: effect_level(p, "minecraft:weaving") > 0,
+        speed_level,
+        slowness_level,
+        jump_boost_level,
+        levitation_level,
+        slow_falling,
+        dolphins_grace,
+        weaving,
         depth_strider,
         swift_sneak,
         using_item,
@@ -835,7 +937,7 @@ pub fn check_move(
     if !server.0.services.anticheat.engine.config.enabled {
         return None;
     }
-    let (level, player_name, uuid, client_move, ctx, tcp, sprint_moved) = {
+    let (level, uuid, client_move, ctx, tcp, sprint_moved) = {
         let p = server.0.players.players.get_mut(&eid)?;
         if p.gamemode == player::GAMEMODE_SPECTATOR || p.dead {
             server.0
@@ -859,11 +961,10 @@ pub fn check_move(
             tick: server.0.core.tick_count,
         };
         let level = p.level;
-        let name = p.identity.name.clone();
         let uuid = p.identity.uuid;
         let tcp = player_tcp_telemetry(p);
         let ctx = build_player_context(p);
-        (level, name, uuid, cm, ctx, tcp, sprint_moved)
+        (level, uuid, cm, ctx, tcp, sprint_moved)
     };
 
     if sprint_moved {
@@ -897,6 +998,13 @@ pub fn check_move(
         }
     }
     if !events.is_empty() {
+        let player_name = server
+            .0
+            .players
+            .players
+            .get(&eid)
+            .map(|p| p.identity.name.clone())
+            .unwrap_or_default();
         dispatch_events(server, eid, uuid, &player_name, &events, ts_us);
     }
     setback

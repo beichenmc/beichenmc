@@ -807,6 +807,86 @@ impl NoiseStack {
         value
     }
 
+    /// Convenience wrapper over [`Self::get_column`] taking a pre-scaled Y slice.
+    #[inline]
+    pub fn get_column_ys(&self, x: f64, z: f64, ys: &[f64], out: &mut [f32]) {
+        debug_assert_eq!(ys.len(), out.len());
+        self.get_column(x, z, |i| ys[i], out);
+    }
+
+    /// Batch-evaluate [`NoiseStack::get`] at `(xs[i], y, zs[i])` for constant `y`
+    /// into `out[i]` (bit-exact IEEE-754 parity with scalar `self.get`).
+    /// Uses 16-wide AVX-512 / 8-wide AVX2 cross-sample SoA kernels across `(x, z)`
+    /// while hoisting the layer-constant `y` floor/relative/smoothstep terms once.
+    pub fn get_xz_batch(&self, xs: &[f64], y: f64, zs: &[f64], out: &mut [f32]) {
+        debug_assert_eq!(xs.len(), out.len());
+        debug_assert_eq!(zs.len(), out.len());
+        if out.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::has_fast_avx512() {
+                unsafe { self.get_xz_batch_avx512(xs, y, zs, out) };
+                return;
+            }
+            #[cfg(target_feature = "avx2")]
+            {
+                unsafe { self.get_xz_batch_avx2(xs, y, zs, out) };
+                return;
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    unsafe { self.get_xz_batch_avx2(xs, y, zs, out) };
+                    return;
+                }
+            }
+        }
+        out.fill(0.0);
+        for layer in &self.layers {
+            let frequency = layer.frequency;
+            let amp = layer.amplitude;
+            let yf = y * frequency;
+            match &layer.noise {
+                Noise::Perlin(p) => {
+                    let yy = wrap(yf) + p.base.offset_y;
+                    let fy = mth::floor(yy);
+                    let ry = (yy - fy as f64) as f32;
+                    let ay = mth::smoothstep_f32(ry);
+                    for i in 0..out.len() {
+                        let xx = wrap(xs[i] * frequency) + p.base.offset_x;
+                        let zz = wrap(zs[i] * frequency) + p.base.offset_z;
+                        let fx = mth::floor(xx);
+                        let fz = mth::floor(zz);
+                        let rx = (xx - fx as f64) as f32;
+                        let rz = (zz - fz as f64) as f32;
+                        let x0 = p.base.permute(fx);
+                        let x1 = p.base.permute(fx + 1);
+                        let sample = p.sample_corners(
+                            x0,
+                            x1,
+                            fy,
+                            fz,
+                            rx,
+                            ry,
+                            rz,
+                            mth::smoothstep_f32(rx),
+                            ay,
+                            mth::smoothstep_f32(rz),
+                        );
+                        out[i] += amp * sample;
+                    }
+                }
+                noise => {
+                    for i in 0..out.len() {
+                        out[i] += amp * noise.get(xs[i] * frequency, yf, zs[i] * frequency);
+                    }
+                }
+            }
+        }
+    }
+
     /// [`NoiseStack::get`] at `(x, ys(i), z)` into `out[i]` for every `i`, `ys` already scaled. Each point gets the same
     /// layer sums in the same order as `get` (`value += amplitude * noise`, layers ascending from 0.0), so the bits
     /// match; a Perlin layer's x and z terms are computed once per column instead of once per point.
@@ -859,6 +939,104 @@ impl NoiseStack {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
+    pub(crate) unsafe fn get_xz_batch_avx2(&self, xs: &[f64], y: f64, zs: &[f64], out: &mut [f32]) {
+        out.fill(0.0);
+        let n = out.len();
+        for layer in &self.layers {
+            let frequency = layer.frequency;
+            let amp = layer.amplitude;
+            let yf = y * frequency;
+            match &layer.noise {
+                Noise::Perlin(p) => {
+                    let yy = wrap(yf) + p.base.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let ry = (yy - fy as f64) as f32;
+                    let ay = mth::smoothstep_f32(ry);
+                    let mut i = 0usize;
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.base,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        let xx = wrap(xs[i] * frequency) + p.base.offset_x;
+                        let zz = wrap(zs[i] * frequency) + p.base.offset_z;
+                        let fx = unsafe { floor_wrapped_avx2(xx) };
+                        let fz = unsafe { floor_wrapped_avx2(zz) };
+                        let rx = (xx - fx as f64) as f32;
+                        let rz = (zz - fz as f64) as f32;
+                        let x0 = p.base.permute(fx);
+                        let x1 = p.base.permute(fx + 1);
+                        let sample = unsafe {
+                            sample_corners_avx2(
+                                &p.base.perms2,
+                                x0,
+                                x1,
+                                fy,
+                                fz,
+                                rx,
+                                ry,
+                                rz,
+                                mth::smoothstep_f32(rx),
+                                ay,
+                                mth::smoothstep_f32(rz),
+                            )
+                        };
+                        out[i] += amp * sample;
+                        i += 1;
+                    }
+                }
+                Noise::SmearedPerlin(p) => {
+                    let yy = wrap(yf) + p.perlin.base.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let rel_y = yy - fy as f64;
+                    let fudged = (rel_y - p.compute_fudge_y(yf, rel_y)) as f32;
+                    let ay = mth::smoothstep_f32(rel_y as f32);
+                    let mut i = 0usize;
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.perlin.base,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx2(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
+                    }
+                }
+                Noise::Simplex(s) => {
+                    for i in 0..n {
+                        out[i] += amp * s.get_3d(xs[i] * frequency, yf, zs[i] * frequency);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     pub(crate) unsafe fn get_column_avx2(&self, x: f64, z: f64, ys: impl Fn(usize) -> f64, out: &mut [f32]) {
         out.fill(0.0);
         for layer in &self.layers {
@@ -875,8 +1053,8 @@ impl NoiseStack {
                 Noise::SmearedPerlin(p) => {
                     let column = p.perlin.column(xf, zf);
                     let amp = layer.amplitude;
-                    for (i, value) in out.iter_mut().enumerate() {
-                        *value += amp * unsafe { p.get_in_column_avx2(&column, ys(i) * frequency) };
+                    unsafe {
+                        p.add_column_avx2(&column, frequency, amp, &ys, out);
                     }
                 }
                 noise => {
@@ -1539,6 +1717,137 @@ impl BlendedNoise {
         mth::lerp_f32(choice, min_limit(), max_limit())
     }
 
+    /// Batch-evaluate `old_blended_noise` across a Y column, compacting active
+    /// `choice < 1.0` (`min_limit`) and `choice > 0.0` (`max_limit`) subsets so
+    /// saturated entries skip the unused 16-octave limit stack while keeping
+    /// 16-wide AVX-512 / 8-wide AVX2 SoA execution. Bit-identical to [`Self::compute`].
+    pub fn compute_column(&self, fbm: &FbmSet, x: i32, z: i32, ys: impl Fn(usize) -> i32, out: &mut [f32]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        let xz_multiplier = self.xz_multiplier();
+        let y_multiplier = self.y_multiplier();
+        let main_xz_scale = xz_multiplier / self.xz_factor;
+        let main_y_scale = y_multiplier / self.y_factor;
+
+        let mut main_stack = [0.0f32; 64];
+        let mut main_heap: Vec<f32>;
+        let main_buf: &mut [f32] = if n <= main_stack.len() {
+            &mut main_stack[..n]
+        } else {
+            main_heap = vec![0.0f32; n];
+            &mut main_heap
+        };
+        fbm.main_noise.get_column(
+            x as f64 * main_xz_scale,
+            z as f64 * main_xz_scale,
+            |i| ys(i) as f64 * main_y_scale,
+            main_buf,
+        );
+
+        let mut min_idx_stack = [0u16; 64];
+        let mut max_idx_stack = [0u16; 64];
+        let mut min_idx_heap: Vec<u16>;
+        let mut max_idx_heap: Vec<u16>;
+        let (min_indices, max_indices): (&mut [u16], &mut [u16]) = if n <= 64 {
+            (&mut min_idx_stack[..n], &mut max_idx_stack[..n])
+        } else {
+            min_idx_heap = vec![0u16; n];
+            max_idx_heap = vec![0u16; n];
+            (&mut min_idx_heap, &mut max_idx_heap)
+        };
+        let mut min_len = 0usize;
+        let mut max_len = 0usize;
+        for i in 0..n {
+            let c = mth::clamp_f32(main_buf[i] + 0.5, 0.0, 1.0);
+            main_buf[i] = c;
+            if c < 1.0 {
+                min_indices[min_len] = i as u16;
+                min_len += 1;
+            }
+            if c > 0.0 {
+                max_indices[max_len] = i as u16;
+                max_len += 1;
+            }
+        }
+
+        let lim_x = x as f64 * xz_multiplier;
+        let lim_z = z as f64 * xz_multiplier;
+
+        let mut min_stack = [0.0f32; 64];
+        let mut min_heap: Vec<f32>;
+        let min_buf: &mut [f32] = if min_len > 0 {
+            let buf: &mut [f32] = if min_len <= min_stack.len() {
+                &mut min_stack[..min_len]
+            } else {
+                min_heap = vec![0.0f32; min_len];
+                &mut min_heap
+            };
+            if min_len == n {
+                fbm.min_limit_noise
+                    .get_column(lim_x, lim_z, |i| ys(i) as f64 * y_multiplier, buf);
+            } else {
+                let idx = &min_indices[..min_len];
+                fbm.min_limit_noise
+                    .get_column(lim_x, lim_z, |k| ys(idx[k] as usize) as f64 * y_multiplier, buf);
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut max_stack = [0.0f32; 64];
+        let mut max_heap: Vec<f32>;
+        let max_buf: &mut [f32] = if max_len > 0 {
+            let buf: &mut [f32] = if max_len <= max_stack.len() {
+                &mut max_stack[..max_len]
+            } else {
+                max_heap = vec![0.0f32; max_len];
+                &mut max_heap
+            };
+            if max_len == n {
+                fbm.max_limit_noise
+                    .get_column(lim_x, lim_z, |i| ys(i) as f64 * y_multiplier, buf);
+            } else {
+                let idx = &max_indices[..max_len];
+                fbm.max_limit_noise
+                    .get_column(lim_x, lim_z, |k| ys(idx[k] as usize) as f64 * y_multiplier, buf);
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut mi = 0usize;
+        let mut xi = 0usize;
+        for i in 0..n {
+            let choice = main_buf[i];
+            out[i] = if choice == 0.0 {
+                let v = min_buf[mi];
+                mi += 1;
+                v
+            } else if choice == 1.0 {
+                let v = max_buf[xi];
+                xi += 1;
+                v
+            } else {
+                let lo = min_buf[mi];
+                let hi = max_buf[xi];
+                mi += 1;
+                xi += 1;
+                mth::lerp_f32(choice, lo, hi)
+            };
+        }
+    }
+
+    /// Convenience wrapper over [`Self::compute_column`] for an arbitrary slice of Y coordinates.
+    #[inline]
+    pub fn compute_ys(&self, fbm: &FbmSet, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        debug_assert_eq!(ys.len(), out.len());
+        self.compute_column(fbm, x, z, |i| ys[i], out);
+    }
+
     /// Prepare column-hoisted Perlin state for `old_blended_noise` at `(x, z)`.
     /// `min_limit` and `max_limit` columns are initialized lazily on first use.
     #[inline]
@@ -1941,7 +2250,8 @@ impl PerlinNoise {
         }
     }
 
-    /// Column-hoisted AVX2 loop: keeps `vx`, `vz`, `ax4`, and gradient tables in registers across all Y samples.
+    /// 8-wide cross-sample SoA AVX2 column accumulator: processes 8 Y-samples simultaneously
+    /// with zero horizontal shuffles and explicit non-FMA `mul` + `add` (100% IEEE-754 bit-exact).
     #[target_feature(enable = "avx2")]
     unsafe fn add_column_avx2(
         &self,
@@ -1951,76 +2261,304 @@ impl PerlinNoise {
         ys: &impl Fn(usize) -> f64,
         out: &mut [f32],
     ) {
-        use std::arch::x86_64::*;
-
         let perms2 = &self.base.perms2;
         let offset_y = self.base.offset_y;
-        let x0 = col.x0;
-        let x1 = col.x1;
-        let z0 = (col.floor_z as usize) & 0xFF;
-        let z1 = z0 + 1;
-        let rx = col.relative_x;
-        let rx1 = rx - 1.0;
-        let rz = col.relative_z;
-        let rz1 = rz - 1.0;
-        let z_alpha = col.z_alpha;
-
-        let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
-        let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
-        let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
-        let mask_0f = _mm_set1_epi8(0x0F);
-        let vx = _mm256_setr_ps(rx, rx, rx, rx, rx1, rx1, rx1, rx1);
-        let vz = _mm256_setr_ps(rz, rz, rz1, rz1, rz, rz, rz1, rz1);
-        let ax4 = _mm_set1_ps(col.x_alpha);
-
-        for (i, dst) in out.iter_mut().enumerate() {
-            let y = wrap(ys(i) * frequency) + offset_y;
-            let floor_y = unsafe { floor_wrapped_avx2(y) };
-            let ry = (y - floor_y as f64) as f32;
-            let ry1 = ry - 1.0;
-            let y_alpha = mth::smoothstep_f32(ry);
-
-            let ix0 = (x0.wrapping_add(floor_y) as usize) & 0xFF;
-            let ix1 = (x1.wrapping_add(floor_y) as usize) & 0xFF;
-            let xy00 = perms2[ix0] as usize;
-            let xy01 = perms2[ix0 + 1] as usize;
-            let xy10 = perms2[ix1] as usize;
-            let xy11 = perms2[ix1 + 1] as usize;
-            let packed = (perms2[xy00 + z0] as u64)
-                | ((perms2[xy01 + z0] as u64) << 8)
-                | ((perms2[xy00 + z1] as u64) << 16)
-                | ((perms2[xy01 + z1] as u64) << 24)
-                | ((perms2[xy10 + z0] as u64) << 32)
-                | ((perms2[xy11 + z0] as u64) << 40)
-                | ((perms2[xy10 + z1] as u64) << 48)
-                | ((perms2[xy11 + z1] as u64) << 56);
-
-            let h = _mm_and_si128(_mm_cvtsi64_si128(packed as i64), mask_0f);
-            let gx = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
-            let gy = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
-            let gz = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
-            let vy = _mm256_setr_ps(ry, ry1, ry, ry1, ry, ry1, ry, ry1);
-
-            let d = _mm256_add_ps(
-                _mm256_add_ps(_mm256_mul_ps(gx, vx), _mm256_mul_ps(gy, vy)),
-                _mm256_mul_ps(gz, vz),
-            );
-            let lo = _mm256_castps256_ps128(d);
-            let hi = _mm256_extractf128_ps(d, 1);
-            let lx = _mm_add_ps(lo, _mm_mul_ps(ax4, _mm_sub_ps(hi, lo)));
-            let y_lo = _mm_shuffle_ps(lx, lx, 0b10_00_10_00);
-            let y_hi = _mm_shuffle_ps(lx, lx, 0b11_01_11_01);
-            let ay4 = _mm_set1_ps(y_alpha);
-            let ly = _mm_add_ps(y_lo, _mm_mul_ps(ay4, _mm_sub_ps(y_hi, y_lo)));
-            let ly0 = _mm_cvtss_f32(ly);
-            let ly1 = _mm_cvtss_f32(_mm_shuffle_ps(ly, ly, 0b01_01_01_01));
-            *dst += amplitude * (ly0 + z_alpha * (ly1 - ly0));
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            for k in 0..8 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
+            i += 1;
         }
     }
 }
 
+/// Evaluate 8 Y-samples in parallel (SoA layout: one `__m256` per lattice corner, zero horizontal
+/// shuffles) and accumulate `out[k] += amplitude * sample[k]`.
+/// Strictly non-FMA (`_mm256_mul_ps` + `_mm256_add_ps`) for bit-exact vanilla parity.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_8corners_soa_avx2(
+    perms2: &[u8; 512],
+    col: &PerlinColumn,
+    floor_ys: &[i32; 8],
+    rys: &[f32; 8],
+    alpha_rys: &[f32; 8],
+    amplitude: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let x0 = col.x0;
+    let x1 = col.x1;
+    let z0 = (col.floor_z as usize) & 0xFF;
+    let z1 = z0 + 1;
+
+    let mut h000 = [0u8; 8];
+    let mut h100 = [0u8; 8];
+    let mut h010 = [0u8; 8];
+    let mut h110 = [0u8; 8];
+    let mut h001 = [0u8; 8];
+    let mut h101 = [0u8; 8];
+    let mut h011 = [0u8; 8];
+    let mut h111 = [0u8; 8];
+    for k in 0..8 {
+        let fy = floor_ys[k];
+        let ix0 = (x0.wrapping_add(fy) as usize) & 0xFF;
+        let ix1 = (x1.wrapping_add(fy) as usize) & 0xFF;
+        let xy00 = perms2[ix0] as usize;
+        let xy01 = perms2[ix0 + 1] as usize;
+        let xy10 = perms2[ix1] as usize;
+        let xy11 = perms2[ix1 + 1] as usize;
+        h000[k] = perms2[xy00 + z0];
+        h010[k] = perms2[xy01 + z0];
+        h001[k] = perms2[xy00 + z1];
+        h011[k] = perms2[xy01 + z1];
+        h100[k] = perms2[xy10 + z0];
+        h110[k] = perms2[xy11 + z0];
+        h101[k] = perms2[xy10 + z1];
+        h111[k] = perms2[xy11 + z1];
+    }
+
+    let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
+    let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
+    let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
+    let mask_0f = _mm_set1_epi8(0x0F);
+
+    let vrx0 = _mm256_set1_ps(col.relative_x);
+    let vrx1 = _mm256_set1_ps(col.relative_x - 1.0);
+    let vrz0 = _mm256_set1_ps(col.relative_z);
+    let vrz1 = _mm256_set1_ps(col.relative_z - 1.0);
+    let vry0 = unsafe { _mm256_loadu_ps(rys.as_ptr()) };
+    let vry1 = _mm256_sub_ps(vry0, _mm256_set1_ps(1.0));
+
+    macro_rules! grad_dot_8 {
+        ($h_arr:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let packed = i64::from_le_bytes($h_arr);
+            let h = _mm_and_si128(_mm_cvtsi64_si128(packed), mask_0f);
+            let gx = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
+            let gy = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
+            let gz = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
+            _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(gx, $vx), _mm256_mul_ps(gy, $vy)),
+                _mm256_mul_ps(gz, $vz),
+            )
+        }};
+    }
+
+    let c000 = grad_dot_8!(h000, vrx0, vry0, vrz0);
+    let c100 = grad_dot_8!(h100, vrx1, vry0, vrz0);
+    let c010 = grad_dot_8!(h010, vrx0, vry1, vrz0);
+    let c110 = grad_dot_8!(h110, vrx1, vry1, vrz0);
+    let c001 = grad_dot_8!(h001, vrx0, vry0, vrz1);
+    let c101 = grad_dot_8!(h101, vrx1, vry0, vrz1);
+    let c011 = grad_dot_8!(h011, vrx0, vry1, vrz1);
+    let c111 = grad_dot_8!(h111, vrx1, vry1, vrz1);
+
+    let ax = _mm256_set1_ps(col.x_alpha);
+    let az = _mm256_set1_ps(col.z_alpha);
+    // Exact `mth::smoothstep_f32(x) = ((x * x) * x) * (x * (x * 6.0 - 15.0) + 10.0)`
+    let t = unsafe { _mm256_loadu_ps(alpha_rys.as_ptr()) };
+    let t3 = _mm256_mul_ps(_mm256_mul_ps(t, t), t);
+    let poly = _mm256_add_ps(
+        _mm256_mul_ps(t, _mm256_sub_ps(_mm256_mul_ps(t, _mm256_set1_ps(6.0)), _mm256_set1_ps(15.0))),
+        _mm256_set1_ps(10.0),
+    );
+    let ay = _mm256_mul_ps(t3, poly);
+
+    let lx00 = _mm256_add_ps(c000, _mm256_mul_ps(ax, _mm256_sub_ps(c100, c000)));
+    let lx10 = _mm256_add_ps(c010, _mm256_mul_ps(ax, _mm256_sub_ps(c110, c010)));
+    let lx01 = _mm256_add_ps(c001, _mm256_mul_ps(ax, _mm256_sub_ps(c101, c001)));
+    let lx11 = _mm256_add_ps(c011, _mm256_mul_ps(ax, _mm256_sub_ps(c111, c011)));
+
+    let ly0 = _mm256_add_ps(lx00, _mm256_mul_ps(ay, _mm256_sub_ps(lx10, lx00)));
+    let ly1 = _mm256_add_ps(lx01, _mm256_mul_ps(ay, _mm256_sub_ps(lx11, lx01)));
+
+    let res = _mm256_add_ps(ly0, _mm256_mul_ps(az, _mm256_sub_ps(ly1, ly0)));
+    let cur = unsafe { _mm256_loadu_ps(out.as_ptr()) };
+    let next = _mm256_add_ps(cur, _mm256_mul_ps(_mm256_set1_ps(amplitude), res));
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), next) };
+}
+
+/// Evaluate 8 `(xs[k], y_const, zs[k])` samples in parallel (SoA 256-bit AVX2)
+/// and accumulate `out[k] += amplitude * sample[k]`. Strictly non-FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_xz_8_soa_avx2(
+    base: &GradientNoise,
+    frequency: f64,
+    floor_y: i32,
+    ry: f32,
+    y_alpha: f32,
+    amplitude: f32,
+    xs: &[f64],
+    zs: &[f64],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let perms2 = &base.perms2;
+    let offset_x = base.offset_x;
+    let offset_z = base.offset_z;
+
+    let mut rxs = [0.0f32; 8];
+    let mut rzs = [0.0f32; 8];
+    let mut h000 = [0u8; 8];
+    let mut h100 = [0u8; 8];
+    let mut h010 = [0u8; 8];
+    let mut h110 = [0u8; 8];
+    let mut h001 = [0u8; 8];
+    let mut h101 = [0u8; 8];
+    let mut h011 = [0u8; 8];
+    let mut h111 = [0u8; 8];
+
+    for k in 0..8 {
+        let xx = wrap(xs[k] * frequency) + offset_x;
+        let zz = wrap(zs[k] * frequency) + offset_z;
+        let fx = unsafe { floor_wrapped_avx2(xx) };
+        let fz = unsafe { floor_wrapped_avx2(zz) };
+        rxs[k] = (xx - fx as f64) as f32;
+        rzs[k] = (zz - fz as f64) as f32;
+        let fx0 = (fx as usize) & 0xFF;
+        let x0 = perms2[fx0] as i32;
+        let x1 = perms2[fx0 + 1] as i32;
+        let ix0 = (x0.wrapping_add(floor_y) as usize) & 0xFF;
+        let ix1 = (x1.wrapping_add(floor_y) as usize) & 0xFF;
+        let xy00 = perms2[ix0] as usize;
+        let xy01 = perms2[ix0 + 1] as usize;
+        let xy10 = perms2[ix1] as usize;
+        let xy11 = perms2[ix1 + 1] as usize;
+        let z0 = (fz as usize) & 0xFF;
+        let z1 = z0 + 1;
+        h000[k] = perms2[xy00 + z0];
+        h010[k] = perms2[xy01 + z0];
+        h001[k] = perms2[xy00 + z1];
+        h011[k] = perms2[xy01 + z1];
+        h100[k] = perms2[xy10 + z0];
+        h110[k] = perms2[xy11 + z0];
+        h101[k] = perms2[xy10 + z1];
+        h111[k] = perms2[xy11 + z1];
+    }
+
+    let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
+    let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
+    let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
+    let mask_0f = _mm_set1_epi8(0x0F);
+
+    let one = _mm256_set1_ps(1.0);
+    let vrx0 = unsafe { _mm256_loadu_ps(rxs.as_ptr()) };
+    let vrx1 = _mm256_sub_ps(vrx0, one);
+    let vrz0 = unsafe { _mm256_loadu_ps(rzs.as_ptr()) };
+    let vrz1 = _mm256_sub_ps(vrz0, one);
+    let vry0 = _mm256_set1_ps(ry);
+    let vry1 = _mm256_set1_ps(ry - 1.0);
+
+    macro_rules! grad_dot_8 {
+        ($h_arr:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let packed = i64::from_le_bytes($h_arr);
+            let h = _mm_and_si128(_mm_cvtsi64_si128(packed), mask_0f);
+            let gx = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
+            let gy = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
+            let gz = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
+            _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(gx, $vx), _mm256_mul_ps(gy, $vy)),
+                _mm256_mul_ps(gz, $vz),
+            )
+        }};
+    }
+
+    let c000 = grad_dot_8!(h000, vrx0, vry0, vrz0);
+    let c100 = grad_dot_8!(h100, vrx1, vry0, vrz0);
+    let c010 = grad_dot_8!(h010, vrx0, vry1, vrz0);
+    let c110 = grad_dot_8!(h110, vrx1, vry1, vrz0);
+    let c001 = grad_dot_8!(h001, vrx0, vry0, vrz1);
+    let c101 = grad_dot_8!(h101, vrx1, vry0, vrz1);
+    let c011 = grad_dot_8!(h011, vrx0, vry1, vrz1);
+    let c111 = grad_dot_8!(h111, vrx1, vry1, vrz1);
+
+    let c6 = _mm256_set1_ps(6.0);
+    let c15 = _mm256_set1_ps(15.0);
+    let c10 = _mm256_set1_ps(10.0);
+    let ax = _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_mul_ps(vrx0, vrx0), vrx0),
+        _mm256_add_ps(_mm256_mul_ps(vrx0, _mm256_sub_ps(_mm256_mul_ps(vrx0, c6), c15)), c10),
+    );
+    let az = _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_mul_ps(vrz0, vrz0), vrz0),
+        _mm256_add_ps(_mm256_mul_ps(vrz0, _mm256_sub_ps(_mm256_mul_ps(vrz0, c6), c15)), c10),
+    );
+    let ay = _mm256_set1_ps(y_alpha);
+
+    let lx00 = _mm256_add_ps(c000, _mm256_mul_ps(ax, _mm256_sub_ps(c100, c000)));
+    let lx10 = _mm256_add_ps(c010, _mm256_mul_ps(ax, _mm256_sub_ps(c110, c010)));
+    let lx01 = _mm256_add_ps(c001, _mm256_mul_ps(ax, _mm256_sub_ps(c101, c001)));
+    let lx11 = _mm256_add_ps(c011, _mm256_mul_ps(ax, _mm256_sub_ps(c111, c011)));
+
+    let ly0 = _mm256_add_ps(lx00, _mm256_mul_ps(ay, _mm256_sub_ps(lx10, lx00)));
+    let ly1 = _mm256_add_ps(lx01, _mm256_mul_ps(ay, _mm256_sub_ps(lx11, lx01)));
+
+    let res = _mm256_add_ps(ly0, _mm256_mul_ps(az, _mm256_sub_ps(ly1, ly0)));
+    let cur = unsafe { _mm256_loadu_ps(out.as_ptr()) };
+    let next = _mm256_add_ps(cur, _mm256_mul_ps(_mm256_set1_ps(amplitude), res));
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), next) };
+}
+
 #[cfg(target_arch = "x86_64")]
 impl SmearedPerlinNoise {
+    /// 8-wide cross-sample SoA AVX2 column accumulator for `SmearedPerlinNoise`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn add_column_avx2(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let perms2 = &self.perlin.base.perms2;
+        let offset_y = self.perlin.base.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            for k in 0..8 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
+            i += 1;
+        }
+    }
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn get_avx2(&self, x: f64, y: f64, z: f64) -> f32 {
@@ -2168,8 +2706,8 @@ impl PerlinNoise {
         }
     }
 
-    /// 16-wide 512-bit column accumulator processing 2 Y samples (16 corners = 1 ZMM)
-    /// simultaneously with explicit `mul` + `add` (zero FMA contraction).
+    /// 16-wide cross-sample SoA 512-bit column accumulator: processes 16 Y-samples
+    /// simultaneously with zero horizontal shuffles and explicit non-FMA `mul` + `add`.
     #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
     #[inline]
     unsafe fn add_column_avx512(
@@ -2180,167 +2718,211 @@ impl PerlinNoise {
         ys: &impl Fn(usize) -> f64,
         out: &mut [f32],
     ) {
-        use std::arch::x86_64::*;
-
         let perms2 = &self.base.perms2;
         let offset_y = self.base.offset_y;
-        let x0 = col.x0;
-        let x1 = col.x1;
-        let z0 = (col.floor_z as usize) & 0xFF;
-        let z1 = z0 + 1;
-        let rx = col.relative_x;
-        let rz = col.relative_z;
-        let rx1 = rx - 1.0;
-        let rz1 = rz - 1.0;
-
-        let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
-        let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
-        let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
-        let mask_0f = _mm_set1_epi8(0x0F);
-
-        let vx8 = _mm256_setr_ps(rx, rx, rx, rx, rx1, rx1, rx1, rx1);
-        let vz8 = _mm256_setr_ps(rz, rz, rz1, rz1, rz, rz, rz1, rz1);
-        let vx16 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(vx8), vx8);
-        let vz16 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(vz8), vz8);
-        let ax8 = _mm256_set1_ps(col.x_alpha);
-        let ax4 = _mm_set1_ps(col.x_alpha);
-        let z_alpha = col.z_alpha;
-
-        let mut i = 0usize;
         let n = out.len();
-        while i + 2 <= n {
-            let ya = wrap(ys(i) * frequency) + offset_y;
-            let yb = wrap(ys(i + 1) * frequency) + offset_y;
-            let fya = unsafe { floor_wrapped_avx2(ya) };
-            let fyb = unsafe { floor_wrapped_avx2(yb) };
-            let rya = (ya - fya as f64) as f32;
-            let ryb = (yb - fyb as f64) as f32;
-            let rya1 = rya - 1.0;
-            let ryb1 = ryb - 1.0;
-            let aya = mth::smoothstep_f32(rya);
-            let ayb = mth::smoothstep_f32(ryb);
-
-            let ix0a = (x0.wrapping_add(fya) as usize) & 0xFF;
-            let ix1a = (x1.wrapping_add(fya) as usize) & 0xFF;
-            let xy00a = perms2[ix0a] as usize;
-            let xy01a = perms2[ix0a + 1] as usize;
-            let xy10a = perms2[ix1a] as usize;
-            let xy11a = perms2[ix1a + 1] as usize;
-            let pa = (perms2[xy00a + z0] as u64)
-                | ((perms2[xy01a + z0] as u64) << 8)
-                | ((perms2[xy00a + z1] as u64) << 16)
-                | ((perms2[xy01a + z1] as u64) << 24)
-                | ((perms2[xy10a + z0] as u64) << 32)
-                | ((perms2[xy11a + z0] as u64) << 40)
-                | ((perms2[xy10a + z1] as u64) << 48)
-                | ((perms2[xy11a + z1] as u64) << 56);
-
-            let ix0b = (x0.wrapping_add(fyb) as usize) & 0xFF;
-            let ix1b = (x1.wrapping_add(fyb) as usize) & 0xFF;
-            let xy00b = perms2[ix0b] as usize;
-            let xy01b = perms2[ix0b + 1] as usize;
-            let xy10b = perms2[ix1b] as usize;
-            let xy11b = perms2[ix1b + 1] as usize;
-            let pb = (perms2[xy00b + z0] as u64)
-                | ((perms2[xy01b + z0] as u64) << 8)
-                | ((perms2[xy00b + z1] as u64) << 16)
-                | ((perms2[xy01b + z1] as u64) << 24)
-                | ((perms2[xy10b + z0] as u64) << 32)
-                | ((perms2[xy11b + z0] as u64) << 40)
-                | ((perms2[xy10b + z1] as u64) << 48)
-                | ((perms2[xy11b + z1] as u64) << 56);
-
-            let h16 = _mm_and_si128(_mm_set_epi64x(pb as i64, pa as i64), mask_0f);
-            let gx16 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h16)));
-            let gy16 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h16)));
-            let gz16 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h16)));
-
-            let vya = _mm256_setr_ps(rya, rya1, rya, rya1, rya, rya1, rya, rya1);
-            let vyb = _mm256_setr_ps(ryb, ryb1, ryb, ryb1, ryb, ryb1, ryb, ryb1);
-            let vy16 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(vya), vyb);
-
-            // Exact IEEE-754 order `(gx * vx + gy * vy) + gz * vz`, no FMA contraction.
-            let d16 = _mm512_add_ps(
-                _mm512_add_ps(_mm512_mul_ps(gx16, vx16), _mm512_mul_ps(gy16, vy16)),
-                _mm512_mul_ps(gz16, vz16),
-            );
-            let da = _mm512_castps512_ps256(d16);
-            let db = _mm512_extractf32x8_ps::<1>(d16);
-
-            // Pair both 4-lane x-lerps into one 8-lane AVX2 op.
-            let lo8 = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(_mm256_castps256_ps128(da)),
-                _mm256_castps256_ps128(db),
-            );
-            let hi8 = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(_mm256_extractf128_ps::<1>(da)),
-                _mm256_extractf128_ps::<1>(db),
-            );
-            let lx8 = _mm256_add_ps(lo8, _mm256_mul_ps(ax8, _mm256_sub_ps(hi8, lo8)));
-
-            let y_lo8 = _mm256_shuffle_ps::<0b10_00_10_00>(lx8, lx8);
-            let y_hi8 = _mm256_shuffle_ps::<0b11_01_11_01>(lx8, lx8);
-            let ay8 = _mm256_insertf128_ps::<1>(
-                _mm256_castps128_ps256(_mm_set1_ps(aya)),
-                _mm_set1_ps(ayb),
-            );
-            let ly8 = _mm256_add_ps(y_lo8, _mm256_mul_ps(ay8, _mm256_sub_ps(y_hi8, y_lo8)));
-
-            let lya = _mm256_castps256_ps128(ly8);
-            let lyb = _mm256_extractf128_ps::<1>(ly8);
-            let lya0 = _mm_cvtss_f32(lya);
-            let lya1 = _mm_cvtss_f32(_mm_shuffle_ps::<0b01_01_01_01>(lya, lya));
-            let lyb0 = _mm_cvtss_f32(lyb);
-            let lyb1 = _mm_cvtss_f32(_mm_shuffle_ps::<0b01_01_01_01>(lyb, lyb));
-            out[i] += amplitude * (lya0 + z_alpha * (lya1 - lya0));
-            out[i + 1] += amplitude * (lyb0 + z_alpha * (lyb1 - lyb0));
-            i += 2;
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let mut floor_ys = [0i32; 16];
+            let mut rys = [0.0f32; 16];
+            for k in 0..16 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx512(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 16]);
+            }
+            i += 16;
         }
-        if i < n {
-            let y = wrap(ys(i) * frequency) + offset_y;
-            let floor_y = unsafe { floor_wrapped_avx2(y) };
-            let ry = (y - floor_y as f64) as f32;
-            let ry1 = ry - 1.0;
-            let y_alpha = mth::smoothstep_f32(ry);
-            let ix0 = (x0.wrapping_add(floor_y) as usize) & 0xFF;
-            let ix1 = (x1.wrapping_add(floor_y) as usize) & 0xFF;
-            let xy00 = perms2[ix0] as usize;
-            let xy01 = perms2[ix0 + 1] as usize;
-            let xy10 = perms2[ix1] as usize;
-            let xy11 = perms2[ix1 + 1] as usize;
-            let packed = (perms2[xy00 + z0] as u64)
-                | ((perms2[xy01 + z0] as u64) << 8)
-                | ((perms2[xy00 + z1] as u64) << 16)
-                | ((perms2[xy01 + z1] as u64) << 24)
-                | ((perms2[xy10 + z0] as u64) << 32)
-                | ((perms2[xy11 + z0] as u64) << 40)
-                | ((perms2[xy10 + z1] as u64) << 48)
-                | ((perms2[xy11 + z1] as u64) << 56);
-            let h = _mm_and_si128(_mm_cvtsi64_si128(packed as i64), mask_0f);
-            let gx = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
-            let gy = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
-            let gz = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
-            let vy = _mm256_setr_ps(ry, ry1, ry, ry1, ry, ry1, ry, ry1);
-            let d = _mm256_add_ps(
-                _mm256_add_ps(_mm256_mul_ps(gx, vx8), _mm256_mul_ps(gy, vy)),
-                _mm256_mul_ps(gz, vz8),
-            );
-            let lo = _mm256_castps256_ps128(d);
-            let hi = _mm256_extractf128_ps::<1>(d);
-            let lx = _mm_add_ps(lo, _mm_mul_ps(ax4, _mm_sub_ps(hi, lo)));
-            let y_lo = _mm_shuffle_ps::<0b10_00_10_00>(lx, lx);
-            let y_hi = _mm_shuffle_ps::<0b11_01_11_01>(lx, lx);
-            let ay4 = _mm_set1_ps(y_alpha);
-            let ly = _mm_add_ps(y_lo, _mm_mul_ps(ay4, _mm_sub_ps(y_hi, y_lo)));
-            let ly0 = _mm_cvtss_f32(ly);
-            let ly1 = _mm_cvtss_f32(_mm_shuffle_ps::<0b01_01_01_01>(ly, ly));
-            out[i] += amplitude * (ly0 + z_alpha * (ly1 - ly0));
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            for k in 0..8 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
+            i += 1;
         }
     }
 }
 
+/// Evaluate 16 Y-samples in parallel (SoA 512-bit ZMM layout: one `__m512` per lattice corner,
+/// zero horizontal shuffles) and accumulate `out[k] += amplitude * sample[k]`.
+/// Strictly non-FMA (`_mm512_mul_ps` + `_mm512_add_ps`) for bit-exact vanilla parity.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_8corners_soa_avx512(
+    perms2: &[u8; 512],
+    col: &PerlinColumn,
+    floor_ys: &[i32; 16],
+    rys: &[f32; 16],
+    alpha_rys: &[f32; 16],
+    amplitude: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let x0 = col.x0;
+    let x1 = col.x1;
+    let z0 = (col.floor_z as usize) & 0xFF;
+    let z1 = z0 + 1;
+
+    let mut h000 = [0u8; 16];
+    let mut h100 = [0u8; 16];
+    let mut h010 = [0u8; 16];
+    let mut h110 = [0u8; 16];
+    let mut h001 = [0u8; 16];
+    let mut h101 = [0u8; 16];
+    let mut h011 = [0u8; 16];
+    let mut h111 = [0u8; 16];
+    for k in 0..16 {
+        let fy = floor_ys[k];
+        let ix0 = (x0.wrapping_add(fy) as usize) & 0xFF;
+        let ix1 = (x1.wrapping_add(fy) as usize) & 0xFF;
+        let xy00 = perms2[ix0] as usize;
+        let xy01 = perms2[ix0 + 1] as usize;
+        let xy10 = perms2[ix1] as usize;
+        let xy11 = perms2[ix1 + 1] as usize;
+        h000[k] = perms2[xy00 + z0];
+        h010[k] = perms2[xy01 + z0];
+        h001[k] = perms2[xy00 + z1];
+        h011[k] = perms2[xy01 + z1];
+        h100[k] = perms2[xy10 + z0];
+        h110[k] = perms2[xy11 + z0];
+        h101[k] = perms2[xy10 + z1];
+        h111[k] = perms2[xy11 + z1];
+    }
+
+    let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
+    let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
+    let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
+    let mask_0f = _mm_set1_epi8(0x0F);
+
+    let vrx0 = _mm512_set1_ps(col.relative_x);
+    let vrx1 = _mm512_set1_ps(col.relative_x - 1.0);
+    let vrz0 = _mm512_set1_ps(col.relative_z);
+    let vrz1 = _mm512_set1_ps(col.relative_z - 1.0);
+    let vry0 = unsafe { _mm512_loadu_ps(rys.as_ptr()) };
+    let vry1 = _mm512_sub_ps(vry0, _mm512_set1_ps(1.0));
+
+    macro_rules! grad_dot_16 {
+        ($h_arr:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let raw = unsafe { _mm_loadu_si128($h_arr.as_ptr() as *const __m128i) };
+            let h = _mm_and_si128(raw, mask_0f);
+            let gx = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
+            let gy = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
+            let gz = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
+            _mm512_add_ps(
+                _mm512_add_ps(_mm512_mul_ps(gx, $vx), _mm512_mul_ps(gy, $vy)),
+                _mm512_mul_ps(gz, $vz),
+            )
+        }};
+    }
+
+    let c000 = grad_dot_16!(h000, vrx0, vry0, vrz0);
+    let c100 = grad_dot_16!(h100, vrx1, vry0, vrz0);
+    let c010 = grad_dot_16!(h010, vrx0, vry1, vrz0);
+    let c110 = grad_dot_16!(h110, vrx1, vry1, vrz0);
+    let c001 = grad_dot_16!(h001, vrx0, vry0, vrz1);
+    let c101 = grad_dot_16!(h101, vrx1, vry0, vrz1);
+    let c011 = grad_dot_16!(h011, vrx0, vry1, vrz1);
+    let c111 = grad_dot_16!(h111, vrx1, vry1, vrz1);
+
+    let ax = _mm512_set1_ps(col.x_alpha);
+    let az = _mm512_set1_ps(col.z_alpha);
+    let t = unsafe { _mm512_loadu_ps(alpha_rys.as_ptr()) };
+    let t3 = _mm512_mul_ps(_mm512_mul_ps(t, t), t);
+    let poly = _mm512_add_ps(
+        _mm512_mul_ps(t, _mm512_sub_ps(_mm512_mul_ps(t, _mm512_set1_ps(6.0)), _mm512_set1_ps(15.0))),
+        _mm512_set1_ps(10.0),
+    );
+    let ay = _mm512_mul_ps(t3, poly);
+
+    let lx00 = _mm512_add_ps(c000, _mm512_mul_ps(ax, _mm512_sub_ps(c100, c000)));
+    let lx10 = _mm512_add_ps(c010, _mm512_mul_ps(ax, _mm512_sub_ps(c110, c010)));
+    let lx01 = _mm512_add_ps(c001, _mm512_mul_ps(ax, _mm512_sub_ps(c101, c001)));
+    let lx11 = _mm512_add_ps(c011, _mm512_mul_ps(ax, _mm512_sub_ps(c111, c011)));
+
+    let ly0 = _mm512_add_ps(lx00, _mm512_mul_ps(ay, _mm512_sub_ps(lx10, lx00)));
+    let ly1 = _mm512_add_ps(lx01, _mm512_mul_ps(ay, _mm512_sub_ps(lx11, lx01)));
+
+    let res = _mm512_add_ps(ly0, _mm512_mul_ps(az, _mm512_sub_ps(ly1, ly0)));
+    let cur = unsafe { _mm512_loadu_ps(out.as_ptr()) };
+    let next = _mm512_add_ps(cur, _mm512_mul_ps(_mm512_set1_ps(amplitude), res));
+    unsafe { _mm512_storeu_ps(out.as_mut_ptr(), next) };
+}
+
 #[cfg(target_arch = "x86_64")]
 impl SmearedPerlinNoise {
+    /// 16-wide cross-sample SoA AVX-512 column accumulator for `SmearedPerlinNoise`.
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+    #[inline]
+    unsafe fn add_column_avx512(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let perms2 = &self.perlin.base.perms2;
+        let offset_y = self.perlin.base.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let mut floor_ys = [0i32; 16];
+            let mut fudged_ys = [0.0f32; 16];
+            let mut alpha_rys = [0.0f32; 16];
+            for k in 0..16 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx512(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 16]);
+            }
+            i += 16;
+        }
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            for k in 0..8 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
+            i += 1;
+        }
+    }
     #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
     #[inline]
     unsafe fn get_avx512(&self, x: f64, y: f64, z: f64) -> f32 {
@@ -2402,8 +2984,262 @@ impl SmearedPerlinNoise {
     }
 }
 
+/// Evaluate 16 `(xs[k], y_const, zs[k])` samples in parallel (SoA 512-bit AVX-512)
+/// and accumulate `out[k] += amplitude * sample[k]`. Strictly non-FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_xz_16_soa_avx512(
+    base: &GradientNoise,
+    frequency: f64,
+    floor_y: i32,
+    ry: f32,
+    y_alpha: f32,
+    amplitude: f32,
+    xs: &[f64],
+    zs: &[f64],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let perms2 = &base.perms2;
+    let offset_x = base.offset_x;
+    let offset_z = base.offset_z;
+
+    let mut rxs = [0.0f32; 16];
+    let mut rzs = [0.0f32; 16];
+    let mut h000 = [0u8; 16];
+    let mut h100 = [0u8; 16];
+    let mut h010 = [0u8; 16];
+    let mut h110 = [0u8; 16];
+    let mut h001 = [0u8; 16];
+    let mut h101 = [0u8; 16];
+    let mut h011 = [0u8; 16];
+    let mut h111 = [0u8; 16];
+
+    for k in 0..16 {
+        let xx = wrap(xs[k] * frequency) + offset_x;
+        let zz = wrap(zs[k] * frequency) + offset_z;
+        let fx = unsafe { floor_wrapped_avx2(xx) };
+        let fz = unsafe { floor_wrapped_avx2(zz) };
+        rxs[k] = (xx - fx as f64) as f32;
+        rzs[k] = (zz - fz as f64) as f32;
+        let fx0 = (fx as usize) & 0xFF;
+        let x0 = perms2[fx0] as i32;
+        let x1 = perms2[fx0 + 1] as i32;
+        let ix0 = (x0.wrapping_add(floor_y) as usize) & 0xFF;
+        let ix1 = (x1.wrapping_add(floor_y) as usize) & 0xFF;
+        let xy00 = perms2[ix0] as usize;
+        let xy01 = perms2[ix0 + 1] as usize;
+        let xy10 = perms2[ix1] as usize;
+        let xy11 = perms2[ix1 + 1] as usize;
+        let z0 = (fz as usize) & 0xFF;
+        let z1 = z0 + 1;
+        h000[k] = perms2[xy00 + z0];
+        h010[k] = perms2[xy01 + z0];
+        h001[k] = perms2[xy00 + z1];
+        h011[k] = perms2[xy01 + z1];
+        h100[k] = perms2[xy10 + z0];
+        h110[k] = perms2[xy11 + z0];
+        h101[k] = perms2[xy10 + z1];
+        h111[k] = perms2[xy11 + z1];
+    }
+
+    let gx_tbl = _mm_setr_epi8(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0);
+    let gy_tbl = _mm_setr_epi8(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1);
+    let gz_tbl = _mm_setr_epi8(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1);
+    let mask_0f = _mm_set1_epi8(0x0F);
+
+    let one = _mm512_set1_ps(1.0);
+    let vrx0 = unsafe { _mm512_loadu_ps(rxs.as_ptr()) };
+    let vrx1 = _mm512_sub_ps(vrx0, one);
+    let vrz0 = unsafe { _mm512_loadu_ps(rzs.as_ptr()) };
+    let vrz1 = _mm512_sub_ps(vrz0, one);
+    let vry0 = _mm512_set1_ps(ry);
+    let vry1 = _mm512_set1_ps(ry - 1.0);
+
+    macro_rules! grad_dot_16 {
+        ($h_arr:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let raw = unsafe { _mm_loadu_si128($h_arr.as_ptr() as *const __m128i) };
+            let h = _mm_and_si128(raw, mask_0f);
+            let gx = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gx_tbl, h)));
+            let gy = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gy_tbl, h)));
+            let gz = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(gz_tbl, h)));
+            _mm512_add_ps(
+                _mm512_add_ps(_mm512_mul_ps(gx, $vx), _mm512_mul_ps(gy, $vy)),
+                _mm512_mul_ps(gz, $vz),
+            )
+        }};
+    }
+
+    let c000 = grad_dot_16!(h000, vrx0, vry0, vrz0);
+    let c100 = grad_dot_16!(h100, vrx1, vry0, vrz0);
+    let c010 = grad_dot_16!(h010, vrx0, vry1, vrz0);
+    let c110 = grad_dot_16!(h110, vrx1, vry1, vrz0);
+    let c001 = grad_dot_16!(h001, vrx0, vry0, vrz1);
+    let c101 = grad_dot_16!(h101, vrx1, vry0, vrz1);
+    let c011 = grad_dot_16!(h011, vrx0, vry1, vrz1);
+    let c111 = grad_dot_16!(h111, vrx1, vry1, vrz1);
+
+    let c6 = _mm512_set1_ps(6.0);
+    let c15 = _mm512_set1_ps(15.0);
+    let c10 = _mm512_set1_ps(10.0);
+    let ax = _mm512_mul_ps(
+        _mm512_mul_ps(_mm512_mul_ps(vrx0, vrx0), vrx0),
+        _mm512_add_ps(_mm512_mul_ps(vrx0, _mm512_sub_ps(_mm512_mul_ps(vrx0, c6), c15)), c10),
+    );
+    let az = _mm512_mul_ps(
+        _mm512_mul_ps(_mm512_mul_ps(vrz0, vrz0), vrz0),
+        _mm512_add_ps(_mm512_mul_ps(vrz0, _mm512_sub_ps(_mm512_mul_ps(vrz0, c6), c15)), c10),
+    );
+    let ay = _mm512_set1_ps(y_alpha);
+
+    let lx00 = _mm512_add_ps(c000, _mm512_mul_ps(ax, _mm512_sub_ps(c100, c000)));
+    let lx10 = _mm512_add_ps(c010, _mm512_mul_ps(ax, _mm512_sub_ps(c110, c010)));
+    let lx01 = _mm512_add_ps(c001, _mm512_mul_ps(ax, _mm512_sub_ps(c101, c001)));
+    let lx11 = _mm512_add_ps(c011, _mm512_mul_ps(ax, _mm512_sub_ps(c111, c011)));
+
+    let ly0 = _mm512_add_ps(lx00, _mm512_mul_ps(ay, _mm512_sub_ps(lx10, lx00)));
+    let ly1 = _mm512_add_ps(lx01, _mm512_mul_ps(ay, _mm512_sub_ps(lx11, lx01)));
+
+    let res = _mm512_add_ps(ly0, _mm512_mul_ps(az, _mm512_sub_ps(ly1, ly0)));
+    let cur = unsafe { _mm512_loadu_ps(out.as_ptr()) };
+    let next = _mm512_add_ps(cur, _mm512_mul_ps(_mm512_set1_ps(amplitude), res));
+    unsafe { _mm512_storeu_ps(out.as_mut_ptr(), next) };
+}
+
 #[cfg(target_arch = "x86_64")]
 impl NoiseStack {
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+    #[inline]
+    pub(crate) unsafe fn get_xz_batch_avx512(&self, xs: &[f64], y: f64, zs: &[f64], out: &mut [f32]) {
+        out.fill(0.0);
+        let n = out.len();
+        for layer in &self.layers {
+            let frequency = layer.frequency;
+            let amp = layer.amplitude;
+            let yf = y * frequency;
+            match &layer.noise {
+                Noise::Perlin(p) => {
+                    let yy = wrap(yf) + p.base.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let ry = (yy - fy as f64) as f32;
+                    let ay = mth::smoothstep_f32(ry);
+                    let mut i = 0usize;
+                    while i + 16 <= n {
+                        unsafe {
+                            add_xz_16_soa_avx512(
+                                &p.base,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 16],
+                                &zs[i..i + 16],
+                                &mut out[i..i + 16],
+                            );
+                        }
+                        i += 16;
+                    }
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.base,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        let xx = wrap(xs[i] * frequency) + p.base.offset_x;
+                        let zz = wrap(zs[i] * frequency) + p.base.offset_z;
+                        let fx = unsafe { floor_wrapped_avx2(xx) };
+                        let fz = unsafe { floor_wrapped_avx2(zz) };
+                        let rx = (xx - fx as f64) as f32;
+                        let rz = (zz - fz as f64) as f32;
+                        let x0 = p.base.permute(fx);
+                        let x1 = p.base.permute(fx + 1);
+                        let sample = unsafe {
+                            sample_corners_avx512(
+                                &p.base.perms2,
+                                x0,
+                                x1,
+                                fy,
+                                fz,
+                                rx,
+                                ry,
+                                rz,
+                                mth::smoothstep_f32(rx),
+                                ay,
+                                mth::smoothstep_f32(rz),
+                            )
+                        };
+                        out[i] += amp * sample;
+                        i += 1;
+                    }
+                }
+                Noise::SmearedPerlin(p) => {
+                    let yy = wrap(yf) + p.perlin.base.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let rel_y = yy - fy as f64;
+                    let fudged = (rel_y - p.compute_fudge_y(yf, rel_y)) as f32;
+                    let ay = mth::smoothstep_f32(rel_y as f32);
+                    let mut i = 0usize;
+                    while i + 16 <= n {
+                        unsafe {
+                            add_xz_16_soa_avx512(
+                                &p.perlin.base,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 16],
+                                &zs[i..i + 16],
+                                &mut out[i..i + 16],
+                            );
+                        }
+                        i += 16;
+                    }
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.perlin.base,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx512(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
+                    }
+                }
+                Noise::Simplex(s) => {
+                    for i in 0..n {
+                        out[i] += amp * s.get_3d(xs[i] * frequency, yf, zs[i] * frequency);
+                    }
+                }
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
     #[inline]
     pub(crate) unsafe fn get_avx512(&self, x: f64, y: f64, z: f64) -> f32 {
@@ -2447,8 +3283,8 @@ impl NoiseStack {
                 Noise::SmearedPerlin(p) => {
                     let column = p.perlin.column(xf, zf);
                     let amp = layer.amplitude;
-                    for (i, value) in out.iter_mut().enumerate() {
-                        *value += amp * unsafe { p.get_in_column_avx512(&column, ys(i) * frequency) };
+                    unsafe {
+                        p.add_column_avx512(&column, frequency, amp, &ys, out);
                     }
                 }
                 Noise::Simplex(s) => {
@@ -3026,6 +3862,75 @@ mod simd_parity_tests {
                     out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "add_column_neon mismatch"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn smeared_perlin_and_blended_column_simd_bit_exact() {
+        let mut rng = RandomSource::xoroshiro(332303982);
+        let smeared = SmearedPerlinNoise::new(&mut rng, 0.5);
+        let freq = 0.125f64;
+        let amp = 0.75f32;
+        for &(x, z) in &[(0.0, 0.0), (123.456, -987.654), (16_777_215.25, -33_554_430.75)] {
+            let col = smeared.perlin.column(x, z);
+            let ys: Vec<f64> = (-8..41).map(|i| i as f64 * 8.0 + 0.375).collect();
+            let mut out_scalar = vec![0.125f32; ys.len()];
+            for i in 0..ys.len() {
+                out_scalar[i] += amp * smeared.get_in_column(&col, ys[i] * freq);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut out_avx2 = vec![0.125f32; ys.len()];
+                    unsafe { smeared.add_column_avx2(&col, freq, amp, &|i| ys[i], &mut out_avx2) };
+                    assert_eq!(
+                        out_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "smeared add_column_avx2 mismatch"
+                    );
+                }
+                if crate::has_fast_avx512() {
+                    let mut out_512 = vec![0.125f32; ys.len()];
+                    unsafe { smeared.add_column_avx512(&col, freq, amp, &|i| ys[i], &mut out_512) };
+                    assert_eq!(
+                        out_512.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "smeared add_column_avx512 mismatch"
+                    );
+                }
+            }
+        }
+        let blended = BlendedNoise::new(0.25, 0.125, 80.0, 160.0, 8.0);
+        let fbm = blended.create_fbm_set(&mut RandomSource::xoroshiro(20260930));
+        let mut out = vec![0.0f32; 49];
+        for &(x, z) in &[(0, 0), (-64, 128), (512, -304)] {
+            blended.compute_column(&fbm, x, z, |i| -64 + i as i32 * 8, &mut out);
+            for (i, &v) in out.iter().enumerate() {
+                let expected = blended.compute(&fbm, x, -64 + i as i32 * 8, z);
+                assert_eq!(v.to_bits(), expected.to_bits(), "blended compute_column mismatch at ({x},{i},{z})");
+            }
+        }
+    }
+
+    #[test]
+    fn noise_stack_xz_batch_matches_scalar_bits() {
+        let stack = NormalNoise::new(NormalNoise::parity_parameters(-5, &[1.0, 0.5, 0.25, 1.0]))
+            .create(&mut RandomSource::xoroshiro(20260930));
+        for len in [1usize, 7, 16, 25, 49, 256] {
+            let xs: Vec<f64> = (0..len).map(|i| (i as f64 - 11.0) * 3.125 + 17.5).collect();
+            let zs: Vec<f64> = (0..len).map(|i| (i as f64 * 1.75) - 42.25).collect();
+            for &y in &[0.0f64, 12.75, -63.5] {
+                let mut got = vec![0.0f32; len];
+                stack.get_xz_batch(&xs, y, &zs, &mut got);
+                for i in 0..len {
+                    let expected = stack.get(xs[i], y, zs[i]);
+                    assert_eq!(
+                        got[i].to_bits(),
+                        expected.to_bits(),
+                        "xz_batch mismatch len={len} y={y} i={i}"
+                    );
+                }
             }
         }
     }

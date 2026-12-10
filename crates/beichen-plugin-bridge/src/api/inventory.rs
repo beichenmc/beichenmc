@@ -5,7 +5,7 @@
 
 use mc_protocol::item::{ItemStack, Slot};
 
-use super::super::ctx::{ServerCtx, json_text, stack_from_bytes, stack_to_bytes, uuid_by_any};
+use super::super::ctx::{ServerCtx, eid_by_any, stack_from_bytes, stack_to_bytes, uuid_by_any};
 use super::Api;
 use beichen_player::conn::ConnExt;
 use beichen_state::hooks::HostOps;
@@ -201,10 +201,12 @@ impl Api<'_> {
         for s in p.inventory.slots.iter_mut() {
             if let Some(st) = &s.0 {
                 let n = st.item.name();
-                if names
-                    .iter()
-                    .any(|w| n == *w || n.ends_with(&format!(":{w}")))
-                {
+                if names.iter().any(|w| {
+                    n == *w
+                        || (n.len() > w.len()
+                            && n.as_bytes()[n.len() - w.len() - 1] == b':'
+                            && n.ends_with(*w))
+                }) {
                     removed += 1;
                     *s = Slot(None);
                 }
@@ -321,6 +323,29 @@ fn empty_stack() -> ItemStack {
     }
 }
 
+/// Fast-path header peek for wire-encoded `ItemStack` bytes: reads `VarInt(count)` and
+/// `VarInt(item_id)` without decoding full `DataComponentPatch` / NBT payloads.
+#[inline]
+fn peek_stack_header(bytes: &[u8]) -> Option<(i32, mc_data::item::Item)> {
+    use mc_protocol::{Decode, VarInt};
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut r = bytes;
+    let count = VarInt::decode(&mut r).ok()?.0;
+    if count <= 0 {
+        return None;
+    }
+    let id = VarInt::decode(&mut r).ok()?.0;
+    if id < 0 || (id as usize) >= mc_data::item::Item::count() {
+        return None;
+    }
+    if r.len() < 2 {
+        return None;
+    }
+    Some((count, mc_data::item::Item(id as u16)))
+}
+
 impl wit::inventory::Host for ServerCtx {
     fn add_item(&mut self, player: wt::PlayerId, stack: wt::ItemStack) -> R<()> {
         let mut api = self.api()?;
@@ -347,9 +372,16 @@ impl wit::inventory::Host for ServerCtx {
     fn get_contents(&mut self, player: wt::PlayerId) -> R<Vec<wt::ItemStack>> {
         let started = beichen_plugin_host::stats::clock();
         let out = {
-            let mut api = self.api()?;
-            uuid_by_any(api.server, &player)
-                .map(|uuid| api.inventory_snapshot(uuid).iter().map(stack_to_bytes).collect())
+            let api = self.api()?;
+            eid_by_any(api.server, &player)
+                .and_then(|(eid, _)| api.server.players().players.get(&eid))
+                .map(|p| {
+                    p.inventory
+                        .slots
+                        .iter()
+                        .map(|s| s.0.as_ref().map_or_else(Vec::new, stack_to_bytes))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         beichen_plugin_host::stats::import(&self.plugin, "inventory.get_contents", started);
@@ -372,10 +404,11 @@ impl wit::inventory::Host for ServerCtx {
     fn get_item(&mut self, player: wt::PlayerId, slot: u32) -> R<Option<wt::ItemStack>> {
         let started = beichen_plugin_host::stats::clock();
         let out = {
-            let mut api = self.api()?;
-            uuid_by_any(api.server, &player)
-                .and_then(|uuid| api.inventory_slot(uuid, slot as usize))
-                .as_ref()
+            let api = self.api()?;
+            eid_by_any(api.server, &player)
+                .and_then(|(eid, _)| api.server.players().players.get(&eid))
+                .and_then(|p| p.inventory.slots.get(slot as usize))
+                .and_then(|s| s.0.as_ref())
                 .map(stack_to_bytes)
         };
         beichen_plugin_host::stats::import(&self.plugin, "inventory.get_item", started);
@@ -444,18 +477,22 @@ impl wit::inventory::Host for ServerCtx {
     }
 
     fn item_name(&mut self, stack: wt::ItemStack) -> R<Option<String>> {
-        Ok(stack_from_bytes(&stack).map(|s| s.item.name().to_string()))
+        Ok(peek_stack_header(&stack).map(|(_, item)| item.name().to_string()))
     }
 
     fn set_item_name(&mut self, stack: wt::ItemStack, name: wt::Text) -> R<wt::ItemStack> {
         let mut stack = stack_from_bytes(&stack).unwrap_or_else(empty_stack);
-        stack.patch.custom_name(json_text(&name));
+        let parsed = self.json_text_memo(&name);
+        stack.patch.custom_name(parsed);
         Ok(stack_to_bytes(&stack))
     }
 
     fn set_item_lore(&mut self, stack: wt::ItemStack, lines: Vec<wt::Text>) -> R<wt::ItemStack> {
         let mut stack = stack_from_bytes(&stack).unwrap_or_else(empty_stack);
-        let lore: Vec<mc_protocol::Text> = lines.iter().map(|l| json_text(l)).collect();
+        let lore: Vec<mc_protocol::Text> = lines
+            .iter()
+            .map(|l| self.json_text_memo(l))
+            .collect();
         stack
             .patch
             .set(mc_data::components::LORE, mc_protocol::item::DataComponent::Lore(lore));
@@ -560,9 +597,15 @@ impl wit::inventory::Host for ServerCtx {
     }
 
     fn ender_chest(&mut self, player: wt::PlayerId) -> R<Vec<wt::ItemStack>> {
-        let mut api = self.api()?;
-        Ok(uuid_by_any(api.server, &player)
-            .map(|uuid| api.ender_chest_snapshot(uuid).iter().map(stack_to_bytes).collect())
+        let api = self.api()?;
+        Ok(eid_by_any(api.server, &player)
+            .and_then(|(eid, _)| api.server.players().players.get(&eid))
+            .map(|p| {
+                p.ender_items
+                    .iter()
+                    .map(|s| s.0.as_ref().map_or_else(Vec::new, stack_to_bytes))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -634,24 +677,24 @@ impl wit::inventory::Host for ServerCtx {
     }
 
     fn item_id(&mut self, stack: wt::ItemStack) -> R<String> {
-        Ok(stack_from_bytes(&stack)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.item.name().to_string())
+        Ok(peek_stack_header(&stack)
+            .map(|(_, item)| item.name().to_string())
             .unwrap_or_default())
     }
 
     fn item_count(&mut self, stack: wt::ItemStack) -> R<i32> {
-        Ok(stack_from_bytes(&stack).filter(|s| !s.is_empty()).map_or(0, |s| s.count))
+        Ok(peek_stack_header(&stack).map_or(0, |(count, _)| count))
     }
 
     /// `Player.getInventory().getItemInMainHand()` (R77) — the selected hotbar slot
     /// (`LivingEntity`, `Inventory`).
     fn held_item(&mut self, player: wt::PlayerId) -> R<Option<wt::ItemStack>> {
-        let mut api = self.api()?;
-        let Some(uuid) = uuid_by_any(api.server, &player) else {
-            return Ok(None);
-        };
-        Ok(api.held_item(uuid).as_ref().map(stack_to_bytes))
+        let api = self.api()?;
+        Ok(eid_by_any(api.server, &player)
+            .and_then(|(eid, _)| api.server.players().players.get(&eid))
+            .and_then(|p| p.inventory.slots.get(36 + p.inventory.selected.max(0) as usize))
+            .and_then(|s| s.0.as_ref())
+            .map(stack_to_bytes))
     }
 }
 

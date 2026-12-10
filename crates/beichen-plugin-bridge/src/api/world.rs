@@ -52,16 +52,16 @@ impl ApiR<'_> {
         let Some(level) = level_id_for(self.server, world) else {
             return String::new();
         };
-        if !self
-            .server
-            .level(level)
-            .world
-            .chunks
-            .contains_key(&ChunkPos::new(pos.x >> 4, pos.z >> 4))
-        {
+        let w = &self.server.level(level).world;
+        let Some(lc) = w.chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else {
             return String::new();
-        }
-        block_state_string(self.server.level(level).world.block_state(pos))
+        };
+        let state = if w.range.contains_y(pos.y) {
+            lc.chunk.get_block(pos)
+        } else {
+            BlockState::AIR
+        };
+        block_state_string(state)
     }
 
     /// `world.getWorldBorder().getSize()`.
@@ -405,8 +405,13 @@ impl Api<'_> {
         let Some(level) = level_id_for(self.server, world) else {
             return false;
         };
+        self.set_block_in(level, pos, state)
+    }
+
+    #[inline]
+    fn set_block_in(&mut self, level: LevelId, pos: BlockPos, state: BlockState) -> bool {
         if self.server.level_mut(level).world.set_block(pos, state) {
-            self.server.forget_replaced_container_counters( level);
+            self.server.forget_replaced_container_counters(level);
             self.server.queue_block_update(level, pos);
             return true;
         }
@@ -454,24 +459,69 @@ impl Api<'_> {
             );
             return 0;
         }
-        // The scan reads states, not strings: the `block_state_string` match
-        // is memoized per distinct state id, so a million-cell scan builds at
-        // most one string per distinct state in the box instead of one per cell.
-        let mut memo: rustc_hash::FxHashMap<u16, bool> = rustc_hash::FxHashMap::default();
+        // Pre-parse `from` once into a set of raw `BlockState.0` u16 IDs — eliminates all
+        // `block_state_string` formatting inside the up-to-1M-cell scan — and walk chunk-by-chunk
+        // so each resident chunk is looked up once instead of per block.
+        let mut from_ids: rustc_hash::FxHashSet<u16> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(from.len(), Default::default());
+        for f in from {
+            if let Some(st) = parse_block_state_str(f)
+                && block_state_string(st) == *f
+            {
+                from_ids.insert(st.0);
+            }
+        }
+        if from_ids.is_empty() {
+            return 0;
+        }
         let mut changes: Vec<(BlockPos, BlockState)> = Vec::new();
-        for x in min.x..=max.x {
-            for z in min.z..=max.z {
-                for y in min.y..=max.y {
-                    let pos = BlockPos::new(x, y, z);
-                    let here = self.server.level(level).world.block_state(pos);
-                    let matches = *memo
-                        .entry(here.0)
-                        .or_insert_with(|| from.iter().any(|f| f == &block_state_string(here)));
-                    if matches {
-                        changes.push((pos, to));
+        {
+            let w = &self.server.level(level).world;
+            let y0 = min.y.max(w.range.min_y);
+            let y1 = max.y.min(w.range.min_y + w.range.height as i32 - 1);
+            if y0 <= y1 {
+                let cx0 = min.x >> 4;
+                let cx1 = max.x >> 4;
+                let cz0 = min.z >> 4;
+                let cz1 = max.z >> 4;
+                for cx in cx0..=cx1 {
+                    let x0 = min.x.max(cx << 4);
+                    let x1 = max.x.min((cx << 4) + 15);
+                    for cz in cz0..=cz1 {
+                        let cp = ChunkPos::new(cx, cz);
+                        let z0 = min.z.max(cz << 4);
+                        let z1 = max.z.min((cz << 4) + 15);
+                        if let Some(lc) = w.chunks.get(&cp) {
+                            for x in x0..=x1 {
+                                for z in z0..=z1 {
+                                    for y in y0..=y1 {
+                                        let pos = BlockPos::new(x, y, z);
+                                        if from_ids.contains(&lc.chunk.get_block(pos).0) {
+                                            changes.push((pos, to));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !w.cold_chunks.is_empty()
+                            && let Some(cold) = w.cold_chunks.get(cp)
+                        {
+                            for x in x0..=x1 {
+                                for z in z0..=z1 {
+                                    for y in y0..=y1 {
+                                        let pos = BlockPos::new(x, y, z);
+                                        if from_ids.contains(&cold.read_block(pos).0) {
+                                            changes.push((pos, to));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+        if changes.is_empty() {
+            return 0;
         }
         let written = changes.len() as u32;
         let changed = self
@@ -479,7 +529,7 @@ impl Api<'_> {
             .level_mut(level)
             .world
             .set_blocks_unjournaled(changes.into_iter());
-        self.server.forget_replaced_container_counters( level);
+        self.server.forget_replaced_container_counters(level);
         for pos in changed {
             self.server.queue_block_update(level, pos);
         }
@@ -1174,7 +1224,7 @@ impl wit::world::Host for ServerCtx {
         {
             return Ok(false);
         }
-        Ok(api.set_block(&world, pos, parsed))
+        Ok(api.set_block_in(level, pos, parsed))
     }
 
     fn fill(&mut self, world: wt::WorldId, ops: Vec<wt::FillOp>) -> R<()> {
@@ -1190,10 +1240,36 @@ impl wit::world::Host for ServerCtx {
         positions: Vec<wt::BlockPos>,
     ) -> R<Vec<wt::BlockState>> {
         let api = self.api()?;
-        Ok(positions
-            .iter()
-            .map(|p| api.r().block_at(&world, wit_pos(*p)))
-            .collect())
+        let Some(level) = level_id_for(api.server, &world) else {
+            return Ok(vec![String::new(); positions.len()]);
+        };
+        let w = &api.server.level(level).world;
+        let mut out = Vec::with_capacity(positions.len());
+        let mut cached_cp: Option<(ChunkPos, Option<&beichen_world::state::LoadedChunk>)> = None;
+        for p in &positions {
+            let pos = wit_pos(*p);
+            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+            let lc = match cached_cp {
+                Some((prev_cp, prev_lc)) if prev_cp == cp => prev_lc,
+                _ => {
+                    let fetched = w.chunks.get(&cp);
+                    cached_cp = Some((cp, fetched));
+                    fetched
+                }
+            };
+            match lc {
+                Some(lc) => {
+                    let state = if w.range.contains_y(pos.y) {
+                        lc.chunk.get_block(pos)
+                    } else {
+                        BlockState::AIR
+                    };
+                    out.push(block_state_string(state));
+                }
+                None => out.push(String::new()),
+            }
+        }
+        Ok(out)
     }
 
     fn set_blocks(
@@ -1201,25 +1277,31 @@ impl wit::world::Host for ServerCtx {
         world: wt::WorldId,
         changes: Vec<(wt::BlockPos, wt::BlockState)>,
     ) -> R<u32> {
+        let api = self.api()?;
+        let Some(level) = level_id_for(api.server, &world) else {
+            return Ok(0);
+        };
         let mut written = 0u32;
         for (pos, state) in changes {
-            if !self.state.take_block_budget() {
+            if !api.shared.take_block_budget() {
                 break;
             }
             let Some(parsed) = parse_block_state_str(&state) else {
                 continue;
             };
-            let mut api = self.api()?;
-            let Some(level) = level_id_for(api.server, &world) else {
-                continue;
-            };
             let pos = wit_pos(pos);
-            if !api.server.level(level).world.chunks.contains_key(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
+            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+            let lvl = api.server.level_mut(level);
+            if !lvl.world.chunks.contains_key(&cp) {
                 continue;
             }
-            if api.set_block(&world, pos, parsed) {
+            if lvl.world.set_block(pos, parsed) {
+                api.server.queue_block_update(level, pos);
                 written += 1;
             }
+        }
+        if written > 0 {
+            api.server.forget_replaced_container_counters(level);
         }
         Ok(written)
     }

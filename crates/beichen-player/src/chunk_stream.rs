@@ -152,6 +152,121 @@ impl TrackingView {
     }
 }
 
+/// Compact seen-chunk set (`DM5b`): a 32×32 inline bitset (128 B, zero heap
+/// alloc for view distances ≤ 14) with automatic re-centering and a cold
+/// `FxHashSet` overflow for very large view distances (>14).
+#[derive(Clone, Debug)]
+pub struct ChunkSeenSet {
+    origin: ChunkPos,
+    bits: [u64; 16],
+    bit_count: usize,
+    overflow: FxHashSet<ChunkPos>,
+}
+
+impl Default for ChunkSeenSet {
+    fn default() -> Self {
+        Self {
+            origin: ChunkPos::new(i32::MIN / 2, i32::MIN / 2),
+            bits: [0u64; 16],
+            bit_count: 0,
+            overflow: FxHashSet::default(),
+        }
+    }
+}
+
+impl ChunkSeenSet {
+    #[inline]
+    fn bit_index(&self, pos: ChunkPos) -> Option<usize> {
+        let dx = pos.x.wrapping_sub(self.origin.x);
+        let dz = pos.z.wrapping_sub(self.origin.z);
+        if (0..32).contains(&dx) && (0..32).contains(&dz) {
+            Some(((dz as usize) << 5) | (dx as usize))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, pos: &ChunkPos) -> bool {
+        if let Some(idx) = self.bit_index(*pos) {
+            (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        } else {
+            !self.overflow.is_empty() && self.overflow.contains(pos)
+        }
+    }
+
+    pub fn insert(&mut self, pos: ChunkPos) -> bool {
+        if self.bit_count == 0 && self.overflow.is_empty() {
+            self.origin = ChunkPos::new(pos.x - 16, pos.z - 16);
+        }
+        if let Some(idx) = self.bit_index(pos) {
+            let word = &mut self.bits[idx >> 6];
+            let mask = 1u64 << (idx & 63);
+            if (*word & mask) != 0 {
+                return false;
+            }
+            *word |= mask;
+            self.bit_count += 1;
+            true
+        } else {
+            self.overflow.insert(pos)
+        }
+    }
+
+    pub fn remove(&mut self, pos: &ChunkPos) -> bool {
+        if let Some(idx) = self.bit_index(*pos) {
+            let word = &mut self.bits[idx >> 6];
+            let mask = 1u64 << (idx & 63);
+            if (*word & mask) == 0 {
+                return false;
+            }
+            *word &= !mask;
+            self.bit_count -= 1;
+            true
+        } else {
+            self.overflow.remove(pos)
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bits = [0u64; 16];
+        self.bit_count = 0;
+        self.overflow.clear();
+        if self.overflow.capacity() > 64 {
+            self.overflow.shrink_to_fit();
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bit_count + self.overflow.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bit_count == 0 && self.overflow.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        let origin = self.origin;
+        let bit_iter = self.bits.iter().enumerate().flat_map(move |(wi, &word)| {
+            let mut w = word;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let idx = (wi << 6) | tz;
+                let dx = (idx & 31) as i32;
+                let dz = (idx >> 5) as i32;
+                Some(ChunkPos::new(origin.x + dx, origin.z + dz))
+            })
+        });
+        bit_iter.chain(self.overflow.iter().copied())
+    }
+}
+
 /// Port of `PlayerChunkSender` — batch pacing for `level_chunk_with_light`.
 pub struct ChunkSender {
     /// `pendingChunks` — chunks queued for send (packed pos set).
@@ -174,9 +289,8 @@ pub struct ChunkSender {
     pub pending_loads: std::collections::VecDeque<ChunkPos>,
     /// Current tracking view.
     pub view: Option<TrackingView>,
-    /// Chunks the player currently sees (post-diff); used for the world
-    /// unload bookkeeping.
-    pub seen: FxHashSet<ChunkPos>,
+    /// Chunks the player currently sees (post-diff); compact 32×32 inline bitset.
+    pub seen: ChunkSeenSet,
     /// Level id this sender's queued chunks belong to (`LevelId.0`).
     /// Checked on every chunk batch send so a stale cross-dimension chunk
     /// can never be transmitted after a level switch.
@@ -202,7 +316,7 @@ impl Default for ChunkSender {
             load_quota: 0.0,
             pending_loads: std::collections::VecDeque::new(),
             view: None,
-            seen: FxHashSet::default(),
+            seen: ChunkSeenSet::default(),
             level: 0,
             dimension_gen: 0,
             candidates: Vec::new(),
@@ -544,6 +658,13 @@ impl ChunkSender {
         }
         sent.clear();
         self.sent = sent;
+        // Reclaim join-storm scratch capacity once the pending queue drains.
+        if self.pending.is_empty() && self.pending.capacity() > 64 {
+            self.pending.shrink_to(32);
+        }
+        if self.candidates.capacity() > 128 && self.pending.len() <= 32 {
+            self.candidates.shrink_to(32);
+        }
         written
     }
 }

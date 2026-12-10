@@ -33,6 +33,10 @@ pub enum LightData {
     /// Layer exists, `data == null && defaultValue != 0` — homogeneous
     /// nonzero (in practice 15 from `new DataLayer(15)`/`fill(15)`).
     Filled(u8),
+    /// Materialized all-zero layer (`data != null` with every nibble 0):
+    /// occupies zero heap bytes while preserving vanilla's `DataLayer::isEmpty() == false`
+    /// and `isDefinitelyHomogenous() == false` semantics (rides the wire data mask).
+    DataZero,
     /// Materialized nibble array (`data != null`): `data[i]` holds light of
     /// index `2i` (low nibble) and `2i+1` (high nibble). Per vanilla
     /// `isEmpty()` an all-zero `Data` is NOT empty — it rides the data mask.
@@ -40,15 +44,44 @@ pub enum LightData {
 }
 
 impl LightData {
-    /// Collapse a materialized `Data` layer whose nibbles are all identical and
-    /// non-zero (e.g. full sky light `0xFF`) into `Filled(v)`, freeing its
-    /// 2 KiB heap buffer while keeping wire and Anvil encoding bit-identical.
-    /// All-zero `Data` is preserved intact so vanilla's `DataLayer::isEmpty`
-    /// semantics (`data != null => not empty`) remain unchanged.
+    /// Construct from a raw 2048-byte NBT slice without allocating a 2 KiB buffer
+    /// when all nibbles are uniform `0x00` (`DataZero`) or uniform non-zero (`Filled`).
+    pub fn from_nibble_slice(bytes: &[u8]) -> Self {
+        debug_assert_eq!(bytes.len(), LAYER_BYTES);
+        let first = bytes[0];
+        if first == 0 && bytes.iter().all(|&b| b == 0) {
+            return LightData::DataZero;
+        }
+        if first != 0 && (first & 0xF) == (first >> 4) && bytes.iter().all(|&b| b == first) {
+            return LightData::Filled(first & 0xF);
+        }
+        let mut arr = Box::new([0u8; LAYER_BYTES]);
+        arr.copy_from_slice(bytes);
+        LightData::Data(Arc::from(arr))
+    }
+
+    /// Shared read-only 2 KiB `[0xFF; LAYER_BYTES]` backing buffer for full-sky
+    /// materialized `LightData::Data` sections (zero heap allocation per section).
+    #[inline]
+    pub fn full_15_arc() -> &'static Arc<[u8; LAYER_BYTES]> {
+        static FULL_15: std::sync::OnceLock<Arc<[u8; LAYER_BYTES]>> = std::sync::OnceLock::new();
+        FULL_15.get_or_init(|| Arc::from(Box::new([0xFFu8; LAYER_BYTES])))
+    }
+
+    /// Collapse a materialized `Data` layer whose nibbles are all identical into
+    /// `DataZero` (for all-zero) or `Filled(v)` (for uniform non-zero, e.g. `0xFF`),
+    /// freeing its 2 KiB heap buffer while keeping wire, Anvil, and vanilla
+    /// `DataLayer::isEmpty` (`data != null => not empty`) semantics bit-identical.
     pub fn compact_uniform(&mut self) {
         if let LightData::Data(d) = self {
+            if Arc::ptr_eq(d, Self::full_15_arc()) {
+                *self = LightData::Filled(15);
+                return;
+            }
             let first = d[0];
-            if first != 0 && (first & 0xF) == (first >> 4) && d.iter().all(|&b| b == first) {
+            if first == 0 && d.iter().all(|&b| b == 0) {
+                *self = LightData::DataZero;
+            } else if first != 0 && (first & 0xF) == (first >> 4) && d.iter().all(|&b| b == first) {
                 *self = LightData::Filled(first & 0xF);
             }
         }
@@ -65,7 +98,7 @@ impl LightData {
     #[inline(always)]
     pub fn get_index(&self, index: usize) -> u8 {
         match self {
-            LightData::Absent | LightData::Empty => 0,
+            LightData::Absent | LightData::Empty | LightData::DataZero => 0,
             LightData::Filled(v) => *v,
             LightData::Data(d) => (d[index >> 1] >> ((index & 1) * 4)) & 0xF,
         }
@@ -80,10 +113,15 @@ impl LightData {
 
     /// `DataLayer.set(index, val)`.
     pub fn set_index(&mut self, index: usize, val: u8) {
+        let v = val & 0xF;
+        if v == 0 && matches!(self, LightData::Empty | LightData::DataZero) {
+            *self = LightData::DataZero;
+            return;
+        }
         let data = self.materialize();
         let pos = index >> 1;
         let shift = (index & 1) * 4;
-        data[pos] = (data[pos] & !(0xF << shift)) | ((val & 0xF) << shift);
+        data[pos] = (data[pos] & !(0xF << shift)) | (v << shift);
     }
 
     /// `getData()` — materialize the backing array (DataLayer).
@@ -110,17 +148,17 @@ impl LightData {
     }
 
     /// `DataLayer.isEmpty()` — `data == null && defaultValue == 0`
-    /// (DataLayer). Materialized all-zero arrays return false.
+    /// (DataLayer). Materialized all-zero arrays (`DataZero` / all-zero `Data`) return false.
     #[inline]
     pub fn is_empty(&self) -> bool {
         matches!(self, LightData::Empty)
     }
 
     /// `DataLayer.isDefinitelyHomogenous()` — `data == null`
-    /// (DataLayer); `Absent` counts (it has no data).
+    /// (DataLayer); `Absent` counts (it has no data), `DataZero` is materialized.
     #[inline]
     pub fn is_homogeneous(&self) -> bool {
-        !matches!(self, LightData::Data(_))
+        !matches!(self, LightData::Data(_) | LightData::DataZero)
     }
 
     /// `fill(value)` (DataLayer): reset to a homogeneous layer.

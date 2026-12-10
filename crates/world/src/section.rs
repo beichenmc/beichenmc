@@ -6,7 +6,10 @@
 //! container. The fluid count is new relative to pre-26 clients; both shorts
 //! are tracked as proper counters on `set_block`.
 
+use std::sync::{Arc, OnceLock, RwLock};
+
 use mc_data::block::BlockState;
+use rustc_hash::FxHashMap;
 
 use crate::container::{ContainerKind, PalettedContainer};
 
@@ -53,6 +56,116 @@ impl Section {
         };
         s.recalc_counts();
         s
+    }
+
+    /// Build a section directly from a flat `((y << 4) | z) << 4 | x` slice of
+    /// 4,096 block states and an already-constructed biome container in a single
+    /// pass: palette dedup + per-palette frequency histogram + SIMD bit-packing
+    /// + `O(palette_len)` block/fluid/tick counts & `tickable_palette_mask`.
+    pub fn from_yzx_slice_fused(states: &[u16; SECTION_SIZE], biomes: PalettedContainer) -> Self {
+        let first = states[0];
+        if states.iter().all(|&v| v == first) {
+            let st = BlockState(first);
+            let (non_empty, fluid, ticking, ticking_fluid) = if st.is_air() {
+                (0, 0, 0, 0)
+            } else {
+                let p = st.physics();
+                (
+                    SECTION_SIZE as u16,
+                    if p.has_fluid { SECTION_SIZE as u16 } else { 0 },
+                    if p.randomly_ticking { SECTION_SIZE as u16 } else { 0 },
+                    if p.has_fluid && p.fluid_randomly_ticking { SECTION_SIZE as u16 } else { 0 },
+                )
+            };
+            let blocks = PalettedContainer::new(ContainerKind::Blocks, first);
+            let tickable_palette_mask = Self::compute_tickable_palette_mask(&blocks);
+            return Self {
+                non_empty_block_count: non_empty,
+                fluid_count: fluid,
+                ticking_block_count: ticking,
+                ticking_fluid_count: ticking_fluid,
+                tickable_palette_mask,
+                states: blocks,
+                biomes,
+            };
+        }
+        let (blocks, counts_opt) =
+            PalettedContainer::from_yzx_slice_with_counts(ContainerKind::Blocks, 0, states);
+        if let Some(counts) = counts_opt {
+            let entries = blocks.indirect_palette_entries();
+            let mut non_empty = 0u16;
+            let mut fluid = 0u16;
+            let mut ticking = 0u16;
+            let mut ticking_fluid = 0u16;
+            let mut mask = if entries.len() <= 64 { 0u64 } else { u64::MAX };
+            for (pid, &v) in entries.iter().enumerate() {
+                let c = counts[pid];
+                if c == 0 {
+                    continue;
+                }
+                let st = BlockState(v);
+                if st.is_air() {
+                    continue;
+                }
+                non_empty += c;
+                let p = st.physics();
+                if p.has_fluid {
+                    fluid += c;
+                    if p.fluid_randomly_ticking {
+                        ticking_fluid += c;
+                        if mask != u64::MAX {
+                            mask |= 1u64 << pid;
+                        }
+                    }
+                }
+                if p.randomly_ticking {
+                    ticking += c;
+                    if mask != u64::MAX {
+                        mask |= 1u64 << pid;
+                    }
+                }
+            }
+            return Self {
+                non_empty_block_count: non_empty,
+                fluid_count: fluid,
+                ticking_block_count: ticking,
+                ticking_fluid_count: ticking_fluid,
+                tickable_palette_mask: mask,
+                states: blocks,
+                biomes,
+            };
+        }
+        // Rare global-palette fallback (> 256 distinct block states in one section).
+        let mut non_empty = 0u16;
+        let mut fluid = 0u16;
+        let mut ticking = 0u16;
+        let mut ticking_fluid = 0u16;
+        for &v in states {
+            let st = BlockState(v);
+            if st.is_air() {
+                continue;
+            }
+            non_empty += 1;
+            let p = st.physics();
+            if p.has_fluid {
+                fluid += 1;
+                if p.fluid_randomly_ticking {
+                    ticking_fluid += 1;
+                }
+            }
+            if p.randomly_ticking {
+                ticking += 1;
+            }
+        }
+        Self {
+            non_empty_block_count: non_empty,
+            fluid_count: fluid,
+            ticking_block_count: ticking,
+            ticking_fluid_count: ticking_fluid,
+            tickable_palette_mask: u64::MAX,
+            states: blocks,
+            biomes,
+        }
     }
 
     /// All-air, all-plains section.
@@ -102,6 +215,55 @@ impl Section {
     #[inline]
     pub fn single_uniform(&self) -> Option<(u16, u16)> {
         Some((self.states.single_value()?, self.biomes.single_value()?))
+    }
+
+    /// Return a canonical shared `Arc<Section>` for a uniform `(block_state, biome_id)` section.
+    /// Shared across all chunks via copy-on-write (`Arc::make_mut` on mutation).
+    /// Fronted by a small bounded thread-local cache so chunkgen workers avoid
+    /// hitting the global `RwLock` cacheline on repeated `(AIR, biome)` / `(STONE, biome)` hits.
+    pub fn intern_uniform(block_state: u16, biome_id: u16) -> Arc<Section> {
+        thread_local! {
+            static TLS_UNIFORM: std::cell::RefCell<FxHashMap<(u16, u16), Arc<Section>>> =
+                std::cell::RefCell::new(FxHashMap::default());
+        }
+        let key = (block_state, biome_id);
+        if let Some(hit) = TLS_UNIFORM.with(|cell| cell.borrow().get(&key).cloned()) {
+            return hit;
+        }
+        static INTERNER: OnceLock<RwLock<FxHashMap<(u16, u16), Arc<Section>>>> = OnceLock::new();
+        let map = INTERNER.get_or_init(|| RwLock::new(FxHashMap::default()));
+        let resolved = if let Ok(guard) = map.read()
+            && let Some(existing) = guard.get(&key)
+        {
+            Arc::clone(existing)
+        } else {
+            let sec = Arc::new(Section::new(
+                PalettedContainer::new(ContainerKind::Blocks, block_state),
+                PalettedContainer::new(ContainerKind::Biomes, biome_id),
+            ));
+            if let Ok(mut guard) = map.write() {
+                Arc::clone(guard.entry(key).or_insert(sec))
+            } else {
+                sec
+            }
+        };
+        TLS_UNIFORM.with(|cell| {
+            let mut local = cell.borrow_mut();
+            if local.len() < 256 {
+                local.insert(key, Arc::clone(&resolved));
+            }
+        });
+        resolved
+    }
+
+    /// Wrap `self` in an `Arc`, interning it globally when both block states and biomes are
+    /// single-valued (eliminating duplicate 192 B `Arc<Section>` allocations on ~50% of sections).
+    #[inline]
+    pub fn into_shared_arc(self) -> Arc<Section> {
+        if let Some((block_state, biome_id)) = self.single_uniform() {
+            return Self::intern_uniform(block_state, biome_id);
+        }
+        Arc::new(self)
     }
 
     /// Drop transient write-side palette reverse maps and excess capacity.
@@ -266,6 +428,42 @@ impl Section {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mc_data::block::Block;
+
+    #[test]
+    fn from_yzx_slice_fused_matches_recalc_counts_and_tickable_mask() {
+        let stone = Block::from_name("minecraft:stone").unwrap().default_state().0;
+        let grass = Block::from_name("minecraft:grass_block").unwrap().default_state().0;
+        let water = Block::from_name("minecraft:water").unwrap().default_state().0;
+        let lava = Block::from_name("minecraft:lava").unwrap().default_state().0;
+        let air = BlockState::AIR.0;
+
+        let mut states = [air; 4096];
+        for i in 0..4096 {
+            states[i] = match i % 5 {
+                0 => air,
+                1 => stone,
+                2 => grass,
+                3 => water,
+                _ => lava,
+            };
+        }
+        let biomes = PalettedContainer::new(ContainerKind::Biomes, 0);
+        let fused = Section::from_yzx_slice_fused(&states, biomes.clone());
+        let mut ref_sec = fused.clone();
+        ref_sec.recalc_counts();
+        assert_eq!(fused.non_empty_block_count, ref_sec.non_empty_block_count);
+        assert_eq!(fused.fluid_count, ref_sec.fluid_count);
+        assert_eq!(fused.ticking_block_count, ref_sec.ticking_block_count);
+        assert_eq!(fused.ticking_fluid_count, ref_sec.ticking_fluid_count);
+        assert_eq!(fused.tickable_palette_mask, ref_sec.tickable_palette_mask);
+        for i in 0..4096 {
+            let x = i & 15;
+            let z = (i >> 4) & 15;
+            let y = (i >> 8) & 15;
+            assert_eq!(fused.get_block(x, y, z).0, states[i]);
+        }
+    }
 
     #[test]
     fn section_get_block_matches_states_across_all_coords_and_widths() {

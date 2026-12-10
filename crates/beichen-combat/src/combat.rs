@@ -244,12 +244,41 @@ struct WornPiece {
 /// victim as owner, `ChangeItemDamage`). Mobs' armour has no durability in this port, so it takes no wear.
 fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32, damage: mc_rules::enchant::DamageQuery) {
     use mc_rules::durability::Durability;
+    // Fast skip when the victim wears zero enchanted armor pieces (common case in PvP/PvE):
+    // post-attack victim effects (Thorns, etc.) only come from enchantments on worn armor.
+    if let Some(p) = server.players().players.get(&victim) {
+        let any_enchanted = [8usize, 7, 6, 5].into_iter().any(|flat| {
+            p.inventory.slots[flat]
+                .0
+                .as_ref()
+                .is_some_and(health::stack_has_enchantments)
+        });
+        if !any_enchanted {
+            return;
+        }
+    } else if let Some(e) = server.entity_of(victim) {
+        if let EntData::Mob(m) = &e.data {
+            if m.living.equipment.is_unallocated()
+                || ![
+                    beichen_player::entity::living::SLOT_FEET,
+                    beichen_player::entity::living::SLOT_LEGS,
+                    beichen_player::entity::living::SLOT_CHEST,
+                    beichen_player::entity::living::SLOT_HEAD,
+                ]
+                .into_iter()
+                .any(|slot| health::stack_has_enchantments(&m.living.equipment[slot]))
+            {
+                return;
+            }
+        }
+    }
     let victim_query = server.entity_query(victim).unwrap_or(EntityQuery {
         is_player: server.players().players.contains_key(&victim),
         ..Default::default()
     });
     let creative = server.players().players.get(&victim).is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
-    let mut worn: Vec<WornPiece> = Vec::new();
+    let mut worn: [Option<WornPiece>; 4] = [None, None, None, None];
+    let mut worn_len = 0usize;
     if let Some(p) = server.players().players.get(&victim) {
         for (slot, flat) in [
             (EquipmentSlot::Feet, 8usize),
@@ -258,8 +287,11 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
             (EquipmentSlot::Head, 5),
         ] {
             let Some(s) = p.inventory.slots[flat].0.as_ref() else { continue };
+            if !health::stack_has_enchantments(s) {
+                continue;
+            }
             let max_damage = beichen_menu::max_damage(s);
-            worn.push(WornPiece {
+            worn[worn_len] = Some(WornPiece {
                 slot,
                 flat,
                 comps: health::stack_components(&server.core().enchantments, s),
@@ -268,13 +300,17 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
                 stack: Durability { damage: beichen_menu::damage(s), max_damage, count: s.count },
                 damageable: beichen_menu::is_damageable(s),
             });
+            worn_len += 1;
         }
     } else {
         for (slot, comps) in crate::enchant_effects::equipment_components(server, victim) {
             if !matches!(slot, EquipmentSlot::Feet | EquipmentSlot::Legs | EquipmentSlot::Chest | EquipmentSlot::Head) {
                 continue;
             }
-            worn.push(WornPiece {
+            if comps.is_empty() || worn_len >= 4 {
+                continue;
+            }
+            worn[worn_len] = Some(WornPiece {
                 slot,
                 flat: 0,
                 comps,
@@ -283,19 +319,23 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
                 stack: Durability { damage: 0, max_damage: 0, count: 1 },
                 damageable: false,
             });
+            worn_len += 1;
         }
     }
-    let mut pieces: Vec<mc_rules::enchant::VictimPiece<'_>> = worn
-        .iter()
-        .map(|w| mc_rules::enchant::VictimPiece {
+    if worn_len == 0 {
+        return;
+    }
+    let mut pieces: Vec<mc_rules::enchant::VictimPiece<'_>> = Vec::with_capacity(worn_len);
+    for w in worn[..worn_len].iter().flatten() {
+        pieces.push(mc_rules::enchant::VictimPiece {
             slot: w.slot,
             components: &w.comps,
             item_id: w.item_id,
             item_name: &w.item_name,
             damageable: w.damageable,
             stack: w.stack,
-        })
-        .collect();
+        });
+    }
     // Vanilla draws the chance and Unbreaking rolls from the level's RNG and `DamageEntity`'s amount from the
     // damaged entity's own random; the port has no per-entity random, so the amount takes its own draw from the game RNG.
     let mut level_rng = health::McRand(server.game_rng());
@@ -316,7 +356,7 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
                 crate::enchant_effects::hurt_by_enchantment(server, eid, Some(victim), &damage_type, amount);
             }
             mc_rules::enchant::PostAttackStep::Wear { slot, outcome } => {
-                let Some(w) = worn.iter().find(|w| w.slot == slot) else { continue };
+                let Some(w) = worn[..worn_len].iter().flatten().find(|w| w.slot == slot) else { continue };
                 let before = server.players().players.get(&victim).and_then(|p| p.inventory.slots[w.flat].0.clone());
                 if let Some(before) = before {
                     health::write_worn_piece(server, victim, w.flat, slot, &before, &outcome);
@@ -670,6 +710,11 @@ fn sweep_victims_around(
     level: beichen_state::level::LevelId,
 ) -> Vec<i32> {
     let search = target_box.inflated(1.0, 0.25, 1.0);
+    // Spatial broad-phase for non-player entities (preserves exact store iteration order).
+    let nearby_eids = server
+        .level_mut(level)
+        .entities
+        .nearby_entity_eids_in_order(search);
     let server = &*server;
     // `!this.isAlliedTo(nearby)` (`Player`), resolved per candidate (`mobs::ally::sweep_allied`).
     let allied = |eid: i32| server.sweep_allied(attacker, eid);
@@ -677,23 +722,23 @@ fn sweep_victims_around(
         let (dx, dy, dz) = (attacker_feet.x - feet.x, attacker_feet.y - feet.y, attacker_feet.z - feet.z);
         dx * dx + dy * dy + dz * dz < 9.0
     };
-    let ids = server.players().players.keys().copied().chain(server.level(level).entities.iter().map(|e| e.eid));
     let mut out = Vec::new();
-    for eid in ids {
-        if eid == attacker || eid == target {
+    for (&eid, p) in &server.players().players {
+        if eid == attacker
+            || eid == target
+            || p.level != level
+            || p.dead
+            || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
+            || !health::player_hitbox(p.pos).intersects(&search)
+            || !near(p.pos)
+            || allied(eid)
+        {
             continue;
         }
-        if let Some(p) = server.players().players.get(&eid) {
-            if p.level != level
-                || p.dead
-                || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
-                || !health::player_hitbox(p.pos).intersects(&search)
-                || !near(p.pos)
-                || allied(eid)
-            {
-                continue;
-            }
-            out.push(eid);
+        out.push(eid);
+    }
+    for eid in nearby_eids {
+        if eid == attacker || eid == target {
             continue;
         }
         let Some(e) = server.entity_of(eid) else { continue };

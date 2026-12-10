@@ -866,11 +866,23 @@ fn clockwise(dir: Direction) -> Direction {
 
 /// `SnowAndFreezeFeature.place` (`SnowAndFreezeFeature`).
 pub fn place_freeze_top_layer(ctx: &mut FeaturePlaceContext) -> bool {
+    static ICE_STATE: std::sync::LazyLock<BlockState> =
+        std::sync::LazyLock::new(|| block("minecraft:ice"));
+    static SNOW_STATE: std::sync::LazyLock<BlockState> =
+        std::sync::LazyLock::new(|| block("minecraft:snow"));
+
     let origin = ctx.origin;
+    if ctx.level.can_skip_freeze_top_layer(
+        origin,
+        &ctx.worldgen.climates,
+        ctx.worldgen.sea_level,
+    ) {
+        return true;
+    }
+    let ice = *ICE_STATE;
+    let snow = *SNOW_STATE;
     for dx in 0..16 {
-        //
         for dz in 0..16 {
-            //
             let x = origin.x + dx;
             let z = origin.z + dz;
             let y = ctx
@@ -879,24 +891,26 @@ pub fn place_freeze_top_layer(ctx: &mut FeaturePlaceContext) -> bool {
             let top_pos = BlockPos::new(x, y, z);
             let below_pos = top_pos.below(1);
             let biome = ctx.level.get_biome(top_pos);
-            if crate::feature::climate::should_freeze_with(
-                &ctx.worldgen.climates,
-                ctx.level,
-                biome,
-                below_pos,
-                ctx.worldgen.sea_level,
-                false,
-            ) {
-                //
-                ctx.level.set_block(below_pos, block("minecraft:ice"), 2);
+            let (below_temp, top_temp, has_precip) =
+                crate::feature::climate::column_freeze_snow_temps_with(
+                    &ctx.worldgen.climates,
+                    biome,
+                    top_pos,
+                    ctx.worldgen.sea_level,
+                );
+            if crate::feature::climate::should_freeze_at_temp(ctx.level, below_pos, below_temp) {
+                ctx.level.set_block(below_pos, ice, 2);
             }
 
-            if crate::feature::climate::should_snow_with(&ctx.worldgen.climates, ctx.level, biome, top_pos, ctx.worldgen.sea_level) {
-                //
-                ctx.level.set_block(top_pos, block("minecraft:snow"), 2);
+            if crate::feature::climate::should_snow_at_temp(
+                ctx.level,
+                top_pos,
+                top_temp,
+                has_precip,
+            ) {
+                ctx.level.set_block(top_pos, snow, 2);
                 let below_state = ctx.get_block_state(below_pos);
                 if below_state.property("snowy").is_some() {
-                    //  (`SnowyBlock.SNOWY`)
                     ctx.level.set_block(
                         below_pos,
                         blocks::set_prop(below_state, "snowy", "true"),

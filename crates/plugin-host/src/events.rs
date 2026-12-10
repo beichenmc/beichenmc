@@ -26,6 +26,8 @@ pub struct Handler {
     pub ignore_cancelled: bool,
     /// Per-plugin handler id (the `handler` argument of `on-event`).
     pub id: u32,
+    /// Per-handler listening flag (default `true`; toggled via `set_handler_listening`).
+    pub listening: bool,
 }
 
 /// Dispatch order of [`Priority`] — `Lowest` first, `Monitor` last.

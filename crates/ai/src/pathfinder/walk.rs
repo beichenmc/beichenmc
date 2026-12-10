@@ -1,12 +1,12 @@
 //! `WalkNodeEvaluator` — `WalkNodeEvaluator`.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 use mc_data::block::BlockState;
 use mc_data::math::{Aabb, BlockPos};
 use rustc_hash::FxHashMap;
 
-use super::{NodeEvaluator, PathComputationType, PathType, PathfindingContext, Target, is_burning_block};
+use super::{NodeEvaluator, PathComputationType, PathType, PathTypeCache, PathfindingContext, Target, is_burning_block};
 use crate::mth;
 use crate::world::{self, MobWorld, PathMob};
 
@@ -22,6 +22,10 @@ const HORIZONTAL: [(i32, i32, i32, usize); 4] = [
 pub struct WalkNodeEvaluator {
     pub base: NodeEvaluator,
     path_types_by_pos: FxHashMap<i64, PathType>,
+    /// Per-search 4,096-entry direct-mapped `PathTypeCache` (wired into
+    /// `PathfindingContext` so `check_neighbour_blocks` reuses neighbor lookups
+    /// across adjacent A* nodes with O(1) generation-counter reset).
+    state_cache: PathTypeCache,
     pub amphibious: bool,
     /// `FlyNodeEvaluator` mode: `getPathType` is `FlyNodeEvaluator.getPathType` (`fly.rs`), which vanilla's
     /// `getPathTypeOfMob` reaches through the virtual `getPathType` call.
@@ -33,6 +37,7 @@ impl WalkNodeEvaluator {
         Self {
             base: NodeEvaluator::new(),
             path_types_by_pos: FxHashMap::default(),
+            state_cache: PathTypeCache::new(),
             amphibious: false,
             flying: false,
         }
@@ -41,6 +46,7 @@ impl WalkNodeEvaluator {
     pub fn prepare(&mut self, mob: &PathMob) {
         self.base.prepare(mob);
         self.path_types_by_pos.clear();
+        self.state_cache.clear();
     }
 
     pub fn done(&mut self) {
@@ -531,7 +537,7 @@ impl WalkNodeEvaluator {
         y: i32,
         z: i32,
     ) -> PathType {
-        let (mask, first) = self.get_path_type_within_mob_bb(world, mob, x, y, z);
+        let (mask, first, origin_raw) = self.get_path_type_within_mob_bb(world, mob, x, y, z);
         if mask == 0 {
             return PathType::Blocked;
         }
@@ -593,7 +599,7 @@ impl WalkNodeEvaluator {
                 highest = path_type;
             }
         }
-        let current = self.get_path_type(world, x, y, z);
+        let current = origin_raw;
         let is_large = self.base.entity_width > 1;
         if is_large {
             let cheaper = mob.pathfinding_malus(current) < highest_malus;
@@ -617,16 +623,21 @@ impl WalkNodeEvaluator {
         x: i32,
         y: i32,
         z: i32,
-    ) -> (u32, PathType) {
+    ) -> (u32, PathType, PathType) {
         let mut mask = 0u32;
         let mut first = PathType::Blocked;
+        let mut origin_raw = PathType::Blocked;
         let mob_pos = mob.block_position();
         let mut rail_checked = false;
         let mut rail_ok = false;
         for dx in 0..self.base.entity_width {
             for dy in 0..self.base.entity_height {
                 for dz in 0..self.base.entity_depth {
-                    let mut block_type = self.get_path_type(world, dx + x, dy + y, dz + z);
+                    let raw = self.get_path_type(world, dx + x, dy + y, dz + z);
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        origin_raw = raw;
+                    }
+                    let mut block_type = raw;
                     let can_pass = self.base.can_pass_doors;
                     if block_type == PathType::DoorWoodClosed && self.base.can_open_doors && can_pass {
                         block_type = PathType::WalkableDoor;
@@ -652,11 +663,15 @@ impl WalkNodeEvaluator {
                 }
             }
         }
-        (mask, first)
+        (mask, first, origin_raw)
     }
 
     pub fn get_path_type(&mut self, world: &dyn MobWorld, x: i32, y: i32, z: i32) -> PathType {
-        let mut ctx = PathfindingContext::new(world, self.base.mob_position);
+        let mut ctx = PathfindingContext {
+            world,
+            cache: Some(&mut self.state_cache),
+            mob_position: self.base.mob_position,
+        };
         if self.amphibious {
             return Self::amphibious_path_type(&mut ctx, x, y, z);
         }
@@ -763,14 +778,16 @@ pub fn get_path_type_from_state(world: &dyn MobWorld, pos: BlockPos) -> PathType
     path_type_of_state(world.block_state(pos))
 }
 
-/// The result depends on the block state alone (name, tags, properties, physics),
-/// never on the world or position, and the evaluator asks it for every block it
-/// visits: ~8 name compares, 5 tag searches and substring scans each, which was
-/// 20 ms of one mob's `find_path`. One slot per state id, filled on first use.
+/// Precomputed flat `BlockState` -> `PathType` lookup table (~28 KiB, 1 byte/state).
+/// Built once on first use, eliminating per-lookup `OnceLock` acquire loads.
+#[inline]
 fn path_type_of_state(block_state: BlockState) -> PathType {
-    static CACHE: LazyLock<Box<[OnceLock<PathType>]>> =
-        LazyLock::new(|| (0..BlockState::count()).map(|_| OnceLock::new()).collect());
-    *CACHE[block_state.0 as usize].get_or_init(|| compute_path_type_of_state(block_state))
+    static CACHE: LazyLock<Box<[PathType]>> = LazyLock::new(|| {
+        (0..BlockState::count())
+            .map(|id| compute_path_type_of_state(BlockState(id as u16)))
+            .collect()
+    });
+    CACHE[block_state.0 as usize]
 }
 
 fn compute_path_type_of_state(block_state: BlockState) -> PathType {

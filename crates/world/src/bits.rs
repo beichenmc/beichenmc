@@ -95,61 +95,61 @@ impl BitStorage {
             return;
         }
         assert!(bits <= 32, "bit width {bits} out of range");
-        let vpl = 64 / bits as usize;
-        let mask = (u32::MAX >> (32 - bits)) as u64;
-        let len = values.len().div_ceil(vpl);
-        out.reserve(len);
-        let mut i = 0usize;
-        while i + vpl <= values.len() {
-            let mut packed = 0u64;
-            for j in (0..vpl).rev() {
-                packed <<= bits;
-                packed |= (values[i + j] as u64) & mask;
-            }
-            out.push(packed);
-            i += vpl;
+        let len = Self::raw_len(bits, values.len());
+        out.resize(len, 0);
+        pack_u32_into_slice(bits, values, out);
+    }
+
+    /// Pack `u8` values (`bits in 0..=8`) into a reusable `Vec<u64>` buffer (`out` is cleared first).
+    /// Uses specialized const-shift tree packers and AVX2 4-bit packing on x86_64.
+    pub fn pack_u8_into(bits: u8, values: &[u8], out: &mut Vec<u64>) {
+        out.clear();
+        if bits == 0 || values.is_empty() {
+            return;
         }
-        let rem = values.len() - i;
-        if rem > 0 {
-            let mut packed = 0u64;
-            for j in (0..rem).rev() {
-                packed <<= bits;
-                packed |= (values[i + j] as u64) & mask;
-            }
-            out.push(packed);
+        assert!(bits <= 8, "u8 bit width {bits} out of range");
+        let len = Self::raw_len(bits, values.len());
+        out.resize(len, 0);
+        pack_u8_into_slice(bits, values, out);
+    }
+
+    /// Pack `size` raw `u8` values (`bits in 0..=8`) directly into a `BitStorage`.
+    pub fn from_u8_values(bits: u8, values: &[u8]) -> Self {
+        assert!(bits <= 8, "u8 bit width {bits} out of range");
+        let mut s = Self::new(bits, values.len());
+        if bits == 0 || values.is_empty() {
+            return s;
         }
+        pack_u8_into_slice(bits, values, &mut s.data);
+        s
+    }
+
+    /// Remap 4-bit nibbles in `raw` through `lut` (`lut[i] <= 15`) directly into `out`.
+    pub fn remap_4bit_raw_into(raw: &[u64], lut: &[u8; 16], out: &mut Vec<u64>) {
+        out.clear();
+        if raw.is_empty() {
+            return;
+        }
+        out.resize(raw.len(), 0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_avx2_available() {
+                // SAFETY: AVX2 checked above; `raw` and `out` have identical length.
+                unsafe { remap_4bit_raw_avx2(raw, lut, out) };
+                return;
+            }
+        }
+        remap_4bit_raw_scalar(raw, lut, out);
     }
 
     /// Pack `size` raw values (vanilla `SimpleBitStorage(int bits, int size,
     /// int[] values)`): values are packed low-index-first into each long.
     pub fn from_values(bits: u8, values: &[u32]) -> Self {
         let mut s = Self::new(bits, values.len());
-        if bits == 0 {
+        if bits == 0 || values.is_empty() {
             return s;
         }
-        let vpl = s.values_per_long as usize;
-        let mask = s.mask as u64;
-        let mut out = 0usize;
-        let mut i = 0usize;
-        while i + vpl <= values.len() {
-            let mut packed = 0u64;
-            for j in (0..vpl).rev() {
-                packed <<= bits;
-                packed |= (values[i + j] as u64) & mask;
-            }
-            s.data[out] = packed;
-            out += 1;
-            i += vpl;
-        }
-        let rem = values.len() - i;
-        if rem > 0 {
-            let mut packed = 0u64;
-            for j in (0..rem).rev() {
-                packed <<= bits;
-                packed |= (values[i + j] as u64) & mask;
-            }
-            s.data[out] = packed;
-        }
+        pack_u32_into_slice(bits, values, &mut s.data);
         s
     }
 
@@ -331,6 +331,343 @@ fn index_out_of_bounds(index: usize, size: u32) -> ! {
     panic!("bit-storage index {index} out of bounds (size {size})")
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn is_avx2_available() -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+}
+
+#[inline(always)]
+fn pack_u8_4bit_word(v: &[u8]) -> u64 {
+    let b0 = ((v[0] & 0xF) | ((v[1] & 0xF) << 4)) as u64;
+    let b1 = ((v[2] & 0xF) | ((v[3] & 0xF) << 4)) as u64;
+    let b2 = ((v[4] & 0xF) | ((v[5] & 0xF) << 4)) as u64;
+    let b3 = ((v[6] & 0xF) | ((v[7] & 0xF) << 4)) as u64;
+    let b4 = ((v[8] & 0xF) | ((v[9] & 0xF) << 4)) as u64;
+    let b5 = ((v[10] & 0xF) | ((v[11] & 0xF) << 4)) as u64;
+    let b6 = ((v[12] & 0xF) | ((v[13] & 0xF) << 4)) as u64;
+    let b7 = ((v[14] & 0xF) | ((v[15] & 0xF) << 4)) as u64;
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        | ((b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)) << 32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_u8_4bit_avx2(values: &[u8], out: &mut [u64]) {
+    use std::arch::x86_64::*;
+    let mask_lo = _mm256_set1_epi8(0x0F);
+    let mul_nib = _mm256_set1_epi16(0x1001);
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i + 64 <= values.len() {
+        // SAFETY: `i + 64 <= values.len()` and `o + 4 <= out.len()` guaranteed by `raw_len(4, len)`.
+        let v0 = unsafe { _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(values.as_ptr().add(i + 32) as *const __m256i) };
+        let m0 = _mm256_and_si256(v0, mask_lo);
+        let m1 = _mm256_and_si256(v1, mask_lo);
+        let p0 = _mm256_maddubs_epi16(m0, mul_nib);
+        let p1 = _mm256_maddubs_epi16(m1, mul_nib);
+        let packed = _mm256_packus_epi16(p0, p1);
+        let ordered = _mm256_permute4x64_epi64(packed, 0xD8);
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(o) as *mut __m256i, ordered) };
+        i += 64;
+        o += 4;
+    }
+    while i + 16 <= values.len() {
+        out[o] = pack_u8_4bit_word(&values[i..i + 16]);
+        i += 16;
+        o += 1;
+    }
+    if i < values.len() {
+        let mut packed = 0u64;
+        for j in (0..(values.len() - i)).rev() {
+            packed = (packed << 4) | ((values[i + j] & 0xF) as u64);
+        }
+        out[o] = packed;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn remap_4bit_raw_avx2(raw: &[u64], lut: &[u8; 16], out: &mut [u64]) {
+    use std::arch::x86_64::*;
+    let lut128 = unsafe { _mm_loadu_si128(lut.as_ptr() as *const __m128i) };
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_lo = _mm256_set1_epi8(0x0F);
+    let mut i = 0usize;
+    while i + 4 <= raw.len() {
+        let v = unsafe { _mm256_loadu_si256(raw.as_ptr().add(i) as *const __m256i) };
+        let lo = _mm256_and_si256(v, mask_lo);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_lo);
+        let mlo = _mm256_shuffle_epi8(lut256, lo);
+        let mhi = _mm256_shuffle_epi8(lut256, hi);
+        let res = _mm256_or_si256(mlo, _mm256_slli_epi16(mhi, 4));
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, res) };
+        i += 4;
+    }
+    if i < raw.len() {
+        remap_4bit_raw_scalar(&raw[i..], lut, &mut out[i..]);
+    }
+}
+
+fn remap_4bit_raw_scalar(raw: &[u64], lut: &[u8; 16], out: &mut [u64]) {
+    for (&word, dst) in raw.iter().zip(out.iter_mut()) {
+        let mut res = 0u64;
+        for shift in (0..64).step_by(4) {
+            let mapped = lut[((word >> shift) & 0xF) as usize] as u64;
+            res |= mapped << shift;
+        }
+        *dst = res;
+    }
+}
+
+fn pack_u8_into_slice(bits: u8, values: &[u8], out: &mut [u64]) {
+    match bits {
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_avx2_available() {
+                // SAFETY: AVX2 checked above; `out.len() == raw_len(4, values.len())`.
+                unsafe { pack_u8_4bit_avx2(values, out) };
+                return;
+            }
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 16 <= values.len() {
+                out[o] = pack_u8_4bit_word(&values[i..i + 16]);
+                i += 16;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut packed = 0u64;
+                for j in (0..(values.len() - i)).rev() {
+                    packed = (packed << 4) | ((values[i + j] & 0xF) as u64);
+                }
+                out[o] = packed;
+            }
+        }
+        8 => {
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 8 <= values.len() {
+                out[o] = u64::from_le_bytes(values[i..i + 8].try_into().unwrap());
+                i += 8;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut tail = [0u8; 8];
+                tail[..values.len() - i].copy_from_slice(&values[i..]);
+                out[o] = u64::from_le_bytes(tail);
+            }
+        }
+        5 => {
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 12 <= values.len() {
+                let v = &values[i..i + 12];
+                let a = ((v[0] & 0x1F) as u64)
+                    | (((v[1] & 0x1F) as u64) << 5)
+                    | (((v[2] & 0x1F) as u64) << 10)
+                    | (((v[3] & 0x1F) as u64) << 15);
+                let b = ((v[4] & 0x1F) as u64)
+                    | (((v[5] & 0x1F) as u64) << 5)
+                    | (((v[6] & 0x1F) as u64) << 10)
+                    | (((v[7] & 0x1F) as u64) << 15);
+                let c = ((v[8] & 0x1F) as u64)
+                    | (((v[9] & 0x1F) as u64) << 5)
+                    | (((v[10] & 0x1F) as u64) << 10)
+                    | (((v[11] & 0x1F) as u64) << 15);
+                out[o] = a | (b << 20) | (c << 40);
+                i += 12;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut packed = 0u64;
+                for j in (0..(values.len() - i)).rev() {
+                    packed = (packed << 5) | ((values[i + j] & 0x1F) as u64);
+                }
+                out[o] = packed;
+            }
+        }
+        6 => {
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 10 <= values.len() {
+                let v = &values[i..i + 10];
+                let a = ((v[0] & 0x3F) as u64)
+                    | (((v[1] & 0x3F) as u64) << 6)
+                    | (((v[2] & 0x3F) as u64) << 12)
+                    | (((v[3] & 0x3F) as u64) << 18)
+                    | (((v[4] & 0x3F) as u64) << 24);
+                let b = ((v[5] & 0x3F) as u64)
+                    | (((v[6] & 0x3F) as u64) << 6)
+                    | (((v[7] & 0x3F) as u64) << 12)
+                    | (((v[8] & 0x3F) as u64) << 18)
+                    | (((v[9] & 0x3F) as u64) << 24);
+                out[o] = a | (b << 30);
+                i += 10;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut packed = 0u64;
+                for j in (0..(values.len() - i)).rev() {
+                    packed = (packed << 6) | ((values[i + j] & 0x3F) as u64);
+                }
+                out[o] = packed;
+            }
+        }
+        7 => {
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 9 <= values.len() {
+                let v = &values[i..i + 9];
+                let a = ((v[0] & 0x7F) as u64)
+                    | (((v[1] & 0x7F) as u64) << 7)
+                    | (((v[2] & 0x7F) as u64) << 14)
+                    | (((v[3] & 0x7F) as u64) << 21);
+                let b = ((v[4] & 0x7F) as u64)
+                    | (((v[5] & 0x7F) as u64) << 7)
+                    | (((v[6] & 0x7F) as u64) << 14)
+                    | (((v[7] & 0x7F) as u64) << 21)
+                    | (((v[8] & 0x7F) as u64) << 28);
+                out[o] = a | (b << 28);
+                i += 9;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut packed = 0u64;
+                for j in (0..(values.len() - i)).rev() {
+                    packed = (packed << 7) | ((values[i + j] & 0x7F) as u64);
+                }
+                out[o] = packed;
+            }
+        }
+        _ => {
+            let vpl = 64 / bits as usize;
+            let mask = (1u64 << bits) - 1;
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + vpl <= values.len() {
+                let mut packed = 0u64;
+                for j in (0..vpl).rev() {
+                    packed = (packed << bits) | ((values[i + j] as u64) & mask);
+                }
+                out[o] = packed;
+                i += vpl;
+                o += 1;
+            }
+            let rem = values.len() - i;
+            if rem > 0 {
+                let mut packed = 0u64;
+                for j in (0..rem).rev() {
+                    packed = (packed << bits) | ((values[i + j] as u64) & mask);
+                }
+                out[o] = packed;
+            }
+        }
+    }
+}
+
+fn pack_u32_const<const BITS: u8>(values: &[u32], out: &mut [u64]) {
+    let vpl = 64 / BITS as usize;
+    let mask = (u32::MAX >> (32 - BITS)) as u64;
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i + vpl <= values.len() {
+        let mut packed = 0u64;
+        for j in (0..vpl).rev() {
+            packed = (packed << BITS) | ((values[i + j] as u64) & mask);
+        }
+        out[o] = packed;
+        i += vpl;
+        o += 1;
+    }
+    let rem = values.len() - i;
+    if rem > 0 {
+        let mut packed = 0u64;
+        for j in (0..rem).rev() {
+            packed = (packed << BITS) | ((values[i + j] as u64) & mask);
+        }
+        out[o] = packed;
+    }
+}
+
+fn pack_u32_into_slice(bits: u8, values: &[u32], out: &mut [u64]) {
+    match bits {
+        1 => pack_u32_const::<1>(values, out),
+        2 => pack_u32_const::<2>(values, out),
+        3 => pack_u32_const::<3>(values, out),
+        4 => {
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + 16 <= values.len() {
+                let v = &values[i..i + 16];
+                let lo = ((v[0] & 0xF) as u64)
+                    | (((v[1] & 0xF) as u64) << 4)
+                    | (((v[2] & 0xF) as u64) << 8)
+                    | (((v[3] & 0xF) as u64) << 12)
+                    | (((v[4] & 0xF) as u64) << 16)
+                    | (((v[5] & 0xF) as u64) << 20)
+                    | (((v[6] & 0xF) as u64) << 24)
+                    | (((v[7] & 0xF) as u64) << 28);
+                let hi = ((v[8] & 0xF) as u64)
+                    | (((v[9] & 0xF) as u64) << 4)
+                    | (((v[10] & 0xF) as u64) << 8)
+                    | (((v[11] & 0xF) as u64) << 12)
+                    | (((v[12] & 0xF) as u64) << 16)
+                    | (((v[13] & 0xF) as u64) << 20)
+                    | (((v[14] & 0xF) as u64) << 24)
+                    | (((v[15] & 0xF) as u64) << 28);
+                out[o] = lo | (hi << 32);
+                i += 16;
+                o += 1;
+            }
+            if i < values.len() {
+                let mut packed = 0u64;
+                for j in (0..(values.len() - i)).rev() {
+                    packed = (packed << 4) | ((values[i + j] & 0xF) as u64);
+                }
+                out[o] = packed;
+            }
+        }
+        5 => pack_u32_const::<5>(values, out),
+        6 => pack_u32_const::<6>(values, out),
+        7 => pack_u32_const::<7>(values, out),
+        8 => pack_u32_const::<8>(values, out),
+        9 => pack_u32_const::<9>(values, out),
+        15 => pack_u32_const::<15>(values, out),
+        _ => {
+            let vpl = 64 / bits as usize;
+            let mask = (u32::MAX >> (32 - bits)) as u64;
+            let mut i = 0usize;
+            let mut o = 0usize;
+            while i + vpl <= values.len() {
+                let mut packed = 0u64;
+                for j in (0..vpl).rev() {
+                    packed = (packed << bits) | ((values[i + j] as u64) & mask);
+                }
+                out[o] = packed;
+                i += vpl;
+                o += 1;
+            }
+            let rem = values.len() - i;
+            if rem > 0 {
+                let mut packed = 0u64;
+                for j in (0..rem).rev() {
+                    packed = (packed << bits) | ((values[i + j] as u64) & mask);
+                }
+                out[o] = packed;
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("invalid bit-storage length: got {got} longs, expected {expected}")]
@@ -507,6 +844,41 @@ mod tests {
                     assert_eq!(st_bulk.get(i), division_get(st_bulk.raw(), bits, i));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn u8_packers_and_4bit_remap_match_u32_reference_bit_for_bit() {
+        let mut rng = 0xA5A5_1234_5678_9ABCu64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for bits in 1u8..=8 {
+            let mask = ((1u16 << bits) - 1) as u8;
+            for size in [1usize, 7, 15, 16, 17, 63, 64, 65, 256, 4096] {
+                let vals_u8: Vec<u8> = (0..size).map(|_| (next() as u8) & mask).collect();
+                let vals_u32: Vec<u32> = vals_u8.iter().map(|&v| v as u32).collect();
+                let ref_st = BitStorage::from_values(bits, &vals_u32);
+                let u8_st = BitStorage::from_u8_values(bits, &vals_u8);
+                assert_eq!(u8_st.raw(), ref_st.raw(), "from_u8_values bits={bits} size={size}");
+                let mut buf = Vec::new();
+                BitStorage::pack_u8_into(bits, &vals_u8, &mut buf);
+                assert_eq!(buf.as_slice(), ref_st.raw(), "pack_u8_into bits={bits} size={size}");
+            }
+        }
+        // 4-bit raw nibble remap parity against scalar unpack + repack.
+        let lut: [u8; 16] = [15, 3, 7, 0, 12, 9, 1, 14, 5, 11, 2, 8, 6, 13, 4, 10];
+        for size in [16usize, 64, 80, 4096] {
+            let vals_u8: Vec<u8> = (0..size).map(|_| (next() as u8) & 0xF).collect();
+            let remapped_u8: Vec<u8> = vals_u8.iter().map(|&v| lut[v as usize]).collect();
+            let src = BitStorage::from_u8_values(4, &vals_u8);
+            let expected = BitStorage::from_u8_values(4, &remapped_u8);
+            let mut got = Vec::new();
+            BitStorage::remap_4bit_raw_into(src.raw(), &lut, &mut got);
+            assert_eq!(got.as_slice(), expected.raw(), "remap_4bit_raw_into size={size}");
         }
     }
 }

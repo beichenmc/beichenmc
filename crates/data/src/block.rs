@@ -120,6 +120,30 @@ pub struct BlockStatePhysics {
     /// `isPathfindable(..., PathComputationType.WATER)` — `Waterloggable` blocks and `LiquidBlock`
     /// (non-lava) answer `true`.
     pub pathfindable_water: bool,
+    /// Precomputed 1-byte collision fast-path class for `mc_physics::collide`.
+    pub collision_class: CollisionClass,
+    /// True when any collision AABB extends outside `[0, 1]^3` (`BlockCollisions` shell=1 gate).
+    pub has_large_collision_shape: bool,
+    /// Precomputed `stepOn` callback class (`0` = none, `1` = `minecraft:magma_block`,
+    /// `2` = redstone_ore / deepslate_redstone_ore / slime_block / turtle_egg / sculk_sensor /
+    /// calibrated_sculk_sensor / sculk_shrieker).
+    pub step_on_kind: u8,
+    /// Precomputed vanilla `#minecraft:climbable` membership (checked O(1) when no tag overlay is active).
+    pub climbable: bool,
+}
+
+/// 1-byte fast-path collision classification for [`BlockStatePhysics::collision_class`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CollisionClass {
+    /// Empty static collision shape (not a context-dependent special block).
+    Empty = 0,
+    /// Exact unit cube `[0,0,0]..[1,1,1]`, non-large, not a special block.
+    FullCube = 1,
+    /// Non-empty, non-full-cube static collision shape (slabs, stairs, fences, walls, etc.).
+    StaticShape = 2,
+    /// Context-dependent collision shape (`moving_piston`, `scaffolding`, `powder_snow`, `lava`).
+    Special = 3,
 }
 
 /// Piston push reaction. `#[repr(u8)]` matches `PushReaction.ordinal()`
@@ -161,6 +185,78 @@ pub fn block_count() -> usize {
     blob::store().block_count
 }
 
+/// Inline stack-allocated list of `(property_name, value)` pairs for a
+/// [`BlockState`], computed directly from [`BlockRecord`]'s mixed-radix strides
+/// without storing a redundant ~2.6 MiB `prop_pairs` table across all states.
+#[derive(Clone, Copy, Eq)]
+pub struct StateProperties {
+    entries: [(&'static str, &'static str); 12],
+    len: u8,
+}
+
+impl StateProperties {
+    #[inline]
+    pub fn as_slice(&self) -> &[(&'static str, &'static str)] {
+        &self.entries[..self.len as usize]
+    }
+}
+
+impl PartialEq for StateProperties {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[(&'static str, &'static str)]> for StateProperties {
+    #[inline]
+    fn eq(&self, other: &[(&'static str, &'static str)]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl std::fmt::Debug for StateProperties {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl std::ops::Deref for StateProperties {
+    type Target = [(&'static str, &'static str)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[(&'static str, &'static str)]> for StateProperties {
+    #[inline]
+    fn as_ref(&self) -> &[(&'static str, &'static str)] {
+        self.as_slice()
+    }
+}
+
+impl IntoIterator for StateProperties {
+    type Item = (&'static str, &'static str);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(&'static str, &'static str), 12>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter().take(self.len as usize)
+    }
+}
+
+impl<'a> IntoIterator for &'a StateProperties {
+    type Item = &'a (&'static str, &'static str);
+    type IntoIter = std::slice::Iter<'a, (&'static str, &'static str)>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 impl BlockState {
     /// `minecraft:air` default state — global id 0.
     pub const AIR: BlockState = BlockState(0);
@@ -191,19 +287,37 @@ impl BlockState {
     /// Value of a named property, e.g. `oak_log.property("axis") == Some("y")`.
     #[inline]
     pub fn property(self, name: &str) -> Option<&'static str> {
-        self.properties()
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| *v)
+        let block = &blob::store().block_tables.blocks[self.block().0 as usize];
+        let idx = self.0 as usize - block.state_min as usize;
+        for (i, &k) in block.property_keys.iter().enumerate() {
+            if k == name {
+                let vals = block.property_values[i];
+                let vi = (idx / block.prop_strides[i] as usize) % vals.len();
+                return Some(vals[vi]);
+            }
+        }
+        None
     }
 
     /// All `name → value` property pairs of this state, in declaration order
     /// (vanilla `StateHolder.getValues()` order).
     #[inline]
-    pub fn properties(self) -> &'static [(&'static str, &'static str)] {
-        let store = blob::store();
-        let (start, end) = store.prop_ranges[self.0 as usize];
-        &store.prop_pairs[start as usize..end as usize]
+    pub fn properties(self) -> StateProperties {
+        let block = &blob::store().block_tables.blocks[self.block().0 as usize];
+        let idx = self.0 as usize - block.state_min as usize;
+        let keys = block.property_keys;
+        debug_assert!(keys.len() <= 12, "block {} has >12 properties", block.name);
+        let mut entries = [("", ""); 12];
+        let n = keys.len().min(12);
+        for i in 0..n {
+            let vals = block.property_values[i];
+            let vi = (idx / block.prop_strides[i] as usize) % vals.len();
+            entries[i] = (keys[i], vals[vi]);
+        }
+        StateProperties {
+            entries,
+            len: n as u8,
+        }
     }
 
     /// State with one property changed. `None` if the block has no such property
@@ -233,7 +347,8 @@ impl BlockState {
     /// Physics table for this state.
     #[inline]
     pub fn physics(self) -> &'static BlockStatePhysics {
-        &blob::store().physics[self.0 as usize]
+        let store = blob::store();
+        &store.physics_unique[store.state_physics_idx[self.0 as usize] as usize]
     }
 
     /// Collision shape AABBs (`getCollisionShape(EmptyBlockGetter.INSTANCE, ZERO)`).
@@ -241,7 +356,7 @@ impl BlockState {
     #[inline]
     pub fn collision_shape(self) -> &'static [Aabb] {
         let store = blob::store();
-        let (s, e) = store.collision[self.0 as usize];
+        let (s, e) = store.shape_ranges[store.collision_idx[self.0 as usize] as usize];
         &store.shape_flat[s as usize..e as usize]
     }
 
@@ -249,7 +364,7 @@ impl BlockState {
     #[inline]
     pub fn outline_shape(self) -> &'static [Aabb] {
         let store = blob::store();
-        let (s, e) = store.shape[self.0 as usize];
+        let (s, e) = store.shape_ranges[store.shape_idx[self.0 as usize] as usize];
         &store.shape_flat[s as usize..e as usize]
     }
 
@@ -258,7 +373,7 @@ impl BlockState {
     #[inline]
     pub fn occlusion_shape(self) -> &'static [Aabb] {
         let store = blob::store();
-        let (s, e) = store.occlusion[self.0 as usize];
+        let (s, e) = store.shape_ranges[store.occlusion_idx[self.0 as usize] as usize];
         &store.shape_flat[s as usize..e as usize]
     }
 
@@ -295,6 +410,17 @@ impl BlockState {
     #[inline]
     pub fn is_in_tag(self, tag_name: &str) -> bool {
         self.block().is_in_tag(tag_name)
+    }
+
+    /// Fast O(1) `#minecraft:climbable` check (uses precomputed `BlockStatePhysics::climbable`
+    /// when no datapack tag overlay is active; falls back to `is_in_tag` otherwise).
+    #[inline]
+    pub fn is_climbable(self) -> bool {
+        if !crate::tags::has_overlay() {
+            self.physics().climbable
+        } else {
+            self.is_in_tag("minecraft:climbable")
+        }
     }
 }
 
@@ -439,7 +565,7 @@ pub fn block_state_to_tag(state: BlockState) -> mc_nbt::Tag {
         return mc_nbt::Tag::String(block.name().to_string());
     }
     let mut props = mc_nbt::Compound::new();
-    for &(name, value) in state.properties() {
+    for (name, value) in state.properties() {
         props.put_str(name, value);
     }
     let mut c = mc_nbt::Compound::new();

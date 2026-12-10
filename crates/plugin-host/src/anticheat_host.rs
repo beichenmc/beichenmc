@@ -123,9 +123,12 @@ pub struct AnticheatGuestHost<C: AnticheatHostCtx> {
     store: Store<AcStoreData<C>>,
     instance: bindings::SentinelGuest,
     epoch_stop: Arc<AtomicBool>,
+    in_guest: Arc<AtomicBool>,
     epoch_thread: Option<JoinHandle<()>>,
     epoch_ticks_per_call: u64,
     disabled: bool,
+    /// Reusable scratch buffer for `&String` WIT type-alias arguments (zero per-call alloc).
+    scratch_id: String,
 }
 
 impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
@@ -134,10 +137,11 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
     /// - If `path` is a `.cwasm`, verifies its SHA-256 against `<parent>/manifest.txt`
     ///   before deserializing via mmap (`Component::deserialize_file`).
     /// - If `path` is a `.wasm`, prefers a verified sibling `<stem>.cwasm` matching
-    ///   `<parent>/manifest.txt`; otherwise compiles via Cranelift when `compiler` is
-    ///   enabled, or returns an actionable error pointing at `beichen-plugin-compile`.
+    ///   `<parent>/manifest.txt`; otherwise compiles via a throwaway Cranelift engine
+    ///   when `compiler` is enabled, or returns an actionable error pointing at
+    ///   `beichen-plugin-compile`.
     pub fn load_file(path: &Path, ctx: C) -> wasmtime::Result<Self> {
-        let cfg = crate::build_engine_config(&crate::EngineConfigOptions::anticheat())?;
+        let cfg = crate::runtime_engine_config(&crate::EngineConfigOptions::anticheat())?;
         let engine = Engine::new(&cfg)?;
         let component = load_anticheat_component(&engine, path)?;
         Self::from_component(engine, component, ctx)
@@ -149,9 +153,17 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
     pub fn load_bytes(wasm: &[u8], ctx: C) -> wasmtime::Result<Self> {
         #[cfg(feature = "compiler")]
         {
-            let cfg = crate::build_engine_config(&crate::EngineConfigOptions::anticheat())?;
-            let engine = Engine::new(&cfg)?;
-            let component = Component::new(&engine, wasm)?;
+            let rt_cfg = crate::runtime_engine_config(&crate::EngineConfigOptions::anticheat())?;
+            let engine = Engine::new(&rt_cfg)?;
+            let compile_cfg =
+                crate::compiler_engine_config(&crate::EngineConfigOptions::anticheat())?;
+            let compile_engine = Engine::new(&compile_cfg)?;
+            let compiled = compile_engine.precompile_component(wasm)?;
+            drop(compile_engine);
+            // SAFETY: `compiled` was just produced by a matching Wasmtime compiler engine.
+            let component = unsafe { Component::deserialize(&engine, &compiled) }?;
+            drop(compiled);
+            crate::release_free_heap();
             Self::from_component(engine, component, ctx)
         }
         #[cfg(not(feature = "compiler"))]
@@ -165,14 +177,18 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
 
     fn from_component(engine: Engine, component: Component, ctx: C) -> wasmtime::Result<Self> {
         let epoch_stop = Arc::new(AtomicBool::new(false));
+        let in_guest = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&epoch_stop);
+        let active_flag = Arc::clone(&in_guest);
         let tick_engine = engine.clone();
         let epoch_thread = std::thread::Builder::new()
             .name("beichen-ac-epoch".into())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(2));
-                    tick_engine.increment_epoch();
+                    std::thread::sleep(Duration::from_millis(5));
+                    if active_flag.load(Ordering::Acquire) {
+                        tick_engine.increment_epoch();
+                    }
                 }
             })?;
 
@@ -194,17 +210,22 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
         };
         let mut store = Store::new(&engine, data);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline(250); // generous instantiation window (500ms)
+        store.set_epoch_deadline(100); // generous instantiation window (500ms at 5ms ticks)
 
-        let instance = bindings::SentinelGuest::instantiate(&mut store, &component, &linker)?;
+        let instance = {
+            let _guest = crate::GuestGuard::enter(&in_guest);
+            bindings::SentinelGuest::instantiate(&mut store, &component, &linker)?
+        };
         Ok(Self {
             engine,
             store,
             instance,
             epoch_stop,
+            in_guest,
             epoch_thread: Some(epoch_thread),
-            epoch_ticks_per_call: 10, // 20ms per batched call
+            epoch_ticks_per_call: 4, // 20ms per batched call at 5ms ticks
             disabled: false,
+            scratch_id: String::with_capacity(40),
         })
     }
 
@@ -229,7 +250,11 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
             return Ok(());
         }
         self.arm_deadline();
-        if let Err(err) = self.instance.call_on_host_violation(&mut self.store, ev) {
+        let res = {
+            let _guest = crate::GuestGuard::enter(&self.in_guest);
+            self.instance.call_on_host_violation(&mut self.store, ev)
+        };
+        if let Err(err) = res {
             self.disabled = true;
             return Err(err);
         }
@@ -241,7 +266,11 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
             return Ok(());
         }
         self.arm_deadline();
-        if let Err(err) = self.instance.call_on_combat_batch(&mut self.store, samples) {
+        let res = {
+            let _guest = crate::GuestGuard::enter(&self.in_guest);
+            self.instance.call_on_combat_batch(&mut self.store, samples)
+        };
+        if let Err(err) = res {
             self.disabled = true;
             return Err(err);
         }
@@ -253,7 +282,11 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
             return Ok(());
         }
         self.arm_deadline();
-        if let Err(err) = self.instance.call_on_ore_mined(&mut self.store, sample) {
+        let res = {
+            let _guest = crate::GuestGuard::enter(&self.in_guest);
+            self.instance.call_on_ore_mined(&mut self.store, sample)
+        };
+        if let Err(err) = res {
             self.disabled = true;
             return Err(err);
         }
@@ -270,11 +303,14 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
             return Ok(());
         }
         self.arm_deadline();
-        let viewer_s = viewer.to_string();
-        if let Err(err) = self
-            .instance
-            .call_on_decoy_hit(&mut self.store, &viewer_s, decoy_id, tick)
-        {
+        self.scratch_id.clear();
+        self.scratch_id.push_str(viewer);
+        let res = {
+            let _guest = crate::GuestGuard::enter(&self.in_guest);
+            self.instance
+                .call_on_decoy_hit(&mut self.store, &self.scratch_id, decoy_id, tick)
+        };
+        if let Err(err) = res {
             self.disabled = true;
             return Err(err);
         }
@@ -286,8 +322,14 @@ impl<C: AnticheatHostCtx> AnticheatGuestHost<C> {
             return Ok(());
         }
         self.arm_deadline();
-        let player_s = player.to_string();
-        if let Err(err) = self.instance.call_on_player_quit(&mut self.store, &player_s) {
+        self.scratch_id.clear();
+        self.scratch_id.push_str(player);
+        let res = {
+            let _guest = crate::GuestGuard::enter(&self.in_guest);
+            self.instance
+                .call_on_player_quit(&mut self.store, &self.scratch_id)
+        };
+        if let Err(err) = res {
             self.disabled = true;
             return Err(err);
         }
@@ -329,7 +371,15 @@ fn load_anticheat_component(engine: &Engine, path: &Path) -> wasmtime::Result<Co
     #[cfg(feature = "compiler")]
     {
         let wasm = std::fs::read(path)?;
-        Component::new(engine, &wasm)
+        let compile_cfg = crate::compiler_engine_config(&crate::EngineConfigOptions::anticheat())?;
+        let compile_engine = Engine::new(&compile_cfg)?;
+        let compiled = compile_engine.precompile_component(&wasm)?;
+        drop(compile_engine);
+        // SAFETY: `compiled` was just produced by a matching Wasmtime compiler engine.
+        let component = unsafe { Component::deserialize(engine, &compiled) }?;
+        drop(compiled);
+        crate::release_free_heap();
+        Ok(component)
     }
 
     #[cfg(not(feature = "compiler"))]

@@ -7,12 +7,17 @@ use crate::goal::{Flag, Flags, Goal, GoalCtx};
 use crate::util::{AirAndWaterRandomPos, DefaultRandomPos, HoverRandomPos, LandRandomPos};
 use crate::brain_animal::random_swimmable_pos;
 
-/// `BlockPos.withinManhattan` — `BlockPos` (increasing Manhattan
-/// depth; within a depth, x ascending then y ascending, each with the +z and
-/// mirrored -z position).
-pub fn within_manhattan(origin: BlockPos, reach_x: i32, reach_y: i32, reach_z: i32) -> Vec<BlockPos> {
+/// Lazy Manhattan-order visitor (`BlockPos.withinManhattan`) — stops immediately
+/// when `predicate` returns `true` with zero heap allocation.
+#[inline]
+pub fn find_within_manhattan(
+    origin: BlockPos,
+    reach_x: i32,
+    reach_y: i32,
+    reach_z: i32,
+    mut predicate: impl FnMut(BlockPos) -> bool,
+) -> Option<BlockPos> {
     let max_depth = reach_x + reach_y + reach_z;
-    let mut out = Vec::new();
     let mut depth = 0;
     while depth <= max_depth {
         let max_x = reach_x.min(depth);
@@ -23,9 +28,15 @@ pub fn within_manhattan(origin: BlockPos, reach_x: i32, reach_y: i32, reach_z: i
             while y <= max_y {
                 let z = depth - x.abs() - y.abs();
                 if z <= reach_z {
-                    out.push(BlockPos::new(origin.x + x, origin.y + y, origin.z + z));
+                    let p1 = BlockPos::new(origin.x + x, origin.y + y, origin.z + z);
+                    if predicate(p1) {
+                        return Some(p1);
+                    }
                     if z != 0 {
-                        out.push(BlockPos::new(origin.x + x, origin.y + y, origin.z - z));
+                        let p2 = BlockPos::new(origin.x + x, origin.y + y, origin.z - z);
+                        if predicate(p2) {
+                            return Some(p2);
+                        }
                     }
                 }
                 y += 1;
@@ -34,6 +45,19 @@ pub fn within_manhattan(origin: BlockPos, reach_x: i32, reach_y: i32, reach_z: i
         }
         depth += 1;
     }
+    None
+}
+
+/// `BlockPos.withinManhattan` — `BlockPos` (increasing Manhattan
+/// depth; within a depth, x ascending then y ascending, each with the +z and
+/// mirrored -z position).
+#[allow(dead_code)]
+pub fn within_manhattan(origin: BlockPos, reach_x: i32, reach_y: i32, reach_z: i32) -> Vec<BlockPos> {
+    let mut out = Vec::new();
+    let _ = find_within_manhattan(origin, reach_x, reach_y, reach_z, |pos| {
+        out.push(pos);
+        false
+    });
     out
 }
 
@@ -44,9 +68,13 @@ pub fn find_closest_match(
     vertical_search_radius: i32,
     predicate: impl Fn(BlockPos) -> bool,
 ) -> Option<BlockPos> {
-    within_manhattan(start_pos, horizontal_search_radius, vertical_search_radius, horizontal_search_radius)
-        .into_iter()
-        .find(|pos| predicate(*pos))
+    find_within_manhattan(
+        start_pos,
+        horizontal_search_radius,
+        vertical_search_radius,
+        horizontal_search_radius,
+        predicate,
+    )
 }
 
 /// `PanicGoal` — `PanicGoal`.

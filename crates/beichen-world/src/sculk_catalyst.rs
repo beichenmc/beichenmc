@@ -267,7 +267,13 @@ pub fn tick_catalysts<A: LevelAccess>(access: &mut A) {
     let mut i = 0;
     loop {
         let pos = match access.world().sculk_catalysts.get(i) {
-            Some((p, _)) => *p,
+            Some((p, c)) => {
+                if c.cursors.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                *p
+            }
             None => break,
         };
         if !access.world().should_tick_block_entity_at(pos) {
@@ -324,8 +330,13 @@ impl World {
                     .collect()
             })
             .unwrap_or_default();
+        if found.is_empty() {
+            return;
+        }
+        let existing: rustc_hash::FxHashSet<BlockPos> =
+            self.sculk_catalysts.iter().map(|(q, _)| *q).collect();
         for (p, tag) in found {
-            if self.sculk_catalysts.iter().any(|(q, _)| *q == p) {
+            if existing.contains(&p) {
                 continue;
             }
             self.sculk_catalysts.push((p, SculkCatalyst::from_nbt(&tag)));

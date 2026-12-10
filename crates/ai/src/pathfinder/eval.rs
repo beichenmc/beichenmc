@@ -113,32 +113,47 @@ impl<'a> PathfindingContext<'a> {
     }
 }
 
-/// `PathTypeCache`.
+/// `PathTypeCache` with O(1) generation-counter `clear()` so reusing the cache
+/// across A* searches never zeroes 4,096 slots.
 pub struct PathTypeCache {
     positions: [i64; 4096],
-    path_types: [Option<PathType>; 4096],
+    path_types: [PathType; 4096],
+    stamps: [u32; 4096],
+    epoch: u32,
 }
 
 impl PathTypeCache {
     pub fn new() -> Self {
         Self {
             positions: [0; 4096],
-            path_types: [None; 4096],
+            path_types: [PathType::Blocked; 4096],
+            stamps: [0; 4096],
+            epoch: 1,
+        }
+    }
+
+    /// O(1) logical clear between searches (only zeroes `stamps` on u32 wraparound).
+    #[inline]
+    pub fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
         }
     }
 
     /// `PathTypeCache.getOrCompute` — `PathTypeCache`.
+    #[inline]
     pub fn get_or_compute(&mut self, world: &dyn MobWorld, pos: BlockPos) -> PathType {
         let key = mth::block_pos_as_long(pos.x, pos.y, pos.z);
         let index = mth::path_type_cache_index(key);
-        if self.positions[index] == key {
-            if let Some(cached) = self.path_types[index] {
-                return cached;
-            }
+        if self.stamps[index] == self.epoch && self.positions[index] == key {
+            return self.path_types[index];
         }
         let path_type = super::get_path_type_from_state(world, pos);
         self.positions[index] = key;
-        self.path_types[index] = Some(path_type);
+        self.path_types[index] = path_type;
+        self.stamps[index] = self.epoch;
         path_type
     }
 
@@ -146,8 +161,8 @@ impl PathTypeCache {
     pub fn invalidate(&mut self, pos: BlockPos) {
         let key = mth::block_pos_as_long(pos.x, pos.y, pos.z);
         let index = mth::path_type_cache_index(key);
-        if self.positions[index] == key {
-            self.path_types[index] = None;
+        if self.stamps[index] == self.epoch && self.positions[index] == key {
+            self.stamps[index] = 0;
         }
     }
 }

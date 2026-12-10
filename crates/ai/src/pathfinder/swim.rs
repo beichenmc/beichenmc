@@ -3,7 +3,7 @@
 use mc_data::math::BlockPos;
 use rustc_hash::FxHashMap;
 
-use super::{NodeEvaluator, PathComputationType, PathType, Target};
+use super::{Node, NodeEval, NodeEvaluator, PathComputationType, PathType, Target};
 use crate::mth;
 use crate::world::{self, MobWorld, PathMob};
 
@@ -30,6 +30,10 @@ impl SwimNodeEvaluator {
             allow_breaching,
             path_types: FxHashMap::default(),
         }
+    }
+
+    pub fn set_allow_breaching(&mut self, allow_breaching: bool) {
+        self.allow_breaching = allow_breaching;
     }
 
     pub fn prepare(&mut self, mob: &PathMob) {
@@ -182,7 +186,37 @@ fn has_malus(arena: &[super::Node], node: Option<usize>) -> bool {
     node.map(|i| arena[i].cost_malus >= 0.0).unwrap_or(false)
 }
 
-/// Swim path helper.
+impl NodeEval for SwimNodeEvaluator {
+    fn arena_mut(&mut self) -> &mut Vec<Node> {
+        &mut self.base.arena
+    }
+    fn arena(&self) -> &[Node] {
+        &self.base.arena
+    }
+    fn prepare(&mut self, mob: &PathMob) {
+        SwimNodeEvaluator::prepare(self, mob);
+    }
+    fn done(&mut self) {
+        SwimNodeEvaluator::done(self);
+    }
+    fn get_start(&mut self, _world: &dyn MobWorld, mob: &PathMob) -> usize {
+        SwimNodeEvaluator::get_start(self, mob)
+    }
+    fn get_target(&mut self, x: f64, y: f64, z: f64) -> Target {
+        SwimNodeEvaluator::get_target(self, x, y, z)
+    }
+    fn get_neighbors(
+        &mut self,
+        world: &dyn MobWorld,
+        mob: &PathMob,
+        neighbors: &mut [usize; 32],
+        pos: usize,
+    ) -> usize {
+        SwimNodeEvaluator::get_neighbors(self, world, mob, neighbors, pos)
+    }
+}
+
+/// Swim path helper backed by the thread-local pathfinder scratch.
 pub fn find_swim_path(
     world: &dyn MobWorld,
     mob: &PathMob,
@@ -193,145 +227,14 @@ pub fn find_swim_path(
     multiplier: f32,
     allow_breaching: bool,
 ) -> Option<super::Path> {
-    let mut eval = SwimNodeEvaluator::new(allow_breaching);
-    eval.prepare(mob);
-    let from = eval.get_start(mob);
-    let mut target = eval.get_target(dest.x as f64 + 0.5, dest.y as f64, dest.z as f64 + 0.5);
-    target.origin = dest;
-    let max_cap = ((max_visited as f32) * multiplier) as i32;
-    let path = swim_astar(
-        &mut eval,
+    crate::navigation::run_swim_path(
+        allow_breaching,
+        max_visited.max(1),
         world,
         mob,
-        from,
-        &mut [target],
+        dest,
         max_len,
         reach,
-        max_cap.max(1),
-    );
-    eval.done();
-    path
-}
-
-fn swim_astar(
-    eval: &mut SwimNodeEvaluator,
-    world: &dyn MobWorld,
-    mob: &PathMob,
-    from: usize,
-    targets: &mut [super::Target],
-    max_path_length: f32,
-    reach_range: i32,
-    max_visited: i32,
-) -> Option<super::Path> {
-    // Duplicate of PathFinder inner loop with Swim neighbors — vanilla PathFinder is
-    // evaluator-agnostic (`PathFinder`).
-    let mut open = super::BinaryHeap::new();
-    eval.base.arena[from].g = 0.0;
-    eval.base.arena[from].h = best_h_swim(eval, from, targets);
-    eval.base.arena[from].f = eval.base.arena[from].h;
-    for n in &mut eval.base.arena {
-        n.heap_idx = -1;
-        n.closed = false;
-    }
-    open.insert(&mut eval.base.arena, from);
-    let mut count = 0;
-    let mut neighbors = [0usize; 32];
-    let mut reached = Vec::new();
-    while !open.is_empty() {
-        count += 1;
-        if count >= max_visited {
-            break;
-        }
-        let current = open.pop(&mut eval.base.arena);
-        eval.base.arena[current].closed = true;
-        reached.clear();
-        for (ti, t) in targets.iter_mut().enumerate() {
-            if eval.base.arena[current].distance_manhattan(&t.node) <= reach_range as f32 {
-                t.reached = true;
-                reached.push(ti);
-            }
-        }
-        if !reached.is_empty() {
-            break;
-        }
-        if eval.base.arena[current].distance_to(&eval.base.arena[from]) >= max_path_length {
-            continue;
-        }
-        let ncount = eval.get_neighbors(world, mob, &mut neighbors, current);
-        for i in 0..ncount {
-            let neighbor = neighbors[i];
-            let distance = eval.base.arena[current].distance_to(&eval.base.arena[neighbor]);
-            eval.base.arena[neighbor].walked_distance =
-                eval.base.arena[current].walked_distance + distance;
-            let tentative =
-                eval.base.arena[current].g + distance + eval.base.arena[neighbor].cost_malus;
-            if eval.base.arena[neighbor].walked_distance < max_path_length
-                && (!eval.base.arena[neighbor].in_open_set() || tentative < eval.base.arena[neighbor].g)
-            {
-                eval.base.arena[neighbor].came_from = Some(current);
-                eval.base.arena[neighbor].g = tentative;
-                eval.base.arena[neighbor].h = best_h_swim(eval, neighbor, targets) * 1.5;
-                if eval.base.arena[neighbor].in_open_set() {
-                    let f = eval.base.arena[neighbor].g + eval.base.arena[neighbor].h;
-                    open.change_cost(&mut eval.base.arena, neighbor, f);
-                } else {
-                    eval.base.arena[neighbor].f =
-                        eval.base.arena[neighbor].g + eval.base.arena[neighbor].h;
-                    open.insert(&mut eval.base.arena, neighbor);
-                }
-            }
-        }
-    }
-    if !reached.is_empty() {
-        let mut best: Option<super::Path> = None;
-        for ti in reached {
-            if let Some(bn) = targets[ti].best_node {
-                let p = reconstruct(&eval.base.arena, bn, targets[ti].origin, true);
-                if best.as_ref().map(|b| p.node_count() < b.node_count()).unwrap_or(true) {
-                    best = Some(p);
-                }
-            }
-        }
-        return best;
-    }
-    let mut best: Option<super::Path> = None;
-    for t in targets.iter() {
-        let Some(bn) = t.best_node else { continue };
-        let p = reconstruct(&eval.base.arena, bn, t.origin, false);
-        let take = match &best {
-            None => true,
-            Some(b) => {
-                p.dist_to_target < b.dist_to_target
-                    || (p.dist_to_target == b.dist_to_target && p.node_count() < b.node_count())
-            }
-        };
-        if take {
-            best = Some(p);
-        }
-    }
-    best
-}
-
-fn best_h_swim(eval: &mut SwimNodeEvaluator, from: usize, targets: &mut [super::Target]) -> f32 {
-    let mut best = f32::MAX;
-    for t in targets.iter_mut() {
-        let h = eval.base.arena[from].distance_to(&t.node);
-        t.update_best(h, from);
-        if h < best {
-            best = h;
-        }
-    }
-    best
-}
-
-fn reconstruct(arena: &[super::Node], closest: usize, target: BlockPos, reached: bool) -> super::Path {
-    let mut nodes = Vec::new();
-    let mut node = closest;
-    nodes.push(arena[node].clone());
-    while let Some(prev) = arena[node].came_from {
-        node = prev;
-        nodes.push(arena[node].clone());
-    }
-    nodes.reverse();
-    super::Path::new(nodes, target, reached)
+        multiplier,
+    )
 }

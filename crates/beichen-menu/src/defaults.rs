@@ -5,7 +5,7 @@
 //! `has_component` and ad-hoc lookups.
 
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Runtime-loaded resolved enchantment tag table (`enchant_tags.json`):
 /// `tag-key → ["minecraft:name", …]`, keys are `minecraft:<path>`.
@@ -40,13 +40,17 @@ pub struct ItemDefaults {
     ints: Box<[(i32, i32)]>,
 }
 
-static TABLE: LazyLock<Vec<ItemDefaults>> = LazyLock::new(|| {
-    (0..Item::count()).map(|i| parse(Item(i as u16))).collect()
+/// Per-item lazy SNBT default cache: each item's `components_snbt` is parsed
+/// on first access (wait-free `OnceLock`), avoiding ~3-5 MiB of eagerly parsed
+/// SNBT `Compound` trees for untouched items.
+static TABLE: LazyLock<Box<[OnceLock<ItemDefaults>]>> = LazyLock::new(|| {
+    (0..Item::count()).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice()
 });
 
 /// Defaults for `item` (empty patch when the item has no components).
 pub fn for_item(item: Item) -> &'static ItemDefaults {
-    TABLE.get(item.0 as usize).unwrap_or(&TABLE[0])
+    let idx = if (item.0 as usize) < TABLE.len() { item.0 as usize } else { 0 };
+    TABLE[idx].get_or_init(|| parse(Item(idx as u16)))
 }
 
 /// Whether the item's *default* component set contains `name`

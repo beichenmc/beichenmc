@@ -347,6 +347,12 @@ impl BedrockMappings {
             });
         }
 
+        // Section 4: ItemRegistry (deduplicate by name, keeping the first occurrence so
+        // offline-extracted archives never expose conflicting runtime_ids for shared names
+        // like minecraft:bed, minecraft:banner, or 26.4 fallback blocks).
+        let mut seen_reg_names = rustc_hash::FxHashSet::default();
+        item_registry.retain(|e| seen_reg_names.insert(e.name.clone()));
+
         // Section 5: Entities
         let entity_count = read_u32_le(&mut cur)? as usize;
         let mut java_entities = Vec::with_capacity(entity_count.min(4096));
@@ -624,12 +630,27 @@ impl BedrockMappings {
 
         let total_items = Item::count();
         let mut item_registry = Vec::with_capacity(total_items);
+        let mut fallback_by_name: FxHashMap<String, i16> = FxHashMap::default();
         let mut java_items = Vec::with_capacity(total_items);
         for id in 0..total_items {
             let item = Item(id as u16);
             let java_name = item.name();
             let name = map_java_item_name(java_name).to_string();
-            let runtime_id = if id == 0 { 0i16 } else { id as i16 };
+            let runtime_id = if id == 0 {
+                0i16
+            } else if let Some(&existing) = fallback_by_name.get(&name) {
+                existing
+            } else {
+                let assigned = id as i16;
+                fallback_by_name.insert(name.clone(), assigned);
+                item_registry.push(ItemRegistryEntry {
+                    name: name.clone(),
+                    runtime_id: assigned,
+                    component_based: false,
+                    version: 2, // ItemEntryVersionNone
+                });
+                assigned
+            };
             let block_runtime_id = if id == 0 || is_bedrock_item_form_block(java_name) {
                 0
             } else if Block::from_name(java_name).is_some() {
@@ -637,14 +658,6 @@ impl BedrockMappings {
             } else {
                 0
             };
-            if id > 0 {
-                item_registry.push(ItemRegistryEntry {
-                    name: name.clone(),
-                    runtime_id,
-                    component_based: false,
-                    version: 2, // ItemEntryVersionNone
-                });
-            }
             java_items.push(BedrockItemMapping {
                 network_id: runtime_id,
                 name,
@@ -1118,6 +1131,11 @@ fn overlay_creative_and_repair_items(
                 ji.network_id = reg.runtime_id;
                 ji.component_based = reg.component_based;
                 ji.name = reg.name.clone();
+            } else if let Some(reg) = reg_by_name.get(ji.name.as_str())
+                && ji.network_id != reg.runtime_id
+            {
+                ji.network_id = reg.runtime_id;
+                ji.component_based = reg.component_based;
             }
         }
         if let Some(&canonical_brid) = creative_brid_by_nid.get(&ji.network_id) {
@@ -1372,6 +1390,8 @@ pub fn map_java_item_name(java: &str) -> &str {
         "minecraft:oak_boat" => "minecraft:oak_boat",
         "minecraft:totem_of_undying" => "minecraft:totem_of_undying",
         "minecraft:ice_ball" => "minecraft:snowball",
+        other if other.ends_with("_bed") => "minecraft:bed",
+        other if other.ends_with("_banner") => "minecraft:banner",
         other => map_java_block_name(other),
     }
 }
@@ -1839,33 +1859,63 @@ mod tests {
         if !maps.loaded_from_archive {
             return;
         }
-        // Verify exact BDS 1.26.66.1 canonical block_runtime_ids (including items whose
-        // default Java block state differed from Bedrock's creative block_runtime_id).
-        for (java_name, expected_brid) in [
-            ("minecraft:crafting_table", 1752181952i32),
-            ("minecraft:oak_planks", 1921718966i32),
-            ("minecraft:chest", -1132117234i32),
-            ("minecraft:furnace", -831469991i32),
-            ("minecraft:torch", -1188029192i32),
-            ("minecraft:cobblestone_stairs", -1029516991i32),
-            ("minecraft:stone_stairs", 1084683854i32),
-            ("minecraft:oak_door", 0i32),
-            ("minecraft:nether_brick", 0i32),
-            ("minecraft:oak_sign", 0i32),
+        // Offline-extracted archives (built without a live BDS probe capture) have a placeholder
+        // 0-item `creative_content_blob` and synthetic Java-indexed `item_registry` IDs. Verify all
+        // offline archive invariants first, then assert live-BDS CreativeContent IDs only when
+        // the archive actually carries parsed live BDS CreativeContent items.
+        let has_live_creative = !maps.creative_items_by_net_id.is_empty();
+        for (java_name, expected_live_brid, expect_nonzero_offline) in [
+            ("minecraft:crafting_table", 1752181952i32, true),
+            ("minecraft:oak_planks", 1921718966i32, true),
+            ("minecraft:chest", -1132117234i32, true),
+            ("minecraft:furnace", -831469991i32, true),
+            ("minecraft:torch", -1188029192i32, true),
+            ("minecraft:cobblestone_stairs", -1029516991i32, true),
+            ("minecraft:stone_stairs", 1084683854i32, true),
+            ("minecraft:oak_door", 0i32, false),
+            ("minecraft:nether_brick", 0i32, false),
+            ("minecraft:oak_sign", 0i32, false),
         ] {
             let item = Item::from_name(java_name).expect(java_name);
             let entry = maps.java_item_entry(i32::from(item.0)).expect(java_name);
-            assert_eq!(
-                entry.block_runtime_id, expected_brid,
-                "wrong block_runtime_id for {java_name} (mapped to {} nid={})",
-                entry.name, entry.network_id
-            );
+            assert_ne!(entry.network_id, 0, "{java_name} must have non-zero network_id");
+            if has_live_creative {
+                assert_eq!(
+                    entry.block_runtime_id, expected_live_brid,
+                    "wrong block_runtime_id for {java_name} (mapped to {} nid={})",
+                    entry.name, entry.network_id
+                );
+            } else if expect_nonzero_offline {
+                assert_ne!(
+                    entry.block_runtime_id, 0,
+                    "offline archive block item {java_name} must have non-zero block_runtime_id"
+                );
+            }
             let (nid, brid) = maps.bedrock_item_by_name(&entry.name).expect(java_name);
             assert_eq!(nid, entry.network_id);
-            assert_eq!(brid, expected_brid);
+            assert_eq!(brid, entry.block_runtime_id);
         }
 
-        // Creative lookup & reverse Bedrock->Java lookup
+        // Verify BDS ItemRegistry preserves non-zero entry version (0=Legacy, 1=DataDriven, 2=None)
+        // and has no duplicate names.
+        assert!(
+            maps.item_registry.iter().any(|e| e.version != 0),
+            "expected ItemRegistry entries to preserve non-zero version values"
+        );
+        let unique_names: rustc_hash::FxHashSet<&str> =
+            maps.item_registry.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            unique_names.len(),
+            maps.item_registry.len(),
+            "ItemRegistry must not contain duplicate item names"
+        );
+        assert_ne!(maps.shield_network_id(), 0);
+
+        if !has_live_creative {
+            return;
+        }
+
+        // Live BDS CreativeContent & ItemRegistry exact ID assertions.
         let (ct_nid, ct_brid) = maps
             .bedrock_item_by_name("minecraft:crafting_table")
             .expect("crafting_table");
@@ -1885,10 +1935,93 @@ mod tests {
             .expect("creative crafting_table");
         assert_eq!(creative_ct.0, 58);
         assert_eq!(creative_ct.3, 1752181952);
-        // Verify BDS ItemRegistry preserves non-zero entry version (0=Legacy, 1=DataDriven, 2=None).
-        assert!(
-            maps.item_registry.iter().any(|e| e.version != 0),
-            "expected live BDS ItemRegistry entries to preserve non-zero version values"
+    }
+
+    #[test]
+    fn creative_content_overlay_applies_canonical_brids_and_deduplicates_registry() {
+        if !mc_data::is_initialized() {
+            let _ = mc_data::init_from_env();
+        }
+        let mut m = BedrockMappings::build_fallback();
+        let furnace_item = Item::from_name("minecraft:furnace").expect("furnace");
+        let furnace_nid = m
+            .java_item_entry(i32::from(furnace_item.0))
+            .expect("furnace entry")
+            .network_id;
+        let door_item = Item::from_name("minecraft:oak_door").expect("oak_door");
+        let door_nid = m
+            .java_item_entry(i32::from(door_item.0))
+            .expect("door entry")
+            .network_id;
+
+        // Inject a duplicate registry entry for `minecraft:bed` with a conflicting runtime_id
+        // (simulating an older offline-extracted archive) to verify decode_archive repairs it.
+        let white_bed = Item::from_name("minecraft:white_bed").expect("white_bed");
+        let red_bed = Item::from_name("minecraft:red_bed").expect("red_bed");
+        let white_bed_nid = m.java_items[usize::from(white_bed.0)].network_id;
+        let conflicting_nid = white_bed_nid.wrapping_add(999);
+        m.item_registry.push(ItemRegistryEntry {
+            name: "minecraft:bed".to_string(),
+            runtime_id: conflicting_nid,
+            component_based: false,
+            version: 2,
+        });
+        m.java_items[usize::from(red_bed.0)].network_id = conflicting_nid;
+
+        // Build a valid protocol-2225 CreativeContent blob overriding furnace -> -831469991
+        // and oak_door -> 0 (item-form block with zero block_runtime_id).
+        let mut w = crate::proto::io::BedrockWriter::with_capacity(64);
+        w.write_var_u32(0); // 0 groups
+        w.write_var_u32(2); // 2 creative items
+        // Item 1: furnace with canonical BDS creative block_runtime_id -831469991
+        w.write_var_u32(100); // creative_net_id
+        w.write_var_i32(i32::from(furnace_nid));
+        w.write_u16_le(1); // count
+        w.write_var_u32(0); // metadata
+        w.write_var_i32(-831469991); // canonical BDS furnace block_runtime_id
+        w.write_bytes(&[]); // extra
+        w.write_var_u32(0); // group_index
+        // Item 2: oak_door with block_runtime_id 0
+        w.write_var_u32(101);
+        w.write_var_i32(i32::from(door_nid));
+        w.write_u16_le(1);
+        w.write_var_u32(0);
+        w.write_var_i32(0);
+        w.write_bytes(&[]);
+        w.write_var_u32(0);
+        m.creative_content_blob = w.into_bytes();
+
+        let encoded = m.encode_archive().expect("encode synthetic archive");
+        let decoded = BedrockMappings::decode_archive(&encoded).expect("decode synthetic archive");
+
+        // CreativeContent overlay applied canonical block_runtime_ids
+        assert_eq!(
+            decoded
+                .java_item_entry(i32::from(furnace_item.0))
+                .unwrap()
+                .block_runtime_id,
+            -831469991
+        );
+        assert_eq!(
+            decoded
+                .java_item_entry(i32::from(door_item.0))
+                .unwrap()
+                .block_runtime_id,
+            0
+        );
+        assert_eq!(
+            decoded.creative_item_by_net_id(100),
+            Some((furnace_nid, 1, 0, -831469991))
+        );
+
+        // Duplicate registry entry was deduplicated and red_bed was canonicalized to white_bed's nid
+        assert_eq!(
+            decoded.java_item_entry(i32::from(red_bed.0)).unwrap().network_id,
+            white_bed_nid
+        );
+        assert_eq!(
+            decoded.bedrock_item_by_name("minecraft:bed").map(|(nid, _)| nid),
+            Some(white_bed_nid)
         );
     }
 

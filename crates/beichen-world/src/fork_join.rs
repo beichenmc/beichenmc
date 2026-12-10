@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Default intra-tick spin window before workers fall back to futex sleep.
-pub const DEFAULT_SPIN_BUDGET: Duration = Duration::from_micros(150);
+pub const DEFAULT_SPIN_BUDGET: Duration = Duration::from_micros(40);
 
 /// Cache-line padded wrapper preventing false sharing between hot atomics.
 #[repr(align(64))]
@@ -63,16 +63,23 @@ impl WorkerRange {
         self.end.store(end, Ordering::Relaxed);
     }
 
-    /// Lock-free single-index claim. Fast-checks `next >= end` with a plain
-    /// load before issuing an RMW so exhausted ranges never dirty remote caches.
+    /// Lock-free batch claim of up to `batch` contiguous indices. Fast-checks
+    /// `next >= end` with a plain load before issuing an RMW so exhausted ranges
+    /// never dirty remote caches.
     #[inline]
-    fn claim(&self) -> Option<usize> {
+    fn claim_batch(&self, batch: usize) -> Option<(usize, usize)> {
         let end = self.end.load(Ordering::Relaxed);
-        if self.next.load(Ordering::Relaxed) >= end {
+        let cur = self.next.load(Ordering::Relaxed);
+        if cur >= end {
             return None;
         }
-        let idx = self.next.fetch_add(1, Ordering::Relaxed);
-        if idx < end { Some(idx) } else { None }
+        let step = batch.min(end - cur).max(1);
+        let start = self.next.fetch_add(step, Ordering::Relaxed);
+        if start < end {
+            Some((start, (start + step).min(end)))
+        } else {
+            None
+        }
     }
 }
 
@@ -118,6 +125,9 @@ struct PoolInner {
     /// Number of background workers (`num_threads - 1`) still executing the
     /// active dispatch. Caller waits until this reaches `0`.
     remaining_workers: CachePadded<AtomicUsize>,
+    /// Set by the caller when it transitions from brief spin to futex sleep on
+    /// `done_cv` (forms the Dekker pair with `remaining_workers`).
+    caller_waiting: CachePadded<AtomicBool>,
     /// Number of background workers currently committed to sleeping on
     /// `sleep_cv` (forms the Dekker pair with `generation`).
     sleeping_workers: CachePadded<AtomicUsize>,
@@ -143,6 +153,11 @@ struct PoolInner {
     /// explicitly parked at end of tick.
     sleep_lock: Mutex<SleepState>,
     sleep_cv: Condvar,
+
+    /// Futex sleep queue for the calling thread when a background worker is
+    /// delayed (e.g., preempted or waking from futex under CPU contention).
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
 }
 
 // SAFETY: `PoolInner` synchronizes every non-atomic field (`job`) through
@@ -165,18 +180,33 @@ impl PoolInner {
     #[inline]
     fn drain_indices(&self, worker_id: usize, mut f: impl FnMut(usize)) {
         let n = self.num_threads;
-        // 1) Own contiguous range first (hot local cache line).
+        // 1) Own contiguous range first (hot local cache line). Claim small
+        //    batches of 4 when deep in the range to cut atomic RMW traffic 4×
+        //    while leaving fine-grained work near the tail for stealers.
         let own = &self.ranges[worker_id];
-        while let Some(idx) = own.claim() {
-            if self.aborted.0.load(Ordering::Relaxed) {
-                return;
+        loop {
+            let end = own.end.load(Ordering::Relaxed);
+            let cur = own.next.load(Ordering::Relaxed);
+            if cur >= end {
+                break;
             }
-            f(idx);
+            let batch = if end - cur >= 16 { 4 } else { 1 };
+            let Some((s, e)) = own.claim_batch(batch) else {
+                break;
+            };
+            for idx in s..e {
+                if self.aborted.0.load(Ordering::Relaxed) {
+                    return;
+                }
+                f(idx);
+            }
         }
         if n <= 1 {
             return;
         }
         // 2) Steal from siblings in coprime order until a full sweep finds no work.
+        //    Steal up to 4 indices at a time when a victim has >= 8 remaining so
+        //    idle workers do not bounce the victim's cache line on every item.
         let stride = self.steal_stride;
         loop {
             let mut stole_any = false;
@@ -184,12 +214,23 @@ impl PoolInner {
             for _ in 1..n {
                 victim = (victim + stride) % n;
                 let range = &self.ranges[victim];
-                while let Some(idx) = range.claim() {
-                    stole_any = true;
-                    if self.aborted.0.load(Ordering::Relaxed) {
-                        return;
+                loop {
+                    let end = range.end.load(Ordering::Relaxed);
+                    let cur = range.next.load(Ordering::Relaxed);
+                    if cur >= end {
+                        break;
                     }
-                    f(idx);
+                    let batch = ((end - cur) / 2).clamp(1, 4);
+                    let Some((s, e)) = range.claim_batch(batch) else {
+                        break;
+                    };
+                    stole_any = true;
+                    for idx in s..e {
+                        if self.aborted.0.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        f(idx);
+                    }
                 }
             }
             if !stole_any {
@@ -260,7 +301,15 @@ impl PoolInner {
             impl Drop for FinishGuard<'_> {
                 #[inline]
                 fn drop(&mut self) {
-                    self.0.remaining_workers.0.fetch_sub(1, Ordering::Release);
+                    // `SeqCst` pairs with the caller's `caller_waiting` Dekker
+                    // fence so the last worker never misses a sleeping caller
+                    // and uncontended fast paths take zero locks.
+                    if self.0.remaining_workers.0.fetch_sub(1, Ordering::SeqCst) == 1
+                        && self.0.caller_waiting.0.load(Ordering::SeqCst)
+                    {
+                        let _guard = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.0.done_cv.notify_one();
+                    }
                 }
             }
             let _guard = FinishGuard(&self);
@@ -323,13 +372,45 @@ impl PoolInner {
         }
 
         // Wait for all background workers to release `ctx` before returning.
-        while self.remaining_workers.0.load(Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-        }
+        self.wait_for_workers();
 
         if let Some(payload) = self.panic_payload.lock().unwrap_or_else(|e| e.into_inner()).take() {
             panic::resume_unwind(payload);
         }
+    }
+
+    /// Wait for all background workers to finish the active dispatch.
+    ///
+    /// Fast path: spins briefly with `core::hint::spin_loop()` so uncontended
+    /// microsecond dispatches complete with zero syscalls. If a worker is still
+    /// running (e.g., delayed waking from futex under container/host CPU
+    /// contention), yields briefly and then parks on `done_cv` so the tick
+    /// thread never starves the worker it is waiting on.
+    #[inline]
+    fn wait_for_workers(&self) {
+        if self.remaining_workers.0.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for _ in 0..256 {
+            core::hint::spin_loop();
+            if self.remaining_workers.0.load(Ordering::Acquire) == 0 {
+                return;
+            }
+        }
+        for _ in 0..4 {
+            std::thread::yield_now();
+            if self.remaining_workers.0.load(Ordering::Acquire) == 0 {
+                return;
+            }
+        }
+        self.caller_waiting.0.store(true, Ordering::SeqCst);
+        if self.remaining_workers.0.load(Ordering::SeqCst) != 0 {
+            let mut guard = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.remaining_workers.0.load(Ordering::Acquire) != 0 {
+                guard = self.done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.caller_waiting.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -361,6 +442,7 @@ impl ForkJoinPool {
             dispatch_lock: Mutex::new(()),
             generation: CachePadded(AtomicU64::new(0)),
             remaining_workers: CachePadded(AtomicUsize::new(0)),
+            caller_waiting: CachePadded(AtomicBool::new(false)),
             sleeping_workers: CachePadded(AtomicUsize::new(0)),
             park_signal: CachePadded(AtomicBool::new(false)),
             aborted: CachePadded(AtomicBool::new(false)),
@@ -373,6 +455,8 @@ impl ForkJoinPool {
                 shutdown: false,
             }),
             sleep_cv: Condvar::new(),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(num_threads - 1);
@@ -512,7 +596,15 @@ impl ForkJoinPool {
         let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(len);
         // SAFETY: `MaybeUninit<T>` requires no initialization.
         unsafe { out.set_len(len) };
-        let init_flags: Vec<AtomicBool> = (0..len).map(|_| AtomicBool::new(false)).collect();
+        let needs_drop = std::mem::needs_drop::<T>();
+        // Only allocate init tracking when `T` actually has a destructor;
+        // `Relaxed` stores suffice because `dispatch_raw`'s Release/Acquire
+        // completion barrier synchronizes all writes before `Drop` can run.
+        let init_flags: Vec<AtomicBool> = if needs_drop {
+            (0..len).map(|_| AtomicBool::new(false)).collect()
+        } else {
+            Vec::new()
+        };
 
         /// Ensures partially initialized slots are dropped (and uninitialized
         /// slots are never dropped) if any worker panics during `for_each_index`.
@@ -523,12 +615,13 @@ impl ForkJoinPool {
         }
         impl<T> Drop for PartialInitGuard<'_, T> {
             fn drop(&mut self) {
-                if !self.armed {
+                if !self.armed || self.init_flags.is_empty() {
                     return;
                 }
                 for i in 0..self.out.len() {
-                    if self.init_flags[i].load(Ordering::Acquire) {
-                        // SAFETY: slot `i` was initialized before setting `init_flags[i]`.
+                    if self.init_flags[i].load(Ordering::Relaxed) {
+                        // SAFETY: slot `i` was initialized before setting `init_flags[i]`,
+                        // and `dispatch_raw` synchronized all workers before unwinding.
                         unsafe { self.out[i].assume_init_drop() };
                     }
                 }
@@ -551,7 +644,7 @@ impl ForkJoinPool {
         let mut guard = PartialInitGuard {
             out: &mut out,
             init_flags: &init_flags,
-            armed: true,
+            armed: needs_drop,
         };
 
         self.for_each_index(len, |idx| {
@@ -560,7 +653,9 @@ impl ForkJoinPool {
             unsafe {
                 ptr.write_at(idx, val);
             }
-            guard.init_flags[idx].store(true, Ordering::Release);
+            if needs_drop {
+                guard.init_flags[idx].store(true, Ordering::Relaxed);
+            }
         });
 
         // All `len` elements completed without panic; disarm drop guard and convert.
@@ -833,6 +928,40 @@ mod tests {
         assert!(inits.load(Ordering::Relaxed) >= 1 && inits.load(Ordering::Relaxed) <= 4);
         for (i, &v) in items.iter().enumerate() {
             assert_eq!(v, i as u32 + 10);
+        }
+    }
+
+    #[test]
+    fn delayed_background_worker_wakes_parked_caller_cleanly() {
+        let pool = ForkJoinPool::with_spin_budget(4, Duration::from_micros(10)).expect("build pool");
+        for round in 0..8 {
+            pool.park_until_next_tick();
+            std::thread::sleep(Duration::from_micros(200));
+            let completed = AtomicUsize::new(0);
+            pool.for_each_index(16, |i| {
+                // Force a background worker (range 1..3) to outlive the caller's
+                // spin window so the caller exercises the `done_cv` futex path.
+                if i == 15 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(completed.load(Ordering::Relaxed), 16, "round {round}");
+        }
+    }
+
+    #[test]
+    fn caller_barrier_parks_and_wakes_promptly_when_worker_delayed() {
+        let pool = ForkJoinPool::with_spin_budget(2, Duration::from_micros(20)).expect("build pool");
+        for round in 0..8usize {
+            let done = AtomicUsize::new(0);
+            pool.for_each_index(2, |idx| {
+                if idx == 1 {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(done.load(Ordering::Relaxed), 2, "round {round}");
         }
     }
 }

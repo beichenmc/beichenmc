@@ -24,6 +24,7 @@ use std::sync::{LazyLock, RwLock};
 
 use mc_data::item::Item;
 use mc_protocol::item::ItemStack;
+use rustc_hash::FxHashMap;
 
 use crate::recipes::{parse_ingredient, parse_result, Ingredient, ResultSpec};
 
@@ -156,10 +157,44 @@ pub fn recipes() -> &'static [CookingRecipe] {
     &RECIPES
 }
 
+/// O(1) vanilla cooking lookup table `[CookingKind as usize][Item.0 as usize]`.
+/// Holds the first matching recipe in vanilla `RECIPES` order for every item.
+static COOKING_LUT: LazyLock<[Box<[Option<&'static CookingRecipe>]>; 4]> = LazyLock::new(|| {
+    let count = Item::count();
+    let mut luts = [
+        vec![None; count].into_boxed_slice(),
+        vec![None; count].into_boxed_slice(),
+        vec![None; count].into_boxed_slice(),
+        vec![None; count].into_boxed_slice(),
+    ];
+    for r in RECIPES.iter() {
+        let slot = &mut luts[r.kind as usize];
+        for id in r.input.item_ids() {
+            if let Some(cell) = slot.get_mut(id as usize)
+                && cell.is_none()
+            {
+                *cell = Some(r);
+            }
+        }
+    }
+    luts
+});
+
+static RECIPE_BY_ID: LazyLock<FxHashMap<&'static str, &'static CookingRecipe>> = LazyLock::new(|| {
+    let mut map = FxHashMap::with_capacity_and_hasher(RECIPES.len(), Default::default());
+    for r in RECIPES.iter() {
+        map.entry(r.id).or_insert(r);
+    }
+    map
+});
+
 /// `RecipeManager.CachedCheck.getRecipeFor` / `RecipeMap.getRecipesFor` →
 /// `findFirst` — the first recipe of `kind` whose ingredient matches.
 /// Datapack cooking recipes are checked first; disabled/masked vanilla ids are skipped.
 pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<&'static CookingRecipe> {
+    if input.is_empty() {
+        return None;
+    }
     if HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
         let dp = DATAPACK_COOKING.read().unwrap_or_else(|e| e.into_inner());
         if let Some(&r) = dp.iter().find(|r| r.kind == kind && r.matches(input)) {
@@ -167,9 +202,15 @@ pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<&'static Coo
         }
     }
     let any_disabled = crate::recipes::has_disabled_vanilla();
+    if !any_disabled {
+        return COOKING_LUT[kind as usize]
+            .get(input.item.0 as usize)
+            .copied()
+            .flatten();
+    }
     RECIPES.iter().find(|r| {
         r.kind == kind
-            && !(any_disabled && crate::recipes::is_vanilla_disabled(r.id))
+            && !crate::recipes::is_vanilla_disabled(r.id)
             && r.matches(input)
     })
 }
@@ -186,7 +227,7 @@ pub fn recipe_by_id(id: &str) -> Option<&'static CookingRecipe> {
     if crate::recipes::has_disabled_vanilla() && crate::recipes::is_vanilla_disabled(id) {
         return None;
     }
-    RECIPES.iter().find(|r| r.id == id)
+    RECIPE_BY_ID.get(id).copied()
 }
 
 /// `RecipePropertySet` membership for a cooking input set — `AbstractFurnaceMenu
@@ -333,6 +374,18 @@ mod tests {
             find_cooking(CookingKind::Campfire, &stack("minecraft:porkchop")).unwrap().cooking_time,
             600
         );
+    }
+
+    #[test]
+    fn cooking_lut_matches_linear_scan_for_every_item() {
+        for kind in [CookingKind::Smelting, CookingKind::Blasting, CookingKind::Smoking, CookingKind::Campfire] {
+            for id in 0..Item::count() {
+                let s = ItemStack { item: Item(id as u16), count: 1, patch: Default::default() };
+                let fast = find_cooking(kind, &s).map(|r| r.id);
+                let slow = recipes().iter().find(|r| r.kind == kind && r.matches(&s)).map(|r| r.id);
+                assert_eq!(fast, slow, "mismatch for kind={kind:?} item={}", s.item.name());
+            }
+        }
     }
 
     #[test]

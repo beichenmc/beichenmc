@@ -24,10 +24,68 @@ pub struct HistoryEntry {
     pub aabb: Aabb,
 }
 
+/// Compact 32-byte ring slot storing AABB coordinates as `f32` offsets relative
+/// to [`EntityHistory::origin`] (shrinks 40-tick history from ~2,256 B to ~1,320 B
+/// while retaining sub-millimeter precision even at world-border coordinates).
+#[derive(Clone, Copy, Debug)]
+struct CompactHistoryEntry {
+    tick: u64,
+    min_dx: f32,
+    min_dy: f32,
+    min_dz: f32,
+    max_dx: f32,
+    max_dy: f32,
+    max_dz: f32,
+}
+
+impl CompactHistoryEntry {
+    const ZERO: Self = Self {
+        tick: 0,
+        min_dx: 0.0,
+        min_dy: 0.0,
+        min_dz: 0.0,
+        max_dx: 0.0,
+        max_dy: 0.0,
+        max_dz: 0.0,
+    };
+
+    #[inline]
+    fn from_aabb(tick: u64, aabb: Aabb, origin: [f64; 3]) -> Self {
+        Self {
+            tick,
+            min_dx: (aabb.min_x - origin[0]) as f32,
+            min_dy: (aabb.min_y - origin[1]) as f32,
+            min_dz: (aabb.min_z - origin[2]) as f32,
+            max_dx: (aabb.max_x - origin[0]) as f32,
+            max_dy: (aabb.max_y - origin[1]) as f32,
+            max_dz: (aabb.max_z - origin[2]) as f32,
+        }
+    }
+
+    #[inline]
+    fn to_entry(self, origin: [f64; 3]) -> HistoryEntry {
+        HistoryEntry {
+            tick: self.tick,
+            aabb: Aabb {
+                min_x: origin[0] + self.min_dx as f64,
+                min_y: origin[1] + self.min_dy as f64,
+                min_z: origin[2] + self.min_dz as f64,
+                max_x: origin[0] + self.max_dx as f64,
+                max_y: origin[1] + self.max_dy as f64,
+                max_z: origin[2] + self.max_dz as f64,
+            },
+        }
+    }
+}
+
+/// Rebase threshold (blocks) keeping `f32` relative offsets under `~3e-5` block ULP.
+const HISTORY_REBASE_DIST: f64 = 512.0;
+
 /// Fixed-size stack-friendly 40-tick ring buffer of an entity's authoritative AABBs.
 #[derive(Clone, Debug)]
 pub struct EntityHistory {
-    entries: [HistoryEntry; HISTORY_TICKS],
+    origin: [f64; 3],
+    entries: [CompactHistoryEntry; HISTORY_TICKS],
     head: usize,
     len: usize,
 }
@@ -41,15 +99,41 @@ impl Default for EntityHistory {
 impl EntityHistory {
     pub const fn new() -> Self {
         Self {
-            entries: [HistoryEntry { tick: 0, aabb: Aabb::UNIT }; HISTORY_TICKS],
+            origin: [0.0; 3],
+            entries: [CompactHistoryEntry::ZERO; HISTORY_TICKS],
             head: 0,
             len: 0,
         }
     }
 
+    fn rebase(&mut self, new_origin: [f64; 3]) {
+        let sx = (self.origin[0] - new_origin[0]) as f32;
+        let sy = (self.origin[1] - new_origin[1]) as f32;
+        let sz = (self.origin[2] - new_origin[2]) as f32;
+        let start = if self.len < HISTORY_TICKS { 0 } else { self.head };
+        for i in 0..self.len {
+            let e = &mut self.entries[(start + i) % HISTORY_TICKS];
+            e.min_dx += sx;
+            e.min_dy += sy;
+            e.min_dz += sz;
+            e.max_dx += sx;
+            e.max_dy += sy;
+            e.max_dz += sz;
+        }
+        self.origin = new_origin;
+    }
+
     /// Record the entity's AABB at `tick`.
     pub fn push(&mut self, tick: u64, aabb: Aabb) {
-        self.entries[self.head] = HistoryEntry { tick, aabb };
+        if self.len == 0 {
+            self.origin = [aabb.min_x, aabb.min_y, aabb.min_z];
+        } else if (aabb.min_x - self.origin[0]).abs() > HISTORY_REBASE_DIST
+            || (aabb.min_y - self.origin[1]).abs() > HISTORY_REBASE_DIST
+            || (aabb.min_z - self.origin[2]).abs() > HISTORY_REBASE_DIST
+        {
+            self.rebase([aabb.min_x, aabb.min_y, aabb.min_z]);
+        }
+        self.entries[self.head] = CompactHistoryEntry::from_aabb(tick, aabb, self.origin);
         self.head = (self.head + 1) % HISTORY_TICKS;
         if self.len < HISTORY_TICKS {
             self.len += 1;
@@ -78,14 +162,15 @@ impl EntityHistory {
             None
         } else {
             let idx = (self.head + HISTORY_TICKS - 1) % HISTORY_TICKS;
-            Some(self.entries[idx])
+            Some(self.entries[idx].to_entry(self.origin))
         }
     }
 
     /// Iterate all recorded entries (oldest to newest).
     pub fn iter(&self) -> impl Iterator<Item = HistoryEntry> + '_ {
         let start = if self.len < HISTORY_TICKS { 0 } else { self.head };
-        (0..self.len).map(move |i| self.entries[(start + i) % HISTORY_TICKS])
+        let origin = self.origin;
+        (0..self.len).map(move |i| self.entries[(start + i) % HISTORY_TICKS].to_entry(origin))
     }
 
     /// Iterate entries inside `[min_tick ..= max_tick]`.
@@ -1179,5 +1264,27 @@ mod killaura_tests {
             v2.verify_attack(crate::EntityId(2), &EmptyWorld, &atk_b_next, &hist_b, &cfg)
                 .contains(CheckKind::KillAura)
         );
+    }
+
+    #[test]
+    fn compact_entity_history_preserves_world_border_precision_and_rebases() {
+        assert_eq!(std::mem::size_of::<CompactHistoryEntry>(), 32);
+        let mut h = EntityHistory::new();
+        let far_a = Aabb::new(29_999_900.125, 64.0, -29_999_800.375, 29_999_900.725, 65.8, -29_999_799.775);
+        h.push(10, far_a);
+        let got_a = h.latest().unwrap();
+        assert_eq!(got_a.tick, 10);
+        assert!((got_a.aabb.min_x - far_a.min_x).abs() < 1e-5);
+        assert!((got_a.aabb.max_x - far_a.max_x).abs() < 1e-5);
+        assert!((got_a.aabb.min_z - far_a.min_z).abs() < 1e-5);
+
+        // Move > 512 blocks to force origin rebase and verify both entries remain accurate.
+        let far_b = Aabb::new(29_999_000.5, 70.0, -29_999_000.5, 29_999_001.1, 71.8, -29_998_999.9);
+        h.push(11, far_b);
+        let all: Vec<_> = h.iter().collect();
+        assert_eq!(all.len(), 2);
+        assert!((all[0].aabb.min_x - far_a.min_x).abs() < 1e-3);
+        assert!((all[1].aabb.min_x - far_b.min_x).abs() < 1e-5);
+        assert!((all[1].aabb.max_y - far_b.max_y).abs() < 1e-5);
     }
 }

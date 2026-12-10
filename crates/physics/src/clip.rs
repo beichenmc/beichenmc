@@ -5,6 +5,7 @@
 //! `VoxelShape`,
 //! `AABB`.)
 
+use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, Vec3};
 
 use crate::{AabbExt, BlockGetter, Face};
@@ -279,7 +280,7 @@ fn frac(n: f64) -> f64 {
 }
 
 /// Per-voxel consumer of `BlockGetter.clip`: block shape hit vs fluid shape
-/// hit, block wins ties (`<=`).
+/// hit, block wins ties (`<=`). Single `block_state` fetch per voxel.
 fn voxel_hit(
     from: Vec3,
     to: Vec3,
@@ -289,6 +290,9 @@ fn voxel_hit(
     fluid: FluidMode,
 ) -> Option<BlockHit> {
     let state = getter.block_state(pos);
+    if state.is_air() {
+        return None;
+    }
     let block_hit = match mode {
         ShapeMode::Collider => shape_clip(state.collision_shape(), from, to, pos),
         ShapeMode::Outline => shape_clip(state.outline_shape(), from, to, pos),
@@ -300,7 +304,7 @@ fn voxel_hit(
             shape_clip(if tagged { &CUBE } else { &[] }, from, to, pos)
         }
     };
-    let fluid_hit = fluid_clip(getter, pos, from, to, fluid);
+    let fluid_hit = fluid_clip(getter, pos, state, from, to, fluid);
     match (block_hit, fluid_hit) {
         (Some(b), Some(f)) => {
             let db = dist_sqr(from, b.location);
@@ -361,6 +365,7 @@ fn shape_clip(parts: &[mc_data::math::Aabb], from: Vec3, to: Vec3, pos: BlockPos
 fn fluid_clip(
     getter: &dyn BlockGetter,
     pos: BlockPos,
+    state: BlockState,
     from: Vec3,
     to: Vec3,
     mode: FluidMode,
@@ -368,7 +373,6 @@ fn fluid_clip(
     if mode == FluidMode::None {
         return None;
     }
-    let state = getter.block_state(pos);
     let phys = state.physics();
     if !phys.has_fluid {
         return None;

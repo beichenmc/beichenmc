@@ -49,6 +49,106 @@ fn corner_fiddles_cached(cache: &mut [CornerCacheEntry; 2048], seed: i64, cx: i3
     fiddles
 }
 
+/// Compute the argmin of the 8 squared corner distances for `zoom_quart_memo` in exact
+/// IEEE-754 order `((dz + fz)^2 + (dy + fy)^2) + (dx + fx)^2` using precomputed `tz2` and
+/// `tx2` and branchless non-FMA AVX-512/AVX2 vector ops (`EG9`).
+#[inline(always)]
+fn zoom_argmin_8(
+    tz2: &[f64; 8],
+    fy: &[f64; 8],
+    tx2: &[f64; 8],
+    fract_y: f64,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            return unsafe { zoom_argmin_8_avx512(tz2, fy, tx2, fract_y) };
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            return unsafe { zoom_argmin_8_avx2(tz2, fy, tx2, fract_y) };
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { zoom_argmin_8_avx2(tz2, fy, tx2, fract_y) };
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let (fy0, fy1) = (fract_y, fract_y - 1.0);
+        let dy = [fy0, fy0, fy1, fy1, fy0, fy0, fy1, fy1];
+        let mut min_i = 0usize;
+        let ty0 = dy[0] + fy[0];
+        let mut min_fiddled = (tz2[0] + ty0 * ty0) + tx2[0];
+        for i in 1..8 {
+            let ty = dy[i] + fy[i];
+            let d = (tz2[i] + ty * ty) + tx2[i];
+            if min_fiddled > d {
+                min_i = i;
+                min_fiddled = d;
+            }
+        }
+        min_i
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn zoom_argmin_8_avx2(
+    tz2: &[f64; 8],
+    fy: &[f64; 8],
+    tx2: &[f64; 8],
+    fract_y: f64,
+) -> usize {
+    use std::arch::x86_64::*;
+    let dy = _mm256_setr_pd(fract_y, fract_y, fract_y - 1.0, fract_y - 1.0);
+    let ty0 = _mm256_add_pd(dy, unsafe { _mm256_loadu_pd(fy.as_ptr()) });
+    let d0 = _mm256_add_pd(
+        _mm256_add_pd(unsafe { _mm256_loadu_pd(tz2.as_ptr()) }, _mm256_mul_pd(ty0, ty0)),
+        unsafe { _mm256_loadu_pd(tx2.as_ptr()) },
+    );
+
+    let ty1 = _mm256_add_pd(dy, unsafe { _mm256_loadu_pd(fy.as_ptr().add(4)) });
+    let d1 = _mm256_add_pd(
+        _mm256_add_pd(unsafe { _mm256_loadu_pd(tz2.as_ptr().add(4)) }, _mm256_mul_pd(ty1, ty1)),
+        unsafe { _mm256_loadu_pd(tx2.as_ptr().add(4)) },
+    );
+
+    let m4 = _mm256_min_pd(d0, d1);
+    let m2 = _mm256_min_pd(m4, _mm256_permute2f128_pd::<0x01>(m4, m4));
+    let m1 = _mm256_min_pd(m2, _mm256_permute_pd::<0x5>(m2));
+    let mask0 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(d0, m1)) as u32;
+    let mask1 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(d1, m1)) as u32;
+    ((mask1 << 4) | mask0).trailing_zeros() as usize
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx2")]
+#[inline]
+unsafe fn zoom_argmin_8_avx512(
+    tz2: &[f64; 8],
+    fy: &[f64; 8],
+    tx2: &[f64; 8],
+    fract_y: f64,
+) -> usize {
+    use std::arch::x86_64::*;
+    let (fy0, fy1) = (fract_y, fract_y - 1.0);
+    let dy = _mm512_setr_pd(fy0, fy0, fy1, fy1, fy0, fy0, fy1, fy1);
+    let ty = _mm512_add_pd(dy, unsafe { _mm512_loadu_pd(fy.as_ptr()) });
+    let d = _mm512_add_pd(
+        _mm512_add_pd(unsafe { _mm512_loadu_pd(tz2.as_ptr()) }, _mm512_mul_pd(ty, ty)),
+        unsafe { _mm512_loadu_pd(tx2.as_ptr()) },
+    );
+    // Reduce minimum across all 8 lanes in registers; `eq_mask.trailing_zeros()`
+    // selects the lowest lane attaining the minimum (exact strict-`>` tie-break).
+    let m4 = _mm512_min_pd(d, _mm512_shuffle_f64x2::<0b01_00_11_10>(d, d));
+    let m2 = _mm512_min_pd(m4, _mm512_shuffle_f64x2::<0b10_11_00_01>(m4, m4));
+    let m1 = _mm512_min_pd(m2, _mm512_permute_pd::<0x55>(m2));
+    let eq_mask = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(d, m1);
+    eq_mask.trailing_zeros() as usize
+}
+
 #[inline]
 pub fn zoom_quart_memo(memo: &mut ZoomFiddleMemo, biome_zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
     let abs_x = x.wrapping_sub(2);
@@ -89,31 +189,26 @@ pub fn zoom_quart_memo(memo: &mut ZoomFiddleMemo, biome_zoom_seed: i64, x: i32, 
             }
         });
         memo.cell = Some(cell);
+        memo.xz_sub = u8::MAX;
     }
-    let fract_x = (abs_x & 3) as f64 * 0.25;
-    let fract_y = (abs_y & 3) as f64 * 0.25;
-    let fract_z = (abs_z & 3) as f64 * 0.25;
-    let (fx0, fx1) = (fract_x, fract_x - 1.0);
-    let (fy0, fy1) = (fract_y, fract_y - 1.0);
-    let (fz0, fz1) = (fract_z, fract_z - 1.0);
-    let dx = [fx0, fx0, fx0, fx0, fx1, fx1, fx1, fx1];
-    let dy = [fy0, fy0, fy1, fy1, fy0, fy0, fy1, fy1];
-    let dz = [fz0, fz1, fz0, fz1, fz0, fz1, fz0, fz1];
-    let mut dists = [0.0f64; 8];
-    for i in 0..8 {
-        let tz = dz[i] + memo.fz[i];
-        let ty = dy[i] + memo.fy[i];
-        let tx = dx[i] + memo.fx[i];
-        dists[i] = tz * tz + ty * ty + tx * tx;
-    }
-    let mut min_i = 0usize;
-    let mut min_fiddled = dists[0];
-    for i in 1..8 {
-        if min_fiddled > dists[i] {
-            min_i = i;
-            min_fiddled = dists[i];
+    let xz_sub = (((abs_x & 3) << 2) | (abs_z & 3)) as u8;
+    if memo.xz_sub != xz_sub {
+        let fx0 = (abs_x & 3) as f64 * 0.25;
+        let fx1 = fx0 - 1.0;
+        let fz0 = (abs_z & 3) as f64 * 0.25;
+        let fz1 = fz0 - 1.0;
+        let dx = [fx0, fx0, fx0, fx0, fx1, fx1, fx1, fx1];
+        let dz = [fz0, fz1, fz0, fz1, fz0, fz1, fz0, fz1];
+        for i in 0..8 {
+            let tx = dx[i] + memo.fx[i];
+            let tz = dz[i] + memo.fz[i];
+            memo.tx2[i] = tx * tx;
+            memo.tz2[i] = tz * tz;
         }
+        memo.xz_sub = xz_sub;
     }
+    let fract_y = (abs_y & 3) as f64 * 0.25;
+    let min_i = zoom_argmin_8(&memo.tz2, &memo.fy, &memo.tx2, fract_y);
     (
         parent_x + ((min_i >> 2) as i32),
         parent_y + (((min_i >> 1) & 1) as i32),
@@ -143,6 +238,12 @@ impl<'a> BiomeManager<'a> {
     /// `ServerLevel`).
     pub fn for_seed(source: &'a BiomeSource, sampler: &'a Sampler, world_seed: i64) -> Self {
         Self::new(source, sampler, obfuscate_seed(world_seed))
+    }
+
+    /// The obfuscated biome zoom seed held by this manager.
+    #[inline(always)]
+    pub fn zoom_seed(&self) -> i64 {
+        self.biome_zoom_seed
     }
 
     /// `BiomeManager.getBiome` (`BiomeManager`).
@@ -209,13 +310,31 @@ fn corner_fiddles(seed: i64, x_random: i32, y_random: i32, z_random: i32) -> [f6
 }
 
 
-/// The corner fiddles of the last parent cell [`zoom_quart_memo`] used, keyed by (seed, parent cell).
-#[derive(Clone, Copy, Default)]
+/// The corner fiddles of the last parent cell [`zoom_quart_memo`] used, keyed by (seed, parent cell),
+/// plus cached `(dx + fx)^2` and `(dz + fz)^2` reused across vertical Y steps in the same `(x, z)` column.
+#[derive(Clone, Copy)]
 pub struct ZoomFiddleMemo {
     cell: Option<(i64, i32, i32, i32)>,
+    xz_sub: u8,
     fx: [f64; 8],
     fy: [f64; 8],
     fz: [f64; 8],
+    tx2: [f64; 8],
+    tz2: [f64; 8],
+}
+
+impl Default for ZoomFiddleMemo {
+    fn default() -> Self {
+        Self {
+            cell: None,
+            xz_sub: u8::MAX,
+            fx: [0.0; 8],
+            fy: [0.0; 8],
+            fz: [0.0; 8],
+            tx2: [0.0; 8],
+            tz2: [0.0; 8],
+        }
+    }
 }
 
 /// `BiomeManager.getFiddle` (`BiomeManager`).

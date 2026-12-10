@@ -913,7 +913,9 @@ fn mob_attacker(server: &ServerState, eid: i32) -> Option<SpearAttacker> {
 fn enemy_memory(server: &ServerState, attacker: i32) -> Option<&std::collections::HashMap<i32, i64>> {
     match server.players().players.get(&attacker) {
         Some(p) => Some(&p.recent_kinetic_enemies),
-        None => server.entity_of(attacker).map(|e| &e.recent_kinetic_enemies),
+        None => server
+            .entity_of(attacker)
+            .and_then(|e| e.recent_kinetic_enemies.as_deref()),
     }
 }
 
@@ -921,7 +923,9 @@ fn enemy_memory_mut(server: &mut ServerState, attacker: i32) -> Option<&mut std:
     if server.players().players.contains_key(&attacker) {
         return server.players_mut().players.get_mut(&attacker).map(|p| &mut p.recent_kinetic_enemies);
     }
-    server.entity_of_mut(attacker).map(|e| &mut e.recent_kinetic_enemies)
+    server
+        .entity_of_mut(attacker)
+        .map(|e| e.recent_kinetic_enemies.get_or_insert_with(Default::default).as_mut())
 }
 
 /// `LivingEntity.wasRecentlyStabbed` (`LivingEntity`).

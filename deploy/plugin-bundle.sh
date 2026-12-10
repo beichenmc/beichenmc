@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Package or install any BeichenMC guest component.
-#   plugin-bundle.sh <name> bundle <checkout> <out dir>
+#   plugin-bundle.sh <name> bundle <checkout> <out dir> [--tier x86_64-v3|x86_64-v4|aarch64]
 #   plugin-bundle.sh <name> install <server root> <bundle>
+#
+# Target tier selection for `bundle` (highest priority first):
+#   1. `--tier <tier>` CLI flag (`x86_64-v3`, `x86_64-v4`, `aarch64`)
+#   2. `BEICHEN_PLUGIN_TARGET_CPU` (explicit Cranelift CPU preset override)
+#   3. `BEICHEN_PLUGIN_TIER` env var (`x86_64-v3`, `x86_64-v4`, `aarch64`)
+#   4. Default: `x86-64-v3` (backward compatible)
 #
 # Bundles contain <name>.cwasm (AOT-compiled via beichen-plugin-compile),
 # manifest.txt (SHA-256 verification manifest), <name>.toml, and <name>/ seeded data.
@@ -74,10 +80,48 @@ merge_manifest_entry() {
 
 bundle() {
   local co=$1 out=$2
+  shift 2
+  local cli_tier=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --tier)
+        cli_tier=${2:?--tier requires a value (x86_64-v3|x86_64-v4|aarch64)}
+        shift 2
+        ;;
+      --tier=*)
+        cli_tier=${1#--tier=}
+        shift
+        ;;
+      *)
+        echo "unknown bundle option: $1" >&2
+        exit 2
+        ;;
+    esac
+  done
+
   local target=${BEICHEN_PLUGIN_WASM_DIR:-$co/plugins/target}
   local wasm=$target/wasm32-wasip2/release/$name.wasm
-  local target_cpu=${BEICHEN_PLUGIN_TARGET_CPU:-x86-64-v3}
+  local target_cpu=${BEICHEN_PLUGIN_TARGET_CPU:-}
   local target_triple=${BEICHEN_PLUGIN_TARGET:-}
+  local effective_tier=${cli_tier:-${BEICHEN_PLUGIN_TIER:-}}
+  if [ -n "$cli_tier" ] || [ -z "$target_cpu" ]; then
+    case "${effective_tier:-x86_64-v3}" in
+      x86_64-v3|x86-64-v3)
+        target_cpu="x86-64-v3"
+        ;;
+      x86_64-v4|x86-64-v4)
+        target_cpu="x86-64-v4"
+        ;;
+      aarch64|arm64|neoverse-n1)
+        target_cpu="neoverse-n1"
+        [ -z "$target_triple" ] && target_triple="aarch64-unknown-linux-gnu"
+        ;;
+      *)
+        echo "unsupported plugin tier '$effective_tier' (expected x86_64-v3, x86_64-v4, or aarch64)" >&2
+        exit 2
+        ;;
+    esac
+  fi
   [ -f "$wasm" ] || { echo "no $wasm (build the release guest first: cargo build --release --target wasm32-wasip2 -p $name, from plugins/)" >&2; exit 2; }
   local compiler
   compiler=$(resolve_compiler "$co")
@@ -89,7 +133,7 @@ bundle() {
   [ -d "$co/plugins/$name/data" ] && cp -r "$co/plugins/$name/data/." "$out/$name/"
   local sha
   sha=$(verify_manifest_entry "$out/manifest.txt" "$out/$name.cwasm" "$name.cwasm")
-  echo "bundle: $(git -C "$co" rev-parse --short=9 HEAD) $name.cwasm sha256 ${sha:0:16} -> $out"
+  echo "bundle: $(git -C "$co" rev-parse --short=9 HEAD) $name.cwasm cpu=$target_cpu sha256 ${sha:0:16} -> $out"
 }
 
 keep() {
@@ -154,7 +198,12 @@ install_bundle() {
 }
 
 case ${2:-} in
-  bundle) bundle "${3:?checkout required}" "${4:?output directory required}" ;;
+  bundle)
+    co=${3:?checkout required}
+    out=${4:?output directory required}
+    shift 4
+    bundle "$co" "$out" "$@"
+    ;;
   install) install_bundle "${3:?server root required}" "${4:?bundle required}" ;;
-  *) echo "usage: $0 <name> bundle|install <checkout|server root> <out dir|bundle>" >&2; exit 2 ;;
+  *) echo "usage: $0 <name> bundle|install <checkout|server root> <out dir|bundle> [--tier x86_64-v3|x86_64-v4|aarch64]" >&2; exit 2 ;;
 esac

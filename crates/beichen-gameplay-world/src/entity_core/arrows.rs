@@ -436,7 +436,7 @@ pub(super) fn arrow_dist_sq(a: Vec3, b: Vec3) -> f64 {
 /// target's feet distance from `from` (`AbstractArrow`). Returns
 /// `(eid, clip point)` in that order.
 pub(super) fn arrow_entity_hits(
-    server: &beichen_state::ServerState,
+    server: &mut beichen_state::ServerState,
     eid: i32,
     from: Vec3,
     to: Vec3,
@@ -449,9 +449,31 @@ pub(super) fn arrow_entity_hits(
     // `ProjectileUtil.computeMargin` on the post-increment tick count
     // (`ServerLevel.tickNonPassenger` bumps `tickCount` before `entity.tick()`).
     let margin = mc_physics::spawn_margin(tick_count) as f64;
+    let sweep = Aabb::new(
+        from.x.min(to.x),
+        from.y.min(to.y),
+        from.z.min(to.z),
+        from.x.max(to.x),
+        from.y.max(to.y),
+        from.z.max(to.z),
+    )
+    .inflated_uniform(margin + mc_physics::EPS);
+    let nearby_eids = server.level_mut(level).entities.nearby_entity_eids_in_order(sweep);
+    let mut nearby_players: Vec<i32> = Vec::new();
+    crate::host::find_nearby_player_position(
+        server,
+        level,
+        (sweep.min_x - 0.5, sweep.min_z - 0.5),
+        (sweep.max_x + 0.5, sweep.max_z + 0.5),
+        |pid, _, _, _| {
+            nearby_players.push(pid);
+            None::<()>
+        },
+    );
+    let srv = &*server;
     let getter = ProjectileWorld {
-        world: &server.level(level).world,
-        border: server.level(level).border.bounds(),
+        world: &srv.level(level).world,
+        border: srv.level(level).border.bounds(),
     };
     let block_clip = |a: Vec3, b: Vec3| {
         mc_physics::clip_including_border(
@@ -463,31 +485,36 @@ pub(super) fn arrow_entity_hits(
         )
         .map(|hit| hit.location)
     };
-    let blocked = OwnerBlock::new(server, owner, left_owner);
-    let excluded = |id: i32| blocked.blocks(server, id);
+    let blocked = OwnerBlock::new(srv, owner, left_owner);
+    let excluded = |id: i32| blocked.blocks(srv, id);
     let owner_name = owner
-        .and_then(|o| server.players().players.get(&o))
+        .and_then(|o| srv.players().players.get(&o))
         .map(|p| p.identity.name.as_str());
     let mut hits: Vec<(f64, i32, Vec3)> = Vec::new();
-    for (pid, p) in server.players().players.iter() {
+    for pid in nearby_players {
+        let Some(p) = srv.players().players.get(&pid) else { continue };
         if p.level != level
             || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
             || p.dead
-            || excluded(*pid)
+            || p.pos.y + 2.0 < sweep.min_y
+            || p.pos.y > sweep.max_y
+            || excluded(pid)
         {
             continue;
         }
         // `AbstractArrow.canHitEntity` (`AbstractArrow`): a player owner's
         // arrow passes a teammate whose team has friendly fire off (`Player.canHarmPlayer`).
-        if owner_name.is_some_and(|name| !server.players().scoreboard.can_harm(name, &p.identity.name)) {
+        if owner_name.is_some_and(|name| !srv.players().scoreboard.can_harm(name, &p.identity.name)) {
             continue;
         }
         let bb = beichen_player::movement::player_box(p.pose, p.pos);
         if let Some(loc) = margin_hit_point(bb, margin, from, to, project_surface, &block_clip) {
-            hits.push((arrow_dist_sq(from, p.pos), *pid, loc));
+            hits.push((arrow_dist_sq(from, p.pos), pid, loc));
         }
     }
-    for e in server.level(level).entities.iter() {
+    let entities = &srv.level(level).entities;
+    for id in nearby_eids {
+        let Some(e) = entities.get(id) else { continue };
         if e.removed || e.eid == eid {
             continue;
         }
@@ -725,6 +752,11 @@ pub(super) fn push_stuck_meta(server: &mut beichen_state::ServerState, eid: i32,
 
 pub(super) fn arrow_minecart_hit(server: &beichen_state::ServerState, eid: i32) -> Option<i32> {
     let level = server.entity_level(eid);
+    let entities = &server.level(level).entities;
+    let tnt_carts = entities.tnt_minecart_eids();
+    if tnt_carts.is_empty() {
+        return None;
+    }
     let (pos, vel, tick_count) = {
         let e = server.entity_of(eid)?;
         (e.pos, e.vel, e.tick_count())
@@ -732,7 +764,8 @@ pub(super) fn arrow_minecart_hit(server: &beichen_state::ServerState, eid: i32) 
     let prev = Vec3::new(pos.x - vel.x, pos.y - vel.y, pos.z - vel.z);
     let margin = mc_physics::spawn_margin(tick_count) as f64;
     let mut best: Option<(i32, f64)> = None;
-    for e in server.level(level).entities.iter() {
+    for &cart_eid in tnt_carts {
+        let Some(e) = entities.get(cart_eid) else { continue };
         if e.removed || e.kind != EntityKind::TntMinecart {
             continue;
         }
@@ -1043,7 +1076,9 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
         }
         return true;
     }
-    if let Some(shooter) = owner {
+    if let Some(shooter) = owner
+        && server.listens(beichen_state::hooks::EventKind::ProjectileHit)
+    {
         let mut g = server.take_game_slot();
         if let Some(g) = g.as_mut() {
             g.on_projectile_hit(server.as_host_ops_mut(), shooter, victim);

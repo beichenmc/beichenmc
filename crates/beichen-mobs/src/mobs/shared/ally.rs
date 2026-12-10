@@ -97,8 +97,26 @@ impl AllyTable {
 
     #[inline]
     pub fn record_entity(&mut self, server: &beichen_state::ServerState, entity: &NonPlayerEntity) {
+        let has_teams = !self.entity_teams.is_empty();
+        // Fast path: when no scoreboard teams exist on entities, only tamed pets,
+        // owned vexes, and liked-player allays can ever produce an AllyEntry.
+        if !has_teams {
+            let EntData::Mob(mob) = &entity.data else {
+                return;
+            };
+            if !matches!(
+                mob.variant,
+                MobVariant::Wolf { tame: true, owner: Some(_), .. }
+                    | MobVariant::Cat { tame: true, owner: Some(_), .. }
+                    | MobVariant::Parrot { tame: true, owner: Some(_), .. }
+                    | MobVariant::Vex { owner: Some(_), .. }
+                    | MobVariant::Allay { liked_player: Some(_), .. }
+            ) {
+                return;
+            }
+        }
         let mut entry = AllyEntry::default();
-        if !self.entity_teams.is_empty() {
+        if has_teams {
             entry.team = self.entity_teams.get(&entity.uuid).copied().unwrap_or_default();
         }
         if let EntData::Mob(mob) = &entity.data {

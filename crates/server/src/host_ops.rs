@@ -141,7 +141,7 @@ impl HostOps for Server {
     }
 
     #[inline]
-    fn take_plugin_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>> {
+    fn take_plugin_prewarm(&mut self) -> Option<beichen_state::hooks::PluginPrewarmHandle> {
         self.0.services.plugin_prewarm.take()
     }
 

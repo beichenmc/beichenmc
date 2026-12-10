@@ -562,27 +562,21 @@ impl LevelAccess for LevelCtx<'_> {
     }
 
     fn block_loot_hook(&mut self, table: &str, drops: &mut Vec<ItemStack>) {
-        if !self
-            .game
-            .as_ref()
-            .map(|g| g.listens().has(beichen_state::hooks::EventKind::Loot))
-            .unwrap_or(false)
-        {
+        let Some(mode) = self.game.as_deref_mut() else {
+            return;
+        };
+        if !mode.listens().has(beichen_state::hooks::EventKind::Loot) {
             return;
         }
-        let mut g = self.game.take();
-        if let Some(mode) = g.as_mut() {
-            mode.on_loot(beichen_state::hooks::LootInfo {
-                table,
-                killer: None,
-                tool: None,
-                killed_by_lightning: false,
-                // Block drops have no entity victim at all.
-                victim_is_baby: false,
-                drops,
-            });
-        }
-        *self.game = g;
+        mode.on_loot(beichen_state::hooks::LootInfo {
+            table,
+            killer: None,
+            tool: None,
+            killed_by_lightning: false,
+            // Block drops have no entity victim at all.
+            victim_is_baby: false,
+            drops,
+        });
     }
 
     /// `LeavesDecayEvent` veto/add for the world sim's leaf random tick
@@ -595,38 +589,31 @@ impl LevelAccess for LevelCtx<'_> {
         state: BlockState,
         extra_drops: &mut Vec<ItemStack>,
     ) {
-        if !self
-            .game
-            .as_ref()
-            .map(|g| g.listens().has(beichen_state::hooks::EventKind::LeavesDecay))
-            .unwrap_or(false)
-        {
+        let Some(mode) = self.game.as_deref_mut() else {
+            return;
+        };
+        if !mode.listens().has(beichen_state::hooks::EventKind::LeavesDecay) {
             return;
         }
-        let mut g = self.game.take();
-        if let Some(mode) = g.as_mut() {
-            mode.on_leaves_decay(beichen_state::hooks::LeavesDecayInfo {
-                pos,
-                state,
-                extra_drops,
-                level: self.level.id,
-            });
-        }
-        *self.game = g;
+        mode.on_leaves_decay(beichen_state::hooks::LeavesDecayInfo {
+            pos,
+            state,
+            extra_drops,
+            level: self.level.id,
+        });
     }
 
     /// `PortalCreateEvent` veto for the world sim's fire path
     /// (`BaseFireBlock.onPlace`): the ctx runs `try_light_portal` inside its
     /// own borrow, so the mode is asked through the `game` slice it holds.
     fn portal_create_allowed(&mut self, pos: BlockPos, reason: &str) -> bool {
-        let level = self.level.id;
-        let mut g = self.game.take();
-        let allow = g
-            .as_mut()
-            .map(|g| g.portal_create_allowed_in(level, pos, reason))
-            .unwrap_or(true);
-        *self.game = g;
-        allow
+        let Some(g) = self.game.as_deref_mut() else {
+            return true;
+        };
+        if !g.listens().has(beichen_state::hooks::EventKind::PortalCreate) {
+            return true;
+        }
+        g.portal_create_allowed_in(self.level.id, pos, reason)
     }
 
     fn block_piston_allowed(
@@ -638,64 +625,44 @@ impl LevelAccess for LevelCtx<'_> {
         moved_to: &[BlockPos],
         destroyed: &[BlockPos],
     ) -> bool {
-        if self.game.is_none() {
+        let Some(g) = self.game.as_deref_mut() else {
             return true;
-        }
-        let world_key = self.level.dimension_name.clone();
-        let mut g = self.game.take();
-        let allow = g
-            .as_mut()
-            .map(|g| {
-                g.block_piston_allowed(
-                    &world_key,
-                    piston,
-                    direction,
-                    extending,
-                    moved_from,
-                    moved_to,
-                    destroyed,
-                )
-            })
-            .unwrap_or(true);
-        *self.game = g;
-        allow
+        };
+        g.block_piston_allowed(
+            &self.level.dimension_name,
+            piston,
+            direction,
+            extending,
+            moved_from,
+            moved_to,
+            destroyed,
+        )
     }
 
     fn block_from_to_allowed(&mut self, from: BlockPos, to: BlockPos, fluid: &str) -> bool {
-        if self.game.is_none() {
+        let Some(g) = self.game.as_deref_mut() else {
             return true;
-        }
-        let world_key = self.level.dimension_name.clone();
-        let mut g = self.game.take();
-        let allow = g
-            .as_mut()
-            .map(|g| g.block_from_to_allowed(&world_key, from, to, fluid))
-            .unwrap_or(true);
-        *self.game = g;
-        allow
+        };
+        g.block_from_to_allowed(&self.level.dimension_name, from, to, fluid)
     }
 
     fn block_spread_allowed(&mut self, source: BlockPos, target: BlockPos, block: &str) -> bool {
-        if self.game.is_none() {
+        let Some(g) = self.game.as_deref_mut() else {
             return true;
-        }
-        let world_key = self.level.dimension_name.clone();
-        let mut g = self.game.take();
-        let allow = g
-            .as_mut()
-            .map(|g| g.block_spread_allowed(&world_key, source, target, block))
-            .unwrap_or(true);
-        *self.game = g;
-        allow
+        };
+        g.block_spread_allowed(&self.level.dimension_name, source, target, block)
     }
 
     /// `InventoryPickupItemEvent` veto for the hopper's ground pickup
     /// (`HopperBlockEntity.suckInItems`), answered through the same slice.
     fn hopper_pickup_allowed(&mut self, pos: BlockPos, stack: &ItemStack) -> bool {
-        let mut g = self.game.take();
-        let allow = g.as_mut().map(|g| g.hopper_pickup_allowed(pos, stack)).unwrap_or(true);
-        *self.game = g;
-        allow
+        let Some(g) = self.game.as_deref_mut() else {
+            return true;
+        };
+        if !g.listens().has(beichen_state::hooks::EventKind::HopperPickup) {
+            return true;
+        }
+        g.hopper_pickup_allowed(pos, stack)
     }
 
     /// `GameEvent.Context.sourceEntity` flags for

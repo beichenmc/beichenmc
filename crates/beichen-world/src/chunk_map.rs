@@ -371,6 +371,11 @@ impl<'a> BlockGetter for CachedWorld4x4<'a> {
     }
 
     #[inline]
+    fn has_moving_pistons(&self) -> bool {
+        !self.world.moving_pistons.is_empty()
+    }
+
+    #[inline]
     fn collision_border(&self) -> Option<BorderBox> {
         self.world.collision_border
     }

@@ -79,11 +79,18 @@ pub struct LootPool {
     pub bonus_rolls: NumberProvider,
 }
 
+/// Pre-resolved `minecraft:item` entry payload (`Item::from_name` done once at parse time).
+#[derive(Debug)]
+pub struct ItemEntry {
+    pub name: String,
+    pub item: Option<mc_data::item::Item>,
+}
+
 /// `LootPoolEntryContainer`.
 #[derive(Debug)]
 pub enum Entry {
-    /// `minecraft:item` (LootItem) — the inner string is the item name.
-    Item(Singleton<String>),
+    /// `minecraft:item` (LootItem) — pre-resolved `Item` + original name.
+    Item(Singleton<ItemEntry>),
     /// `minecraft:empty` (EmptyLootItem)
     Empty(Singleton<()>),
     /// `minecraft:dynamic` (DynamicLoot) — `name` is a dynamic-drop id.
@@ -1172,10 +1179,11 @@ fn singleton<T>(v: &Value, inner: T) -> P<Singleton<T>> {
 fn parse_entry(v: &Value) -> P<Entry> {
     let ty = req_str(v, "type")?;
     match ty {
-        "minecraft:item" | "item" => Ok(Entry::Item(singleton(
-            v,
-            ns(req_str(v, "name")?),
-        )?)),
+        "minecraft:item" | "item" => {
+            let name = ns(req_str(v, "name")?);
+            let item = mc_data::item::Item::from_name(&name);
+            Ok(Entry::Item(singleton(v, ItemEntry { name, item })?))
+        }
         "minecraft:empty" | "empty" => Ok(Entry::Empty(singleton(v, ())?)),
         "minecraft:dynamic" | "dynamic" => {
             Ok(Entry::Dynamic(singleton(v, ns(req_str(v, "name")?))?))
@@ -1484,7 +1492,7 @@ fn provider_ref(id: &str) -> P<NumberProvider> {
 pub(crate) fn provider_json(id: &str) -> Option<serde_json::Value> {
     static MAP: std::sync::LazyLock<std::collections::HashMap<&'static str, serde_json::Value>> =
         std::sync::LazyLock::new(|| {
-            let assets = crate::tables_data::assets();
+            let assets = crate::tables_data::context_providers();
             assets
                 .context_int_providers
                 .iter()
@@ -1499,7 +1507,7 @@ pub(crate) fn provider_json(id: &str) -> Option<serde_json::Value> {
 /// when `float`, else `context_int_provider` (`Registries.CONTEXT_FLOAT_PROVIDER` /
 /// `CONTEXT_INT_PROVIDER`). `None` when that registry has no such entry.
 pub fn context_provider_json(float: bool, id: &str) -> Option<serde_json::Value> {
-    let assets = crate::tables_data::assets();
+    let assets = crate::tables_data::context_providers();
     let table = if float {
         assets.context_float_providers
     } else {
@@ -1510,7 +1518,7 @@ pub fn context_provider_json(float: bool, id: &str) -> Option<serde_json::Value>
 
 /// The ids of the runtime `context_float_provider` (`float`) or `context_int_provider` registry, in table order.
 pub fn context_provider_ids(float: bool) -> Vec<&'static str> {
-    let assets = crate::tables_data::assets();
+    let assets = crate::tables_data::context_providers();
     let table = if float {
         assets.context_float_providers
     } else {

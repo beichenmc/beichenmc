@@ -31,8 +31,11 @@
 #                        lossless debug=0 while preserving lto="thin" + cgu=1)
 #   PGO_WARN_MISSING   : 1 to pass -C llvm-args=-pgo-warn-missing-function on
 #                        PGO-use builds and log mismatch counts (default: 1)
-#   USE_MOLD           : auto (use mold when installed with a compatible driver),
-#                        1 (require mold), or 0 (disable) (default: auto)
+#   USE_MOLD           : auto (use mold on PGO-gen / non-LLD links when installed),
+#                        1 (require mold on PGO-gen / non-LLD links), or 0 (disable) (default: auto)
+#   USE_LLD_FINAL      : 1 to link final x86_64 dist builds with sysroot rust-lld for
+#                        cdsort, safe ICF, RELR, and 2 MiB hot-text segment layout (default: 1)
+#   PACK_RELR          : 1 to pass -Wl,-z,pack-relative-relocs (glibc >= 2.36; default: 1)
 #   PARALLEL_TIERS     : auto (2-way concurrent tiers when >=2 tiers & >=24 GiB RAM),
 #                        1 (force 2-way parallel), or 0 (sequential) (default: auto)
 #   FEATURES           : Cargo features for beichen-server (default: wasm-plugins,tls,mimalloc,signal-profiler,vanilla-aot)
@@ -43,7 +46,7 @@
 #   TRAIN_NETHER_R     : Nether PGO training radius (default: 192)
 #   TRAIN_END_R        : End PGO training radius (default: 192)
 #   TRAIN_THREADS      : Worldgen threads during PGO training (default: 4)
-#   TRAIN_CLIENTS      : Loopback Java 26.4 bot clients during PGO live tick phase (default: 4)
+#   TRAIN_CLIENTS      : Loopback Java 26.4 bot clients during PGO live tick phase (default: 8)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -76,10 +79,17 @@ if [ -z "${PGO_GEN_PROFILE:-}" ]; then
 fi
 PGO_WARN_MISSING="${PGO_WARN_MISSING:-1}"
 USE_MOLD="${USE_MOLD:-auto}"
+USE_LLD_FINAL="${USE_LLD_FINAL:-1}"
+PACK_RELR="${PACK_RELR:-1}"
 PARALLEL_TIERS="${PARALLEL_TIERS:-auto}"
 FEATURES="${FEATURES:-wasm-plugins,tls,mimalloc,signal-profiler,vanilla-aot}"
 NO_DEFAULT_FEATURES="${NO_DEFAULT_FEATURES:-1}"
 JOBS="${JOBS:-10}"
+
+if [ "$BOLT" = "1" ] && [ "$MFS" = "1" ]; then
+  echo "[build-tiers] note: forcing MFS=0 when BOLT=1 (MFS conflicts with BOLT function splitting)."
+  MFS=0
+fi
 
 CARGO_FEAT_ARGS=()
 if [ "$NO_DEFAULT_FEATURES" = "1" ]; then
@@ -93,7 +103,40 @@ TRAIN_OVERWORLD_R="${TRAIN_OVERWORLD_R:-256}"
 TRAIN_NETHER_R="${TRAIN_NETHER_R:-192}"
 TRAIN_END_R="${TRAIN_END_R:-192}"
 TRAIN_THREADS="${TRAIN_THREADS:-4}"
-TRAIN_CLIENTS="${TRAIN_CLIENTS:-4}"
+TRAIN_CLIENTS="${TRAIN_CLIENTS:-8}"
+
+# True when the build host supports x86-64-v4 (AVX-512F/VL/BW/DQ) so PGO
+# training can compile at x86-64-v4 when x86_64-v4 is among the requested tiers.
+host_supports_avx512() {
+  [ -r /proc/cpuinfo ] || return 1
+  local flags
+  flags=$(awk -F: '/^flags[[:space:]]*:/ { print $2; exit }' /proc/cpuinfo)
+  case " $flags " in
+    *" avx512f "*) ;;
+    *) return 1 ;;
+  esac
+  case " $flags " in
+    *" avx512vl "*) ;;
+    *) return 1 ;;
+  esac
+  case " $flags " in
+    *" avx512bw "*) ;;
+    *) return 1 ;;
+  esac
+  case " $flags " in
+    *" avx512dq "*) ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# True when the comma-separated FEATURES list enables `signal-profiler`.
+features_has_signal_profiler() {
+  case ",${FEATURES}," in
+    *,signal-profiler,*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 case "$HOST_ARCH" in
   aarch64|arm64) HOST_TRIPLE="aarch64-unknown-linux-gnu" ;;
@@ -185,12 +228,18 @@ if [ "$PGO" = "1" ]; then
 
     case "$HOST_ARCH" in
       aarch64|arm64)
-        TRAIN_CPU="$AARCH64_TARGET_CPU"
+        TRAIN_CPU="${TRAIN_CPU:-$AARCH64_TARGET_CPU}"
         TRAIN_FEATURES=""
         TRAIN_ENV_VAR="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
         ;;
       *)
-        TRAIN_CPU="x86-64-v3"
+        if [ -z "${TRAIN_CPU:-}" ]; then
+          if [[ " $TIERS " == *" x86_64-v4 "* ]] && host_supports_avx512; then
+            TRAIN_CPU="x86-64-v4"
+          else
+            TRAIN_CPU="x86-64-v3"
+          fi
+        fi
         TRAIN_FEATURES="-C target-feature=+aes,+pclmulqdq"
         TRAIN_ENV_VAR="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
         ;;
@@ -286,12 +335,38 @@ build_one_tier() {
       ;;
   esac
 
-  resolve_mold_linker "$triple" "$linker_env"
+  # Final x86_64 release builds default to rustc's sysroot rust-lld (no clang
+  # required — works natively on WSL2 Ubuntu 24.04) so PGO call-graph profile
+  # sorting (cdsort), safe ICF, RELR dynamic relocations, and 2 MiB-aligned
+  # hot `.text` segments are applied. Non-x86_64 or USE_LLD_FINAL=0 can still
+  # opt into mold via resolve_mold_linker.
+  LINKER_OVERRIDE=""
+  MOLD_LINK_FLAGS=""
+  local lld_final_active="no"
+  if [ "$triple" = "x86_64-unknown-linux-gnu" ] && [ "$USE_LLD_FINAL" = "1" ]; then
+    lld_final_active="yes"
+    # Override any user ~/.cargo/config.toml linker wrapper (e.g. cc-mold) so
+    # rustc's `-B<sysroot>/bin/gcc-ld -fuse-ld=lld` actually invokes sysroot rust-lld.
+    if [ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" ]; then
+      LINKER_OVERRIDE="cc"
+    fi
+  else
+    resolve_mold_linker "$triple" "$linker_env"
+  fi
   local flags="$BASE_FLAGS -C target-cpu=$cpu"
   if [ -n "$extra_target_features" ]; then
     flags="$flags $extra_target_features"
   fi
-  if [ -n "$MOLD_LINK_FLAGS" ]; then
+  if [ "$lld_final_active" = "yes" ]; then
+    flags="$flags -C link-arg=-Wl,--call-graph-profile-sort=cdsort"
+    flags="$flags -C link-arg=-Wl,--icf=safe"
+    if [ "$PACK_RELR" = "1" ]; then
+      flags="$flags -C link-arg=-Wl,-z,pack-relative-relocs"
+    fi
+    flags="$flags -C link-arg=-Wl,-z,keep-text-section-prefix"
+    flags="$flags -C link-arg=-Wl,-z,separate-loadable-segments"
+    flags="$flags -C link-arg=-Wl,-z,max-page-size=0x200000"
+  elif [ -n "$MOLD_LINK_FLAGS" ]; then
     flags="$flags $MOLD_LINK_FLAGS"
   fi
   local mfs_active="no"
@@ -300,7 +375,7 @@ build_one_tier() {
     if [ "$PGO_WARN_MISSING" = "1" ]; then
       flags="$flags -C llvm-args=-pgo-warn-missing-function"
     fi
-    if [ "$MFS" = "1" ] && [ "$triple" = "x86_64-unknown-linux-gnu" ]; then
+    if [ "$MFS" = "1" ] && [ "$BOLT" != "1" ] && [ "$triple" = "x86_64-unknown-linux-gnu" ]; then
       flags="$flags -C llvm-args=-split-machine-functions"
       mfs_active="yes"
     fi
@@ -310,7 +385,7 @@ build_one_tier() {
   fi
 
   local tdir="$WORK_DIR/target-$tier"
-  echo "[build-tiers] building tier=$tier triple=$triple cpu=$cpu jobs=$tier_jobs pgo=$([ -n "$MERGED_PROF" ] && echo yes || echo no) mfs=$mfs_active bolt=$([ "$BOLT" = "1" ] && echo yes || echo no) mold=$([ -n "$MOLD_LINK_FLAGS" ] && echo yes || echo no)"
+  echo "[build-tiers] building tier=$tier triple=$triple cpu=$cpu jobs=$tier_jobs pgo=$([ -n "$MERGED_PROF" ] && echo yes || echo no) mfs=$mfs_active bolt=$([ "$BOLT" = "1" ] && echo yes || echo no) linker=$([ "$lld_final_active" = "yes" ] && echo rust-lld || ([ -n "$MOLD_LINK_FLAGS" ] && echo mold || echo default))"
 
   local extra_env=()
   extra_env+=("$env_var=$flags")
@@ -347,6 +422,8 @@ build_one_tier() {
         echo "[build-tiers] applying llvm-bolt with $BOLT_FDATA -> $dst"
         "$BOLT_BIN" "$dst" -o "$dst.bolt" \
           --data="$BOLT_FDATA" \
+          --lite=1 \
+          --hugify \
           --reorder-blocks=ext-tsp \
           --reorder-functions=cdsort \
           --split-functions \
@@ -364,16 +441,23 @@ build_one_tier() {
       echo "[build-tiers] Convert via: perf2bolt -p perf.data -o beichenmc.fdata $dst  (then rebuild with BOLT=1 BOLT_FDATA=beichenmc.fdata)"
     fi
   fi
+  # Preserve `.symtab` (`--strip-debug`) when `signal-profiler` is enabled so
+  # in-process stack walks resolve dependency symbols; otherwise strip `.symtab`
+  # too (`--strip-all`) while retaining the detached `.debug` sidecar.
+  local strip_flag="--strip-all"
+  if features_has_signal_profiler; then
+    strip_flag="--strip-debug"
+  fi
   if command -v "$objcopy_bin" >/dev/null 2>&1; then
     (
       cd "$OUT_DIR"
       "$objcopy_bin" --only-keep-debug "beichenmc-$tier" "beichenmc-$tier.debug"
-      "$strip_bin" --strip-debug "beichenmc-$tier"
+      "$strip_bin" "$strip_flag" "beichenmc-$tier"
       "$objcopy_bin" --add-gnu-debuglink="beichenmc-$tier.debug" "beichenmc-$tier"
     )
     ls -lh "$dst.debug"
   else
-    "$strip_bin" --strip-debug "$dst"
+    "$strip_bin" "$strip_flag" "$dst"
   fi
   chmod +x "$dst"
   ls -lh "$dst"

@@ -1216,6 +1216,27 @@ pub fn armor_pieces_for<'a>(p: &beichen_player::Player, guard: &'a ArmorPiecesGu
     armor_pieces
 }
 
+/// Fast zero-allocation check for whether `stack` carries any enchantment entry
+/// (`minecraft:enchantments` or `minecraft:stored_enchantments` on books).
+#[inline]
+pub fn stack_has_enchantments(stack: &ItemStack) -> bool {
+    if stack.patch.added().is_empty() {
+        return false;
+    }
+    if let Some(DataComponent::Enchantments(l)) = stack.patch.get(mc_data::components::ENCHANTMENTS) {
+        if !l.is_empty() {
+            return true;
+        }
+    }
+    if stack.item.name() == "minecraft:enchanted_book"
+        && let Some(DataComponent::Enchantments(l)) =
+            stack.patch.get(mc_data::components::STORED_ENCHANTMENTS)
+    {
+        return !l.is_empty();
+    }
+    false
+}
+
 /// Merge an item's default components + patch into one `Compound` keyed by
 /// `minecraft:<component>` — what `mc_rules` reads for enchant protection.
 /// Only the enchant-relevant `minecraft:enchantments` compound is built;
@@ -1223,25 +1244,28 @@ pub fn armor_pieces_for<'a>(p: &beichen_player::Player, guard: &'a ArmorPiecesGu
 /// missing as absent).
 pub fn stack_components(reg: &mc_rules::enchant::Enchantments, stack: &ItemStack) -> Compound {
     let mut c = Compound::new();
-    // Patch enchantments first (authoritative over defaults).
-    let mut levels: Option<Vec<(i32, i32)>> = None;
-    if let Some(DataComponent::Enchantments(l)) = stack.patch.get(mc_data::components::ENCHANTMENTS) {
-        levels = Some(l.clone());
+    if stack.patch.added().is_empty() {
+        return c;
     }
-    if levels.is_none() {
-        levels = Some(beichen_menu::enchantments_for_crafting(stack));
-    }
-    if let Some(list) = levels {
+    let slice: Option<&[(i32, i32)]> =
+        if let Some(DataComponent::Enchantments(l)) = stack.patch.get(mc_data::components::ENCHANTMENTS) {
+            Some(l.as_slice())
+        } else if stack.item.name() == "minecraft:enchanted_book"
+            && let Some(DataComponent::Enchantments(l)) =
+                stack.patch.get(mc_data::components::STORED_ENCHANTMENTS)
+        {
+            Some(l.as_slice())
+        } else {
+            None
+        };
+    if let Some(list) = slice
+        && !list.is_empty()
+    {
         let mut m = Compound::new();
-        for (entry_id, lvl) in list {
-            // `enchantments` component stores plain `minecraft:enchantment`
-            // synced-registry indices (`Enchantment.STREAM_CODEC` =
-            // `holderRegistry` writes the raw id).
+        for &(entry_id, lvl) in list {
             if entry_id < 0 {
                 continue;
             }
-            // The per-server registry's order (vanilla entries, then pack
-            // entries), the same list the client receives.
             if let Some(n) = reg.name_of(entry_id) {
                 m.insert(n.to_string(), Tag::Int(lvl));
             }
@@ -1260,6 +1284,9 @@ pub fn stack_enchant_attribute_modifiers(
     stack: &ItemStack,
     slot: EquipmentSlot,
 ) -> Vec<attributes::EnchantAttributeModifier> {
+    if !stack_has_enchantments(stack) {
+        return Vec::new();
+    }
     let comps = stack_components(&server.core().enchantments, stack);
     let mut out = Vec::new();
     attributes::collect_enchant_attribute_modifiers(&server.core().enchantments, &comps, slot, &mut out);

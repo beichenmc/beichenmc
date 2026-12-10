@@ -26,7 +26,7 @@ use crate::proto::inventory::{
 use crate::proto::io::BedrockBlockPos;
 use crate::proto::packets::{
     decode_command_request, decode_container_close, decode_request_chunk_radius,
-    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_COMMAND_REQUEST,
+    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_CHAT, PKT_COMMAND_REQUEST,
     PKT_CONTAINER_CLOSE, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST, PKT_MOB_EQUIPMENT,
     PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT, PKT_REQUEST_CHUNK_RADIUS,
     PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
@@ -196,30 +196,12 @@ impl SessionTranslator {
             }
             PKT_TEXT => {
                 if let Ok((_ty, _src, msg)) = self.encoder.codec.decode_text(&pkt.body) {
-                    if let Some(cmd) = msg.strip_prefix('/') {
-                        out.to_java.push(JavaOutbound::from_packet(
-                            js::CHAT_COMMAND,
-                            &jsb::ChatCommand {
-                                command: cmd.to_string(),
-                            },
-                        ));
-                    } else if !msg.is_empty() {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as i64);
-                        out.to_java.push(JavaOutbound::from_packet(
-                            js::CHAT,
-                            &jsb::Chat {
-                                message: msg,
-                                time_stamp: McInstant(now_ms),
-                                salt: 0,
-                                signature: None,
-                                last_seen_offset: 0,
-                                last_seen_acknowledged: BitSet::with_capacity_bits(20),
-                                last_seen_checksum: 0,
-                            },
-                        ));
-                    }
+                    push_java_chat_or_command(&mut out, msg);
+                }
+            }
+            PKT_CHAT => {
+                if let Ok((_author, msg)) = self.encoder.codec.decode_chat(&pkt.body) {
+                    push_java_chat_or_command(&mut out, msg);
                 }
             }
             PKT_COMMAND_REQUEST => {
@@ -885,4 +867,35 @@ fn extract_java_chunk_data(
     }
 
     Ok((sections, block_entities))
+}
+
+/// Translate a Bedrock player chat/command string (from `PKT_TEXT` or `2259+` `PKT_CHAT`)
+/// into the corresponding Java 26.4 `ChatCommand` or `Chat` serverbound packet.
+fn push_java_chat_or_command(out: &mut TranslateOut, msg: String) {
+    if let Some(cmd) = msg.strip_prefix('/') {
+        if !cmd.is_empty() {
+            out.to_java.push(JavaOutbound::from_packet(
+                js::CHAT_COMMAND,
+                &jsb::ChatCommand {
+                    command: cmd.to_string(),
+                },
+            ));
+        }
+    } else if !msg.is_empty() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        out.to_java.push(JavaOutbound::from_packet(
+            js::CHAT,
+            &jsb::Chat {
+                message: msg,
+                time_stamp: McInstant(now_ms),
+                salt: 0,
+                signature: None,
+                last_seen_offset: 0,
+                last_seen_acknowledged: BitSet::with_capacity_bits(20),
+                last_seen_checksum: 0,
+            },
+        ));
+    }
 }

@@ -102,8 +102,9 @@ pub fn mob_equipment_attributes(server: &mut beichen_state::ServerState, eid: i3
         let srv = &*server;
         let Some(e) = srv.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
-        // Avoid allocating when equipment hasn't changed since last tick (common case).
-        if (0..SLOTS.len()).all(|i| mob.living.equipment[SLOTS[i].0] == mob.living.last_equipment[i]) {
+        // O(1) skip when equipment hasn't changed since last tick (common case;
+        // zero memory traffic when both LazyEquipment slots are unallocated).
+        if mob.living.equipment.eq_pair(&mob.living.last_equipment) {
             return;
         }
         (0..SLOTS.len())
@@ -165,7 +166,7 @@ pub fn mob_equipment_attributes(server: &mut beichen_state::ServerState, eid: i3
                 );
                 touched = true;
             }
-            mob.living.last_equipment[i] = stack;
+            mob.living.last_equipment.set_slot(i, stack);
         }
         if touched {
             // The AI body reads movement/step through the cached indices.
@@ -1983,6 +1984,7 @@ pub(crate) fn selector_step(server: &mut beichen_state::ServerState, eid: i32, p
                 controls: &mut mob.ai.controls,
                 actions,
                 random: &mut ai_rng,
+                sensing: None,
             };
             match pass {
                 SelectorPass::Inactive { goals, targets } => {

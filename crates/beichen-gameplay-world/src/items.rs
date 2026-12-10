@@ -177,12 +177,15 @@ pub fn held_stack(server: &beichen_state::ServerState, eid: i32, hand: u8) -> Op
     p.inventory.slots.get(hand_slot(p, hand))?.0.clone()
 }
 
-/// `use_cooldown.seconds` for `item` (patch wins, then defaults).
+/// `use_cooldown.seconds` for `item` (patch wins, honoring explicit removal, then defaults).
 fn use_cooldown_seconds(stack: &ItemStack) -> Option<f32> {
     if let Some(DataComponent::UseCooldown { seconds, .. }) =
         stack.patch.get(mc_data::components::USE_COOLDOWN)
     {
         return Some(*seconds);
+    }
+    if stack.patch.removed().contains(&mc_data::components::USE_COOLDOWN) {
+        return None;
     }
     beichen_menu::defaults::for_item(stack.item)
         .patch
@@ -217,23 +220,7 @@ pub fn cooldown_packet(group: &str, ticks: i32) -> bytes::Bytes {
 /// `ItemCooldowns.isOnCooldown` for the stack actually held in `hand`
 /// (group lookup against that stack's components).
 fn stack_on_cooldown(p: &beichen_player::Player, stack: &ItemStack) -> bool {
-    let group = stack
-        .patch
-        .get(mc_data::components::USE_COOLDOWN)
-        .and_then(|c| match c {
-            DataComponent::UseCooldown { cooldown_group, .. } => {
-                cooldown_group.as_ref().map(|g| g.to_string())
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            beichen_menu::defaults::for_item(stack.item)
-                .patch
-                .get("minecraft:use_cooldown")
-                .and_then(|t| t.as_compound()).and_then(|c| c.get("cooldown_group"))
-                .and_then(|t| t.as_str().map(|s| s.to_string()))
-        })
-        .unwrap_or_else(|| stack.item.name().to_string());
+    let group = cooldown_group_for_stack(p, stack);
     p.item_cooldowns.contains_key(&group)
 }
 
@@ -576,9 +563,11 @@ fn swap_with_equipment_slot(server: &mut beichen_state::ServerState, eid: i32, h
 
 
 /// Parse the *effective* consumable view of a stack: item defaults plus the
-/// patch's `food`/`consumable`/`potion_contents`/`use_remainder` overrides.
+/// patch's `food`/`consumable`/`potion_contents`/`use_remainder` overrides and
+/// explicit component removals.
 pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::ConsumableItem {
     let mut ci = mc_rules::consumables::item_components(stack.item).clone();
+    let removed = stack.patch.removed();
     if let Some(DataComponent::Food { nutrition, saturation, can_always_eat }) =
         stack.patch.get(mc_data::components::FOOD)
     {
@@ -587,30 +576,44 @@ pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::Consumable
             saturation: *saturation,
             can_always_eat: *can_always_eat,
         });
+    } else if removed.contains(&mc_data::components::FOOD) {
+        ci.food = None;
     }
     if let Some(DataComponent::Consumable(c)) = stack.patch.get(mc_data::components::CONSUMABLE) {
         ci.consumable = Some(wire_consumable(c));
+    } else if removed.contains(&mc_data::components::CONSUMABLE) {
+        ci.consumable = None;
     }
     if let Some(DataComponent::PotionContents(pc)) = stack.patch.get(mc_data::components::POTION_CONTENTS) {
         ci.potion_contents = Some(wire_potion_contents(pc));
+    } else if removed.contains(&mc_data::components::POTION_CONTENTS) {
+        ci.potion_contents = None;
     }
     if let Some(DataComponent::Float(v)) = stack.patch.get(mc_data::components::POTION_DURATION_SCALE) {
         ci.potion_duration_scale = *v;
+    } else if removed.contains(&mc_data::components::POTION_DURATION_SCALE) {
+        ci.potion_duration_scale = 1.0;
     }
     if let Some(DataComponent::UseCooldown { seconds, cooldown_group }) =
         stack.patch.get(mc_data::components::USE_COOLDOWN)
     {
         ci.use_cooldown_seconds = Some(*seconds);
         let _ = cooldown_group;
+    } else if removed.contains(&mc_data::components::USE_COOLDOWN) {
+        ci.use_cooldown_seconds = None;
     }
     if let Some(DataComponent::UseRemainder(t)) = stack.patch.get(mc_data::components::USE_REMAINDER) {
         if (t.item as usize) < mc_data::item::Item::count() && t.item > 0 {
             let it = mc_data::item::Item(t.item as u16);
             ci.use_remainder = Some(it.name().to_string());
         }
+    } else if removed.contains(&mc_data::components::USE_REMAINDER) {
+        ci.use_remainder = None;
     }
     if let Some(DataComponent::Int(v)) = stack.patch.get(mc_data::components::OMINOUS_BOTTLE_AMPLIFIER) {
         ci.ominous_bottle_amplifier = Some(*v);
+    } else if removed.contains(&mc_data::components::OMINOUS_BOTTLE_AMPLIFIER) {
+        ci.ominous_bottle_amplifier = None;
     }
     ci
 }
@@ -789,22 +792,23 @@ pub fn after_use_side_effects(server: &mut beichen_state::ServerState, eid: i32,
 }
 
 pub fn cooldown_group_for_stack(_p: &beichen_player::Player, stack: &ItemStack) -> String {
-    stack
+    if let Some(DataComponent::UseCooldown { cooldown_group, .. }) =
+        stack.patch.get(mc_data::components::USE_COOLDOWN)
+    {
+        return cooldown_group
+            .as_ref()
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| stack.item.name().to_string());
+    }
+    if stack.patch.removed().contains(&mc_data::components::USE_COOLDOWN) {
+        return stack.item.name().to_string();
+    }
+    beichen_menu::defaults::for_item(stack.item)
         .patch
-        .get(mc_data::components::USE_COOLDOWN)
-        .and_then(|c| match c {
-            DataComponent::UseCooldown { cooldown_group, .. } => {
-                cooldown_group.as_ref().map(|g| g.to_string())
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            beichen_menu::defaults::for_item(stack.item)
-                .patch
-                .get("minecraft:use_cooldown")
-                .and_then(|t| t.as_compound()).and_then(|c| c.get("cooldown_group"))
-                .and_then(|t| t.as_str().map(|s| s.to_string()))
-        })
+        .get("minecraft:use_cooldown")
+        .and_then(|t| t.as_compound())
+        .and_then(|c| c.get("cooldown_group"))
+        .and_then(|t| t.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| stack.item.name().to_string())
 }
 
@@ -1041,12 +1045,15 @@ pub fn apply_instant(
     }
 }
 
-/// The effective `instrument` component of a stack: the stack patch's id, else
-/// the item default's SNBT name (`minecraft:goat_horn` ships
-/// `instrument:"minecraft:ponder_goat_horn"`).
+/// The effective `instrument` component of a stack: the stack patch's id,
+/// honoring explicit removal, else the item default's SNBT name
+/// (`minecraft:goat_horn` ships `instrument:"minecraft:ponder_goat_horn"`).
 pub fn instrument_of(stack: &ItemStack) -> Option<&'static mc_rules::consumables::Instrument> {
     if let Some(DataComponent::Instrument(id)) = stack.patch.get(mc_data::components::INSTRUMENT) {
         return mc_rules::consumables::instrument_by_id(*id);
+    }
+    if stack.patch.removed().contains(&mc_data::components::INSTRUMENT) {
+        return None;
     }
     beichen_menu::defaults::for_item(stack.item)
         .patch
@@ -1986,11 +1993,13 @@ pub fn handle_select_bundle_item(server: &mut beichen_state::ServerState, player
 /// stack runs `Item.inventoryTick`. `CompassItem.inventoryTick`
 /// (`CompassItem`) is the only ported item with an inventory tick.
 pub fn tick_inventory_items(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some(level_id) = server.players().players.get(&eid).map(|p| p.level) else { return };
+    static COMPASS_ITEM: std::sync::LazyLock<Option<mc_data::item::Item>> =
+        std::sync::LazyLock::new(|| mc_data::item::Item::from_name("minecraft:compass"));
+    let Some(compass) = *COMPASS_ITEM else { return };
     let mut updates: Vec<(usize, mc_protocol::item::LodestoneTracker)> = Vec::new();
     {
         let Some(p) = server.players().players.get(&eid) else { return };
-        let lv = server.level(level_id);
+        let lv = server.level(p.level);
         for flat in (0..36)
             .map(beichen_player::Inventory::items_slot)
             .chain(std::iter::once(45))
@@ -1998,7 +2007,7 @@ pub fn tick_inventory_items(server: &mut beichen_state::ServerState, eid: i32) {
             let Some(stack) = p.inventory.slots.get(flat).and_then(|s| s.0.as_ref()) else {
                 continue;
             };
-            if stack.item.name() != "minecraft:compass" {
+            if stack.item != compass {
                 continue;
             }
             let Some(DataComponent::LodestoneTracker(t)) =
@@ -2011,6 +2020,9 @@ pub fn tick_inventory_items(server: &mut beichen_state::ServerState, eid: i32) {
                 updates.push((flat, ticked));
             }
         }
+    }
+    if updates.is_empty() {
+        return;
     }
     for (flat, tracker) in updates {
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
@@ -3253,5 +3265,57 @@ mod lodestone_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(updated.target, Some(target));
         assert!(updated.tracked);
+    }
+
+    #[test]
+    fn component_removals_clear_default_consumable_cooldown_and_instrument() {
+        use super::{consumables_parse, instrument_of, use_cooldown_seconds};
+        use mc_protocol::item::{DataComponentPatch, ItemStack};
+
+        // Golden apple with removed `food` and `consumable` components.
+        let mut apple = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:golden_apple").expect("golden_apple"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        let base = consumables_parse(&apple);
+        assert!(base.food.is_some());
+        assert!(base.consumable.is_some());
+        apple.patch.removed_mut().push(mc_data::components::FOOD);
+        apple.patch.removed_mut().push(mc_data::components::CONSUMABLE);
+        let stripped = consumables_parse(&apple);
+        assert!(stripped.food.is_none(), "removed food component must clear default");
+        assert!(stripped.consumable.is_none(), "removed consumable component must clear default");
+
+        // Chorus fruit with removed `use_cooldown` component.
+        let mut chorus = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:chorus_fruit").expect("chorus_fruit"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        assert!(use_cooldown_seconds(&chorus).is_some());
+        chorus.patch.removed_mut().push(mc_data::components::USE_COOLDOWN);
+        assert!(use_cooldown_seconds(&chorus).is_none(), "removed use_cooldown must clear default");
+        assert!(consumables_parse(&chorus).use_cooldown_seconds.is_none());
+
+        // Mushroom stew with removed `use_remainder` component.
+        let mut stew = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:mushroom_stew").expect("mushroom_stew"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        assert!(consumables_parse(&stew).use_remainder.is_some());
+        stew.patch.removed_mut().push(mc_data::components::USE_REMAINDER);
+        assert!(consumables_parse(&stew).use_remainder.is_none());
+
+        // Goat horn with removed `instrument` component.
+        let mut horn = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:goat_horn").expect("goat_horn"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        assert!(instrument_of(&horn).is_some());
+        horn.patch.removed_mut().push(mc_data::components::INSTRUMENT);
+        assert!(instrument_of(&horn).is_none(), "removed instrument must clear default");
     }
 }

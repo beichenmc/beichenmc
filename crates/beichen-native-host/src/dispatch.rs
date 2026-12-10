@@ -51,15 +51,10 @@ pub(crate) unsafe extern "C" fn host_call_trampoline(
         let scoped = unsafe { &mut *(host_ctx as *mut ScopedHostCtx) };
         let server = unsafe { scoped.server.as_mut() };
         let state = unsafe { &mut *scoped.state };
-        handle_op(server, state, op, req)
+        handle_op(server, state, op, req, resp_cb, resp_ctx)
     }));
     match result {
-        Ok(Ok(bytes)) => {
-            if !bytes.is_empty() {
-                unsafe { emit_bytes(resp_cb, resp_ctx, &bytes) };
-            }
-            STATUS_OK
-        }
+        Ok(Ok(())) => STATUS_OK,
         Ok(Err(rc)) => rc,
         Err(_) => {
             tracing::error!("panic caught inside beichen-native-host dispatch (op={op})");
@@ -73,7 +68,9 @@ fn handle_op(
     state: &mut AddonHostState,
     op: u32,
     req: &[u8],
-) -> Result<Vec<u8>, i32> {
+    resp_cb: Option<WriteBytesFn>,
+    resp_ctx: *mut c_void,
+) -> Result<(), i32> {
     match op {
         HOST_OP_SEND_RAW_PACKET_BIN => {
             if req.len() < 8 {
@@ -84,7 +81,7 @@ fn handle_op(
             let body = Bytes::copy_from_slice(&req[8..]);
             if let Some(p) = server.players().players.get(&eid) {
                 p.conn.send_shared(packet_id, body);
-                Ok(Vec::new())
+                Ok(())
             } else {
                 Err(STATUS_ERR)
             }
@@ -111,7 +108,7 @@ fn handle_op(
             } else if let Some(lvl) = resolve_level(server, world) {
                 server.broadcast_to_level(lvl, packet_id, body);
             }
-            Ok(Vec::new())
+            Ok(())
         }
         HOST_OP_GET_BLOCK_STATE_ID_BIN | HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN => {
             if req.len() < 14 {
@@ -132,14 +129,17 @@ fn handle_op(
                     // Never synchronously block the tick thread on chunk generation/IO;
                     // plugins that explicitly want chunk loading must use `RequestChunk`.
                     let w = &server.level(lvl).world;
-                    if w.chunks.contains_key(&cp) {
+                    if w.is_loaded(cp) {
                         Some(w.block_state(BlockPos::new(x, y, z)).0 as u32)
                     } else {
                         None
                     }
                 })
                 .unwrap_or(u32::MAX);
-            Ok(id.to_le_bytes().to_vec())
+            // FT7: emit 4-byte stack buffer directly (zero heap Vec allocation).
+            let out = id.to_le_bytes();
+            unsafe { emit_bytes(resp_cb, resp_ctx, &out) };
+            Ok(())
         }
         HOST_OP_SET_BLOCK_STATE_ID_BIN => {
             if req.len() < 19 {
@@ -172,7 +172,10 @@ fn handle_op(
                     changed
                 })
                 .unwrap_or(false);
-            Ok(vec![u8::from(ok)])
+            // FT7: emit 1-byte stack buffer directly (zero heap Vec allocation).
+            let out = [u8::from(ok)];
+            unsafe { emit_bytes(resp_cb, resp_ctx, &out) };
+            Ok(())
         }
         HOST_OP_JSON => {
             let parsed: HostRequest = match serde_json::from_slice(req) {
@@ -181,11 +184,19 @@ fn handle_op(
                     let resp = HostResponse::Err {
                         message: format!("invalid json request: {e}"),
                     };
-                    return Ok(serde_json::to_vec(&resp).unwrap_or_default());
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    if !bytes.is_empty() {
+                        unsafe { emit_bytes(resp_cb, resp_ctx, &bytes) };
+                    }
+                    return Ok(());
                 }
             };
             let resp = dispatch_json(server, state, parsed);
-            Ok(serde_json::to_vec(&resp).unwrap_or_default())
+            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            if !bytes.is_empty() {
+                unsafe { emit_bytes(resp_cb, resp_ctx, &bytes) };
+            }
+            Ok(())
         }
         _ => Err(STATUS_UNSUPPORTED),
     }
@@ -375,7 +386,7 @@ pub(crate) fn block_state_string(state: BlockState) -> String {
     let default = state.block().default_state();
     if state.0 != default.0 {
         let mut open = false;
-        for (key, value) in state.properties() {
+        for (key, value) in &state.properties() {
             if default.property(key) == Some(*value) {
                 continue;
             }

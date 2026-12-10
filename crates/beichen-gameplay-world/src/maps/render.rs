@@ -467,11 +467,24 @@ pub(super) fn is_map_item(name: &str) -> bool {
     name == "minecraft:filled_map" || (name != "minecraft:map" && name.ends_with("_map"))
 }
 
+/// O(1) per-`Item.0` LUT for [`is_map_item`] (filled/explorer maps).
+static MAP_ITEM_LUT: LazyLock<Box<[bool]>> = LazyLock::new(|| {
+    (0..mc_data::item::Item::count())
+        .map(|id| is_map_item(mc_data::item::Item(id as u16).name()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+});
+
+#[inline]
+fn is_map_item_fast(item: mc_data::item::Item) -> bool {
+    MAP_ITEM_LUT.get(item.0 as usize).copied().unwrap_or(false)
+}
+
 /// The map id in an inventory slot, when the slot holds a filled/explorer map
 /// with a `map_id` component (`MapItem.getSavedData(ItemStack, Level)`, `MapItem`).
 pub(super) fn map_id_at(inv: &Inventory, flat: usize) -> Option<i32> {
     let stack = inv.slots.get(flat)?.0.as_ref()?;
-    if !is_map_item(stack.item.name()) {
+    if !is_map_item_fast(stack.item) {
         return None;
     }
     match stack.patch.get(mc_data::components::MAP_ID)? {
@@ -516,8 +529,26 @@ fn send_update(server: &mut beichen_state::ServerState, eid: i32, map_id: i32) {
 /// map's pending update (`ServerPlayer.synchronizeSpecialItemUpdates`,
 /// `ServerPlayer`).
 pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some(p) = server.players().players.get(&eid) else { return };
-    let selected = p.inventory.selected as usize;
+    // Fast single-pass scan over the 41 container slots: 0 HashMap lookups and
+    // 0 allocations when the player holds no filled/explorer maps (99%+ of ticks).
+    let (selected, has_any_map) = {
+        let Some(p) = server.players().players.get(&eid) else { return };
+        let lut = &*MAP_ITEM_LUT;
+        let slots = &p.inventory.slots;
+        let has_any = (0..36)
+            .map(Inventory::items_slot)
+            .chain([OFFHAND_FLAT, 8, 7, 6, 5])
+            .any(|flat| {
+                slots
+                    .get(flat)
+                    .and_then(|s| s.0.as_ref())
+                    .is_some_and(|st| lut.get(st.item.0 as usize).copied().unwrap_or(false))
+            });
+        (p.inventory.selected as usize, has_any)
+    };
+    if !has_any_map {
+        return;
+    }
     // `Inventory.tick` (`Inventory`): `i == this.selected ? MAINHAND : null`.
     for i in 0..36 {
         inventory_tick(server, eid, Inventory::items_slot(i), i == selected);

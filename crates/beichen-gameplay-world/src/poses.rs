@@ -28,7 +28,7 @@ use mc_data::math::{Aabb, Vec3};
 /// `LivingEntity.getFluidHeight(FluidTags.WATER)` > 0 at the player's feet —
 /// the port's `is_in_water` probe.
 pub fn feet_in_water(world: &beichen_world::World, pos: Vec3) -> bool {
-    let getter = beichen_player::entity::store::PhysicsWorld { world };
+    let getter = beichen_world::state::CachedWorld4x4::new(world);
     // The player's own 0.6 x 0.6 footprint, shrunk to avoid touching a block
     // diagonally (`Entity.getFluidHeight` walks the box's columns).
     let aabb = Aabb::new(pos.x - 0.3, pos.y, pos.z - 0.3, pos.x + 0.3, pos.y + 0.4, pos.z + 0.3);
@@ -39,7 +39,7 @@ pub fn feet_in_water(world: &beichen_world::World, pos: Vec3) -> bool {
 fn is_under_water(world: &beichen_world::World, pos: Vec3, pose: i32) -> bool {
     // `getEyeY()` for the CURRENT pose (`pose_eye_height`).
     let eye = Vec3::new(pos.x, pos.y + beichen_player::pose_eye_height(pose), pos.z);
-    let getter = beichen_player::entity::store::PhysicsWorld { world };
+    let getter = beichen_world::state::CachedWorld4x4::new(world);
     let aabb = Aabb::new(eye.x - 0.05, eye.y, eye.z - 0.05, eye.x + 0.05, eye.y + 0.05, eye.z + 0.05);
     mc_physics::is_in_water(aabb, &getter)
 }
@@ -69,7 +69,7 @@ pub fn update_swimming(
     let now = if was {
         sprinting && in_water && !passenger
     } else {
-        sprinting && is_under_water(world, p.pos, p.pose) && !passenger && in_water
+        sprinting && !passenger && in_water && is_under_water(world, p.pos, p.pose)
     };
     if now {
         p.shared_flag_bits |= beichen_player::shared_flags::SWIMMING;
@@ -107,11 +107,54 @@ fn desired_pose(p: &Player, swimming: bool) -> i32 {
 /// .makeBoundingBox(position()).deflate(1.0E-7))` — the block shapes only
 /// (vanilla's `noCollision(Entity, AABB)` ignores other entities for this
 /// call).
-fn can_fit(world: &beichen_world::World, pos: Vec3, pose: i32) -> bool {
-    let getter = beichen_player::entity::store::PhysicsWorld { world };
+fn can_fit_cached(getter: &beichen_world::state::CachedWorld4x4<'_>, pos: Vec3, pose: i32) -> bool {
     use mc_physics::AabbExt as _;
     let box_ = beichen_player::movement::player_box(pose, pos).deflated(1.0e-7, 1.0e-7, 1.0e-7);
-    !mc_physics::box_collides(box_, &getter, &[], None)
+    !mc_physics::box_collides(box_, getter, &[], None)
+}
+
+/// Resolve the pose identically to vanilla `Player.updatePlayerPose`, testing the
+/// desired box FIRST whenever `SWIMMING` (0.6×0.6) is a geometric subset of
+/// `desired` so unobstructed ticks run 1 block-collision scan instead of 2.
+fn resolve_pose_checked(
+    world: &beichen_world::World,
+    pos: Vec3,
+    current_pose: i32,
+    desired: i32,
+    spectator: bool,
+    passenger: bool,
+) -> i32 {
+    use beichen_player::pose;
+    let getter = beichen_world::state::CachedWorld4x4::new(world);
+    if spectator || passenger || desired == pose::SLEEPING {
+        if !can_fit_cached(&getter, pos, pose::SWIMMING) {
+            return current_pose;
+        }
+        return if spectator || passenger || can_fit_cached(&getter, pos, desired) {
+            desired
+        } else if can_fit_cached(&getter, pos, pose::CROUCHING) {
+            pose::CROUCHING
+        } else {
+            pose::SWIMMING
+        };
+    }
+    // For STANDING (0.6×1.8), CROUCHING (0.6×1.5), and SWIMMING/FALL_FLYING/SPIN_ATTACK (0.6×0.6),
+    // the SWIMMING box is a subset of `desired`. If `desired` fits, SWIMMING is guaranteed to fit.
+    if can_fit_cached(&getter, pos, desired) {
+        return desired;
+    }
+    if matches!(desired, pose::SWIMMING | pose::FALL_FLYING | pose::SPIN_ATTACK) {
+        // Identical 0.6×0.6 box as SWIMMING -> SWIMMING does not fit either.
+        return current_pose;
+    }
+    if !can_fit_cached(&getter, pos, pose::SWIMMING) {
+        return current_pose;
+    }
+    if desired != pose::CROUCHING && can_fit_cached(&getter, pos, pose::CROUCHING) {
+        pose::CROUCHING
+    } else {
+        pose::SWIMMING
+    }
 }
 
 /// The pose `updatePlayerPose` would pick at `pos`, as a PURE read: it writes
@@ -131,7 +174,6 @@ pub fn pose_at(
     pos: Vec3,
     spectator: bool,
 ) -> i32 {
-    use beichen_player::pose;
     // A plugin-held pose (`player.set-forced-pose`) is the pose wherever the player goes.
     if let Some(forced) = p.forced_pose {
         return forced;
@@ -139,24 +181,15 @@ pub fn pose_at(
     // What `updateSwimming` would decide at `pos` (`Entity`),
     // computed and thrown away instead of stored.
     let swimming = if p.shared_flag_bits & beichen_player::shared_flags::SWIMMING != 0 {
-        p.input_sprint && feet_in_water(world, pos) && p.vehicle.is_none()
+        p.input_sprint && p.vehicle.is_none() && feet_in_water(world, pos)
     } else {
         p.input_sprint
-            && is_under_water(world, pos, p.pose)
             && p.vehicle.is_none()
             && feet_in_water(world, pos)
+            && is_under_water(world, pos, p.pose)
     };
-    if !can_fit(world, pos, pose::SWIMMING) {
-        return p.pose;
-    }
     let desired = desired_pose(p, swimming);
-    if spectator || p.vehicle.is_some() || can_fit(world, pos, desired) {
-        desired
-    } else if can_fit(world, pos, pose::CROUCHING) {
-        pose::CROUCHING
-    } else {
-        pose::SWIMMING
-    }
+    resolve_pose_checked(world, pos, p.pose, desired, spectator, p.vehicle.is_some())
 }
 
 /// `Player.updatePlayerPose` (`Player`):
@@ -199,17 +232,8 @@ pub fn update_player_pose(
         }
         return;
     }
-    if !can_fit(world, p.pos, pose::SWIMMING) {
-        return;
-    }
     let desired = desired_pose(p, swimming);
-    let actual = if spectator || p.vehicle.is_some() || can_fit(world, p.pos, desired) {
-        desired
-    } else if can_fit(world, p.pos, pose::CROUCHING) {
-        pose::CROUCHING
-    } else {
-        pose::SWIMMING
-    };
+    let actual = resolve_pose_checked(world, p.pos, p.pose, desired, spectator, p.vehicle.is_some());
     if p.pose != actual {
         p.pose = actual;
         p.meta_dirty = true;
