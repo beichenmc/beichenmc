@@ -11,7 +11,8 @@
 //! as a `minecraft:end_crystal` `GeneratedEntity` (the proto chunk's entity
 //! list; the live server turns it into a stored entity when the chunk turns
 //! `FULL`). The `TheEndGatewayBlockEntity` exit target
-//! (`EndGatewayFeature`) still has no backing store. The block
+//! (`EndGatewayFeature`) is written onto the proto chunk's gateway
+//! compound (`exit_portal` / `ExactTeleport`). The block
 //! layout is ported in full and the RNG draw the crystal's yaw consumes is
 //! preserved in-stream order (`place_end_spike_at`).
 
@@ -716,13 +717,29 @@ pub fn place_end_gateway(ctx: &mut FeaturePlaceContext, config: &EndGatewayConfi
         }
     }
 
-    // `config.getExit().ifPresent(...)` writes the exit onto the gateway's
-    // `TheEndGatewayBlockEntity` (`EndGatewayFeature`); this crate
-    // has no block-entity store, so `exit`/`exact` only configure the skipped
-    // block entity.
-    let _ = config;
+    // `config.getExit().ifPresent(exit -> { if (level.getBlockEntity(origin)
+    // instanceof TheEndGatewayBlockEntity g) g.setExitPosition(exit,
+    // config.isExitExact()); })` (`EndGatewayFeature`): stored on the proto
+    // chunk's gateway compound in its saved shape (`exit_portal` int array,
+    // `ExactTeleport` byte), which the live gateway loads.
+    if let Some(exit) = config.exit {
+        if let Some(tag) = ctx.level.block_entity_nbt_mut(origin) {
+            write_gateway_exit(tag, exit, config.exact);
+        }
+    }
 
     true
+}
+
+/// `TheEndGatewayBlockEntity.setExitPosition(exit, exact)` in its
+/// `saveAdditional` form.
+pub(crate) fn write_gateway_exit(tag: &mut mc_nbt::Compound, exit: BlockPos, exact: bool) {
+    tag.insert("exit_portal", mc_nbt::Tag::IntArray(vec![exit.x, exit.y, exit.z]));
+    if exact {
+        tag.insert("ExactTeleport", mc_nbt::Tag::Byte(1));
+    } else {
+        tag.remove("ExactTeleport");
+    }
 }
 
 // ---------------------------------------------------------------------------

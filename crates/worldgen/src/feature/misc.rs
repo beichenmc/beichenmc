@@ -6,12 +6,12 @@
 //! plus `configurations/{BlockStateConfiguration,LayerConfiguration,
 //! ReplaceBlockConfiguration} Java`.
 //!
-//! Block-entity payloads (spawner mob ids, chest/brushable loot tables) have no
-//! backing store in this port: every block *state* is written exactly as
-//! vanilla does, and the RNG draws vanilla performs on the way
-//! (`RandomizableContainer.setBlockEntityLootTable`'s `nextLong`,
-//! `SpawnerBlockEntity.setEntityId`'s mob pick) are still consumed so the
-//! decoration stream stays bit-identical.
+//! Block-entity payloads (spawner mob ids, chest/brushable loot tables) are
+//! written onto the level's block-entity compound
+//! (`FeatureLevel::block_entity_nbt_mut`); the RNG draws vanilla performs on
+//! the way (`RandomizableContainer.setBlockEntityLootTable`'s `nextLong`,
+//! `SpawnerBlockEntity.setEntityId`'s mob pick) are consumed even on a level
+//! without a BE store, so the decoration stream stays bit-identical.
 
 use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
@@ -1043,10 +1043,25 @@ fn place_sus_sand(ctx: &mut FeaturePlaceContext, pos: BlockPos) {
         .set_block(pos, block("minecraft:suspicious_sand"), 3);
     // `level.getBlockEntity(pos, BlockEntityType.BRUSHABLE_BLOCK).ifPresent(e ->
     // e.setLootTable(BuiltInLootTables.DESERT_WELL_ARCHAEOLOGY, pos.asLong()))`
-    // (`DesertWellFeature`): the brushable block entity's loot table
-    // has no backing store in this port. The seed is `pos.asLong()` — not a
-    // random draw — so no RNG is skipped.
+    // (`DesertWellFeature`): stored on the proto chunk's brushable block
+    // entity (`BrushableBlockEntity` saves `LootTable` / `LootTableSeed`).
+    // The seed is `pos.asLong()` — not a random draw.
+    if let Some(tag) = ctx.level.block_entity_nbt_mut(pos) {
+        tag.insert(
+            "LootTable",
+            mc_nbt::Tag::String(DESERT_WELL_ARCHAEOLOGY.to_string()),
+        );
+        tag.insert(
+            "LootTableSeed",
+            mc_nbt::Tag::Long(crate::aquifer::block_pos_as_long(pos.x, pos.y, pos.z)),
+        );
+    }
 }
+
+/// `BuiltInLootTables.DESERT_WELL_ARCHAEOLOGY`.
+pub(crate) const DESERT_WELL_ARCHAEOLOGY: &str = "minecraft:archaeology/desert_well";
+/// `BuiltInLootTables.SPAWN_BONUS_CHEST`.
+pub(crate) const SPAWN_BONUS_CHEST: &str = "minecraft:chests/spawn_bonus_chest";
 
 // ---------------------------------------------------------------------------
 // `BonusChestFeature` (`BonusChestFeature`)
@@ -1097,9 +1112,16 @@ pub fn place_bonus_chest(ctx: &mut FeaturePlaceContext) -> bool {
                 // chestPos, BuiltInLootTables.SPAWN_BONUS_CHEST)`
                 // (`BonusChestFeature`) — the chest block entity is
                 // materialised from the proto chunk's DUMMY tag
-                // (`WorldGenRegion`), so one `nextLong` is drawn;
-                // the loot table itself has no backing store here.
-                let _loot_seed = ctx.random.next_long();
+                // (`WorldGenRegion`), so one `nextLong` is drawn and stored
+                // with the table on the chest, resolved on first open.
+                let loot_seed = ctx.random.next_long();
+                if let Some(tag) = ctx.level.block_entity_nbt_mut(chest_pos) {
+                    tag.insert(
+                        "LootTable",
+                        mc_nbt::Tag::String(SPAWN_BONUS_CHEST.to_string()),
+                    );
+                    tag.insert("LootTableSeed", mc_nbt::Tag::Long(loot_seed));
+                }
                 let torch = block("minecraft:torch");
                 for direction in HORIZONTAL_PLANE {
                     //

@@ -1009,6 +1009,44 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
             .and_then(|chunk| chunk.block_entity_nbt_mut(pos))
     }
 
+    /// `LevelReader.getBlockEntity(pos)`: the stored compound, if any.
+    fn block_entity_nbt(&self, pos: BlockPos) -> Option<mc_nbt::Compound> {
+        if !self.in_region(pos.x >> 4, pos.z >> 4) {
+            return None;
+        }
+        self.try_chunk_at(pos.x >> 4, pos.z >> 4)
+            .and_then(|chunk| chunk.block_entity(pos).cloned())
+    }
+
+    /// `EntityBlock.newBlockEntity`'s `{id, x, y, z}` skeleton for a cell
+    /// whose block owns a block entity but has no stored compound yet.
+    fn new_block_entity_nbt(&self, pos: BlockPos) -> Option<mc_nbt::Compound> {
+        if !self.in_region(pos.x >> 4, pos.z >> 4) {
+            return None;
+        }
+        let chunk = self.try_chunk_at(pos.x >> 4, pos.z >> 4)?;
+        let state = chunk.sections.get((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize);
+        if !state.physics().has_block_entity {
+            return None;
+        }
+        let be = state.block().block_entity_type().filter(|be| !be.is_empty())?;
+        let mut tag = mc_nbt::Compound::new();
+        tag.insert("id", mc_nbt::Tag::String(be.to_string()));
+        tag.insert("x", mc_nbt::Tag::Int(pos.x));
+        tag.insert("y", mc_nbt::Tag::Int(pos.y));
+        tag.insert("z", mc_nbt::Tag::Int(pos.z));
+        Some(tag)
+    }
+
+    /// `RandomizableContainer.setLootTable(ResourceKey, seed)` on the proto
+    /// chunk's compound (the template / fossil adapter's no-merge arm).
+    fn set_loot_block_entity(&mut self, pos: BlockPos, loot_table: &str, seed: i64) {
+        if let Some(tag) = FeatureLevel::block_entity_nbt_mut(self, pos) {
+            tag.insert("LootTable", mc_nbt::Tag::String(loot_table.to_string()));
+            tag.insert("LootTableSeed", mc_nbt::Tag::Long(seed));
+        }
+    }
+
     /// `WorldGenRegion.setBlock` (`WorldGenRegion`) +
     /// `ProtoChunk.setBlockState` (`ProtoChunk`).
     #[track_caller]

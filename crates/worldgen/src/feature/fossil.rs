@@ -301,12 +301,12 @@ impl StructureLevel for StructureFeatureLevel<'_> {
             .or_else(|| self.level.borrow().new_block_entity_nbt(pos))
     }
 
-    fn block_entity_nbt_mut(&mut self, _pos: BlockPos) -> Option<&mut Compound> {
-        // The live feature level owns its BE store; the merge below goes
-        // through `set_loot_block_entity` / `set_block_entity_nbt` instead of a
-        // borrowed reference, so this returns `None` (the `placeInWorld` arm
-        // then takes its `set_loot_block_entity` path).
-        None
+    /// `WorldGenRegion.getBlockEntity(pos)` for an in-place edit: forwarded to
+    /// the wrapped feature level's BE store, so `placeInWorld`'s
+    /// `loadWithComponents` merge lands the template's full BE data (not only
+    /// the loot pair). `&mut self` makes the `RefCell` borrow static.
+    fn block_entity_nbt_mut(&mut self, pos: BlockPos) -> Option<&mut Compound> {
+        self.level.get_mut().block_entity_nbt_mut(pos)
     }
 
     /// `RandomizableContainer.setLootTable(ResourceKey, seed)`

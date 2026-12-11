@@ -1393,6 +1393,12 @@ fn sculk_block_attempt_use_charge(
                 );
                 // `level.setBlock(growthPlacement, growthState, 3)`.
                 level.set_block(growth_placement, growth_state, 3);
+                // `WorldGenRegion.setBlock`'s `hasBlockEntity` arm: the
+                // sensor/shrieker gets its block-entity compound in the same
+                // write, so the live chunk registers the shrieker's vibration
+                // listener (warden warnings) on load. Materialise it here for
+                // levels whose `set_block` does not create the skeleton.
+                let _ = level.block_entity_nbt_mut(growth_placement);
             }
             (charge - growth_spawn_cost).max(0)
         } else if random.next_int_bound(spreader.additional_decay_rate) != 0 {

@@ -2291,7 +2291,8 @@ mod tests {
 }
 
 /// `LivingEntity.readAdditionalSaveData`'s `equipment` (`LivingEntity`) for an armour stand: the named
-/// slots, empty slots absent.
+/// slots, empty slots absent. Without `equipment`, the pre-1.21.5 `HandItems` / `ArmorItems` lists
+/// (structure templates such as the taiga armorer's stand, old saves) fill the same slots.
 fn stand_equipment_from(tag: &mc_nbt::Compound) -> [mc_protocol::item::ItemStack; 8] {
     let mut out: [mc_protocol::item::ItemStack; 8] = std::array::from_fn(|_| beichen_world::items_nbt::empty_stack());
     if let Some(equip) = tag.get_compound("equipment") {
@@ -2302,8 +2303,70 @@ fn stand_equipment_from(tag: &mc_nbt::Compound) -> [mc_protocol::item::ItemStack
                 out[slot] = stack;
             }
         }
+    } else {
+        for (slot, stack) in super::living::legacy_equipment_from(tag) {
+            out[slot] = stack;
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod stand_legacy_equipment_tests {
+    use super::*;
+
+    fn legacy_item(id: &str) -> Tag {
+        let mut c = Compound::new();
+        c.put_str("id", id);
+        c.insert("Count", Tag::Byte(1));
+        Tag::Compound(c)
+    }
+
+    /// A pre-1.21.5 armour stand (`HandItems` = `[mainhand, offhand]`, `ArmorItems` = `[feet, legs, chest, head]`)
+    /// loads its gear into the named slots.
+    #[test]
+    fn an_armor_stand_loads_legacy_hand_and_armor_items() {
+        let mut tag = Compound::new();
+        tag.put_str("id", "minecraft:armor_stand");
+        tag.insert(
+            "HandItems",
+            Tag::List(mc_nbt::List(vec![legacy_item("minecraft:iron_sword"), Tag::Compound(Compound::new())])),
+        );
+        tag.insert(
+            "ArmorItems",
+            Tag::List(mc_nbt::List(vec![
+                legacy_item("minecraft:iron_boots"),
+                Tag::Compound(Compound::new()),
+                legacy_item("minecraft:iron_chestplate"),
+                legacy_item("minecraft:iron_helmet"),
+            ])),
+        );
+        let eq = stand_equipment_from(&tag);
+        let name = |i: usize| eq[i].item.name();
+        assert_eq!(name(0), "minecraft:iron_sword");
+        assert!(eq[1].is_empty());
+        assert_eq!(name(2), "minecraft:iron_boots");
+        assert!(eq[3].is_empty());
+        assert_eq!(name(4), "minecraft:iron_chestplate");
+        assert_eq!(name(5), "minecraft:iron_helmet");
+    }
+
+    /// The modern `equipment` compound wins over stale legacy lists.
+    #[test]
+    fn an_armor_stand_prefers_modern_equipment() {
+        let mut head = Compound::new();
+        head.put_str("id", "minecraft:golden_helmet");
+        head.put_int("count", 1);
+        let mut equipment = Compound::new();
+        equipment.insert("head", Tag::Compound(head));
+        let mut tag = Compound::new();
+        tag.put_str("id", "minecraft:armor_stand");
+        tag.insert("equipment", Tag::Compound(equipment));
+        tag.insert("HandItems", Tag::List(mc_nbt::List(vec![legacy_item("minecraft:iron_sword")])));
+        let eq = stand_equipment_from(&tag);
+        assert!(eq[0].is_empty(), "legacy HandItems ignored when equipment is present");
+        assert_eq!(eq[5].item.name(), "minecraft:golden_helmet");
+    }
 }
 
 #[cfg(test)]

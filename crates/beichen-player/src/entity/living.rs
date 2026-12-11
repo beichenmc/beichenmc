@@ -4783,7 +4783,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         for entry in list.iter() {
             let Some(c) = entry.as_compound() else { continue };
             let Some(id) = c.get_str("id") else { continue };
-            let Some(def) = attr::by_name(id) else { continue };
+            let Some(def) = attr_by_save_name(id) else { continue };
             let inst = mob.living.attributes.ensure(def);
             if let Some(base) = num(c, "base") {
                 inst.set_base_value(base);
@@ -4811,11 +4811,20 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
                 }
             }
         }
+    } else if let Some(list) = tag.get_list("Attributes") {
+        // Pre-1.20.5 `Attributes` (structure templates, old saves / datapacks).
+        load_legacy_attributes(&mut mob.living.attributes, list);
     }
     mob.living.effects.clear();
     if let Some(list) = tag.get_list("active_effects") {
         for entry in list.iter() {
             if let Some(inst) = effect_from_nbt(entry) {
+                mob.living.effects.insert(inst.effect, inst);
+            }
+        }
+    } else if let Some(list) = tag.get_list("ActiveEffects") {
+        for entry in list.iter() {
+            if let Some(inst) = legacy_effect_from_nbt(entry) {
                 mob.living.effects.insert(inst.effect, inst);
             }
         }
@@ -4845,6 +4854,12 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
                 mob.living.equipment[slot] = stack;
             }
         }
+    } else {
+        // Pre-1.21.5 per-slot keys (`HandItems`, `ArmorItems`, horse/llama
+        // slots) — structure templates and saves written before `equipment`.
+        for (slot, stack) in legacy_equipment_from(tag) {
+            mob.living.equipment[slot] = stack;
+        }
     }
     // --- Mob.readAdditionalSaveData (Mob)
     // `/summon` merges the given NBT over the entity's constructor state (vanilla
@@ -4860,6 +4875,10 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             if let Some(v) = value.as_f64() {
                 mob.living.drop_chances[slot] = v as f32;
             }
+        }
+    } else {
+        for (slot, chance) in legacy_drop_chances_from(tag) {
+            mob.living.drop_chances[slot] = chance;
         }
     }
     mob.left_handed = bool_of(tag, "LeftHanded").unwrap_or(false);
@@ -6867,6 +6886,186 @@ pub(crate) fn equipment_slot_index(name: &str) -> Option<usize> {
     (0..8).find(|i| equipment_slot_name(*i) == Some(name))
 }
 
+// ---------------------------------------------------------------------------
+// Legacy mob NBT (pre-`equipment` / pre-1.20.5 keys). Structure templates
+// shipped with old `DataVersion`s, datapack templates and old saves still
+// carry these shapes; each reader only runs when the modern key is absent.
+// ---------------------------------------------------------------------------
+
+/// `HandItems` order: `[mainhand, offhand]`.
+const LEGACY_HAND_SLOTS: [usize; 2] = [0, 1];
+/// `ArmorItems` order: `[feet, legs, chest, head]`.
+const LEGACY_ARMOR_SLOTS: [usize; 4] = [2, 3, 4, 5];
+
+/// A stack under a legacy slot key: the 1.20.5+ `{id, count, components}`
+/// codec, or the older `{id, Count, tag}` shape (its `tag.Damage` and
+/// `tag.Enchantments` carried over to components). `None` for the empty
+/// `{}` placeholder, an unknown id or a zero count.
+pub(crate) fn legacy_stack_from_nbt(c: &mc_nbt::Compound) -> Option<ItemStack> {
+    use mc_nbt::{Compound, Tag};
+    c.get_str("id")?;
+    let old_shape = !c.contains_key("count")
+        && !c.contains_key("components")
+        && (c.contains_key("Count") || c.contains_key("tag"));
+    let stack = if old_shape {
+        let mut modern = Compound::new();
+        modern.insert("id", c.get("id")?.clone());
+        modern.put_int("count", num(c, "Count").unwrap_or(1.0) as i32);
+        if let Some(t) = c.get_compound("tag") {
+            let mut comps = Compound::new();
+            if let Some(damage) = num(t, "Damage").filter(|d| *d > 0.0) {
+                comps.put_int("minecraft:damage", damage as i32);
+            }
+            if let Some(list) = t.get_list("Enchantments") {
+                let mut levels = Compound::new();
+                for e in list.iter() {
+                    let Some(ec) = e.as_compound() else { continue };
+                    let (Some(id), Some(lvl)) = (ec.get_str("id"), num(ec, "lvl")) else { continue };
+                    let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
+                    levels.put_int(id, lvl as i32);
+                }
+                if !levels.is_empty() {
+                    comps.insert("minecraft:enchantments", Tag::Compound(levels));
+                }
+            }
+            if !comps.is_empty() {
+                modern.insert("components", Tag::Compound(comps));
+            }
+        }
+        beichen_world::items_nbt::stack_from_nbt(&modern)?
+    } else {
+        beichen_world::items_nbt::stack_from_nbt(c)?
+    };
+    (!stack.is_empty()).then_some(stack)
+}
+
+/// The legacy per-slot equipment keys as `(slot index, stack)` pairs:
+/// `HandItems`, `ArmorItems`, `body_armor_item` / `ArmorItem` / `DecorItem`
+/// (body slot) and `SaddleItem` / a pig-strider `Saddle: 1b` (saddle slot).
+pub(crate) fn legacy_equipment_from(tag: &mc_nbt::Compound) -> Vec<(usize, ItemStack)> {
+    let mut out = Vec::new();
+    for (key, slots) in [("HandItems", &LEGACY_HAND_SLOTS[..]), ("ArmorItems", &LEGACY_ARMOR_SLOTS[..])] {
+        let Some(list) = tag.get_list(key) else { continue };
+        for (entry, &slot) in list.iter().zip(slots) {
+            if let Some(stack) = entry.as_compound().and_then(legacy_stack_from_nbt) {
+                out.push((slot, stack));
+            }
+        }
+    }
+    for key in ["body_armor_item", "ArmorItem", "DecorItem"] {
+        if let Some(stack) = tag.get_compound(key).and_then(legacy_stack_from_nbt) {
+            out.retain(|(slot, _)| *slot != SLOT_BODY);
+            out.push((SLOT_BODY, stack));
+            break;
+        }
+    }
+    if let Some(stack) = tag.get_compound("SaddleItem").and_then(legacy_stack_from_nbt) {
+        out.push((SLOT_SADDLE, stack));
+    } else if bool_of(tag, "Saddle") == Some(true) {
+        if let Some(saddle) = mc_data::item::Item::from_name("minecraft:saddle") {
+            out.push((SLOT_SADDLE, ItemStack { item: saddle, count: 1, patch: DataComponentPatch::default() }));
+        }
+    }
+    out
+}
+
+/// `HandDropChances` (`[mainhand, offhand]`), `ArmorDropChances`
+/// (`[feet, legs, chest, head]`) and `body_armor_drop_chance` as
+/// `(slot index, chance)` pairs.
+pub(crate) fn legacy_drop_chances_from(tag: &mc_nbt::Compound) -> Vec<(usize, f32)> {
+    let mut out = Vec::new();
+    for (key, slots) in [("HandDropChances", &LEGACY_HAND_SLOTS[..]), ("ArmorDropChances", &LEGACY_ARMOR_SLOTS[..])] {
+        let Some(list) = tag.get_list(key) else { continue };
+        for (entry, &slot) in list.iter().zip(slots) {
+            if let Some(v) = entry.as_f64() {
+                out.push((slot, v as f32));
+            }
+        }
+    }
+    if let Some(v) = num(tag, "body_armor_drop_chance") {
+        out.push((SLOT_BODY, v as f32));
+    }
+    out
+}
+
+/// Attribute lookup tolerant of the pre-1.21.2 `generic.` / `player.` /
+/// `zombie.` / `horse.` prefixed ids (`minecraft:generic.max_health`).
+fn attr_by_save_name(id: &str) -> Option<&'static attr::AttributeDef> {
+    if let Some(def) = attr::by_name(id) {
+        return Some(def);
+    }
+    let path = id.strip_prefix("minecraft:").unwrap_or(id);
+    let (_, bare) = path.rsplit_once('.')?;
+    attr::by_name(bare)
+}
+
+/// Pre-1.20.5 `Attributes`: `[{Name, Base, Modifiers: [{Name, Amount,
+/// Operation: 0|1|2, UUID}]}]`.
+fn load_legacy_attributes(attributes: &mut AttributeMap, list: &mc_nbt::List) {
+    for entry in list.iter() {
+        let Some(c) = entry.as_compound() else { continue };
+        let Some(name) = c.get_str("Name").or_else(|| c.get_str("id")) else { continue };
+        let Some(def) = attr_by_save_name(name) else { continue };
+        let inst = attributes.ensure(def);
+        if let Some(base) = num(c, "Base") {
+            inst.set_base_value(base);
+        }
+        let Some(mods) = c.get_list("Modifiers") else { continue };
+        for m in mods.iter() {
+            let Some(mc) = m.as_compound() else { continue };
+            let Some(amount) = num(mc, "Amount") else { continue };
+            let operation = match num(mc, "Operation").map(|op| op as i32) {
+                Some(0) => attr::ModifierOp::AddValue,
+                Some(1) => attr::ModifierOp::AddMultipliedBase,
+                Some(2) => attr::ModifierOp::AddMultipliedTotal,
+                _ => continue,
+            };
+            // The old modifier identity was its UUID; keep it as the id so two
+            // modifiers on one attribute stay distinct.
+            let id = mc
+                .get_int_array("UUID")
+                .and_then(uuid_from_int_array)
+                .map(|u| format!("minecraft:{u}"))
+                .or_else(|| mc.get_str("Name").map(|n| n.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("minecraft:legacy_{}", def.name.trim_start_matches("minecraft:")));
+            if crate::save::is_engine_transient_modifier(&id) {
+                continue;
+            }
+            inst.add_permanent_modifier(attr::AttributeModifier { id, amount, operation });
+        }
+    }
+}
+
+/// Pre-1.20.5 `ActiveEffects` entry: the 1.20.2\u20131.20.4 lowercase shape
+/// (`{id, amplifier, duration, ambient, show_particles, show_icon}`) or the
+/// older numeric one (`{Id, Amplifier, Duration, Ambient, ShowParticles,
+/// ShowIcon}`, `Id` = registry id + 1).
+fn legacy_effect_from_nbt(tag: &mc_nbt::Tag) -> Option<MobEffectInstance> {
+    let c = tag.as_compound()?;
+    let effect = match c.get_str("id") {
+        Some(id) => {
+            let full = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
+            mc_rules::effects::MobEffect::from_name(&full)?.id
+        }
+        None => {
+            let raw = num(c, "Id")? as i64;
+            let id = u16::try_from(raw - 1).ok()?;
+            mc_rules::effects::MobEffect::from_id(id)?.id
+        }
+    };
+    let pick = |a: &str, b: &str| num(c, a).or_else(|| num(c, b));
+    let flag = |a: &str, b: &str| bool_of(c, a).or_else(|| bool_of(c, b));
+    Some(MobEffectInstance {
+        effect,
+        duration: pick("duration", "Duration").unwrap_or(0.0) as i32,
+        amplifier: pick("amplifier", "Amplifier").unwrap_or(0.0) as i32,
+        ambient: flag("ambient", "Ambient").unwrap_or(false),
+        visible: flag("show_particles", "ShowParticles").unwrap_or(true),
+        show_icon: flag("show_icon", "ShowIcon").unwrap_or(true),
+        hidden: Vec::new(),
+    })
+}
+
 /// `VariantUtils.writeVariant` — an `Identifier` string, omitted when the
 /// holder has no key (`holder.unwrapKey().ifPresent`).
 fn write_variant(tag: &mut mc_nbt::Compound, key: &str, variant: &Option<String>) {
@@ -7589,5 +7788,205 @@ mod mob_attribute_save_tests {
         assert!(!a.eq_pair(&b));
         b.set_slot(SLOT_MAINHAND, sword);
         assert!(a.eq_pair(&b));
+    }
+}
+
+#[cfg(test)]
+mod legacy_mob_nbt_tests {
+    use super::*;
+    use mc_nbt::{Compound, List, Tag};
+
+    fn old_item(id: &str, count: i8) -> Tag {
+        let mut c = Compound::new();
+        c.put_str("id", id);
+        c.insert("Count", Tag::Byte(count));
+        Tag::Compound(c)
+    }
+
+    fn new_item(id: &str) -> Tag {
+        let mut c = Compound::new();
+        c.put_str("id", id);
+        c.put_int("count", 1);
+        Tag::Compound(c)
+    }
+
+    fn empty() -> Tag {
+        Tag::Compound(Compound::new())
+    }
+
+    fn floats(v: &[f32]) -> Tag {
+        Tag::List(List(v.iter().map(|f| Tag::Float(*f)).collect()))
+    }
+
+    /// A bastion piglin template written before `equipment` (`HandItems: [{id: golden_sword}, {}]`) loads armed.
+    #[test]
+    fn a_legacy_piglin_template_loads_its_hand_items() {
+        let mut tag = Compound::new();
+        tag.insert("HandItems", Tag::List(List(vec![new_item("minecraft:golden_sword"), empty()])));
+        tag.insert("ArmorItems", Tag::List(List(vec![empty(), empty(), empty(), empty()])));
+        let piglin = mob_from_nbt("minecraft:piglin", &tag).expect("piglin decodes");
+        assert_eq!(piglin.living.equipment[0].item.name(), "minecraft:golden_sword");
+        for slot in 1..8 {
+            assert!(piglin.living.equipment[slot].is_empty(), "slot {slot}");
+        }
+    }
+
+    /// `{id, Count, tag}` stacks: `ArmorItems` is `[feet, legs, chest, head]`, and `tag.Damage` / `tag.Enchantments`
+    /// survive as components.
+    #[test]
+    fn legacy_armor_items_fill_feet_to_head_with_old_shaped_stacks() {
+        let mut helmet = Compound::new();
+        helmet.put_str("id", "minecraft:iron_helmet");
+        helmet.insert("Count", Tag::Byte(1));
+        let mut inner = Compound::new();
+        inner.put_int("Damage", 7);
+        let mut ench = Compound::new();
+        ench.put_str("id", "minecraft:protection");
+        ench.insert("lvl", Tag::Short(2));
+        inner.insert("Enchantments", Tag::List(List(vec![Tag::Compound(ench)])));
+        helmet.insert("tag", Tag::Compound(inner));
+        let mut tag = Compound::new();
+        tag.insert(
+            "ArmorItems",
+            Tag::List(List(vec![
+                old_item("minecraft:iron_boots", 1),
+                old_item("minecraft:iron_leggings", 1),
+                old_item("minecraft:iron_chestplate", 0),
+                Tag::Compound(helmet),
+            ])),
+        );
+        let zombie = mob_from_nbt("minecraft:zombie", &tag).expect("zombie decodes");
+        let eq = &zombie.living.equipment;
+        assert_eq!(eq[2].item.name(), "minecraft:iron_boots");
+        assert_eq!(eq[3].item.name(), "minecraft:iron_leggings");
+        assert!(eq[4].is_empty(), "Count 0 is an empty slot");
+        assert_eq!(eq[5].item.name(), "minecraft:iron_helmet");
+        let saved = beichen_world::items_nbt::stack_to_nbt(&eq[5]);
+        let comps = saved.get_compound("components").expect("helmet components");
+        assert_eq!(comps.get("minecraft:damage").and_then(|t| t.as_f64()), Some(7.0));
+        let levels = comps.get_compound("minecraft:enchantments").expect("enchantments");
+        assert_eq!(levels.get("minecraft:protection").and_then(|t| t.as_f64()), Some(2.0));
+    }
+
+    /// Saddle / body slots: `SaddleItem` → saddle (7); `ArmorItem`, `DecorItem` and `body_armor_item` → body (6);
+    /// a pig's `Saddle: 1b` is a saddle stack.
+    #[test]
+    fn legacy_saddle_and_body_items_land_in_their_slots() {
+        let mut horse = Compound::new();
+        horse.insert("SaddleItem", old_item("minecraft:saddle", 1));
+        horse.insert("ArmorItem", old_item("minecraft:iron_horse_armor", 1));
+        let h = mob_from_nbt("minecraft:horse", &horse).expect("horse decodes");
+        assert_eq!(h.living.equipment[SLOT_SADDLE].item.name(), "minecraft:saddle");
+        assert_eq!(h.living.equipment[SLOT_BODY].item.name(), "minecraft:iron_horse_armor");
+
+        let mut llama = Compound::new();
+        llama.insert("DecorItem", old_item("minecraft:red_carpet", 1));
+        let l = mob_from_nbt("minecraft:llama", &llama).expect("llama decodes");
+        assert_eq!(l.living.equipment[SLOT_BODY].item.name(), "minecraft:red_carpet");
+
+        let mut wolf = Compound::new();
+        wolf.insert("body_armor_item", new_item("minecraft:wolf_armor"));
+        let w = mob_from_nbt("minecraft:wolf", &wolf).expect("wolf decodes");
+        assert_eq!(w.living.equipment[SLOT_BODY].item.name(), "minecraft:wolf_armor");
+
+        let mut pig = Compound::new();
+        pig.insert("Saddle", Tag::Byte(1));
+        let p = mob_from_nbt("minecraft:pig", &pig).expect("pig decodes");
+        assert_eq!(p.living.equipment[SLOT_SADDLE].item.name(), "minecraft:saddle");
+    }
+
+    /// The modern `equipment` compound wins: legacy lists are ignored when it is present.
+    #[test]
+    fn modern_equipment_overrides_legacy_hand_items() {
+        let mut equipment = Compound::new();
+        equipment.insert("mainhand", new_item("minecraft:crossbow"));
+        let mut tag = Compound::new();
+        tag.insert("equipment", Tag::Compound(equipment));
+        tag.insert("HandItems", Tag::List(List(vec![new_item("minecraft:golden_sword"), new_item("minecraft:shield")])));
+        let piglin = mob_from_nbt("minecraft:piglin", &tag).expect("piglin decodes");
+        assert_eq!(piglin.living.equipment[0].item.name(), "minecraft:crossbow");
+        assert!(piglin.living.equipment[1].is_empty());
+    }
+
+    /// `HandDropChances` / `ArmorDropChances` / `body_armor_drop_chance` map onto the slot-indexed chances.
+    #[test]
+    fn legacy_drop_chances_map_to_slots() {
+        let mut tag = Compound::new();
+        tag.insert("HandDropChances", floats(&[2.0, 0.5]));
+        tag.insert("ArmorDropChances", floats(&[0.1, 0.2, 0.3, 0.4]));
+        tag.put_float("body_armor_drop_chance", 0.9);
+        let zombie = mob_from_nbt("minecraft:zombie", &tag).expect("zombie decodes");
+        assert_eq!(zombie.living.drop_chances[..7], [2.0, 0.5, 0.1, 0.2, 0.3, 0.4, 0.9]);
+
+        let mut chances = Compound::new();
+        chances.put_float("mainhand", 0.25);
+        let mut modern = tag.clone();
+        modern.insert("drop_chances", Tag::Compound(chances));
+        let z = mob_from_nbt("minecraft:zombie", &modern).expect("zombie decodes");
+        assert_eq!(z.living.drop_chances[0], 0.25);
+        assert_eq!(z.living.drop_chances[1], DROP_CHANCE_DEFAULT, "legacy lists ignored next to drop_chances");
+    }
+
+    /// `ActiveEffects`: the numeric (`Id` = registry id + 1) and the lowercase string shapes.
+    #[test]
+    fn legacy_active_effects_load() {
+        let mut numeric = Compound::new();
+        numeric.insert("Id", Tag::Byte(1));
+        numeric.insert("Amplifier", Tag::Byte(2));
+        numeric.put_int("Duration", 200);
+        numeric.insert("ShowParticles", Tag::Byte(0));
+        let mut named = Compound::new();
+        named.put_str("id", "minecraft:fire_resistance");
+        named.insert("amplifier", Tag::Byte(0));
+        named.put_int("duration", 999);
+        let mut tag = Compound::new();
+        tag.insert("ActiveEffects", Tag::List(List(vec![Tag::Compound(numeric), Tag::Compound(named)])));
+        let piglin = mob_from_nbt("minecraft:piglin", &tag).expect("piglin decodes");
+        let speed = mc_rules::effects::MobEffect::from_name("minecraft:speed").unwrap().id;
+        let fire = mc_rules::effects::MobEffect::from_name("minecraft:fire_resistance").unwrap().id;
+        let s = piglin.living.effects.get(&speed).expect("speed loaded");
+        assert_eq!((s.amplifier, s.duration, s.visible), (2, 200, false));
+        let f = piglin.living.effects.get(&fire).expect("fire resistance loaded");
+        assert_eq!((f.amplifier, f.duration), (0, 999));
+    }
+
+    /// `Attributes`: `generic.`-prefixed names, `Base`, and integer `Operation` modifiers.
+    #[test]
+    fn legacy_attributes_load_base_and_modifiers() {
+        let mut modifier = Compound::new();
+        modifier.put_str("Name", "Random spawn bonus");
+        modifier.put_double("Amount", 0.5);
+        modifier.put_int("Operation", 1);
+        modifier.insert("UUID", Tag::IntArray(vec![1, 2, 3, 4]));
+        let mut max_health = Compound::new();
+        max_health.put_str("Name", "generic.max_health");
+        max_health.put_double("Base", 30.0);
+        let mut follow = Compound::new();
+        follow.put_str("Name", "minecraft:generic.follow_range");
+        follow.put_double("Base", 16.0);
+        follow.insert("Modifiers", Tag::List(List(vec![Tag::Compound(modifier)])));
+        let mut tag = Compound::new();
+        tag.insert("Attributes", Tag::List(List(vec![Tag::Compound(max_health), Tag::Compound(follow)])));
+        let mut zombie = mob_from_nbt("minecraft:zombie", &tag).expect("zombie decodes");
+        assert_eq!(zombie.living.attributes.ensure(&attr::MAX_HEALTH).base_value(), 30.0);
+        let fr = zombie.living.attributes.ensure(&attr::FOLLOW_RANGE);
+        assert_eq!(fr.base_value(), 16.0);
+        let m = fr
+            .get_modifier("minecraft:00000001-0000-0002-0000-000300000004")
+            .expect("legacy modifier loaded under its UUID id");
+        assert_eq!((m.amount, m.operation), (0.5, attr::ModifierOp::AddMultipliedBase));
+        assert_eq!(zombie.living.health, 30.0, "Health defaults to the loaded max health");
+    }
+
+    /// A 1.20.5\u20131.21.1 lowercase `attributes` entry still names `minecraft:generic.*`.
+    #[test]
+    fn generic_prefixed_modern_attribute_ids_resolve() {
+        let mut entry = Compound::new();
+        entry.put_str("id", "minecraft:generic.movement_speed");
+        entry.put_double("base", 0.4);
+        let mut tag = Compound::new();
+        tag.insert("attributes", Tag::List(List(vec![Tag::Compound(entry)])));
+        let mut zombie = mob_from_nbt("minecraft:zombie", &tag).expect("zombie decodes");
+        assert_eq!(zombie.living.attributes.ensure(&attr::MOVEMENT_SPEED).base_value(), 0.4);
     }
 }
