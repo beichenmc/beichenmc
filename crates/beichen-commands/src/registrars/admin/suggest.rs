@@ -237,6 +237,7 @@ pub fn suggest_source(server: &dyn CommandHost, command: &str, id: i32, src: &co
 }
 
 fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &command::ParseSource) -> Option<CommandSuggestions> {
+    let slash_utf16 = i32::from(command.starts_with('/'));
     let line = command.strip_prefix('/').unwrap_or(command);
     // A line that starts with a separator is no command: the root literal cannot match at cursor 0 (`LiteralCommandNode`
     // reads no name there), so the completion is `Suggestions.empty()`.
@@ -249,11 +250,15 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
     // provider (`HostConfigCommands` suggests the saved config names for `/cargarconfig <nombre>`).
     // `None` = the mode has no opinion and the tree walk below answers.
     if let Some(values) = server.services().game.as_ref().and_then(|g| g.on_command_suggest(line)) {
-        let (start, length) = token_span(line);
+        if values.is_empty() {
+            return Some(CommandSuggestions { id, start: 0, length: 0, suggestions: Vec::new() });
+        }
+        let (start_b, _len_b) = token_span(line);
+        let (start, length) = utf16_suggestion_span(line, start_b, slash_utf16);
         return Some(CommandSuggestions {
             id,
-            start: start as i32,
-            length: length as i32,
+            start,
+            length,
             suggestions: values
                 .into_iter()
                 .map(|text| CommandSuggestionEntry { text, tooltip: None })
@@ -349,13 +354,28 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
     // `Suggestions.create` sorts the merged list with `Suggestion::compareToIgnoreCase` (`Suggestions`, a stable
     // `List.sort`), so `b` and `B` keep the order the provider offered them in.
     out.sort_by(|a, b| compare_ignore_case(a, b));
-    let start = first_start.unwrap_or(start);
+    let start_b = first_start.unwrap_or(start).min(line.len());
+    let (start_u16, length_u16) = utf16_suggestion_span(line, start_b, slash_utf16);
     Some(CommandSuggestions {
         id,
-        start: start as i32,
-        length: (line.len() - start) as i32,
+        start: start_u16,
+        length: length_u16,
         suggestions: out.into_iter().map(|text| CommandSuggestionEntry { tooltip: selector_tooltip(&text), text }).collect(),
     })
+}
+
+/// Convert a UTF-8 byte start offset in `line` (the command after any optional
+/// leading `'/'`) into the `(start, length)` UTF-16 code-unit span expected by
+/// Minecraft's `CommandSuggestions` / Brigadier `StringRange`.
+#[inline]
+pub fn utf16_suggestion_span(line: &str, start_byte: usize, slash_utf16: i32) -> (i32, i32) {
+    let split = start_byte.min(line.len());
+    let head = &line[..split];
+    let tail = &line[split..];
+    (
+        slash_utf16 + head.encode_utf16().count() as i32,
+        tail.encode_utf16().count() as i32,
+    )
 }
 
 /// The tooltip vanilla attaches to an entity-selector suggestion (`EntitySelectorParser.fillSelectorSuggestions`,
@@ -1324,5 +1344,22 @@ mod walk_tests {
         let (parent, start) = cursor_parent(&d, "kill ", &command::ParseSource::level(u8::MAX));
         assert_eq!(start, 5);
         assert!(child_args(&d, parent).contains(&"targets".to_string()));
+    }
+
+    #[test]
+    fn utf16_span_preserves_leading_slash_and_non_ascii_offsets() {
+        // `/op el` -> replace `el` at UTF-16 index 4, length 2 (NOT index 3 which ate the space!)
+        assert_eq!(utf16_suggestion_span("op el", 3, 1), (4, 2));
+        // Command-block input `op el` (no leading slash) -> index 3, length 2
+        assert_eq!(utf16_suggestion_span("op el", 3, 0), (3, 2));
+        // Spanish multibyte UTF-8 characters (`ñ`, `ú` = 2 UTF-8 bytes each, 1 UTF-16 code unit each)
+        let line = "msg ñandú el";
+        let start_b = line.rfind(' ').unwrap() + 1;
+        assert_eq!(start_b, 12, "UTF-8 byte offset is 12");
+        assert_eq!(utf16_suggestion_span(line, start_b, 1), (11, 2));
+        // Astral-plane emoji (`😀` = 4 UTF-8 bytes, 2 UTF-16 code units)
+        let emoji_line = "say 😀 hi";
+        let start_e = emoji_line.rfind(' ').unwrap() + 1;
+        assert_eq!(utf16_suggestion_span(emoji_line, start_e, 1), (8, 2));
     }
 }

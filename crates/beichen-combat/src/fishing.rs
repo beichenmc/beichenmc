@@ -33,7 +33,6 @@ use mc_protocol::Encode;
 use mc_physics::AabbExt;
 
 use beichen_player::entity::store::{EntData, FishHookState, NonPlayerEntity, PhysicsWorld, ProjectileWorld};
-use beichen_state::entity_util::EYE_HEIGHT;
 use beichen_player::conn::ConnExt;
 use beichen_state::ServerState;
 use crate::host::CombatOps as _;
@@ -228,7 +227,7 @@ pub fn rod_use(server: &mut ServerState, player_id: i32, hand: u8, stack: &ItemS
 fn cast(server: &mut ServerState, player_id: i32, stack: &ItemStack) {
     let reg: &mc_rules::enchant::Enchantments = &server.core().enchantments;
     let Some(p) = server.players().players.get(&player_id) else { return };
-    let (pos, y_rot, x_rot, level) = (p.pos, p.y_rot, p.x_rot, p.level);
+    let (pos, eye_y, y_rot, x_rot, level) = (p.pos, p.eye_y(), p.y_rot, p.x_rot, p.level);
     // `EnchantmentHelper.getFishingTimeReduction(level, rod, player) * 20.0F`
     // / `getFishingLuckBonus(level, rod, player)` (`FishingRodItem`).
     let comps = crate::health::stack_components(&server.core().enchantments, stack);
@@ -252,7 +251,7 @@ fn cast(server: &mut ServerState, player_id: i32, stack: &ItemStack) {
     // `player.getX() - ySin * 0.3`, `player.getEyeY()`,
     // `player.getZ() - yCos * 0.3`.
     let x1 = pos.x - y_sin * 0.3;
-    let y1 = pos.y + EYE_HEIGHT;
+    let y1 = eye_y;
     let z1 = pos.z - y_cos * 0.3;
     let dir = Vec3::new(
         -y_sin,

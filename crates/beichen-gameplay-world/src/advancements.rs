@@ -93,7 +93,7 @@ pub fn on_join(
                     if beichen_menu::recipebook::table_ref(s).is_some() {
                         out.insert_str(s);
                     } else {
-                        tracing::error!("recipebook: dropping unknown recipe {s} from playerdata");
+                        tracing::debug!("recipebook: dropping unknown recipe {s} from playerdata");
                     }
                 }
             }
@@ -508,9 +508,17 @@ fn announce(server: &beichen_state::ServerState, eid: i32, display: &DisplayInfo
     let Some(p) = server.players().players.get(&eid) else { return };
     // The name the mode shows instead of the profile name (Teams Reveal's
     // `<obf>` scramble, `AdvancementListener`); `None` = vanilla.
-    let name = server
-        .advancement_name(eid)
-        .unwrap_or_else(|| Text::literal(p.identity.name.clone()));
+    let name = server.advancement_name(eid).unwrap_or_else(|| {
+        mc_rules::combat_tracker::format_name_for_team(
+            server
+                .players()
+                .scoreboard
+                .team_of(&p.identity.name)
+                .map(|(_, t)| t.name_style())
+                .as_ref(),
+            Text::literal(p.identity.name.clone()),
+        )
+    });
     let line = Text::translatable_with(
         format!("chat.type.advancement.{}", frame_name(display)),
         vec![name, name_component(display)],
@@ -695,8 +703,8 @@ pub fn trigger(server: &mut beichen_state::ServerState, eid: i32, event: &Event<
             flags: EntityFlagsState {
                 is_on_ground: p.on_ground,
                 is_on_fire: p.fire_ticks > 0,
-                is_sneaking: p.input_shift,
-                is_sprinting: p.input_sprint,
+                is_sneaking: p.is_sneaking(),
+                is_sprinting: p.is_sprinting(),
                 ..Default::default()
             },
             equipment: EntityEquipment::of(
@@ -780,8 +788,6 @@ pub fn trigger(server: &mut beichen_state::ServerState, eid: i32, event: &Event<
 
 /// `PlayerPredicate.LOOKING_AT_RANGE` (`PlayerPredicate`).
 const LOOKING_AT_RANGE: f64 = 100.0;
-/// `Player` standing eye height (`Entity.getEyeHeight` for `Pose.STANDING`).
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
 
 /// `PlayerPredicate.matches`'s `looking_at` half (`PlayerPredicate`): the entity
 /// `ProjectileUtil.getEntityHitResult` picks along the 100-block view ray, then
@@ -793,7 +799,7 @@ fn looking_at_entity(server: &beichen_state::ServerState, eid: i32) -> Option<En
     let level = server.player_level(eid);
     // `Entity.getEyePosition()` + `getViewVector(1.0F)`; `calculate_view_vector` is the same
     // trig as `Entity.calculateViewVector` (`Entity`).
-    let from = Vec3::new(p.pos.x, p.pos.y + PLAYER_EYE_HEIGHT, p.pos.z);
+    let from = p.eye_pos();
     let view = beichen_state::entity_util::view_vector(p.x_rot, p.y_rot);
     let to = Vec3::new(
         from.x + view.x * LOOKING_AT_RANGE,
@@ -838,7 +844,7 @@ fn looking_at_entity(server: &beichen_state::ServerState, eid: i32) -> Option<En
     // `hasLineOfSight(target)`: `target.level() == level`, eye to eye within 128 blocks, then a
     // collider block clip that must miss.
     let target_eye = match server.players().players.get(&target) {
-        Some(t) => Vec3::new(t.pos.x, t.pos.y + PLAYER_EYE_HEIGHT, t.pos.z),
+        Some(t) => t.eye_pos(),
         None => {
             let e = server.entity_of(target)?;
             let (_, h) = e.kind.dims();
@@ -894,8 +900,8 @@ impl PlayerSubject {
             xp_level: p.xp_level,
             spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
             on_ground: p.on_ground,
-            sneaking: p.input_shift,
-            sprinting: p.input_sprint,
+            sneaking: p.is_sneaking(),
+            sprinting: p.is_sprinting(),
             on_fire: p.fire_ticks > 0,
             equipment: [
                 slot(5),

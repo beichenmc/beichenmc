@@ -118,10 +118,35 @@ impl Fence {
     }
 }
 
+/// Pure-CPU chunk framing job dispatched to the dedicated framing pool
+/// (isolated from disk-bound region `Load`/`Save` workers).
+enum FrameJob {
+    Java {
+        pos: ChunkPos,
+        generation: u64,
+        snapshot: Box<PacketSnapshot>,
+        threshold: Option<usize>,
+        section_encoder: Option<Arc<mc_world::packet::SectionWireEncoder>>,
+    },
+    Bedrock {
+        pos: ChunkPos,
+        generation: u64,
+        dimension: i32,
+        snapshot: Box<PacketSnapshot>,
+        mapper: Arc<dyn mc_world::BedrockWorldMapper>,
+        obfuscator: Option<Arc<mc_world::SectionBlockObfuscator>>,
+    },
+}
+
 /// Active worker channels + handles for [`ChunkIo`].
 struct ChunkIoPool {
     reqs: Vec<Sender<IoReq>>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// High-priority lane for inner-ring (`r <= 2`) join/teleport/scatter chunk frames.
+    frame_hi_tx: Option<Sender<FrameJob>>,
+    /// Normal-priority lane for outer-ring chunk frames.
+    frame_lo_tx: Option<Sender<FrameJob>>,
+    frame_workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 struct LazyIoSpec {
@@ -138,6 +163,7 @@ pub struct ChunkIo {
     resp: Receiver<IoResp>,
     /// Round-robin cursor for pure-CPU `Frame` / `FrameBedrock` jobs so framing
     /// spreads across all workers instead of serializing behind one region-keyed thread.
+    #[allow(dead_code)]
     frame_rr: AtomicUsize,
     /// Count of queued `Save` / `SaveOwned` chunk writes not yet finished by workers.
     pending_saves: Arc<AtomicUsize>,
@@ -315,7 +341,31 @@ impl ChunkIo {
                     .expect("spawn chunk-io"),
             );
         }
-        ChunkIoPool { reqs, workers: handles }
+        let (frame_hi_tx, frame_hi_rx) = crossbeam_channel::unbounded::<FrameJob>();
+        let (frame_lo_tx, frame_lo_rx) = crossbeam_channel::unbounded::<FrameJob>();
+        let frame_n = n.min(2);
+        let mut frame_workers = Vec::with_capacity(frame_n);
+        for i in 0..frame_n {
+            let hi_rx = frame_hi_rx.clone();
+            let lo_rx = frame_lo_rx.clone();
+            let tx_resp = resp_tx.clone();
+            frame_workers.push(
+                std::thread::Builder::new()
+                    .name(format!("chunk-frame-{i}"))
+                    .spawn(move || {
+                        beichen_profiler::register_current_thread(&format!("chunk-frame-{i}"));
+                        frame_worker(hi_rx, lo_rx, tx_resp);
+                    })
+                    .expect("spawn chunk-frame"),
+            );
+        }
+        ChunkIoPool {
+            reqs,
+            workers: handles,
+            frame_hi_tx: Some(frame_hi_tx),
+            frame_lo_tx: Some(frame_lo_tx),
+            frame_workers,
+        }
     }
 
     /// Spawn `workers` worker threads immediately (clamped 1..=4).
@@ -418,6 +468,7 @@ impl ChunkIo {
 
     /// Round-robin dispatch for pure-CPU chunk framing jobs (`Frame` / `FrameBedrock`)
     /// so spawn-region join storms utilize all workers instead of one region-keyed thread.
+    #[allow(dead_code)]
     fn dispatch_frame(&self) -> Option<&Sender<IoReq>> {
         let pool = self.ensure_pool()?;
         if pool.reqs.is_empty() {
@@ -459,7 +510,7 @@ impl ChunkIo {
         }
     }
 
-    /// Queue an off-thread frame of a chunk's packet snapshot.
+    /// Queue an off-thread frame of a chunk's packet snapshot on the dedicated CPU framing pool.
     pub fn frame(
         &self,
         pos: ChunkPos,
@@ -468,8 +519,30 @@ impl ChunkIo {
         threshold: Option<usize>,
         section_encoder: Option<Arc<mc_world::packet::SectionWireEncoder>>,
     ) {
-        if let Some(tx) = self.dispatch_frame() {
-            let _ = tx.send(IoReq::Frame {
+        self.frame_priority(pos, generation, snapshot, threshold, section_encoder, false);
+    }
+
+    /// Queue an off-thread Java chunk frame with explicit priority (`high_priority = true`
+    /// for inner-ring `r <= 2` landing/join/teleport chunks so they preempt outer-ring frames).
+    pub fn frame_priority(
+        &self,
+        pos: ChunkPos,
+        generation: u64,
+        snapshot: Box<PacketSnapshot>,
+        threshold: Option<usize>,
+        section_encoder: Option<Arc<mc_world::packet::SectionWireEncoder>>,
+        high_priority: bool,
+    ) {
+        let Some(pool) = self.ensure_pool() else {
+            return;
+        };
+        let tx = if high_priority {
+            pool.frame_hi_tx.as_ref()
+        } else {
+            pool.frame_lo_tx.as_ref()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(FrameJob::Java {
                 pos,
                 generation,
                 snapshot,
@@ -480,7 +553,7 @@ impl ChunkIo {
     }
 
     /// Queue an off-thread Bedrock Version 9 `PKT_LEVEL_CHUNK` (`0x3A`) encode of
-    /// a chunk's packet snapshot.
+    /// a chunk's packet snapshot on the dedicated CPU framing pool.
     pub fn frame_bedrock(
         &self,
         pos: ChunkPos,
@@ -490,8 +563,11 @@ impl ChunkIo {
         mapper: Arc<dyn mc_world::BedrockWorldMapper>,
         obfuscator: Option<Arc<mc_world::SectionBlockObfuscator>>,
     ) {
-        if let Some(tx) = self.dispatch_frame() {
-            let _ = tx.send(IoReq::FrameBedrock {
+        let Some(pool) = self.ensure_pool() else {
+            return;
+        };
+        if let Some(tx) = pool.frame_lo_tx.as_ref() {
+            let _ = tx.send(FrameJob::Bedrock {
                 pos,
                 generation,
                 dimension,
@@ -600,11 +676,73 @@ impl ChunkIo {
 impl Drop for ChunkIo {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.get_mut() {
+            pool.frame_hi_tx.take();
+            pool.frame_lo_tx.take();
             for r in &pool.reqs {
                 let _ = r.send(IoReq::Stop);
             }
+            for w in pool.frame_workers.drain(..) {
+                let _ = w.join();
+            }
             for w in pool.workers.drain(..) {
                 let _ = w.join();
+            }
+        }
+    }
+}
+
+/// Dedicated CPU-only chunk framing worker: drains `hi_rx` strictly before `lo_rx`
+/// so inner-ring join/teleport chunks never stall behind outer-ring frames or disk saves.
+fn frame_worker(hi_rx: Receiver<FrameJob>, lo_rx: Receiver<FrameJob>, resp: Sender<IoResp>) {
+    loop {
+        let job = match hi_rx.try_recv() {
+            Ok(j) => j,
+            Err(_) => match lo_rx.try_recv() {
+                Ok(j) => j,
+                Err(_) => {
+                    let mut sel = crossbeam_channel::Select::new();
+                    let hi_idx = sel.recv(&hi_rx);
+                    let lo_idx = sel.recv(&lo_rx);
+                    let oper = sel.select();
+                    match oper.index() {
+                        i if i == hi_idx => match oper.recv(&hi_rx) {
+                            Ok(j) => j,
+                            Err(_) => match lo_rx.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            },
+                        },
+                        i if i == lo_idx => match oper.recv(&lo_rx) {
+                            Ok(j) => j,
+                            Err(_) => match hi_rx.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            },
+                        },
+                        _ => break,
+                    }
+                }
+            },
+        };
+        match job {
+            FrameJob::Java { pos, generation, snapshot, threshold, section_encoder } => {
+                let framed = mc_world::packet::frame_chunk_packet_with_encoder(
+                    pos,
+                    snapshot.parts(),
+                    threshold,
+                    section_encoder.as_deref(),
+                );
+                let _ = resp.send(IoResp::Framed { pos, generation, threshold, framed });
+            }
+            FrameJob::Bedrock { pos, generation, dimension, snapshot, mapper, obfuscator } => {
+                let framed = mc_world::frame_bedrock_chunk_packet(
+                    pos,
+                    dimension,
+                    snapshot.parts(),
+                    mapper.as_ref(),
+                    obfuscator.as_deref(),
+                );
+                let _ = resp.send(IoResp::FramedBedrock { pos, generation, framed });
             }
         }
     }

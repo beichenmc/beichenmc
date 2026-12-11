@@ -64,7 +64,7 @@ pub fn update_swimming(
     in_water: bool,
 ) -> bool {
     let was = p.shared_flag_bits & beichen_player::shared_flags::SWIMMING != 0;
-    let sprinting = p.input_sprint;
+    let sprinting = p.is_sprinting();
     let passenger = p.vehicle.is_some();
     let now = if was {
         sprinting && in_water && !passenger
@@ -181,9 +181,9 @@ pub fn pose_at(
     // What `updateSwimming` would decide at `pos` (`Entity`),
     // computed and thrown away instead of stored.
     let swimming = if p.shared_flag_bits & beichen_player::shared_flags::SWIMMING != 0 {
-        p.input_sprint && p.vehicle.is_none() && feet_in_water(world, pos)
+        p.is_sprinting() && p.vehicle.is_none() && feet_in_water(world, pos)
     } else {
-        p.input_sprint
+        p.is_sprinting()
             && p.vehicle.is_none()
             && feet_in_water(world, pos)
             && is_under_water(world, pos, p.pose)

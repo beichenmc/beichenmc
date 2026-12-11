@@ -359,9 +359,16 @@ pub enum OutMsg {
 /// the writer channel they go to. Shared with the tick thread's deferred-batch
 /// list ([`flush_deferred`]) so a flush point finds the connection without a
 /// scan; the buffer keeps its capacity across ticks.
+struct OutBatchBuf {
+    /// Contiguous scratch for small frames (< IMMEDIATE_FRAME_BYTES).
+    small: BytesMut,
+    /// Ordered zero-copy frames (large chunks + frozen small runs) flushed together at scope drop.
+    frames: Vec<Bytes>,
+}
+
 struct OutBatchInner {
     tx: mpsc::UnboundedSender<OutMsg>,
-    bytes: Mutex<BytesMut>,
+    buf: Mutex<OutBatchBuf>,
     /// Set while this batch sits in the owning thread's deferred list for the
     /// current flush point, so a connection registers once per flush instead
     /// of once per packet.
@@ -471,22 +478,17 @@ impl OutBatch {
     pub fn new(tx: mpsc::UnboundedSender<OutMsg>) -> Self {
         Self(Arc::new(OutBatchInner {
             tx,
-            bytes: Mutex::new(BytesMut::with_capacity(BATCH_SLAB)),
+            buf: Mutex::new(OutBatchBuf {
+                small: BytesMut::with_capacity(BATCH_SLAB),
+                frames: Vec::new(),
+            }),
             registered: AtomicBool::new(false),
             gate: OutGate::new(),
         }))
     }
 
-    /// Append one framed packet to the batch.
-    fn push(&self, frame: &[u8]) {
-        self.0.bytes.lock().extend_from_slice(frame);
-    }
-
-    /// Queue a frame for this thread's next flush point (the tick thread
-    /// inside a [`FlushScope`]): buffered here, registered once so the flush
-    /// point finds this connection.
-    fn defer(&self, frame: &[u8]) {
-        self.push(frame);
+    #[inline]
+    fn register_deferred(&self) {
         // Only a connection's first frame of the flush window registers. A plain load answers the common
         // already-registered case without the locked exchange; the swap still settles a race between threads.
         if !self.0.registered.load(Ordering::Relaxed) && !self.0.registered.swap(true, Ordering::Relaxed) {
@@ -494,20 +496,53 @@ impl OutBatch {
         }
     }
 
-    /// Hand the whole batch to the writer as ONE channel message — one wake
-    /// for N packets. `split` moves the filled part out without copying it
-    /// and keeps the allocation for the next batch (the writer frees its
-    /// half), so a batch is copied once, on the push.
+    /// Queue a small frame slice for this thread's next flush point.
+    fn defer(&self, frame: &[u8]) {
+        self.0.buf.lock().small.extend_from_slice(frame);
+        self.register_deferred();
+    }
+
+    /// Queue a large pre-framed `Bytes` (e.g. cached chunk packet) for this thread's
+    /// next flush point WITHOUT copying its bytes and WITHOUT waking the writer mid-tick.
+    fn defer_bytes(&self, frame: &Bytes) {
+        {
+            let mut g = self.0.buf.lock();
+            if !g.small.is_empty() {
+                let small_batch = g.small.split().freeze();
+                if g.small.capacity() < BATCH_RESERVE {
+                    g.small.reserve(BATCH_SLAB);
+                }
+                g.frames.push(small_batch);
+            }
+            g.frames.push(frame.clone());
+        }
+        self.register_deferred();
+    }
+
+    /// Hand all queued frames (both small coalesced runs and zero-copy large frames) to
+    /// the writer at the flush point so `writer_task` drains the entire tick in one `writev`.
     fn flush(&self) {
-        let mut g = self.0.bytes.lock();
-        if g.is_empty() {
+        let mut g = self.0.buf.lock();
+        if !g.small.is_empty() {
+            let batch = g.small.split().freeze();
+            if g.small.capacity() < BATCH_RESERVE {
+                g.small.reserve(BATCH_SLAB);
+            }
+            if g.frames.is_empty() {
+                send_counted(&self.0.tx, &self.0.gate, OutMsg::Frame(batch));
+                return;
+            }
+            g.frames.push(batch);
+        }
+        if g.frames.is_empty() {
             return;
         }
-        let batch = g.split().freeze();
-        if g.capacity() < BATCH_RESERVE {
-            g.reserve(BATCH_SLAB);
+        for frame in g.frames.drain(..) {
+            send_counted(&self.0.tx, &self.0.gate, OutMsg::Frame(frame));
         }
-        send_counted(&self.0.tx, &self.0.gate, OutMsg::Frame(batch));
+        if g.frames.capacity() > 64 {
+            g.frames.shrink_to(16);
+        }
     }
 }
 
@@ -691,8 +726,12 @@ impl ConnHandle {
             self.reject_oversized_frame();
             return;
         }
-        if DEFER.with(|d| d.get()) && frame.len() < IMMEDIATE_FRAME_BYTES {
-            self.out.defer(frame);
+        if DEFER.with(|d| d.get()) {
+            if frame.len() < IMMEDIATE_FRAME_BYTES {
+                self.out.defer(frame);
+            } else {
+                self.out.defer_bytes(frame);
+            }
             return;
         }
         self.out.flush();
@@ -1665,6 +1704,8 @@ pub async fn serve(
                             continue;
                         };
                         let _ = socket.set_nodelay(true);
+                        #[cfg(target_os = "linux")]
+                        set_tcp_notsent_lowat(&socket, 32 * 1024);
                         let id = shared.alloc_id();
                         let cfg = cfg.clone();
                         let shared = shared.clone();
@@ -1932,7 +1973,33 @@ async fn write_with_no_progress_reusing<W: AsyncWrite + Unpin>(
 }
 
 /// Frames the writer takes off its channel per vectored write (also the `IoSlice` array length on its stack).
-const WRITER_COALESCE_FRAMES: usize = 32;
+#[cfg(target_os = "linux")]
+fn set_tcp_notsent_lowat(socket: &tokio::net::TcpStream, bytes: i32) {
+    use std::os::fd::AsRawFd;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_NOTSENT_LOWAT: i32 = 25;
+    unsafe extern "C" {
+        fn setsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    // SAFETY: valid owned TCP socket FD, `bytes` is a properly aligned `i32`.
+    unsafe {
+        let _ = setsockopt(
+            socket.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&raw const bytes).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+const WRITER_COALESCE_FRAMES: usize = 64;
 /// Queued bytes after which the writer stops adding frames to one vectored write. A frame already taken is
 /// always written whole, so one very large frame still goes out alone; the bound keeps a burst from delaying
 /// the backlog refund and the kill check for long.
@@ -2002,15 +2069,17 @@ async fn write_vectored_with_no_progress_reusing<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Shared pool of ciphertext scratch buffers for online-mode connections so idle
-/// encrypted writers retain `0 B` of encryption scratch instead of 64–512 KiB each.
-const ENC_BUF_POOL_MAX: usize = 16;
-const ENC_BUF_POOL_RETAIN_CAP: usize = 32 * 1024;
-static ENC_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Per-worker-thread ciphertext scratch buffer for online-mode connections:
+/// eliminates global mutex contention at 50-200+ players while keeping `0 B` idle
+/// per-connection retention (the `Vec` is moved out across `.await` and returned after).
+const ENC_BUF_RETAIN_CAP: usize = 32 * 1024;
+thread_local! {
+    static TL_ENC_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[inline]
 fn take_enc_buf(len: usize) -> Vec<u8> {
-    let mut buf = ENC_BUF_POOL.lock().pop().unwrap_or_default();
+    let mut buf = TL_ENC_BUF.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     buf.resize(len, 0);
     buf
 }
@@ -2018,13 +2087,15 @@ fn take_enc_buf(len: usize) -> Vec<u8> {
 #[inline]
 fn return_enc_buf(mut buf: Vec<u8>) {
     buf.clear();
-    if buf.capacity() > ENC_BUF_POOL_RETAIN_CAP {
-        buf.shrink_to(ENC_BUF_POOL_RETAIN_CAP);
+    if buf.capacity() > ENC_BUF_RETAIN_CAP {
+        buf.shrink_to(ENC_BUF_RETAIN_CAP);
     }
-    let mut pool = ENC_BUF_POOL.lock();
-    if pool.len() < ENC_BUF_POOL_MAX {
-        pool.push(buf);
-    }
+    TL_ENC_BUF.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
 }
 
 async fn writer_task<W>(
@@ -3503,19 +3574,18 @@ mod flush_scope_tests {
     }
 
     #[test]
-    fn large_frames_flush_the_batch_then_send_immediately() {
+    fn large_frames_defer_without_copy_until_flush_scope_drops() {
         let (conn, mut rx) = test_conn();
         let scope = defer_flushes();
         conn.queue_frame(&Bytes::from(vec![1u8]));
         let big = Bytes::from(vec![7u8; IMMEDIATE_FRAME_BYTES]);
         conn.queue_frame(&big);
-        // The big frame flushed the pending batch first, then went out on
-        // its own message: order kept, no copy of the big frame.
+        conn.queue_frame(&Bytes::from(vec![2u8]));
+        // Nothing wakes the writer mid-tick; the entire mixed batch flushes at scope drop.
+        assert!(rx.try_recv().is_err(), "large frames defer until FlushScope drops");
+        drop(scope);
         assert_eq!(recv_frame(&mut rx).as_ref(), &[1u8]);
         assert_eq!(recv_frame(&mut rx), big);
-        conn.queue_frame(&Bytes::from(vec![2u8]));
-        assert!(rx.try_recv().is_err(), "the batch after the big frame waits");
-        drop(scope);
         assert_eq!(recv_frame(&mut rx).as_ref(), &[2u8]);
     }
 

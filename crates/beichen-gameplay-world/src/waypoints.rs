@@ -934,7 +934,7 @@ pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
             .get_of(&attributes::WAYPOINT_TRANSMIT_RANGE)
             .and_then(|inst| inst.get_modifier(CROUCH_MODIFIER))
             .is_some_and(|m| m.amount == -1.0 && m.operation == attributes::ModifierOp::AddMultipliedTotal);
-        if p.input_shift {
+        if p.is_crouching() {
             if !has_crouch {
                 p.attributes
                     .ensure(&attributes::WAYPOINT_TRANSMIT_RANGE)

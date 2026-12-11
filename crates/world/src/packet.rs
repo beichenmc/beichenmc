@@ -114,23 +114,36 @@ pub fn encode_packet_body_with_encoder(
     // directly into `out` (absent sections serialize as all-air).
     let empty_sz = empty_section_size();
     if let Some(enc) = encoder {
-        let mut est = 0usize;
-        for s in parts.sections {
-            est += match s {
-                Some(s) => s.serialized_size(),
-                None => empty_sz,
-            };
+        thread_local! {
+            static SEC_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(32 * 1024));
         }
-        let mut sec_buf = Vec::with_capacity(est);
-        for (idx, s) in parts.sections.iter().enumerate() {
-            match s {
-                Some(_) => enc(parts.sections, idx, &mut sec_buf),
-                None => write_empty_section(&mut sec_buf),
+        SEC_BUF.with(|cell| {
+            let mut sec_buf = cell.borrow_mut();
+            sec_buf.clear();
+            let mut est = 0usize;
+            for s in parts.sections {
+                est += match s {
+                    Some(s) => s.serialized_size(),
+                    None => empty_sz,
+                };
             }
-        }
-        write_varint(out, sec_buf.len() as i32);
-        out.reserve(sec_buf.len() + 64 + parts.block_entities.len() * 64);
-        out.extend_from_slice(&sec_buf);
+            if sec_buf.capacity() < est {
+                let needed = est.saturating_sub(sec_buf.len());
+                sec_buf.reserve(needed);
+            }
+            for (idx, s) in parts.sections.iter().enumerate() {
+                match s {
+                    Some(_) => enc(parts.sections, idx, &mut sec_buf),
+                    None => write_empty_section(&mut sec_buf),
+                }
+            }
+            write_varint(out, sec_buf.len() as i32);
+            out.reserve(sec_buf.len() + 64 + parts.block_entities.len() * 64);
+            out.extend_from_slice(&sec_buf);
+            if sec_buf.capacity() > 256 * 1024 {
+                *sec_buf = Vec::with_capacity(32 * 1024);
+            }
+        });
     } else {
         let mut section_len = 0usize;
         for s in parts.sections {

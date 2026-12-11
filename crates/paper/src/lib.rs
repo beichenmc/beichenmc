@@ -1040,8 +1040,8 @@ impl PaperGlobal {
         Self {
             update_equipment_on_player_actions: true,
             allow_permanent_block_break_exploits: false,
-            player_max_chunk_load_rate: 100.0,
-            player_max_chunk_send_rate: 75.0,
+            player_max_chunk_load_rate: 300.0,
+            player_max_chunk_send_rate: 250.0,
             region_file_cache_size: 256,
         }
     }
@@ -1510,5 +1510,7 @@ mod tests {
         assert!(!k.purpur.clamp_attributes);
         assert!(!k.purpur.limit_armor);
         assert_eq!(k.purpur.ender_pearl_cooldown, 0);
+        assert_eq!(k.paper_global.player_max_chunk_send_rate, 250.0);
+        assert_eq!(k.paper_global.player_max_chunk_load_rate, 300.0);
     }
 }

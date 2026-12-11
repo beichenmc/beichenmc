@@ -1597,11 +1597,6 @@ fn drain_guest_actions(server: &mut Server) {
                             Vec3::ZERO,
                         );
                         let threshold = server.play_threshold();
-                        p.conn.send_frame(&crate::net::frame_one(
-                            wp::AddEntity::ID,
-                            &add,
-                            threshold,
-                        ));
                         if spec.invisible {
                             let items = vec![DataItem {
                                 index: beichen_player::meta::SHARED_FLAGS,
@@ -1610,9 +1605,25 @@ fn drain_guest_actions(server: &mut Server) {
                             let mut mbody = Vec::with_capacity(16);
                             mc_protocol::VarInt(synth_eid).encode(&mut mbody);
                             mc_protocol::metadata::encode_packed(&items, &mut mbody);
+                            // Bundle `AddEntity` + `SetEntityData(INVISIBLE)` atomically so the client
+                            // applies invisibility in the same tick and never flashes a visible armor stand.
+                            let delim = crate::net::frame_one(wp::BundleDelimiter::ID, &[], threshold);
+                            p.conn.send_frame(&delim);
+                            p.conn.send_frame(&crate::net::frame_one(
+                                wp::AddEntity::ID,
+                                &add,
+                                threshold,
+                            ));
                             p.conn.send_frame(&crate::net::frame_one(
                                 wp::SetEntityData::ID,
                                 &mbody,
+                                threshold,
+                            ));
+                            p.conn.send_frame(&delim);
+                        } else {
+                            p.conn.send_frame(&crate::net::frame_one(
+                                wp::AddEntity::ID,
+                                &add,
                                 threshold,
                             ));
                         }

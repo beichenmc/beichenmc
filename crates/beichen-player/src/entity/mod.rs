@@ -8,7 +8,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mc_data::math::{ChunkPos, Vec3};
 use mc_protocol::metadata::EntityDataItem;
 use mc_protocol::packets::play_clientbound_world as wp;
@@ -587,6 +587,9 @@ pub struct TrackedEntity {
     /// `Entity.syncVelocity` (`Entity`; set by `markHurt`, `Entity`), copied in by the caller for
     /// this pass. [`send_changes`] sends the velocity tail (`ServerEntity`) and clears it.
     pub sync_velocity: bool,
+    /// Squared horizontal distance (blocks^2) to the closest current viewer, updated by the
+    /// server's entity-sync pass. `0.0` (default) disables distance-based mob LOD culling.
+    pub min_viewer_dist_sq: f64,
 }
 
 impl TrackedEntity {
@@ -629,6 +632,7 @@ impl TrackedEntity {
             acceleration_power: None,
             fall_flying: false,
             sync_velocity: false,
+            min_viewer_dist_sq: 0.0,
         }
     }
 
@@ -1195,6 +1199,42 @@ pub fn send_changes_dyn(
     )
 }
 
+/// Distance threshold (32 blocks) beyond which idle mob rotation/head-rotation
+/// 1-step micro-jitter (~1.4°) is culled to save wire bandwidth.
+const DISTANT_ROT_DEADBAND_DIST_SQ: f64 = 32.0 * 32.0;
+/// Distance threshold (48 blocks) beyond which non-player, non-projectile mob
+/// movement updates halve their tick cadence when not forced by sync/metadata.
+const DISTANT_THROTTLE_DIST_SQ: f64 = 48.0 * 48.0;
+/// Slab chunk size for thread-local entity packet encoding.
+const ENTITY_PKT_SLAB_BYTES: usize = 4096;
+
+/// Encode a small entity packet into a thread-local scratch `Vec` and slice a
+/// zero-copy `Bytes` out of a 4 KiB thread-local `BytesMut` slab, eliminating
+/// per-packet `malloc`/`free` churn across thousands of tracked entities.
+#[inline]
+fn encode_entity_packet(f: impl FnOnce(&mut Vec<u8>)) -> Bytes {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u8>, BytesMut)> =
+            std::cell::RefCell::new((Vec::with_capacity(128), BytesMut::with_capacity(ENTITY_PKT_SLAB_BYTES)));
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (scratch, slab) = &mut *guard;
+        scratch.clear();
+        f(scratch);
+        let len = scratch.len();
+        if slab.capacity() < len {
+            *slab = BytesMut::with_capacity(ENTITY_PKT_SLAB_BYTES.max(len));
+        }
+        slab.extend_from_slice(scratch);
+        if scratch.capacity() > 4096 {
+            scratch.clear();
+            scratch.shrink_to(256);
+        }
+        slab.split().freeze()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn send_changes_inner(
@@ -1229,9 +1269,28 @@ fn send_changes_inner(
         tr.sync_position = false;
     }
 
-    if tr.update_due() || tr.needs_sync || metadata_dirty {
-        let should_send_rotation = y_rot_b.wrapping_sub(tr.last_sent_y_rot) as i8 != 0
-            || x_rot_b.wrapping_sub(tr.last_sent_x_rot) as i8 != 0;
+    // Distance-tiered mob LOD: players, projectiles, items, and close entities
+    // (< 32 blocks) always keep 100% vanilla cadence and 1-step angular precision.
+    let lod_eligible = !tr.is_player
+        && !tr.is_arrow
+        && !tr.is_item
+        && !tr.fall_flying
+        && tr.acceleration_power.is_none()
+        && tr.min_viewer_dist_sq > DISTANT_ROT_DEADBAND_DIST_SQ;
+    let distant_throttled = lod_eligible
+        && tr.min_viewer_dist_sq > DISTANT_THROTTLE_DIST_SQ
+        && !tr.needs_sync
+        && !metadata_dirty
+        && !tr.sync_velocity
+        && tr.update_interval > 0
+        && tr.update_interval < 6
+        && ((tr.tick_count / tr.update_interval) & 1) == 1;
+
+    if (tr.update_due() && !distant_throttled) || tr.needs_sync || metadata_dirty {
+        let rot_deadband: i16 = if lod_eligible { 1 } else { 0 };
+        let dy_rot = (y_rot_b.wrapping_sub(tr.last_sent_y_rot) as i8 as i16).abs();
+        let dx_rot = (x_rot_b.wrapping_sub(tr.last_sent_x_rot) as i8 as i16).abs();
+        let should_send_rotation = dy_rot > rot_deadband || dx_rot > rot_deadband;
         // `ServerEntity.sendChanges` passenger branch (ServerEntity)
         // skips the else branch that bumps `teleportDelay` (ServerEntity).
         if !is_passenger {
@@ -1269,7 +1328,7 @@ fn send_changes_inner(
         } else {
             MovePacket::None
         };
-        let mut packet: Option<(i32, Vec<u8>)> = None;
+        let mut packet: Option<(i32, Bytes)> = None;
         let mut sent_position = false;
         let mut sent_rotation = false;
         match kind {
@@ -1277,16 +1336,17 @@ fn send_changes_inner(
                 if has_viewers {
                     // `ClientboundEntityPositionSyncPacket.of` (ServerEntity, 229):
                     // the absolute position with the entity's float rotations.
-                    let mut body = Vec::with_capacity(64);
-                    wp::EntityPositionSync {
-                        id: tr.eid,
-                        position: path,
-                        y_rot,
-                        x_rot,
-                        y_head_rot: y_rot,
-                        on_ground,
-                    }
-                    .encode(&mut body);
+                    let body = encode_entity_packet(|b| {
+                        wp::EntityPositionSync {
+                            id: tr.eid,
+                            position: path,
+                            y_rot,
+                            x_rot,
+                            y_head_rot: y_rot,
+                            on_ground,
+                        }
+                        .encode(b);
+                    });
                     packet = Some((wp::EntityPositionSync::ID, body));
                 }
                 sent_position = true;
@@ -1294,15 +1354,16 @@ fn send_changes_inner(
             }
             MovePacket::Pos { delta, rot: true } => {
                 if has_viewers {
-                    let mut body = Vec::with_capacity(24);
-                    wp::MoveEntityPosRot {
-                        entity_id: tr.eid,
-                        delta,
-                        y_rot: Angle(y_rot_b),
-                        x_rot: Angle(x_rot_b),
-                        on_ground,
-                    }
-                    .encode(&mut body);
+                    let body = encode_entity_packet(|b| {
+                        wp::MoveEntityPosRot {
+                            entity_id: tr.eid,
+                            delta,
+                            y_rot: Angle(y_rot_b),
+                            x_rot: Angle(x_rot_b),
+                            on_ground,
+                        }
+                        .encode(b);
+                    });
                     packet = Some((wp::MoveEntityPosRot::ID, body));
                 }
                 sent_position = true;
@@ -1310,27 +1371,29 @@ fn send_changes_inner(
             }
             MovePacket::Pos { delta, rot: false } => {
                 if has_viewers {
-                    let mut body = Vec::with_capacity(16);
-                    wp::MoveEntityPos {
-                        entity_id: tr.eid,
-                        delta,
-                        on_ground,
-                    }
-                    .encode(&mut body);
+                    let body = encode_entity_packet(|b| {
+                        wp::MoveEntityPos {
+                            entity_id: tr.eid,
+                            delta,
+                            on_ground,
+                        }
+                        .encode(b);
+                    });
                     packet = Some((wp::MoveEntityPos::ID, body));
                 }
                 sent_position = true;
             }
             MovePacket::Rot => {
                 if has_viewers {
-                    let mut body = Vec::with_capacity(16);
-                    wp::MoveEntityRot {
-                        entity_id: tr.eid,
-                        y_rot: Angle(y_rot_b),
-                        x_rot: Angle(x_rot_b),
-                        on_ground,
-                    }
-                    .encode(&mut body);
+                    let body = encode_entity_packet(|b| {
+                        wp::MoveEntityRot {
+                            entity_id: tr.eid,
+                            y_rot: Angle(y_rot_b),
+                            x_rot: Angle(x_rot_b),
+                            on_ground,
+                        }
+                        .encode(b);
+                    });
                     packet = Some((wp::MoveEntityRot::ID, body));
                 }
                 sent_rotation = true;
@@ -1348,8 +1411,9 @@ fn send_changes_inner(
             if diff > 1.0e-7 || (diff > 0.0 && moving == 0.0) {
                 tr.last_sent_movement = delta;
                 if has_viewers {
-                    let mut body = Vec::with_capacity(32);
-                    wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
+                    let body = encode_entity_packet(|b| {
+                        wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(b);
+                    });
                     // `ServerEntity`: an `AbstractHurtingProjectile`
                     // sends its motion inside a `ClientboundBundlePacket` with the
                     // current `accelerationPower`; the client re-applies that push
@@ -1358,27 +1422,29 @@ fn send_changes_inner(
                     // the client with the new velocity or the two diverge.
                     if let Some(power) = tr.acceleration_power {
                         emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
-                        emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
-                        let mut pbody = Vec::with_capacity(12);
-                        wp::ProjectilePower { id: tr.eid, power }.encode(&mut pbody);
-                        emit(&tr.seen_by, wp::ProjectilePower::ID, Bytes::from(pbody));
+                        emit(&tr.seen_by, wp::SetEntityMotion::ID, body);
+                        let pbody = encode_entity_packet(|b| {
+                            wp::ProjectilePower { id: tr.eid, power }.encode(b);
+                        });
+                        emit(&tr.seen_by, wp::ProjectilePower::ID, pbody);
                         emit(&tr.seen_by, wp::BundleDelimiter::ID, Bytes::new());
                     } else {
-                        emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+                        emit(&tr.seen_by, wp::SetEntityMotion::ID, body);
                     }
                 }
             }
         }
 
         if let Some((id, body)) = packet {
-            emit(&tr.seen_by, id, Bytes::from(body));
+            emit(&tr.seen_by, id, body);
         }
         if let Some(items) = dirty_meta {
             if has_viewers {
-                let mut body = Vec::with_capacity(64);
-                VarInt(tr.eid).encode(&mut body);
-                mc_protocol::metadata::encode_packed(&items, &mut body);
-                emit(&tr.seen_by, wp::SetEntityData::ID, Bytes::from(body));
+                let body = encode_entity_packet(|b| {
+                    VarInt(tr.eid).encode(b);
+                    mc_protocol::metadata::encode_packed(&items, b);
+                });
+                emit(&tr.seen_by, wp::SetEntityData::ID, body);
             }
         }
         // Passenger branch: `positionCodec.setBase(currentPosition)` (ServerEntity).
@@ -1393,12 +1459,15 @@ fn send_changes_inner(
         tr.was_riding = is_passenger;
 
         // `RotateHead` — head yaw to trackers (ServerEntity).
+        // Distant mobs (> 32 blocks) apply the same 1-step deadband as body yaw/pitch.
         let y_head_b = pack_degrees(y_head_rot);
-        if y_head_b != tr.last_sent_y_head_rot {
+        let d_head = (y_head_b.wrapping_sub(tr.last_sent_y_head_rot) as i8 as i16).abs();
+        if d_head > rot_deadband {
             if has_viewers {
-                let mut body = Vec::with_capacity(8);
-                wp::RotateHead { entity_id: tr.eid, y_head_rot: Angle(y_head_b) }.encode(&mut body);
-                emit(&tr.seen_by, wp::RotateHead::ID, Bytes::from(body));
+                let body = encode_entity_packet(|b| {
+                    wp::RotateHead { entity_id: tr.eid, y_head_rot: Angle(y_head_b) }.encode(b);
+                });
+                emit(&tr.seen_by, wp::RotateHead::ID, body);
             }
             tr.last_sent_y_head_rot = y_head_b;
         }
@@ -1411,9 +1480,10 @@ fn send_changes_inner(
     if tr.sync_velocity {
         tr.sync_velocity = false;
         if has_viewers {
-            let mut body = Vec::with_capacity(16);
-            wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(&mut body);
-            emit(&tr.seen_by, wp::SetEntityMotion::ID, Bytes::from(body));
+            let body = encode_entity_packet(|b| {
+                wp::SetEntityMotion { id: tr.eid, movement: delta }.encode(b);
+            });
+            emit(&tr.seen_by, wp::SetEntityMotion::ID, body);
         }
     }
 }

@@ -1372,8 +1372,8 @@ pub fn farmland_fall_on(server: &mut beichen_state::ServerState, level: LevelId,
     let (eid, living, can_trample, width, height) = match lander {
         Lander::Player(eid) => {
             let Some(p) = server.players().players.get(&eid) else { return };
-            // `Player` dimensions: 0.6 wide, 1.8 tall, 1.5 while sneaking (`Player`, `Pose.CROUCHING`).
-            let height = if p.input_shift { 1.5 } else { 1.8 };
+            // `Player` dimensions: 0.6 wide, 1.8 tall, 1.5 while crouching (`Player`, `Pose.CROUCHING`).
+            let height = if p.is_crouching() { 1.5 } else { 1.8 };
             let protected = under_spawn_protection(server, level, pos, eid);
             (eid, true, !protected, 0.6_f32, height)
         }

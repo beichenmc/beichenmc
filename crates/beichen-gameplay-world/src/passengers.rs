@@ -518,10 +518,13 @@ pub fn dismount_from(server: &mut beichen_state::ServerState, passenger: i32, ve
             beichen_world::game_event::GameEventCtx::of_source(Some(passenger)),
         );
     }
-    // `LivingEntity.dismountVehicle`: place the passenger at the vehicle's
-    // safe exit (`getDismountLocationForPassenger`); players get the vanilla
-    // teleport (clientbound position), store entities are written directly.
+    // `LivingEntity.dismountVehicle`: resolve the safe exit before mutating
+    // the vehicle (e.g. removing a live cushion), then broadcast `SetPassengers`
+    // BEFORE `PlayerPosition` so the client dismounts locally first and then
+    // applies the authoritative safe-exit teleport instead of overwriting it
+    // with the boat's bottom position on `SetPassengers`.
     let target = dismount::location_for(server, vehicle, passenger);
+    broadcast_set_passengers(server, vehicle, Some(passenger));
     if let Some(to) = target {
         if server.players().players.contains_key(&passenger) {
             // `passenger.setPose(dismountPose)` (`AbstractBoat`): the rider takes the
@@ -558,7 +561,6 @@ pub fn dismount_from(server: &mut beichen_state::ServerState, passenger: i32, ve
     }
     // `Cushion.removePassenger` (`Cushion`): the rider left a live cushion.
     crate::cushion::passenger_removed(server, vehicle);
-    broadcast_set_passengers(server, vehicle, Some(passenger));
 }
 
 /// `Entity.ejectPassengers` (`Entity`): dismount every rider,

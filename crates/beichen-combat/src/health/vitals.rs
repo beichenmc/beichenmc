@@ -855,24 +855,25 @@ pub(super) fn player_fire_ignite(server: &mut ServerState, eid: i32) {
 /// `LivingEntity.aiStep` — drowning (`airSupply` decays underwater),
 /// fire in lava/fire blocks.
 pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, creative: bool) {
-    let head = Vec3 { x: pos.x, y: pos.y + 1.62, z: pos.z };
-    let head_block = block_pos_of(head);
-    let feet_block = block_pos_of(pos);
-    let above_feet = BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z);
     // `Entity.applyEffectsFromBlocks` (`Entity`): `wasOnFire` is read
     // BEFORE the inside-block collector runs (powder snow, fire, lava — and a
     // death the lava causes, whose `clearFire` puts it out). The extinguish
     // sound is decided against it after the rain clear, at the end of the
     // collector section below.
-    let (level, was_on_fire, hidden, spectator) = match server.players().players.get(&eid) {
+    let (level, was_on_fire, hidden, spectator, pose) = match server.players().players.get(&eid) {
         Some(p) => (
             p.level,
             p.fire_ticks > 0,
             p.hidden_by_default,
             p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
+            p.pose,
         ),
         None => return,
     };
+    let head = Vec3 { x: pos.x, y: pos.y + beichen_player::pose_eye_height(pose), z: pos.z };
+    let head_block = block_pos_of(head);
+    let feet_block = block_pos_of(pos);
+    let above_feet = BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z);
     // `ServerPlayer.onInsideBlock` → `CriteriaTriggers.ENTER_BLOCK`
     // (`ServerPlayer`, called from `Entity.checkInsideBlocks`
     // `Entity`): every non-air block the player's box is inside.
@@ -881,7 +882,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     // Single fused `CachedWorld4x4` scan for feet/above-feet/head AND the deflated
     // player hitbox, using the ~28 KiB L1-resident `ENV_BLOCK_LUT` instead of
     // 11 separate world scans and per-block string comparisons.
-    let hitbox = player_hitbox(pos);
+    let hitbox = beichen_player::movement::player_box(pose, pos);
     let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
     let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
     let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
@@ -894,7 +895,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
         above_st,
         feet_flags,
         above_flags,
-        head_flags,
+        head_in_water,
         mut cobweb_state,
         mut honey_cells,
         mut plate_cells,
@@ -915,6 +916,15 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
         let feet_flags = env_flags(feet_st);
         let above_flags = env_flags(above_st);
         let head_flags = env_flags(head_st);
+        // `Entity.updateFluidOnEyes`: eye is underwater only when below the
+        // fluid's actual surface height inside `head_block` (and not a bubble column).
+        let head_in_water = (head_flags & ENV_WATER_NOT_BUBBLE) != 0
+            && beichen_world::fluid::fluid_cell(head_st).is_some_and(|c| {
+                c.kind.is_water()
+                    && head.y
+                        < head_block.y as f64
+                            + beichen_world::fluid::fluid_surface_height(&|bp| cached.block_state(bp), head_block, c) as f64
+            });
 
         let mut cobweb_state = None;
         let mut honey_cells: Vec<(BlockPos, mc_data::block::BlockState)> = Vec::new();
@@ -964,7 +974,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             above_st,
             feet_flags,
             above_flags,
-            head_flags,
+            head_in_water,
             cobweb_state,
             honey_cells,
             plate_cells,
@@ -975,7 +985,7 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     };
     let _ = (&mut cobweb_state, &mut honey_cells, &mut plate_cells, &mut wire_cells, &mut cactus, &mut campfire_damage);
 
-    let in_water = (head_flags & ENV_WATER_NOT_BUBBLE) != 0;
+    let in_water = head_in_water;
     let in_lava = (feet_flags & ENV_LAVA) != 0;
     let on_fire = ((feet_flags | above_flags) & ENV_FIRE) != 0 || in_lava;
 
@@ -1190,8 +1200,9 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
         }
     }
 
-    // Drowning (`LivingEntity.aiStep` — air -1/tick underwater, damage
-    // every 20 ticks once air hits -20; `drowning_damage` gamerule gates).
+    // Drowning (`LivingEntity.baseTick` — air -1/tick underwater, gradual +4/tick
+    // refill out of water, damage + reset air to 0 whenever air reaches -20;
+    // `drowning_damage` gamerule gates damage).
     let water_breathing = in_water
         && server.players().players.get(&eid).is_some_and(|p| {
             !p.effects.is_empty()
@@ -1206,39 +1217,34 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
             .unwrap_or(0.0);
         bonus > 0.0 && server.game_rng().next_f64() >= 1.0 / (bonus + 1.0)
     };
+    let mut drown_damage_due = false;
     {
         let p = server.players_mut().players.get_mut(&eid).unwrap();
-        if in_water && !water_breathing {
-            if p.air_supply > -20 && !skip_drain {
-                p.air_supply -= 1;
+        if in_water {
+            if !water_breathing && !creative && !spectator {
+                if !skip_drain {
+                    p.air_supply -= 1;
+                    p.meta_dirty = true;
+                }
+                if p.air_supply <= -20 {
+                    p.air_supply = 0;
+                    p.drowning_ticks = 0;
+                    p.meta_dirty = true;
+                    drown_damage_due = true;
+                }
+            }
+        } else {
+            p.drowning_ticks = 0;
+            if p.air_supply < 300 {
+                p.air_supply = (p.air_supply + 4).min(300);
                 p.meta_dirty = true;
             }
-        } else if p.air_supply != 300 {
-            p.air_supply = 300;
-            p.meta_dirty = true;
         }
     }
-    if in_water && !water_breathing {
-        let air = server.players().players.get(&eid).map(|p| p.air_supply).unwrap_or(300);
-        if air <= -20
-            && gamerules::get_bool(&server.core().gamerules, gamerules::rules::DROWNING_DAMAGE)
-            && !creative
-        {
-            // every 20 ticks of air<=-20 → `hurtServer(drown, 2)`.
-            let hurt_now = {
-                let p = server.players_mut().players.get_mut(&eid).unwrap();
-                p.drowning_ticks += 1;
-                if p.drowning_ticks >= 20 {
-                    p.drowning_ticks = 0;
-                    true
-                } else {
-                    false
-                }
-            };
-            if hurt_now {
-                hurt_player(server, eid, mk_simple_source("minecraft:drown"), 2.0, None);
-            }
-        }
+    if drown_damage_due
+        && gamerules::get_bool(&server.core().gamerules, gamerules::rules::DROWNING_DAMAGE)
+    {
+        hurt_player(server, eid, mk_simple_source("minecraft:drown"), 2.0, None);
     }
     // Fire (`Entity.baseTick`/`lavaHurt`): lava hurts 4.0/tick gated by
     // `damage_cooldown_time` and ignites for 15 s (`lavaIgnite` →
@@ -1518,12 +1524,16 @@ pub(super) fn tick_fall(server: &mut ServerState, eid: i32, _delta_y: f64, on_gr
 ///   and clears the flag.
 pub(super) fn spawn_landing_particles(server: &mut ServerState, eid: i32, below: mc_data::math::BlockPos, state: i32, fall: f64) {
     let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
-    if fall <= 0.0 || state == 0 {
-        p.spawn_extra_particles_on_fall = false;
-        return;
-    }
     let extra = p.spawn_extra_particles_on_fall;
     p.spawn_extra_particles_on_fall = false;
+    if fall <= 0.0 || state == 0 {
+        return;
+    }
+    let safe_fall = p.attributes.value("safe_fall_distance").max(0.0);
+    let emit_normal = fall > safe_fall;
+    if !emit_normal && !extra {
+        return;
+    }
     let level = p.level;
     let (px, py, pz) = (p.pos.x, p.pos.y, p.pos.z);
     let send_burst = |server: &ServerState, x: f64, y: f64, z: f64, spread: (f32, f32, f32), speed: f32, count: i32| {
@@ -1554,9 +1564,11 @@ pub(super) fn spawn_landing_particles(server: &mut ServerState, eid: i32, below:
             }
         }
     };
-    let normal_scale = (0.2 + fall / 15.0).min(2.5);
-    let normal_count = (150.0 * normal_scale) as i32;
-    send_burst(server, px, py, pz, (0.0, 0.0, 0.0), 0.15, normal_count);
+    if emit_normal {
+        let normal_scale = (0.2 + fall / 15.0).min(2.5);
+        let normal_count = (150.0 * normal_scale) as i32;
+        send_burst(server, px, py, pz, (0.0, 0.0, 0.0), 0.15, normal_count);
+    }
     if extra {
         let extra_count = (50.0 * fall).clamp(0.0, 200.0) as i32;
         let (bx, by, bz) = (below.x as f64 + 0.5, below.y as f64 + 1.0, below.z as f64 + 0.5);

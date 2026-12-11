@@ -1207,7 +1207,11 @@ fn use_item_on_inner(
         if server.core_mut().knobs.base != beichen_paper::KnobBase::Vanilla && server.core_mut().knobs.paper_global.update_equipment_on_player_actions {
             beichen_combat::health::detect_equipment_updates(server, player_id);
         }
-        return InteractionResult::Fail;
+        if beichen_menu::has_component_id(&stack, mc_data::components::CONSUMABLE) {
+            crate::items::use_item(server, player_id, hand_u);
+            return InteractionResult::Consume;
+        }
+        return InteractionResult::Pass;
     }
     // Non-block items PASS here (`Item.useOn` default, Item).
     // Vanilla `handleUseItemOn` (ServerGamePacketListenerImpl)
@@ -1241,6 +1245,13 @@ fn use_item_on_inner(
     }
     if placed {
         InteractionResult::Success
+    } else if beichen_menu::has_component_id(&stack, mc_data::components::CONSUMABLE) {
+        // Vanilla `BlockItem.useOn`: when placement fails on an edible/consumable
+        // `BlockItem` (carrots, potatoes, sweet_berries, glow_berries, or custom
+        // consumable blocks), start consuming directly so eating works while aiming
+        // at non-plantable blocks.
+        crate::items::use_item(server, player_id, hand_u);
+        InteractionResult::Consume
     } else {
         InteractionResult::Fail
     }
@@ -3768,7 +3779,8 @@ fn menu_use_allowed(server: &beichen_state::ServerState, player_id: i32, pos: Bl
         .players().players
         .get(&player_id)
         .map(|p| {
-            let (ex, ey, ez) = (p.pos.x, p.pos.y + 1.62, p.pos.z);
+            let eye = p.eye_pos();
+            let (ex, ey, ez) = (eye.x, eye.y, eye.z);
             let dx = (pos.x as f64 - ex).max(0.0).max(ex - (pos.x as f64 + 1.0));
             let dy = (pos.y as f64 - ey).max(0.0).max(ey - (pos.y as f64 + 1.0));
             let dz = (pos.z as f64 - ez).max(0.0).max(ez - (pos.z as f64 + 1.0));

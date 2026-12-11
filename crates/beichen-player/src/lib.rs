@@ -1081,6 +1081,44 @@ pub fn humanoid_arm_id(main_hand: i32) -> i32 {
 }
 
 impl Player {
+    /// Whether the player is currently sprinting (`Entity.isSprinting()`,
+    /// authoritative `shared_flags::SPRINTING` bit rather than raw keyboard `input_sprint`).
+    #[inline]
+    pub fn is_sprinting(&self) -> bool {
+        (self.shared_flag_bits & shared_flags::SPRINTING) != 0
+    }
+
+    /// Whether the player is currently sneaking (`Entity.isShiftKeyDown()`,
+    /// authoritative `shared_flags::SHIFT` bit rather than raw `input_shift`).
+    #[inline]
+    pub fn is_sneaking(&self) -> bool {
+        (self.shared_flag_bits & shared_flags::SHIFT) != 0
+    }
+
+    /// Whether the player's resolved pose is `Pose::CROUCHING` (`Entity.isCrouching()`).
+    #[inline]
+    pub fn is_crouching(&self) -> bool {
+        self.pose == pose::CROUCHING
+    }
+
+    /// Current pose-dependent eye height above feet (`Entity.getEyeHeight()`).
+    #[inline]
+    pub fn eye_height(&self) -> f64 {
+        pose_eye_height(self.pose)
+    }
+
+    /// Current eye Y coordinate (`Entity.getEyeY()`).
+    #[inline]
+    pub fn eye_y(&self) -> f64 {
+        self.pos.y + self.eye_height()
+    }
+
+    /// Current eye position (`Entity.getEyePosition()`).
+    #[inline]
+    pub fn eye_pos(&self) -> Vec3 {
+        Vec3::new(self.pos.x, self.eye_y(), self.pos.z)
+    }
+
     /// `ServerGamePacketListenerImpl.hasClientLoaded`
     /// (`ServerGamePacketListenerImpl`):
     /// `!waitingForRespawn && clientLoadedTimeoutTimer <= 0`.

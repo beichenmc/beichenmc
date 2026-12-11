@@ -10,7 +10,7 @@ use mc_data::math::{Aabb, BlockPos, Vec3};
 use mc_physics::AabbExt;
 use beichen_player::pose;
 
-use beichen_player::entity::store::{EntData, EntityKind, NonPlayerEntity};
+use beichen_player::entity::store::{EntData, NonPlayerEntity};
 use crate::vehicle as vehicle_shared;
 use beichen_state::level::LevelId;
 use crate::passengers::is_animal as passenger_is_animal;
@@ -67,7 +67,7 @@ fn non_climbable_max_y(server: &beichen_state::ServerState, level: LevelId, pos:
     if state.is_in_tag("minecraft:climbable") {
         return 0.0;
     }
-    if state.block().name() == "minecraft:trapdoor" && state.property("open") == Some("true") {
+    if state.is_in_tag("minecraft:trapdoors") && state.property("open") == Some("true") {
         return 0.0;
     }
     state
@@ -96,11 +96,24 @@ pub fn can_dismount_to(server: &beichen_state::ServerState, level: LevelId, box_
     !mc_physics::box_collides(box_, &getter, &[], None)
 }
 
+/// Dimensions `(width, height)` of a non-player passenger (or fallback `0.6 × 1.8`).
+fn passenger_dims(server: &beichen_state::ServerState, passenger: i32) -> (f64, f64) {
+    if let Some(e) = server.entity_of(passenger) {
+        let (w, h) = match &e.data {
+            EntData::Mob(m) => m.dims(),
+            _ => e.kind.dims(),
+        };
+        (w as f64, h as f64)
+    } else {
+        (0.6, 1.8)
+    }
+}
+
 /// The dismount pose candidates with their pose id and local box sizes: players use
 /// (STANDING, CROUCHING, SWIMMING) (`Player`); every other
 /// living entity has the `LivingEntity` default (STANDING only,
-/// `LivingEntity`).
-fn dismount_poses(passenger_is_player: bool, kind: EntityKind) -> Vec<(i32, f64, f64)> {
+/// `LivingEntity`), using the **passenger's** own dimensions.
+fn dismount_poses(server: &beichen_state::ServerState, passenger: i32, passenger_is_player: bool) -> Vec<(i32, f64, f64)> {
     if passenger_is_player {
         vec![
             (pose::STANDING, 0.6, 1.8),
@@ -108,8 +121,8 @@ fn dismount_poses(passenger_is_player: bool, kind: EntityKind) -> Vec<(i32, f64,
             (pose::SWIMMING, 0.6, 0.6),
         ]
     } else {
-        let (w, h) = kind.dims();
-        vec![(pose::STANDING, w as f64, h as f64)]
+        let (w, h) = passenger_dims(server, passenger);
+        vec![(pose::STANDING, w, h)]
     }
 }
 
@@ -265,6 +278,23 @@ pub fn location_for(server: &beichen_state::ServerState, vehicle: i32, passenger
         }
         // `HappyGhast.getDismountLocationForPassenger` (`HappyGhast`) is the default: the top centre.
         EntData::Mob(mob) if mob.type_name() == "minecraft:happy_ghast" => None,
+        // `AbstractNautilus.getDismountLocationForPassenger`: underwater mount;
+        // try side/animal safe floor when shallow/beached, else fall back to top centre.
+        EntData::Mob(mob)
+            if matches!(mob.type_name(), "minecraft:nautilus" | "minecraft:zombie_nautilus") =>
+        {
+            let feet_bp = BlockPos::new(
+                v.feet_pos().x.floor() as i32,
+                v.feet_pos().y.floor() as i32,
+                v.feet_pos().z.floor() as i32,
+            );
+            if vehicle_shared::is_water(server.level(level).world.block_state(feet_bp)) {
+                None
+            } else {
+                let forward = from_y_rot(v.y_rot);
+                animal_location(server, v, passenger, level, forward)
+            }
+        }
         // `Animal.getDismountLocationForPassenger` (`Animal`) for every other animal (pig, …).
         EntData::Mob(mob) if passenger_is_animal(&mob.variant) => {
             let forward = from_y_rot(v.y_rot);
@@ -308,8 +338,12 @@ fn boat_location(
         target_z.floor() as i32,
     );
     let below = BlockPos::new(target_bp.x, target_bp.y - 1, target_bp.z);
+    // Vanilla `AbstractBoat.getDismountLocationForPassenger` checks `isWaterAt(target_bp)`:
+    // in 1-block shallow water `target_bp` is water while `below` is the solid lakebed, so
+    // checking only `below` placed the dismounting player on the lakebed underneath the boat.
+    let target_water = vehicle_shared::is_water(server.level(level).world.block_state(target_bp));
     let below_water = vehicle_shared::is_water(server.level(level).world.block_state(below));
-    if below_water {
+    if target_water || below_water {
         return None;
     }
     let mut targets: Vec<Vec3> = Vec::new();
@@ -322,7 +356,7 @@ fn boat_location(
         targets.push(Vec3::new(target_x, below.y as f64 + below_floor, target_z));
     }
     let is_player = server.players().players.contains_key(&passenger);
-    for (pose_id, pw, ph) in dismount_poses(is_player, v.kind) {
+    for (pose_id, pw, ph) in dismount_poses(server, passenger, is_player) {
         for t in &targets {
             let box_ = Aabb::new(
                 t.x - pw / 2.0,
@@ -358,7 +392,7 @@ fn animal_location(
         v.feet_pos().z.floor() as i32,
     );
     let is_player = server.players().players.contains_key(&passenger);
-    for (pose_id, pw, ph) in dismount_poses(is_player, v.kind) {
+    for (pose_id, pw, ph) in dismount_poses(server, passenger, is_player) {
         let box_ = Aabb::new(-pw / 2.0, 0.0, -pw / 2.0, pw / 2.0, ph, pw / 2.0);
         for (ox, oz) in offsets_for_direction(forward) {
             let target = BlockPos::new(bp.x + ox, bp.y, bp.z + oz);
@@ -411,7 +445,7 @@ fn horse_location_in_direction(
     let (bx, bz) = (target_x.floor() as i32, target_z.floor() as i32);
     let limit = aabb.max_y + 0.75;
     let is_player = server.players().players.contains_key(&passenger);
-    for (pose_id, pw, ph) in dismount_poses(is_player, v.kind) {
+    for (pose_id, pw, ph) in dismount_poses(server, passenger, is_player) {
         let mut by = aabb.min_y.floor() as i32;
         loop {
             let floor = block_floor_height(server, level, BlockPos::new(bx, by, bz));
@@ -475,7 +509,7 @@ fn strider_location(server: &beichen_state::ServerState, v: &NonPlayerEntity, pa
             continue;
         }
         let location = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + floor, pos.z as f64 + 0.5);
-        for (pose_id, pw, ph) in dismount_poses(is_player, v.kind) {
+        for (pose_id, pw, ph) in dismount_poses(server, passenger, is_player) {
             let box_ = Aabb::new(-pw / 2.0, 0.0, -pw / 2.0, pw / 2.0, ph, pw / 2.0).moved(location.x, location.y, location.z);
             if can_dismount_to(server, level, box_) {
                 return DismountTarget { pos: location, pose: is_player.then_some(pose_id) };
@@ -517,8 +551,8 @@ fn vehicle_offsets_search(
             (pose::SWIMMING, 0.6, 0.6, &[0, 1]),
         ]
     } else {
-        let (w, h) = v.kind.dims();
-        vec![(pose::STANDING, w as f64, h as f64, &[0, 1, -1])]
+        let (w, h) = passenger_dims(server, passenger);
+        vec![(pose::STANDING, w, h, &[0, 1, -1])]
     };
     for (pose_id, pw, ph, heights) in poses {
         let reach = pw.min(1.0) / 2.0;

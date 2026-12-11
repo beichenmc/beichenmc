@@ -4374,6 +4374,19 @@ impl World {
     /// ChunkMap) — but the port frames off-thread, so a
     /// pending chunk can be sendable-but-unframed.
     pub fn framed_probe(&mut self, pos: ChunkPos, threshold: Option<usize>) -> FrameProbe {
+        self.framed_probe_with_priority(pos, threshold, false)
+    }
+
+    /// Priority-aware variant of [`Self::framed_probe`]: when `high_priority` is
+    /// true (e.g. inner `r <= 2` landing ring on join/teleport/scatter), any
+    /// newly spawned off-thread framing job is routed to the high-priority
+    /// framing lane so nearby chunks preempt outer-ring frames.
+    pub fn framed_probe_with_priority(
+        &mut self,
+        pos: ChunkPos,
+        threshold: Option<usize>,
+        high_priority: bool,
+    ) -> FrameProbe {
         // Cold-chunk cache-first barrier (EM3): serve `framed_cache` hits
         // directly without thawing when the frozen chunk is sendable and its
         // cached generation matches; otherwise thaw on demand.
@@ -4418,7 +4431,7 @@ impl World {
             slot.job = Some(generation);
             slot.misses = 0;
             let snap = Box::new(lc.chunk.packet_snapshot());
-            self.io.frame(pos, generation, snap, threshold, self.section_encoder.clone());
+            self.io.frame_priority(pos, generation, snap, threshold, self.section_encoder.clone(), high_priority);
             return FrameProbe::InFlight;
         }
         // Job in flight. Bounded fail-safe: after a few consecutive misses

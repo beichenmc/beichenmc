@@ -264,6 +264,7 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
                     beichen_player::entity::living::SLOT_LEGS,
                     beichen_player::entity::living::SLOT_CHEST,
                     beichen_player::entity::living::SLOT_HEAD,
+                    beichen_player::entity::living::SLOT_BODY,
                 ]
                 .into_iter()
                 .any(|slot| health::stack_has_enchantments(&m.living.equipment[slot]))
@@ -277,7 +278,7 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
         ..Default::default()
     });
     let creative = server.players().players.get(&victim).is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
-    let mut worn: [Option<WornPiece>; 4] = [None, None, None, None];
+    let mut worn: [Option<WornPiece>; 5] = [None, None, None, None, None];
     let mut worn_len = 0usize;
     if let Some(p) = server.players().players.get(&victim) {
         for (slot, flat) in [
@@ -304,10 +305,13 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
         }
     } else {
         for (slot, comps) in crate::enchant_effects::equipment_components(server, victim) {
-            if !matches!(slot, EquipmentSlot::Feet | EquipmentSlot::Legs | EquipmentSlot::Chest | EquipmentSlot::Head) {
+            if !matches!(
+                slot,
+                EquipmentSlot::Feet | EquipmentSlot::Legs | EquipmentSlot::Chest | EquipmentSlot::Head | EquipmentSlot::Body
+            ) {
                 continue;
             }
-            if comps.is_empty() || worn_len >= 4 {
+            if comps.is_empty() || worn_len >= worn.len() {
                 continue;
             }
             worn[worn_len] = Some(WornPiece {
@@ -495,7 +499,7 @@ fn attacker_snapshot(server: &mut ServerState, player_id: i32) -> Option<Attacke
         on_climbable,
         in_water,
         passenger: p.vehicle.is_some(),
-        sprinting: p.input_sprint,
+        sprinting: p.is_sprinting(),
         fall_distance: p.fall_distance,
         strength_ticks: p.attack_strength_ticks,
         active_slot: p.use_item_stack.is_some().then_some(p.use_item_hand),

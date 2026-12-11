@@ -1144,6 +1144,7 @@ impl Server {
         let abs_x_rot = (if relatives & Relatives::X_ROT != 0 { p.x_rot } else { 0.0 } + x_rot).clamp(-90.0, 90.0);
         // Cross-level moves queue for `CROSS_LEVEL` (Phase 10 runs the
         // real dimension-change sequence there); same-level falls through.
+        let dest_chunk = ChunkPos::new(pos.x.floor() as i32 >> 4, pos.z.floor() as i32 >> 4);
         if to != p.level {
             self.0.effects.cross_level.push(crate::level::CrossLevelOp::MovePlayer {
                 eid: id,
@@ -1152,6 +1153,7 @@ impl Server {
                 yaw: abs_y_rot,
                 pitch: abs_x_rot,
             });
+            self.prewarm_landing_ring(to, dest_chunk, 2);
             crate::bedrock_play::cancel_or_clear_bedrock_use(self, id, true);
             crate::gameplay::inventory::restore_bedrock_virtual_gui_blocks(&mut self.0, id);
             crate::anticheat_bridge::on_dimension_change(self, id, pos, false);
@@ -1164,10 +1166,50 @@ impl Server {
         p.pos = pos;
         p.y_rot = abs_y_rot;
         p.x_rot = abs_x_rot;
+        let center_moved = dest_chunk != p.view.center;
+        let p_conn = p.conn.clone();
+        // Pre-warm the r<=2 landing ring on the async load + high-priority CPU
+        // framing pools immediately so teleports and 50-player UHC scatters do
+        // not wait for next tick's view diff before starting destination frames.
+        self.prewarm_landing_ring(to, dest_chunk, 2);
+        if center_moved && !p_conn.is_bedrock() {
+            // Re-center the client's chunk cache immediately on teleport instead
+            // of waiting for next tick's `PlayersTick` view diff.
+            p_conn.send(wp::SetChunkCacheCenter::ID, &wp::SetChunkCacheCenter { x: dest_chunk.x, z: dest_chunk.z });
+        }
         self.send_connection_teleport_with(id, pos, y_rot, x_rot, relatives);
         // `Entity.setPos` → `levelCallback.onMove` (`Entity`):
         // a teleport is a move for the waypoint manager too.
         crate::gameplay::waypoints::on_move(self, id);
+    }
+
+    /// Asynchronously pre-warm the landing chunk ring (`radius` around `center`)
+    /// by queuing async chunk loads for cold chunks and high-priority CPU framing
+    /// jobs for already-resident chunks.
+    pub fn prewarm_landing_ring(&mut self, level: crate::level::LevelId, center: ChunkPos, radius: i32) {
+        let Some(lv) = self.0.worlds.levels.get_mut(level.0 as usize) else {
+            return;
+        };
+        let threshold = (self.0.core.config.compression_threshold >= 0)
+            .then_some(self.0.core.config.compression_threshold as usize);
+        let world = &mut lv.world;
+        // Spiral / ring order (r = 0, 1, ..., radius) so the exact landing chunk
+        // hits the high-priority framing queue first.
+        for r in 0..=radius {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dz.abs()) != r {
+                        continue;
+                    }
+                    let cp = ChunkPos::new(center.x + dx, center.z + dz);
+                    if world.is_loaded(cp) {
+                        let _ = world.framed_probe_with_priority(cp, threshold, true);
+                    } else {
+                        world.request_load(cp);
+                    }
+                }
+            }
+        }
     }
 
     /// Test seam: the `player_position` send with an explicit relative mask,
@@ -2948,12 +2990,18 @@ impl Server {
             max_players: self.0.core.config.max_players,
             chunk_radius: self.0.core.config.view_distance,
             simulation_distance: self.0.core.config.simulation_distance,
-            reduced_debug_info: false,
+            reduced_debug_info: crate::world::gamerules::get_bool(
+                &self.0.core.gamerules,
+                "reduced_debug_info",
+            ),
             show_death_screen: !crate::world::gamerules::get_bool(
                 &self.0.core.gamerules,
                 crate::world::gamerules::rules::IMMEDIATE_RESPAWN,
             ),
-            do_limited_crafting: false,
+            do_limited_crafting: crate::world::gamerules::get_bool(
+                &self.0.core.gamerules,
+                "limited_crafting",
+            ),
             common: wp::CommonPlayerSpawnInfo {
                 dimension_type: self.level(player.level).dimension_type,
                 dimension: self.level(player.level).dimension.clone(),
@@ -5207,6 +5255,7 @@ impl Server {
                 in_water,
                 in_lava,
                 lava_shallow,
+                p.input_jump,
                 slow_falling,
                 levitation,
                 p.attributes.value_now("gravity"),
@@ -5224,6 +5273,7 @@ impl Server {
             in_water,
             in_lava,
             lava_shallow,
+            input_jump,
             slow_falling,
             levitation,
             grav_attr,
@@ -5236,10 +5286,12 @@ impl Server {
             dz_friction,
         ) = snap;
         if in_water || in_lava {
-            // `LivingEntity.travelInFluid` (`travelInWater` / `travelInLava`):
+            // `LivingEntity.aiStep` → `jumpInLiquid` (`+0.04/tick` upward buoyancy when
+            // holding jump in lava), then `travelInFluid` (`travelInWater` / `travelInLava`):
             // decay velocity under fluid drag instead of leaving pre-entry fall
             // velocity frozen on `p.delta` (otherwise lava/fire `markHurt`
-            // resends stale `-0.9+` fall velocity via `SetEntityMotion`).
+            // resends stale negative velocity via `SetEntityMotion`).
+            let dy_pre = if in_lava && input_jump { dy_pre + 0.04 } else { dy_pre };
             let getter = beichen_world::state::CachedWorld4x4::new(&self.level(level_id).world);
             let (movement, _) =
                 mc_physics::collide(aabb, Vec3::new(0.0, dy_pre, 0.0), 0.0, false, &getter, &[], Some(ctx));
@@ -5258,14 +5310,17 @@ impl Server {
                 }
             };
             let (dx, dy, dz) = if in_lava {
-                let mut y = if lava_shallow {
+                let y = if lava_shallow {
+                    // `fluid_fall_adj` already applies gravity (`- grav / 16.0`);
+                    // do not subtract `grav / 4.0` a second time here.
                     fluid_fall_adj(dy_move * 0.800_000_011_920_929)
                 } else {
-                    dy_move * 0.5
+                    let mut y = dy_move * 0.5;
+                    if grav != 0.0 {
+                        y -= grav / 4.0;
+                    }
+                    y
                 };
-                if grav != 0.0 {
-                    y -= grav / 4.0;
-                }
                 (dx_pre * 0.5, y, dz_pre * 0.5)
             } else {
                 let y = fluid_fall_adj(dy_move * 0.800_000_011_920_929);
@@ -5377,28 +5432,44 @@ impl Server {
         // trade reach does too.
         crate::gameplay::containers::close_if_invalid(self, id);
         crate::gameplay::merchant::close_if_invalid(self, id);
-        let (conn, pending_ka, last_ka_ms, is_bot) = {
+        let (conn, is_bot) = {
             let Some(p) = self.0.players.players.get(&id) else { return };
-            (p.conn.clone(), p.keepalive.pending, p.keepalive.sent_ms, p.is_bot)
+            (p.conn.clone(), p.is_bot)
         };
-        // `ServerCommonPacketListenerImpl.keepConnectionAlive`
-        // : when `now - keepAliveTime >= 15000`, either disconnect
-        // (a challenge is still pending) or send one. Virtual bots have no
-        // client socket and never time out on keepalive.
-        if !is_bot && !pending_ka && self.0.core.tick_count % 300 == 0 {
-            let id_r = self.0.core.tick_count as i64 ^ rand_u64() as i64;
-            if let Some(p) = self.0.players.players.get_mut(&id) {
-                p.keepalive.pending_id = id_r;
-                p.keepalive.sent_ms = now_ms;
-                p.keepalive.pending = true;
+        // `ServerCommonPacketListenerImpl.keepConnectionAlive` (Paper 30 s timeout +
+        // multi-pending queue): send a fresh challenge every 15 s per player and
+        // disconnect only if the oldest unanswered challenge is >= 30 s old.
+        // Virtual bots have no client socket and never time out on keepalive.
+        if !is_bot {
+            let ka_action = self.0.players.players.get_mut(&id).map(|p| {
+                if p.keepalive.is_timed_out(now_ms) {
+                    Err((p.keepalive.oldest_pending_ms().unwrap_or(now_ms), p.keepalive.idle_ticks))
+                } else if p.keepalive.should_send(now_ms) {
+                    let id_r = self.0.core.tick_count as i64 ^ rand_u64() as i64;
+                    p.keepalive.record_sent(id_r, now_ms);
+                    Ok(Some(id_r))
+                } else {
+                    Ok(None)
+                }
+            });
+            match ka_action {
+                Some(Err((oldest_ms, idle_ticks))) => {
+                    tracing::warn!(
+                        eid = id,
+                        elapsed_ms = now_ms.saturating_sub(oldest_ms),
+                        idle_ticks,
+                        "disconnecting player on keepalive timeout"
+                    );
+                    // `TIMEOUT_DISCONNECTION_MESSAGE` (`ServerCommonPacketListenerImpl, 118-130`).
+                    conn.disconnect_text(Text::translatable("disconnect.timeout"));
+                    self.remove_player(conn.id, id);
+                    return;
+                }
+                Some(Ok(Some(id_r))) => {
+                    conn.send(wp::KeepAlive::ID, &wp::KeepAlive { id: id_r });
+                }
+                _ => {}
             }
-            conn.send(wp::KeepAlive::ID, &wp::KeepAlive { id: id_r });
-        }
-        if !is_bot && pending_ka && now_ms - last_ka_ms >= 15_000 {
-            // `TIMEOUT_DISCONNECTION_MESSAGE` (`ServerCommonPacketListenerImpl, 118-130`).
-            conn.disconnect_text(Text::translatable("disconnect.timeout"));
-            self.remove_player(conn.id, id);
-            return;
         }
 
         // `ServerPlayer.tick`'s `wardenSpawnTracker.tick()` (`ServerPlayer`).
@@ -5639,17 +5710,17 @@ impl Server {
                 let throttle_loads = p.chunk_sender.max_load_rate_per_sec > 0.0;
                 for pos in &enters {
                     let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
-                    if loads {
+                    // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
+                    // loading is marked by `handle_ready_chunk`. Skip `pending_loads` for already-ticking
+                    // chunks so hot chunks never burn `load_quota` ahead of genuinely unloaded ones.
+                    if world.is_ticking(*pos) {
+                        p.chunk_sender.mark_pending(*pos);
+                    } else if loads {
                         if throttle_loads {
                             p.chunk_sender.pending_loads.push_back(*pos);
                         } else {
                             world.request_load(*pos);
                         }
-                    }
-                    // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
-                    // loading is marked by `handle_ready_chunk`.
-                    if world.is_ticking(*pos) {
-                        p.chunk_sender.mark_pending(*pos);
                     }
                 }
                 // `dropChunk` sends `ForgetLevelChunk` only for a living player (PlayerChunkSender).
@@ -5673,17 +5744,22 @@ impl Server {
                         if !p.view.contains(pos.x, pos.z) {
                             continue;
                         }
-                        world.request_load(pos);
                         if world.is_ticking(pos) {
                             p.chunk_sender.mark_pending(pos);
+                            continue;
                         }
+                        world.request_load(pos);
                         p.chunk_sender.load_quota -= 1.0;
                         budget -= 1;
                     }
                 } else {
                     while let Some(pos) = p.chunk_sender.pending_loads.pop_front() {
                         if p.view.contains(pos.x, pos.z) {
-                            world.request_load(pos);
+                            if world.is_ticking(pos) {
+                                p.chunk_sender.mark_pending(pos);
+                            } else {
+                                world.request_load(pos);
+                            }
                         }
                     }
                 }
@@ -5722,7 +5798,8 @@ impl Server {
         } else {
             sender.send_next_chunks_framed_for_level(p_level.0, p_pos, &p_conn, &mut |pos| {
                 use beichen_player::chunk_stream::Probe;
-                match world.framed_probe(pos, threshold) {
+                let high_priority = (pos.x - p_pos.x).abs().max((pos.z - p_pos.z).abs()) <= 2;
+                match world.framed_probe_with_priority(pos, threshold, high_priority) {
                     beichen_world::state::FrameProbe::Ready(b) => Probe::Send(b),
                     beichen_world::state::FrameProbe::InFlight => Probe::Wait,
                     beichen_world::state::FrameProbe::Unsendable => Probe::Gone,
@@ -6117,6 +6194,22 @@ impl Server {
                         }
                     }
                 };
+                tr.min_viewer_dist_sq = if !tr.is_player && !tr.seen_by.is_empty() && tr.update_due() {
+                    let mut min_sq = f64::INFINITY;
+                    for &cid in &tr.seen_by {
+                        if let Some(o) = self.0.players.players.get(&cid) {
+                            let dx = pos.x - o.pos.x;
+                            let dz = pos.z - o.pos.z;
+                            let dsq = dx * dx + dz * dz;
+                            if dsq < min_sq {
+                                min_sq = dsq;
+                            }
+                        }
+                    }
+                    if min_sq.is_finite() { min_sq } else { 0.0 }
+                } else {
+                    0.0
+                };
                 tr.sync_velocity = sync_velocity;
                 send_changes_if_viewed(tr, pos, y_rot, x_rot, y_head, on_ground, delta, self_conn, dirty_meta, is_passenger, &mut emit);
                 if sync_velocity && is_player {
@@ -6371,6 +6464,22 @@ impl Server {
                                 return;
                             }
                             frames.push(scratch.encode_frame_bytes(id, &body, threshold));
+                        };
+                        tr.min_viewer_dist_sq = if !tr.is_player && !tr.seen_by.is_empty() && tr.update_due() {
+                            let mut min_sq = f64::INFINITY;
+                            for &cid in &tr.seen_by {
+                                if let Some(o) = players.get(&cid) {
+                                    let dx = pos.x - o.pos.x;
+                                    let dz = pos.z - o.pos.z;
+                                    let dsq = dx * dx + dz * dz;
+                                    if dsq < min_sq {
+                                        min_sq = dsq;
+                                    }
+                                }
+                            }
+                            if min_sq.is_finite() { min_sq } else { 0.0 }
+                        } else {
+                            0.0
                         };
                         tr.sync_velocity = sync_velocity;
                         send_changes_if_viewed(
@@ -7031,12 +7140,28 @@ impl Server {
                     (EquipmentSlot::Chest, crate::entity::living::SLOT_CHEST),
                     (EquipmentSlot::Head, crate::entity::living::SLOT_HEAD),
                     (EquipmentSlot::Body, crate::entity::living::SLOT_BODY),
+                    (EquipmentSlot::Saddle, crate::entity::living::SLOT_SADDLE),
                 ]
                 .into_iter()
                 .filter(|(_, idx)| !mob.living.equipment[*idx].is_empty())
                 .map(|(slot, idx)| wp::EquipmentEntry {
                     slot,
                     stack: mc_protocol::item::Slot(Some(mob.living.equipment[idx].clone())),
+                })
+                .collect(),
+                EntData::ArmorStand { equipment, .. } => [
+                    (EquipmentSlot::MainHand, crate::entity::living::SLOT_MAINHAND),
+                    (EquipmentSlot::OffHand, crate::entity::living::SLOT_OFFHAND),
+                    (EquipmentSlot::Feet, crate::entity::living::SLOT_FEET),
+                    (EquipmentSlot::Legs, crate::entity::living::SLOT_LEGS),
+                    (EquipmentSlot::Chest, crate::entity::living::SLOT_CHEST),
+                    (EquipmentSlot::Head, crate::entity::living::SLOT_HEAD),
+                ]
+                .into_iter()
+                .filter(|(_, idx)| !equipment[*idx].is_empty())
+                .map(|(slot, idx)| wp::EquipmentEntry {
+                    slot,
+                    stack: mc_protocol::item::Slot(Some(equipment[idx].clone())),
                 })
                 .collect(),
                 _ => Vec::new(),

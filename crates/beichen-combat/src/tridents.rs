@@ -54,9 +54,7 @@ fn owner_eye(
         if p.level != level {
             return None;
         }
-        // Standing eye height; the sneaking pose lowers it (`Player.getEyeHeight`).
-        let eye_h = if p.pose == beichen_player::pose::CROUCHING { 1.27 } else { 1.62 };
-        return Some((Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z), 0.6));
+        return Some((p.eye_pos(), 0.6));
     }
     let e = server.entity_of(owner)?;
     if e.level != level {

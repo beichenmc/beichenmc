@@ -96,16 +96,28 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
         ServerboundPlay::KeepAlive(p) => {
             let now = server.millis();
             let mut answered_latency = None;
+            let mut mismatch_disconnect = false;
             if let Some(pl) = server.0.players.players.get_mut(&eid) {
-                // `ServerCommonPacketListenerImpl.handleKeepAlive`: a response that is not the pending id ends the
-                // connection with the timeout message.
-                if pl.keepalive.answer(p.id) {
-                    let lat = (now - pl.keepalive.sent_ms) as i32;
+                // `ServerCommonPacketListenerImpl.handleKeepAlive`: a response matching any outstanding challenge
+                // clears it (and older superseded challenges); an unknown id disconnects with `disconnect.timeout`.
+                if let Some(sent_ms) = pl.keepalive.answer_with_sent_ms(p.id) {
+                    let lat = (now - sent_ms).max(0) as i32;
                     pl.keepalive.latency = lat;
                     answered_latency = Some(lat);
                 } else {
-                    server.disconnect_player(eid, mc_protocol::text::Text::translatable("disconnect.timeout"));
+                    tracing::warn!(
+                        eid,
+                        got_id = p.id,
+                        pending = pl.keepalive.pending,
+                        pending_id = pl.keepalive.pending_id,
+                        idle_ticks = pl.keepalive.idle_ticks,
+                        "keepalive response did not match any pending challenge — disconnecting"
+                    );
+                    mismatch_disconnect = true;
                 }
+            }
+            if mismatch_disconnect {
+                server.disconnect_player(eid, mc_protocol::text::Text::translatable("disconnect.timeout"));
             }
             if let Some(lat) = answered_latency {
                 if let Some(uuid) = server.0.players.players.get(&eid).map(|pl| pl.identity.uuid) {
@@ -1441,7 +1453,7 @@ pub(crate) fn move_player(
     // (exhaustion 0.2 sprint / 0.05 walk + stat). Read pre-apply state here;
     // the exhaustion lands after the position write below.
     let was_on_ground = p.on_ground;
-    let sprinting = p.input_sprint;
+    let sprinting = p.is_sprinting();
     let jumping = was_on_ground && !on_ground && delta.y > 0.0;
     // `player.absSnapTo(targetX, targetY, targetZ, yRot, xRot)` — the claim
     // becomes authoritative (the sim only gates, never rewrites).
@@ -1614,7 +1626,7 @@ pub(crate) fn move_player(
                 .players
                 .players
                 .get(&eid)
-                .map(|p| (p.step, p.input_shift, p.gamemode != crate::player::GAMEMODE_SPECTATOR))
+                .map(|p| (p.step, p.is_crouching(), p.gamemode != crate::player::GAMEMODE_SPECTATOR))
                 .unwrap_or((Default::default(), false, true));
             let step_out = beichen_world::game_event::step_movement_deferred(
                 &mut tracker,
@@ -1697,23 +1709,23 @@ pub(crate) fn move_player(
         let dy = delta.y;
         let dz = delta.z;
         if dx != 0.0 || dy != 0.0 || dz != 0.0 {
-            let sprinting_now = server
+            let (sprinting_now, eye_height) = server
                 .players.players
                 .get(&eid)
-                .map(|p| p.input_sprint)
-                .unwrap_or(false);
+                .map(|p| (p.is_sprinting(), p.eye_height()))
+                .unwrap_or((false, 1.62));
             // `ServerPlayer.checkMovementStatistics` (ServerPlayer), in vanilla's order: swimming
             // and eye-in-water cost 0.01/m of the full 3D distance; standing in water costs
             // 0.01/m horizontally; on the ground only sprinting costs 0.1/m, walking and
             // crouching 0.0. Lava is not water and takes the ground branch.
-            // The eye sits at the standing eye height (Player.getEyeHeight, 1.62); the water test reads the
+            // The eye sits at the pose-dependent eye height (`Player.getEyeHeight`); the water test reads the
             // block the point lies in and its surface, as `Entity.isEyeInFluid` does.
             let (in_water, eye_water) = {
                 let level = server.level(server.player_level(eid));
                 let get = |pos: mc_data::math::BlockPos| level.world.block_state(pos);
                 let feet = crate::gameplay::entities::block_pos_of(target);
                 let in_water = fluid_cell(get(feet)).is_some_and(|c| c.kind.is_water());
-                let eye = Vec3 { x: target.x, y: target.y + 1.62, z: target.z };
+                let eye = Vec3 { x: target.x, y: target.y + eye_height, z: target.z };
                 let eye_pos = crate::gameplay::entities::block_pos_of(eye);
                 let eye_water = fluid_cell(get(eye_pos)).is_some_and(|c| {
                     c.kind.is_water() && eye.y < eye_pos.y as f64 + fluid_surface_height(&get, eye_pos, c) as f64
@@ -2208,14 +2220,19 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
     };
     if let Some(values) = guest_suggestions {
         let values: Vec<String> = values.into_iter().filter(|t| crate::command::viewer_hide::visible(&hidden, server.commands(), &before, t)).collect();
+        let slash_utf16 = i32::from(command.starts_with('/'));
         let trimmed = command.strip_prefix('/').unwrap_or(command);
         let last_space = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
-        let (_head, partial) = trimmed.split_at(last_space);
+        let (start, length) = if values.is_empty() {
+            (0, 0)
+        } else {
+            crate::command::suggest::utf16_suggestion_span(trimmed, last_space, slash_utf16)
+        };
         if let Some(p) = server.0.players.players.get(&eid) {
             p.conn.send(up::CommandSuggestions::ID, &up::CommandSuggestions {
                 id,
-                start: last_space as i32,
-                length: partial.len() as i32,
+                start,
+                length,
                 suggestions: values
                     .into_iter()
                     .map(|text| up::CommandSuggestionEntry { text, tooltip: None })
@@ -2236,6 +2253,7 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
     }
     // Root-literal fallback (plugin commands + builtins whose
     // first token the tree walk rejected).
+    let slash_utf16 = i32::from(command.starts_with('/'));
     let trimmed = command.strip_prefix('/').unwrap_or(command).to_string();
     let last_space = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
     let (_head, partial) = trimmed.split_at(last_space);
@@ -2254,10 +2272,15 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
             }
         }
     }
+    let (start, length) = if suggestions.is_empty() {
+        (0, 0)
+    } else {
+        crate::command::suggest::utf16_suggestion_span(&trimmed, last_space, slash_utf16)
+    };
     p.conn.send(up::CommandSuggestions::ID, &up::CommandSuggestions {
         id,
-        start: last_space as i32 + 1,
-        length: partial.len() as i32,
+        start,
+        length,
         suggestions,
     });
 }
@@ -2543,8 +2566,17 @@ fn handle_move_vehicle(
         let Some((world, e)) = server.entity_and_world_mut(vehicle) else { return };
         let getter = crate::entity::store::PhysicsWorld { world };
         let aabb = vehicle_shared::entity_aabb_of(e.kind, e.pos);
-        let ctx = mc_physics::EntityCtx::moving(e.pos.y - half_y, false);
-        let (movement, flags) = mc_physics::collide(aabb, delta, 0.0, e.on_ground, &getter, &[], Some(ctx));
+        let (step_height, is_strider) = match &e.data {
+            crate::entity::store::EntData::Mob(m) => {
+                let is_strider = m.type_name() == "minecraft:strider";
+                let sh = m.living.attributes.value_now("step_height");
+                (if is_strider { sh.max(1.0) } else { sh }, is_strider)
+            }
+            _ => (0.0, false),
+        };
+        let mut ctx = mc_physics::EntityCtx::moving(e.pos.y - half_y, false);
+        ctx.can_stand_on_lava = is_strider;
+        let (movement, flags) = mc_physics::collide(aabb, delta, step_height as f32, e.on_ground, &getter, &[], Some(ctx));
         e.pos = Vec3::new(
             e.pos.x + movement.x,
             e.pos.y + movement.y,
@@ -2621,15 +2653,28 @@ fn handle_move_vehicle(
     // `vehicle.setOnGroundWithMovement(packet.onGround(), clientDeltaMovement)`
     // (`AbstractBoat.checkFallDamage` sets `lastYd`; ridden living mounts accumulate
     // `fall_distance` while airborne and trigger `cause_fall_damage_mob` on landing).
-    let in_water = server.entity_of(vehicle).is_some_and(|e| {
-        let feet_block = mc_data::math::BlockPos::new(
-            target_x.floor() as i32,
-            target_y.floor() as i32,
-            target_z.floor() as i32,
-        );
-        let st = server.level(e.level).world.block_state(feet_block);
-        beichen_world::fluid::FluidKind::of(st).is_some_and(|f| f.is_water())
-    });
+    let (in_water, in_lava) = server
+        .entity_of(vehicle)
+        .map(|e| {
+            let feet_block = mc_data::math::BlockPos::new(
+                target_x.floor() as i32,
+                target_y.floor() as i32,
+                target_z.floor() as i32,
+            );
+            let st = server.level(e.level).world.block_state(feet_block);
+            let kind = beichen_world::fluid::FluidKind::of(st);
+            let water = kind.is_some_and(|f| f.is_water());
+            let lava = kind.is_some_and(|f| f.is_lava())
+                || beichen_world::fluid::FluidKind::of(
+                    server
+                        .level(e.level)
+                        .world
+                        .block_state(mc_data::math::BlockPos::new(feet_block.x, feet_block.y - 1, feet_block.z)),
+                )
+                .is_some_and(|f| f.is_lava());
+            (water, lava)
+        })
+        .unwrap_or((false, false));
     let mut mob_landing: Option<(f64, mc_data::math::BlockPos, beichen_world::LevelId)> = None;
     if let Some(e) = server.entity_of_mut(vehicle) {
         e.on_ground = p.on_ground;
@@ -2641,12 +2686,14 @@ fn handle_move_vehicle(
                 boat.last_yd = client_delta.y;
             }
             crate::entity::store::EntData::Mob(mob) => {
-                if in_water || mob.ai.state.in_water {
+                let is_happy_ghast = mob.type_name() == "minecraft:happy_ghast";
+                let is_strider = mob.type_name() == "minecraft:strider";
+                if is_happy_ghast || in_water || mob.ai.state.in_water || (is_strider && in_lava) {
                     e.fall_distance = 0.0;
                 } else if client_delta.y < 0.0 {
                     e.fall_distance -= (client_delta.y as f32) as f64;
                 }
-                if p.on_ground {
+                if p.on_ground && !is_happy_ghast {
                     let fell = e.fall_distance;
                     e.fall_distance = 0.0;
                     if fell > 0.0 {

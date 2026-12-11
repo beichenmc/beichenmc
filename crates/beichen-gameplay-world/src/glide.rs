@@ -209,7 +209,7 @@ fn set_player_fall_flying(p: &mut Player, value: bool) {
             pose::SLEEPING
         } else if p.auto_spin_attack_ticks > 0 {
             pose::SPIN_ATTACK
-        } else if p.input_shift {
+        } else if p.is_sneaking() && !p.is_flying {
             pose::CROUCHING
         } else {
             pose::STANDING

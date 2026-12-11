@@ -15,7 +15,9 @@ const MAX_CHUNKS_PER_TICK: f32 = 64.0;
 const START_CHUNKS_PER_TICK: f32 = 9.0;
 const MAX_UNACKNOWLEDGED_BATCHES: i32 = 10;
 /// `PlayerChunkSender.sendNextChunks` attempt cap per batch slot (see `collect_next`).
-const RESOLVE_ATTEMPTS_PER_SLOT: usize = 2;
+const RESOLVE_ATTEMPTS_PER_SLOT: usize = 4;
+/// Minimum lookahead probes per tick so parallel off-thread chunk framing stays saturated.
+const MIN_RESOLVE_ATTEMPTS: usize = 16;
 
 /// What the resolver knows about one pending chunk
 /// (`ChunkMap.getChunkToSend`, ChunkMap, plus the port's
@@ -297,8 +299,15 @@ pub struct ChunkSender {
     level: u8,
     /// Monotonic counter incremented on every dimension/level reset.
     dimension_gen: u64,
-    /// Scratch for `collect_next`'s candidate keys, reused across calls.
+    /// Scratch for `collect_next`'s distance-sorted candidate keys, cached across
+    /// ticks while `player_pos` is unchanged and no new chunks enter `pending`.
     candidates: Vec<(i64, i32, i32)>,
+    /// `player_pos` for which `candidates` is currently sorted.
+    candidates_pos: Option<ChunkPos>,
+    /// Leading index into `candidates` past already-sent/dropped prefix entries.
+    candidates_cursor: usize,
+    /// True whenever `pending` gains a new chunk or is cleared/shrunk.
+    candidates_dirty: bool,
     /// Scratch for one batch's `(chunk, body)` pairs, reused across calls so a sending tick allocates nothing.
     sent: Vec<(ChunkPos, bytes::Bytes)>,
 }
@@ -320,6 +329,9 @@ impl Default for ChunkSender {
             level: 0,
             dimension_gen: 0,
             candidates: Vec::new(),
+            candidates_pos: None,
+            candidates_cursor: 0,
+            candidates_dirty: true,
             sent: Vec::new(),
         }
     }
@@ -340,7 +352,9 @@ impl ChunkSender {
     /// chunk still loading. A view chunk that is not ready yet is marked when
     /// it becomes ready (`ChunkMap.onChunkReadyToSend`, ChunkMap).
     pub fn mark_pending(&mut self, pos: ChunkPos) {
-        self.pending.insert(pack(pos));
+        if self.pending.insert(pack(pos)) {
+            self.candidates_dirty = true;
+        }
     }
 
     /// Level id currently bound to this sender (`LevelId.0`).
@@ -367,6 +381,10 @@ impl ChunkSender {
     pub fn clear_for_dimension_change(&mut self, next_level: u8) {
         self.pending.clear();
         self.pending_loads.clear();
+        self.candidates.clear();
+        self.candidates_pos = None;
+        self.candidates_cursor = 0;
+        self.candidates_dirty = true;
         self.seen.clear();
         self.view = None;
         self.unacknowledged_batches = 0;
@@ -505,6 +523,10 @@ impl ChunkSender {
         if self.level != level {
             self.pending.clear();
             self.pending_loads.clear();
+            self.candidates.clear();
+            self.candidates_pos = None;
+            self.candidates_cursor = 0;
+            self.candidates_dirty = true;
             return 0;
         }
         self.send_next_chunks_inner(player_pos, conn, resolve, true)
@@ -531,54 +553,63 @@ impl ChunkSender {
                     resolve: &mut dyn FnMut(ChunkPos) -> Probe,
                     sent: &mut Vec<(ChunkPos, bytes::Bytes)>) {
         let slots = self.batch_quota.floor().max(1.0) as usize;
-        let attempts = slots * RESOLVE_ATTEMPTS_PER_SLOT;
+        let attempts = (slots * RESOLVE_ATTEMPTS_PER_SLOT).max(MIN_RESOLVE_ATTEMPTS);
         // Nearest first; the chunk coordinates break ties, so the order does not depend on hash iteration.
-        // The keys are unique (one per pending position), so the `attempts` smallest keys are exactly the first
-        // `attempts` entries of a full sort: select them and sort only those.
+        // Cache the full sorted order while `player_pos` is unchanged and no new chunks enter `pending`,
+        // avoiding per-tick FxHashSet scans and repeated sorts during join/scatter/stationary draining.
         let mut order = std::mem::take(&mut self.candidates);
-        order.clear();
-        order.extend(self.pending.iter().map(|p| {
-            let pos = unpack(*p);
-            let dx = (pos.x - player_pos.x) as i64;
-            let dz = (pos.z - player_pos.z) as i64;
-            (dx * dx + dz * dz, pos.x, pos.z)
-        }));
-        if order.len() > attempts {
-            order.select_nth_unstable(attempts - 1);
-            order.truncate(attempts);
+        if self.candidates_dirty || self.candidates_pos != Some(player_pos) {
+            order.clear();
+            order.extend(self.pending.iter().map(|p| {
+                let pos = unpack(*p);
+                let dx = (pos.x - player_pos.x) as i64;
+                let dz = (pos.z - player_pos.z) as i64;
+                (dx * dx + dz * dz, pos.x, pos.z)
+            }));
+            order.sort_unstable();
+            self.candidates_pos = Some(player_pos);
+            self.candidates_cursor = 0;
+            self.candidates_dirty = false;
         }
-        order.sort_unstable();
-        // A `Wait` blocks the SEND prefix, not the walk: past the first
-        // waiting chunk nothing may be written (that would reorder the
-        // wire), but the remaining candidates are still resolved, so a
-        // sendable-but-unframed chunk behind it gets its frame job started
-        // now instead of one per tick — without this, a fresh view drained
-        // at exactly one chunk per tick (265 one-chunk batches on a Nether
-        // join, measured).
-        let mut blocked = false;
-        for &(_, x, z) in &order {
-            if sent.len() == slots {
+        // Do not head-of-line block ready chunks behind an in-flight `Probe::Wait`
+        // chunk: a waiting chunk stays pending (and its frame job runs in parallel)
+        // while already-ready chunks continue streaming in nearest-first order.
+        let mut probed = 0usize;
+        let mut new_cursor = self.candidates_cursor;
+        for (offset, &(_, x, z)) in order[self.candidates_cursor..].iter().enumerate() {
+            let idx = self.candidates_cursor + offset;
+            let pos = ChunkPos::new(x, z);
+            let key = pack(pos);
+            if !self.pending.contains(&key) {
+                if idx == new_cursor {
+                    new_cursor += 1;
+                }
+                continue;
+            }
+            if sent.len() == slots || probed == attempts {
                 break;
             }
-            let pos = ChunkPos::new(x, z);
+            probed += 1;
             match resolve(pos) {
                 Probe::Send(body) => {
-                    // Ready but behind a waiting nearer chunk: stays pending
-                    // unsent (wire order), the probe cost was a cache hit.
-                    if blocked {
-                        continue;
-                    }
-                    self.pending.remove(&pack(pos));
+                    self.pending.remove(&key);
                     sent.push((pos, body));
+                    if idx == new_cursor {
+                        new_cursor += 1;
+                    }
                 }
-                // A nearer sendable-but-unframed chunk closes the batch's
-                // send prefix: sending past it reorders the wire (the old
-                // `None`-skip produced 109-256 inversions per fresh view
-                // against the 26.3 oracle — measured).
-                Probe::Wait => blocked = true,
+                // Still framing on background worker: stays pending for the next tick
+                // without stalling already-ready chunks behind it.
+                Probe::Wait => {}
                 // Vanilla's `getChunkToSend` null (stale pending): skip it.
                 Probe::Gone => {}
             }
+        }
+        self.candidates_cursor = new_cursor;
+        if self.pending.is_empty() {
+            order.clear();
+            self.candidates_cursor = 0;
+            self.candidates_dirty = true;
         }
         self.candidates = order;
     }
@@ -608,7 +639,7 @@ impl ChunkSender {
             f32::INFINITY
         };
         let per_tick = self.desired_chunks_per_tick.min(rate_cap);
-        let max_batch = per_tick.max(1.0);
+        let max_batch = (per_tick * 2.0).clamp(1.0, MAX_CHUNKS_PER_TICK);
         self.batch_quota = (self.batch_quota + per_tick).min(max_batch);
         if self.batch_quota < 1.0 || self.pending.is_empty() {
             return 0;
@@ -625,7 +656,9 @@ impl ChunkSender {
         // seen or finish a batch that contains it.
         if sent.iter().any(|(_, body)| body.is_empty()) {
             for (pos, _) in &sent {
-                self.pending.insert(pack(*pos));
+                if self.pending.insert(pack(*pos)) {
+                    self.candidates_dirty = true;
+                }
             }
             conn.disconnect("Packet too large");
             sent.clear();
@@ -663,6 +696,9 @@ impl ChunkSender {
             self.pending.shrink_to(32);
         }
         if self.candidates.capacity() > 128 && self.pending.len() <= 32 {
+            self.candidates.clear();
+            self.candidates_cursor = 0;
+            self.candidates_dirty = true;
             self.candidates.shrink_to(32);
         }
         written
@@ -824,7 +860,6 @@ impl BedrockChunkSender {
 
         let mut sent = std::mem::take(&mut self.sent);
         sent.clear();
-        let mut blocked = false;
         for &(_, x, z) in &order {
             if sent.len() == slots {
                 break;
@@ -832,14 +867,13 @@ impl BedrockChunkSender {
             let pos = ChunkPos::new(x, z);
             match resolve(pos) {
                 Probe::Send(body) => {
-                    if blocked || body.is_empty() {
+                    if body.is_empty() {
                         continue;
                     }
                     self.pending.remove(&pack(pos));
                     sent.push((pos, body));
                 }
-                Probe::Wait => blocked = true,
-                Probe::Gone => {}
+                Probe::Wait | Probe::Gone => {}
             }
         }
         self.candidates = order;
@@ -913,19 +947,10 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(OutMsg::Disconnect { .. })));
     }
 
-    /// `collectChunksToSend` takes the nearest pending chunks that are
-    /// sendable (PlayerChunkSender). A nearer chunk whose frame
-    /// is still in flight is `Probe::Wait`: it stays pending AND closes the
-    /// batch's send prefix — sending the ready farther chunk past it would
-    /// put a farther chunk on the wire before a nearer one, which vanilla's
-    /// nearest-first batch never does. The walk itself continues past the
-    /// wait, so every sendable candidate behind it still gets resolved (its
-    /// frame job starts this tick, not one per tick).
-    /// (Before: a `None` skipped the unresolved chunk, so the far chunk
-    /// went first — the 109-256 inversions measured against the 26.3
-    /// oracle.)
+    /// An in-flight `Probe::Wait` chunk stays pending (and its frame job runs in
+    /// parallel) without head-of-line blocking already-ready chunks behind it.
     #[test]
-    fn a_nearer_waiting_chunk_is_not_passed_by_a_farther_ready_one() {
+    fn a_nearer_waiting_chunk_does_not_hol_block_ready_chunks() {
         let mut sender = ChunkSender::default();
         sender.batch_quota = 9.0;
         for x in 0..10 {
@@ -935,15 +960,58 @@ mod tests {
         let mut resolves = Vec::new();
         let sent = sender.collect_next(ChunkPos::new(0, 0), &mut |p| {
             resolves.push(p);
-            if p.x == 40 { Probe::Send(bytes::Bytes::new()) } else { Probe::Wait }
+            if p.x == 40 { Probe::Send(bytes::Bytes::from_static(&[1])) } else { Probe::Wait }
         });
-        assert!(sent.is_empty(), "nothing leaves past a waiting nearer chunk");
+        assert_eq!(sent.len(), 1, "ready chunk sends immediately instead of stalling behind Wait");
+        assert_eq!(sent[0].0, ChunkPos::new(40, 0));
         assert_eq!(
             resolves,
             (0..10).chain([40]).map(|x| ChunkPos::new(x, 0)).collect::<Vec<_>>(),
             "the walk still probes every candidate nearest-first (warming their frame jobs)"
         );
-        assert_eq!(sender.pending.len(), 11, "every chunk stays pending");
+        assert_eq!(sender.pending.len(), 10, "waiting chunks stay pending for the next tick");
+        assert!(!sender.is_pending(ChunkPos::new(40, 0)));
+    }
+
+    /// Cached candidate cursor retries a previously `Probe::Wait` chunk on the next tick
+    /// and skips already-sent chunks without losing or duplicating any chunk.
+    #[test]
+    fn cached_cursor_retries_wait_chunk_without_re_sending_completed_chunks() {
+        let mut sender = ChunkSender::default();
+        sender.batch_quota = 4.0;
+        for x in 0..4 {
+            sender.mark_pending(ChunkPos::new(x, 0));
+        }
+        let mut ready_zero = false;
+        let first = sender.collect_next(ChunkPos::new(0, 0), &mut |p| {
+            if p.x == 0 && !ready_zero {
+                Probe::Wait
+            } else {
+                Probe::Send(bytes::Bytes::from(vec![p.x as u8]))
+            }
+        });
+        assert_eq!(
+            first.iter().map(|(p, _)| p.x).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "ready chunks behind Wait stream immediately"
+        );
+        assert!(sender.is_pending(ChunkPos::new(0, 0)));
+        assert_eq!(sender.pending.len(), 1);
+
+        ready_zero = true;
+        let second = sender.collect_next(ChunkPos::new(0, 0), &mut |p| {
+            if p.x == 0 && !ready_zero {
+                Probe::Wait
+            } else {
+                Probe::Send(bytes::Bytes::from(vec![p.x as u8]))
+            }
+        });
+        assert_eq!(
+            second.iter().map(|(p, _)| p.x).collect::<Vec<_>>(),
+            vec![0],
+            "waiting chunk delivers as soon as it becomes ready"
+        );
+        assert!(sender.pending.is_empty());
     }
 
     /// A `Probe::Gone` chunk is vanilla's stale-pending case
@@ -980,11 +1048,13 @@ mod tests {
         assert!(sender.collect_next(ChunkPos::new(0, 0), &mut |_| Probe::Gone).is_empty());
     }
 
-    /// The full-sort `collect_next` that the selection replaced: sort every pending chunk, then take the first
-    /// `floor(batchQuota) * 2` attempts. Kept here as the reference the randomized test compares against.
+    /// The full-sort `collect_next` that the cached selection replaced: sort every pending chunk, then take up to
+    /// `max(floor(batchQuota) * RESOLVE_ATTEMPTS_PER_SLOT, MIN_RESOLVE_ATTEMPTS)` attempts. Kept here as the reference
+    /// the randomized test compares against.
     fn reference_collect(pending: &mut FxHashSet<i64>, batch_quota: f32, player_pos: ChunkPos,
                          resolve: &mut dyn FnMut(ChunkPos) -> Probe) -> Vec<(ChunkPos, bytes::Bytes)> {
         let slots = batch_quota.floor().max(1.0) as usize;
+        let attempts = (slots * RESOLVE_ATTEMPTS_PER_SLOT).max(MIN_RESOLVE_ATTEMPTS);
         let mut order: Vec<(i64, i32, i32)> = pending
             .iter()
             .map(|p| {
@@ -996,22 +1066,17 @@ mod tests {
             .collect();
         order.sort_unstable();
         let mut sent = Vec::new();
-        let mut blocked = false;
-        for (_, x, z) in order.into_iter().take(slots * RESOLVE_ATTEMPTS_PER_SLOT) {
+        for (_, x, z) in order.into_iter().take(attempts) {
             if sent.len() == slots {
                 break;
             }
             let pos = ChunkPos::new(x, z);
             match resolve(pos) {
                 Probe::Send(body) => {
-                    if blocked {
-                        continue;
-                    }
                     pending.remove(&pack(pos));
                     sent.push((pos, body));
                 }
-                Probe::Wait => blocked = true,
-                Probe::Gone => {}
+                Probe::Wait | Probe::Gone => {}
             }
         }
         sent

@@ -794,6 +794,9 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         p.meta_dirty = true;
         p.pose = beichen_player::pose::STANDING;
         p.shared_flag_bits = 0;
+        p.input_shift = false;
+        p.input_sprint = false;
+        p.input_jump = false;
         // `PlayerList.respawn` builds a NEW `ServerPlayer` and
         // `ServerPlayer.restoreFrom` never copies `portalCooldown`
         // (`ServerPlayer`) — it stays the new object's 0,
