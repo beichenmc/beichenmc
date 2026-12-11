@@ -253,7 +253,9 @@ impl<'a> Decode<'a> for CustomQueryAnswer {
             if n > 1_048_576 {
                 return Err(DecodeError::Other(format!("query answer payload {n} > 1048576")));
             }
-            Some(r[..n].to_vec())
+            let out = r[..n].to_vec();
+            *r = &[];
+            Some(out)
         } else {
             None
         };

@@ -1056,6 +1056,20 @@ impl ViaMappings {
         val.get("height").and_then(|v| v.as_u64()).map(|h| h as usize)
     }
 
+    /// Extract vanilla `min_y` (in blocks, e.g. -64 for overworld or 0 for nether/end) for a `dimension_type` key.
+    pub fn dimension_min_y(&self, ver: ProtocolVersion, dim_key: &str) -> Option<i32> {
+        let spec = self.synced_registry(ver, "minecraft:dimension_type")?;
+        let key = if dim_key.contains(':') {
+            dim_key.to_owned()
+        } else {
+            format!("minecraft:{dim_key}")
+        };
+        let &pool_idx = spec.key_to_pool.get(&key)?;
+        let json_str = self.synced_entry_json(pool_idx)?;
+        let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        val.get("min_y").and_then(|v| v.as_i64()).map(|y| y as i32)
+    }
+
     /// Quick helper for PlayClientbound enum → raw ID in `ver`.
     #[inline]
     pub fn play_s2c(&self, ver: ProtocolVersion, pkt: PlayClientbound) -> Option<i32> {

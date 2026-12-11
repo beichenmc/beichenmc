@@ -2010,13 +2010,38 @@ async fn bridge_play(
     let mut backend = backend;
     let mut seen_login = false;
     let mut deferred_pre_login_chat: Vec<PlayerControl> = Vec::new();
+    let raw_passthrough = passthrough && client.compression_threshold() == backend.compression_threshold();
+
+    let is_s2c_intercepted = |id: i32| -> bool {
+        Some(id) == b_disconnect
+            || Some(id) == b_rp_push
+            || Some(id) == b_rp_pop
+            || Some(id) == b_transfer
+            || Some(id) == b_custom_payload
+            || Some(id) == b_player_chat
+            || Some(id) == b_delete_chat
+            || Some(id) == b_login
+            || Some(id) == b_commands
+    };
+    let is_c2s_intercepted = |id: i32| -> bool {
+        Some(id) == c_custom_payload
+            || Some(id) == c_chat_session
+            || Some(id) == c_chat_ack
+            || Some(id) == c_tab_complete
+            || Some(id) == c_chat
+            || Some(id) == c_cmd
+            || Some(id) == c_signed_cmd
+    };
 
     loop {
+        let allow_s2c_read = !client.write_backpressured();
+        let allow_c2s_read = !backend.write_backpressured();
         tokio::select! {
             // 1. External control signals (/send, /alert, /ban, /kick, /skin, ConnectOther, duplicate kick)
             Some(ctrl) = ctrl_rx.recv() => {
                 match ctrl {
                     PlayerControl::SwitchServer(target) => {
+                        let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::SwitchTo(target));
                     }
@@ -2046,10 +2071,12 @@ async fn bridge_play(
                         return Ok(PlayLoopExit::Kicked(reason));
                     }
                     PlayerControl::LogoutToLimbo => {
+                        let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::LogoutToLimbo);
                     }
                     PlayerControl::RefreshSkin(props) => {
+                        let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::RefreshSkin(props));
                     }
@@ -2077,11 +2104,12 @@ async fn bridge_play(
                 }
             }
 
-            // 3. Backend -> Client packets
-            b_res = backend.read_packet() => {
-                let pkt = match b_res {
-                    Ok(Some(p)) => p,
-                    Ok(None) => {
+            // 3. Backend -> Client packets + non-blocking C2S flush (full-duplex)
+            b_res = backend.poll_io(allow_s2c_read) => {
+                let first_frame = match b_res {
+                    Ok(crate::framing::ConnIoEvent::Flushed) => continue,
+                    Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
+                    Ok(crate::framing::ConnIoEvent::Frame(None)) => {
                         let idle = last_client_rx.elapsed();
                         if is_client_timeout_disconnect("EOF", idle) {
                             return Ok(PlayLoopExit::ClientTimedOut {
@@ -2090,6 +2118,7 @@ async fn bridge_play(
                                 idle_secs: idle.as_secs(),
                             });
                         }
+                        let _ = client.flush_all_pending().await;
                         return Ok(PlayLoopExit::BackendDropped {
                             server: server_name.to_owned(),
                             addr: server_addr.to_owned(),
@@ -2106,6 +2135,7 @@ async fn bridge_play(
                                 idle_secs: idle.as_secs(),
                             });
                         }
+                        let _ = client.flush_all_pending().await;
                         return Ok(PlayLoopExit::BackendDropped {
                             server: server_name.to_owned(),
                             addr: server_addr.to_owned(),
@@ -2113,6 +2143,54 @@ async fn bridge_play(
                         });
                     }
                 };
+
+                // Fast path: raw wire-frame forwarding without inflate/deflate when protocol & compression match.
+                let mut pending_frame = Some(first_frame);
+                if raw_passthrough {
+                    let mut burst_count = 0u64;
+                    while let Some(frame) = pending_frame.take() {
+                        if !is_s2c_intercepted(frame.id) {
+                            client.enqueue_raw_wire_frame(&frame.wire_frame);
+                            burst_count += 1;
+                            if burst_count < 32 && !client.write_backpressured() {
+                                match backend.try_read_raw_frame() {
+                                    Ok(Some(next_f)) => pending_frame = Some(next_f),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        if burst_count > 0 {
+                                            state.metrics.packets_passthrough.fetch_add(burst_count, Ordering::Relaxed);
+                                        }
+                                        let reason = e.to_string();
+                                        let idle = last_client_rx.elapsed();
+                                        if is_client_timeout_disconnect(&reason, idle) {
+                                            return Ok(PlayLoopExit::ClientTimedOut {
+                                                server: server_name.to_owned(),
+                                                reason,
+                                                idle_secs: idle.as_secs(),
+                                            });
+                                        }
+                                        let _ = client.flush_all_pending().await;
+                                        return Ok(PlayLoopExit::BackendDropped {
+                                            server: server_name.to_owned(),
+                                            addr: server_addr.to_owned(),
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            pending_frame = Some(frame);
+                            break;
+                        }
+                    }
+                    if burst_count > 0 {
+                        state.metrics.packets_passthrough.fetch_add(burst_count, Ordering::Relaxed);
+                    }
+                }
+                let Some(frame) = pending_frame else {
+                    continue;
+                };
+                let pkt = frame.into_raw_packet()?;
 
                 // Intercept backend Play Disconnect:
                 // 1. Silent client / keepalive timeout -> ClientTimedOut (skip failover / Limbo)
@@ -2129,6 +2207,7 @@ async fn bridge_play(
                         });
                     }
                     if is_restart_disconnect_reason(&reason) {
+                        let _ = client.flush_all_pending().await;
                         return Ok(PlayLoopExit::BackendDropped {
                             server: server_name.to_owned(),
                             addr: server_addr.to_owned(),
@@ -2188,6 +2267,7 @@ async fn bridge_play(
                                             server = %server_name,
                                             "backend triggered immediate Restart-Limbo handoff"
                                         );
+                                        let _ = client.flush_all_pending().await;
                                         backend.shutdown().await;
                                         return Ok(PlayLoopExit::EnterRestartLimbo {
                                             server: server_name.to_owned(),
@@ -2208,6 +2288,7 @@ async fn bridge_play(
                             match handle_bungee_plugin_message(state, username, uuid, peer, server_name, r) {
                                 BungeeAction::None => {}
                                 BungeeAction::SwitchSelf(target) => {
+                                    let _ = client.flush_all_pending().await;
                                     backend.shutdown().await;
                                     return Ok(PlayLoopExit::SwitchTo(target));
                                 }
@@ -2251,7 +2332,7 @@ async fn bridge_play(
                                 &disguised_body,
                             )
                         {
-                            client.write_packets_batch(&translated).await?;
+                            client.enqueue_packets_batch(&translated);
                         } else {
                             client.write_packet(disguised_id, &disguised_body).await?;
                         }
@@ -2293,7 +2374,7 @@ async fn bridge_play(
                             client.write_packet(pkt.id, &pkt.body).await?;
                         }
                     } else {
-                        client.write_packet(pkt.id, &pkt.body).await?;
+                        client.enqueue_packet(pkt.id, &pkt.body);
                     }
                 } else {
                     state.metrics.packets_translated.fetch_add(1, Ordering::Relaxed);
@@ -2331,7 +2412,7 @@ async fn bridge_play(
                                     }
                                 }
                             }
-                            client.write_packets_batch(&translated).await?;
+                            client.enqueue_packets_batch(&translated);
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -2374,13 +2455,49 @@ async fn bridge_play(
                 }
             }
 
-            // 4. Client -> Backend packets
-            c_res = client.read_packet() => {
-                let pkt = match c_res {
-                    Ok(Some(p)) => p,
-                    Ok(None) | Err(_) => return Ok(PlayLoopExit::ClientDisconnected),
+            // 4. Client -> Backend packets + non-blocking S2C flush (full-duplex)
+            c_res = client.poll_io(allow_c2s_read) => {
+                let first_frame = match c_res {
+                    Ok(crate::framing::ConnIoEvent::Flushed) => continue,
+                    Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
+                    Ok(crate::framing::ConnIoEvent::Frame(None)) | Err(_) => return Ok(PlayLoopExit::ClientDisconnected),
                 };
                 last_client_rx = Instant::now();
+
+                let mut pending_frame = Some(first_frame);
+                if raw_passthrough {
+                    let mut burst_count = 0u64;
+                    while let Some(frame) = pending_frame.take() {
+                        if !is_c2s_intercepted(frame.id) {
+                            backend.enqueue_raw_wire_frame(&frame.wire_frame);
+                            burst_count += 1;
+                            if burst_count < 32 && !backend.write_backpressured() {
+                                match client.try_read_raw_frame() {
+                                    Ok(Some(next_f)) => pending_frame = Some(next_f),
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        if burst_count > 0 {
+                                            state.metrics.packets_passthrough.fetch_add(burst_count, Ordering::Relaxed);
+                                        }
+                                        return Ok(PlayLoopExit::ClientDisconnected);
+                                    }
+                                }
+                            }
+                        } else {
+                            pending_frame = Some(frame);
+                            break;
+                        }
+                    }
+                    if burst_count > 0 {
+                        state.metrics.packets_passthrough.fetch_add(burst_count, Ordering::Relaxed);
+                    }
+                }
+                let Some(frame) = pending_frame else {
+                    continue;
+                };
+                let Ok(pkt) = frame.into_raw_packet() else {
+                    return Ok(PlayLoopExit::ClientDisconnected);
+                };
 
                 // Security: strip client-forged proxy-reserved channels (`beichen:tcp_info`, `bungeecord:main`,
                 // `BungeeCord`, `sr:messagechannel`, `velocity:player_info`, `beichen:restart_limbo`),
@@ -2585,6 +2702,7 @@ async fn bridge_play(
                         && let Some(unsigned_body) = signed_command_to_unsigned_body(&pkt.body)
                     {
                         if backend.write_packet(b_cmd_id, &unsigned_body).await.is_err() {
+                            let _ = client.flush_all_pending().await;
                             return Ok(PlayLoopExit::BackendDropped {
                                 server: server_name.to_owned(),
                                 addr: server_addr.to_owned(),
@@ -2599,6 +2717,7 @@ async fn bridge_play(
                         if passthrough {
                             state.metrics.packets_passthrough.fetch_add(1, Ordering::Relaxed);
                             if backend.write_packet(pkt.id, &stripped).await.is_err() {
+                                let _ = client.flush_all_pending().await;
                                 return Ok(PlayLoopExit::BackendDropped {
                                     server: server_name.to_owned(),
                                     addr: server_addr.to_owned(),
@@ -2611,6 +2730,7 @@ async fn bridge_play(
                                 via.translate_serverbound(Phase::Play, pkt.id, &stripped)
                                 && backend.write_packets_batch(&translated).await.is_err()
                             {
+                                let _ = client.flush_all_pending().await;
                                 return Ok(PlayLoopExit::BackendDropped {
                                     server: server_name.to_owned(),
                                     addr: server_addr.to_owned(),
@@ -2625,24 +2745,12 @@ async fn bridge_play(
                 // Translate or zero-copy forward!
                 if passthrough {
                     state.metrics.packets_passthrough.fetch_add(1, Ordering::Relaxed);
-                    if backend.write_packet(pkt.id, &pkt.body).await.is_err() {
-                        return Ok(PlayLoopExit::BackendDropped {
-                            server: server_name.to_owned(),
-                            addr: server_addr.to_owned(),
-                            reason: "write failed".to_owned(),
-                        });
-                    }
+                    backend.enqueue_packet(pkt.id, &pkt.body);
                 } else {
                     state.metrics.packets_translated.fetch_add(1, Ordering::Relaxed);
                     match via.translate_serverbound(Phase::Play, pkt.id, &pkt.body) {
                         Ok(translated) => {
-                            if backend.write_packets_batch(&translated).await.is_err() {
-                                return Ok(PlayLoopExit::BackendDropped {
-                                    server: server_name.to_owned(),
-                                    addr: server_addr.to_owned(),
-                                    reason: "write failed".to_owned(),
-                                });
-                            }
+                            backend.enqueue_packets_batch(&translated);
                         }
                         Err(e) => {
                             tracing::warn!(

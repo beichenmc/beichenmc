@@ -1580,7 +1580,7 @@ mod security_tests {
         )
         .expect("26.4 -> 1.21.4 LevelChunkWithLight with 65-biome indirect section");
 
-        // Verify 1.21.4 received 64 distinct biomes -> Direct 6-bit (7 longs) with long_count prefix!
+        // Verify 1.21.4 (65 vanilla biomes) received Direct 7-bit (8 longs) with long_count prefix!
         let mut r = chunk_1214.as_slice();
         let _ = (read_i32(&mut r).unwrap(), read_i32(&mut r).unwrap());
         let _ = read_nbt_ver(&mut r, ProtocolVersion::V1_21_4).unwrap();
@@ -1590,9 +1590,33 @@ mod security_tests {
         assert_eq!(read_u8(&mut sr).unwrap(), 0); // single blocks
         assert_eq!(read_varint(&mut sr).unwrap(), 0);
         assert_eq!(read_varint(&mut sr).unwrap(), 0); // 1.21.4 long_count=0
-        assert_eq!(read_u8(&mut sr).unwrap(), 6, "64 distinct biomes on 1.21.4 must use 6-bit direct");
-        assert_eq!(read_varint(&mut sr).unwrap(), 7, "64 entries at 6 bits (10/long) => 7 longs");
-        assert_eq!(sr.len(), 7 * 8);
+        assert_eq!(read_u8(&mut sr).unwrap(), 7, "65-biome 1.21.4 direct palette must use 7-bit direct");
+        assert_eq!(read_varint(&mut sr).unwrap(), 8, "64 entries at 7 bits (9/long) => 8 longs");
+        assert_eq!(sr.len(), 8 * 8);
+
+        // And verify 1.21.2 (64 vanilla biomes) still uses Direct 6-bit (7 longs)!
+        let mut chunk_1212 = Vec::new();
+        translate_level_chunk_with_light(
+            &mut chunk_264.as_slice(),
+            &mut chunk_1212,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_2,
+            1,
+            &[],
+        )
+        .expect("26.4 -> 1.21.2 LevelChunkWithLight");
+        let mut r2 = chunk_1212.as_slice();
+        let _ = (read_i32(&mut r2).unwrap(), read_i32(&mut r2).unwrap());
+        let _ = read_nbt_ver(&mut r2, ProtocolVersion::V1_21_2).unwrap();
+        let out_sec2 = read_byte_array(&mut r2).unwrap();
+        let mut sr2 = out_sec2;
+        assert_eq!(read_i16(&mut sr2).unwrap(), 0);
+        assert_eq!(read_u8(&mut sr2).unwrap(), 0);
+        assert_eq!(read_varint(&mut sr2).unwrap(), 0);
+        assert_eq!(read_varint(&mut sr2).unwrap(), 0);
+        assert_eq!(read_u8(&mut sr2).unwrap(), 6, "64-biome 1.21.2 direct palette must use 6-bit direct");
+        assert_eq!(read_varint(&mut sr2).unwrap(), 7, "64 entries at 6 bits (10/long) => 7 longs");
+        assert_eq!(sr2.len(), 7 * 8);
     }
 
     // -----------------------------------------------------------------------
@@ -2853,6 +2877,430 @@ mod security_tests {
                 dyn_map[plains_264_idx]
             );
             assert_ne!(mapped_cid, dyn_map[plains_264_idx]);
+        }
+    }
+
+    #[test]
+    fn overnight_bug_stack_via_regressions() {
+        let maps = require_via_mappings!();
+
+        // #2: Config legacy tag synthesis for 1.21.4 and 1.21.10 from 26.4
+        for client_ver in [ProtocolVersion::V1_21_4, ProtocolVersion::V1_21_9] {
+            let mut tags_in = Vec::new();
+            write_varint(&mut tags_in, 3);
+            write_str(&mut tags_in, "minecraft:item");
+            write_varint(&mut tags_in, 1);
+            write_str(&mut tags_in, "minecraft:enchantable/melee_weapon");
+            write_varint(&mut tags_in, 1);
+            let dia_sword_264 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, "minecraft:diamond_sword")
+                .unwrap();
+            write_varint(&mut tags_in, dia_sword_264);
+
+            write_str(&mut tags_in, "minecraft:block");
+            write_varint(&mut tags_in, 1);
+            write_str(&mut tags_in, "minecraft:dry_vegetation_may_place_on");
+            write_varint(&mut tags_in, 1);
+            let sand_264 = maps
+                .registry_id_by_name(RegistryKind::Block, ProtocolVersion::V26_4, "minecraft:sand")
+                .unwrap();
+            write_varint(&mut tags_in, sand_264);
+
+            write_str(&mut tags_in, "minecraft:worldgen/biome");
+            write_varint(&mut tags_in, 0);
+
+            let cfg = crate::config_phase::build_config_state_between(ProtocolVersion::V26_4, client_ver);
+            let mut tags_out = Vec::new();
+            crate::config_phase::translate_update_tags(
+                &mut tags_in.as_slice(),
+                &mut tags_out,
+                ProtocolVersion::V26_4,
+                client_ver,
+                &cfg,
+            )
+            .unwrap();
+
+            let mut r = tags_out.as_slice();
+            let n_regs = read_varint(&mut r).unwrap();
+            let mut by_reg: rustc_hash::FxHashMap<String, Vec<String>> = Default::default();
+            for _ in 0..n_regs {
+                let rn = read_str(&mut r).unwrap();
+                let nt = read_varint(&mut r).unwrap();
+                let mut names = Vec::new();
+                for _ in 0..nt {
+                    let tn = read_str(&mut r).unwrap();
+                    let ni = read_varint(&mut r).unwrap();
+                    for _ in 0..ni {
+                        let _ = read_varint(&mut r).unwrap();
+                    }
+                    names.push(tn);
+                }
+                by_reg.insert(rn, names);
+            }
+            let item_tags = &by_reg["minecraft:item"];
+            assert!(item_tags.contains(&"minecraft:enchantable/sword".to_owned()));
+            assert!(item_tags.contains(&"minecraft:dyeable".to_owned()));
+            assert!(item_tags.contains(&"minecraft:brewing_fuel".to_owned()));
+            if client_ver <= ProtocolVersion::V1_21_4 {
+                assert!(by_reg["minecraft:block"].contains(&"minecraft:dead_bush_may_place_on".to_owned()));
+            }
+            let biome_tags = &by_reg["minecraft:worldgen/biome"];
+            for req in [
+                "minecraft:has_closer_water_fog",
+                "minecraft:increased_fire_burnout",
+                "minecraft:plays_underwater_music",
+                "minecraft:snow_golem_melts",
+                "minecraft:without_patrol_spawns",
+            ] {
+                assert!(biome_tags.contains(&req.to_owned()), "missing {req} for {client_ver:?}");
+            }
+        }
+
+        // #4: Reverse 26.4 -> 1.21.11 / 26.3 AddEntityMotion
+        for dst in [ProtocolVersion::V1_21_11, ProtocolVersion::V26_3] {
+            let mut sess = ViaSession::new(dst, ProtocolVersion::V26_4);
+            sess.play.player_entity_id = 42;
+            let aem_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::AddEntityMotion).unwrap();
+            let mut body = Vec::new();
+            write_varint(&mut body, 42);
+            write_lp_vec3(&mut body, [0.25, 1.1, -0.3]);
+            let pkts = sess.translate_clientbound(Phase::Play, aem_id, &body).unwrap();
+            assert_eq!(pkts.len(), 1);
+            assert_eq!(pkts[0].0, maps.play_s2c(dst, PlayClientbound::Explode).unwrap());
+
+            // Non-player entity -> SetEntityMotion
+            let mut body_mob = Vec::new();
+            write_varint(&mut body_mob, 99);
+            write_lp_vec3(&mut body_mob, [0.1, 0.5, 0.0]);
+            let pkts_mob = sess.translate_clientbound(Phase::Play, aem_id, &body_mob).unwrap();
+            assert_eq!(pkts_mob.len(), 1);
+            assert_eq!(pkts_mob[0].0, maps.play_s2c(dst, PlayClientbound::SetEntityMotion).unwrap());
+        }
+
+        // #5 CRITICAL: SetEquipment filters slot 7 (<=1.21.4) and slot 6 (<=1.20.4) with 0x80 rewrite
+        {
+            let eq_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetEquipment).unwrap();
+            let mut body = Vec::new();
+            write_varint(&mut body, 10); // eid
+            body.push(0x80 | 0); // MAINHAND + more
+            write_varint(&mut body, 0); // empty slot
+            body.push(0x80 | 6); // BODY + more
+            write_varint(&mut body, 0);
+            body.push(7); // SADDLE (last)
+            write_varint(&mut body, 0);
+
+            // 1.21.4 keeps slot 0 + slot 6 (strips 7, clears 0x80 on slot 6)
+            let mut s1214 = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_4);
+            let out = s1214.translate_clientbound(Phase::Play, eq_264, &body).unwrap();
+            assert_eq!(out.len(), 1);
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 10);
+            assert_eq!(read_u8(&mut r).unwrap(), 0x80 | 0);
+            assert_eq!(read_varint(&mut r).unwrap(), 0);
+            assert_eq!(read_u8(&mut r).unwrap(), 6); // continuation bit cleared!
+            assert_eq!(read_varint(&mut r).unwrap(), 0);
+            assert!(r.is_empty());
+
+            // 1.20.4 strips both slot 6 and slot 7 -> only slot 0 remains without 0x80
+            let mut s1204 = ViaSession::new(ProtocolVersion::V1_20_3, ProtocolVersion::V26_4);
+            let out2 = s1204.translate_clientbound(Phase::Play, eq_264, &body).unwrap();
+            assert_eq!(out2.len(), 1);
+            let mut r2 = out2[0].1.as_slice();
+            assert_eq!(read_varint(&mut r2).unwrap(), 10);
+            assert_eq!(read_u8(&mut r2).unwrap(), 0);
+            assert!(!read_bool(&mut r2).unwrap()); // legacy empty slot
+            assert!(r2.is_empty());
+
+            // Saddle-only SetEquipment -> dropped completely on 1.21.4
+            let mut saddle_only = Vec::new();
+            write_varint(&mut saddle_only, 10);
+            saddle_only.push(7);
+            write_varint(&mut saddle_only, 0);
+            let dropped = s1214.translate_clientbound(Phase::Play, eq_264, &saddle_only).unwrap();
+            assert!(dropped.is_empty());
+        }
+
+        // #5: SignUpdate <=26.2 <-> >=26.3, SetBeacon 1.20.4 <-> 26.4, ContainerButtonClick 1.21.11 -> 26.4
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+            let su_12111 = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::SignUpdate).unwrap();
+            let su_264 = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::SignUpdate).unwrap();
+            let mut body = Vec::new();
+            12345i64.encode(&mut body);
+            write_bool(&mut body, true); // front
+            for line in ["a", "b", "c", "d"] {
+                write_str(&mut body, line);
+            }
+            let out = s.translate_serverbound(Phase::Play, su_12111, &body).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, su_264);
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_i64(&mut r).unwrap(), 12345);
+            for exp in ["a", "b", "c", "d"] {
+                assert_eq!(read_str(&mut r).unwrap(), exp);
+            }
+            assert_eq!(read_varint(&mut r).unwrap(), 1); // FRONT
+            assert!(r.is_empty());
+
+            // ContainerButtonClick 1.21.11 uses VarInt button_id (200 > i8::MAX)
+            let cbc_12111 = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::ContainerButtonClick).unwrap();
+            let mut cbc_body = Vec::new();
+            write_varint(&mut cbc_body, 1);
+            write_varint(&mut cbc_body, 200);
+            let cbc_out = s.translate_serverbound(Phase::Play, cbc_12111, &cbc_body).unwrap();
+            assert_eq!(cbc_out.len(), 1);
+            let mut cr = cbc_out[0].1.as_slice();
+            assert_eq!(read_varint(&mut cr).unwrap(), 1);
+            assert_eq!(read_varint(&mut cr).unwrap(), 200);
+
+            // SetBeacon 1.20.1 -> 26.4 remaps MobEffect 1 (speed in 1.20.1, 1-based) -> 0 (speed in 26.4, 0-based)
+            let mut s1201 = ViaSession::new(ProtocolVersion::V1_20, ProtocolVersion::V26_4);
+            let sb_1201 = maps.play_c2s(ProtocolVersion::V1_20, PlayServerbound::SetBeacon).unwrap();
+            let mut sb_body = Vec::new();
+            write_bool(&mut sb_body, true);
+            write_varint(&mut sb_body, 1); // 1.20.1 speed (1-based)
+            write_bool(&mut sb_body, false);
+            let sb_out = s1201.translate_serverbound(Phase::Play, sb_1201, &sb_body).unwrap();
+            let mut sbr = sb_out[0].1.as_slice();
+            assert!(read_bool(&mut sbr).unwrap());
+            assert_eq!(read_varint(&mut sbr).unwrap(), 0); // 26.4 speed (0-based)
+            assert!(!read_bool(&mut sbr).unwrap());
+        }
+
+        // #5: geyser_plume particle 26.4 -> 26.3 carries only 4-byte i32 (no extra f32)
+        {
+            let gp_264 = maps
+                .registry_id_by_name(RegistryKind::ParticleType, ProtocolVersion::V26_4, "minecraft:geyser_plume")
+                .unwrap();
+            let mut p_in = Vec::new();
+            write_varint(&mut p_in, gp_264);
+            5i32.encode(&mut p_in);
+            let mut p_out = Vec::new();
+            crate::particles::translate_particle(
+                &mut p_in.as_slice(),
+                &mut p_out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V26_3,
+            )
+            .unwrap();
+            let mut pr = p_out.as_slice();
+            let _ = read_varint(&mut pr).unwrap();
+            assert_eq!(read_i32(&mut pr).unwrap(), 5);
+            assert!(pr.is_empty(), "geyser_plume must not write trailing f32");
+        }
+
+        // #8 (Via half): Swing -> Punch filters offhand, companion swings after UseItem/Attack, and mining
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+            let swing_id = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::Swing).unwrap();
+            let use_item_id = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::UseItem).unwrap();
+            let tick_end_id = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::ClientTickEnd).unwrap();
+            let punch_id = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::Punch).unwrap();
+
+            // Offhand swing -> dropped
+            let mut offhand = Vec::new();
+            write_varint(&mut offhand, 1);
+            assert!(s.translate_serverbound(Phase::Play, swing_id, &offhand).unwrap().is_empty());
+
+            // UseItem followed by mainhand Swing -> Swing dropped
+            let mut ui = Vec::new();
+            write_varint(&mut ui, 0);
+            write_varint(&mut ui, 1);
+            0.0f32.encode(&mut ui);
+            0.0f32.encode(&mut ui);
+            let _ = s.translate_serverbound(Phase::Play, use_item_id, &ui).unwrap();
+            let mut mainhand = Vec::new();
+            write_varint(&mut mainhand, 0);
+            assert!(s.translate_serverbound(Phase::Play, swing_id, &mainhand).unwrap().is_empty());
+
+            // Next tick air punch -> emits Punch
+            let _ = s.translate_serverbound(Phase::Play, tick_end_id, &[]).unwrap();
+            let air_punch = s.translate_serverbound(Phase::Play, swing_id, &mainhand).unwrap();
+            assert_eq!(air_punch.len(), 1);
+            assert_eq!(air_punch[0].0, punch_id);
+        }
+
+        // #9: SetTime empty clock map and non-zero clock IDs dropped for 1.21.11
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+            let st_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetTime).unwrap();
+            // Empty clock map -> dropped
+            let mut empty_st = Vec::new();
+            1000i64.encode(&mut empty_st);
+            write_varint(&mut empty_st, 0);
+            assert!(s.translate_clientbound(Phase::Play, st_264, &empty_st).unwrap().is_empty());
+            // Clock ID 1 only -> dropped
+            let mut end_st = Vec::new();
+            1000i64.encode(&mut end_st);
+            write_varint(&mut end_st, 1);
+            write_varint(&mut end_st, 1); // non-overworld clock
+            write_varlong(&mut end_st, 500);
+            0.0f32.encode(&mut end_st);
+            1.0f32.encode(&mut end_st);
+            assert!(s.translate_clientbound(Phase::Play, st_264, &end_st).unwrap().is_empty());
+            // Clock ID 0 -> forwarded with exact day_time
+            let mut ow_st = Vec::new();
+            2000i64.encode(&mut ow_st);
+            write_varint(&mut ow_st, 1);
+            write_varint(&mut ow_st, 0); // overworld clock
+            write_varlong(&mut ow_st, 18000);
+            0.0f32.encode(&mut ow_st);
+            1.0f32.encode(&mut ow_st);
+            let out = s.translate_clientbound(Phase::Play, st_264, &ow_st).unwrap();
+            assert_eq!(out.len(), 1);
+            let mut tr = out[0].1.as_slice();
+            assert_eq!(read_i64(&mut tr).unwrap(), 2000);
+            assert_eq!(read_i64(&mut tr).unwrap(), 18000);
+            assert!(read_bool(&mut tr).unwrap());
+        }
+
+        // #16: Unmapped Sound packet is dropped instead of emitting ID 0 (`entity.allay`)
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+            let snd_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::Sound).unwrap();
+            let mut snd_body = Vec::new();
+            write_varint(&mut snd_body, 99999);
+            write_varint(&mut snd_body, 0);
+            0i32.encode(&mut snd_body);
+            0i32.encode(&mut snd_body);
+            0i32.encode(&mut snd_body);
+            1.0f32.encode(&mut snd_body);
+            1.0f32.encode(&mut snd_body);
+            0i64.encode(&mut snd_body);
+            assert!(
+                s.translate_clientbound(Phase::Play, snd_264, &snd_body).unwrap().is_empty(),
+                "unmapped Sound packet must be dropped cleanly, never mapped to ID 0"
+            );
+        }
+
+        // #18: minecraft:bed BE synthesis when translating 26.4 -> 1.21.11
+        {
+            // Build a 1-section 26.4 chunk with a red_bed (state 2254) at local (lx=3, ly=2, lz=5)
+            let mut sec_264 = Vec::new();
+            1i16.encode(&mut sec_264); // non_empty_block_count
+            0i16.encode(&mut sec_264); // fluid_count
+            // Indirect block palette bpe=4, 2 entries: [0=air, 2254=red_bed]
+            sec_264.push(4);
+            write_varint(&mut sec_264, 2);
+            write_varint(&mut sec_264, 0);
+            write_varint(&mut sec_264, 2254);
+            let cell = (2usize << 8) | (5usize << 4) | 3usize;
+            let mut longs = vec![0u64; 256]; // 4096 / 16
+            longs[cell / 16] |= 1u64 << ((cell % 16) * 4);
+            for w in longs {
+                (w as i64).encode(&mut sec_264);
+            }
+            // Single-valued biome (plains = 0)
+            sec_264.push(0);
+            write_varint(&mut sec_264, 0);
+
+            let mut chunk_264 = Vec::new();
+            0i32.encode(&mut chunk_264);
+            0i32.encode(&mut chunk_264);
+            write_varint(&mut chunk_264, 0); // heightmaps
+            write_byte_array(&mut chunk_264, &sec_264);
+            write_varint(&mut chunk_264, 0); // 0 block entities in 26.4!
+            for _ in 0..4 {
+                write_byte_array(&mut chunk_264, &[]);
+            }
+            write_varint(&mut chunk_264, 0);
+            write_varint(&mut chunk_264, 0);
+
+            let mut out = Vec::new();
+            crate::chunks::translate_level_chunk_with_light_with_min_y(
+                &mut chunk_264.as_slice(),
+                &mut out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_11,
+                1,
+                -64,
+                &[],
+            )
+            .unwrap();
+            let mut r = out.as_slice();
+            let _ = (read_i32(&mut r).unwrap(), read_i32(&mut r).unwrap());
+            let _ = read_varint(&mut r).unwrap(); // heightmaps count=0
+            let _ = read_byte_array(&mut r).unwrap(); // sections
+            let be_cnt = read_varint(&mut r).unwrap();
+            assert_eq!(be_cnt, 1, "must synthesize 1 minecraft:bed block entity for 1.21.11");
+            assert_eq!(read_u8(&mut r).unwrap(), (3u8 << 4) | 5u8);
+            assert_eq!(read_i16(&mut r).unwrap(), -62); // -64 + 2
+            assert_eq!(read_varint(&mut r).unwrap(), 25); // minecraft:bed BE ID in 1.21.11
+        }
+
+        // #19: cushion/ominous_item_spawner Invisible+Marker, sulfur_cube size 18->16, zombified_piglin idx 19 drop
+        {
+            // sulfur_cube size 18 -> 16 survives for 1.21.11
+            let mut meta_in = Vec::new();
+            write_varint(&mut meta_in, 55);
+            meta_in.push(18); // ID_SIZE in 26.2+
+            write_varint(&mut meta_in, 1); // Int serializer
+            write_varint(&mut meta_in, 3); // size = 3
+            meta_in.push(0xFF);
+            let mut meta_out = Vec::new();
+            crate::metadata::translate_set_entity_data(
+                &mut meta_in.as_slice(),
+                &mut meta_out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_11,
+                Some("minecraft:sulfur_cube"),
+            )
+            .unwrap();
+            let mut r = meta_out.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 55);
+            assert_eq!(read_u8(&mut r).unwrap(), 16, "sulfur_cube size must remap 18->16, not be dropped");
+            let _ = read_varint(&mut r).unwrap();
+            assert_eq!(read_varint(&mut r).unwrap(), 3);
+            assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+
+            // ominous_item_spawner -> 1.20.4 drops index 8 (ItemStack) and injects Invisible(0x20) + Marker(0x10)
+            let mut ois_in = Vec::new();
+            write_varint(&mut ois_in, 77);
+            ois_in.push(0); // shared flags = 0
+            write_varint(&mut ois_in, 0); // Byte
+            ois_in.push(0x00);
+            ois_in.push(8); // DATA_ITEM (ItemStack) — would crash ArmorStand!
+            write_varint(&mut ois_in, 7); // ItemStack serializer
+            write_varint(&mut ois_in, 0); // empty stack
+            ois_in.push(0xFF);
+            let mut ois_out = Vec::new();
+            crate::metadata::translate_set_entity_data(
+                &mut ois_in.as_slice(),
+                &mut ois_out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_20_3,
+                Some("minecraft:ominous_item_spawner"),
+            )
+            .unwrap();
+            let mut r = ois_out.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 77);
+            assert_eq!(read_u8(&mut r).unwrap(), 0);
+            let _ = read_varint(&mut r).unwrap();
+            assert_eq!(read_u8(&mut r).unwrap(), 0x20, "must OR INVISIBLE flag");
+            assert_eq!(read_u8(&mut r).unwrap(), 15, "must emit ArmorStand MARKER flag");
+            let _ = read_varint(&mut r).unwrap();
+            assert_eq!(read_u8(&mut r).unwrap(), 0x10);
+            assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+
+            // zombified_piglin drops 26.4 index 19 for 26.3
+            let mut zp_in = Vec::new();
+            write_varint(&mut zp_in, 88);
+            zp_in.push(19);
+            write_varint(&mut zp_in, 8); // Boolean serializer
+            zp_in.push(1);
+            zp_in.push(0xFF);
+            let mut zp_out = Vec::new();
+            crate::metadata::translate_set_entity_data(
+                &mut zp_in.as_slice(),
+                &mut zp_out,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V26_3,
+                Some("minecraft:zombified_piglin"),
+            )
+            .unwrap();
+            let mut zr = zp_out.as_slice();
+            assert_eq!(read_varint(&mut zr).unwrap(), 88);
+            assert_eq!(read_u8(&mut zr).unwrap(), 0xFF, "zombified_piglin index 19 must be dropped for <=26.3");
         }
     }
 }

@@ -470,11 +470,27 @@ pub fn translate_set_entity_data_with_cfg(
         && maps
             .registry_id_by_name(RegistryKind::EntityType, dst, et_short)
             .is_none();
+    let armor_stand_invisible_downgrade =
+        entity_absent_in_dst && matches!(et_short, "cushion" | "ominous_item_spawner");
+    let mut saw_index_0 = false;
     let mut val_buf = Vec::with_capacity(64);
 
     loop {
         let index = read_u8(r)?;
         if index == 0xFF {
+            if armor_stand_invisible_downgrade
+                && let Some(byte_sid) = serializer_to_id(dst, Serializer::Byte)
+            {
+                if !saw_index_0 {
+                    out.push(0);
+                    write_varint(out, byte_sid);
+                    out.push(0x20); // Entity.FLAG_INVISIBLE
+                }
+                // ArmorStand.DATA_CLIENT_FLAGS (index 15): CLIENT_FLAG_MARKER (0x10)
+                out.push(15);
+                write_varint(out, byte_sid);
+                out.push(0x10);
+            }
             out.push(0xFF);
             break;
         }
@@ -540,8 +556,10 @@ pub fn translate_set_entity_data_with_cfg(
                     dst_index = norm_263;
                 }
             }
-        } else if matches!(et_short, "zombie" | "husk" | "drowned" | "frostbite")
-            && src >= ProtocolVersion::V26_4
+        } else if matches!(
+            et_short,
+            "zombie" | "husk" | "drowned" | "frostbite" | "zombified_piglin"
+        ) && src >= ProtocolVersion::V26_4
             && dst < ProtocolVersion::V26_4
             && index == 19
         {
@@ -564,12 +582,29 @@ pub fn translate_set_entity_data_with_cfg(
         }
 
         // If the entity type itself does not exist in `dst` (e.g. happy_ghast, copper_golem,
-        // mannequin, nautilus, zombie_nautilus, camel_husk, parched, cushion, sulfur_cube),
+        // mannequin, nautilus, zombie_nautilus, camel_husk, parched, cushion, ominous_item_spawner),
         // drop subclass-specific metadata so the fallback entity never throws ClassCastException.
-        if entity_absent_in_dst && index >= 8 {
-            if et_short == "cushion" || (et_short == "mannequin" && index >= 15) || index >= 16 {
+        // (`is_cube` such as `sulfur_cube -> slime` already handled `index >= 16` above so `18 -> 16` size survives.)
+        if entity_absent_in_dst && !is_cube && index >= 8 {
+            if matches!(et_short, "cushion" | "ominous_item_spawner")
+                || (et_short == "mannequin" && index >= 15)
+                || index >= 16
+            {
                 drop_entry = true;
             }
+        }
+
+        // Enforce `INVISIBLE (0x20)` on downgraded `cushion` / `ominous_item_spawner` -> `armor_stand`
+        // whenever index 0 is updated so the fallback armor stand never turns visible.
+        if !drop_entry && armor_stand_invisible_downgrade && index == 0 && ser == Serializer::Byte {
+            let flags = read_u8(r)?;
+            saw_index_0 = true;
+            if let Some(dsid) = serializer_to_id(dst, Serializer::Byte) {
+                out.push(0);
+                write_varint(out, dsid);
+                out.push(flags | 0x20);
+            }
+            continue;
         }
 
         // Handle entity-specific serializer changes across versions!
@@ -1108,6 +1143,7 @@ fn is_living_entity(et_short: &str) -> bool {
             | "llama_spit"
             | "wind_charge"
             | "breeze_wind_charge"
+            | "ice_ball"
             | "firework_rocket"
             | "tnt"
             | "falling_block"

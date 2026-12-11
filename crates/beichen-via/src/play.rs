@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::chunks::{
     translate_block_entity_data, translate_block_event, translate_block_update,
-    translate_chunks_biomes, translate_level_chunk_with_light, translate_level_event_packets,
-    translate_light_update, translate_section_blocks_update,
+    translate_chunks_biomes, translate_level_chunk_with_light_with_min_y,
+    translate_level_event_packets, translate_light_update, translate_section_blocks_update,
 };
 use crate::commands::translate_commands;
 use crate::config_phase::{
@@ -71,6 +71,8 @@ pub struct PlayState {
     pub player_entity_id: i32,
     pub current_dimension: String,
     pub current_sections: usize,
+    /// Minimum Y coordinate of the current dimension (e.g. -64 for overworld, 0 for nether/end).
+    pub current_min_y: i32,
     /// `entity_id -> entity_type_name` (in backend's protocol namespace, e.g. `"minecraft:player"`).
     pub entity_types: FxHashMap<i32, String>,
     /// Pending clientbound teleports `teleport_id -> (x, y, z, yaw, pitch)` for 26.3 `AcceptTeleportation`.
@@ -86,6 +88,13 @@ pub struct PlayState {
     /// Whether a legacy (`<=1.20.4`) negative `jump_boost` amplifier is currently emulated via a
     /// `jump_strength` attribute modifier on `>=1.20.5` clients.
     pub neg_jump_boost_active: bool,
+    /// Suppresses the companion `Swing(MAIN_HAND)` sent by `<=26.2` clients right after
+    /// `Attack`/`Interact`/`UseItem`/`UseItemOn`/`PlayerAction` so it never synthesizes a
+    /// spurious `26.3+` `Punch` that resets `attack_strength_ticks`.
+    pub suppress_next_main_swing: bool,
+    /// True while a `<=26.2` client is actively mining a block (`START_DESTROY_BLOCK` .. `ABORT`/`STOP`),
+    /// suppressing periodic mining swings from becoming `26.3+` `Punch` packets.
+    pub is_mining: bool,
 }
 
 impl PlayState {
@@ -93,16 +102,23 @@ impl PlayState {
         self.player_entity_id = 0;
         self.current_dimension = "minecraft:overworld".to_owned();
         self.current_sections = 24;
+        self.current_min_y = -64;
         self.entity_types.clear();
         self.pending_teleports.clear();
         self.player_pos = (0.0, 64.0, 0.0, 0.0, 0.0);
         self.chat_global_index = 0;
         self.open_container = None;
         self.neg_jump_boost_active = false;
+        self.suppress_next_main_swing = false;
+        self.is_mining = false;
     }
 
     pub fn sections(&self) -> usize {
         if self.current_sections == 0 { 24 } else { self.current_sections }
+    }
+
+    pub fn min_y(&self) -> i32 {
+        if self.current_sections == 0 { -64 } else { self.current_min_y }
     }
 }
 
@@ -294,9 +310,11 @@ pub fn translate_play_clientbound(
             let Some(add_id) = maps.play_s2c(dst, PlayClientbound::AddEntity) else {
                 return Ok(Vec::new());
             };
-            let xp_type = maps
+            let Some(xp_type) = maps
                 .registry_id_by_name(RegistryKind::EntityType, dst, "minecraft:experience_orb")
-                .unwrap_or(0);
+            else {
+                return Ok(Vec::new());
+            };
             play.entity_types.insert(eid, "minecraft:experience_orb".to_owned());
             let mut out = Vec::with_capacity(64);
             write_varint(&mut out, eid);
@@ -339,15 +357,92 @@ pub fn translate_play_clientbound(
             (if hand == 0 { 0u8 } else { 3u8 }).encode(&mut out);
             return Ok(vec![(anim_id, out)]);
         }
-        // 26.3 AddTransientBlock -> <=26.2 BlockUpdate (or drop)
-        PlayClientbound::AddTransientBlock if dst < ProtocolVersion::V26_3 => {
-            let Some(bu_id) = maps.play_s2c(dst, PlayClientbound::BlockUpdate) else {
+        // 26.3+ AddTransientBlock -> <=26.2 BlockUpdate, or remap block state across 26.3 <-> 26.4
+        PlayClientbound::AddTransientBlock => {
+            let target_id = if dst < ProtocolVersion::V26_3 {
+                maps.play_s2c(dst, PlayClientbound::BlockUpdate)
+            } else {
+                maps.play_s2c(dst, PlayClientbound::AddTransientBlock)
+            };
+            let Some(bu_id) = target_id else {
                 return Ok(Vec::new());
             };
             let mut r = body;
             let mut out = Vec::with_capacity(16);
             translate_block_update(&mut r, &mut out, src, dst)?;
             return Ok(vec![(bu_id, out)]);
+        }
+        // 26.4 AddEntityMotion -> <=26.3 additive Explode knockback (local player) or SetEntityMotion (other entities)
+        PlayClientbound::AddEntityMotion if dst < ProtocolVersion::V26_4 => {
+            let mut r = body;
+            let eid = read_varint(&mut r)?;
+            let impulse = read_lp_vec3(&mut r)?;
+            if eid == play.player_entity_id
+                && let Some(exp_id) = maps.play_s2c(dst, PlayClientbound::Explode)
+            {
+                // `Explode` with `playerKnockback = Some(impulse)` applies `player.addDeltaMovement(impulse)`
+                // on `1.20.1..=26.3` clients (preserving existing jump/sprint velocity for Wind Charges & TNT),
+                // while placing the dummy explosion at `y = -10000.0` with silent sound and radius `0.0`.
+                let mut out = Vec::with_capacity(64);
+                0.0f64.encode(&mut out);
+                (-10_000.0f64).encode(&mut out);
+                0.0f64.encode(&mut out);
+                let part_id = maps
+                    .registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:poof")
+                    .or_else(|| maps.registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:cloud"))
+                    .unwrap_or(0);
+                if dst <= ProtocolVersion::V1_21 {
+                    0.0f32.encode(&mut out); // radius
+                    write_varint(&mut out, 0); // affected_blocks
+                    (impulse[0] as f32).encode(&mut out);
+                    (impulse[1] as f32).encode(&mut out);
+                    (impulse[2] as f32).encode(&mut out);
+                    if dst >= ProtocolVersion::V1_20_3 {
+                        write_varint(&mut out, 0); // block_interaction = KEEP
+                        write_varint(&mut out, part_id); // small particle
+                        write_varint(&mut out, part_id); // large particle
+                        if dst == ProtocolVersion::V1_20_3 {
+                            write_str(&mut out, "minecraft:intentionally_empty");
+                            write_bool(&mut out, false);
+                        } else {
+                            write_varint(&mut out, 0);
+                            write_str(&mut out, "minecraft:intentionally_empty");
+                            write_bool(&mut out, false);
+                        }
+                    }
+                } else {
+                    if dst >= ProtocolVersion::V1_21_9 {
+                        0.0f32.encode(&mut out); // radius
+                        0i32.encode(&mut out); // block_count
+                    }
+                    write_bool(&mut out, true); // has_knockback
+                    impulse[0].encode(&mut out);
+                    impulse[1].encode(&mut out);
+                    impulse[2].encode(&mut out);
+                    write_varint(&mut out, part_id); // particle
+                    write_varint(&mut out, 0); // inline SoundEvent
+                    write_str(&mut out, "minecraft:intentionally_empty");
+                    write_bool(&mut out, false);
+                    if dst >= ProtocolVersion::V1_21_9 {
+                        write_varint(&mut out, 0); // block_particles
+                    }
+                    if dst >= ProtocolVersion::V26_3 {
+                        write_bool(&mut out, false); // play_sound = false
+                    }
+                }
+                return Ok(vec![(exp_id, out)]);
+            }
+            if let Some(sem_id) = maps.play_s2c(dst, PlayClientbound::SetEntityMotion) {
+                let mut out = Vec::with_capacity(24);
+                write_varint(&mut out, eid);
+                if dst >= ProtocolVersion::V1_21_9 {
+                    write_lp_vec3(&mut out, impulse);
+                } else {
+                    write_vec3i16_velocity(&mut out, impulse);
+                }
+                return Ok(vec![(sem_id, out)]);
+            }
+            return Ok(Vec::new());
         }
         // 1.20.1 AddPlayer -> 1.20.2+ AddEntity(minecraft:player)
         PlayClientbound::AddPlayer if dst >= ProtocolVersion::V1_20_2 => {
@@ -362,9 +457,11 @@ pub fn translate_play_clientbound(
             let Some(add_id) = maps.play_s2c(dst, PlayClientbound::AddEntity) else {
                 return Ok(Vec::new());
             };
-            let player_et = maps
+            let Some(player_et) = maps
                 .registry_id_by_name(RegistryKind::EntityType, dst, "minecraft:player")
-                .unwrap_or(0);
+            else {
+                return Ok(Vec::new());
+            };
             play.entity_types.insert(eid, "minecraft:player".to_owned());
             let mut out = Vec::with_capacity(64);
             write_varint(&mut out, eid);
@@ -559,6 +656,8 @@ pub fn translate_play_clientbound(
             play.pending_teleports.clear();
             play.open_container = None;
             play.neg_jump_boost_active = false;
+            play.suppress_next_main_swing = false;
+            play.is_mining = false;
 
             // Decode source Login across 763 / 764..=765 / 766..=767 / 768..=775 / 776..=777
             let hardcore = read_bool(&mut r)?;
@@ -602,6 +701,7 @@ pub fn translate_play_clientbound(
                 let portal_cooldown = read_varint(&mut r)?;
                 play.current_dimension = dim_name.clone();
                 play.current_sections = cfg.section_count_for_dim_name(src, &dim_type_name);
+                play.current_min_y = cfg.min_y_for_dim_name(src, &dim_type_name);
                 let spawn = CommonSpawnInfo {
                     dim_type_id: cfg.dimension_id_for_name(dst, &dim_type_name),
                     dim_type_name,
@@ -730,6 +830,8 @@ pub fn translate_play_clientbound(
             play.pending_teleports.clear();
             play.open_container = None;
             play.neg_jump_boost_active = false;
+            play.suppress_next_main_swing = false;
+            play.is_mining = false;
             let (spawn, data_to_keep) = if src == ProtocolVersion::V1_20 {
                 let dim_type_name = read_str(&mut r)?;
                 let dim_name = read_str(&mut r)?;
@@ -748,6 +850,7 @@ pub fn translate_play_clientbound(
                 let portal_cooldown = read_varint(&mut r)?;
                 play.current_dimension = dim_name.clone();
                 play.current_sections = cfg.section_count_for_dim_name(src, &dim_type_name);
+                play.current_min_y = cfg.min_y_for_dim_name(src, &dim_type_name);
                 (
                     CommonSpawnInfo {
                         dim_type_id: cfg.dimension_id_for_name(dst, &dim_type_name),
@@ -807,12 +910,13 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::LevelChunkWithLight => {
-            translate_level_chunk_with_light(
+            translate_level_chunk_with_light_with_min_y(
                 &mut r,
                 &mut out,
                 src,
                 dst,
                 play.sections(),
+                play.min_y(),
                 cfg.biome_map(),
             )?;
             Ok(vec![(dst_id, out)])
@@ -839,8 +943,11 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::BlockEvent => {
-            translate_block_event(&mut r, &mut out, src, dst)?;
-            Ok(vec![(dst_id, out)])
+            if translate_block_event(&mut r, &mut out, src, dst)? {
+                Ok(vec![(dst_id, out)])
+            } else {
+                Ok(Vec::new())
+            }
         }
 
         PlayClientbound::BlockEntityData => {
@@ -941,9 +1048,10 @@ pub fn translate_play_clientbound(
                 data = maps.map_block_state(src, dst, data);
             }
 
-            let dst_et = maps
-                .map_registry(RegistryKind::EntityType, src, dst, src_et)
-                .unwrap_or(0);
+            let Some(dst_et) = maps.map_registry(RegistryKind::EntityType, src, dst, src_et) else {
+                play.entity_types.remove(&eid);
+                return Ok(Vec::new());
+            };
 
             write_varint(&mut out, eid);
             uuid.encode(&mut out);
@@ -964,7 +1072,28 @@ pub fn translate_play_clientbound(
                 write_varint(&mut out, data);
                 write_vec3i16_velocity(&mut out, vel);
             }
-            Ok(vec![(dst_id, out)])
+            let mut pkts = vec![(dst_id, out)];
+            // Downgraded `cushion` (`<= 26.2`) / `ominous_item_spawner` (`<= 1.20.4`) -> `armor_stand`:
+            // immediately set `INVISIBLE (0x20)` (index 0) and `MARKER (0x10)` (index 15) so clients
+            // never render visible upright armor stands in world structures.
+            if dst < src
+                && matches!(et_name, "minecraft:cushion" | "minecraft:ominous_item_spawner")
+                && maps.registry_id_by_name(RegistryKind::EntityType, dst, et_name).is_none()
+                && let Some(meta_id) = maps.play_s2c(dst, PlayClientbound::SetEntityData)
+            {
+                let mut m_out = Vec::with_capacity(12);
+                write_varint(&mut m_out, eid);
+                // Byte serializer ID is `0` across all versions 1.20.1..=26.4.
+                m_out.push(0); // Entity.DATA_SHARED_FLAGS_ID
+                write_varint(&mut m_out, 0); // Serializer::Byte
+                m_out.push(0x20); // FLAG_INVISIBLE
+                m_out.push(15); // ArmorStand.DATA_CLIENT_FLAGS
+                write_varint(&mut m_out, 0); // Serializer::Byte
+                m_out.push(0x10); // CLIENT_FLAG_MARKER
+                m_out.push(0xFF); // terminator
+                pkts.push((meta_id, m_out));
+            }
+            Ok(pkts)
         }
 
         PlayClientbound::RemoveEntities => {
@@ -1499,7 +1628,7 @@ pub fn translate_play_clientbound(
                             write_bool(&mut sound_out, false);
                         }
                     } else {
-                        translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
+                        let _ = try_translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
                     }
                 }
             } else {
@@ -1539,7 +1668,7 @@ pub fn translate_play_clientbound(
                             write_bool(&mut sound_out, false);
                         }
                     } else {
-                        translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
+                        let _ = try_translate_sound_holder(&mut r, &mut sound_out, src, dst)?;
                     }
                 }
                 if src >= ProtocolVersion::V1_21_9 {
@@ -1564,6 +1693,7 @@ pub fn translate_play_clientbound(
             if small_part_out.is_empty() && dst >= ProtocolVersion::V1_20_3 && dst < ProtocolVersion::V26_4 {
                 let pid = maps
                     .registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:explosion")
+                    .or_else(|| maps.registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:cloud"))
                     .unwrap_or(0);
                 write_varint(&mut small_part_out, pid);
                 large_part_out = small_part_out.clone();
@@ -1672,13 +1802,17 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::Sound => {
-            translate_sound_holder(&mut r, &mut out, src, dst)?;
+            if !try_translate_sound_holder(&mut r, &mut out, src, dst)? {
+                return Ok(Vec::new());
+            }
             out.extend_from_slice(r);
             Ok(vec![(dst_id, out)])
         }
 
         PlayClientbound::SoundEntity => {
-            translate_sound_holder(&mut r, &mut out, src, dst)?;
+            if !try_translate_sound_holder(&mut r, &mut out, src, dst)? {
+                return Ok(Vec::new());
+            }
             out.extend_from_slice(r);
             Ok(vec![(dst_id, out)])
         }
@@ -1710,19 +1844,22 @@ pub fn translate_play_clientbound(
             let (day_time, tick) = match src_mode {
                 2 => {
                     let n = read_count(&mut r, 256)?;
-                    let mut dt = 0i64;
-                    let mut tk = true;
-                    for i in 0..n {
-                        let _cid = read_varint(&mut r)?;
+                    let mut overworld_clock: Option<(i64, bool)> = None;
+                    for _ in 0..n {
+                        let cid = read_varint(&mut r)?;
                         let total = read_varlong(&mut r)?;
                         let _partial = read_f32(&mut r)?;
                         let rate = read_f32(&mut r)?;
-                        if i == 0 {
-                            dt = total;
-                            tk = rate != 0.0;
+                        if cid == 0 {
+                            overworld_clock = Some((total, rate != 0.0));
                         }
                     }
-                    (dt, tk)
+                    // Empty clock-map heartbeats (or non-overworld clock IDs) must NOT overwrite
+                    // `<= 1.21.11` day_time with `0` (morning) — drop so client time advances smoothly!
+                    let Some(clock) = overworld_clock else {
+                        return Ok(Vec::new());
+                    };
+                    clock
                 }
                 1 => (read_i64(&mut r)?, read_bool(&mut r)?),
                 _ => {
@@ -1906,8 +2043,11 @@ pub fn translate_play_clientbound(
             let dst_g = dst >= ProtocolVersion::V1_21_5;
             let src_ct_holder = src >= ProtocolVersion::V1_21;
             let dst_ct_holder = dst >= ProtocolVersion::V1_21;
+            let src_bs_bytes = src >= ProtocolVersion::V26_3;
+            let dst_bs_bytes = dst >= ProtocolVersion::V26_3;
+            let bs_diff = src_bs_bytes != dst_bs_bytes;
             let text_diff = crate::text::needs_text_rewrite(src, dst);
-            if src_g == dst_g && src_ct_holder == dst_ct_holder && !text_diff {
+            if src_g == dst_g && src_ct_holder == dst_ct_holder && !text_diff && !bs_diff {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             if src_g {
@@ -1917,7 +2057,7 @@ pub fn translate_play_clientbound(
                 write_varint(&mut out, play.chat_global_index);
                 play.chat_global_index = play.chat_global_index.wrapping_add(1);
             }
-            if src_ct_holder == dst_ct_holder && !text_diff {
+            if src_ct_holder == dst_ct_holder && !text_diff && !bs_diff {
                 out.extend_from_slice(r);
                 return Ok(vec![(dst_id, out)]);
             }
@@ -1948,12 +2088,16 @@ pub fn translate_play_clientbound(
             let fty = read_varint(&mut r)?;
             write_varint(&mut out, fty);
             if fty == 2 {
-                let nl = read_count(&mut r, 4096)?;
-                write_varint(&mut out, nl as i32);
-                let byte_len = nl
-                    .checked_mul(8)
-                    .ok_or(DecodeError::InvalidLength { len: nl as i32, max: 4096 })?;
-                copy_bytes(&mut r, &mut out, byte_len)?;
+                let words = if src_bs_bytes {
+                    read_bitset_bytes(&mut r)?
+                } else {
+                    read_bitset_longs(&mut r)?
+                };
+                if dst_bs_bytes {
+                    write_bitset_bytes(&mut out, &words);
+                } else {
+                    write_bitset_longs(&mut out, &words);
+                }
             }
             // ChatType.Bound
             translate_chat_type_bound(&mut r, &mut out, src, dst)?;
@@ -2041,9 +2185,12 @@ pub fn translate_play_clientbound(
                 (true, true) => Ok(vec![(dst_id, body.to_vec())]),
                 (false, false) => {
                     let iid = read_varint(&mut r)?;
-                    let mapped = maps.map_registry(RegistryKind::Item, src, dst, iid).unwrap_or(1);
+                    let ticks = read_varint(&mut r)?;
+                    let Some(mapped) = maps.map_registry(RegistryKind::Item, src, dst, iid) else {
+                        return Ok(Vec::new());
+                    };
                     write_varint(&mut out, mapped);
-                    write_varint(&mut out, read_varint(&mut r)?);
+                    write_varint(&mut out, ticks);
                     Ok(vec![(dst_id, out)])
                 }
                 (false, true) => {
@@ -2082,14 +2229,36 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::SetEquipment => {
-            write_varint(&mut out, read_varint(&mut r)?); // entity_id
+            let eid = read_varint(&mut r)?;
+            let max_slot: u8 = if dst <= ProtocolVersion::V1_20_3 {
+                5 // Mainhand..=Head only (`Body` = 6 added in 1.20.5)
+            } else if dst <= ProtocolVersion::V1_21_4 {
+                6 // Mainhand..=Body (`Saddle` = 7 added in 1.21.5)
+            } else {
+                7
+            };
+            let mut kept: Vec<(u8, Vec<u8>)> = Vec::with_capacity(8);
             loop {
                 let slot_byte = read_u8(&mut r)?;
-                out.push(slot_byte);
-                translate_slot_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
-                if slot_byte & 0x80 == 0 {
+                let slot_id = slot_byte & 0x7F;
+                let has_more = (slot_byte & 0x80) != 0;
+                let mut slot_buf = Vec::with_capacity(16);
+                translate_slot_with_cfg(&mut r, &mut slot_buf, src, dst, Some(cfg))?;
+                if slot_id <= max_slot {
+                    kept.push((slot_id, slot_buf));
+                }
+                if !has_more {
                     break;
                 }
+            }
+            if kept.is_empty() {
+                return Ok(Vec::new());
+            }
+            write_varint(&mut out, eid);
+            let last = kept.len() - 1;
+            for (i, (slot_id, slot_buf)) in kept.into_iter().enumerate() {
+                out.push(if i < last { slot_id | 0x80 } else { slot_id });
+                out.extend_from_slice(&slot_buf);
             }
             Ok(vec![(dst_id, out)])
         }
@@ -2111,7 +2280,11 @@ pub fn translate_play_clientbound(
                 write_varint(&mut out, read_varint(&mut r)?); // recipe_id
                 translate_recipe_display_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
                 write_varint(&mut out, read_varint(&mut r)?); // group_id (optvarint)
-                write_varint(&mut out, read_varint(&mut r)?); // category
+                let cat = read_varint(&mut r)?;
+                // `minecraft:recipe_book_category` has 13 vanilla entries (`0..=12`) across 1.21.2..=26.4;
+                // clamp out-of-range categories to `3` (`crafting_misc`).
+                let mapped_cat = if (0..=12).contains(&cat) { cat } else { 3 };
+                write_varint(&mut out, mapped_cat); // category
                 let has_ing = read_bool(&mut r)?;
                 write_bool(&mut out, has_ing);
                 if has_ing {
@@ -2194,11 +2367,13 @@ pub fn translate_play_clientbound(
 
         PlayClientbound::OpenScreen => {
             let cid = read_varint(&mut r)?;
-            write_varint(&mut out, cid); // container_id
             let menu = read_varint(&mut r)?;
+            let Some(mapped) = maps.map_registry(RegistryKind::Menu, src, dst, menu) else {
+                return Ok(Vec::new());
+            };
             let menu_name = maps.registry_name(RegistryKind::Menu, src, menu).unwrap_or("");
             play.open_container = Some((cid, menu_name.to_owned()));
-            let mapped = maps.map_registry(RegistryKind::Menu, src, dst, menu).unwrap_or(0);
+            write_varint(&mut out, cid); // container_id
             write_varint(&mut out, mapped);
             crate::text::copy_text_nbt(&mut r, &mut out, src, dst)?;
             Ok(vec![(dst_id, out)])
@@ -2753,10 +2928,64 @@ pub fn translate_play_serverbound(
     let mut r = body;
     let mut out = Vec::with_capacity(body.len() + 32);
 
+    // Track non-punch actions from <=26.2 clients so their companion `Swing` packets
+    // (block place, item/rod/bucket use, entity interact/attack, block mining) never
+    // synthesize a spurious 26.3+ `Punch` that resets `attack_strength_ticks`.
+    if src < ProtocolVersion::V26_3 && dst >= ProtocolVersion::V26_3 {
+        match canon {
+            PlayServerbound::Interact
+            | PlayServerbound::Attack
+            | PlayServerbound::UseItemOn
+            | PlayServerbound::UseItem => {
+                play.suppress_next_main_swing = true;
+            }
+            PlayServerbound::PlayerAction => {
+                let mut peek = body;
+                if let Ok(action) = read_varint(&mut peek) {
+                    match action {
+                        0 => {
+                            // START_DESTROY_BLOCK
+                            play.is_mining = true;
+                            play.suppress_next_main_swing = true;
+                        }
+                        1 | 2 => {
+                            // ABORT_DESTROY_BLOCK | STOP_DESTROY_BLOCK
+                            play.is_mining = false;
+                            play.suppress_next_main_swing = true;
+                        }
+                        _ => {
+                            play.suppress_next_main_swing = true;
+                        }
+                    }
+                }
+            }
+            PlayServerbound::ClientTickEnd
+            | PlayServerbound::MovePlayerPos
+            | PlayServerbound::MovePlayerPosRot
+            | PlayServerbound::MovePlayerRot
+            | PlayServerbound::MovePlayerStatusOnly => {
+                play.suppress_next_main_swing = false;
+            }
+            _ => {}
+        }
+    }
+
     // Special cross-named / split serverbound packets before standard ID lookup!
     match canon {
-        // Swing (<=26.2) <-> Punch (26.3)
+        // Swing (<=26.2) <-> Punch (26.3+)
         PlayServerbound::Swing if dst >= ProtocolVersion::V26_3 => {
+            let hand = read_varint(&mut r)?;
+            if hand != 0 {
+                // `Punch` is main-hand only; offhand swings never trigger a punch.
+                return Ok(Vec::new());
+            }
+            if play.suppress_next_main_swing {
+                play.suppress_next_main_swing = false;
+                return Ok(Vec::new());
+            }
+            if play.is_mining {
+                return Ok(Vec::new());
+            }
             if let Some(pid) = maps.play_c2s(dst, PlayServerbound::Punch) {
                 return Ok(vec![(pid, Vec::new())]);
             }
@@ -3360,8 +3589,8 @@ pub fn translate_play_serverbound(
         PlayServerbound::ContainerButtonClick => {
             let src_cid_vi = src >= ProtocolVersion::V1_21_2;
             let dst_cid_vi = dst >= ProtocolVersion::V1_21_2;
-            let src_btn_i8 = src <= ProtocolVersion::V1_20_5 || src == ProtocolVersion::V1_21_11;
-            let dst_btn_i8 = dst <= ProtocolVersion::V1_20_5 || dst == ProtocolVersion::V1_21_11;
+            let src_btn_i8 = src <= ProtocolVersion::V1_20_5;
+            let dst_btn_i8 = dst <= ProtocolVersion::V1_20_5;
             if src_cid_vi == dst_cid_vi && src_btn_i8 == dst_btn_i8 {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
@@ -3372,6 +3601,58 @@ pub fn translate_play_serverbound(
                 (btn as i8).encode(&mut out);
             } else {
                 write_varint(&mut out, btn);
+            }
+            Ok(vec![(dst_id, out)])
+        }
+
+        PlayServerbound::SignUpdate => {
+            let src_263 = src >= ProtocolVersion::V26_3;
+            let dst_263 = dst >= ProtocolVersion::V26_3;
+            if src_263 == dst_263 {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            // BlockPos: i64
+            copy_bytes(&mut r, &mut out, 8)?;
+            if !src_263 {
+                // <=26.2 (`pos | is_front: bool | 4*String`) -> >=26.3 (`pos | 4*String | VarInt SignTextSlot`)
+                let is_front = read_bool(&mut r)?;
+                for _ in 0..4 {
+                    copy_str(&mut r, &mut out)?;
+                }
+                write_varint(&mut out, if is_front { 1 } else { 0 });
+            } else {
+                // >=26.3 (`pos | 4*String | VarInt SignTextSlot`) -> <=26.2 (`pos | is_front: bool | 4*String`)
+                let lines = [
+                    read_str(&mut r)?,
+                    read_str(&mut r)?,
+                    read_str(&mut r)?,
+                    read_str(&mut r)?,
+                ];
+                let slot = read_varint(&mut r)?;
+                write_bool(&mut out, slot != 0);
+                for line in lines {
+                    write_str(&mut out, &line);
+                }
+            }
+            Ok(vec![(dst_id, out)])
+        }
+
+        PlayServerbound::SetBeacon => {
+            if src == dst {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            for _ in 0..2 {
+                if read_bool(&mut r)? {
+                    let eff = read_varint(&mut r)?;
+                    if let Some(mapped) = maps.map_registry(RegistryKind::MobEffect, src, dst, eff) {
+                        write_bool(&mut out, true);
+                        write_varint(&mut out, mapped);
+                    } else {
+                        write_bool(&mut out, false);
+                    }
+                } else {
+                    write_bool(&mut out, false);
+                }
             }
             Ok(vec![(dst_id, out)])
         }
@@ -3414,11 +3695,13 @@ fn read_common_spawn_info(
     let (dim_type_id, dim_type_name) = if src <= ProtocolVersion::V1_20_3 {
         let nm = read_str(r)?;
         play.current_sections = cfg.section_count_for_dim_name(src, &nm);
+        play.current_min_y = cfg.min_y_for_dim_name(src, &nm);
         let id = cfg.dimension_id_for_name(dst, &nm);
         (id, nm)
     } else {
         let backend_dim_type = read_varint(r)?;
         play.current_sections = cfg.section_count_for_dim(backend_dim_type);
+        play.current_min_y = cfg.min_y_for_dim(backend_dim_type);
         let nm = cfg.dimension_name_for_id(src, backend_dim_type);
         let client_dim_type = cfg.map_dynamic("minecraft:dimension_type", backend_dim_type);
         (client_dim_type, nm)

@@ -49,23 +49,81 @@ pub fn translate_level_chunk_with_light(
     section_count: usize,
     biome_map: &[i32],
 ) -> WireResult<()> {
+    let default_min_y = if section_count >= 24 { -64 } else { 0 };
+    translate_level_chunk_with_light_with_min_y(
+        r,
+        out,
+        src,
+        dst,
+        section_count,
+        default_min_y,
+        biome_map,
+    )
+}
+
+/// Translate `ClientboundLevelChunkWithLightPacket` body with explicit dimension `min_y`
+/// (used to synthesize `minecraft:bed` block entities at exact world Y coordinates when
+/// downgrading `>= 26.2 -> <= 26.1.2`).
+pub fn translate_level_chunk_with_light_with_min_y(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    section_count: usize,
+    min_y: i32,
+    biome_map: &[i32],
+) -> WireResult<()> {
     // Chunk X, Z
     copy_bytes(r, out, 8)?;
 
     // 1. Heightmaps
     translate_heightmaps(r, out, src, dst)?;
 
+    // Determine whether we must synthesize `minecraft:bed` block entities (removed in 26.2,
+    // required by `BedRenderer` on `<= 26.1.2` clients).
+    let maps = ViaMappings::global();
+    let bed_synth: Option<(i32, i32, i32)> = if src >= ProtocolVersion::V26_2
+        && dst < ProtocolVersion::V26_2
+    {
+        maps.registry_id_by_name(RegistryKind::BlockEntityType, dst, "minecraft:bed")
+            .and_then(|be_id| {
+                // In 26.4, the 16 colored beds (`white_bed..=black_bed`) occupy the contiguous
+                // state range `2030..=2285` (256 states), mapping to a contiguous 256-state range
+                // in every protocol `1.20.1..=26.1.2`.
+                let lo = maps.map_block_state(ProtocolVersion::V26_4, dst, 2030);
+                let hi = maps.map_block_state(ProtocolVersion::V26_4, dst, 2285);
+                if lo > 0 && hi == lo + 255 {
+                    Some((be_id, lo, hi))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+    let bed_range = bed_synth.map(|(_, lo, hi)| (lo, hi));
+    let mut synthesized_beds: Vec<(u8, i16)> = Vec::new();
+
     // 2. Chunk sections buffer (`ByteArray`)
     let chunk_bytes = read_byte_array(r)?;
     let mut chunk_out = Vec::with_capacity(chunk_bytes.len() + 64);
-    translate_chunk_sections(chunk_bytes, &mut chunk_out, src, dst, section_count, biome_map)?;
+    translate_chunk_sections(
+        chunk_bytes,
+        &mut chunk_out,
+        src,
+        dst,
+        section_count,
+        min_y,
+        biome_map,
+        bed_range,
+        &mut synthesized_beds,
+    )?;
     write_byte_array(out, &chunk_out);
 
     // 3. Block entities
-    let maps = ViaMappings::global();
     let be_count = read_count(r, 65536)?;
     let mut kept_bes: Vec<(u8, i16, i32, Vec<u8>)> =
-        Vec::with_capacity(bounded_cap(be_count, r.len(), 5));
+        Vec::with_capacity(bounded_cap(be_count, r.len(), 5) + synthesized_beds.len());
     for _ in 0..be_count {
         let packed_xz = read_u8(r)?;
         let y = read_i16(r)?;
@@ -85,6 +143,17 @@ pub fn translate_level_chunk_with_light(
             kept_bes.push((packed_xz, y, mapped_type, nbt_bytes));
         } else {
             let _ = read_nbt_ver(r, src)?;
+        }
+    }
+    if let Some((bed_be_type, _, _)) = bed_synth
+        && !synthesized_beds.is_empty()
+    {
+        let mut empty_nbt = Vec::new();
+        try_write_nbt_ver(&mut empty_nbt, &Tag::Compound(Compound::new()), dst)?;
+        for (xz, y) in synthesized_beds {
+            if !kept_bes.iter().any(|(exz, ey, _, _)| *exz == xz && *ey == y) {
+                kept_bes.push((xz, y, bed_be_type, empty_nbt.clone()));
+            }
         }
     }
     write_varint(out, kept_bes.len() as i32);
@@ -207,13 +276,17 @@ fn translate_light_data(
 }
 
 /// Translate all chunk sections inside a `LevelChunkWithLight` `chunk_data` buffer.
+#[allow(clippy::too_many_arguments)]
 fn translate_chunk_sections(
     data: &[u8],
     out: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
     section_count: usize,
+    min_y: i32,
     biome_map: &[i32],
+    bed_range: Option<(i32, i32)>,
+    synthesized_beds: &mut Vec<(u8, i16)>,
 ) -> WireResult<()> {
     let maps = ViaMappings::global();
     let src_has_len = src <= ProtocolVersion::V1_21_4;
@@ -235,17 +308,34 @@ fn translate_chunk_sections(
         // Block states PalettedContainer (4096 entries, indirect max_bits = 8, direct = 15 in <=26.2 / 16 in 26.3)
         let src_block_direct = if src >= ProtocolVersion::V26_3 { 16 } else { 15 };
         let dst_block_direct = if dst >= ProtocolVersion::V26_3 { 16 } else { 15 };
-        translate_paletted_container(
-            &mut r,
-            out,
-            4096,
-            8,
-            src_block_direct,
-            dst_block_direct,
-            src_has_len,
-            dst_has_len,
-            |id| maps.map_block_state(src, dst, id),
-        )?;
+        if let Some((bed_lo, bed_hi)) = bed_range {
+            let section_base_y = min_y + (parsed as i32) * 16;
+            translate_block_container_with_bed_scan(
+                &mut r,
+                out,
+                src_block_direct,
+                dst_block_direct,
+                src_has_len,
+                dst_has_len,
+                section_base_y,
+                bed_lo,
+                bed_hi,
+                synthesized_beds,
+                |id| maps.map_block_state(src, dst, id),
+            )?;
+        } else {
+            translate_paletted_container(
+                &mut r,
+                out,
+                4096,
+                8,
+                src_block_direct,
+                dst_block_direct,
+                src_has_len,
+                dst_has_len,
+                |id| maps.map_block_state(src, dst, id),
+            )?;
+        }
         // Biomes PalettedContainer:
         // - <=26.3: 4×4×4 (64 entries, indirect max_bits = 3, direct = 6 in <=26.2 / 7 in 26.3)
         // - 26.4+: 16×16×16 (4096 entries, indirect max_bits = 8, direct = 7+)
@@ -259,6 +349,180 @@ fn translate_chunk_sections(
             |id| map_biome(biome_map, id),
         )?;
         parsed += 1;
+    }
+    Ok(())
+}
+
+/// Translate one 4096-entry block-state `PalettedContainer` while recording local `(packed_xz, y)`
+/// coordinates of any mapped state in `bed_lo..=bed_hi` for `minecraft:bed` block entity synthesis.
+/// Sections containing no beds take the exact zero-scan fast path.
+#[allow(clippy::too_many_arguments)]
+fn translate_block_container_with_bed_scan<F: Fn(i32) -> i32>(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src_direct_bits: u8,
+    dst_direct_bits: u8,
+    src_has_len: bool,
+    dst_has_len: bool,
+    section_base_y: i32,
+    bed_lo: i32,
+    bed_hi: i32,
+    beds: &mut Vec<(u8, i16)>,
+    remap: F,
+) -> WireResult<()> {
+    const ENTRIES: usize = 4096;
+    const MAX_INDIRECT_BITS: u8 = 8;
+    let bpe = read_u8(r)?;
+
+    if bpe == 0 {
+        out.push(bpe);
+        let mapped = remap(read_varint(r)?);
+        write_varint(out, mapped);
+        if src_has_len {
+            let n = read_count(r, 4096)?;
+            if n > 0 {
+                let byte_len = n
+                    .checked_mul(8)
+                    .ok_or(DecodeError::InvalidLength { len: n as i32, max: 4096 })?;
+                let _ = read_bytes(r, byte_len)?;
+            }
+        }
+        if dst_has_len {
+            write_varint(out, 0);
+        }
+        if (bed_lo..=bed_hi).contains(&mapped) {
+            for cell in 0..ENTRIES {
+                let lx = (cell & 0xF) as u8;
+                let lz = ((cell >> 4) & 0xF) as u8;
+                let ly = (cell >> 8) as i32;
+                beds.push(((lx << 4) | lz, (section_base_y + ly) as i16));
+            }
+        }
+        return Ok(());
+    }
+
+    let per_long = paletted_entries_per_long(bpe)?;
+    let expected_longs = ENTRIES.div_ceil(per_long);
+
+    if bpe <= MAX_INDIRECT_BITS {
+        out.push(bpe);
+        let pal_len = read_count(r, 65536)?;
+        write_varint(out, pal_len as i32);
+        let mut bed_pal = [false; 256];
+        let mut any_bed = false;
+        for idx in 0..pal_len {
+            let mapped = remap(read_varint(r)?);
+            write_varint(out, mapped);
+            if idx < 256 && (bed_lo..=bed_hi).contains(&mapped) {
+                bed_pal[idx] = true;
+                any_bed = true;
+            }
+        }
+        let longs_len = if src_has_len {
+            read_count(r, 65536)?
+        } else {
+            expected_longs
+        };
+        let byte_len = longs_len
+            .checked_mul(8)
+            .ok_or(DecodeError::InvalidLength { len: longs_len as i32, max: 65536 })?;
+        if dst_has_len {
+            write_varint(out, longs_len as i32);
+        }
+        let raw_longs = read_bytes(r, byte_len)?;
+        out.extend_from_slice(raw_longs);
+        if any_bed {
+            let mask = (1u64 << bpe) - 1;
+            let mut cell = 0usize;
+            for chunk in raw_longs.chunks_exact(8) {
+                let mut word = u64::from_be_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let count = (ENTRIES - cell).min(per_long);
+                for _ in 0..count {
+                    let pal_idx = (word & mask) as usize;
+                    word >>= bpe;
+                    if pal_idx < 256 && bed_pal[pal_idx] {
+                        let lx = (cell & 0xF) as u8;
+                        let lz = ((cell >> 4) & 0xF) as u8;
+                        let ly = (cell >> 8) as i32;
+                        beds.push(((lx << 4) | lz, (section_base_y + ly) as i16));
+                    }
+                    cell += 1;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Direct palette: unpack, remap, scan for beds, and repack.
+    let src_bits = bpe.max(src_direct_bits);
+    let dst_bits = if src_direct_bits != dst_direct_bits {
+        dst_direct_bits
+    } else {
+        src_bits
+    };
+    out.push(dst_bits);
+    let src_per_long = paletted_entries_per_long(src_bits)?;
+    let dst_per_long = paletted_entries_per_long(dst_bits)?;
+    let src_mask: u64 = 1u64
+        .checked_shl(src_bits as u32)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| {
+            DecodeError::Other(format!("beichen-via: invalid direct bits_per_entry {src_bits}"))
+        })?;
+    let dst_mask: u64 = 1u64
+        .checked_shl(dst_bits as u32)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| {
+            DecodeError::Other(format!("beichen-via: invalid direct bits_per_entry {dst_bits}"))
+        })?;
+    let src_longs_len = if src_has_len {
+        read_count(r, 65536)?
+    } else {
+        ENTRIES.div_ceil(src_per_long)
+    };
+    let byte_len = src_longs_len
+        .checked_mul(8)
+        .ok_or(DecodeError::InvalidLength { len: src_longs_len as i32, max: 65536 })?;
+    if byte_len > r.len() {
+        return Err(DecodeError::UnexpectedEof {
+            needed: byte_len,
+            remaining: r.len(),
+        });
+    }
+    let dst_longs_len = ENTRIES.div_ceil(dst_per_long);
+    if dst_has_len {
+        write_varint(out, dst_longs_len as i32);
+    }
+    let mut dst_word = 0u64;
+    let mut dst_slot = 0usize;
+    let mut cell = 0usize;
+    for _ in 0..src_longs_len {
+        let mut word = read_i64(r)? as u64;
+        let count_in_word = (ENTRIES - cell).min(src_per_long);
+        for _ in 0..count_in_word {
+            let id = (word & src_mask) as i32;
+            word >>= src_bits;
+            let mapped = remap(id);
+            if (bed_lo..=bed_hi).contains(&mapped) {
+                let lx = (cell & 0xF) as u8;
+                let lz = ((cell >> 4) & 0xF) as u8;
+                let ly = (cell >> 8) as i32;
+                beds.push(((lx << 4) | lz, (section_base_y + ly) as i16));
+            }
+            dst_word |= ((mapped as u64) & dst_mask) << (dst_slot * dst_bits as usize);
+            dst_slot += 1;
+            if dst_slot == dst_per_long {
+                (dst_word as i64).encode(out);
+                dst_word = 0;
+                dst_slot = 0;
+            }
+            cell += 1;
+        }
+    }
+    if dst_slot > 0 {
+        (dst_word as i64).encode(out);
     }
     Ok(())
 }
@@ -456,7 +720,15 @@ fn ceil_log2(n: usize) -> u8 {
 
 #[inline]
 fn biome_direct_bits(ver: ProtocolVersion) -> u8 {
-    if ver >= ProtocolVersion::V26_3 { 7 } else { 6 }
+    // 1.20.1..=1.21.2 have 64 vanilla biomes (6 bits); 1.21.4..=26.4 have 65..=68 biomes (7 bits).
+    // Compute dynamically from the loaded biome registry when available so datapacks/future versions stay exact.
+    if let Ok(maps) = ViaMappings::try_global()
+        && let Some(spec) = maps.synced_registry(ver, "minecraft:worldgen/biome")
+        && !spec.entries.is_empty()
+    {
+        return ceil_log2(spec.entries.len()).max(6);
+    }
+    if ver >= ProtocolVersion::V1_21_4 { 7 } else { 6 }
 }
 
 /// Translate one biome `PalettedContainer`, handling MC 26.4's transition from
@@ -804,19 +1076,22 @@ pub fn translate_section_blocks_update(
 }
 
 /// Translate `ClientboundBlockEventPacket` (`pos: i64 | b0: u8 | b1: u8 | block_id: VarInt`).
+/// Returns `Ok(false)` when the block has no mapping in `dst` so the caller drops the packet
+/// instead of emitting block `0` (`minecraft:air`).
 pub fn translate_block_event(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
-) -> WireResult<()> {
-    copy_bytes(r, out, 10)?;
+) -> WireResult<bool> {
+    let header = read_bytes(r, 10)?;
     let bid = read_varint(r)?;
-    let mapped = ViaMappings::global()
-        .map_registry(RegistryKind::Block, src, dst, bid)
-        .unwrap_or(0);
+    let Some(mapped) = ViaMappings::global().map_registry(RegistryKind::Block, src, dst, bid) else {
+        return Ok(false);
+    };
+    out.extend_from_slice(header);
     write_varint(out, mapped);
-    Ok(())
+    Ok(true)
 }
 
 /// Translate `ClientboundBlockEntityDataPacket` (`pos: i64 | type: VarInt | nbt`).
@@ -913,10 +1188,11 @@ pub fn translate_level_event_packets(
                 return Ok(vec![encode_evt(1010, mapped)]);
             }
             (false, false) => {
-                let mapped = if data == 0 {
-                    0
-                } else {
-                    maps.map_registry(RegistryKind::Item, src, dst, data).unwrap_or(0)
+                if data == 0 {
+                    return Ok(vec![encode_evt(1010, 0)]);
+                }
+                let Some(mapped) = maps.map_registry(RegistryKind::Item, src, dst, data) else {
+                    return Ok(Vec::new());
                 };
                 return Ok(vec![encode_evt(1010, mapped)]);
             }

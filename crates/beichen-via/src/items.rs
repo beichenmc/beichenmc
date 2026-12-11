@@ -1518,10 +1518,16 @@ fn translate_single_component(
             let mut n_effs = 0i32;
             if src <= ProtocolVersion::V1_21 {
                 let ne = read_count(r, 256)?;
-                n_effs = ne as i32;
+                let mut tmp = Vec::with_capacity(32);
                 for _ in 0..ne {
-                    translate_potion_effect(r, &mut effs_buf, src, dst, next)?;
-                    copy_bytes(r, &mut effs_buf, 4)?; // probability: f32
+                    tmp.clear();
+                    let kept = translate_potion_effect(r, &mut tmp, src, dst, next)?;
+                    let prob = read_bytes(r, 4)?; // probability: f32
+                    if kept {
+                        effs_buf.extend_from_slice(&tmp);
+                        effs_buf.extend_from_slice(prob);
+                        n_effs += 1;
+                    }
                 }
             }
             if dst <= ProtocolVersion::V1_21 {
@@ -1868,10 +1874,18 @@ fn translate_single_component(
                 copy_bytes(r, w, 4)?;
             }
             let ne = read_count(r, 1024)?;
-            write_varint(w, ne as i32);
+            let mut effs_buf = Vec::new();
+            let mut kept_ne = 0i32;
+            let mut tmp = Vec::with_capacity(32);
             for _ in 0..ne {
-                translate_potion_effect(r, w, src, dst, next)?;
+                tmp.clear();
+                if translate_potion_effect(r, &mut tmp, src, dst, next)? {
+                    effs_buf.extend_from_slice(&tmp);
+                    kept_ne += 1;
+                }
             }
+            write_varint(w, kept_ne);
+            w.extend_from_slice(&effs_buf);
             let custom_name = if src >= ProtocolVersion::V1_21_2 {
                 if read_bool(r)? { Some(read_str(r)?) } else { None }
             } else {
@@ -1886,12 +1900,18 @@ fn translate_single_component(
         }
         "suspicious_stew_effects" => {
             let n = read_count(r, 256)?;
-            write_varint(w, n as i32);
+            let mut kept = Vec::with_capacity(bounded_cap(n, r.len(), 2));
             for _ in 0..n {
                 let eff = read_varint(r)?;
-                let mapped = maps.map_registry(RegistryKind::MobEffect, src, dst, eff).unwrap_or(0);
+                let dur = read_varint(r)?;
+                if let Some(mapped) = maps.map_registry(RegistryKind::MobEffect, src, dst, eff) {
+                    kept.push((mapped, dur));
+                }
+            }
+            write_varint(w, kept.len() as i32);
+            for (mapped, dur) in kept {
                 write_varint(w, mapped);
-                write_varint(w, read_varint(r)?);
+                write_varint(w, dur);
             }
         }
         "writable_book_content" => {
@@ -2329,19 +2349,28 @@ fn copy_firework_explosion(r: &mut &[u8], w: &mut Vec<u8>) -> WireResult<()> {
     Ok(())
 }
 
+/// Translate one `MobEffectInstance`. Always consumes the full source wire entry;
+/// returns `Ok(true)` if the `MobEffect` exists in `dst` and was written to `w`,
+/// or `Ok(false)` if unmapped (so callers omit it instead of injecting `minecraft:speed` = ID 0).
 fn translate_potion_effect(
     r: &mut &[u8],
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
     depth: usize,
-) -> WireResult<()> {
+) -> WireResult<bool> {
     let next = check_depth(depth)?;
     let maps = ViaMappings::global();
     let eid = read_varint(r)?;
-    let mapped = maps.map_registry(RegistryKind::MobEffect, src, dst, eid).unwrap_or(0);
-    write_varint(w, mapped);
-    copy_potion_detail(r, w, next)
+    if let Some(mapped) = maps.map_registry(RegistryKind::MobEffect, src, dst, eid) {
+        write_varint(w, mapped);
+        copy_potion_detail(r, w, next)?;
+        Ok(true)
+    } else {
+        let mut sink = Vec::new();
+        copy_potion_detail(r, &mut sink, next)?;
+        Ok(false)
+    }
 }
 
 fn copy_potion_detail(r: &mut &[u8], w: &mut Vec<u8>, depth: usize) -> WireResult<()> {
@@ -2371,10 +2400,18 @@ fn translate_consume_effect(
     match ty {
         0 => {
             let n = read_count(r, 1024)?;
-            write_varint(w, n as i32);
+            let mut effs_buf = Vec::new();
+            let mut kept_n = 0i32;
+            let mut tmp = Vec::with_capacity(32);
             for _ in 0..n {
-                translate_potion_effect(r, w, src, dst, next)?;
+                tmp.clear();
+                if translate_potion_effect(r, &mut tmp, src, dst, next)? {
+                    effs_buf.extend_from_slice(&tmp);
+                    kept_n += 1;
+                }
             }
+            write_varint(w, kept_n);
+            w.extend_from_slice(&effs_buf);
             let prob = read_f32(r)?;
             if untrusted && !unit_f32(prob) {
                 return Err(DecodeError::Other(format!(
@@ -2985,17 +3022,19 @@ fn translate_slot_display_inner(
                                 items.push(m);
                             }
                         }
-                        let comp_ty = maps
-                            .registry_id_by_name(RegistryKind::SlotDisplay, dst, "minecraft:composite")
-                            .unwrap_or(0);
-                        let item_ty = maps
-                            .registry_id_by_name(RegistryKind::SlotDisplay, dst, "minecraft:item")
-                            .unwrap_or(2);
-                        write_varint(out, comp_ty);
-                        write_varint(out, items.len() as i32);
-                        for iid in items {
-                            write_varint(out, item_ty);
-                            write_varint(out, iid);
+                        if let (Some(comp_ty), Some(item_ty)) = (
+                            maps.registry_id_by_name(RegistryKind::SlotDisplay, dst, "minecraft:composite"),
+                            maps.registry_id_by_name(RegistryKind::SlotDisplay, dst, "minecraft:item"),
+                        ) {
+                            write_varint(out, comp_ty);
+                            write_varint(out, items.len() as i32);
+                            for iid in items {
+                                write_varint(out, item_ty);
+                                write_varint(out, iid);
+                            }
+                        } else {
+                            // `minecraft:empty` takes 0 bytes; never write child entries onto fallback ID 0!
+                            write_varint(out, 0);
                         }
                     }
                 }

@@ -513,6 +513,7 @@ BLOCK_FALLBACK_RULES: List[Tuple[str, str]] = [
     ("_shelf", "oak_planks"),
     ("sulfur_", "sandstone"),
     ("golden_dandelion", "dandelion"),
+    ("straw_bed", "yellow_bed"),
     ("test_block", "structure_block"),
     ("test_instance_block", "structure_block"),
     # 26.4 ice/calcite/snow/soulshale blocks (shape-preserving variants before full-cube fallbacks)
@@ -878,8 +879,98 @@ def resolve_registry_entry(
     if reg_name == "minecraft:potion":
         return dst_map.get("minecraft:water", 0)
 
-    # Sound fallbacks (closest prefix or drop)
+    # Sound fallbacks (semantic family mapping; return -1 if no clean equivalent so runtime drops cleanly)
     if reg_name == "minecraft:sound_event":
+        short = entry_name.removeprefix("minecraft:")
+        candidates: List[str] = []
+
+        # 1. Mob variant & baby mob sounds (26.1..=26.4 -> older)
+        if short.startswith("entity."):
+            parts = short.split(".", 2)
+            if len(parts) == 3:
+                _, mob, action = parts
+                mob_fallbacks = {
+                    "cow_moody": ("cow",),
+                    "pig_big": ("pig",),
+                    "pig_mini": ("pig",),
+                    "chicken_picky": ("chicken",),
+                    "cat_royal": ("cat",),
+                    "frostbite": ("stray", "skeleton"),
+                    "sulfur_cube": ("slime",),
+                    "parched": ("skeleton",),
+                    "camel_husk": ("camel",),
+                    "nautilus": ("squid", "glow_squid"),
+                    "zombie_nautilus": ("squid", "glow_squid"),
+                    "baby_nautilus": ("nautilus", "squid", "glow_squid"),
+                    "copper_golem": ("iron_golem",),
+                    "happy_ghast": ("ghast",),
+                    "ghastling": ("ghast",),
+                }
+                if mob in mob_fallbacks:
+                    for fb_mob in mob_fallbacks[mob]:
+                        candidates.append(f"minecraft:entity.{fb_mob}.{action}")
+                if mob.startswith("baby_"):
+                    base_mob = mob.removeprefix("baby_")
+                    candidates.append(f"minecraft:entity.{base_mob}.{action}")
+                    for fb_mob in mob_fallbacks.get(base_mob, ()):
+                        candidates.append(f"minecraft:entity.{fb_mob}.{action}")
+                if mob == "cushion":
+                    cushion_map = {
+                        "place": "minecraft:block.wool.place",
+                        "break": "minecraft:block.wool.break",
+                        "sit": "minecraft:block.wool.step",
+                        "get_up": "minecraft:block.wool.step",
+                    }
+                    if action in cushion_map:
+                        candidates.append(cushion_map[action])
+                if mob == "parrot" and action.startswith("imitate."):
+                    im_mob = action.removeprefix("imitate.")
+                    for fb_mob in mob_fallbacks.get(im_mob, ()):
+                        candidates.append(f"minecraft:entity.parrot.imitate.{fb_mob}")
+                if short == "entity.zombie.converted_to_frostbite":
+                    candidates.append("minecraft:entity.skeleton.converted_to_stray")
+
+        # 2. Block sounds (ice -> glass, poplar -> azalea/grass, sulfur/calcite -> stone)
+        elif short.startswith("block."):
+            parts = short.split(".", 2)
+            if len(parts) == 3:
+                _, blk, action = parts
+                if "ice" in blk:
+                    glass_act = "hit" if action == "crack" else action
+                    candidates.append(f"minecraft:block.glass.{glass_act}")
+                elif "poplar_leaves" in blk:
+                    candidates.append(f"minecraft:block.azalea_leaves.{action}")
+                    candidates.append(f"minecraft:block.grass.{action}")
+                elif "sulfur" in blk:
+                    if "geyser" in action or "eruption" in action or "noxious" in action:
+                        candidates.append("minecraft:block.lava.pop")
+                        candidates.append("minecraft:block.bubble_column.upwards_ambient")
+                    else:
+                        candidates.append(f"minecraft:block.stone.{action}")
+                elif "calcite" in blk:
+                    candidates.append(f"minecraft:block.calcite.{action}")
+                    candidates.append(f"minecraft:block.stone.{action}")
+                elif "snow_brick" in blk:
+                    candidates.append(f"minecraft:block.snow.{action}")
+                    candidates.append(f"minecraft:block.stone.{action}")
+
+        # 3. Item sounds (spear -> trident, newer armor equip -> iron/generic)
+        elif short.startswith("item."):
+            if short.startswith("item.spear"):
+                if short.endswith(".hit"):
+                    candidates.append("minecraft:item.trident.hit")
+                elif ".lunge" in short:
+                    candidates.append("minecraft:entity.player.attack.sweep")
+                else:
+                    candidates.append("minecraft:item.trident.throw")
+            elif short in ("item.armor.equip_nautilus", "item.armor.equip_copper"):
+                candidates.append("minecraft:item.armor.equip_iron")
+            elif short.endswith(".unequip"):
+                candidates.append("minecraft:item.armor.equip_generic")
+
+        for cand in candidates:
+            if cand in dst_map:
+                return dst_map[cand]
         return -1
 
     # Data components, mob effects, block entities, command args, enchantments, map decorations, etc.:

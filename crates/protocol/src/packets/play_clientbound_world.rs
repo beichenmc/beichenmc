@@ -913,7 +913,8 @@ impl PlayerInfoEntry {
         for a in actions {
             match a {
                 PlayerInfoAction::AddPlayer => {
-                    // Vanilla requires the profile when ADD_PLAYER is set.
+                    // Vanilla requires the profile when ADD_PLAYER is set; always write name +
+                    // properties so the wire layout stays aligned with decoders even if omitted.
                     if let Some(profile) = &self.profile {
                         let _ = write_utf8(out, &profile.name, 16);
                         let count = profile.properties.len().min(MAX_PROFILE_PROPERTIES);
@@ -921,6 +922,9 @@ impl PlayerInfoEntry {
                         for p in profile.properties.iter().take(count) {
                             encode_profile_property(out, p);
                         }
+                    } else {
+                        let _ = write_utf8(out, "", 16);
+                        VarInt(0).encode(out);
                     }
                 }
                 PlayerInfoAction::InitializeChat => match &self.chat_session {

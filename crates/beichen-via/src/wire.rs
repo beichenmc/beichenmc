@@ -404,12 +404,16 @@ pub fn write_vec3i16_velocity(out: &mut Vec<u8>, v: Vec3d) {
 
 /// Copy a `SoundEvent` holder (`VarInt id_plus_1`; if `0`, inline `Identifier + Option<f32>`),
 /// remapping the registry ID when `id_plus_1 > 0`.
-pub fn translate_sound_holder(
+///
+/// Returns `Ok(true)` if a sound was written to `out`, or `Ok(false)` if the source sound ID
+/// has no mapping in `dst` (callers for standalone sound packets should drop the packet instead
+/// of emitting ID `0` = `minecraft:entity.allay.ambient_with_item`).
+pub fn try_translate_sound_holder(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     src: crate::ProtocolVersion,
     dst: crate::ProtocolVersion,
-) -> WireResult<()> {
+) -> WireResult<bool> {
     let raw = read_varint(r)?;
     if raw == 0 {
         write_varint(out, 0);
@@ -419,22 +423,37 @@ pub fn translate_sound_holder(
         if has_range {
             copy_bytes(r, out, 4)?;
         }
+        return Ok(true);
+    }
+    let id = raw
+        .checked_sub(1)
+        .filter(|&v| v >= 0)
+        .ok_or(DecodeError::InvalidLength { len: raw, max: i32::MAX })?;
+    let maps = crate::ViaMappings::global();
+    if let Some(mapped) = maps.map_registry(crate::RegistryKind::SoundEvent, src, dst, id) {
+        let wire = mapped
+            .checked_add(1)
+            .filter(|&v| v > 0)
+            .ok_or(DecodeError::InvalidLength { len: mapped, max: i32::MAX - 1 })?;
+        write_varint(out, wire);
+        Ok(true)
     } else {
-        let id = raw
-            .checked_sub(1)
-            .filter(|&v| v >= 0)
-            .ok_or(DecodeError::InvalidLength { len: raw, max: i32::MAX })?;
-        let maps = crate::ViaMappings::global();
-        if let Some(mapped) = maps.map_registry(crate::RegistryKind::SoundEvent, src, dst, id) {
-            let wire = mapped
-                .checked_add(1)
-                .filter(|&v| v > 0)
-                .ok_or(DecodeError::InvalidLength { len: mapped, max: i32::MAX - 1 })?;
-            write_varint(out, wire);
-        } else {
-            // Fallback to inline empty/placeholder or id 0 so wire stays valid
-            write_varint(out, 1);
-        }
+        Ok(false)
+    }
+}
+
+/// Copy a `SoundEvent` holder inside an embedded struct where a valid wire value must be written.
+/// Unmapped sounds fall back to a silent inline `minecraft:intentionally_empty` sound (NEVER ID `0`).
+pub fn translate_sound_holder(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: crate::ProtocolVersion,
+    dst: crate::ProtocolVersion,
+) -> WireResult<()> {
+    if !try_translate_sound_holder(r, out, src, dst)? {
+        write_varint(out, 0);
+        write_str(out, "minecraft:intentionally_empty");
+        write_bool(out, false);
     }
     Ok(())
 }

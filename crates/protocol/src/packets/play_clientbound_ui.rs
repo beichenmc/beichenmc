@@ -1597,6 +1597,10 @@ impl CommandNode {
                     )
                     .unwrap_or(0);
                     VarInt(sid).encode(out);
+                    // `minecraft:literal` (id 4) carries a VarInt-counted list of strings.
+                    if sid == 4 {
+                        VarInt(0).encode(out);
+                    }
                 }
             }
         }
@@ -1899,7 +1903,9 @@ impl Encode for CustomPayload {
 impl<'a> Decode<'a> for CustomPayload {
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
         let channel = Identifier::decode(r)?;
-        Ok(Self { channel, payload: Bytes::copy_from_slice(r) })
+        let payload = Bytes::copy_from_slice(r);
+        *r = &[];
+        Ok(Self { channel, payload })
     }
 }
 

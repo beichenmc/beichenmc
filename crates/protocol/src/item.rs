@@ -3733,8 +3733,9 @@ impl Decode<'_> for ItemCost {
 
 fn encode_optional_cost(out: &mut Vec<u8>, cost: &Option<ItemCost>) {
     match cost {
-        None => VarInt(0).encode(out),
+        None => false.encode(out),
         Some(c) => {
+            true.encode(out);
             c.encode(out);
         }
     }
@@ -5439,5 +5440,127 @@ mod component_const_tests {
             HolderSet::decode(&mut direct.as_slice()).unwrap(),
             HolderSet::Direct(vec![1, 2])
         );
+    }
+
+    #[test]
+    fn merchant_offer_optional_cost_b_and_class_b_codec_symmetries() {
+        // #3: MerchantOffer with cost_b = Some(item_id > 127, e.g. minecraft:book) must encode
+        // the leading `1u8` presence boolean so cost_b never corrupts into Deepslate (ID 8).
+        let offer_with_b = MerchantOffer::new(
+            ItemCost::new(Item(750), 12),
+            Some(ItemCost::new(Item(900), 1)),
+            ItemStack { item: Item(1100), count: 1, patch: DataComponentPatch::default() },
+            12,
+            5,
+            0.05,
+        );
+        let mut buf = Vec::new();
+        offer_with_b.encode(&mut buf);
+        let mut r = buf.as_slice();
+        let decoded = MerchantOffer::decode(&mut r).expect("MerchantOffer with cost_b=Some must decode");
+        assert!(r.is_empty(), "zero trailing bytes after MerchantOffer decode");
+        assert_eq!(decoded, offer_with_b);
+
+        let offer_none_b = MerchantOffer::new(
+            ItemCost::new(Item(750), 1),
+            None,
+            ItemStack { item: Item(800), count: 4, patch: DataComponentPatch::default() },
+            16,
+            1,
+            0.05,
+        );
+        buf.clear();
+        offer_none_b.encode(&mut buf);
+        let mut r = buf.as_slice();
+        let decoded_none = MerchantOffer::decode(&mut r).expect("MerchantOffer with cost_b=None must decode");
+        assert!(r.is_empty());
+        assert_eq!(decoded_none, offer_none_b);
+
+        // Class B.1: CommandNode with `minecraft:literal` suggestion (`sid == 4`) encodes its empty list
+        // symmetrically with `decode`.
+        use crate::packets::play_clientbound_ui::{
+            CommandArgument, CommandNode, CommandNodeStub, Commands, CustomPayload,
+        };
+        let cmds = Commands {
+            entries: vec![
+                CommandNode {
+                    children: vec![1],
+                    redirect: None,
+                    executable: false,
+                    restricted: false,
+                    stub: CommandNodeStub::Root,
+                },
+                CommandNode {
+                    children: vec![],
+                    redirect: None,
+                    executable: true,
+                    restricted: false,
+                    stub: CommandNodeStub::Argument {
+                        name: "arg".to_owned(),
+                        properties: CommandArgument::Bool,
+                        suggestion: Some(Identifier::vanilla("literal")),
+                    },
+                },
+            ],
+            root_index: 0,
+        };
+        buf.clear();
+        cmds.encode(&mut buf);
+        let mut r = buf.as_slice();
+        let dec_cmds = Commands::decode(&mut r).expect("Commands with minecraft:literal suggestion must decode");
+        assert!(r.is_empty(), "Commands decode left {} trailing bytes", r.len());
+        assert_eq!(dec_cmds, cmds);
+
+        // Class B.2: PlayerInfoUpdate with AddPlayer and profile: None still writes valid empty name+props.
+        use crate::packets::play_clientbound_world::{PlayerInfoAction, PlayerInfoEntry, PlayerInfoUpdate};
+        let piu = PlayerInfoUpdate {
+            actions: vec![PlayerInfoAction::AddPlayer, PlayerInfoAction::UpdateListed],
+            entries: vec![PlayerInfoEntry {
+                profile_id: uuid::Uuid::nil(),
+                profile: None,
+                chat_session: None,
+                game_mode: None,
+                listed: Some(true),
+                latency: None,
+                display_name: None,
+                list_order: None,
+                show_hat: None,
+            }],
+        };
+        buf.clear();
+        piu.encode(&mut buf);
+        // Expected: 1B bitset + 1B count(1) + 16B uuid + 1B empty str len(0) + 1B props(0) + 1B listed(1) = 21 bytes
+        assert_eq!(buf.len(), 21);
+
+        // Class B.3: CustomPayload::decode and CustomQueryAnswer::decode advance `*r` to empty.
+        let cp = CustomPayload::brand("beichenmc");
+        buf.clear();
+        cp.encode(&mut buf);
+        let mut r = buf.as_slice();
+        let dec_cp = CustomPayload::decode(&mut r).unwrap();
+        assert!(r.is_empty(), "CustomPayload::decode must advance slice");
+        assert_eq!(dec_cp, cp);
+
+        let mut cqa_raw = Vec::new();
+        VarInt(7).encode(&mut cqa_raw);
+        true.encode(&mut cqa_raw);
+        cqa_raw.extend_from_slice(&[1, 2, 3, 4]);
+        let mut r = cqa_raw.as_slice();
+        let dec_cqa = crate::packets::login::CustomQueryAnswer::decode(&mut r).unwrap();
+        assert!(r.is_empty(), "CustomQueryAnswer::decode must advance slice");
+        assert_eq!(dec_cqa.transaction_id, 7);
+        assert_eq!(dec_cqa.payload.as_deref(), Some(&[1, 2, 3, 4][..]));
+
+        // Latency patch codec: zlib_compress_level + FrameDecoder fast inflate (<=64KiB and >64KiB).
+        let mut dec = crate::codec::FrameDecoder::new();
+        dec.set_threshold(64);
+        for sz in [128usize, 8192, 90_000] {
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 17) & 0xFF) as u8).collect();
+            let mut framed = Vec::new();
+            dec.encode(&payload, &mut framed).unwrap();
+            let mut bm = bytes::BytesMut::from(framed.as_slice());
+            let out = dec.decode_one(&mut bm).unwrap().unwrap();
+            assert_eq!(out.as_ref(), payload.as_slice());
+        }
     }
 }

@@ -31,6 +31,8 @@ pub struct ConfigState {
     pub tag_dynamic_maps: FxHashMap<String, Vec<i32>>,
     /// Backend `dimension_type` registry ID -> block height (e.g. 384 for overworld, 256 for nether/end).
     pub dimension_heights: FxHashMap<i32, usize>,
+    /// Backend `dimension_type` registry ID -> minimum Y coordinate (e.g. -64 for overworld, 0 for nether/end).
+    pub dimension_min_ys: FxHashMap<i32, i32>,
     /// Backend `dimension_type` registry ID -> canonical key (e.g. `"minecraft:overworld"`), used when
     /// translating `766+` numeric `dimension_type` <-> `763..=765` string `dimension_type`.
     pub dimension_id_to_name: FxHashMap<i32, String>,
@@ -53,6 +55,7 @@ impl ConfigState {
         self.dynamic_maps.clear();
         self.tag_dynamic_maps.clear();
         self.dimension_heights.clear();
+        self.dimension_min_ys.clear();
         self.dimension_id_to_name.clear();
         self.dimension_name_to_id.clear();
         self.registries_sent.clear();
@@ -92,6 +95,18 @@ impl ConfigState {
             .unwrap_or(24)
     }
 
+    pub fn min_y_for_dim_name(&self, ver: ProtocolVersion, dim_key: &str) -> i32 {
+        ViaMappings::global()
+            .dimension_min_y(ver, dim_key)
+            .unwrap_or_else(|| {
+                if self.section_count_for_dim_name(ver, dim_key) >= 24 {
+                    -64
+                } else {
+                    0
+                }
+            })
+    }
+
     pub fn biome_map(&self) -> &[i32] {
         self.dynamic_maps
             .get("minecraft:worldgen/biome")
@@ -127,6 +142,19 @@ impl ConfigState {
             .get(&backend_dim_type_id)
             .map(|h| (*h / 16).max(1))
             .unwrap_or(24)
+    }
+
+    pub fn min_y_for_dim(&self, backend_dim_type_id: i32) -> i32 {
+        self.dimension_min_ys
+            .get(&backend_dim_type_id)
+            .copied()
+            .unwrap_or_else(|| {
+                if self.section_count_for_dim(backend_dim_type_id) >= 24 {
+                    -64
+                } else {
+                    0
+                }
+            })
     }
 }
 
@@ -232,7 +260,14 @@ pub fn ingest_legacy_registry_codec(
                         .map(|h| h as usize)
                         .or_else(|| maps.dimension_height(backend_ver, &key))
                         .unwrap_or(384);
+                    let min_y = elem
+                        .as_ref()
+                        .and_then(|t| t.as_compound())
+                        .and_then(|c| c.get_int("min_y"))
+                        .or_else(|| maps.dimension_min_y(backend_ver, &key))
+                        .unwrap_or(if h >= 384 { -64 } else { 0 });
                     state.dimension_heights.insert(id, h);
+                    state.dimension_min_ys.insert(id, min_y);
                     state.dimension_id_to_name.insert(id, key.clone());
                 }
                 parsed.push((id, key, elem));
@@ -507,7 +542,21 @@ pub fn translate_s2c_registry_data(
                 })
                 .or_else(|| maps.dimension_height(backend_ver, &key))
                 .unwrap_or(384);
+            let min_y = nbt
+                .as_ref()
+                .and_then(|t| match t {
+                    Tag::Compound(c) => match c.get("min_y") {
+                        Some(Tag::Int(y)) => Some(*y),
+                        Some(Tag::Short(y)) => Some(i32::from(*y)),
+                        Some(Tag::Byte(y)) => Some(i32::from(*y)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .or_else(|| maps.dimension_min_y(backend_ver, &key))
+                .unwrap_or(if height >= 384 { -64 } else { 0 });
             state.dimension_heights.insert(idx as i32, height);
+            state.dimension_min_ys.insert(idx as i32, min_y);
             state.dimension_id_to_name.insert(idx as i32, key.clone());
         }
         backend_entries.push((key, nbt));
@@ -788,6 +837,9 @@ pub fn build_config_state_between(
                 if let Some(h) = maps.dimension_height(src_ver, key) {
                     state.dimension_heights.insert(idx as i32, h);
                 }
+                if let Some(y) = maps.dimension_min_y(src_ver, key) {
+                    state.dimension_min_ys.insert(idx as i32, y);
+                }
                 state.dimension_id_to_name.insert(idx as i32, key.clone());
             }
         }
@@ -993,6 +1045,13 @@ pub fn translate_update_tags(
         }
     }
 
+    // Synthesize legacy tags removed in newer protocols so older clients (`1.21.4..=1.21.10`, etc.)
+    // do not fail `handleConfigurationFinished()` when their local `minecraft:core` pack references
+    // tags dropped or renamed by a newer backend (`1.21.11+` / `26.x`).
+    if backend_ver > client_ver {
+        synthesize_legacy_tags(maps, client_ver, &mut kept_regs);
+    }
+
     write_varint(out, kept_regs.len() as i32);
     for (reg_name, tags) in kept_regs {
         write_str(out, &reg_name);
@@ -1006,6 +1065,234 @@ pub fn translate_update_tags(
         }
     }
     Ok(())
+}
+
+fn ensure_legacy_tag(tags: &mut Vec<(String, Vec<i32>)>, canonical_tag: &str, ids: Vec<i32>) {
+    if !tags.iter().any(|(name, _)| canonical_reg_name(name) == canonical_tag) {
+        tags.push((canonical_tag.to_owned(), ids));
+    }
+}
+
+fn resolve_static_tag_ids(
+    maps: &ViaMappings,
+    kind: RegistryKind,
+    ver: ProtocolVersion,
+    names: &[&str],
+) -> Vec<i32> {
+    names
+        .iter()
+        .filter_map(|name| maps.registry_id_by_name(kind, ver, name))
+        .collect()
+}
+
+fn resolve_biome_tag_ids(maps: &ViaMappings, ver: ProtocolVersion, names: &[&str]) -> Vec<i32> {
+    let Some(spec) = maps.synced_registry(ver, "minecraft:worldgen/biome") else {
+        return Vec::new();
+    };
+    names
+        .iter()
+        .filter_map(|name| {
+            let full = canonical_reg_name(name);
+            spec.entries
+                .iter()
+                .position(|(k, _)| k == &full)
+                .map(|idx| idx as i32)
+        })
+        .collect()
+}
+
+fn synthesize_legacy_tags(
+    maps: &ViaMappings,
+    client_ver: ProtocolVersion,
+    kept_regs: &mut [(String, Vec<(String, Vec<i32>)>)],
+) {
+    for (reg_name, tags) in kept_regs.iter_mut() {
+        match reg_name.as_str() {
+            "minecraft:item" => {
+                // `1.21.11` split `#minecraft:enchantable/sword` into `enchantable/melee_weapon` +
+                // `enchantable/sweeping`. Vanilla `1.21..=1.21.10` enchantments strictly require it.
+                if client_ver < ProtocolVersion::V1_21_11 {
+                    let sword_ids = tags
+                        .iter()
+                        .find(|(n, _)| {
+                            matches!(
+                                canonical_reg_name(n).as_str(),
+                                "minecraft:enchantable/melee_weapon"
+                                    | "minecraft:enchantable/sweeping"
+                                    | "minecraft:swords"
+                            )
+                        })
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_else(|| {
+                            resolve_static_tag_ids(
+                                maps,
+                                RegistryKind::Item,
+                                client_ver,
+                                &[
+                                    "minecraft:wooden_sword",
+                                    "minecraft:stone_sword",
+                                    "minecraft:copper_sword",
+                                    "minecraft:iron_sword",
+                                    "minecraft:golden_sword",
+                                    "minecraft:diamond_sword",
+                                    "minecraft:netherite_sword",
+                                ],
+                            )
+                        });
+                    ensure_legacy_tag(tags, "minecraft:enchantable/sword", sword_ids);
+                }
+
+                // `#minecraft:dyeable` & `#minecraft:brewing_fuel` migrated to data components in newer releases.
+                let dyeable_ids = resolve_static_tag_ids(
+                    maps,
+                    RegistryKind::Item,
+                    client_ver,
+                    &[
+                        "minecraft:leather_helmet",
+                        "minecraft:leather_chestplate",
+                        "minecraft:leather_leggings",
+                        "minecraft:leather_boots",
+                        "minecraft:leather_horse_armor",
+                        "minecraft:wolf_armor",
+                    ],
+                );
+                ensure_legacy_tag(tags, "minecraft:dyeable", dyeable_ids);
+
+                let fuel_ids = resolve_static_tag_ids(
+                    maps,
+                    RegistryKind::Item,
+                    client_ver,
+                    &["minecraft:blaze_powder"],
+                );
+                ensure_legacy_tag(tags, "minecraft:brewing_fuel", fuel_ids);
+            }
+            "minecraft:block" => {
+                // `1.21.5` renamed `#minecraft:dead_bush_may_place_on` -> `#minecraft:dry_vegetation_may_place_on`.
+                if client_ver <= ProtocolVersion::V1_21_4 {
+                    let dead_bush_ids = tags
+                        .iter()
+                        .find(|(n, _)| {
+                            canonical_reg_name(n) == "minecraft:dry_vegetation_may_place_on"
+                        })
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_else(|| {
+                            resolve_static_tag_ids(
+                                maps,
+                                RegistryKind::Block,
+                                client_ver,
+                                &[
+                                    "minecraft:sand",
+                                    "minecraft:red_sand",
+                                    "minecraft:suspicious_sand",
+                                    "minecraft:dirt",
+                                    "minecraft:coarse_dirt",
+                                    "minecraft:podzol",
+                                    "minecraft:rooted_dirt",
+                                    "minecraft:mud",
+                                    "minecraft:terracotta",
+                                    "minecraft:white_terracotta",
+                                    "minecraft:orange_terracotta",
+                                    "minecraft:magenta_terracotta",
+                                    "minecraft:light_blue_terracotta",
+                                    "minecraft:yellow_terracotta",
+                                    "minecraft:lime_terracotta",
+                                    "minecraft:pink_terracotta",
+                                    "minecraft:gray_terracotta",
+                                    "minecraft:light_gray_terracotta",
+                                    "minecraft:cyan_terracotta",
+                                    "minecraft:purple_terracotta",
+                                    "minecraft:blue_terracotta",
+                                    "minecraft:brown_terracotta",
+                                    "minecraft:green_terracotta",
+                                    "minecraft:red_terracotta",
+                                    "minecraft:black_terracotta",
+                                ],
+                            )
+                        });
+                    ensure_legacy_tag(tags, "minecraft:dead_bush_may_place_on", dead_bush_ids);
+                }
+            }
+            "minecraft:worldgen/biome" => {
+                // `1.21.11` migrated 5 biome tags into Environment Attributes.
+                if client_ver < ProtocolVersion::V1_21_11 {
+                    ensure_legacy_tag(
+                        tags,
+                        "minecraft:has_closer_water_fog",
+                        resolve_biome_tag_ids(
+                            maps,
+                            client_ver,
+                            &["minecraft:swamp", "minecraft:mangrove_swamp"],
+                        ),
+                    );
+                    ensure_legacy_tag(
+                        tags,
+                        "minecraft:increased_fire_burnout",
+                        resolve_biome_tag_ids(
+                            maps,
+                            client_ver,
+                            &[
+                                "minecraft:jungle",
+                                "minecraft:sparse_jungle",
+                                "minecraft:bamboo_jungle",
+                                "minecraft:swamp",
+                                "minecraft:mangrove_swamp",
+                                "minecraft:mushroom_fields",
+                            ],
+                        ),
+                    );
+                    ensure_legacy_tag(
+                        tags,
+                        "minecraft:plays_underwater_music",
+                        resolve_biome_tag_ids(
+                            maps,
+                            client_ver,
+                            &[
+                                "minecraft:ocean",
+                                "minecraft:deep_ocean",
+                                "minecraft:cold_ocean",
+                                "minecraft:deep_cold_ocean",
+                                "minecraft:frozen_ocean",
+                                "minecraft:deep_frozen_ocean",
+                                "minecraft:lukewarm_ocean",
+                                "minecraft:deep_lukewarm_ocean",
+                                "minecraft:warm_ocean",
+                                "minecraft:river",
+                                "minecraft:frozen_river",
+                            ],
+                        ),
+                    );
+                    ensure_legacy_tag(
+                        tags,
+                        "minecraft:snow_golem_melts",
+                        resolve_biome_tag_ids(
+                            maps,
+                            client_ver,
+                            &[
+                                "minecraft:badlands",
+                                "minecraft:eroded_badlands",
+                                "minecraft:wooded_badlands",
+                                "minecraft:desert",
+                                "minecraft:savanna",
+                                "minecraft:savanna_plateau",
+                                "minecraft:windswept_savanna",
+                                "minecraft:nether_wastes",
+                                "minecraft:soul_sand_valley",
+                                "minecraft:crimson_forest",
+                                "minecraft:warped_forest",
+                                "minecraft:basalt_deltas",
+                            ],
+                        ),
+                    );
+                    ensure_legacy_tag(
+                        tags,
+                        "minecraft:without_patrol_spawns",
+                        resolve_biome_tag_ids(maps, client_ver, &["minecraft:mushroom_fields"]),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Translate one Configuration-phase clientbound packet (`backend -> client`).

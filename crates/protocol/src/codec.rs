@@ -176,6 +176,40 @@ thread_local! {
         std::cell::RefCell::new(WireCompress::new());
     static FRAME_INFLATER: std::cell::RefCell<Decompress> =
         std::cell::RefCell::new(Decompress::new(true));
+    #[cfg(not(target_arch = "wasm32"))]
+    static FRAME_DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+        std::cell::RefCell::new(libdeflater::Decompressor::new());
+}
+
+/// Upper bound on `declared` uncompressed length for the single-shot
+/// `libdeflater::Decompressor` fast path. Above this threshold we fall back to
+/// incremental `flate2::Decompress` so untrusted peers claiming up to 8 MiB
+/// cannot force a large upfront allocation before output is observed.
+pub const FAST_INFLATE_MAX_DECLARED: usize = 64 * 1024;
+
+/// Compress `raw` as RFC 1950 zlib at `level` (`0..=9`) using the thread-local
+/// `libdeflater` compressor, appending the compressed bytes to `out`.
+pub fn zlib_compress_level(raw: &[u8], level: u32, out: &mut Vec<u8>) {
+    FRAME_COMPRESSOR.with(|cell| {
+        let mut comp = cell.borrow_mut();
+        let inner = comp.prepared_at(level);
+        let bound = inner.zlib_compress_bound(raw.len());
+        let start = out.len();
+        out.resize(start + bound, 0);
+        let written = inner
+            .zlib_compress(raw, &mut out[start..])
+            .expect("zlib_compress within compress_bound");
+        out.truncate(start + written);
+    });
+}
+
+/// Fast single-shot RFC 1950 zlib decompression into an exact-size buffer using
+/// `libdeflater` (1.5-2.5x faster than streaming zlib-rs). Returns `Ok(actual)`
+/// on success or `Err(libdeflater::DecompressionError)` on bad data / overflow.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn zlib_decompress_fast(compressed: &[u8], dst: &mut [u8]) -> Result<usize, libdeflater::DecompressionError> {
+    FRAME_DECOMPRESSOR.with(|cell| cell.borrow_mut().zlib_decompress(compressed, dst))
 }
 /// Incremental decoder for the `VarInt length | body` framing used by both
 /// directions after the handshake. When `threshold` is `Some`, each frame body
@@ -286,6 +320,28 @@ impl FrameDecoder {
     }
 
     fn inflate(&mut self, raw: &[u8], declared: usize) -> Result<BytesMut, DecodeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if declared > 0 && declared <= FAST_INFLATE_MAX_DECLARED {
+            let mut out = BytesMut::zeroed(declared);
+            match zlib_decompress_fast(raw, &mut out) {
+                Ok(actual) if actual == declared => return Ok(out),
+                Ok(actual) => {
+                    core::hint::cold_path();
+                    return Err(DecodeError::InflatedSizeMismatch { declared, actual });
+                }
+                Err(libdeflater::DecompressionError::InsufficientSpace) => {
+                    core::hint::cold_path();
+                    return Err(DecodeError::InflatedSizeMismatch {
+                        declared,
+                        actual: declared + 1,
+                    });
+                }
+                Err(e) => {
+                    core::hint::cold_path();
+                    return Err(DecodeError::Zlib(format!("{e:?}")));
+                }
+            }
+        }
         FRAME_INFLATER.with(|cell| {
             let mut inflater = cell.borrow_mut();
             inflater.reset(true);

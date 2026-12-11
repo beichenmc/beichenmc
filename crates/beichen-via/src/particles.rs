@@ -65,6 +65,11 @@ pub fn translate_particle_split(
         None
     };
 
+    let fallback_particle_id = || -> i32 {
+        maps.registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:cloud")
+            .or_else(|| maps.registry_id_by_name(RegistryKind::ParticleType, dst, "minecraft:poof"))
+            .unwrap_or(0)
+    };
     let dst_id = if poplar_downgrade_color.is_some() {
         let fallback_name = if dst >= ProtocolVersion::V1_21_5 {
             "minecraft:tinted_leaves"
@@ -73,10 +78,10 @@ pub fn translate_particle_split(
         };
         maps.registry_id_by_name(RegistryKind::ParticleType, dst, fallback_name)
             .or_else(|| maps.map_registry(RegistryKind::ParticleType, src, dst, src_id))
-            .unwrap_or(0)
+            .unwrap_or_else(fallback_particle_id)
     } else {
         maps.map_registry(RegistryKind::ParticleType, src, dst, src_id)
-            .unwrap_or(0)
+            .unwrap_or_else(fallback_particle_id)
     };
     let dst_name = maps
         .registry_name(RegistryKind::ParticleType, dst, dst_id)
@@ -225,13 +230,8 @@ pub fn translate_particle_split(
             };
             Extra::Trail { target, color, duration }
         }
-        "geyser" if src >= ProtocolVersion::V26_2 => {
+        "geyser" | "geyser_plume" if src >= ProtocolVersion::V26_2 => {
             Extra::Geyser { water_blocks: read_i32(r)?, burst_impulse: 0.0 }
-        }
-        "geyser_plume" if src >= ProtocolVersion::V26_2 => {
-            let wb = read_i32(r)?;
-            let bi = if src >= ProtocolVersion::V26_3 { read_f32(r)? } else { 0.0 };
-            Extra::Geyser { water_blocks: wb, burst_impulse: bi }
         }
         "geyser_base" | "geyser_poof" if src >= ProtocolVersion::V26_2 => {
             let wb = read_i32(r)?;
@@ -395,22 +395,12 @@ pub fn translate_particle_split(
                 }
             }
         }
-        "geyser" if dst >= ProtocolVersion::V26_2 => {
+        "geyser" | "geyser_plume" if dst >= ProtocolVersion::V26_2 => {
             let wb = match extra {
                 Extra::Geyser { water_blocks, .. } => water_blocks,
                 _ => 1,
             };
             wb.encode(&mut out);
-        }
-        "geyser_plume" if dst >= ProtocolVersion::V26_2 => {
-            let (wb, bi) = match extra {
-                Extra::Geyser { water_blocks, burst_impulse } => (water_blocks, burst_impulse),
-                _ => (1, 0.0),
-            };
-            wb.encode(&mut out);
-            if dst >= ProtocolVersion::V26_3 {
-                bi.encode(&mut out);
-            }
         }
         "geyser_base" | "geyser_poof" if dst >= ProtocolVersion::V26_2 => {
             let (wb, bi) = match extra {
