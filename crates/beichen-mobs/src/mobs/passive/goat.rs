@@ -401,6 +401,10 @@ fn ram_targetable(mob_griefing: bool, type_name: &str) -> bool {
 
 /// The nearest ram target: players of the goat's level first (live reads), then
 /// the level's store mobs, filtered to `RAM_MAX_DISTANCE + 1`.
+/// `EntityType.GOAT` adult eye height (`1.3 * 0.85`), the fallback when the
+/// goat's own record is missing.
+const GOAT_EYE_HEIGHT: f64 = 1.105;
+
 fn nearest_ram_target(server: &beichen_state::ServerState, eid: i32, feet: Vec3) -> Option<i32> {
     let level = server.entity_level(eid);
     let mob_griefing = beichen_world::gamerules::get_bool(
@@ -411,10 +415,16 @@ fn nearest_ram_target(server: &beichen_state::ServerState, eid: i32, feet: Vec3)
     // `RAM_TARGET_CONDITIONS = TargetingConditions.forCombat()`
     // (`GoatAi`) checks the line of sight
     // (`TargetingConditions`, `LivingEntity.hasLineOfSight`).
-    // `LivingEntity.getEyeY` is `y + eyeHeight`; the target's own eye height is
-    // its `bb_height` (the port's `Vec3` carries no height, so the caller
-    // passes the resolved eye point).
-    let eye = Vec3::new(feet.x, feet.y + 1.62, feet.z);
+    // `LivingEntity.getEyeY` is `y + eyeHeight`: the goat's own eye height
+    // (age-scaled), and each target's pose/type eye height below.
+    let own_eye = server
+        .entity_of(eid)
+        .and_then(|e| match &e.data {
+            EntData::Mob(m) => Some(f64::from(m.eye_height())),
+            _ => None,
+        })
+        .unwrap_or(GOAT_EYE_HEIGHT);
+    let eye = Vec3::new(feet.x, feet.y + own_eye, feet.z);
     let game_time = server.level(level).world_ticks.game_time();
     let view = BlockView {
         world: &server.level(level).world,
@@ -439,7 +449,10 @@ fn nearest_ram_target(server: &beichen_state::ServerState, eid: i32, feet: Vec3)
         let pos = Vec3::new(p.pos.x, p.pos.y, p.pos.z);
         let d = dist_sqr(feet, pos);
         // `LivingEntity.hasLineOfSight(target)` clips to the target's eye.
-        if d <= max && best.map(|(bd, _)| d < bd).unwrap_or(true) && visible(Vec3::new(p.pos.x, p.pos.y + 1.62, p.pos.z)) {
+        if d <= max
+            && best.map(|(bd, _)| d < bd).unwrap_or(true)
+            && visible(Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z))
+        {
             best = Some((d, p.eid));
         }
     }
@@ -452,7 +465,7 @@ fn nearest_ram_target(server: &beichen_state::ServerState, eid: i32, feet: Vec3)
             continue;
         }
         let d = dist_sqr(feet, e.feet_pos());
-        let eyes = e.feet_pos().y + m.dims().1 as f64 * 0.85;
+        let eyes = e.feet_pos().y + f64::from(m.eye_height());
         if d <= max
             && best.map(|(bd, _)| d < bd).unwrap_or(true)
             && visible(Vec3::new(e.feet_pos().x, eyes, e.feet_pos().z))

@@ -140,15 +140,13 @@ fn team_of(server: &beichen_state::ServerState, eid: i32) -> Option<String> {
     }
 }
 
-/// `Player` standing eye height (`Entity.getEyeHeight` for `Pose.STANDING`).
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
-
 /// `Entity.getEyePosition()` (`Entity.getEyeY` is `position().y + getEyeHeight()`): the feet
 /// position raised by the entity's eye height. A mob uses its own eye height, everything
 /// else `height * 0.85` (`EntityDimensions.defaultEyeHeight`).
 fn eye_pos(server: &beichen_state::ServerState, eid: i32) -> Option<Vec3> {
     if let Some(p) = server.players().players.get(&eid) {
-        return Some(Vec3::new(p.pos.x, p.pos.y + PLAYER_EYE_HEIGHT, p.pos.z));
+        // `Entity.getEyeHeight()` follows the current pose (sneak 1.27, swim 0.4, sleep 0.2).
+        return Some(Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z));
     }
     let e = server.entity_of(eid)?;
     let feet = e.feet_pos();

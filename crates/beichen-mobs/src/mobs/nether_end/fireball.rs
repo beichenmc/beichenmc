@@ -339,19 +339,39 @@ fn small_fireball_hit_entity(server: &mut beichen_state::ServerState, eid: i32, 
         }
         Some(k) if k.is_mob() => crate::mobs::hurt_mob(server, victim, &source, 5.0, owner),
         Some(_) => false,
-        None => {
-            beichen_combat::health::hurt_player_with_attacker(server, victim, source, 5.0, None, owner);
-            true
-        }
+        // A shield block, invulnerability window or refused hit answers `false`, which
+        // restores the pre-ignite fire ticks below (`setRemainingFireTicks(i)`).
+        None => beichen_combat::health::hurt_player_with_attacker(server, victim, source, 5.0, None, owner),
     };
-    if !hurt {
-        if let Some(prev) = prev_fire {
-            if let Some(p) = server.players_mut().players.get_mut(&victim) {
-                p.fire_ticks = prev;
-            } else if let Some(e) = server.entity_of_mut(victim) {
-                e.remaining_fire_ticks = prev;
-            }
+    if let Some(prev) = prev_fire {
+        if let Some(p) = server.players_mut().players.get_mut(&victim) {
+            p.fire_ticks = fire_ticks_after_hit(hurt, prev, p.fire_ticks);
+        } else if let Some(e) = server.entity_of_mut(victim) {
+            e.remaining_fire_ticks = fire_ticks_after_hit(hurt, prev, e.remaining_fire_ticks);
         }
+    }
+}
+
+/// `SmallFireball.onHitEntity`'s fire bookkeeping: the 5 s ignition only sticks when
+/// `hurtServer` landed; a blocked (shield) or refused hit puts the previous
+/// `remainingFireTicks` back.
+fn fire_ticks_after_hit(hurt: bool, prev: i32, ignited: i32) -> i32 {
+    if hurt { ignited } else { prev }
+}
+
+#[cfg(test)]
+mod small_fireball_fire_tests {
+    use super::fire_ticks_after_hit;
+
+    #[test]
+    fn shield_blocked_hit_restores_previous_fire() {
+        assert_eq!(fire_ticks_after_hit(false, 0, 100), 0);
+        assert_eq!(fire_ticks_after_hit(false, 40, 100), 40);
+    }
+
+    #[test]
+    fn landed_hit_keeps_the_ignition() {
+        assert_eq!(fire_ticks_after_hit(true, 0, 100), 100);
     }
 }
 

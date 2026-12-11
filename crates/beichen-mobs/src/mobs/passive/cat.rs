@@ -163,8 +163,10 @@ impl Goal for CatRelaxOnOwnerGoal {
                 ctx.actions.push(AiAction::SetCatLying(true));
                 ctx.actions.push(AiAction::SetCatRelaxed(false));
             } else {
-                // `Cat.lookAt(ownerPlayer, 45.0F, 45.0F)`: toward the owner's eyes.
-                ctx.controls.look_control.set_look_at(owner.feet.x, owner.feet.y + 1.62, owner.feet.z, 45.0, 45.0);
+                // `Cat.lookAt(ownerPlayer, 45.0F, 45.0F)`: toward the owner's eyes, which sit at
+                // the sleeping pose height while the owner is in bed.
+                let eye_h = super::pets::owner_eye_height(&owner);
+                ctx.controls.look_control.set_look_at(owner.feet.x, owner.feet.y + eye_h, owner.feet.z, 45.0, 45.0);
                 ctx.actions.push(AiAction::SetCatRelaxed(true));
             }
         } else {

@@ -971,7 +971,7 @@ impl Goal for FollowOwnerGoal {
         if !far {
             ctx.controls.look_control.set_look_at(
                 owner.feet.x,
-                owner.feet.y + 1.62,
+                owner.feet.y + owner_eye_height(&owner),
                 owner.feet.z,
                 10.0,
                 ctx.mob.max_head_x_rot,
@@ -1485,6 +1485,42 @@ pub fn parrot_ai_step_preamble(server: &mut beichen_state::ServerState, eid: i32
     }
     if server.game_rng().next_int(400) == 0 {
         imitate_nearby_mobs(server, eid);
+    }
+}
+
+/// `owner.getEyeY() - owner.getY()` for an [`mc_ai::world::OwnerView`]: the view
+/// carries the sleeping flag, so a sleeping owner looks from the sleeping pose
+/// height (0.2) instead of the standing 1.62.
+pub(crate) fn owner_eye_height(owner: &mc_ai::world::OwnerView) -> f64 {
+    let pose = if owner.sleeping { beichen_player::pose::SLEEPING } else { beichen_player::pose::STANDING };
+    beichen_player::pose_eye_height(pose)
+}
+
+#[cfg(test)]
+mod owner_eye_tests {
+    use super::*;
+
+    fn owner(sleeping: bool) -> mc_ai::world::OwnerView {
+        mc_ai::world::OwnerView {
+            sleeping,
+            sleep_timer: 0,
+            block: BlockPos::new(0, 64, 0),
+            feet: Vec3::new(0.5, 64.0, 0.5),
+            spectator: false,
+            flying: false,
+            last_hurt_by_mob: None,
+            last_hurt_mob: None,
+            damage_retaliable: false,
+            in_water: false,
+            in_powder_snow: false,
+            bb: (0.6, 1.8),
+        }
+    }
+
+    #[test]
+    fn sleeping_owner_eye_is_at_bed_height() {
+        assert!((owner_eye_height(&owner(true)) - 0.2).abs() < 1e-9);
+        assert!((owner_eye_height(&owner(false)) - 1.62).abs() < 1e-9);
     }
 }
 

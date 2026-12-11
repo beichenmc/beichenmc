@@ -505,7 +505,7 @@ fn explode(server: &mut beichen_state::ServerState, eid: i32, power: f32, pos: V
 /// The live position of an entity id (player or store mob/entity).
 fn entity_pos(server: &beichen_state::ServerState, id: i32) -> Option<Vec3> {
     if let Some(p) = server.players().players.get(&id) {
-        return Some(Vec3::new(p.pos.x, p.pos.y + 1.62, p.pos.z));
+        return Some(Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z));
     }
     server.entity_of(id).map(|e| e.pos)
 }

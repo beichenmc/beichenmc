@@ -102,7 +102,7 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
             if p.dead || p.level != level {
                 continue;
             }
-            let eye = Vec3::new(p.pos.x, p.pos.y + 1.62, p.pos.z);
+            let eye = Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z);
             let dx = pos.x - eye.x;
             let dy = pos.y + 1.3 - eye.y;
             let dz = pos.z - eye.z;

@@ -296,8 +296,6 @@ const THROWN_SPAWN_EYE_OFFSET: f64 = 0.10000000149011612;
 /// by this before `spawn_entity_built` (the same convention as the arrow's `+ 0.25` in `mobs::shoot_arrow`).
 const THROWN_HALF_HEIGHT: f64 = 0.125;
 
-/// `Player` standing eye height (`Player.getEyeHeight`, `1.62F`).
-const PLAYER_EYE_HEIGHT: f32 = 1.62;
 
 /// The target facts `Witch.performRangedAttack` reads (`Witch`).
 pub struct ThrowTarget {
@@ -462,7 +460,7 @@ fn target_view(server: &beichen_state::ServerState, target: i32) -> Option<Throw
         return Some(ThrowTarget {
             pos: p.pos,
             delta: p.delta,
-            eye_y: p.pos.y + PLAYER_EYE_HEIGHT as f64,
+            eye_y: p.pos.y + beichen_player::pose_eye_height(p.pose),
             health: p.health,
             is_raider: false,
             has_slowness: target_has_effect(server, target, "minecraft:slowness"),

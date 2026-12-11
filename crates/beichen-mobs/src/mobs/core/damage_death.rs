@@ -661,12 +661,14 @@ pub fn hurt_mob_dealt(
 
     // `Enderman.hurtServer`'s tail (`Enderman`, 26.3):
     // `super.hurtServer` ran, and a hit whose causing entity is NOT a
-    // `LivingEntity` teleports the enderman 90% of the time.
+    // `LivingEntity` teleports the enderman 90% of the time. Mob melee builds its
+    // source with `causing: None` and the living flag set, so the flags count too:
+    // otherwise an iron golem's (or any mob's) punch blinked the enderman away.
     if matches!(
         server.entity_of(eid).map(|e| &e.data),
         Some(EntData::Mob(m)) if matches!(m.variant, MobVariant::Enderman { .. })
     ) {
-        enderman::on_hurt(server, eid, false, source.causing.is_some());
+        enderman::on_hurt(server, eid, false, source_has_living_causer(&source));
     }
     // `Shulker.hurtServer`'s tail (`Shulker`): `super.hurtServer` landed, so below half health a 1-in-4
     // roll teleports, else a `#is_projectile` hit whose direct entity is a shulker bullet duplicates the shulker.
@@ -1546,12 +1548,25 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
             {
                 continue;
             }
+            // `isPreserved(slot)` reads the slot's own chance, before the looting bonus
+            // (`Mob.dropCustomDeathLoot`): a guaranteed (`> 1.0`) piece drops intact.
+            let preserved = chance > 1.0;
             let chance = chance + looting as f32 * 0.01;
-            // `processEquipmentDropChance`'s roll is `this.random.nextFloat()`
-            // (`Mob`) — the mob's own `Entity.random` stream.
+            // `(killedByPlayer || preserved) && this.random.nextFloat() < chance`: the roll on the
+            // mob's own `Entity.random` stream is only drawn once the first arm passes.
+            if !(player_killed || preserved) {
+                continue;
+            }
             let roll = server.entity_random(eid).map(|r| r.next_f32());
-            if (player_killed || chance > 1.0) && roll.is_some_and(|r| r < chance) {
-                let stack = equipment[slot].clone();
+            if roll.is_some_and(|r| r < chance) {
+                let mut stack = equipment[slot].clone();
+                // `if (!preserved && itemStack.isDamageableItem())`: the dropped piece is worn down to
+                // `maxDamage - random.nextInt(1 + random.nextInt(max(maxDamage - 3, 1)))`.
+                if !preserved && beichen_menu::is_damageable(&stack) {
+                    if let Some(rng) = server.entity_random(eid) {
+                        apply_random_drop_wear(&mut stack, &mut |n| rng.next_int(n));
+                    }
+                }
                 entities::drop_item(server, eid, stack, true, 40);
                 if let Some(e) = server.entity_of_mut(eid) {
                     if let EntData::Mob(mob) = &mut e.data {
@@ -1791,6 +1806,83 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
         if xp > 0 {
             entities::spawn_experience_orb(server, level, pos, xp);
         }
+    }
+}
+
+/// The random wear `Mob.dropCustomDeathLoot` puts on a non-guaranteed damageable
+/// equipment drop: `setDamageValue(max - nextInt(1 + nextInt(max(max - 3, 1))))`,
+/// clamped to `[0, max]` like `ItemStack.setDamageValue`. `next_int(n)` draws in `[0, n)`.
+pub(crate) fn apply_random_drop_wear(stack: &mut ItemStack, next_int: &mut dyn FnMut(i32) -> i32) {
+    let max = beichen_menu::max_damage(stack);
+    if max <= 0 {
+        return;
+    }
+    let inner = next_int((max - 3).max(1));
+    let left = next_int(1 + inner);
+    let damage = (max - left).clamp(0, max);
+    stack.patch.set(mc_data::components::DAMAGE, mc_protocol::item::DataComponent::Int(damage));
+}
+
+/// `source.getEntity() instanceof LivingEntity`: the causing entity is known, or the
+/// source carries the player / living-non-player flag (mob melee builds its source
+/// with `causing: None` and the flag).
+pub(crate) fn source_has_living_causer(source: &DamageSource<'_>) -> bool {
+    source.causing.is_some() || source.causing_is_player || source.causing_is_living_non_player
+}
+
+#[cfg(test)]
+mod drop_and_causer_tests {
+    use super::*;
+
+    fn bow() -> ItemStack {
+        ItemStack { item: mc_data::item::Item::from_name("minecraft:bow").expect("bow"), count: 1, patch: Default::default() }
+    }
+
+    #[test]
+    fn random_drop_wear_follows_the_nested_roll() {
+        let mut stack = bow();
+        assert!(beichen_menu::is_damageable(&stack), "a bow takes the drop wear");
+        let max = beichen_menu::max_damage(&stack);
+        assert_eq!(max, 384);
+        // `nextInt(381)` -> 200, then `nextInt(201)` -> 37: 37 durability left.
+        let mut draws = vec![200, 37].into_iter();
+        let mut bounds = Vec::new();
+        apply_random_drop_wear(&mut stack, &mut |n| {
+            bounds.push(n);
+            draws.next().unwrap()
+        });
+        assert_eq!(bounds, vec![381, 201]);
+        assert_eq!(beichen_menu::damage(&stack), 384 - 37);
+    }
+
+    #[test]
+    fn random_drop_wear_never_leaves_the_valid_range() {
+        let mut stack = bow();
+        apply_random_drop_wear(&mut stack, &mut |_| 0);
+        assert_eq!(beichen_menu::damage(&stack), 384, "worst roll leaves 0 durability (vanilla allows it)");
+        let mut stack = bow();
+        apply_random_drop_wear(&mut stack, &mut |n| n - 1);
+        assert!(beichen_menu::damage(&stack) >= 0);
+    }
+
+    #[test]
+    fn non_damageable_stacks_are_untouched() {
+        let mut stick =
+            ItemStack { item: mc_data::item::Item::from_name("minecraft:stick").expect("stick"), count: 1, patch: Default::default() };
+        apply_random_drop_wear(&mut stick, &mut |_| panic!("no draw for an undamageable item"));
+        assert_eq!(beichen_menu::damage(&stick), 0);
+    }
+
+    #[test]
+    fn living_causer_counts_flagged_mob_melee() {
+        let mut src = beichen_combat::health::mk_simple_source("minecraft:mob_attack");
+        assert!(!source_has_living_causer(&src));
+        src.causing_is_living_non_player = true;
+        assert!(source_has_living_causer(&src));
+        let mut src = beichen_combat::health::mk_simple_source("minecraft:drown");
+        assert!(!source_has_living_causer(&src));
+        src.causing_is_player = true;
+        assert!(source_has_living_causer(&src));
     }
 }
 

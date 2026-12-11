@@ -324,7 +324,8 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
     // --- bright-day teleport (`customServerAiStep`) -----------------------
     let pos = {
         let Some(e) = server.entity_of(eid) else { return };
-        e.pos
+        // `blockPosition()` is the feet block, not the body centre.
+        e.feet_pos()
     };
     let (bright, seconds_since_target_change, can_see_sky, light) = {
         let Some(e) = server.entity_of(eid) else { return };
@@ -367,9 +368,20 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
     let target_set_this_tick = server
         .entity_of(eid)
         .is_some_and(|e| matches!(&e.data, EntData::Mob(m) if m.ai.state.target_acquired_tick == e.tick_count()));
-    if !target_set_this_tick {
+    // `EndermanLookForPlayerGoal` is a target goal without `requiresUpdateEveryTick`, so
+    // `Mob.serverAiStep` only ticks it on the even `(tickCount + id)` steps (the odd ones
+    // run `tickRunningGoals(false)`). Ticking it every tick doubled both the stare
+    // teleports and the `teleportTime` count toward `teleportTowards`.
+    let goal_ticks_now = server.entity_of(eid).is_some_and(|e| look_goal_ticks(e.tick_count(), eid));
+    if !target_set_this_tick && goal_ticks_now {
         look_for_player_tick(server, eid);
     }
+}
+
+/// `Mob.serverAiStep`'s selector cadence for a goal that does not update every tick:
+/// `(tickCount + id) % 2 != 0 && tickCount > 1` skips it.
+fn look_goal_ticks(tick_count: i32, eid: i32) -> bool {
+    !(tick_count.wrapping_add(eid) % 2 != 0 && tick_count > 1)
 }
 
 /// The random draws the teleports take from the enderman's own stream, in vanilla's order: `nextDouble` and
@@ -424,6 +436,10 @@ fn look_for_player_tick(server: &mut beichen_state::ServerState, eid: i32) {
     // `EndermanLookForPlayerGoal.tick` (`Enderman`) reads the goal's target, which the goal drops
     // while `Mob.getTarget()` is null: the validated target here is that read.
     let Some(target) = crate::mobs::valid_target_id(server, eid) else { return };
+    // `this.target != null && !this.enderman.isPassenger()`.
+    if beichen_gameplay_world::passengers::vehicle_of(server, eid).is_some() {
+        return;
+    }
     let Some((player, player_eye)) = server.players().players.get(&target).map(|p| (p.pos, crate::mobs::player_entity_ref(p).eye_y)) else {
         return;
     };
@@ -495,10 +511,18 @@ fn stare_origin(server: &beichen_state::ServerState, eid: i32) -> Option<(Vec3, 
     ))
 }
 
-/// `PLAYER_NOT_WEARING_DISGUISE_ITEM` (`LivingEntity`): a carved pumpkin in the head slot hides the player.
+/// `PLAYER_NOT_WEARING_DISGUISE_ITEM` (`LivingEntity`): a head item in
+/// `#gaze_disguise_equipment` (the carved pumpkin) hides the player.
 fn wears_gaze_disguise(p: &beichen_player::Player) -> bool {
     let head = p.inventory.slots.get(5).and_then(|s| s.0.as_ref()).map(|s| s.item);
-    head.is_some_and(|item| mc_data::item::Item::from_name("minecraft:carved_pumpkin") == Some(item))
+    head.is_some_and(is_gaze_disguise)
+}
+
+/// `#gaze_disguise_equipment` membership, with the carved pumpkin as the floor when
+/// the tag is absent from the loaded data.
+fn is_gaze_disguise(item: mc_data::item::Item) -> bool {
+    mc_data::item::Item::from_name("minecraft:carved_pumpkin") == Some(item)
+        || (item.0 != 0 && mc_data::tags::item_contains("minecraft:gaze_disguise_equipment", item.0))
 }
 
 /// `Vec3.normalize` (`Vec3`): zero below 9.999999747378752E-6, else each component over the length.
@@ -757,3 +781,48 @@ pub fn drop_carried_block(server: &mut beichen_state::ServerState, eid: i32) {
     }
 }
 
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn look_goal_runs_on_the_even_selector_steps_only() {
+        // `tickCount <= 1` always ticks the full selector.
+        assert!(look_goal_ticks(0, 7));
+        assert!(look_goal_ticks(1, 8));
+        // Afterwards only `(tickCount + id)` even ticks run a non-every-tick goal.
+        assert!(look_goal_ticks(10, 4));
+        assert!(!look_goal_ticks(10, 5));
+        assert!(look_goal_ticks(11, 5));
+        let runs = (2..102).filter(|&t| look_goal_ticks(t, 3)).count();
+        assert_eq!(runs, 50, "half of the ticks: teleportTime reaches 15 in 30 game ticks");
+    }
+
+    #[test]
+    fn carved_pumpkin_is_a_gaze_disguise() {
+        let pumpkin = mc_data::item::Item::from_name("minecraft:carved_pumpkin").expect("carved pumpkin");
+        let helmet = mc_data::item::Item::from_name("minecraft:iron_helmet").expect("iron helmet");
+        assert!(is_gaze_disguise(pumpkin));
+        assert!(!is_gaze_disguise(helmet));
+        assert!(!is_gaze_disguise(mc_data::item::Item::AIR));
+    }
+
+    #[test]
+    fn teleport_towards_lands_on_the_target_side() {
+        struct Fixed;
+        impl TeleportDraws for Fixed {
+            fn draw_double(&mut self) -> f64 {
+                0.5
+            }
+            fn draw_int(&mut self, bound: i32) -> i32 {
+                bound / 2
+            }
+        }
+        // Target 20 blocks east at the same height: the destination is 16 blocks toward it.
+        let feet = Vec3::new(0.0, 64.0, 0.0);
+        let dest = teleport_towards_destination(feet, 2.9, Vec3::new(20.0, 64.0, 0.0), 64.0 + 1.45, &mut Fixed);
+        assert!((dest.x - 16.0).abs() < 1e-6, "{dest:?}");
+        assert!((dest.z).abs() < 1e-6);
+    }
+}

@@ -43,12 +43,15 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             continue;
         }
         let spawner_rate = server.level_knobs(id).paper_world.tick_rates.mob_spawner;
-        if spawner_rate <= 0
-            || (spawner_rate > 1
-                && server.worlds().levels[i].world_ticks.game_time() % spawner_rate as i64 != 0)
-        {
+        if spawner_rate <= 0 {
             continue;
         }
+        // Paper's configurable spawner tick rate: a counting-down spawner only
+        // wakes every `spawner_rate` ticks and then subtracts the whole
+        // stride from its delay (so the average spawn cadence is unchanged),
+        // while a spawner whose delay has run out retries every tick.
+        let off_stride = spawner_rate > 1
+            && server.worlds().levels[i].world_ticks.game_time() % spawner_rate as i64 != 0;
         // `DistanceManager`-style probe snapshot (same shape `level_ctx`
         // builds): world simulation reads position + spectator/alive/creative.
         let probes: Vec<PlayerProbe> = server
@@ -62,7 +65,7 @@ pub fn tick(server: &mut beichen_state::ServerState) {
                 spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
                 creative: p.gamemode == beichen_player::GAMEMODE_CREATIVE,
                 alive: !p.dead,
-                sneaking: p.input_shift,
+                sneaking: (p.shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0,
                 open_chest: None,
             })
             .collect();
@@ -73,6 +76,9 @@ pub fn tick(server: &mut beichen_state::ServerState) {
         let mut spawners = std::mem::take(&mut server.worlds_mut().levels[i].world.spawners);
         let mut dead = Vec::new();
         for (j, (pos, s)) in spawners.iter_mut().enumerate() {
+            if off_stride && s.spawn_delay > 0 {
+                continue;
+            }
             if !server.worlds().levels[i].world.should_tick_block_entity_at(*pos) {
                 continue;
             }
@@ -84,7 +90,7 @@ pub fn tick(server: &mut beichen_state::ServerState) {
                 dead.push(j);
                 continue;
             }
-            if server_tick(server, id, *pos, s, &probes, &mut random) {
+            if server_tick(server, id, *pos, s, &probes, &mut random, spawner_rate) {
                 persist(server, id, *pos, s);
             }
         }
@@ -106,6 +112,7 @@ fn server_tick(
     s: &mut Spawner,
     probes: &[PlayerProbe],
     random: &mut mc_random::LegacyRandomSource,
+    tick_stride: i32,
 ) -> bool {
     // `if (this.isNearPlayer(level, pos) && level.isSpawnerBlockEnabled())`
     // (`BaseSpawner`); `isNearPlayer` centers on the block
@@ -125,11 +132,12 @@ fn server_tick(
         broadcast_event_1(server, level, pos);
     }
     if s.spawn_delay > 0 {
-        // `if (this.spawnDelay > 0) { this.spawnDelay--; }`. The
+        // `if (this.spawnDelay > 0) { this.spawnDelay--; }`, or the whole
+        // stride under a Paper tick rate above 1 (see `countdown_step`). The
         // decrement is part of the live state; the BE compound refresh is
         // deferred to `delay()`/attempt ticks (vanilla never `setChanged`s
         // the countdown either — the chunk save carries the live value).
-        s.spawn_delay -= 1;
+        s.spawn_delay = countdown_step(s.spawn_delay, tick_stride);
         return false;
     }
 
@@ -305,6 +313,15 @@ fn server_tick(
     true
 }
 
+/// One countdown step of `spawnDelay`: vanilla subtracts 1 per tick; with a
+/// Paper spawner tick rate `stride > 1` the spawner only runs every `stride`
+/// ticks, so it subtracts the whole stride (never below 0, so the next run
+/// attempts the spawn instead of re-arming through the `-1` path).
+fn countdown_step(delay: i16, stride: i32) -> i16 {
+    let step = stride.clamp(1, i16::MAX as i32) as i16;
+    delay.saturating_sub(step).max(0)
+}
+
 /// `input.read("Pos", Vec3.CODEC)` — the optional saved spawn position
 /// (`BaseSpawner`): a `List` of three doubles.
 pub fn read_spawn_pos(nbt: &Compound) -> Option<Vec3> {
@@ -382,7 +399,7 @@ pub fn trial_tick(server: &mut beichen_state::ServerState) {
             .map(|p| TrialPlayer {
                 uuid: p.identity.uuid,
                 feet: p.pos,
-                eye: Vec3::new(p.pos.x, p.pos.y + beichen_gameplay_world::items::EYE_HEIGHT, p.pos.z),
+                eye: Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z),
                 creative: p.gamemode == beichen_player::GAMEMODE_CREATIVE,
                 spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
                 alive: !p.dead,
@@ -1468,5 +1485,36 @@ pub fn global_broadcast(server: &mut beichen_state::ServerState, level: LevelId,
         if p.level == level && p.is_chunk_tracked(cp) {
             p.conn.send_shared(wp::BlockEntityData::ID, bytes.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod spawner_cadence_tests {
+    use super::countdown_step;
+
+    #[test]
+    fn vanilla_stride_counts_down_one_per_tick() {
+        assert_eq!(countdown_step(20, 1), 19);
+        assert_eq!(countdown_step(1, 1), 0);
+    }
+
+    #[test]
+    fn paper_stride_subtracts_the_whole_stride_without_going_negative() {
+        // A spawner ticked every 4 ticks keeps the vanilla average cadence.
+        assert_eq!(countdown_step(200, 4), 196);
+        assert_eq!(countdown_step(3, 4), 0);
+        let mut d = 200i16;
+        let mut runs = 0;
+        while d > 0 {
+            d = countdown_step(d, 4);
+            runs += 1;
+        }
+        assert_eq!(runs, 50, "200 ticks of delay at stride 4 = 50 spawner runs");
+    }
+
+    #[test]
+    fn degenerate_strides_are_clamped() {
+        assert_eq!(countdown_step(10, 0), 9);
+        assert_eq!(countdown_step(10, i32::MAX), 0);
     }
 }

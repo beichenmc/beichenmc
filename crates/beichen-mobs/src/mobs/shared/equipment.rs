@@ -516,6 +516,14 @@ fn can_replace_current(mob: &MobData, new: &ItemStack, cur: &ItemStack, slot: us
     }
 }
 
+/// `Mob.canReplaceCurrentItem(newItem)` (`Mob`): the piece in the new item's
+/// `getEquipmentSlotForItem` slot against [`can_replace_current`]. Used by the
+/// piglin pickup predicate for items that are neither loved, food nor nuggets.
+pub(crate) fn can_replace_current_item(mob: &MobData, new: &ItemStack) -> bool {
+    let slot = slot_for(new);
+    can_replace_current(mob, new, &mob.living.equipment[slot], slot)
+}
+
 /// `canHoldItem` and `wantsToPickUp` for the types in [`picks_up_equipment`]: `Zombie.canHoldItem`
 /// (`Zombie`: an egg is refused by a baby passenger), `WitherSkeleton.canHoldItem`
 /// (`WitherSkeleton`), `Zombie.wantsToPickUp` (`Zombie`: no glow ink sac),

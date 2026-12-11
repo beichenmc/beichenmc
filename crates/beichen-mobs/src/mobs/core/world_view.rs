@@ -896,7 +896,12 @@ pub fn player_entity_ref(p: &Player) -> EntityRef {
         // `LivingEntity.getVisibilityPercent` (`LivingEntity`, 26.3): the discrete
         // (sneaking) and invisibility factors, the latter scaled by the armor cover
         // (`getArmorCoverPercentage`).
-        visibility_percent: effects::visibility_percent(p.input_shift, invisible, armor_cover),
+        // `isDiscrete` is the synced shift shared flag, not the raw input bit.
+        visibility_percent: effects::visibility_percent(
+            is_discrete_flag(p.shared_flag_bits),
+            invisible,
+            armor_cover,
+        ),
         mob_visibility: head_mob_visibility(head),
         is_spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
         is_allied: false,
@@ -2087,6 +2092,25 @@ pub(crate) fn magic_value_of(raw: i32, ambient_light: f32) -> f32 {
     let v = raw as f32 / 15.0;
     let curved = v / (4.0 - 3.0 * v);
     curved + ambient_light * (1.0 - curved)
+}
+
+#[cfg(test)]
+mod discrete_flag_tests {
+    use super::is_discrete_flag;
+
+    #[test]
+    fn discrete_reads_the_shift_shared_flag_only() {
+        assert!(is_discrete_flag(beichen_player::shared_flags::SHIFT));
+        assert!(is_discrete_flag(beichen_player::shared_flags::SHIFT | beichen_player::shared_flags::ON_FIRE));
+        assert!(!is_discrete_flag(beichen_player::shared_flags::SPRINTING));
+        assert!(!is_discrete_flag(0));
+    }
+}
+
+/// `Entity.isDiscrete()` (`Entity`, `isShiftKeyDown`): the synced `SHIFT` shared flag,
+/// which drops while flying/sleeping/riding even when the raw shift input is held.
+fn is_discrete_flag(shared_flag_bits: u8) -> bool {
+    (shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0
 }
 
 #[cfg(test)]

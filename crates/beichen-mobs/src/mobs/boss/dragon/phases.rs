@@ -394,7 +394,12 @@ fn strafe_player_tick(server: &mut beichen_state::ServerState, eid: i32) {
         set_phase(server, eid, Phase::HoldingPattern);
         return;
     };
-    let Some(p_pos) = server.players().players.get(&player).map(|p| p.pos) else {
+    let Some((p_pos, p_eye)) = server
+        .players()
+        .players
+        .get(&player)
+        .map(|p| (p.pos, beichen_player::pose_eye_height(p.pose)))
+    else {
         // The credited target left the server — the port's stand-in for a
         // dead target reference.
         set_phase(server, eid, Phase::HoldingPattern);
@@ -424,7 +429,7 @@ fn strafe_player_tick(server: &mut beichen_state::ServerState, eid: i32) {
     }
 
     if dist_sq(p_pos, feet) < 4096.0 {
-        if super::has_line_of_sight_between(server, level, feet, p_pos, true) {
+        if super::has_line_of_sight_between(server, level, feet, p_pos, Some(p_eye)) {
             let charge = with_data(server, eid, |d| {
                 d.phase_state.fireball_charge += 1;
                 d.phase_state.fireball_charge

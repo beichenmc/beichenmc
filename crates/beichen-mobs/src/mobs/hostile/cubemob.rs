@@ -343,8 +343,6 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
 /// `Mob.isWithinMeleeAttackRange`'s reach with no `ATTACK_RANGE` component (`Mob`):
 /// `DEFAULT_ATTACK_REACH = sqrt(2.04) - 0.6` (`Mob`).
 const DEFAULT_ATTACK_REACH: f64 = 0.828_285_648_512_600_4;
-/// `Entity.getEyeHeight(Pose.STANDING)` for a player.
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
 
 /// `AbstractCubeMob.canDealDamage` (`AbstractCubeMob`): `!isTiny() && isEffectiveAi()`.
 /// `MagmaCube` overrides it to `isEffectiveAi()` alone (`MagmaCube`), so a tiny magma
@@ -419,7 +417,9 @@ pub fn touch_players(server: &mut beichen_state::ServerState, eid: i32) {
         },
     );
     for &pid in &touched {
-        let Some((target_box, target_pos)) = server.players().players.get(&pid).map(|p| (beichen_player::movement::player_box(p.pose, p.pos), p.pos)) else {
+        let Some((target_box, target_pos, target_eye_h)) = server.players().players.get(&pid).map(|p| {
+            (beichen_player::movement::player_box(p.pose, p.pos), p.pos, beichen_player::pose_eye_height(p.pose))
+        }) else {
             continue;
         };
         // `AbstractCubeMob.dealDamage`'s gates in order (`AbstractCubeMob`).
@@ -430,7 +430,7 @@ pub fn touch_players(server: &mut beichen_state::ServerState, eid: i32) {
             continue;
         }
         let eye_from = Vec3::new(feet.x, feet.y + eye, feet.z);
-        let eye_to = Vec3::new(target_pos.x, target_pos.y + PLAYER_EYE_HEIGHT, target_pos.z);
+        let eye_to = Vec3::new(target_pos.x, target_pos.y + target_eye_h, target_pos.z);
         if !has_line_of_sight(server, level, eye_from, eye_to) {
             continue;
         }

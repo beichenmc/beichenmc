@@ -13,9 +13,9 @@
 //!   `MoveToBlockGoal`); the port registers `PanicGoal`, the player/wolf
 //!   avoids (the `Monster.class` avoid has no class-group target kind — see
 //!   `mc_ai::goals::TargetKind`) and the shared stroll/look goals.
-//! - Rabbit hop control (`RabbitMoveControl`/`RabbitJumpControl`,
-//!   `jumpFromGround` entity event 1) — the port uses the shared ground
-//!   navigation.
+//! - Rabbit hop control (`RabbitMoveControl`/`RabbitJumpControl`) is
+//!   layered over the shared move control in `custom_server_ai_step`
+//!   (`rabbit_hop_step`): discrete hops with the landing delay between them.
 //! - Pig saddling/riding and the `ItemBasedSteering` boost (`Pig`) are in
 //!   `steer.rs` (`try_mount`, `boost`), covered by `rideable_mobs`.
 //! - Cow/Pig/Chicken variant + sound-variant *selection* at spawn (biome
@@ -225,6 +225,10 @@ pub fn custom_server_ai_step(
     rng: &mut impl RandomSource,
     _difficulty_effective: f32,
 ) {
+    if matches!(mob.variant, MobVariant::Rabbit { .. }) {
+        rabbit_hop_step(mob, actions, rng);
+        return;
+    }
     let MobVariant::Chicken { egg_time, jockey, .. } = &mut mob.variant else {
         return;
     };
@@ -237,6 +241,161 @@ pub fn custom_server_ai_step(
         *egg_time = rng.next_int(6000) + 6000;
     }
 }
+
+/// `Rabbit.jumpDelayTicks` after landing (`Rabbit.setLandingDelay`): 10 ticks
+/// unless the move speed modifier is at least the panic 2.2, then 1.
+const RABBIT_LANDING_DELAY: i32 = 10;
+const RABBIT_PANIC_LANDING_DELAY: i32 = 1;
+/// `Rabbit.startJumping`: `jumpDuration = 10`.
+const RABBIT_JUMP_DURATION: i32 = 10;
+/// `Rabbit.setLandingDelay`'s panic threshold on the move speed modifier.
+const RABBIT_PANIC_SPEED: f64 = 2.2;
+
+/// The rabbit hop state (`Rabbit.jumpTicks`/`jumpDuration`/`jumpDelayTicks`/
+/// `wasOnGround`). It is transient AI state vanilla never saves, so it rides
+/// the cube-mob hop slots of the AI body, which rabbits never use (only the
+/// slime goals write them): `slime_jump_delay` packs the jump delay (low 16
+/// bits) and the remaining hop ticks (high bits); `slime_aggressive` is
+/// `wasOnGround`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RabbitHop {
+    jump_delay: i32,
+    hop_ticks: i32,
+    was_on_ground: bool,
+}
+
+impl RabbitHop {
+    fn load(state: &mc_ai::PathMob) -> Self {
+        let packed = state.slime_jump_delay;
+        Self {
+            jump_delay: packed & 0xFFFF,
+            hop_ticks: (packed >> 16) & 0xFF,
+            was_on_ground: state.slime_aggressive,
+        }
+    }
+
+    fn store(self, state: &mut mc_ai::PathMob) {
+        state.slime_jump_delay = (self.jump_delay.clamp(0, 0xFFFF)) | (self.hop_ticks.clamp(0, 0xFF) << 16);
+        state.slime_aggressive = self.was_on_ground;
+    }
+}
+
+/// What one rabbit hop step decided (pure, for the unit tests).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HopDecision {
+    /// Keep the move control's horizontal drive this tick; false zeroes it
+    /// (`RabbitMoveControl.tick`: `setSpeedModifier(0.0)` on the ground between hops).
+    drive: bool,
+    /// `LivingEntity.jumping` for the travel step.
+    jumping: bool,
+    /// A hop started this tick (`Rabbit.startJumping`: jump sound + entity event 1).
+    started: bool,
+    /// `Rabbit.getJumpPower`'s vertical factor (`0.3`, `0.2` at a stroll, `0.5` to climb).
+    jump_power: f32,
+}
+
+/// `Rabbit.customServerAiStep` + `RabbitMoveControl.tick` + `Rabbit.aiStep`'s
+/// jump-tick countdown over the move control's output. `wants_move` is a set
+/// wanted position with a positive speed (`moveControl.hasWanted()`),
+/// `speed_modifier` its modifier, `wants_jump` the jump control's own request
+/// (an obstacle step or the float goal, `RabbitJumpControl.wantJump`).
+fn rabbit_hop_decide(
+    hop: &mut RabbitHop,
+    on_ground: bool,
+    wants_move: bool,
+    wants_jump: bool,
+    speed_modifier: f64,
+    horizontal_collision: bool,
+) -> HopDecision {
+    if hop.jump_delay > 0 {
+        hop.jump_delay -= 1;
+    }
+    let mut started = false;
+    if on_ground {
+        if !hop.was_on_ground {
+            // Landing: `setJumping(false)` + `checkLandingDelay()`.
+            hop.hop_ticks = 0;
+            hop.jump_delay =
+                if speed_modifier < RABBIT_PANIC_SPEED { RABBIT_LANDING_DELAY } else { RABBIT_PANIC_LANDING_DELAY };
+        }
+        if hop.hop_ticks == 0 && (wants_jump || (wants_move && hop.jump_delay == 0)) {
+            // `startJumping()`: the jump control's request hops at once, a plain
+            // move waits out the landing delay.
+            hop.hop_ticks = RABBIT_JUMP_DURATION;
+            started = true;
+        }
+    }
+    let hopping = hop.hop_ticks > 0;
+    // `RabbitMoveControl.tick`: on the ground and not jumping, the speed modifier is 0.
+    let drive = !on_ground || hopping || wants_jump;
+    let mut jump_power = if speed_modifier <= 0.6 { 0.2 } else { 0.3 };
+    if horizontal_collision || wants_jump {
+        jump_power = 0.5;
+    }
+    // `Rabbit.aiStep`: `jumpTicks` runs up to `jumpDuration`, then `setJumping(false)`.
+    if hop.hop_ticks > 0 {
+        hop.hop_ticks -= 1;
+    }
+    hop.was_on_ground = on_ground;
+    HopDecision { drive, jumping: hopping && on_ground, started, jump_power }
+}
+
+/// Applies [`rabbit_hop_decide`] to the live AI body: rabbits move in discrete hops
+/// with a pause between them instead of sliding along the ground at full speed.
+fn rabbit_hop_step(mob: &mut MobData, actions: &mut Vec<AiAction>, rng: &mut impl RandomSource) {
+    if mob.living.dead || mob.ai.state.no_ai || mob.ai.state.is_passenger {
+        return;
+    }
+    let state = &mut mob.ai.state;
+    let mut hop = RabbitHop::load(state);
+    let wants_move = state.speed.abs() > 1.0e-6 && (state.zza.abs() > 1.0e-6 || state.xxa.abs() > 1.0e-6);
+    let speed_modifier =
+        if state.movement_speed > 0.0 { f64::from(state.speed) / state.movement_speed } else { 0.0 };
+    let decision = rabbit_hop_decide(
+        &mut hop,
+        state.on_ground,
+        wants_move,
+        state.jumping,
+        speed_modifier,
+        state.horizontal_collision,
+    );
+    hop.store(state);
+    if !decision.drive {
+        state.speed = 0.0;
+        state.zza = 0.0;
+        state.xxa = 0.0;
+    }
+    state.jumping = decision.jumping;
+    if decision.started {
+        // `Rabbit.setJumping(true)`: the jump sound at `((r - r) * 0.2 + 1) * 0.8`;
+        // `jumpFromGround` broadcasts entity event 1 (the client's hop animation).
+        let pitch = ((rng.next_float() - rng.next_float()) * 0.2 + 1.0) * 0.8;
+        actions.push(AiAction::MobSound { name: "minecraft:entity.rabbit.jump", volume: 1.0, pitch });
+        actions.push(AiAction::EntityEvent(1));
+    }
+    // `getJumpPower(f / 0.42F)` = `JUMP_STRENGTH * f / 0.42`: carried as a transient
+    // (never saved) `add_multiplied_total` modifier of `f / 0.42 - 1`, rewritten only
+    // when the factor changes (stroll 0.2 / hop 0.3 / climb 0.5).
+    let amount = f64::from(decision.jump_power) / 0.42 - 1.0;
+    let current = mob
+        .living
+        .attributes
+        .get("jump_strength")
+        .and_then(|a| a.get_modifier(RABBIT_JUMP_POWER_MODIFIER))
+        .map(|m| m.amount);
+    if current.is_none_or(|c| (c - amount).abs() > 1.0e-6) {
+        mob.living.attributes.ensure(&mc_rules::attributes::JUMP_STRENGTH).add_or_update_transient_modifier(
+            mc_rules::attributes::AttributeModifier {
+                id: RABBIT_JUMP_POWER_MODIFIER.into(),
+                amount,
+                operation: mc_rules::attributes::ModifierOp::AddMultipliedTotal,
+            },
+        );
+    }
+}
+
+/// The transient jump-strength modifier id carrying `Rabbit.getJumpPower`'s factor.
+const RABBIT_JUMP_POWER_MODIFIER: &str = "beichenmc:rabbit_jump_power";
 
 /// `Chicken.dropFromGiftLootTable(CHICKEN_LAY)` (`Chicken`) —
 /// the egg item by the chicken's variant (`gameplay/chicken_lay`: temperate →
@@ -585,5 +744,83 @@ pub fn offspring_type(name: &str) -> Option<&'static str> {
         "minecraft:rabbit" => Some("minecraft:rabbit"),
         "minecraft:hoglin" => Some("minecraft:hoglin"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod rabbit_hop_tests {
+    use super::*;
+
+    /// Simulates `ticks` of a rabbit that always wants to move, with a hop lasting
+    /// `air_ticks` in the air; returns the ticks on which horizontal drive was on
+    /// while standing on the ground.
+    fn ground_drive_ticks(speed_modifier: f64, ticks: i32, air_ticks: i32) -> (Vec<i32>, i32) {
+        let mut hop = RabbitHop { jump_delay: 0, hop_ticks: 0, was_on_ground: true };
+        let mut airborne_left = 0;
+        let mut ground_drive = Vec::new();
+        let mut hops = 0;
+        for t in 0..ticks {
+            let on_ground = airborne_left == 0;
+            let d = rabbit_hop_decide(&mut hop, on_ground, true, false, speed_modifier, false);
+            if on_ground && d.drive {
+                ground_drive.push(t);
+            }
+            if airborne_left > 0 {
+                airborne_left -= 1;
+            } else if d.jumping {
+                hops += 1;
+                airborne_left = air_ticks;
+            }
+        }
+        (ground_drive, hops)
+    }
+
+    #[test]
+    fn strolling_rabbit_pauses_ten_ticks_between_hops() {
+        let (drive, hops) = ground_drive_ticks(0.6, 200, 8);
+        // One ground tick of drive per hop (the take-off), never a continuous slide.
+        assert_eq!(drive.len() as i32, hops);
+        for w in drive.windows(2) {
+            assert!(w[1] - w[0] >= 8 + 10, "hop at {} then {}: no landing pause", w[0], w[1]);
+        }
+        assert!(hops >= 8 && hops <= 12, "{hops} hops in 10 s");
+    }
+
+    #[test]
+    fn panicking_rabbit_hops_back_to_back_but_never_slides() {
+        let (drive, hops) = ground_drive_ticks(2.2, 200, 8);
+        assert_eq!(drive.len() as i32, hops);
+        for w in drive.windows(2) {
+            assert!(w[1] - w[0] >= 8 + 1);
+        }
+    }
+
+    #[test]
+    fn idle_rabbit_stands_still() {
+        let mut hop = RabbitHop { jump_delay: 0, hop_ticks: 0, was_on_ground: true };
+        for _ in 0..40 {
+            let d = rabbit_hop_decide(&mut hop, true, false, false, 0.0, false);
+            assert!(!d.drive && !d.jumping && !d.started);
+        }
+    }
+
+    #[test]
+    fn jump_power_tracks_speed_and_obstacles() {
+        let mut hop = RabbitHop { jump_delay: 0, hop_ticks: 0, was_on_ground: true };
+        assert_eq!(rabbit_hop_decide(&mut hop, true, true, false, 0.6, false).jump_power, 0.2);
+        let mut hop = RabbitHop { jump_delay: 0, hop_ticks: 0, was_on_ground: true };
+        assert_eq!(rabbit_hop_decide(&mut hop, true, true, false, 2.2, false).jump_power, 0.3);
+        let mut hop = RabbitHop { jump_delay: 5, hop_ticks: 0, was_on_ground: true };
+        let d = rabbit_hop_decide(&mut hop, true, true, true, 1.0, false);
+        assert_eq!(d.jump_power, 0.5);
+        assert!(d.started, "the jump control's own request hops through the delay");
+    }
+
+    #[test]
+    fn hop_state_round_trips_through_the_ai_body() {
+        let mut state = mc_ai::PathMob::default();
+        let hop = RabbitHop { jump_delay: 10, hop_ticks: 7, was_on_ground: true };
+        hop.store(&mut state);
+        assert_eq!(RabbitHop::load(&state), hop);
     }
 }

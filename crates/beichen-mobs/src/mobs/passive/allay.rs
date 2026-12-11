@@ -64,8 +64,6 @@ const NOTEBLOCK_RANGE: f64 = 1024.0;
 const LIKED_PLAYER_RANGE: f64 = 64.0;
 /// `Allay.resetDuplicationCooldown` (`Allay`).
 const DUPLICATION_COOLDOWN: i64 = 6000;
-/// `Player.getEyeHeight` standing (`Player`, `getStandingEyeHeight` 1.62).
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
 /// `AllayAi.THROW_VELOCITY` (`AllayAi`).
 const THROW_VELOCITY: Vec3 = Vec3 { x: 0.2, y: 0.3, z: 0.2 };
 /// `BehaviorUtils.throwItem(…, 0.2F)` hand offset below the eye.
@@ -364,7 +362,7 @@ fn deposit_target(server: &mut beichen_state::ServerState, eid: i32, level: Leve
         }
     }
     let (_, player) = liked_player(server, eid)?;
-    let eye = Vec3::new(player.pos.x, player.pos.y + PLAYER_EYE_HEIGHT, player.pos.z);
+    let eye = Vec3::new(player.pos.x, player.pos.y + beichen_player::pose_eye_height(player.pose), player.pos.z);
     Some(DepositTarget { position: eye, block: block_at(eye) })
 }
 

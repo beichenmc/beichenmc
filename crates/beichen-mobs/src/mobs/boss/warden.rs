@@ -844,7 +844,7 @@ pub fn sonic_boom_hit(server: &mut beichen_state::ServerState, eid: i32, target:
     // `getEyePosition()` and `getAttributeValue(KNOCKBACK_RESISTANCE)`.
     let (eye, knockback_resistance, is_player) = if let Some(p) = server.players_mut().players.get_mut(&target) {
         let kr = p.attributes.value("knockback_resistance");
-        (Vec3::new(p.pos.x, p.pos.y + 1.62, p.pos.z), kr, true)
+        (Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z), kr, true)
     } else {
         let Some(e) = server.entity_of(target) else { return };
         let EntData::Mob(mob) = &e.data else { return };

@@ -75,8 +75,6 @@ const PART_DIMS: [(f32, f32); 8] = [
 const DATA_PHASE_INDEX: u8 = 16;
 /// `EntityType.ENDER_DRAGON` eye height: `8 * 0.85` (`EntityDimensions`).
 const DRAGON_EYE_HEIGHT: f64 = 6.8;
-/// `Player` standing eye height (`Player` `standingEyeHeight`).
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
 
 // ---------------------------------------------------------------------------
 // data access helpers
@@ -230,7 +228,13 @@ pub fn nearest_player(
             }
         }
         if line_of_sight
-            && !has_line_of_sight_between(server, level, anchor, p.pos, true)
+            && !has_line_of_sight_between(
+                server,
+                level,
+                anchor,
+                p.pos,
+                Some(beichen_player::pose_eye_height(p.pose)),
+            )
         {
             continue;
         }
@@ -242,20 +246,19 @@ pub fn nearest_player(
 }
 
 /// `LivingEntity.hasLineOfSight(Entity)` (`LivingEntity`):
-/// eye-to-eye raycast, `>> 128` blocks rejected. `living_eyes` adds the
-/// dragon (6.8) / player (1.62) eye heights; without it the two points are
-/// used verbatim.
+/// eye-to-eye raycast, `>> 128` blocks rejected. `to_eye_height = Some(h)`
+/// raises the dragon point by its 6.8 eye height and the target by `h` (the
+/// target player's pose eye height); `None` uses the two points verbatim.
 pub fn has_line_of_sight_between(
     server: &beichen_state::ServerState,
     level: LevelId,
     from_feet: Vec3,
     to_feet: Vec3,
-    living_eyes: bool,
+    to_eye_height: Option<f64>,
 ) -> bool {
-    let (fy, ty) = if living_eyes {
-        (from_feet.y + DRAGON_EYE_HEIGHT, to_feet.y + PLAYER_EYE_HEIGHT)
-    } else {
-        (from_feet.y, to_feet.y)
+    let (fy, ty) = match to_eye_height {
+        Some(h) => (from_feet.y + DRAGON_EYE_HEIGHT, to_feet.y + h),
+        None => (from_feet.y, to_feet.y),
     };
     let from = Vec3::new(from_feet.x, fy, from_feet.z);
     let to = Vec3::new(to_feet.x, ty, to_feet.z);

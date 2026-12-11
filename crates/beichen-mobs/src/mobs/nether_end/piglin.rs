@@ -596,11 +596,55 @@ fn piglin_is_dancing(brain: &Brain, _mob: &mc_ai::world::PathMob, _world: &dyn m
 /// Sensor-side `wantsToPickUp` (`PiglinAi.wantsToPickup`, `PiglinAi`).
 fn item_wanted(brain: &Brain, mob: &mc_ai::world::PathMob, e: &mc_ai::EntityRef) -> bool {
     let Some(item) = e.item else { return false };
-    wants_to_pickup(brain, mob.is_baby, mob.off_hand, mob.main_hand, item)
+    wants_to_pickup(brain, mob.is_baby, mob.off_hand, item, || sensor_can_replace_current_item(mob, item))
+}
+
+/// The equipment slot `LivingEntity.getEquipmentSlotForItem` picks for a bare item:
+/// its default `minecraft:equippable` slot, else the main hand.
+fn default_slot_for_item(item: Item) -> mc_protocol::item::EquipmentSlot {
+    beichen_menu::defaults::for_item(item)
+        .equippable_slot
+        .unwrap_or(mc_protocol::item::EquipmentSlot::MainHand)
+}
+
+/// `Piglin.canReplaceCurrentItem(newItem)` (`Piglin`) as far as the sensor's mob
+/// view reaches: it carries the main hand and the helmet only. An empty slot always
+/// accepts; then a "wanted" item (loved, or `#piglin_preferred_weapons` for an adult)
+/// beats a not-wanted one and never loses to one. A tie between two non-empty pieces
+/// needs the attribute compare, and the chest/legs/feet slots are not in the view:
+/// both answer `false` here, and the server-side loot pass (which holds the whole
+/// equipment, [`wants_to_pick_up_mob`]) decides those exactly.
+fn sensor_can_replace_current_item(mob: &mc_ai::world::PathMob, item: Item) -> bool {
+    use mc_protocol::item::EquipmentSlot as S;
+    let current = match default_slot_for_item(item) {
+        S::MainHand => mob.main_hand,
+        S::Head => mob.head_item,
+        _ => return false,
+    };
+    if current.0 == 0 {
+        return true;
+    }
+    let wanted = |i: Item| piglin_wants_as_equipment(mob.is_baby, i);
+    wanted(item) && !wanted(current)
+}
+
+/// `PiglinAi.isLovedItem(stack) || preferredWeaponType != null && stack.is(preferredWeaponType)`
+/// (`Piglin.canReplaceCurrentItem`): the adult's preferred weapons are
+/// `#piglin_preferred_weapons`; a baby has none.
+fn piglin_wants_as_equipment(is_baby: bool, item: Item) -> bool {
+    is_loved_item(item) || (!is_baby && item.0 != 0 && tags::item_contains("piglin_preferred_weapons", item.0))
 }
 
 /// Shared `PiglinAi.wantsToPickup` core (sensor + server-side loot pass).
-pub fn wants_to_pickup(brain: &Brain, is_baby: bool, off_hand: Item, main_hand: Item, item: Item) -> bool {
+/// `can_replace_current` is `body.canReplaceCurrentItem(stack)`, only asked for an
+/// item that is not currency, a nugget, food or loved.
+pub fn wants_to_pickup(
+    brain: &Brain,
+    is_baby: bool,
+    off_hand: Item,
+    item: Item,
+    can_replace_current: impl FnOnce() -> bool,
+) -> bool {
     if is_baby && item.0 != 0 && tags::item_contains("ignored_by_piglin_babies", item.0) {
         return false;
     }
@@ -624,10 +668,10 @@ pub fn wants_to_pickup(brain: &Brain, is_baby: bool, off_hand: Item, main_hand: 
         return !brain.has_memory(MemoryModuleType::AteRecently) && has_space;
     }
     if !is_loved_item(item) {
-        // `body.canReplaceCurrentItem(stack)` — equipment comparison is not
-        // modelled; accept when the corresponding slot is not strictly better.
-        let _ = main_hand;
-        return true;
+        // `body.canReplaceCurrentItem(stack)`: only an empty slot, or a piece the
+        // piglin's equipment rules rank above the current one, is picked up. Random
+        // blocks and junk never beat a held crossbow / golden sword.
+        return can_replace_current();
     }
     (off_hand.0 == 0 || !is_loved_item(off_hand)) && has_space
 }
@@ -1510,7 +1554,7 @@ pub fn anger_nearby_piglins(server: &mut beichen_state::ServerState, player_id: 
     let Some(player) = server.players().players.get(&player_id) else { return };
     let level = player.level;
     let (px, py, pz) = (player.pos.x, player.pos.y, player.pos.z);
-    let player_eye = (px, py + 1.62, pz);
+    let player_eye = (px, py + beichen_player::pose_eye_height(player.pose), pz);
     let ids: Vec<i32> = server
         .level(level)
         .entities
@@ -1577,23 +1621,18 @@ pub fn wants_to_pick_up_mob(mob: &MobData, item: Item) -> bool {
     if !mob.can_pick_up_loot {
         return false;
     }
-    let (is_baby, off, main) = match &mob.variant {
-        MobVariant::Piglin { baby, .. } => (
-            *baby,
-            mob.living.equipment[SLOT_OFFHAND].item,
-            mob.living.equipment[SLOT_MAINHAND].item,
-        ),
-        _ => (
-            false,
-            mob.living.equipment[SLOT_OFFHAND].item,
-            mob.living.equipment[SLOT_MAINHAND].item,
-        ),
+    let (is_baby, off) = match &mob.variant {
+        MobVariant::Piglin { baby, .. } => (*baby, mob.living.equipment[SLOT_OFFHAND].item),
+        _ => (false, mob.living.equipment[SLOT_OFFHAND].item),
     };
     let brain = match &mob.ai.brain {
         Some(b) => b,
         None => return false,
     };
-    wants_to_pickup(brain, is_baby, off, main, item)
+    wants_to_pickup(brain, is_baby, off, item, || {
+        let stack = mc_protocol::item::ItemStack { item, count: 1, patch: Default::default() };
+        crate::mobs::equipment::can_replace_current_item(mob, &stack)
+    })
 }
 
 /// `PiglinAi.pickUpItem` (`PiglinAi`) — server side. The item
@@ -2035,4 +2074,70 @@ fn hold_in_off_hand(server: &mut beichen_state::ServerState, eid: i32, stack: mc
         let _ = crate::entities::spawn_at_location_offset(server, eid, level, feet, 0.0, old);
     }
     crate::mobs::broadcast_mob_equipment(server, eid);
+}
+
+#[cfg(test)]
+mod pickup_rule_tests {
+    use super::*;
+
+    fn item(name: &str) -> Item {
+        Item::from_name(name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    fn adult_with(main_hand: &str) -> mc_ai::world::PathMob {
+        let mut mob = mc_ai::world::PathMob::default();
+        mob.main_hand = if main_hand.is_empty() { Item::AIR } else { item(main_hand) };
+        mob
+    }
+
+    #[test]
+    fn armed_piglin_ignores_random_blocks() {
+        let brain = Brain::default();
+        for held in ["minecraft:crossbow", "minecraft:golden_sword"] {
+            let mob = adult_with(held);
+            for junk in ["minecraft:dirt", "minecraft:cobblestone", "minecraft:rotten_flesh", "minecraft:stone_sword"] {
+                let junk = item(junk);
+                assert!(
+                    !wants_to_pickup(&brain, false, Item::AIR, junk, || sensor_can_replace_current_item(&mob, junk)),
+                    "a piglin holding {held} must not hoard {junk:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gold_and_food_follow_their_own_arms() {
+        let brain = Brain::default();
+        let mob = adult_with("minecraft:crossbow");
+        let never = || panic!("canReplaceCurrentItem is not asked for gold or food");
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_ingot"), never));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_nugget"), never));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:golden_helmet"), never));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:porkchop"), never));
+        // Holding a loved item in the off hand blocks more currency.
+        assert!(!wants_to_pickup(&brain, false, item("minecraft:gold_ingot"), item("minecraft:gold_ingot"), never));
+        let _ = mob;
+    }
+
+    #[test]
+    fn empty_slot_or_preferred_weapon_is_accepted() {
+        let brain = Brain::default();
+        let bare = adult_with("");
+        let crossbow = item("minecraft:crossbow");
+        assert!(wants_to_pickup(&brain, false, Item::AIR, crossbow, || sensor_can_replace_current_item(&bare, crossbow)));
+        // A wanted crossbow beats a held non-wanted stone sword.
+        let armed = adult_with("minecraft:stone_sword");
+        assert!(sensor_can_replace_current_item(&armed, crossbow));
+        // A baby has no preferred weapon.
+        assert!(!piglin_wants_as_equipment(true, crossbow));
+        assert!(piglin_wants_as_equipment(false, crossbow));
+    }
+
+    #[test]
+    fn repellents_are_never_picked_up() {
+        let brain = Brain::default();
+        let bare = adult_with("");
+        let torch = item("minecraft:soul_torch");
+        assert!(!wants_to_pickup(&brain, false, Item::AIR, torch, || sensor_can_replace_current_item(&bare, torch)));
+    }
 }

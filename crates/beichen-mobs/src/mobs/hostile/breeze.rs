@@ -151,8 +151,6 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     crate::mobs::breeze_jump::tick(server, eid);
 }
 
-/// The player's eye height above the feet (`Player.getEyeHeight` standing, 1.62).
-const PLAYER_EYE_HEIGHT: f64 = 1.62;
 /// `Breeze.getFiringYPosition`'s eye height: `EntityTypes.BREEZE` `eyeHeight(1.3452F)` (`EntityTypes`).
 const BREEZE_EYE_HEIGHT: f64 = 1.3452;
 /// `Breeze.getFiringYPosition` (`Breeze`): `getY() + getBbHeight() / 2.0F + 0.30000001192092896`.
@@ -201,7 +199,7 @@ pub fn attack_target(server: &beichen_state::ServerState, eid: i32) -> Option<At
         if d > ATTACK_RANGE_SQR {
             continue;
         }
-        let target_eye = Vec3::new(p.pos.x, p.pos.y + PLAYER_EYE_HEIGHT, p.pos.z);
+        let target_eye = Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z);
         let bb = beichen_player::movement::player_box(p.pose, p.pos);
         let t = AttackTarget {
             eid: p.eid,

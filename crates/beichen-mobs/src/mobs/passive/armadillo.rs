@@ -228,6 +228,13 @@ fn armadillo_state(server: &beichen_state::ServerState, eid: i32) -> Option<(i32
     }
 }
 
+/// `Entity.isSprinting()` (`Entity`): the `SPRINTING` shared flag (bit 3), which the
+/// server raises on the sprint command and drops on hunger/collision, unlike the raw
+/// sprint-key input bit.
+fn is_sprinting_flag(shared_flag_bits: u8) -> bool {
+    (shared_flag_bits & beichen_player::shared_flags::SPRINTING) != 0
+}
+
 /// `Armadillo.isScaredBy` over the box `inflate(7, 2, 7)`:
 /// undead, the last attacker, or a sprinting/riding non-spectator player.
 fn scared_by(server: &beichen_state::ServerState, eid: i32, feet: Vec3) -> bool {
@@ -248,7 +255,8 @@ fn scared_by(server: &beichen_state::ServerState, eid: i32, feet: Vec3) -> bool 
         if d.x.abs() > SCARE_H || d.z.abs() > SCARE_H || d.y.abs() > SCARE_V {
             continue;
         }
-        if last_attacker == Some(p.eid) || p.input_sprint || p.vehicle.is_some() {
+        // `Entity.isSprinting` is the synced shared flag, not the raw sprint key.
+        if last_attacker == Some(p.eid) || is_sprinting_flag(p.shared_flag_bits) || p.vehicle.is_some() {
             return true;
         }
     }
@@ -265,7 +273,7 @@ fn scared_by(server: &beichen_state::ServerState, eid: i32, feet: Vec3) -> bool 
             e.feet_pos().y - feet.y,
             e.feet_pos().z - feet.z,
         );
-        if d.x.abs() > SCARE_H || d.z.abs() > SCARE_V || d.y.abs() > SCARE_V {
+        if d.x.abs() > SCARE_H || d.z.abs() > SCARE_H || d.y.abs() > SCARE_V {
             continue;
         }
         if last_attacker == Some(e.eid) {
@@ -541,4 +549,16 @@ pub fn block_pos(server: &beichen_state::ServerState, eid: i32) -> Option<BlockP
             feet.z.floor() as i32,
         )
     })
+}
+
+#[cfg(test)]
+mod sprint_flag_tests {
+    use super::is_sprinting_flag;
+
+    #[test]
+    fn scare_reads_the_sprinting_shared_flag() {
+        assert!(is_sprinting_flag(beichen_player::shared_flags::SPRINTING));
+        assert!(!is_sprinting_flag(beichen_player::shared_flags::SHIFT));
+        assert!(!is_sprinting_flag(0));
+    }
 }
