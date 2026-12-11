@@ -42,6 +42,7 @@ pub mod entity_events;
 pub mod eye_of_ender;
 pub mod fluid_push;
 pub mod furnace;
+pub mod gamerule_sync;
 pub mod gamerule_values;
 pub mod glide;
 pub mod hanging;

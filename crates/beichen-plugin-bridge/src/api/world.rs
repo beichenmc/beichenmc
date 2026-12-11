@@ -633,9 +633,11 @@ impl Api<'_> {
         }
     }
 
-    /// `world.setGameRule` — `parse_set` handles both bool/int values.
+    /// `world.setGameRule` — parse/store and immediately push live protocol/state
+    /// side effects (`advance_time`, `immediate_respawn`, `limited_crafting`,
+    /// `locator_bar`, `reduced_debug_info`) to connected players.
     pub fn set_gamerule(&mut self, name: &str, value: &str) {
-        beichen_world::gamerules::parse_set(&mut self.server.core_mut().gamerules, name, value);
+        beichen_gameplay_world::gamerule_sync::set_gamerule(self.server, name, value);
     }
 
     /// `WorldBorder.setSize(target, SECONDS, seconds)` with the safe-zone

@@ -761,22 +761,29 @@ impl PluginGame {
 
     /// Send one loot-table roll through the guest `loot-generate` event and
     /// apply the returned drop list.
-    ///
-    /// Called from the mob-death drop path, which holds a `&mut dyn HostOps` —
-    /// the block-drop loot path (`LevelCtx::block_loot_hook`) runs inside a
-    /// level borrow and has no `Server`, so it stays guest-free (the
-    /// compiled-mode hook still sees it).
     pub fn dispatch_loot(&mut self, server: &mut dyn HostOps, info: &mut beichen_state::hooks::LootInfo<'_>) {
+        self.dispatch_loot_inner(host_ptr(server), info);
+    }
+
+    /// Hostless variant of [`Self::dispatch_loot`] for `LevelCtx`-only container
+    /// and pot drops (`unpack_for_drop`, `decorated_pot::on_removed`) that have
+    /// no `&mut dyn HostOps` in scope.
+    pub fn dispatch_loot_no_host(&mut self, info: &mut beichen_state::hooks::LootInfo<'_>) {
+        self.dispatch_loot_inner(None, info);
+    }
+
+    fn dispatch_loot_inner(&mut self, sp: HostPtr, info: &mut beichen_state::hooks::LootInfo<'_>) {
         if !self.plugins.has_enabled_handler(WitKind::LootGenerate) {
             return;
         }
-        let sp: HostPtr = host_ptr(server);
-        let killer = info.killer;
+        let killer = sp.and_then(|s| {
+            info.killer
+                .filter(|k| unsafe { s.as_ref() }.players().players.contains_key(k))
+                .map(|k| self.pid_cached(unsafe { s.as_ref() }, k))
+        });
         let event = Event::LootGenerate(ev::LootGenerateEvent {
             loot_table: info.table.to_string(),
-            killer: killer
-                .filter(|k| unsafe { sp.unwrap().as_ref() }.players().players.contains_key(k))
-                .map(|k| self.pid_cached(unsafe { sp.unwrap().as_ref() }, k)),
+            killer,
             tool: info.tool.map(super::ctx::stack_to_bytes),
             killed_by_lightning: info.killed_by_lightning,
             // R84: `Ageable.isBaby()` of the killed entity, read at the death;
@@ -3197,9 +3204,26 @@ impl GameHooks for PluginGame {
             .and_then(|g| g.on_explosion_prime(server, fireball, radius, fire))
     }
 
-    fn on_loot(&mut self, info: beichen_state::hooks::LootInfo<'_>) {
+    fn on_loot(&mut self, mut info: beichen_state::hooks::LootInfo<'_>) {
         if let Some(g) = self.inner.as_mut() {
-            g.on_loot(info);
+            g.on_loot(beichen_state::hooks::LootInfo {
+                table: info.table,
+                killer: info.killer,
+                tool: info.tool,
+                killed_by_lightning: info.killed_by_lightning,
+                victim_is_baby: info.victim_is_baby,
+                drops: info.drops,
+            });
+        }
+        // Hostless container/pot unpack paths (`LevelCtx::drop_block_entity_contents`,
+        // `decorated_pot::on_removed`) have no `&mut dyn HostOps` and do not follow
+        // up with `on_loot_with_host`. Dispatch to WASM guests directly for non-block
+        // and non-entity tables (player block breaks and mob deaths immediately follow
+        // `on_loot` with `on_loot_with_host` carrying live `HostOps` + `tool`/`killer`).
+        if !info.table.starts_with("minecraft:blocks/")
+            && !info.table.starts_with("minecraft:entities/")
+        {
+            self.dispatch_loot_no_host(&mut info);
         }
     }
 
@@ -4084,6 +4108,9 @@ impl GameHooks for PluginGame {
 
     fn on_loot_with_host(&mut self, host: &mut dyn HostOps, info: &mut beichen_state::hooks::LootInfo<'_>) {
         let server = host;
+        if let Some(g) = self.inner.as_mut() {
+            g.on_loot_with_host(server, info);
+        }
         self.dispatch_loot(server, info);
     }
 

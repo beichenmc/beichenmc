@@ -225,7 +225,7 @@ impl ApiR<'_> {
         let p = self.server.players().players.get(&eid)?;
         let eye = Vec3::new(
             p.pos.x,
-            p.pos.y + beichen_state::hooks::EYE_HEIGHT,
+            p.pos.y + beichen_player::pose_eye_height(p.pose),
             p.pos.z,
         );
         // `Entity.calculateViewVector` (`Entity`).

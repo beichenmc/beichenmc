@@ -153,11 +153,9 @@ impl wit::extras::Host for ServerCtx {
     }
 
     fn rng_u64(&mut self) -> R<u64> {
+        use rand::RngCore;
         let _pc = beichen_plugin_host::stats::clock();
-        let out = {
-            let mut api = self.api()?;
-            api.rng_u64()
-        };
+        let out = self.state.rng.next_u64();
         beichen_plugin_host::stats::import(&self.plugin, "rng_u64", _pc);
         Ok(out)
     }

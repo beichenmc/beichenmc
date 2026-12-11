@@ -152,7 +152,12 @@ fn block_change(server: &mut beichen_state::ServerState, level: LevelId, eid: i3
 /// slot write, as `RandomizableContainer.setItem` does (`write_block_slot`).
 pub fn unpack_loot_table(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos) {
     let Some((table, seed)) = pending_table(&server.level(level).world, pos) else { return };
-    let rolled = roll_table(&mut server.level_ctx(level), &table, seed, pos);
+    let mut drops = roll_table_drops(&mut server.level_ctx(level), &table, seed, pos);
+    crate::chest_loot::dispatch_loot_hook(server, &table, None, None, &mut drops);
+    let rolled = drops
+        .into_iter()
+        .next()
+        .unwrap_or_else(beichen_world::items_nbt::empty_stack);
     if let Some(pot) = server.level_mut(level).world.decorated_pot_mut(pos) {
         pot.finish_loot_table(rolled);
     }
@@ -183,7 +188,12 @@ pub fn on_removed(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: BlockPos, state
         return;
     }
     if let Some((table, seed)) = pending_table(ctx.world(), pos) {
-        let rolled = roll_table(ctx, &table, seed, pos);
+        let mut drops = roll_table_drops(ctx, &table, seed, pos);
+        ctx.container_loot_hook(&table, &mut drops);
+        let rolled = drops
+            .into_iter()
+            .next()
+            .unwrap_or_else(beichen_world::items_nbt::empty_stack);
         if let Some(pot) = ctx.world_mut().decorated_pot_mut(pos) {
             pot.finish_loot_table(rolled);
         }
@@ -214,23 +224,22 @@ pub fn projectile_hit(server: &mut beichen_state::ServerState, level: LevelId, p
     server.destroy_block(level, pos, true, Some(projectile));
 }
 
-/// The table's first stack. A non-zero seed rolls `RandomSource.create(seed)` (`LootContext`); a zero seed
+/// The table's rolled stacks. A non-zero seed rolls `RandomSource.create(seed)` (`LootContext`); a zero seed
 /// draws the table's named sequence, else the level random (`LootTable.fill`, `LootTable`).
-fn roll_table(ctx: &mut crate::level_ctx::LevelCtx<'_>, table: &str, seed: i64, pos: BlockPos) -> ItemStack {
-    let empty = beichen_world::items_nbt::empty_stack();
+fn roll_table_drops(ctx: &mut crate::level_ctx::LevelCtx<'_>, table: &str, seed: i64, pos: BlockPos) -> Vec<ItemStack> {
     let sequence = {
         let tables = ctx.sim().loot_tables;
         if tables.get(table).is_none() {
-            return empty;
+            return Vec::new();
         }
         tables.named_random_sequence(table)
     };
     let day_time = ctx.level.world.level_dat.time_of_day;
 
-    let drops = if seed != 0 {
+    if seed != 0 {
         let sim = ctx.sim();
         let tables = sim.loot_tables;
-        let Some(loot) = tables.get(table) else { return empty };
+        let Some(loot) = tables.get(table) else { return Vec::new() };
         let lc = mc_loot::LootContext {
             origin: Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]),
             item_modifiers: Some(sim.item_modifiers),
@@ -270,6 +279,5 @@ fn roll_table(ctx: &mut crate::level_ctx::LevelCtx<'_>, table: &str, seed: i64, 
         };
         ctx.put_loot_stream(stream);
         drops
-    };
-    drops.into_iter().next().unwrap_or(empty)
+    }
 }

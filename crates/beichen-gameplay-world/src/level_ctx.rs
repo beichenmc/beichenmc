@@ -1072,7 +1072,8 @@ impl LevelCtx<'_> {
                     .then(|| self.sim.loot_tables.named_random_sequence(&table))
                     .flatten();
                 let mut stream = self.take_loot_stream(sequence.as_deref());
-                let stacks = crate::chest_loot::unpack_for_drop(
+                let game = &mut *self.game;
+                let stacks = crate::chest_loot::unpack_for_drop_with_hook(
                     &self.level.world,
                     &mut stream.rng(),
                     pos,
@@ -1084,6 +1085,22 @@ impl LevelCtx<'_> {
                     self.sim.weather_rain,
                     self.sim.weather_thunder,
                     self.level.world.level_dat.time_of_day,
+                    |loot_table, drops| {
+                        let Some(mode) = game.as_deref_mut() else {
+                            return;
+                        };
+                        if !mode.listens().has(beichen_state::hooks::EventKind::Loot) {
+                            return;
+                        }
+                        mode.on_loot(beichen_state::hooks::LootInfo {
+                            table: loot_table,
+                            killer: None,
+                            tool: None,
+                            killed_by_lightning: false,
+                            victim_is_baby: false,
+                            drops,
+                        });
+                    },
                 );
                 self.put_loot_stream(stream);
                 let Some(stacks) = stacks else { return };
@@ -1122,6 +1139,26 @@ impl LevelCtx<'_> {
     pub fn put_loot_stream(&mut self, stream: beichen_world::access::LootStream<'_>) {
         let level_slot = &mut self.level.world_ticks.random;
         beichen_world::random_sequences::put_loot_stream(self.random_sequences, stream, |rng| *level_slot = rng);
+    }
+
+    /// Fire `EventKind::Loot` (`on_loot`) for a container/pot loot table
+    /// unpacked inside `LevelCtx` without a `&mut ServerState`.
+    pub(crate) fn container_loot_hook(&mut self, table: &str, drops: &mut Vec<ItemStack>) {
+        let Some(mode) = self.game.as_deref_mut() else {
+            return;
+        };
+        if !mode.listens().has(beichen_state::hooks::EventKind::Loot) {
+            return;
+        }
+        let table = crate::chest_loot::canonical_loot_table(table);
+        mode.on_loot(beichen_state::hooks::LootInfo {
+            table: &table,
+            killer: None,
+            tool: None,
+            killed_by_lightning: false,
+            victim_is_baby: false,
+            drops,
+        });
     }
 }
 

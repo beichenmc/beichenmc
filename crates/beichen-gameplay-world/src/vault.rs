@@ -430,7 +430,7 @@ fn resolve_items_to_eject(
         day_time: Some(day_time),
         ..Default::default()
     };
-    let drops = mc_loot::eval_table_with_tables_and_enchantments(
+    let mut drops = mc_loot::eval_table_with_tables_and_enchantments(
         loot,
         &ctx,
         Some(&tables),
@@ -438,6 +438,7 @@ fn resolve_items_to_eject(
         &mut stream.rng(),
     );
     server.put_loot_stream(level, stream);
+    crate::chest_loot::dispatch_loot_hook(server, &config.loot_table, Some(eid), Some(stack), &mut drops);
     drops
 }
 

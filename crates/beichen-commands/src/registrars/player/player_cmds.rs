@@ -1314,7 +1314,7 @@ fn gamerule_set(ctx: &mut CommandCtx, rule: &str, value: &str) -> Result<(), Str
         Some(set) => {
             // `MinecraftServer.onGameRuleChanged` (`MinecraftServer`): the full clock sync,
             // the same frame `set_gamerule_advance_time` sends for `/time pause|resume`.
-            if rule == "advance_time" {
+            if name == beichen_world::gamerules::rules::ADVANCE_TIME {
                 let clocks = ctx.server.clock_updates_full();
                 ctx.server.broadcast_set_time(clocks);
             }
@@ -1337,7 +1337,7 @@ fn gamerule_set(ctx: &mut CommandCtx, rule: &str, value: &str) -> Result<(), Str
             }
             // `MinecraftServer.onGameRuleChanged(LOCATOR_BAR)` (`MinecraftServer`): re-connect
             // or break every locator-bar connection in every level.
-            if rule == "locator_bar" {
+            if name == "locator_bar" {
                 let on = set != 0;
                 let lids: Vec<beichen_state::level::LevelId> = ctx.server.worlds().levels.iter().map(|l| l.id).collect();
                 for lid in lids {
@@ -1346,6 +1346,24 @@ fn gamerule_set(ctx: &mut CommandCtx, rule: &str, value: &str) -> Result<(), Str
                     } else {
                         ctx.server.waypoints_break_connections(lid);
                     }
+                }
+            }
+            // `GameRules.REDUCED_DEBUG_INFO`: send EntityEvent 22 (reduced) / 23 (full) per player.
+            if name == "reduced_debug_info" {
+                use mc_protocol::packets::play_clientbound_world as wp;
+                let event_id = if set != 0 {
+                    mc_data::entity_event::REDUCED_DEBUG_INFO
+                } else {
+                    mc_data::entity_event::FULL_DEBUG_INFO
+                };
+                for (&eid, p) in &ctx.server.players().players {
+                    p.conn.send(
+                        wp::EntityEvent::ID,
+                        &wp::EntityEvent {
+                            entity_id: eid,
+                            event_id,
+                        },
+                    );
                 }
             }
             // `commands.gamerule.set` echoes the value as the rule serializes it: a bool is `true`/`false`.

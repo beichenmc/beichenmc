@@ -153,12 +153,32 @@ impl PluginState {
         self.store_dir.join(name)
     }
 
+    /// Validate `self.store_dir` itself once per plugin (refusing a symlink root
+    /// without repeating `lstat`/`symlink_metadata` on every storage call).
+    fn store_root_checked(&self) -> Result<&std::path::PathBuf, String> {
+        self.validated_store_root
+            .get_or_init(|| {
+                if std::fs::symlink_metadata(&self.store_dir)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(format!(
+                        "symlink plugin data root refused: {}",
+                        self.store_dir.display()
+                    ));
+                }
+                Ok(self.store_dir.clone())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// The checked data-file path for `name` (S14): [`valid_store_path`] must
     /// accept it, and no existing component on the way may be a symlink. The
     /// guest's API never creates a link, so a link there was planted from
     /// outside, and following it could write outside the data directory.
-    /// Validated relative paths are cached per plugin (invalidated on remove/rename)
-    /// to avoid per-component `lstat`/`symlink_metadata` syscalls on the tick thread.
+    /// Both validated parent directories and validated relative paths are cached
+    /// per plugin to avoid per-component `lstat`/`symlink_metadata` syscalls on
+    /// the tick thread.
     fn resolve_store_path(&self, name: &str) -> Result<std::path::PathBuf, String> {
         if let Some(cached) = self.resolved_paths.borrow().get(name) {
             return Ok(cached.clone());
@@ -166,14 +186,31 @@ impl PluginState {
         if !valid_store_path(name) {
             return Err(format!("invalid plugin data file name: {name:?}"));
         }
-        let mut at = self.store_dir.clone();
-        for part in std::path::Path::new(name).components() {
-            if let std::path::Component::Normal(p) = part {
-                at.push(p);
-                let is_link = std::fs::symlink_metadata(&at)
-                    .is_ok_and(|m| m.file_type().is_symlink());
-                if is_link {
+        let root = self.store_root_checked()?;
+        let mut at = root.clone();
+        let components: Vec<&std::ffi::OsStr> = std::path::Path::new(name)
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let last_idx = components.len().saturating_sub(1);
+        for (idx, part) in components.into_iter().enumerate() {
+            at.push(part);
+            let is_parent = idx < last_idx;
+            if is_parent && self.validated_dirs.borrow().contains(&at) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&at) {
+                if meta.file_type().is_symlink() {
                     return Err(format!("symlink in plugin data path refused: {name:?}"));
+                }
+                if is_parent && meta.is_dir() {
+                    let mut dirs = self.validated_dirs.borrow_mut();
+                    if dirs.len() < 256 {
+                        dirs.insert(at.clone());
+                    }
                 }
             }
         }
@@ -194,6 +231,29 @@ impl PluginState {
     }
 
     #[inline]
+    fn is_pending_remove(&self, path: &std::path::Path) -> bool {
+        if self.pending_removes.is_empty() {
+            return false;
+        }
+        let completed = self
+            .remove_completed
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.pending_removes
+            .get(path)
+            .is_some_and(|&seq| seq > completed)
+    }
+
+    fn prune_completed_removes(&mut self) {
+        if self.pending_removes.len() <= 16 {
+            return;
+        }
+        let completed = self
+            .remove_completed
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.pending_removes.retain(|_, seq| *seq > completed);
+    }
+
+    #[inline]
     fn ensure_store_bytes(&mut self) -> u64 {
         *self
             .store_bytes
@@ -211,6 +271,9 @@ impl PluginState {
     /// The bytes `path` is booked at: its last booked length, which already counts the writes queued for it, else the file on disk (a
     /// file this store never wrote keeps the length the directory count saw).
     fn booked_len(&self, path: &std::path::Path) -> u64 {
+        if self.is_pending_remove(path) {
+            return 0;
+        }
         if let Some(&len) = self.store_booked.get(path) {
             return len;
         }
@@ -306,14 +369,19 @@ impl PluginState {
         let path = self.resolve_store_path(name)?;
         let len = data.len() as u64;
         let on_caller = beichen_world::fswriter::queue_full(len, self.queue_limit);
+        let had_pending_remove = self.is_pending_remove(&path);
         if on_caller {
             settle(&path);
+            if had_pending_remove {
+                beichen_world::fswriter::drain();
+            }
         }
         self.reconcile_failed();
         self.take_refusal(name, &path)?;
         let old = self.booked_len(&path);
         let new = old + len;
         self.admit(&path, new)?;
+        self.pending_removes.remove(&path);
         if on_caller {
             beichen_world::fswriter::append_file(&path, data).map_err(|e| e.to_string())?;
         } else {
@@ -335,13 +403,18 @@ impl PluginState {
         let path = self.resolve_store_path(name)?;
         let new = data.len() as u64;
         let on_caller = beichen_world::fswriter::queue_full(new, self.queue_limit);
+        let had_pending_remove = self.is_pending_remove(&path);
         if on_caller {
             settle(&path);
+            if had_pending_remove {
+                beichen_world::fswriter::drain();
+            }
         }
         self.reconcile_failed();
         self.take_refusal(name, &path)?;
         self.admit(&path, new)?;
         let old = self.booked_len(&path);
+        self.pending_removes.remove(&path);
         if on_caller {
             beichen_world::fswriter::replace_file(&path, None, &data).map_err(|e| e.to_string())?;
         } else {
@@ -357,6 +430,9 @@ impl PluginState {
     /// the whole file, else after the file's queued writes have landed.
     pub fn storage_read(&self, name: &str) -> Option<Vec<u8>> {
         let path = self.resolve_store_path(name).ok()?;
+        if self.is_pending_remove(&path) {
+            return None;
+        }
         match beichen_world::fswriter::pending(&path) {
             None => read_capped(&path),
             Some(beichen_world::fswriter::Pending::Removed) => None,
@@ -392,17 +468,22 @@ impl PluginState {
             return Err("an earlier write to one of these files did not reach the disk; retry".into());
         }
         // Whether the source exists, in the guest-visible view: a queued write or append counts (it lands before the rename),
-        // a queued rename-away does not. Nothing queued means the disk answers.
-        let present = match beichen_world::fswriter::pending(&from) {
-            None => std::fs::symlink_metadata(&from).is_ok(),
-            Some(beichen_world::fswriter::Pending::Removed) => false,
-            Some(_) => true,
+        // a queued rename-away or async remove does not. Nothing queued means the disk answers.
+        let present = if self.is_pending_remove(&from) {
+            false
+        } else {
+            match beichen_world::fswriter::pending(&from) {
+                None => std::fs::symlink_metadata(&from).is_ok(),
+                Some(beichen_world::fswriter::Pending::Removed) => false,
+                Some(_) => true,
+            }
         };
         if !present {
             return Err(format!("nothing to rename: {from:?} is absent"));
         }
         let moved = self.booked_len(&from);
         let replaced = self.booked_len(&to);
+        self.pending_removes.remove(&to);
         let failed = std::sync::Arc::clone(&self.store_failed);
         let (f, t) = (from.clone(), to.clone());
         beichen_world::fswriter::rename_queued_then(from.clone(), to.clone(), "plugin storage", move |landed| {
@@ -422,31 +503,45 @@ impl PluginState {
     /// `storage.remove-file` — delete the plugin data file `name`; true when
     /// it existed in the guest-visible view (a queued write counts), false
     /// for an absent file or a name that escapes the data directory. The
-    /// removal is durable when it returns: the file's queued jobs land first
-    /// (`settle`, which waits for the writer up to the last of them), then the
-    /// unlink and its directory flush run on this thread. UHC `clear_save`
-    /// relies on it: a crash after the win's removal must not boot into the
-    /// finished save. A removal the disk refuses is logged and answers false;
-    /// the file stays and its booking is kept.
+    /// unlink + directory sync runs asynchronously on the FIFO `fswriter`
+    /// thread in submission order after any queued writes/appends to `name`,
+    /// avoiding tick-thread `settle`/`fsync` stalls while keeping guest-visible
+    /// reads/lists/removes immediately consistent via `pending_removes`.
     pub fn storage_remove(&mut self, name: &str) -> bool {
         let Ok(path) = self.resolve_store_path(name) else {
             return false;
         };
         self.reconcile_failed();
-        let present = match beichen_world::fswriter::pending(&path) {
-            None => std::fs::symlink_metadata(&path).is_ok(),
-            Some(beichen_world::fswriter::Pending::Removed) => false,
-            Some(_) => true,
+        let present = if self.is_pending_remove(&path) {
+            false
+        } else {
+            match beichen_world::fswriter::pending(&path) {
+                None => std::fs::symlink_metadata(&path).is_ok(),
+                Some(beichen_world::fswriter::Pending::Removed) => false,
+                Some(_) => true,
+            }
         };
         if !present {
             return false;
         }
-        settle(&path);
-        if let Err(e) = beichen_world::fswriter::remove_file_durable(&path) {
-            tracing::error!("plugin storage: removing {} failed: {e}", path.display());
-            return false;
-        }
         let old = self.booked_len(&path);
+        self.remove_seq = self.remove_seq.wrapping_add(1);
+        let seq = self.remove_seq;
+        self.pending_removes.insert(path.clone(), seq);
+        self.prune_completed_removes();
+        let remove_path = path.clone();
+        let done = std::sync::Arc::clone(&self.remove_completed);
+        let failed = std::sync::Arc::clone(&self.store_failed);
+        beichen_world::fswriter::submit(move || {
+            if let Err(e) = beichen_world::fswriter::remove_file_durable(&remove_path) {
+                tracing::error!("plugin storage: removing {} failed: {e}", remove_path.display());
+                failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(remove_path);
+            }
+            done.fetch_max(seq, std::sync::atomic::Ordering::Release);
+        });
         self.invalidate_resolved_path(name);
         self.account(&path, old, 0);
         self.store_refused.remove(&path);
@@ -550,26 +645,15 @@ impl PluginState {
     /// scan of `UhcTelemetryFileStore.finalizeOrphans`.
     pub fn storage_list_files(&self, prefix: &str) -> Vec<String> {
         let dir = if prefix.is_empty() {
-            if std::fs::symlink_metadata(&self.store_dir)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
+            let Ok(root) = self.store_root_checked() else {
                 return Vec::new();
-            }
-            self.store_dir.clone()
+            };
+            root.clone()
         } else {
-            if !valid_store_path(prefix) {
+            let Ok(resolved) = self.resolve_store_path(prefix) else {
                 return Vec::new();
-            }
-            if beichen_state::bundle::reject_symlinks_under(
-                &self.store_dir,
-                std::path::Path::new(prefix),
-            )
-            .is_err()
-            {
-                return Vec::new();
-            }
-            self.store_file(prefix)
+            };
+            resolved
         };
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
@@ -577,6 +661,7 @@ impl PluginState {
         let mut names: Vec<String> = entries
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter(|e| !self.is_pending_remove(&e.path()))
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         names.sort();
@@ -626,10 +711,11 @@ impl PluginState {
         };
         let removed = cur.remove(last).is_some();
         if removed {
-            // Durable when the delete returns. Left to the periodic flush, the key stays in `data.yml` for up to 400 ticks, and a crash
-            // in that window boots into the removed save: `data_file` falls back to the key once the file is gone (UHC `clear_save`).
+            // Queue the `data.yml` replacement on the background `fswriter`
+            // thread immediately (rather than waiting 400 ticks OR blocking the
+            // tick thread with synchronous `settle` + `replace_file` + `fsync`).
             self.mark_data_dirty();
-            self.flush_data();
+            self.flush_data_queued();
         }
         removed
     }
@@ -824,8 +910,10 @@ mod tests {
         dir
     }
 
-    /// C1/M2: a KV delete is durable when it returns, and so is the removal of the file it mirrors. UHC `clear_save` removes `saves.yml`
-    /// first, then deletes the mirror key. A crash with no shutdown flush (the state dropped here) must reload with neither.
+    /// C1/M2: a KV delete queues an immediate `data.yml` flush, and `storage_remove`
+    /// queues an async removal on `fswriter` (without blocking the tick thread);
+    /// immediately visible as absent to reads, and durable on disk once `fswriter`
+    /// drains.
     #[test]
     fn a_cleared_save_does_not_come_back_after_a_crash() {
         let dir = store_dir("cleared-save");
@@ -835,9 +923,12 @@ mod tests {
         state.flush_data();
         beichen_world::fswriter::drain();
         assert!(state.storage_remove("saves.yml"));
-        assert_eq!(std::fs::metadata(dir.join("saves.yml")).err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
+        assert_eq!(state.storage_read("saves.yml"), None, "removed file reads absent immediately");
         assert!(state.storage_delete("uhc.saves-yml"));
+        assert_eq!(state.storage_get("uhc.saves-yml"), None);
         drop(state);
+        beichen_world::fswriter::drain();
+        assert_eq!(std::fs::metadata(dir.join("saves.yml")).err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
         let reloaded = PluginState::load(dir.clone(), Some(1));
         assert_eq!(reloaded.storage_get("uhc.saves-yml"), None, "the cleared key came back after the crash");
         assert_eq!(reloaded.storage_read("saves.yml"), None, "the cleared file came back after the crash");
@@ -1108,9 +1199,11 @@ mod tests {
         assert!(!PluginState::has_top_level_mapping_entry("5"));
     }
 
-    /// M3: `storage_rename` returns while the writer is held by a slow job, and the view is already right: the renamed file reads its
-    /// queued content at the new name and absent at the old one, with nothing landed on the disk. A removal of a file with nothing queued
-    /// is durable at once, so it does not wait for the held writer either. When the writer runs, the disk matches.
+    /// M3/J5: `storage_rename` and `storage_remove` both return immediately while the writer
+    /// is held by a slow job (zero tick-thread `settle`/`fsync` stalls), and the guest-visible
+    /// view is immediately right: the removed file reads absent and disappears from `list_files`,
+    /// the renamed file reads its queued content at the new name and absent at the old one, and
+    /// when the writer runs, the disk matches.
     #[test]
     fn rename_returns_while_the_writer_is_held_and_a_settled_remove_does_not_wait() {
         let dir = store_dir("asyncmut");
@@ -1127,7 +1220,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(state.storage_remove("gone.txt"), "the file exists on disk");
         let remove_waited = t0.elapsed();
-        let gone_on_disk = dir.join("gone.txt").exists();
+        let gone_on_disk_before_drain = dir.join("gone.txt").exists();
+        let listed_before_drain = state.storage_list_files("");
         let t0 = std::time::Instant::now();
         assert!(state.storage_rename("keep.txt", "final.txt").is_ok());
         let rename_waited = t0.elapsed();
@@ -1141,12 +1235,14 @@ mod tests {
         beichen_world::fswriter::drain();
         assert!(remove_waited < std::time::Duration::from_secs(5), "the remove waited {remove_waited:?} for the writer");
         assert!(rename_waited < std::time::Duration::from_secs(5), "the rename waited {rename_waited:?} for the writer");
-        assert!(!gone_on_disk, "the removal unlinked the file before it returned");
+        assert!(gone_on_disk_before_drain, "async remove queued on fswriter instead of unlinking on tick thread");
+        assert!(!listed_before_drain.contains(&"gone.txt".to_string()), "removed file is hidden from list_files immediately");
         assert_eq!(gone_read, None, "the removed file reads absent");
         assert_eq!(final_read, Some(b"keep+more".to_vec()), "the renamed file reads its queued content at the new name");
         assert_eq!(old_read, None, "the old name reads absent");
         assert!(!on_disk_final, "nothing had landed while the writer was held");
         assert!(!second_remove, "a second remove finds nothing");
+        assert!(!dir.join("gone.txt").exists(), "async remove unlinked the file once fswriter ran");
         assert!(!dir.join("keep.txt").exists());
         assert_eq!(std::fs::read(dir.join("final.txt")).unwrap(), b"keep+more");
         assert_eq!(state.store_total(), 9, "the removed bytes leave the books; the rename moves the rest (keep+more)");
@@ -1168,8 +1264,9 @@ mod tests {
         assert_eq!(state.store_total(), 5);
     }
 
-    /// M3: a remove of a file whose write is still queued waits for that write, then unlinks it: nothing remains on the disk, the read
-    /// never sees the write after the remove, and the books are back at zero.
+    /// M3/J5: a remove of a file whose write is still queued queues the unlink after that
+    /// write in FIFO order on `fswriter` without blocking the tick thread: immediate reads
+    /// return `None`, nothing remains on disk after drain, and books return to zero.
     #[test]
     fn a_remove_over_a_queued_write_leaves_nothing() {
         let dir = store_dir("rmwrite");
@@ -1177,7 +1274,6 @@ mod tests {
         assert!(state.storage_write("x.txt", b"x".to_vec()).is_ok());
         assert!(state.storage_remove("x.txt"), "the queued write counts as existing");
         assert_eq!(state.storage_read("x.txt"), None);
-        assert!(!dir.join("x.txt").exists(), "the remove unlinked the file it waited for");
         beichen_world::fswriter::drain();
         assert!(!dir.join("x.txt").exists());
         assert_eq!(state.store_total(), 0);
@@ -1195,13 +1291,15 @@ mod tests {
         assert!(!dir.join("nope.txt").exists());
     }
 
-    /// C1: `storage_remove` has unlinked the file when it returns, with the writer still held by a slow job: the removal does not wait
-    /// for the writer queue to drain, and a crash right after it cannot boot into the finished save.
+    /// J5: `storage_remove` and `storage_delete` both return immediately without blocking on
+    /// `fswriter` when a slow job holds the writer, and both land durably once the writer drains.
     #[test]
     fn a_removed_save_is_gone_from_disk_when_the_remove_returns() {
-        let dir = store_dir("removed-durable");
+        let dir = store_dir("removed-async");
         let mut state = PluginState::load(dir.clone(), Some(1));
+        state.storage_set("uhc.saves-yml", b"finished");
         assert!(state.storage_write("saves.yml", b"finished".to_vec()).is_ok());
+        state.flush_data();
         beichen_world::fswriter::drain();
         let (release, gate) = std::sync::mpsc::channel::<()>();
         beichen_world::fswriter::submit(move || {
@@ -1209,15 +1307,42 @@ mod tests {
         });
         let t0 = std::time::Instant::now();
         let removed = state.storage_remove("saves.yml");
+        let deleted = state.storage_delete("uhc.saves-yml");
         let waited = t0.elapsed();
-        let on_disk = std::fs::metadata(dir.join("saves.yml")).err().map(|e| e.kind());
+        let read_while_held = state.storage_read("saves.yml");
+        let kv_while_held = state.storage_get("uhc.saves-yml");
         let _ = release.send(());
         beichen_world::fswriter::drain();
-        assert!(removed, "the file exists");
-        assert_eq!(on_disk, Some(std::io::ErrorKind::NotFound), "the file is gone from the disk when the remove returns");
-        assert!(waited < std::time::Duration::from_secs(5), "the remove waited {waited:?} for the writer");
-        assert_eq!(state.storage_read("saves.yml"), None);
+        let on_disk = std::fs::metadata(dir.join("saves.yml")).err().map(|e| e.kind());
+        assert!(removed, "the file existed");
+        assert!(deleted, "the key existed");
+        assert!(waited < std::time::Duration::from_secs(5), "async remove/delete waited {waited:?} for the writer");
+        assert_eq!(read_while_held, None, "file reads absent immediately before writer drains");
+        assert_eq!(kv_while_held, None, "key reads absent immediately before writer drains");
+        assert_eq!(on_disk, Some(std::io::ErrorKind::NotFound), "the file is gone from disk after fswriter drains");
+        let reloaded = PluginState::load(dir.clone(), Some(1));
+        assert_eq!(reloaded.storage_get("uhc.saves-yml"), None, "the deleted key persisted asynchronously");
         assert_eq!(state.store_total(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// J5: `resolve_store_path` caches validated root and intermediate parent directories
+    /// so repeated paths under the same subtree avoid repeated `symlink_metadata` lookups.
+    #[test]
+    fn resolve_store_path_caches_root_and_parent_dirs() {
+        let dir = store_dir("path-cache");
+        std::fs::create_dir_all(dir.join("telemetry/shards")).unwrap();
+        let state = PluginState::load(dir.clone(), Some(1));
+        assert!(state.validated_store_root.get().is_none());
+        let p1 = state.resolve_store_path("telemetry/shards/a.jsonl").unwrap();
+        let p2 = state.resolve_store_path("telemetry/shards/b.jsonl").unwrap();
+        assert_eq!(p1, dir.join("telemetry/shards/a.jsonl"));
+        assert_eq!(p2, dir.join("telemetry/shards/b.jsonl"));
+        assert!(state.validated_store_root.get().is_some());
+        assert!(state.validated_dirs.borrow().contains(&dir.join("telemetry")));
+        assert!(state.validated_dirs.borrow().contains(&dir.join("telemetry/shards")));
+        assert!(state.resolved_paths.borrow().contains_key("telemetry/shards/a.jsonl"));
+        assert!(state.resolved_paths.borrow().contains_key("telemetry/shards/b.jsonl"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

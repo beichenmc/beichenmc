@@ -220,6 +220,17 @@ pub struct PluginState {
     /// Validated relative path → resolved `PathBuf` cache for `resolve_store_path` (avoids per-call
     /// `lstat`/`symlink_metadata` syscalls on the tick thread; invalidated on remove/rename).
     pub(crate) resolved_paths: std::cell::RefCell<FxHashMap<String, PathBuf>>,
+    /// Cached symlink validation of `store_dir` itself (checked once per plugin).
+    pub(crate) validated_store_root: std::cell::OnceCell<Result<PathBuf, String>>,
+    /// Validated symlink-free intermediate directories under `store_dir` (capped).
+    pub(crate) validated_dirs: std::cell::RefCell<rustc_hash::FxHashSet<PathBuf>>,
+    /// Monotonic sequence for async `storage.remove-file` jobs queued on `fswriter`.
+    pub(crate) remove_seq: u64,
+    /// Highest `remove_seq` completed on the `fswriter` thread.
+    pub(crate) remove_completed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Paths with an in-flight async removal (`path -> seq`) so reads/lists/removes
+    /// observe deletion immediately without waiting for `fswriter` on the tick thread.
+    pub(crate) pending_removes: FxHashMap<PathBuf, u64>,
     /// The bytes the store books for each data file it wrote (`storage.rs` `account`), so a queued write that fails can be
     /// taken back (`reconcile_failed`).
     pub store_booked: HashMap<PathBuf, u64>,
@@ -307,6 +318,11 @@ impl PluginState {
             console_warned: false,
             store_bytes: None,
             resolved_paths: std::cell::RefCell::new(FxHashMap::default()),
+            validated_store_root: std::cell::OnceCell::new(),
+            validated_dirs: std::cell::RefCell::new(rustc_hash::FxHashSet::default()),
+            remove_seq: 0,
+            remove_completed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_removes: FxHashMap::default(),
             store_booked: HashMap::new(),
             store_failed: std::sync::Arc::default(),
             store_refused: HashSet::new(),

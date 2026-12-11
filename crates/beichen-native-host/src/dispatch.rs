@@ -461,8 +461,8 @@ pub(crate) fn player_to_dto(server: &dyn HostOps, p: &Player) -> PlayerDto {
         xp_progress: p.xp_progress,
         fire_ticks: p.fire_ticks,
         fall_distance: p.fall_distance,
-        sneaking: p.input_shift,
-        sprinting: p.input_sprint,
+        sneaking: (p.shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0,
+        sprinting: (p.shared_flag_bits & beichen_player::shared_flags::SPRINTING) != 0,
         allow_flight,
         flying: p.is_flying,
         fly_speed: p.fly_speed,
@@ -527,8 +527,8 @@ pub(crate) fn player_to_tick_dto(server: &dyn HostOps, p: &Player) -> PlayerTick
         xp_progress: p.xp_progress,
         fire_ticks: p.fire_ticks,
         fall_distance: p.fall_distance,
-        sneaking: p.input_shift,
-        sprinting: p.input_sprint,
+        sneaking: (p.shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0,
+        sprinting: (p.shared_flag_bits & beichen_player::shared_flags::SPRINTING) != 0,
         allow_flight,
         flying: p.is_flying,
         fly_speed: p.fly_speed,
@@ -1125,8 +1125,9 @@ fn dispatch_json(
         HostRequest::SetForcedPose { eid, pose } => {
             if let Some(p) = server.players_mut().players.get_mut(&eid) {
                 let forced = pose.as_deref().and_then(parse_pose_id);
+                let sneaking = (p.shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0;
                 p.forced_pose = forced;
-                p.pose = forced.unwrap_or(if p.input_shift {
+                p.pose = forced.unwrap_or(if sneaking && !p.is_flying {
                     beichen_player::pose::CROUCHING
                 } else {
                     beichen_player::pose::STANDING
@@ -1891,12 +1892,8 @@ fn dispatch_json(
             } else {
                 (canonical_gamerule_name(&name), value)
             };
-            if beichen_world::gamerules::parse_set(
-                &mut server.core_mut().gamerules,
-                &canon,
-                &val_str,
-            )
-            .is_none()
+            if beichen_gameplay_world::gamerule_sync::set_gamerule(server, &canon, &val_str)
+                .is_none()
             {
                 return HostResponse::Err {
                     message: format!("unknown or invalid gamerule `{name}` = `{val_str}`"),
@@ -2305,6 +2302,14 @@ fn dispatch_json(
                         Some(stack_to_b64(Some(st)))
                     }
                 }
+                (EntData::ArmorStand { equipment, .. }, Some(i)) if i < equipment.len() => {
+                    let st = &equipment[i];
+                    if st.is_empty() {
+                        None
+                    } else {
+                        Some(stack_to_b64(Some(st)))
+                    }
+                }
                 _ => None,
             });
             HostResponse::OptBytesB64 { value: b64 }
@@ -2315,22 +2320,50 @@ fn dispatch_json(
             stack_b64,
             drop_chance,
         } => {
-            let mut updated = false;
+            let mut updated = None;
             if let Some(idx) = equipment_slot_idx(&slot)
                 && let Some(e) = server.entity_of_mut(eid)
-                && let EntData::Mob(m) = &mut e.data
-                && idx < m.living.equipment.len()
             {
-                m.living.equipment[idx] =
-                    stack_from_b64(&stack_b64).unwrap_or_else(beichen_player::entity::living::empty_stack);
-                if idx < m.living.drop_chances.len() {
-                    m.living.drop_chances[idx] =
-                        mc_rules::mth::clamp_finite(drop_chance, 0.0, f32::MAX);
+                let stack = stack_from_b64(&stack_b64)
+                    .unwrap_or_else(beichen_player::entity::living::empty_stack);
+                match &mut e.data {
+                    EntData::Mob(m) if idx < m.living.equipment.len() => {
+                        m.living.equipment[idx] = stack.clone();
+                        if idx < m.living.drop_chances.len() {
+                            m.living.drop_chances[idx] =
+                                mc_rules::mth::clamp_finite(drop_chance, 0.0, f32::MAX);
+                        }
+                        updated = Some((idx, stack));
+                    }
+                    EntData::ArmorStand { equipment, .. } if idx < equipment.len() => {
+                        equipment[idx] = stack.clone();
+                        updated = Some((idx, stack));
+                    }
+                    _ => {}
                 }
-                updated = true;
             }
-            if updated {
-                server.players_mut().tracker.mark_dirty(eid);
+            if let Some((idx, stack)) = updated {
+                if let Some(proto_slot) = equipment_slot_proto(idx) {
+                    let mut body = Vec::new();
+                    wp::SetEquipment {
+                        entity: eid,
+                        slots: vec![wp::EquipmentEntry {
+                            slot: proto_slot,
+                            stack: mc_protocol::item::Slot(if stack.is_empty() {
+                                None
+                            } else {
+                                Some(stack)
+                            }),
+                        }],
+                    }
+                    .encode(&mut body);
+                    server.send_entity_packet_to_trackers(
+                        eid,
+                        wp::SetEquipment::ID,
+                        Bytes::from(body),
+                        false,
+                    );
+                }
             }
             HostResponse::Ok
         }
@@ -2634,4 +2667,48 @@ fn equipment_slot_idx(slot: &str) -> Option<usize> {
         "saddle" => SLOT_SADDLE,
         _ => return None,
     })
+}
+
+fn equipment_slot_proto(idx: usize) -> Option<mc_protocol::item::EquipmentSlot> {
+    use beichen_player::entity::living::{
+        SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND, SLOT_OFFHAND,
+        SLOT_SADDLE,
+    };
+    use mc_protocol::item::EquipmentSlot;
+    Some(match idx {
+        SLOT_MAINHAND => EquipmentSlot::MainHand,
+        SLOT_OFFHAND => EquipmentSlot::OffHand,
+        SLOT_FEET => EquipmentSlot::Feet,
+        SLOT_LEGS => EquipmentSlot::Legs,
+        SLOT_CHEST => EquipmentSlot::Chest,
+        SLOT_HEAD => EquipmentSlot::Head,
+        SLOT_BODY => EquipmentSlot::Body,
+        SLOT_SADDLE => EquipmentSlot::Saddle,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_protocol::item::EquipmentSlot;
+
+    #[test]
+    fn equipment_slot_idx_and_proto_cover_all_eight_slots() {
+        let cases = [
+            ("mainhand", EquipmentSlot::MainHand),
+            ("offhand", EquipmentSlot::OffHand),
+            ("feet", EquipmentSlot::Feet),
+            ("legs", EquipmentSlot::Legs),
+            ("chest", EquipmentSlot::Chest),
+            ("head", EquipmentSlot::Head),
+            ("body", EquipmentSlot::Body),
+            ("saddle", EquipmentSlot::Saddle),
+        ];
+        for (name, expected) in cases {
+            let idx = equipment_slot_idx(name).expect("known equipment slot");
+            assert_eq!(equipment_slot_proto(idx), Some(expected), "slot {name}");
+        }
+        assert_eq!(equipment_slot_idx("unknown"), None);
+    }
 }

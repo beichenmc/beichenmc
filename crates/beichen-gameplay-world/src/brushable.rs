@@ -27,7 +27,6 @@
 //! does not model.
 
 use crate::host::WorldOps as _;
-use std::cell::RefCell;
 
 use beichen_world::blocks::dir;
 use mc_data::math::Aabb;
@@ -37,7 +36,6 @@ use beichen_world::LevelAccess as _;
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, Vec3};
 use mc_protocol::item::ItemStack;
-use beichen_world::access::LootStream;
 
 use beichen_combat::health;
 use crate::{entities, items};
@@ -147,13 +145,10 @@ fn brush_entity(server: &mut beichen_state::ServerState, eid: i32, level: LevelI
         Some(ctx) => ctx,
         None => return,
     };
-    let sequence = be
-        .loot_table()
-        .filter(|_| be.loot_table_seed() == 0)
-        .and_then(|t| ctx.tables.named_random_sequence(t));
-    let fallback = RefCell::new(server.take_loot_stream(level, sequence.as_deref()));
     let pending_table = be.loot_table().map(str::to_owned);
-    let outcome = be.brush(game_time, face, &mut |table: &str, seed: i64| roll(table, seed, &ctx, &fallback));
+    let outcome = be.brush(game_time, face, &mut |table: &str, seed: i64| {
+        roll_with_hook(server, level, eid, table, seed, &ctx)
+    });
     // `BrushableBlockEntity.unpackLootTable`: the first stroke past the cooldown
     // unpacks the pending table, and a `ServerPlayer` brusher gets `GENERATE_LOOT` with it
     // . Fired after the roll (the trigger has no observable side effects) but only when
@@ -179,9 +174,20 @@ fn brush_entity(server: &mut beichen_state::ServerState, eid: i32, level: LevelI
             // is discarded.
             let hit_dir = be.hit_direction().unwrap_or(dir::UP);
             // `this.item.split(level.getRandom().nextInt(21) + 10)` (`BrushableBlockEntity`).
-            let drop = be.take_drop(&mut |table: &str, seed: i64| roll(table, seed, &ctx, &fallback), &mut || {
-                server.level_mut(level).world_ticks.random.next_int_bound(21) + 10
-            });
+            let drop = if be.loot_table().is_none() {
+                be.take_drop(
+                    &mut |_, _| beichen_world::items_nbt::empty_stack(),
+                    &mut || server.level_mut(level).world_ticks.random.next_int_bound(21) + 10,
+                )
+            } else {
+                let split = server.level_mut(level).world_ticks.random.next_int_bound(21) + 10;
+                be.take_drop(
+                    &mut |table: &str, seed: i64| {
+                        roll_with_hook(server, level, eid, table, seed, &ctx)
+                    },
+                    &mut || split,
+                )
+            };
             write_back(server, level, pos, be);
             if let Some(stack) = drop {
                 spawn_drop(server, level, pos, hit_dir, stack);
@@ -199,7 +205,6 @@ fn brush_entity(server: &mut beichen_state::ServerState, eid: i32, level: LevelI
             items::hurt_hand(server, eid, hand, 1);
         }
     }
-    server.put_loot_stream(level, fallback.into_inner());
 }
 
 /// `BrushableBlockEntity.dropContent`'s `ItemEntity`: one stack at the
@@ -286,8 +291,16 @@ impl mc_loot::LootRng for VanillaRng<'_> {
 }
 
 /// `unpackLootTable` (`BrushableBlockEntity`): the archaeology table
-/// rolled with the `ARCHAEOLOGY` context. Keeps the first stack.
-fn roll(table: &str, seed: i64, ctx: &RollContext, fallback: &RefCell<LootStream>) -> ItemStack {
+/// rolled with the `ARCHAEOLOGY` context, passed through `EventKind::Loot`
+/// (`on_loot_with_host`), keeping the first stack.
+fn roll_with_hook(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    eid: i32,
+    table: &str,
+    seed: i64,
+    ctx: &RollContext,
+) -> ItemStack {
     let empty = beichen_world::items_nbt::empty_stack();
     let Some(loot) = ctx.tables.get(table) else { return empty };
     let player = mc_loot::EntityInfo {
@@ -307,7 +320,7 @@ fn roll(table: &str, seed: i64, ctx: &RollContext, fallback: &RefCell<LootStream
         day_time: Some(ctx.day_time),
         ..Default::default()
     };
-    let drops = if seed != 0 {
+    let mut drops = if seed != 0 {
         let mut rng = mc_random::RandomSource::create(seed);
         mc_loot::eval_table_with_tables_and_enchantments(
             loot,
@@ -317,15 +330,19 @@ fn roll(table: &str, seed: i64, ctx: &RollContext, fallback: &RefCell<LootStream
             &mut VanillaRng(&mut rng),
         )
     } else {
-        let mut stream = fallback.borrow_mut();
-        mc_loot::eval_table_with_tables_and_enchantments(
+        let sequence = ctx.tables.named_random_sequence(table);
+        let mut stream = server.take_loot_stream(level, sequence.as_deref());
+        let drops = mc_loot::eval_table_with_tables_and_enchantments(
             loot,
             &lc,
             Some(&ctx.tables),
             &ctx.enchantments,
             &mut stream.rng(),
-        )
+        );
+        server.put_loot_stream(level, stream);
+        drops
     };
+    crate::chest_loot::dispatch_loot_hook(server, table, Some(eid), Some(&ctx.brush), &mut drops);
     drops.into_iter().next().unwrap_or(empty)
 }
 

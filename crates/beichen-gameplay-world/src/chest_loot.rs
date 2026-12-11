@@ -247,7 +247,7 @@ pub fn unpack_loot_table(
         .and_then(|eid| server.players_mut().players.get_mut(&eid))
         .map(|p| p.attributes.value("luck") as f32)
         .unwrap_or(0.0);
-    fill_pending(server, level, origin, &table, seed, info.as_ref(), luck, &mut slots);
+    fill_pending_for(server, level, origin, &table, seed, player_id, info.as_ref(), luck, &mut slots);
     // `setLootTable(null)` + `ContainerHelper.saveAllItems` on the
     // next save: the block entity now owns plain `Items`.
     let mut be = be;
@@ -356,7 +356,7 @@ pub fn unpack_entity_loot_table(server: &mut beichen_state::ServerState, eid: i3
         .map(|p| p.attributes.value("luck") as f32)
         .unwrap_or(0.0);
     let mut slots = vec![items_nbt::empty_stack(); size];
-    fill_pending(server, level, origin, &table, seed, info.as_ref(), luck, &mut slots);
+    fill_pending_for(server, level, origin, &table, seed, player_id, info.as_ref(), luck, &mut slots);
     // `setContainerLootTable(null)` + `ContainerHelper.saveAllItems`
     // on the next save: the entity now owns plain `Items`.
     if let Some(e) = server.entity_of_mut(eid) {
@@ -408,8 +408,48 @@ pub fn drop_entity_contents(server: &mut beichen_state::ServerState, eid: i32) -
     true
 }
 
+/// Canonicalize a loot table identifier so unnamespaced NBT values such as
+/// `"chests/ancient_city"` match plugin checks for `"minecraft:chests/ancient_city"`.
+pub(crate) fn canonical_loot_table(table: &str) -> std::borrow::Cow<'_, str> {
+    if table.contains(':') {
+        std::borrow::Cow::Borrowed(table)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{table}"))
+    }
+}
+
+/// Dispatch `EventKind::Loot` (`on_loot_with_host`) when a listener is
+/// installed, allowing plugins/addons to filter, modify, or replace generated
+/// stacks before they enter a container or drop.
+pub(crate) fn dispatch_loot_hook(
+    server: &mut beichen_state::ServerState,
+    table: &str,
+    killer: Option<i32>,
+    tool: Option<&ItemStack>,
+    drops: &mut Vec<ItemStack>,
+) {
+    if !server.listens(beichen_state::hooks::EventKind::Loot) {
+        return;
+    }
+    let table = canonical_loot_table(table);
+    let mut info = beichen_state::hooks::LootInfo {
+        table: &table,
+        killer,
+        tool,
+        killed_by_lightning: false,
+        victim_is_baby: false,
+        drops,
+    };
+    let mut g = server.take_game_slot();
+    if let Some(mode) = g.as_mut() {
+        mode.on_loot_with_host(server.as_host_ops_mut(), &mut info);
+    }
+    let _ = server.swap_game_slot(g);
+}
+
 /// The unpack half shared by the block hosts and the entity hosts: evaluate
-/// `table` (seed `0` = the level stream) and fill `slots`.
+/// `table` (seed `0` = the level stream), fire `EventKind::Loot` if listened,
+/// and fill `slots`.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_pending(
     server: &mut beichen_state::ServerState,
@@ -417,6 +457,21 @@ pub fn fill_pending(
     origin: [f64; 3],
     table: &str,
     seed: i64,
+    info: Option<&mc_loot::EntityInfo<'_>>,
+    luck: f32,
+    slots: &mut [ItemStack],
+) {
+    fill_pending_for(server, level, origin, table, seed, None, info, luck, slots);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_pending_for(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    origin: [f64; 3],
+    table: &str,
+    seed: i64,
+    player_id: Option<i32>,
     info: Option<&mc_loot::EntityInfo<'_>>,
     luck: f32,
     slots: &mut [ItemStack],
@@ -441,6 +496,8 @@ pub fn fill_pending(
     // The level's environment lookup (`LootContext.getLevel()`): the dimension layer of this level.
     let dimension = server.level(level).dimension_name.clone();
     let environment = crate::loot_environment::DimensionAttributes { dimension: &dimension };
+    let listens_loot = server.listens(beichen_state::hooks::EventKind::Loot);
+    let mut generated = None;
     {
         let mut rng = match stream.as_mut() {
             Some(stream) => PendingRng::Stream(stream.rng()),
@@ -468,11 +525,104 @@ pub fn fill_pending(
             day_time: Some(day_time),
             ..Default::default()
         };
-        tables.fill_table_with_enchantments(def, &ctx, &enchantments, &mut rng, slots);
+        if listens_loot {
+            generated = Some(mc_loot::eval_table_with_tables_and_enchantments(
+                def,
+                &ctx,
+                Some(&tables),
+                &enchantments,
+                &mut rng,
+            ));
+        } else {
+            tables.fill_table_with_enchantments(def, &ctx, &enchantments, &mut rng, slots);
+        }
     }
     if let Some(stream) = stream {
         server.put_loot_stream(level, stream);
     }
+    if let Some(mut stacks) = generated {
+        dispatch_loot_hook(server, table, player_id, None, &mut stacks);
+        if seed == RANDOMIZE_SEED {
+            let mut stream = server.take_loot_stream(level, sequence.as_deref());
+            distribute_loot_stacks(&mut stacks, &mut stream.rng(), slots);
+            server.put_loot_stream(level, stream);
+        } else {
+            distribute_loot_stacks(&mut stacks, &mut VanillaRng(&mut seeded), slots);
+        }
+    }
+}
+
+/// Vanilla `LootTable.fill` slot distribution (`getAvailableSlots` + `Util.shuffle`
+/// + `shuffleAndSplitItems`), matching `mc_loot::distribute`.
+pub(crate) fn distribute_loot_stacks<R: LootRng>(
+    stacks: &mut Vec<ItemStack>,
+    rng: &mut R,
+    slots: &mut [ItemStack],
+) {
+    let mut available: Vec<usize> = (0..slots.len()).filter(|i| slots[*i].is_empty()).collect();
+    loot_shuffle(&mut available, rng);
+    loot_shuffle_and_split(stacks, available.len(), rng);
+    for stack in stacks.drain(..) {
+        let Some(slot) = available.pop() else { break };
+        slots[slot] = stack;
+    }
+}
+
+fn loot_shuffle<T, R: LootRng>(list: &mut [T], rng: &mut R) {
+    for i in (2..=list.len()).rev() {
+        let swap_to = rng.next_i32(i as i32) as usize;
+        list.swap(i - 1, swap_to.min(i - 1));
+    }
+}
+
+fn loot_mth_next_int<R: LootRng>(rng: &mut R, min: i32, max: i32) -> i32 {
+    if min >= max {
+        min
+    } else {
+        rng.next_i32(max - min + 1) + min
+    }
+}
+
+fn loot_shuffle_and_split<R: LootRng>(
+    result: &mut Vec<ItemStack>,
+    available_slots: usize,
+    rng: &mut R,
+) {
+    let mut splittable: Vec<ItemStack> = Vec::new();
+    let mut i = 0;
+    while i < result.len() {
+        let stack = result[i].clone();
+        if stack.is_empty() {
+            result.remove(i);
+        } else if stack.count > 1 {
+            splittable.push(stack);
+            result.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    while available_slots as i64 - result.len() as i64 - splittable.len() as i64 > 0
+        && !splittable.is_empty()
+    {
+        let idx = loot_mth_next_int(rng, 0, splittable.len() as i32 - 1) as usize;
+        let mut stack = splittable.remove(idx.min(splittable.len() - 1));
+        let remove = loot_mth_next_int(rng, 1, stack.count / 2).min(stack.count);
+        let mut copy = stack.clone();
+        copy.count = remove;
+        stack.count -= remove;
+        if stack.count > 1 && rng.next_bool() {
+            splittable.push(stack);
+        } else if !stack.is_empty() {
+            result.push(stack);
+        }
+        if copy.count > 1 && rng.next_bool() {
+            splittable.push(copy);
+        } else if !copy.is_empty() {
+            result.push(copy);
+        }
+    }
+    result.extend(splittable);
+    loot_shuffle(result, rng);
 }
 
 /// The two RNG shapes `LootContext.getRandom()` can hand out: a seeded
@@ -525,6 +675,40 @@ pub fn unpack_for_drop(
     thundering: bool,
     day_time: i64,
 ) -> Option<Vec<ItemStack>> {
+    unpack_for_drop_with_hook(
+        level,
+        rng,
+        pos,
+        size,
+        tables,
+        enchantments,
+        modifiers,
+        predicates,
+        raining,
+        thundering,
+        day_time,
+        |_, _| {},
+    )
+}
+
+/// [`unpack_for_drop`] with an `on_loot(table, &mut stacks)` hook invoked
+/// between table evaluation and container slot distribution so breaking an
+/// unopened loot chest cannot bypass `LootGenerate` modifiers.
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_for_drop_with_hook(
+    level: &beichen_world::state::World,
+    rng: &mut impl LootRng,
+    pos: BlockPos,
+    size: usize,
+    tables: &LootTables,
+    enchantments: &mc_rules::enchant::Enchantments,
+    modifiers: &beichen_state::item_modifier_library::ItemModifierLibrary,
+    predicates: &beichen_state::predicate_library::PredicateLibrary,
+    raining: bool,
+    thundering: bool,
+    day_time: i64,
+    mut on_loot: impl FnMut(&str, &mut Vec<ItemStack>),
+) -> Option<Vec<ItemStack>> {
     let be = level.block_entity(pos)?;
     let (table, seed) = items_nbt::pending_loot_table(be)?;
     let mut slots = items_nbt::items_from_be(be, size);
@@ -541,11 +725,149 @@ pub fn unpack_for_drop(
         day_time: Some(day_time),
         ..Default::default()
     };
+    let canonical = canonical_loot_table(&table);
     if seed != RANDOMIZE_SEED {
         let mut seeded = RandomSource::create(seed);
-        tables.fill_table_with_enchantments(def, &ctx, enchantments, &mut VanillaRng(&mut seeded), &mut slots);
+        let mut seeded_rng = VanillaRng(&mut seeded);
+        let mut generated = mc_loot::eval_table_with_tables_and_enchantments(
+            def,
+            &ctx,
+            Some(tables),
+            enchantments,
+            &mut seeded_rng,
+        );
+        on_loot(&canonical, &mut generated);
+        distribute_loot_stacks(&mut generated, &mut seeded_rng, &mut slots);
     } else {
-        tables.fill_table_with_enchantments(def, &ctx, enchantments, rng, &mut slots);
+        let mut generated = mc_loot::eval_table_with_tables_and_enchantments(
+            def,
+            &ctx,
+            Some(tables),
+            enchantments,
+            rng,
+        );
+        on_loot(&canonical, &mut generated);
+        distribute_loot_stacks(&mut generated, rng, &mut slots);
     }
     Some(slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::item::Item;
+
+    fn stack_of(name: &str, count: i32) -> ItemStack {
+        ItemStack {
+            item: Item::from_name(name).expect("valid item name"),
+            count,
+            patch: Default::default(),
+        }
+    }
+
+    #[test]
+    fn canonical_loot_table_normalizes_bare_and_namespaced_ids() {
+        assert_eq!(
+            canonical_loot_table("chests/ancient_city"),
+            "minecraft:chests/ancient_city"
+        );
+        assert_eq!(
+            canonical_loot_table("minecraft:chests/ancient_city"),
+            "minecraft:chests/ancient_city"
+        );
+        assert_eq!(
+            canonical_loot_table("custom:chests/boss"),
+            "custom:chests/boss"
+        );
+    }
+
+    #[test]
+    fn distribute_loot_stacks_respects_existing_slots_and_hook_filtering() {
+        let mut slots = vec![items_nbt::empty_stack(); 9];
+        // Pre-populate slot 0 to verify distribution only targets empty slots.
+        slots[0] = stack_of("minecraft:diamond", 1);
+
+        let mut generated = vec![
+            stack_of("minecraft:enchanted_golden_apple", 1),
+            stack_of("minecraft:coal", 4),
+            items_nbt::empty_stack(),
+        ];
+        // Simulate a LootGenerate nerf removing Enchanted Golden Apples.
+        generated.retain(|s| s.item.name() != "minecraft:enchanted_golden_apple");
+
+        let mut rng = RandomSource::create(42);
+        distribute_loot_stacks(&mut generated, &mut VanillaRng(&mut rng), &mut slots);
+
+        assert_eq!(slots[0].item.name(), "minecraft:diamond");
+        assert!(
+            !slots
+                .iter()
+                .any(|s| s.item.name() == "minecraft:enchanted_golden_apple"),
+            "filtered enchanted golden apple must not appear in chest slots"
+        );
+        let total_coal: i32 = slots
+            .iter()
+            .filter(|s| s.item.name() == "minecraft:coal")
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(total_coal, 4);
+    }
+
+    #[test]
+    fn unpack_for_drop_with_hook_filters_ancient_city_chest_loot() {
+        let Ok(tables) = LootTables::vanilla() else {
+            // Skip gracefully when vanilla-data has not been extracted in CI.
+            return;
+        };
+        if tables.get("minecraft:chests/ancient_city").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("beichen-chest-loot-test-{}", std::process::id()));
+        let mut world = beichen_world::state::World::open(dir.clone(), None).expect("open temp world");
+        world.insert_offline_chunk(mc_world::Chunk::new(
+            mc_data::math::ChunkPos::new(0, 0),
+            mc_world::chunk::HeightRange::OVERWORLD,
+        ));
+        let pos = BlockPos::new(8, 64, 8);
+        let mut be = mc_nbt::Compound::new();
+        be.put_str("id", "minecraft:chest");
+        be.put_str("LootTable", "chests/ancient_city");
+        be.put_long("LootTableSeed", 12345);
+        world.set_block_entity(pos, be);
+
+        let enchantments = mc_rules::enchant::registry();
+        let modifiers = beichen_state::item_modifier_library::ItemModifierLibrary::default();
+        let predicates = beichen_state::predicate_library::PredicateLibrary::default();
+        let mut rng = RandomSource::create(99);
+        let mut saw_table = None;
+        let mut hook_called = false;
+        let slots = unpack_for_drop_with_hook(
+            &world,
+            &mut VanillaRng(&mut rng),
+            pos,
+            27,
+            &tables,
+            enchantments,
+            &modifiers,
+            &predicates,
+            false,
+            false,
+            0,
+            |table, drops| {
+                hook_called = true;
+                saw_table = Some(table.to_string());
+                assert!(!drops.is_empty(), "ancient_city chest should roll loot");
+                // Replace all loot with a single golden apple to prove mutation sticks.
+                drops.clear();
+                drops.push(stack_of("minecraft:golden_apple", 1));
+            },
+        )
+        .expect("pending chest loot unpacked");
+
+        assert!(hook_called);
+        assert_eq!(saw_table.as_deref(), Some("minecraft:chests/ancient_city"));
+        let non_empty: Vec<&ItemStack> = slots.iter().filter(|s| !s.is_empty()).collect();
+        assert_eq!(non_empty.len(), 1);
+        assert_eq!(non_empty[0].item.name(), "minecraft:golden_apple");
+    }
 }
