@@ -1214,10 +1214,11 @@ pub fn potion_mob_targets_in(level: &mut Level, bb: &Aabb) -> Vec<(i32, Aabb, bo
     out
 }
 
-/// Encode `ClientboundSetEquipmentPacket` body for an entity's 7 standard equipment slots.
+/// Encode `ClientboundSetEquipmentPacket` body for all 8 equipment slots of an
+/// entity (hands, armor, animal body armor and the saddle slot 7).
 pub fn encode_set_equipment(eid: i32, equipment: &[ItemStack; 8]) -> Bytes {
     use beichen_player::entity::living::{
-        SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND, SLOT_OFFHAND,
+        SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND, SLOT_OFFHAND, SLOT_SADDLE,
     };
     use mc_protocol::item::{EquipmentSlot, Slot};
     use mc_protocol::packets::play_clientbound_world as wp;
@@ -1230,6 +1231,7 @@ pub fn encode_set_equipment(eid: i32, equipment: &[ItemStack; 8]) -> Bytes {
         (EquipmentSlot::Chest, SLOT_CHEST),
         (EquipmentSlot::Head, SLOT_HEAD),
         (EquipmentSlot::Body, SLOT_BODY),
+        (EquipmentSlot::Saddle, SLOT_SADDLE),
     ]
     .into_iter()
     .map(|(slot, idx)| {
@@ -1243,4 +1245,29 @@ pub fn encode_set_equipment(eid: i32, equipment: &[ItemStack; 8]) -> Bytes {
     let mut body = Vec::with_capacity(64);
     wp::SetEquipment { entity: eid, slots }.encode(&mut body);
     Bytes::from(body)
+}
+
+#[cfg(test)]
+mod set_equipment_tests {
+    use super::*;
+    use mc_protocol::item::EquipmentSlot;
+
+    #[test]
+    fn encode_set_equipment_carries_all_eight_slots_including_saddle() {
+        use beichen_player::entity::living::{empty_stack, SLOT_SADDLE};
+        let mut equipment: [ItemStack; 8] = std::array::from_fn(|_| empty_stack());
+        let saddle = mc_data::item::Item::from_name("minecraft:saddle").expect("saddle item");
+        equipment[SLOT_SADDLE] = ItemStack { item: saddle, count: 1, patch: Default::default() };
+        let body = encode_set_equipment(42, &equipment);
+        let mut r: &[u8] = &body;
+        let pkt = <mc_protocol::packets::play_clientbound_world::SetEquipment as mc_protocol::Decode>::decode(&mut r)
+            .expect("decodes");
+        assert!(r.is_empty(), "trailing bytes");
+        assert_eq!(pkt.entity, 42);
+        assert_eq!(pkt.slots.len(), 8);
+        let last = pkt.slots.last().unwrap();
+        assert_eq!(last.slot, EquipmentSlot::Saddle);
+        assert_eq!(last.stack.0.as_ref().map(|s| s.item), Some(saddle));
+        assert!(pkt.slots[..7].iter().all(|e| e.stack.0.is_none()));
+    }
 }

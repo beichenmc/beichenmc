@@ -460,6 +460,8 @@ impl RaidExt for Raid {
                 r.patrol_leader = true;
             }
         }
+        // The banner goes on an already-paired raider (`handleEquipmentChanges`).
+        crate::mobs::broadcast_mob_equipment(server, eid);
         self.dirty = true;
     }
 
@@ -2484,6 +2486,7 @@ pub fn raider_eids(server: &mut beichen_state::ServerState, level: LevelId, id: 
 /// it creates is the one that gets the flag.
 pub fn spawn_leader(server: &mut beichen_state::ServerState, level: LevelId, pos: Vec3) -> Option<i32> {
     let eid = crate::mobs::spawn_mob_with_reason(server, level, "minecraft:pillager", pos, "command")?;
+    let before = crate::mobs::MobSyncSnapshot::capture(server, eid);
     if let Some(e) = server.entity_of_mut(eid)
         && let EntData::Mob(mob) = &mut e.data
     {
@@ -2494,6 +2497,10 @@ pub fn spawn_leader(server: &mut beichen_state::ServerState, level: LevelId, pos
         if let Some(banner) = ominous_banner_item() {
             mob.living.equipment[beichen_player::entity::living::SLOT_HEAD] = banner;
         }
+    }
+    // Crossbow + banner were written after pairing.
+    if let Some(before) = before {
+        crate::mobs::sync_mob_since(server, eid, &before);
     }
     Some(eid)
 }

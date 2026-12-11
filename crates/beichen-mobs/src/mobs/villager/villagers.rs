@@ -3987,7 +3987,7 @@ pub fn on_death(server: &mut beichen_state::ServerState, eid: i32, killer: Optio
 /// HOME, JOB_SITE, POTENTIAL_JOB_SITE and MEETING_POINT: a claimed POI is
 /// released only while its block still has a POI type the memory accepts
 /// (`POI_MEMORIES`, `Villager`).
-fn release_all_pois(server: &mut beichen_state::ServerState, eid: i32) {
+pub(crate) fn release_all_pois(server: &mut beichen_state::ServerState, eid: i32) {
     let level = server.entity_level(eid);
     let (home, meeting, job_site, potential_job_site, profession) = {
         let Some(e) = server.entity_of(eid) else { return };
@@ -4073,6 +4073,9 @@ pub fn thunder_hit(server: &mut beichen_state::ServerState, eid: i32) -> bool {
     if crate::spawning::difficulty_is_peaceful(server) || MobData::new("minecraft:witch").is_none() {
         return false;
     }
+    // A trading player's merchant screen belongs to the villager body that is
+    // about to be replaced: close it first, as the zombie conversion does.
+    crate::merchant::stop_trading(server, eid);
     // The release reads only the villager's memories and profession, which the
     // conversion below replaces, so it runs before the swap.
     release_all_pois(server, eid);

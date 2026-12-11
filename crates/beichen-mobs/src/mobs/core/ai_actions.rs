@@ -960,8 +960,15 @@ pub fn convert_mob_then(
             apply_effect_mob(server, eid, inst);
         }
     }
+    // `finish` writes state (zombie villager type/profession/level, rolled
+    // weapons, persistence) after `retrack_type` already re-paired the new
+    // body, so whatever it changes is resent as one diff.
+    let before_finish = MobSyncSnapshot::capture(server, eid);
     finish(server, eid);
-    broadcast_mob_equipment(server, eid);
+    match before_finish {
+        Some(before) => sync_mob_since(server, eid, &before),
+        None => broadcast_mob_equipment(server, eid),
+    }
     dropped_eids
 }
 
@@ -1056,8 +1063,158 @@ pub(crate) fn replace_mob_body(server: &mut beichen_state::ServerState, eid: i32
         e.meta_dirty.clear();
         e.meta_rev = e.meta_rev.wrapping_add(1);
     }
+    forget_converted_entity(server, eid);
     crate::entities::retrack_type(server, eid);
     true
+}
+
+/// Drop one entity id from a brain's memories: single-entity memories
+/// (`ATTACK_TARGET`, `HURT_BY_ENTITY`, `ANGRY_AT`, `AVOID_TARGET`,
+/// `BREED_TARGET`, entity look/walk targets, …) are erased; entity lists
+/// (`NEAREST_LIVING_ENTITIES`, `NEAREST_VISIBLE_*`) lose the id.
+pub(crate) fn brain_forget_entity(brain: &mut mc_ai::brain::Brain, id: i32) {
+    let mut erase: Vec<MemoryModuleType> = Vec::new();
+    for (ty, slot) in brain.memories.iter_mut() {
+        let Some(value) = slot.value.as_mut() else { continue };
+        match value {
+            MemoryValue::Entity(x) if *x == id => erase.push(*ty),
+            MemoryValue::LookTarget(t) if t.entity_id == Some(id) => erase.push(*ty),
+            MemoryValue::WalkTarget(w) if w.target.entity_id == Some(id) => erase.push(*ty),
+            MemoryValue::EntityList(list) => list.retain(|x| *x != id),
+            MemoryValue::NearestVisible(n) => n.ids.retain(|x| *x != id),
+            _ => {}
+        }
+    }
+    for ty in erase {
+        brain.erase(ty);
+    }
+}
+
+/// `Mob.convertTo` discards the old entity and adds a NEW one, so every
+/// reference the rest of the level held to the old body dies with it: mobs
+/// lose it as their target / attacker / last victim / brain memory / anger
+/// target, wither heads stop aiming at it, wardens forget it as a suspect,
+/// fishing hooks unhook, and spectators riding its camera snap back.
+///
+/// This port converts in place (same `eid`, same `uuid`), so without this
+/// pass a zombie chasing a villager keeps attacking the zombie villager the
+/// villager just became, the zombie villager's `HurtByTargetGoal` answers and
+/// `alertOthers` drags the whole zombie family into the fight (and iron golems
+/// keep killing freshly cured villagers).
+///
+/// One pass over the level's entities plus the online players, only on a
+/// conversion (never per tick).
+pub(crate) fn forget_converted_entity(server: &mut beichen_state::ServerState, eid: i32) {
+    let Some((level, uuid)) = server.entity_of(eid).map(|e| (e.level, e.uuid)) else { return };
+    // Mobs targeting the old body go through the full `setTarget(null)` path
+    // (enderman creepy/stared flags, fox defence, …).
+    let targeting: Vec<i32> = server
+        .level(level)
+        .entities
+        .iter()
+        .filter(|o| o.eid != eid)
+        .filter(|o| matches!(&o.data, EntData::Mob(m) if m.ai.state.target.as_ref().is_some_and(|t| t.id == eid)))
+        .map(|o| o.eid)
+        .collect();
+    for other in targeting {
+        set_mob_target(server, other, None);
+    }
+    let mut wardens: Vec<i32> = Vec::new();
+    for other in server.level_mut(level).entities.iter_mut() {
+        if other.eid == eid {
+            continue;
+        }
+        match &mut other.data {
+            EntData::Mob(mob) => {
+                let st = &mut mob.ai.state;
+                if st.target.as_ref().is_some_and(|t| t.id == eid) {
+                    st.target = None;
+                }
+                if st.last_hurt_by_mob.as_ref().is_some_and(|t| t.id == eid) {
+                    st.last_hurt_by_mob = None;
+                }
+                if st.last_hurt_mob.as_ref().is_some_and(|t| t.id == eid) {
+                    st.last_hurt_mob = None;
+                }
+                if mob.living.last_hurt_mob.is_some_and(|(id, _)| id == eid) {
+                    mob.living.last_hurt_mob = None;
+                }
+                if mob.living.last_hurt_by_mob_uuid == Some(uuid) {
+                    mob.living.last_hurt_by_mob_uuid = None;
+                    mob.living.last_hurt_by_mob_ticks = 0;
+                }
+                if let Some(brain) = mob.ai.brain.as_mut() {
+                    brain_forget_entity(brain, eid);
+                }
+                let mut wither_meta: [Option<u8>; 3] = [None; 3];
+                match &mut mob.variant {
+                    MobVariant::Bee { anger_target, angry_at, .. }
+                    | MobVariant::Wolf { anger_target, angry_at, .. }
+                    | MobVariant::Enderman { anger_target, angry_at, .. }
+                    | MobVariant::IronGolem { anger_target, angry_at, .. } => {
+                        if *anger_target == Some(eid) {
+                            *anger_target = None;
+                        }
+                        if *angry_at == Some(uuid) {
+                            *angry_at = None;
+                        }
+                    }
+                    MobVariant::ZombifiedPiglin { anger_target, .. } | MobVariant::PolarBear { anger_target, .. } => {
+                        if *anger_target == Some(eid) {
+                            *anger_target = None;
+                        }
+                    }
+                    MobVariant::Wither { target_a, target_b, target_c, .. } => {
+                        for (i, t) in [target_a, target_b, target_c].into_iter().enumerate() {
+                            if *t == eid {
+                                *t = 0;
+                                wither_meta[i] = Some(16 + i as u8);
+                            }
+                        }
+                    }
+                    MobVariant::Warden { .. } => wardens.push(other.eid),
+                    _ => {}
+                }
+                for index in wither_meta.into_iter().flatten() {
+                    other.push_meta(mc_protocol::metadata::EntityDataItem::new(
+                        index,
+                        mc_protocol::metadata::EntityDataValue::Int(0),
+                    ));
+                }
+            }
+            EntData::FishingBobber { hooked_in, state, .. } if *hooked_in == Some(eid) => {
+                // `FishingHook.tick`: a hooked entity that is gone unhooks the
+                // bobber and puts it back in flight.
+                *hooked_in = None;
+                *state = beichen_player::entity::store::FishHookState::Flying;
+                other.push_meta(mc_protocol::metadata::EntityDataItem::new(
+                    8,
+                    mc_protocol::metadata::EntityDataValue::Int(0),
+                ));
+            }
+            _ => {}
+        }
+    }
+    for warden in wardens {
+        crate::mobs::warden::clear_anger(server, warden, eid);
+    }
+    let mut cameras: Vec<i32> = Vec::new();
+    for (pid, p) in server.players_mut().players.iter_mut() {
+        if p.last_hurt_by_mob.is_some_and(|(id, _)| id == eid) {
+            p.last_hurt_by_mob = None;
+        }
+        if p.last_hurt_mob.is_some_and(|(id, _)| id == eid) {
+            p.last_hurt_mob = None;
+        }
+        if p.camera == Some(eid) {
+            cameras.push(*pid);
+        }
+    }
+    // The client already loses the camera entity with `RemoveEntities`; the
+    // spectator goes back to its own view (`setCamera(this)`).
+    for pid in cameras {
+        beichen_combat::spectator::set_camera(server, pid, None);
+    }
 }
 
 /// `Mob.aiStep`'s loot pass (`Mob`):
@@ -1502,6 +1659,20 @@ pub(crate) fn held_item_stack(held: mc_ai::HeldItem) -> ItemStack {
     }
 }
 
+/// Every protocol equipment slot (`EquipmentSlot` ids 0..=7) paired with the
+/// living-equipment index it is stored at. The saddle slot (7) is what tells
+/// the client a strider/pig/horse is saddled (steering + `MoveVehicle`).
+pub(crate) const PROTOCOL_EQUIPMENT_SLOTS: [(mc_protocol::item::EquipmentSlot, usize); 8] = [
+    (mc_protocol::item::EquipmentSlot::MainHand, beichen_player::entity::living::SLOT_MAINHAND),
+    (mc_protocol::item::EquipmentSlot::OffHand, beichen_player::entity::living::SLOT_OFFHAND),
+    (mc_protocol::item::EquipmentSlot::Feet, beichen_player::entity::living::SLOT_FEET),
+    (mc_protocol::item::EquipmentSlot::Legs, beichen_player::entity::living::SLOT_LEGS),
+    (mc_protocol::item::EquipmentSlot::Chest, beichen_player::entity::living::SLOT_CHEST),
+    (mc_protocol::item::EquipmentSlot::Head, beichen_player::entity::living::SLOT_HEAD),
+    (mc_protocol::item::EquipmentSlot::Body, beichen_player::entity::living::SLOT_BODY),
+    (mc_protocol::item::EquipmentSlot::Saddle, beichen_player::entity::living::SLOT_SADDLE),
+];
+
 /// Broadcast the store mob's equipment to its tracking players —
 /// `LivingEntity.handleEquipmentChanges` (`LivingEntity`)
 /// pushes `ClientboundSetEquipmentPacket` to `sendToTrackingPlayers`.
@@ -1509,20 +1680,77 @@ pub fn broadcast_mob_equipment(server: &mut beichen_state::ServerState, eid: i32
     let slots: Vec<(mc_protocol::item::EquipmentSlot, mc_protocol::item::ItemStack)> = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
-        [
-            (mc_protocol::item::EquipmentSlot::MainHand, beichen_player::entity::living::SLOT_MAINHAND),
-            (mc_protocol::item::EquipmentSlot::OffHand, beichen_player::entity::living::SLOT_OFFHAND),
-            (mc_protocol::item::EquipmentSlot::Feet, beichen_player::entity::living::SLOT_FEET),
-            (mc_protocol::item::EquipmentSlot::Legs, beichen_player::entity::living::SLOT_LEGS),
-            (mc_protocol::item::EquipmentSlot::Chest, beichen_player::entity::living::SLOT_CHEST),
-            (mc_protocol::item::EquipmentSlot::Head, beichen_player::entity::living::SLOT_HEAD),
-            (mc_protocol::item::EquipmentSlot::Body, beichen_player::entity::living::SLOT_BODY),
-        ]
-        .iter()
-        .map(|(slot, idx)| (*slot, mob.living.equipment[*idx].clone()))
-        .collect()
+        PROTOCOL_EQUIPMENT_SLOTS
+            .iter()
+            .map(|(slot, idx)| (*slot, mob.living.equipment[*idx].clone()))
+            .collect()
     };
     send_set_equipment(server, eid, slots);
+}
+
+/// What a client paired with a mob currently believes about it: its synched
+/// metadata and all 8 equipment slots. Taken before a post-pairing mutation
+/// (spawn finalization, breeding, conversion finish, hatching) so
+/// [`sync_mob_since`] sends only what actually changed.
+pub struct MobSyncSnapshot {
+    meta: Vec<mc_protocol::metadata::EntityDataItem>,
+    equipment: [ItemStack; 8],
+}
+
+impl MobSyncSnapshot {
+    pub fn capture(server: &beichen_state::ServerState, eid: i32) -> Option<Self> {
+        let e = server.entity_of(eid)?;
+        let EntData::Mob(mob) = &e.data else { return None };
+        Some(Self {
+            meta: e.full_meta(),
+            equipment: std::array::from_fn(|i| mob.living.equipment[PROTOCOL_EQUIPMENT_SLOTS[i].1].clone()),
+        })
+    }
+}
+
+/// Diff-before-send resync after a post-pairing mutation: every metadata slot
+/// whose value differs from `before` is queued for the trackers (the same
+/// `SynchedEntityData.set` change guard as `push_meta_if_changed`), and one
+/// `SetEquipment` carrying only the changed slots goes out when any slot moved.
+pub fn sync_mob_since(server: &mut beichen_state::ServerState, eid: i32, before: &MobSyncSnapshot) {
+    let changed: Vec<(mc_protocol::item::EquipmentSlot, ItemStack)> = {
+        let Some(e) = server.entity_of_mut(eid) else { return };
+        if !matches!(&e.data, EntData::Mob(_)) {
+            return;
+        }
+        e.push_changed_meta_from(&before.meta);
+        let EntData::Mob(mob) = &e.data else { return };
+        PROTOCOL_EQUIPMENT_SLOTS
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, idx))| mob.living.equipment[*idx] != before.equipment[*i])
+            .map(|(_, (slot, idx))| (*slot, mob.living.equipment[*idx].clone()))
+            .collect()
+    };
+    if !changed.is_empty() {
+        send_set_equipment(server, eid, changed);
+    }
+}
+
+/// Unconditional full resync of a mob that was mutated after its pairing
+/// bundle left: every non-default synched slot (baby flag, age, variants,
+/// colours, sizes, …; shared flags excluded like a fresh entity's dirty set)
+/// plus all 8 equipment slots when any is occupied. Use [`sync_mob_since`]
+/// where a snapshot can be taken first; this is the fallback for paths that
+/// cannot (the entity was created and mutated by code outside the caller).
+pub fn broadcast_full_mob_sync(server: &mut beichen_state::ServerState, eid: i32) {
+    let any_equipment = {
+        let Some(e) = server.entity_of_mut(eid) else { return };
+        let EntData::Mob(mob) = &e.data else { return };
+        let any = PROTOCOL_EQUIPMENT_SLOTS.iter().any(|(_, idx)| !mob.living.equipment[*idx].is_empty());
+        for item in e.spawn_dirty_meta() {
+            e.push_meta(item);
+        }
+        any
+    };
+    if any_equipment {
+        broadcast_mob_equipment(server, eid);
+    }
 }
 
 /// `LivingEntity.updatePlayersWithNewEquipment` (`LivingEntity`):
@@ -2594,3 +2822,73 @@ pub fn velocity_rotations(vel: Vec3) -> (f32, f32) {
     )
 }
 
+
+#[cfg(test)]
+mod sync_and_conversion_tests {
+    use super::*;
+    use mc_ai::brain::{Brain, LookTarget, NearestVisibleLivingEntities, WalkTarget};
+
+    #[test]
+    fn protocol_equipment_slots_cover_all_eight_including_saddle() {
+        assert_eq!(PROTOCOL_EQUIPMENT_SLOTS.len(), 8);
+        assert_eq!(
+            PROTOCOL_EQUIPMENT_SLOTS[7],
+            (
+                mc_protocol::item::EquipmentSlot::Saddle,
+                beichen_player::entity::living::SLOT_SADDLE,
+            )
+        );
+    }
+
+    #[test]
+    fn brain_forget_entity_clears_single_targets_and_retains_others() {
+        let mut brain = Brain::new();
+        brain.set(MemoryModuleType::AttackTarget, MemoryValue::Entity(42));
+        brain.set(MemoryModuleType::HurtByEntity, MemoryValue::Entity(42));
+        brain.set(MemoryModuleType::AvoidTarget, MemoryValue::Entity(99));
+        brain.set(
+            MemoryModuleType::LookTarget,
+            MemoryValue::LookTarget(LookTarget {
+                pos: Vec3::ZERO,
+                block_pos: BlockPos::new(0, 0, 0),
+                entity_id: Some(42),
+            }),
+        );
+        brain.set(
+            MemoryModuleType::WalkTarget,
+            MemoryValue::WalkTarget(WalkTarget {
+                target: LookTarget {
+                    pos: Vec3::ZERO,
+                    block_pos: BlockPos::new(0, 0, 0),
+                    entity_id: Some(42),
+                },
+                speed_modifier: 1.0,
+                close_enough_dist: 1,
+            }),
+        );
+        brain.set(
+            MemoryModuleType::NearestLivingEntities,
+            MemoryValue::EntityList(vec![10, 42, 99]),
+        );
+        brain.set(
+            MemoryModuleType::NearestVisibleLivingEntities,
+            MemoryValue::NearestVisible(NearestVisibleLivingEntities { ids: vec![42, 99] }),
+        );
+
+        brain_forget_entity(&mut brain, 42);
+
+        assert!(!brain.has_memory(MemoryModuleType::AttackTarget));
+        assert!(!brain.has_memory(MemoryModuleType::HurtByEntity));
+        assert!(!brain.has_memory(MemoryModuleType::LookTarget));
+        assert!(!brain.has_memory(MemoryModuleType::WalkTarget));
+        assert_eq!(brain.get_entity(MemoryModuleType::AvoidTarget), Some(99));
+        match brain.get(MemoryModuleType::NearestLivingEntities) {
+            Some(MemoryValue::EntityList(ids)) => assert_eq!(ids, &[10, 99]),
+            other => panic!("unexpected NearestLivingEntities: {other:?}"),
+        }
+        match brain.get(MemoryModuleType::NearestVisibleLivingEntities) {
+            Some(MemoryValue::NearestVisible(v)) => assert_eq!(v.ids, vec![99]),
+            other => panic!("unexpected NearestVisibleLivingEntities: {other:?}"),
+        }
+    }
+}

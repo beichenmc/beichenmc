@@ -122,7 +122,8 @@ fn triangle(random: &mut mc_random::GameRng, mode: f64, deviation: f64) -> f64 {
 /// for 60 ticks, persistent, tamed and age 0.
 fn spawn_trap_horse(server: &mut beichen_state::ServerState, level: LevelId, feet: Vec3, difficulty: &DifficultyInstance) -> Option<i32> {
     let horse = mobs::spawn_mob_with_reason(server, level, "minecraft:skeleton_horse", feet, "trap")?;
-    crate::spawning::finalize_spawn_for_reason(server, horse, difficulty, None, "trap");
+    let before = mobs::MobSyncSnapshot::capture(server, horse);
+    crate::spawning::finalize_spawn_unsynced(server, horse, difficulty, None, "trap");
     if let Some(m) = mob_mut(server, horse) {
         m.persistence_required = true;
         m.age = 0;
@@ -133,6 +134,10 @@ fn spawn_trap_horse(server: &mut beichen_state::ServerState, level: LevelId, fee
     if let Some(e) = server.entity_of_mut(horse) {
         e.invulnerable_time = LIGHTNING_INVULNERABLE_TICKS;
     }
+    // Age/tame flags written after pairing reach the trackers as one diff.
+    if let Some(before) = before {
+        mobs::sync_mob_since(server, horse, &before);
+    }
     Some(horse)
 }
 
@@ -142,7 +147,8 @@ fn spawn_trap_horse(server: &mut beichen_state::ServerState, level: LevelId, fee
 /// `minecraft:mob_spawn_equipment` (`enchant`).
 fn spawn_trap_skeleton(server: &mut beichen_state::ServerState, level: LevelId, feet: Vec3, difficulty: &DifficultyInstance) -> Option<i32> {
     let skeleton = mobs::spawn_mob_with_reason(server, level, "minecraft:skeleton", feet, "trap")?;
-    crate::spawning::finalize_spawn_for_reason(server, skeleton, difficulty, None, "trap");
+    let before = mobs::MobSyncSnapshot::capture(server, skeleton);
+    crate::spawning::finalize_spawn_unsynced(server, skeleton, difficulty, None, "trap");
     if let Some(e) = server.entity_of_mut(skeleton) {
         e.invulnerable_time = LIGHTNING_INVULNERABLE_TICKS;
     }
@@ -158,6 +164,10 @@ fn spawn_trap_skeleton(server: &mut beichen_state::ServerState, level: LevelId, 
     let special = difficulty.special_multiplier();
     enchant_slot(server, skeleton, SLOT_MAINHAND, special);
     enchant_slot(server, skeleton, SLOT_HEAD, special);
+    // Helmet + enchanted gear written after pairing: one equipment diff.
+    if let Some(before) = before {
+        mobs::sync_mob_since(server, skeleton, &before);
+    }
     Some(skeleton)
 }
 

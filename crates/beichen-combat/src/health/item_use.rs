@@ -307,7 +307,9 @@ pub fn hurt_equipment_slot(
         mc_rules::attributes::EquipmentSlot::Legs => 7,
         mc_rules::attributes::EquipmentSlot::Feet => 8,
         mc_rules::attributes::EquipmentSlot::Offhand => 45,
-        mc_rules::attributes::EquipmentSlot::Mainhand | mc_rules::attributes::EquipmentSlot::Body => {
+        mc_rules::attributes::EquipmentSlot::Mainhand
+        | mc_rules::attributes::EquipmentSlot::Body
+        | mc_rules::attributes::EquipmentSlot::Saddle => {
             36 + p.inventory.selected as usize
         }
     };

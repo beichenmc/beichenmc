@@ -109,23 +109,24 @@ pub fn drain_spawn_requests(server: &mut Server) {
                         pos.y as f64,
                         pos.z as f64 + 0.3,
                     );
-                    if let Some(eid) = crate::gameplay::mobs::spawn_mob_with_reason(
+                    // Built, aged and homed BEFORE `add_mob` pairs it, so the
+                    // pairing bundle already carries the baby flag (adding
+                    // first and aging after left hatchlings adult-sized on
+                    // every client).
+                    if let Some(mut mob) = crate::gameplay::mobs::create_mob(
                         server,
                         lid,
                         "minecraft:turtle",
                         feet,
                         "breeding",
                     ) {
-                        if let Some(e) = server.entity_of_mut(eid) {
-                            if let crate::entity::store::EntData::Mob(mob) = &mut e.data {
-                                mob.age = -24000;
-                                // `Turtle.setHomePos` (`Turtle`) — the
-                                // port keeps the home cell only for the
-                                // creaking variant, so the hatch point is
-                                // recorded on the AI state instead.
-                                mob.ai.state.home_pos = pos;
-                            }
-                        }
+                        mob.age = -24000;
+                        // `Turtle.setHomePos` (`Turtle`) — the
+                        // port keeps the home cell only for the
+                        // creaking variant, so the hatch point is
+                        // recorded on the AI state instead.
+                        mob.ai.state.home_pos = pos;
+                        crate::gameplay::mobs::add_mob(server, lid, mob, feet, 0.0, 0.0);
                     }
                 }
                 // `NetherPortalBlock.randomTick` (`NetherPortalBlock`): the player check
@@ -180,19 +181,16 @@ pub fn drain_spawn_requests(server: &mut Server) {
                         pos.y as f64,
                         pos.z as f64 + 0.5,
                     );
-                    if let Some(eid) = crate::gameplay::mobs::spawn_mob_with_reason(
+                    // Aged before `add_mob` pairs it (see the turtle hatch).
+                    if let Some(mut mob) = crate::gameplay::mobs::create_mob(
                         server,
                         lid,
                         "minecraft:sniffer",
                         feet,
                         "breeding",
                     ) {
-                        if let Some(e) = server.entity_of_mut(eid) {
-                            if let crate::entity::store::EntData::Mob(mob) = &mut e.data {
-                                mob.age = -48000;
-                            }
-                            e.y_rot = yaw;
-                        }
+                        mob.age = -48000;
+                        crate::gameplay::mobs::add_mob(server, lid, mob, feet, yaw, 0.0);
                     }
                 }
                 // `DriedGhastBlock.spawnGhastling` (`DriedGhastBlock`):

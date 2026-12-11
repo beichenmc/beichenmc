@@ -76,9 +76,21 @@ pub fn handle_interact(
     if !loaded || dead || spectator {
         return;
     }
-    // `player.setShiftKeyDown(packet.usingSecondaryAction())`.
+    // `player.setShiftKeyDown(packet.usingSecondaryAction())` writes the
+    // synched SHIFT shared flag (`Entity.setShiftKeyDown`), not just the raw
+    // key state: readers of `shared_flags::SHIFT` (sneak-gated interactions,
+    // mob detection) and tracking clients must see the same value.
     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
         p.input_shift = using_secondary_action;
+        let sneaking = (p.shared_flag_bits & beichen_player::shared_flags::SHIFT) != 0;
+        if sneaking != using_secondary_action {
+            if using_secondary_action {
+                p.shared_flag_bits |= beichen_player::shared_flags::SHIFT;
+            } else {
+                p.shared_flag_bits &= !beichen_player::shared_flags::SHIFT;
+            }
+            p.meta_dirty = true;
+        }
     }
 
     // `level.getEntityOrPart(packet.entityId())` (`ServerGamePacketListenerImpl`)
@@ -928,6 +940,9 @@ pub fn spawn_child_from_breeding(server: &mut beichen_state::ServerState, parent
     // `getBreedOffspring` + `offspring.setBaby(true); offspring.snapTo(this.getX(), ...)`
     // (`Animal`): the child is created without `finalizeSpawn`.
     let Some(child) = spawn_offspring(server, level, child_type, pos, "breeding") else { return };
+    // The child is paired by `spawn_offspring`; the baby age and inherited
+    // variant below are written afterwards and resent as one diff.
+    let child_before = crate::mobs::MobSyncSnapshot::capture(server, child);
     if let Some(m) = mob_mut(server, child) {
         m.age = -24000;
     }
@@ -953,6 +968,9 @@ pub fn spawn_child_from_breeding(server: &mut beichen_state::ServerState, parent
         let animal = mob_ref(server, parent_a).and_then(|m| m.love_cause);
         let partner = mob_ref(server, parent_b).and_then(|m| m.love_cause);
         crate::mobs::fox::add_breeding_trust(server, child, animal, partner);
+    }
+    if let Some(before) = child_before {
+        crate::mobs::sync_mob_since(server, child, &before);
     }
     // `finalizeSpawnChildFromBreeding` (`Animal`): the breeding cause — this
     // parent's first, then the partner's — gets `BRED_ANIMALS` before the parents reset.
@@ -1012,10 +1030,16 @@ pub fn spawn_egg_offspring(server: &mut beichen_state::ServerState, player_id: i
     let level = server.entity_level(eid);
     let Some(pos) = feet_pos(server, eid) else { return false };
     let Some(child) = egg_offspring(server, eid, name, level, pos) else { return false };
-    // `offspring.setBaby(true)` (`SpawnEggItem`): the child is a baby.
+    // `offspring.setBaby(true)` (`SpawnEggItem`): the child is a baby. For the
+    // zombie family `setBaby` is the synched baby flag plus the `minecraft:baby`
+    // speed modifier (`Zombie.setBaby`), not an age; ageable mobs take
+    // `setAge(-24000)`.
     if let Some(m) = mob_mut(server, child) {
-        m.age = -24000;
+        crate::mobs::set_baby_on_conversion(m);
     }
+    // `egg_offspring` paired the child before the baby flag and the inherited
+    // variant were written: resend its synched state.
+    crate::mobs::broadcast_full_mob_sync(server, child);
     // `spawnEggStack.consume(1, player)` (`SpawnEggItem`).
     use_player_item(server, player_id, hand);
     on_offspring_spawned_from_egg(server, eid, player_id, name, child, level, pos);
@@ -1152,6 +1176,9 @@ fn spawn_equine_child_from_breeding(server: &mut beichen_state::ServerState, par
     else {
         return;
     };
+    // The foal was paired before its baby age and inherited coat/markings were
+    // written by `breed_equine`.
+    crate::mobs::broadcast_full_mob_sync(server, child);
     let level = server.entity_level(parent_a);
     let pos = server
         .entity_of(child)

@@ -62,7 +62,7 @@ use beichen_gameplay_world::entity_core::{
 use beichen_player::Player;
 use beichen_player::entity::living::{
     MobData, MobVariant, SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND,
-    SLOT_OFFHAND,
+    SLOT_OFFHAND, SLOT_SADDLE,
 };
 use beichen_player::entity::store::{
     EntData, EntityKind, ItemGrid, NonPlayerEntity, PlayerGrid, RemovalCause,
@@ -1381,13 +1381,18 @@ fn burns_in_daylight_variant(variant: &MobVariant) -> bool {
 
 #[inline]
 fn mob_has_enchanted_equipment(mob: &MobData) -> bool {
-    const EQ_SLOTS: [usize; 6] = [
+    // Every equipment slot, including the animal body-armor slot (enchanted
+    // horse/wolf armor must tick through the serial enchantment path too)
+    // and the saddle slot.
+    const EQ_SLOTS: [usize; 8] = [
         SLOT_MAINHAND,
         SLOT_OFFHAND,
         SLOT_FEET,
         SLOT_LEGS,
         SLOT_CHEST,
         SLOT_HEAD,
+        SLOT_BODY,
+        SLOT_SADDLE,
     ];
     for idx in EQ_SLOTS {
         let s = &mob.living.equipment[idx];

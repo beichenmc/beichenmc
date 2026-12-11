@@ -5143,6 +5143,11 @@ fn spawn_strider_jockey(server: &mut beichen_state::ServerState, strider: i32, d
     let Some(rider) = mobs::summon_mob_raw(server, level, name, feet) else {
         return;
     };
+    // The rider is paired by `summon_mob_raw` before the jockey state below
+    // (baby age, finalize, fungus stick) is written; one diff covers it all.
+    // The strider's saddle is resent by the strider's own (enclosing)
+    // `finalize_spawn_for_reason`.
+    let rider_before = mobs::MobSyncSnapshot::capture(server, rider);
     if let Some(r) = server.entity_of_mut(rider) {
         r.y_rot = yaw;
         r.x_rot = 0.0;
@@ -5150,7 +5155,7 @@ fn spawn_strider_jockey(server: &mut beichen_state::ServerState, strider: i32, d
             m.age = age;
         }
     }
-    finalize_spawn_for_reason(server, rider, difficulty, group, "jockey");
+    finalize_spawn_unsynced(server, rider, difficulty, group, "jockey");
     beichen_gameplay_world::passengers::mount(server, rider, strider);
     if let StriderJockey::ZombifiedPiglin { .. } = jockey {
         // `jockey.setItemSlot(MAINHAND, WARPED_FUNGUS_ON_A_STICK)` (`Strider`).
@@ -5180,9 +5185,38 @@ fn spawn_strider_jockey(server: &mut beichen_state::ServerState, strider: i32, d
             }
         }
     }
+    if let Some(before) = rider_before {
+        mobs::sync_mob_since(server, rider, &before);
+    }
 }
 
+/// `Mob.finalizeSpawn` for a mob that is already in the store (and usually
+/// already paired with nearby players by `summon_mob_raw`). Everything the
+/// per-type finalize writes after pairing (baby flag and age, villager type,
+/// sheep colour, llama/axolotl/tropical-fish variants, slime size, spawn gear,
+/// …) would otherwise stay invisible to every tracking client until it
+/// re-paired, so the synched state is snapshotted first and the difference is
+/// resent at the end ([`mobs::sync_mob_since`]: one metadata diff plus one
+/// `SetEquipment` with only the changed slots, nothing when nothing changed).
 pub fn finalize_spawn_for_reason(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    difficulty: &DifficultyInstance,
+    group_data: Option<GroupData>,
+    reason: &str,
+) -> Option<GroupData> {
+    let before = mobs::MobSyncSnapshot::capture(server, eid);
+    let out = finalize_spawn_unsynced(server, eid, difficulty, group_data, reason);
+    if let Some(before) = before {
+        mobs::sync_mob_since(server, eid, &before);
+    }
+    out
+}
+
+/// [`finalize_spawn_for_reason`] without the trailing client resync, for a
+/// caller that snapshots the mob itself because it keeps mutating it after the
+/// finalize (one diff instead of two packets).
+pub(crate) fn finalize_spawn_unsynced(
     server: &mut beichen_state::ServerState,
     eid: i32,
     difficulty: &DifficultyInstance,
@@ -6107,16 +6141,8 @@ pub fn finalize_spawn_for_reason(
     if let Some(size) = slime_size {
         crate::mobs::cubemob::set_size(server, eid, size);
     }
-    // The spawn gear and the other finalize writes land after the mob is tracked (the callers add it first), so
-    // a viewer's pairing bundle carried the empty set. Vanilla finalizes before `addFreshEntity`, so the viewers
-    // get the worn set in the spawn pairing; here it is sent as the `SetEquipment` the change would produce.
-    let worn = matches!(
-        server.entity_of(eid).map(|e| &e.data),
-        Some(EntData::Mob(m)) if m.living.equipment.iter().any(|s| !s.is_empty())
-    );
-    if worn {
-        crate::mobs::broadcast_mob_equipment(server, eid);
-    }
+    // Metadata and equipment written here are broadcast once by the outer
+    // `finalize_spawn_for_reason` (or the caller's own `sync_mob_since` diff).
     out
 }
 

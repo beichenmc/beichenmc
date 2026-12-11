@@ -46,6 +46,11 @@ use beichen_player::entity::store::{EntData, PhysicsWorld};
 const SPEED_MODIFIER_ATTACKING_ID: &str = "minecraft:attacking";
 const SPEED_MODIFIER_ATTACKING: f64 = 0.05;
 
+/// 26.4 `ZombieVillager.DATA_CONVERTING_ID`: `Zombie` owns 16-19 (baby,
+/// special type, drowned conversion, frostbite conversion), so the curing flag
+/// is wire index 20 (`EntityStore::full_meta`'s zombie villager layout).
+pub(crate) const ZOMBIE_VILLAGER_CONVERTING_INDEX: u8 = 20;
+
 /// `EntityType` protocol id for `minecraft:<name>`.
 fn type_id(name: &str) -> u16 {
     mc_data::registry::protocol_id("minecraft:entity_type", name).unwrap_or(0) as u16
@@ -894,6 +899,9 @@ pub fn mob_interact(
             .unwrap_or(0);
     let starter = server.players().players.get(&player_id).map(|p| p.identity.uuid);
     if let Some(e) = server.entity_of_mut(entity_id) {
+        // `DATA_CONVERTING_ID` derives from `conversion_time != -1`; read the
+        // value the client holds before the write so it is queued on change.
+        let converting_before = e.meta_value_at(ZOMBIE_VILLAGER_CONVERTING_INDEX);
         if let EntData::Mob(mob) = &mut e.data {
             if let MobVariant::ZombieVillager {
                 conversion_time,
@@ -905,6 +913,9 @@ pub fn mob_interact(
                 *conversion_starter = starter;
             }
         }
+        // `startConverting` → `getEntityData().set(DATA_CONVERTING_ID, true)`:
+        // without it the client never shows the shaking curing state.
+        e.push_meta_if_changed(ZOMBIE_VILLAGER_CONVERTING_INDEX, converting_before);
     }
     // `this.removeEffect(MobEffects.WEAKNESS)` (`ZombieVillager`):
     // a MOB effect, so the player-only `health::remove_effect` never reached
@@ -1189,6 +1200,10 @@ pub fn killed_entity(
 fn convert_villager_to_zombie_villager(server: &mut beichen_state::ServerState, zombie: i32, villager: i32) -> bool {
     // `MH-105`: close any open merchant screen immediately before the entity converts in place.
     crate::merchant::stop_trading(server, villager);
+    // The villager's bed / job site / meeting point go back to the POI
+    // manager: the converted body has no villager brain to hold them, and
+    // leaving them claimed would lock those beds/workstations forever.
+    crate::mobs::villagers::release_all_pois(server, villager);
     // `villager.getOffers().copy()`: `getOffers` builds the level's offers
     // first when none are set (`AbstractVillager`).
     crate::merchant::ensure_offers(server, villager);
@@ -1243,7 +1258,8 @@ fn convert_villager_to_zombie_villager(server: &mut beichen_state::ServerState, 
         // Zombie.ZombieGroupData(false, true))` (`Zombie`).
         let block = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
         let difficulty = crate::spawning::difficulty_instance(server, level, block);
-        crate::spawning::finalize_spawn_for_reason(
+        // Unsynced: `convert_mob_then` resends everything `finish` changed.
+        crate::spawning::finalize_spawn_unsynced(
             server,
             eid,
             &difficulty,

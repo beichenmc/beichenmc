@@ -93,10 +93,8 @@ pub fn mob_equipment_attributes(server: &mut beichen_state::ServerState, eid: i3
         (SLOT_CHEST, mc_rules::attributes::EquipmentSlot::Chest),
         (SLOT_HEAD, mc_rules::attributes::EquipmentSlot::Head),
         (SLOT_BODY, mc_rules::attributes::EquipmentSlot::Body),
-        // `EquipmentSlotGroup.SADDLE` tests false for every slot
-        // (`attributes.rs` SlotGroup::matches), so a saddle can never carry a
-        // modifier; it still takes part in the diff for parity.
-        (SLOT_SADDLE, mc_rules::attributes::EquipmentSlot::Body),
+        // The saddle slot: only `any`/`saddle` modifier groups apply to it.
+        (SLOT_SADDLE, mc_rules::attributes::EquipmentSlot::Saddle),
     ];
     let changed = {
         let srv = &*server;

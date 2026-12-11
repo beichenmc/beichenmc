@@ -524,12 +524,18 @@ pub fn on_remove(server: &mut beichen_state::ServerState, eid: i32) {
         };
         // `cubeMob.setSize(halfSize, true)` (`AbstractCubeMob`).
         set_size(server, child, half);
-        // `SulfurCube.setUpSplitCube` (`SulfurCube`).
+        // `SulfurCube.setUpSplitCube` (`SulfurCube`). The child is already
+        // paired, so the baby state is resent as a metadata diff (`set_size`
+        // queued its own size slot above).
         if kind == CubeKind::SulfurCube {
+            let before = crate::mobs::MobSyncSnapshot::capture(server, child);
             if let Some(e) = server.entity_of_mut(child) {
                 if let EntData::Mob(mob) = &mut e.data {
                     mob.age = -24000;
                 }
+            }
+            if let Some(before) = before {
+                crate::mobs::sync_mob_since(server, child, &before);
             }
         }
         if let Some(e) = server.entity_of_mut(child) {

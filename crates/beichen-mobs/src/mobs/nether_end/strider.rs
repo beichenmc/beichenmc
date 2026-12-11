@@ -392,6 +392,9 @@ pub fn mob_interact(
         if let Some(m) = interact::mob_mut(server, eid) {
             interact::equip_slot_one(m, beichen_player::entity::living::SLOT_SADDLE, stack);
         }
+        // The saddle slot (7) must reach the client, or it never treats the
+        // strider as steerable and sends no `MoveVehicle`.
+        crate::mobs::broadcast_mob_equipment(server, eid);
         interact::use_player_item(server, player_id, hand);
         interact::play_mob_sound_default(server, eid, "minecraft:entity.strider.saddle");
         return InteractionResult::Success;

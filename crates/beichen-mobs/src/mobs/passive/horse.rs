@@ -435,6 +435,7 @@ fn equip_saddle(
         return false;
     }
     interact::equip_slot_one(m, SLOT_SADDLE, stack);
+    crate::mobs::broadcast_mob_equipment(server, eid);
     interact::use_player_item(server, player_id, hand);
     let sound = if name == "minecraft:camel" {
         "minecraft:entity.camel.saddle"
@@ -636,6 +637,7 @@ fn equip_body(server: &mut beichen_state::ServerState, player_id: i32, eid: i32,
     });
     let Some(m) = interact::mob_mut(server, eid) else { return false };
     interact::equip_slot_one(m, SLOT_BODY, stack);
+    crate::mobs::broadcast_mob_equipment(server, eid);
     interact::use_player_item(server, player_id, hand);
     interact::play_mob_sound_default(server, eid, &sound);
     true

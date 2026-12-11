@@ -391,6 +391,7 @@ fn equip_saddle(server: &mut beichen_state::ServerState, player_id: i32, eid: i3
     }
     let Some(mob) = interact::mob_mut(server, eid) else { return false };
     interact::equip_slot_one(mob, beichen_player::entity::living::SLOT_SADDLE, stack);
+    crate::mobs::broadcast_mob_equipment(server, eid);
     interact::use_player_item(server, player_id, hand);
     interact::play_mob_sound_default(server, eid, "minecraft:entity.pig.saddle");
     true

@@ -1252,10 +1252,13 @@ pub enum EquipmentSlot {
     Chest,
     Head,
     Body,
+    /// The mount saddle slot (protocol slot 7). Only `SlotGroup::Any` and
+    /// `SlotGroup::Saddle` match it; it is neither armor nor a hand.
+    Saddle,
 }
 
 impl EquipmentSlot {
-    pub const VALUES: [EquipmentSlot; 7] = [
+    pub const VALUES: [EquipmentSlot; 8] = [
         EquipmentSlot::Mainhand,
         EquipmentSlot::Offhand,
         EquipmentSlot::Feet,
@@ -1263,6 +1266,7 @@ impl EquipmentSlot {
         EquipmentSlot::Chest,
         EquipmentSlot::Head,
         EquipmentSlot::Body,
+        EquipmentSlot::Saddle,
     ];
 
     /// `EquipmentSlot.getSerializedName`.
@@ -1275,6 +1279,7 @@ impl EquipmentSlot {
             EquipmentSlot::Chest => "chest",
             EquipmentSlot::Head => "head",
             EquipmentSlot::Body => "body",
+            EquipmentSlot::Saddle => "saddle",
         }
     }
 
@@ -1287,6 +1292,7 @@ impl EquipmentSlot {
             "chest" => EquipmentSlot::Chest,
             "head" => EquipmentSlot::Head,
             "body" => EquipmentSlot::Body,
+            "saddle" => EquipmentSlot::Saddle,
             _ => return None,
         })
     }
@@ -1370,7 +1376,7 @@ impl SlotGroup {
             SlotGroup::Head => slot == EquipmentSlot::Head,
             SlotGroup::Armor => slot.is_armor(),
             SlotGroup::Body => slot == EquipmentSlot::Body,
-            SlotGroup::Saddle => false, // players can't be saddled
+            SlotGroup::Saddle => slot == EquipmentSlot::Saddle,
         }
     }
 }
@@ -1663,6 +1669,23 @@ mod tests {
         assert!(SlotGroup::Hand.matches(EquipmentSlot::Offhand));
         assert!(SlotGroup::Any.matches(EquipmentSlot::Body));
         assert!(!SlotGroup::Saddle.matches(EquipmentSlot::Body));
+    }
+
+    #[test]
+    fn saddle_slot_is_modelled() {
+        assert_eq!(EquipmentSlot::VALUES.len(), 8);
+        assert_eq!(EquipmentSlot::VALUES[7], EquipmentSlot::Saddle);
+        assert_eq!(EquipmentSlot::from_name("saddle"), Some(EquipmentSlot::Saddle));
+        assert_eq!(EquipmentSlot::Saddle.name(), "saddle");
+        assert!(SlotGroup::Saddle.matches(EquipmentSlot::Saddle));
+        assert!(SlotGroup::Any.matches(EquipmentSlot::Saddle));
+        assert!(!SlotGroup::Armor.matches(EquipmentSlot::Saddle));
+        assert!(!SlotGroup::Body.matches(EquipmentSlot::Saddle));
+        assert!(!SlotGroup::Hand.matches(EquipmentSlot::Saddle));
+        assert!(!EquipmentSlot::Saddle.is_armor());
+        for slot in EquipmentSlot::VALUES {
+            assert_eq!(EquipmentSlot::from_name(slot.name()), Some(slot));
+        }
     }
 
     /// `def_name_is` against the original predicate (`d.name == name ||
