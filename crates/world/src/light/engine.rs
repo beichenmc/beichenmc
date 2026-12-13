@@ -1161,7 +1161,15 @@ impl LayerEngine {
         }
         self.dec.clear();
         self.dec_head = 0;
-        // propagateIncreases (LightEngine).
+        // propagateIncreases (LightEngine). The interior fast path holds
+        // the last looked-up chunk across consecutive entries: queued
+        // neighbours overwhelmingly share a chunk, so this turns their
+        // per-entry `chunk_mut` hash probe into a position compare. The
+        // hold is dropped before every general-path iteration and before
+        // the sweep below, so no entry ever sees a chunk borrowed across
+        // a world mutation it did not make itself (the borrow checker
+        // enforces the drop: `world` is unusable while the hold lives).
+        let mut held_chunk: Option<(ChunkPos, &mut Chunk)> = None;
         while self.inc_head < self.inc.len() {
             let from = self.inc[self.inc_head];
             let data = self.inc[self.inc_head + 1];
@@ -1176,39 +1184,46 @@ impl LayerEngine {
             let lz = (z & 15) as usize;
             let own_pos = ChunkPos { x: x >> 4, z: z >> 4 };
 
-            // Fast path (FT4 + FG4): interior XZ nodes have all 6 neighbours
-            // inside `own_pos` and `empty_below == 0`, so one `chunk_mut` lookup
-            // serves both the read and write phases (and same-section Y nodes
-            // write directly to the materialized nibble slice without repeated
-            // `Arc::make_mut` or `LightWorld` map probes).
-            if lx > 0 && lx < 15 && lz > 0 && lz < 15
-                && let Some(chunk) = world.chunk_mut(own_pos)
-                && let Some(l_idx) = light_idx(chunk, y >> 4)
-                && match self.layer {
-                    LightLayer::Sky => chunk.light[l_idx].sky.exists(),
-                    LightLayer::Block => chunk.light[l_idx].block.exists(),
+            // Interior XZ nodes keep all six neighbours in one chunk. Reuse
+            // its borrow for adjacent entries, releasing it before the general
+            // path. The same-section path writes the materialized nibble slice
+            // directly, without repeated `Arc::make_mut` calls.
+            if lx > 0 && lx < 15 && lz > 0 && lz < 15 {
+                if !matches!(&held_chunk, Some((p, _)) if *p == own_pos) {
+                    held_chunk = world.chunk_mut(own_pos).map(|c| (own_pos, c));
                 }
-            {
-                let from_level = match self.layer {
-                    LightLayer::Sky => chunk.light[l_idx].sky.get(lx, ly, lz) as i32,
-                    LightLayer::Block => chunk.light[l_idx].block.get(lx, ly, lz) as i32,
-                };
-                if qentry::is_increase_from_emission(data) && from_level < target {
-                    self.set_stored_level_in_chunk(chunk, from, target);
-                    if ly > 0 && ly < 15 {
-                        self.propagate_increase_same_section(chunk, l_idx, x, y, z, data, target);
-                    } else {
-                        self.propagate_increase_in_chunk(chunk, from, data, target);
+                if let Some((_, chunk)) = held_chunk.as_mut()
+                    && let Some(l_idx) = light_idx(chunk, y >> 4)
+                    && match self.layer {
+                        LightLayer::Sky => chunk.light[l_idx].sky.exists(),
+                        LightLayer::Block => chunk.light[l_idx].block.exists(),
                     }
-                } else if from_level == target {
-                    if ly > 0 && ly < 15 {
-                        self.propagate_increase_same_section(chunk, l_idx, x, y, z, data, from_level);
-                    } else {
-                        self.propagate_increase_in_chunk(chunk, from, data, from_level);
+                {
+                    let chunk = &mut **chunk;
+                    let from_level = match self.layer {
+                        LightLayer::Sky => chunk.light[l_idx].sky.get(lx, ly, lz) as i32,
+                        LightLayer::Block => chunk.light[l_idx].block.get(lx, ly, lz) as i32,
+                    };
+                    if qentry::is_increase_from_emission(data) && from_level < target {
+                        self.set_stored_level_in_chunk(chunk, from, target);
+                        if ly > 0 && ly < 15 {
+                            self.propagate_increase_same_section(chunk, l_idx, x, y, z, data, target);
+                        } else {
+                            self.propagate_increase_in_chunk(chunk, from, data, target);
+                        }
+                    } else if from_level == target {
+                        if ly > 0 && ly < 15 {
+                            self.propagate_increase_same_section(
+                                chunk, l_idx, x, y, z, data, from_level,
+                            );
+                        } else {
+                            self.propagate_increase_in_chunk(chunk, from, data, from_level);
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
+            held_chunk = None;
 
             // General path (chunk borders or absent/deferred chunks):
             // One chunk lookup serves `from`'s own level and (in the common
@@ -2989,5 +3004,111 @@ impl LevelLightEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod held_chunk_tests {
+    use std::collections::HashMap;
+
+    use mc_data::block::{Block, BlockState};
+    use mc_data::math::{BlockPos, ChunkPos};
+
+    use crate::chunk::{Chunk, HeightRange};
+    use crate::light::SkyLightSources;
+
+    use super::{LevelLightEngine, LightWorld};
+
+    struct World {
+        chunks: HashMap<(i32, i32), Chunk>,
+    }
+
+    impl World {
+        fn state(name: &str) -> BlockState {
+            Block::from_name(name).unwrap().default_state()
+        }
+
+        fn put(&mut self, pos: BlockPos, state: BlockState) {
+            let c = self.chunks.get_mut(&(pos.x >> 4, pos.z >> 4)).expect("test chunk");
+            c.set_block(pos, state);
+            c.invalidate_cache();
+        }
+    }
+
+    impl LightWorld for World {
+        fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
+            self.chunks.get(&(pos.x, pos.z))
+        }
+
+        fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
+            self.chunks.get_mut(&(pos.x, pos.z))
+        }
+    }
+
+    fn settle(w: &mut World, engine: &mut LevelLightEngine) {
+        for _ in 0..16 {
+            if engine.run_updates(w) == 0 {
+                break;
+            }
+        }
+        for c in w.chunks.values_mut() {
+            c.invalidate_cache();
+        }
+    }
+
+    /// The increase fast path holds one chunk's `&mut` across consecutive
+    /// queue entries; it must drop/replace it when the queue crosses into
+    /// another chunk or takes the general (border) path, never serving a
+    /// stale chunk. Torch falloff in air is 14 - Manhattan distance, so
+    /// the second torch (in chunk 1) must also re-light chunk 0's border
+    /// column on the way back.
+    #[test]
+    fn held_chunk_switches_chunks_and_back_exactly() {
+        let mut w = World { chunks: HashMap::new() };
+        for cx in [0, 1] {
+            w.chunks.insert(
+                (cx, 0),
+                Chunk::new(ChunkPos { x: cx, z: 0 }, HeightRange::OVERWORLD),
+            );
+        }
+        let torch = World::state("minecraft:torch");
+        w.put(BlockPos { x: 8, y: 64, z: 8 }, torch);
+        for c in w.chunks.values_mut() {
+            c.prime_heightmaps();
+            let sources = SkyLightSources::fill_from_new(c);
+            c.sky_sources = sources;
+        }
+        let mut engine = LevelLightEngine::new(true, true);
+        for cx in [0, 1] {
+            engine.initialize_chunk(&mut w, ChunkPos { x: cx, z: 0 }, false);
+        }
+        settle(&mut w, &mut engine);
+
+        let at = |w: &World, engine: &LevelLightEngine, x: i32| {
+            engine.block_light_at(w, BlockPos { x, y: 64, z: 8 })
+        };
+        assert_eq!(at(&w, &engine, 8), 14);
+        assert_eq!(at(&w, &engine, 15), 7);
+        assert_eq!(at(&w, &engine, 16), 6, "border column in chunk 1");
+        assert_eq!(at(&w, &engine, 17), 5);
+
+        // Second torch in chunk 1: switching back to chunk 0 must come
+        // through fresh lookups, so (15, 64, 8) rises to 14 - 5 = 9.
+        let pos = BlockPos { x: 20, y: 64, z: 8 };
+        let c = w.chunks.get_mut(&(1, 0)).unwrap();
+        let idx = c.section_index(pos.y).unwrap();
+        let was_empty = c.sections[idx].as_ref().map_or(true, |s| s.has_only_air());
+        let old = c.set_block(pos, torch).unwrap_or(BlockState::AIR);
+        let is_empty = c.sections[idx].as_ref().map_or(true, |s| s.has_only_air());
+        if was_empty != is_empty {
+            engine.update_section_status(&mut w, pos, is_empty);
+        }
+        engine.on_block_change(&mut w, pos, old, torch);
+        settle(&mut w, &mut engine);
+
+        assert_eq!(at(&w, &engine, 20), 14);
+        assert_eq!(at(&w, &engine, 16), 10);
+        assert_eq!(at(&w, &engine, 15), 9, "chunk 0 re-lit after chunk 1 entries");
+        assert_eq!(at(&w, &engine, 8), 14);
     }
 }

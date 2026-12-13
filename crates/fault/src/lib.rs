@@ -23,6 +23,8 @@ use std::panic::{self, AssertUnwindSafe};
 thread_local! {
     /// Nesting depth of [`recoverable`] on this thread.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    // The supervisor retains the structured server log, not necessarily stderr.
+    static PANIC_SITE: Cell<Option<String>> = const { Cell::new(None) };
 }
 
 /// Install the process panic hook. Call once, first thing in `main`.
@@ -51,7 +53,13 @@ pub fn install_hook() {
         if fatal {
             std::process::abort();
         }
+        let _ = PANIC_SITE.try_with(|site| site.set(Some(at)));
     }));
+}
+
+/// Consume the most recent panic site on this thread, e.g. for the fault-save log.
+pub fn take_panic_site() -> Option<String> {
+    PANIC_SITE.with(Cell::take)
 }
 
 /// Run `f` as a recovery boundary: a panic inside it is caught and returned as
@@ -81,13 +89,16 @@ fn in_task_runtime() -> bool {
 }
 
 fn payload_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_string()
+    let message = payload.downcast_ref::<&str>().copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    // String indexing panics include the input, which can be a private message.
+    if message.contains("byte index")
+        && (message.contains("char boundary") || message.contains("out of bounds"))
+    {
+        return message.split(" of `").next().unwrap_or(message).to_owned();
     }
+    message.to_owned()
 }
 
 #[cfg(test)]
@@ -102,6 +113,25 @@ mod tests {
         assert!(!recoverable_here(), "the depth is back to zero after the boundary");
     }
 
+    #[test]
+    fn redacts_string_out_of_bounds_and_char_boundary_panics() {
+        let bad_oob = std::hint::black_box(99);
+        let oob_msg = recoverable(|| &"top-secret-whisper"[..bad_oob])
+            .expect_err("out-of-bounds str slice must panic");
+        assert!(
+            oob_msg.contains("out of bounds") && !oob_msg.contains("top-secret-whisper"),
+            "out-of-bounds str panic leaked input: {oob_msg}"
+        );
+
+        let bad_char = std::hint::black_box(1);
+        let char_msg = recoverable(|| &"étop-secret-whisper"[..bad_char])
+            .expect_err("non-char-boundary str slice must panic");
+        assert!(
+            char_msg.contains("char boundary") && !char_msg.contains("top-secret-whisper"),
+            "char-boundary str panic leaked input: {char_msg}"
+        );
+    }
+
     /// A panic outside every boundary aborts the process, and one inside a
     /// boundary does not. Checked in a child process: the abort would take
     /// this test binary down with it.
@@ -114,8 +144,12 @@ mod tests {
             }
             Ok("inside") => {
                 install_hook();
-                let r = recoverable(|| panic!("inside a boundary"));
-                assert!(r.is_err());
+                let offset = std::hint::black_box(1);
+                let r = recoverable(|| &"éprivate"[..offset]);
+                let message = r.expect_err("the invalid boundary panics");
+                assert!(message.contains("char boundary") && !message.contains("private"));
+                assert!(take_panic_site().unwrap().contains("lib.rs:"));
+                assert!(take_panic_site().is_none());
                 return;
             }
             _ => {}

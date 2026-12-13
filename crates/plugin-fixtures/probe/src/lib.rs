@@ -285,6 +285,7 @@ thread_local! {
     /// `entity-damage`: `victim=<entity-ref> amount=<f32>` of the last record the guest received,
     /// read back by `probe lastdamage`. Empty until the first record.
     static LAST_DAMAGE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static RECEIPTS: std::cell::Cell<(u32, f32, f32)> = const { std::cell::Cell::new((0, 0.0, 0.0)) };
     /// `resource-pack-status` the guest last received, read back by `probe rpstatus`.
     static LAST_RP_STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// `plugin-message` records the guest received: `(count, last record)`, read back by `probe pmlast`.
@@ -826,6 +827,7 @@ impl Guest for Probe {
                 );
                 reply(&sender, "guifree=ok");
             }
+            "trap" => panic!("deliberate command trap"),
             // `gui.open`: a plain chest GUI, optionally with a display icon.
             "guiopen" => {
                 let player = sender.player.clone().unwrap_or_default();
@@ -2127,6 +2129,16 @@ impl Guest for Probe {
                 reply(&sender, &format!("direct={direct} death={death}"));
             }
             // `entity-damage`: the victim and amount of the last record the guest received.
+            "receipt" => {
+                let (count, hp, absorption) = RECEIPTS.get();
+                reply(&sender, &format!("receipts={count} hp={hp} absorbed={absorption}"));
+            }
+            "nestedhit" => {
+                if let Some(id) = sender.player.as_deref() {
+                    player::damage(id, 1.0);
+                    reply(&sender, "nested hit issued");
+                }
+            }
             "lastdamage" => {
                 let seen = LAST_DAMAGE.with(|c| c.borrow().clone());
                 reply(&sender, &format!("last={seen}"));
@@ -2385,6 +2397,22 @@ impl Guest for Probe {
 }
 
 bindings::export!(Probe with_types_in bindings);
+
+mod damage {
+    wit_bindgen::generate!({
+        world: "damage-extension",
+        path: "../../plugin-host/wit-damage",
+        export_macro_name: "export_damage",
+    });
+}
+
+impl damage::exports::beichenmc::damage::damage::Guest for Probe {
+    fn on_committed(hit: damage::exports::beichenmc::damage::damage::Receipt) {
+        let (count, hp, absorption) = RECEIPTS.get();
+        RECEIPTS.set((count + 1, hp + hit.dealt, absorption + hit.absorbed));
+    }
+}
+damage::export_damage!(Probe with_types_in damage);
 
 // R78-R87 (WIT-D2): the combat seams, the fireball pair, the menu close, the
 // new death/loot/anvil fields and the mutable click stacks. The probe echoes

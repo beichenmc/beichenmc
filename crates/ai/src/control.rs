@@ -393,8 +393,9 @@ impl GhastMoveControl {
             return true;
         }
         let precise = start.is_some() && end.is_some();
-        let shape = world.collision_shape(pos);
-        let path_no_collisions = match (precise, start, end) {
+        // The shape is visited at its real column (block offset applied);
+        // only the precise branch still materializes world boxes, as before.
+        let path_no_collisions = state.with_collision_shape_at(pos.x, pos.z, |shape| match (precise, start, end) {
             (true, Some(s), Some(e)) => {
                 // `state.getCollisionShape(level, pos).move(new Vec3(pos))
                 //  .toAabbs()`.
@@ -420,7 +421,7 @@ impl GhastMoveControl {
                 )
             }
             _ => shape.is_empty(),
-        };
+        });
         if !self.careful {
             return path_no_collisions;
         }

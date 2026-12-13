@@ -80,12 +80,22 @@ fn plugin_command_hot_loads_reloads_and_unloads_with_live_command_tree_sync() {
     );
 
     // 2. Drop `probe.wasm` into `plugins_dir` and hot-load it live.
+    //    `portal_trusted` must be cleared on load/reload/unload/trap retirement
+    //    even if `EventKind::Portal` stays enabled in the server listen mask.
+    srv.server
+        .players_mut()
+        .portal_trusted
+        .insert(client.eid);
     std::fs::copy(&staged_wasm, &probe_wasm).expect("restore probe.wasm");
     client.clear_journal();
     let load_out = srv.cmd("plugin load probe");
     assert!(
         load_out.contains("Loaded plugin 'probe'"),
         "expected hot-load success, got: {load_out}"
+    );
+    assert!(
+        !srv.server.players().portal_trusted.contains(&client.eid),
+        "/plugin load must clear portal_trusted"
     );
     assert!(
         srv.server.commands().root_of("probe").is_some(),
@@ -136,12 +146,20 @@ fn plugin_command_hot_loads_reloads_and_unloads_with_live_command_tree_sync() {
     );
 
     // 4. Valid hot-reload replaces the plugin and broadcasts the refreshed tree.
+    srv.server
+        .players_mut()
+        .portal_trusted
+        .insert(client.eid);
     std::fs::copy(&staged_wasm, &probe_wasm).expect("restore valid probe.wasm");
     client.clear_journal();
     let reload_out = srv.cmd("plugin reload probe");
     assert!(
         reload_out.contains("Reloaded plugin 'probe'"),
         "expected hot-reload success, got: {reload_out}"
+    );
+    assert!(
+        !srv.server.players().portal_trusted.contains(&client.eid),
+        "/plugin reload must clear portal_trusted"
     );
     client.sync(&mut srv, 1);
     let tree_after_reload = client
@@ -153,11 +171,19 @@ fn plugin_command_hot_loads_reloads_and_unloads_with_live_command_tree_sync() {
     );
 
     // 5. Unload removes the plugin, strips its command root, and syncs clients.
+    srv.server
+        .players_mut()
+        .portal_trusted
+        .insert(client.eid);
     client.clear_journal();
     let unload_out = srv.cmd("plugin unload probe");
     assert!(
         unload_out.contains("Unloaded plugin 'probe'"),
         "expected unload success, got: {unload_out}"
+    );
+    assert!(
+        !srv.server.players().portal_trusted.contains(&client.eid),
+        "/plugin unload must clear portal_trusted"
     );
     assert!(
         srv.server.commands().root_of("probe").is_none(),
@@ -179,5 +205,20 @@ fn plugin_command_hot_loads_reloads_and_unloads_with_live_command_tree_sync() {
         reload_again.contains("Loaded plugin 'probe'"),
         "re-loading after unload must succeed: {reload_again}"
     );
+    assert!(srv.server.commands().root_of("probe").is_some());
+
+    // A trap leaves the plugin listed for diagnosis, but not an active menu or
+    // a routable command. A subsequent reload reinstates its command exactly once.
+    srv.server.run_command(Some(client.eid), NAME, "probe guiopen 3 icon", 0);
+    assert!(srv.player(NAME).open_menu.is_some());
+    client.clear_journal();
+    srv.cmd("probe trap");
+    client.sync(&mut srv, 3);
+    assert!(srv.cmd("plugin list").contains("- probe [disabled]"));
+    assert!(srv.player(NAME).open_menu.is_none());
+    assert!(srv.server.commands().root_of("probe").is_none());
+    let tree = client.last::<up::Commands>().expect("a trap refreshes the command tree");
+    assert!(!command_literals(&tree).iter().any(|name| name == "probe"));
+    assert!(srv.cmd("plugin reload probe").contains("Reloaded plugin 'probe'"));
     assert!(srv.server.commands().root_of("probe").is_some());
 }

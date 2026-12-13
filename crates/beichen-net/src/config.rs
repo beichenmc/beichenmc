@@ -627,18 +627,26 @@ impl Default for RegionJobsConfig {
 
 /// `[db.<name>]` — one named database connection. `url_file` holds one
 /// `mysql://user:password@host:port/database` URL, read once at startup; it
-/// never reaches a guest. A plugin reaches the connection only through `db.query`
-/// and only when its manifest sets `[db] connection = "<name>"`.
+/// never reaches a guest. Named-statement connections are separate from pools
+/// available through `db.query`, even if a manifest names one as a query pool.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DbConnectionConfig {
     /// File holding the connection URL (kept outside the repo by the deployment).
     pub url_file: PathBuf,
+    /// The only plugin id allowed to use the prepared operations on this pool.
+    pub write_plugin: Option<String>,
+    /// Operator-defined statements; the guest supplies only the key and bound values.
+    pub statements: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for DbConnectionConfig {
     fn default() -> Self {
-        Self { url_file: PathBuf::from("db.url") }
+        Self {
+            url_file: PathBuf::from("db.url"),
+            write_plugin: None,
+            statements: Default::default(),
+        }
     }
 }
 

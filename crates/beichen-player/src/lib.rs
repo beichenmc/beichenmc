@@ -1049,7 +1049,53 @@ impl PortalProcess {
     }
 }
 
+/// The protocol version that identifies the *client at the edge*, given the
+/// three backend-visible candidates:
+///
+/// 1. `meta` — the HMAC-authenticated `beichen:client_meta` the edge proxy
+///    pushes after login, carrying the real pre-translation protocol. Only
+///    a payload verified against the shared proxy secret is ever stored
+///    (see the server's ingestion path), never a bare client plugin
+///    message, so this outranks everything below. A non-positive value is
+///    a proxy bug sentinel and is ignored.
+/// 2. `bedrock_protocol` — the negotiated wire protocol of a *direct*
+///    native Bedrock session (`ConnHandle::bedrock_meta`), whose synthetic
+///    Java handshake would otherwise report the server's own version.
+/// 3. `handshake` — the protocol declared in the session handshake. Exact
+///    for a direct Java connection (that is what was negotiated with this
+///    backend); behind a translating proxy without (2) it is the proxy's
+///    own backend-facing protocol until the signed meta arrives.
+pub fn effective_protocol_version(
+    handshake: i32,
+    bedrock_protocol: Option<i32>,
+    meta: Option<beichen_net::EdgeClientMeta>,
+) -> i32 {
+    if let Some(meta) = meta
+        && meta.protocol_version > 0
+    {
+        return meta.protocol_version;
+    }
+    if let Some(protocol) = bedrock_protocol
+        && protocol > 0
+    {
+        return protocol;
+    }
+    handshake
+}
+
 impl Player {
+    /// The client protocol at the edge for this session: signed proxy
+    /// metadata when present, else the direct session's negotiated
+    /// protocol (Bedrock wire version for native Bedrock, handshake
+    /// version otherwise). See [`effective_protocol_version`].
+    pub fn effective_client_protocol_version(&self) -> i32 {
+        effective_protocol_version(
+            self.handshake.protocol_version,
+            self.conn.bedrock_meta().map(|meta| meta.bedrock_protocol),
+            self.edge_client_meta,
+        )
+    }
+
     /// `Entity.setAsInsidePortal` (`Entity`): on cooldown →
     /// refresh the cooldown; otherwise (re)start or update the portal
     /// process. Returns the process for the caller's `handlePortal`.
@@ -1520,5 +1566,61 @@ mod portal_retry_tests {
         assert!(p.process(true, 0));
         p.retry_next_tick();
         assert!(!p.process(true, 0));
+    }
+}
+
+#[cfg(test)]
+mod effective_protocol_tests {
+    use super::effective_protocol_version;
+    use beichen_net::EdgeClientMeta;
+
+    fn meta(protocol_version: i32) -> EdgeClientMeta {
+        EdgeClientMeta {
+            protocol_version,
+            is_bedrock: false,
+            translator_kind: 2,
+        }
+    }
+
+    /// Direct Java connection: no proxy meta, no Bedrock session — the
+    /// handshake is what was negotiated with this backend, so it is exact.
+    #[test]
+    fn a_direct_java_handshake_is_the_answer_without_meta() {
+        assert_eq!(effective_protocol_version(769, None, None), 769);
+        assert_eq!(effective_protocol_version(778, None, None), 778);
+    }
+
+    /// Behind the translating proxy the backend handshake reads the
+    /// proxy's own backend-facing protocol (778 for every client); the
+    /// signed meta carries the real client (769/774/778) and wins.
+    #[test]
+    fn signed_proxy_meta_outranks_the_backend_handshake() {
+        assert_eq!(effective_protocol_version(778, None, Some(meta(769))), 769);
+        assert_eq!(effective_protocol_version(778, None, Some(meta(774))), 774);
+        assert_eq!(effective_protocol_version(778, None, Some(meta(778))), 778);
+    }
+
+    /// A direct native Bedrock session reports its negotiated Bedrock
+    /// wire protocol instead of the synthetic Java handshake version.
+    #[test]
+    fn a_direct_bedrock_session_reports_its_wire_protocol() {
+        assert_eq!(effective_protocol_version(778, Some(944), None), 944);
+    }
+
+    /// Signed meta still wins over a Bedrock session when a proxy pushes
+    /// it (a Geyser-bridged client reaches the backend as Java, so the
+    /// bedrock arm is normally absent there — precedence is belt-and-braces).
+    #[test]
+    fn signed_meta_outranks_direct_bedrock_too() {
+        assert_eq!(effective_protocol_version(778, Some(944), Some(meta(769))), 769);
+    }
+
+    /// The zero/negative sentinels never leak through: an absent meta with
+    /// a bogus bedrock value, and a bogus meta, both fall back cleanly.
+    #[test]
+    fn non_positive_candidates_fall_back() {
+        assert_eq!(effective_protocol_version(769, Some(0), None), 769);
+        assert_eq!(effective_protocol_version(769, None, Some(meta(0))), 769);
+        assert_eq!(effective_protocol_version(769, Some(-1), Some(meta(-5))), 769);
     }
 }

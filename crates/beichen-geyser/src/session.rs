@@ -458,9 +458,14 @@ pub async fn run_bedrock_session_with_jwks(
                         }
                         ResourcePackResponseStatus::HaveAllPacks
                         | ResourcePackResponseStatus::SendPacks => {
+                            let stack_version = if codec.wire_protocol() == cfg.protocol_version {
+                                cfg.game_version.as_str()
+                            } else {
+                                codec.spec().default_game_version
+                            };
                             send_bedrock(
                                 &conn.tx,
-                                &[codec.encode_resource_pack_stack(&cfg.game_version)],
+                                &[codec.encode_resource_pack_stack(stack_version)],
                                 compression_enabled,
                                 &cfg,
                                 cipher.as_mut(),

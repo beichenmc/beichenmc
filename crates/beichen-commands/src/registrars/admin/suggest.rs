@@ -309,7 +309,7 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
             NodeKind::Literal(name) => {
                 // `LiteralCommandNode.listSuggestions`: `literal.startsWith(remainingLowerCase)`; the builder then
                 // drops a text equal to what is typed (`SuggestionsBuilder.suggest`: `text.equals(remaining)`).
-                if name.to_ascii_lowercase().starts_with(&remaining.to_ascii_lowercase()) && name != remaining {
+                if crate::parser::starts_with_ignore_case_unicode(name, remaining) && name != remaining {
                     child_out.push(name.clone());
                 }
                 start

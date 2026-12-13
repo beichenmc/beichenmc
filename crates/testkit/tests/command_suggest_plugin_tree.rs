@@ -103,3 +103,163 @@ fn netcrash_unicode_whitespace_suggestion_does_not_panic_the_tick() {
     assert!(c.joined && c.kicked.is_none(), "the player must stay connected");
     assert!(srv.server.players.players.contains_key(&c.eid), "the tick thread must keep the player");
 }
+
+fn send_tab_complete(
+    srv: &mut TestServer,
+    c: &mut FakeClient,
+    tx_id: i32,
+    input: &str,
+) -> Vec<String> {
+    let mut body = Vec::new();
+    VarInt(tx_id).encode(&mut body);
+    mc_protocol::write_utf8(&mut body, input, 32500);
+    c.send(sb::CommandSuggestion::ID, &RawBody(body));
+    c.barrier(srv);
+    for (wire, pkt_body) in c.packets() {
+        if wire != up::CommandSuggestions::ID {
+            continue;
+        }
+        let mut raw = &pkt_body[..];
+        let id = VarInt::decode(&mut raw).unwrap().0;
+        if id != tx_id {
+            continue;
+        }
+        let _start = VarInt::decode(&mut raw).unwrap().0;
+        let _length = VarInt::decode(&mut raw).unwrap().0;
+        let count = VarInt::decode(&mut raw).unwrap().0 as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let text = mc_protocol::read_utf8(&mut raw, 32767).unwrap();
+            let has_tooltip = raw[0] != 0;
+            raw = &raw[1..];
+            if has_tooltip {
+                // Skip remaining tooltip bytes (none expected from our spy/literals).
+                break;
+            }
+            out.push(text);
+        }
+        return out;
+    }
+    panic!("no CommandSuggestions reply for tx_id={tx_id}");
+}
+
+/// An unauthorized viewer typing uppercase ASCII (`/CMD `) or uppercase
+/// accented Unicode (`/MECÁNICAS `) must still be stopped by `[command-permissions]`
+/// before reaching guest `on-tab-complete`.
+#[test]
+fn uppercase_and_unicode_command_cannot_bypass_permission_into_tab_complete() {
+    use beichen_server::command::PluginCommandPermission;
+    use beichen_server::hooks::{EventMask, GameHooks, HostOps};
+    use beichen_server::permissions::{PermissionCache, PermissionInheritance};
+    use std::sync::{Arc, Mutex};
+
+    struct SpySuggest {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    impl GameHooks for SpySuggest {
+        fn listens(&self) -> EventMask {
+            EventMask::EMPTY
+        }
+        fn suggest_command(
+            &mut self,
+            _host: &mut dyn HostOps,
+            _player: Option<i32>,
+            command: &str,
+        ) -> Option<Vec<String>> {
+            self.seen.lock().unwrap().push(command.to_string());
+            Some(vec!["secret-sub".to_string()])
+        }
+    }
+
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    srv.server
+        .services
+        .game
+        .set(Box::new(SpySuggest { seen: Arc::clone(&seen) }));
+    {
+        let d = srv.server.commands_mut();
+        for name in ["mecánicas", "cmd"] {
+            let root = d.literal(name);
+            d.mark_executable(root);
+            assert!(d.set_plugin_permission(
+                &[name.to_string()],
+                PluginCommandPermission {
+                    nodes: vec![("test.admin".into(), None)],
+                    parent: None,
+                    op: 2,
+                    inheritance: PermissionInheritance::default(),
+                },
+                PermissionCache::default(),
+            ));
+        }
+    }
+
+    let mut c = FakeClient::connect(&mut srv, "UnauthViewer");
+    c.sync(&mut srv, 4);
+
+    for (tx_id, input) in [
+        (101, "/MECÁNICAS "),
+        (102, "/CMD "),
+        (103, "/mecánicas "),
+        (104, "/cmd "),
+    ] {
+        let got = send_tab_complete(&mut srv, &mut c, tx_id, input);
+        assert!(
+            got.is_empty(),
+            "unauthorized player must get no suggestions for {input:?}, got {got:?}"
+        );
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "on-tab-complete must never be reached by unauthorized uppercase input: {:?}",
+        *seen.lock().unwrap()
+    );
+
+    // An authorized viewer (op level 2) still reaches `on-tab-complete`.
+    srv.server.players.players.get_mut(&c.eid).unwrap().op_level = 2;
+    let got_uni = send_tab_complete(&mut srv, &mut c, 105, "/MECÁNICAS ");
+    let got_asc = send_tab_complete(&mut srv, &mut c, 106, "/CMD ");
+    assert_eq!(got_uni, vec!["secret-sub"]);
+    assert_eq!(got_asc, vec!["secret-sub"]);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// Typing uppercase accented prefixes (`/MECÁ`, `/Éx`) must suggest lowercase
+/// Unicode commands (`mecánicas`, `éxito`) in both the command tree and the
+/// plugin root fallback.
+#[test]
+fn unicode_case_insensitive_prefix_suggests_accented_commands() {
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    {
+        let d = srv.server.commands_mut();
+        for name in ["mecánicas", "éxito"] {
+            let root = d.literal(name);
+            d.mark_executable(root);
+        }
+    }
+    srv.server.services.plugin_commands.push("mecánicas".into());
+    srv.server.services.plugin_commands.push("éxito".into());
+
+    assert!(
+        suggestions(&srv, "MECÁ").contains(&"mecánicas".to_string()),
+        "tree suggest must match /MECÁ -> mecánicas"
+    );
+    assert!(
+        suggestions(&srv, "Éx").contains(&"éxito".to_string()),
+        "tree suggest must match /Éx -> éxito"
+    );
+
+    let mut c = FakeClient::connect(&mut srv, "UnicodeTabber");
+    c.sync(&mut srv, 4);
+    let got_meca = send_tab_complete(&mut srv, &mut c, 201, "/MECÁ");
+    let got_ex = send_tab_complete(&mut srv, &mut c, 202, "/Éx");
+    assert!(
+        got_meca.contains(&"mecánicas".to_string()),
+        "wire /MECÁ must suggest mecánicas, got {got_meca:?}"
+    );
+    assert!(
+        got_ex.contains(&"éxito".to_string()),
+        "wire /Éx must suggest éxito, got {got_ex:?}"
+    );
+}

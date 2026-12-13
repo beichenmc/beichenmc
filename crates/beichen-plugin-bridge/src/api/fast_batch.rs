@@ -5,7 +5,6 @@
 //! summaries without touching the frozen `0.14.0` WIT package.
 
 use beichen_plugin_host::{FastHostLookup, ItemSummary, LightPlayerState};
-use beichen_state::permissions::permission_verdict;
 use mc_data::math::BlockPos;
 
 use super::player::is_water_block;
@@ -92,18 +91,22 @@ impl FastHostLookup for ServerCtx {
             .shared
             .perm_cache_nonempty
             .load(std::sync::atomic::Ordering::Relaxed);
-        let mut out = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let explicit = p.perms.as_ref().and_then(|pm| pm.has(node)).or_else(|| {
+        let explicit_of = |n: &str| {
+            p.perms.as_ref().and_then(|pm| pm.has(n)).or_else(|| {
                 if check_cache {
-                    crate::ctx::permission_hint(&api.shared.perm_cache, uuid, node)
+                    crate::ctx::permission_hint(&api.shared.perm_cache, uuid, n)
                 } else {
                     None
                 }
-            });
-            out.push(permission_verdict(
-                explicit,
-                None,
+            })
+        };
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            out.push(beichen_state::permissions::permission_verdict_inherited(
+                node,
+                explicit_of(node),
+                &explicit_of,
+                &api.shared.perm_inheritance,
                 is_op,
                 api.shared.perm_defaults.get(node).copied(),
                 true,
@@ -137,18 +140,22 @@ impl FastHostLookup for ServerCtx {
             .shared
             .perm_cache_nonempty
             .load(std::sync::atomic::Ordering::Relaxed);
-        let mut mask = 0u64;
-        for (i, node) in nodes.iter().take(64).enumerate() {
-            let explicit = p.perms.as_ref().and_then(|pm| pm.has(node)).or_else(|| {
+        let explicit_of = |n: &str| {
+            p.perms.as_ref().and_then(|pm| pm.has(n)).or_else(|| {
                 if check_cache {
-                    crate::ctx::permission_hint(&api.shared.perm_cache, uuid, node)
+                    crate::ctx::permission_hint(&api.shared.perm_cache, uuid, n)
                 } else {
                     None
                 }
-            });
-            if permission_verdict(
-                explicit,
-                None,
+            })
+        };
+        let mut mask = 0u64;
+        for (i, node) in nodes.iter().take(64).enumerate() {
+            if beichen_state::permissions::permission_verdict_inherited(
+                node,
+                explicit_of(node),
+                &explicit_of,
+                &api.shared.perm_inheritance,
                 is_op,
                 api.shared.perm_defaults.get(node).copied(),
                 true,

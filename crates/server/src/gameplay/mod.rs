@@ -216,6 +216,7 @@ pub trait GameMode: Send {
     fn on_damage_ctx(&mut self, server: &mut Server, info: &mut DamageInfo) -> bool {
         self.on_damage(server, info.victim, info.amount)
     }
+    fn on_damage_committed(&mut self, _server: &mut Server, _info: &DamageInfo, _dealt: f32, _absorbed: f32) {}
     /// `PlayerDeathEvent` position: fired inside `die` after the drops list
     /// is captured but before items scatter. The outcome suppresses the
     /// drop scatter and/or the public death message.
@@ -1125,6 +1126,10 @@ impl GameHooks for LegacyGameModeAdapter {
     fn on_damage_ctx(&mut self, host: &mut dyn HostOps, info: &mut DamageInfo) -> bool {
         let server = host.as_any_mut().downcast_mut::<Server>().expect("Server HostOps");
         self.0.on_damage_ctx(server, info)
+    }
+    fn on_damage_committed(&mut self, host: &mut dyn HostOps, info: &DamageInfo, dealt: f32, absorbed: f32) {
+        let server = host.as_any_mut().downcast_mut::<Server>().expect("Server HostOps");
+        self.0.on_damage_committed(server, info, dealt, absorbed);
     }
     fn on_death_ctx(&mut self, host: &mut dyn HostOps, info: DeathInfo) -> DeathOutcome {
         let server = host.as_any_mut().downcast_mut::<Server>().expect("Server HostOps");

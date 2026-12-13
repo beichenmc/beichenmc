@@ -173,6 +173,13 @@ thread_local! {
     static HOST_NAME: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     /// The longest host window of the tick (since `reset_longest_host`) and the import that ran in it.
     static LONGEST_HOST: std::cell::Cell<(Duration, &'static str)> = const { std::cell::Cell::new((Duration::ZERO, "")) };
+    /// Aggregate host-import wall time of the tick (since `reset_longest_host`):
+    /// summed ns and window count over every [`record_host_window`] fold — the
+    /// call-hook windows while a profiler session runs, plus the epoch
+    /// callback's ≥20 ms stall windows otherwise. Two cell adds per recorded
+    /// window; nothing is recorded on the unprofiled hot path beyond the
+    /// stall detector that already existed.
+    static TICK_HOST_SUM: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Name the host import that is running, for the slow-tick attribution: a host call site calls this first thing. One thread-local
@@ -194,8 +201,10 @@ pub(crate) fn clear_host_name() {
     HOST_NAME.with(|n| n.set(""));
 }
 
-/// Fold a finished host window into the tick's longest one. The store's call hook calls it when control returns to the guest, and
-/// the window's name is whatever `name_host_call` set during it.
+/// Fold a finished host window into the tick's longest one and its
+/// aggregate sum. The store's call hook calls it when control returns to
+/// the guest, and the window's name is whatever `name_host_call` set
+/// during it.
 #[inline]
 pub(crate) fn record_host_window(elapsed: Duration) {
     let name = HOST_NAME.with(|n| n.replace(""));
@@ -204,6 +213,20 @@ pub(crate) fn record_host_window(elapsed: Duration) {
             l.set((elapsed, if name.is_empty() { "host import" } else { name }));
         }
     });
+    TICK_HOST_SUM.with(|s| {
+        let (ns, calls) = s.get();
+        s.set((ns.saturating_add(elapsed.as_nanos() as u64), calls.saturating_add(1)));
+    });
+}
+
+/// Aggregate host-import time of the current tick: (summed ns, windows
+/// recorded) since the last [`reset_longest_host`]. While a profiler
+/// session runs this is every outermost host-import window; otherwise it
+/// holds only the epoch callback's stall windows (≥20 ms), so a nonzero
+/// value outside a session means "a blocking import stalled the tick",
+/// not a complete total.
+pub fn tick_host_agg() -> (u64, u64) {
+    TICK_HOST_SUM.with(|s| s.get())
 }
 
 /// The longest host window since the last [`reset_longest_host`] on this thread, with its import's name, or `None` when none ran.
@@ -214,9 +237,11 @@ pub fn longest_host_call() -> Option<(Duration, &'static str)> {
     })
 }
 
-/// Start a new tick's window: forget the previous longest host window on this thread.
+/// Start a new tick's window: forget the previous longest host window and
+/// the aggregate host-import sum on this thread.
 pub fn reset_longest_host() {
     LONGEST_HOST.with(|l| l.set((Duration::ZERO, "")));
+    TICK_HOST_SUM.with(|s| s.set((0, 0)));
 }
 
 #[cfg(test)]
@@ -240,5 +265,22 @@ mod longest_host_tests {
         assert_eq!(longest_host_call().map(|(_, n)| n), Some("host import"), "an unnamed site reports as a host import");
         reset_longest_host();
         assert!(longest_host_call().is_none(), "a reset forgets the tick");
+    }
+
+    /// The tick aggregate sums every recorded window (named or not) and a
+    /// reset zeroes it with the longest window — the slow-tick line reads
+    /// the pair to tell one blocking import from many small ones.
+    #[test]
+    fn tick_aggregate_sums_windows_and_resets() {
+        reset_longest_host();
+        assert_eq!(tick_host_agg(), (0, 0));
+        name_host_call("storage.append-file");
+        record_host_window(Duration::from_millis(40));
+        record_host_window(Duration::from_millis(10));
+        let (ns, calls) = tick_host_agg();
+        assert_eq!(calls, 2);
+        assert!(ns >= 50_000_000, "40ms + 10ms summed, got {ns}");
+        reset_longest_host();
+        assert_eq!(tick_host_agg(), (0, 0), "a reset forgets the aggregate too");
     }
 }

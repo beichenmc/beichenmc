@@ -128,7 +128,7 @@ fn show(
         ((dx * dx + dy * dy + dz * dz) as f32).sqrt().floor() as i32
     } else {
         // `dist(x1, z1, x2, z2)` (LocateCommand): `Mth.floor(Mth.sqrt(dx*dx + dz*dz))`.
-        let (dx, dz) = (found.x - origin.x, found.z - origin.z);
+        let (dx, dz) = ((found.x - origin.x) as i64, (found.z - origin.z) as i64);
         ((dx * dx + dz * dz) as f32).sqrt().floor() as i32
     };
     let shown_y = if include_y { found.y.to_string() } else { "~".to_string() };

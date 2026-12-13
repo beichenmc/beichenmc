@@ -302,7 +302,7 @@ pub fn attach_player_to_level(server: &mut beichen_state::ServerState, eid: i32,
             level.world.request_load(*c);
         }
         // Only a ready chunk is marked (`ChunkMap.markChunkPendingToSend`, ChunkMap).
-        if level.world.is_ticking(*c) {
+        if level.world.is_sendable(*c) {
             p.chunk_sender.mark_pending(*c);
         }
     }

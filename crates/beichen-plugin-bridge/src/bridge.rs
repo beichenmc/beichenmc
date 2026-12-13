@@ -984,6 +984,23 @@ impl GameHooks for PluginGame {
         false
     }
 
+    fn on_damage_committed(&mut self, host: &mut dyn HostOps, info: &DamageInfo, dealt: f32, absorbed: f32) {
+        if let Some(inner) = &mut self.inner {
+            inner.on_damage_committed(host, info, dealt, absorbed);
+        }
+        let hit = beichen_plugin_host::DamageReceipt {
+            victim: self.pid_cached(host, info.victim),
+            attacker: info.attacker
+                .filter(|id| host.players().players.contains_key(id))
+                .map(|id| self.pid_cached(host, id)),
+            cause: info.cause.to_owned(),
+            direct_type: info.direct_entity_type.map(str::to_owned),
+            dealt,
+            absorbed,
+        };
+        self.plugins.damage_committed(host_ptr(host), hit);
+    }
+
     fn on_damage_ctx(&mut self, host: &mut dyn HostOps, info: &mut DamageInfo) -> bool {
         let server = host;
         if !self.plugins.has_enabled_handler(WitKind::EntityDamage) {
@@ -2274,6 +2291,8 @@ impl GameHooks for PluginGame {
         // Per-tick plugin budgets + due scheduler tasks in id order.
         self.plugins.begin_tick();
         self.plugins.run_due_tasks(sp);
+        // SAFETY: all guest windows are closed and the tick still owns the server.
+        self.plugins.retire_disabled(unsafe { sp.unwrap().as_mut() });
     }
 
     fn on_shutdown(&mut self, host: &mut dyn HostOps) {
@@ -4168,6 +4187,10 @@ impl GameHooks for PluginGame {
     fn longest_host_call(&self) -> Option<(u64, &'static str)> {
         beichen_plugin_host::stats::longest_host_call()
             .map(|(d, name)| (d.as_nanos() as u64, name))
+    }
+
+    fn tick_host_agg(&self) -> (u64, u64) {
+        beichen_plugin_host::stats::tick_host_agg()
     }
 
     fn profiler_plugin_files(&self) -> Vec<(String, std::path::PathBuf)> {

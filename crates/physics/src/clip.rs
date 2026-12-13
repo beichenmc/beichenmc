@@ -294,8 +294,14 @@ fn voxel_hit(
         return None;
     }
     let block_hit = match mode {
-        ShapeMode::Collider => shape_clip(state.collision_shape(), from, to, pos),
-        ShapeMode::Outline => shape_clip(state.outline_shape(), from, to, pos),
+        // Offset blocks raycast against their per-column shifted shape
+        // (stack-buffered visitor — no allocation per voxel).
+        ShapeMode::Collider => {
+            state.with_collision_shape_at(pos.x, pos.z, |parts| shape_clip(parts, from, to, pos))
+        }
+        ShapeMode::Outline => {
+            state.with_outline_shape_at(pos.x, pos.z, |parts| shape_clip(parts, from, to, pos))
+        }
         // `ClipContext.Block.FALLDAMAGE_RESETTING` (`ClipContext`):
         // `Shapes.block()` on `minecraft:fall_damage_resetting` blocks.
         ShapeMode::FallDamageResetting => {

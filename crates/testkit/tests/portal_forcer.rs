@@ -749,6 +749,78 @@ fn portal_prefetch_trust_follows_the_mode_that_allowed_a_trip() {
     assert_eq!(watch_nether_peaks(&mut srv, 70), (0, 0, 0), "a new mode has not allowed a trip yet");
 }
 
+/// Regression test (B1): `portal_trusted` must be cleared both when:
+/// (a) a game mode is replaced with another mode that exposes the exact same
+///     `{Portal}` listen mask (`was == mask`),
+/// (c) `set_native_listen_mask` changes while `base_listen_mask` already has
+///     `EventKind::Portal` set, and
+/// (d) the native host publishes a new portal-handler identity version
+///     while every listen mask stays exactly the same (a second native
+///     portal listener enabling its veto behind the already-set `Portal`
+///     bit, or a swap of listeners) — and must be retained when the same
+///     version is re-published (the steady-state per-tick sync).
+#[test]
+fn portal_trust_invalidated_on_same_mask_mode_replacement_and_native_mask_change() {
+    use beichen_server::gameplay::{EventKind, EventMask};
+
+    let mut srv = TestServer::with_profile("vanilla").expect("boot vanilla");
+    srv.setup_platform();
+    let client = FakeClient::connect(&mut srv, N);
+    let eid = client.eid;
+
+    // Install allowing PortalMode and record trust for `eid`.
+    srv.server.set_game(Box::new(PortalMode(true)));
+    assert!(srv.server.listens(EventKind::Portal));
+    srv.server.players_mut().portal_trusted.insert(eid);
+    assert!(srv.server.players().portal_trusted.contains(&eid));
+
+    // (a) Replacing with a second mode carrying the identical `{Portal}` mask
+    //     MUST still invalidate `portal_trusted`.
+    srv.server.set_game(Box::new(PortalMode(false)));
+    assert!(
+        !srv.server.players().portal_trusted.contains(&eid),
+        "same-mask mode replacement must clear portal_trusted"
+    );
+
+    // (c) Changing `native_listen_mask` while `base_listen_mask` already has
+    //     `EventKind::Portal` MUST also invalidate `portal_trusted`.
+    srv.server.players_mut().portal_trusted.insert(eid);
+    srv.server
+        .set_native_listen_mask(EventMask::EMPTY.with(EventKind::Portal));
+    assert!(
+        !srv.server.players().portal_trusted.contains(&eid),
+        "enabling native Portal listener must clear portal_trusted even when base mask already had Portal"
+    );
+
+    srv.server.players_mut().portal_trusted.insert(eid);
+    srv.server.set_native_listen_mask(EventMask::EMPTY);
+    assert!(
+        !srv.server.players().portal_trusted.contains(&eid),
+        "clearing native Portal listener must clear portal_trusted even when base mask still has Portal"
+    );
+
+    // (d) A new native portal-handler identity version, with base and
+    //     native listen masks completely unchanged, must clear trust;
+    //     re-publishing the same version must not.
+    srv.server.players_mut().portal_trusted.insert(eid);
+    srv.server.set_native_portal_handler_version(41);
+    assert!(
+        !srv.server.players().portal_trusted.contains(&eid),
+        "new native portal-handler identity must clear portal_trusted even with unchanged masks"
+    );
+    srv.server.players_mut().portal_trusted.insert(eid);
+    srv.server.set_native_portal_handler_version(41);
+    assert!(
+        srv.server.players().portal_trusted.contains(&eid),
+        "re-publishing the same portal-handler version must retain portal_trusted"
+    );
+    srv.server.set_native_portal_handler_version(42);
+    assert!(
+        !srv.server.players().portal_trusted.contains(&eid),
+        "a further identity change (e.g. listener swap) must clear portal_trusted again"
+    );
+}
+
 /// A player who brushes a portal and leaves before the delay ends leaves nothing behind: the delay's prefetch loads no
 /// terrain (vanilla loads nothing until the transition completes), so no destination chunk is generated, saved or held.
 #[test]

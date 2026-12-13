@@ -3089,7 +3089,9 @@ mod security_tests {
             assert!(pr.is_empty(), "geyser_plume must not write trailing f32");
         }
 
-        // #8 (Via half): Swing -> Punch filters offhand, companion swings after UseItem/Attack, and mining
+        // #8 (Via half): Swing -> Punch filters offhand and companion swings after UseItem (the
+        // backend swings those itself); an Attack companion swing forwards as the Punch the
+        // backend's melee path needs for its swing broadcast (playtest #22, covered in tests/).
         {
             let mut s = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
             let swing_id = maps.play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::Swing).unwrap();

@@ -442,3 +442,159 @@ fn stale_merchant_result_is_rejected_by_every_take_route() {
         assert_eq!(inv.slots[36].0, None, "kind {kind} swapped the stale result into the hotbar");
     }
 }
+
+/// Playtest #21 fixture: the bookshelf offer sits BEFORE the P4 offer
+/// (cobbled deepslate + emeralds -> Protection IV book). Selecting the
+/// non-first offer must activate exactly that offer: its result in slot 2,
+/// its costs consumed once on take, and the earlier offer untouched.
+fn p4_offers() -> MerchantOffers {
+    let mut book = item("minecraft:enchanted_book", 1);
+    assert!(book
+        .patch
+        .set_named("stored_enchantments", DataComponent::Enchantments(vec![(0, 4)])));
+    let mut offers = MerchantOffers::new();
+    offers.push(MerchantOffer::new(
+        ItemCost::new(item("minecraft:emerald", 1).item, 9),
+        None,
+        item("minecraft:bookshelf", 1),
+        12,
+        2,
+        0.0,
+    ));
+    offers.push(MerchantOffer::new(
+        ItemCost::new(item("minecraft:cobbled_deepslate", 1).item, 3),
+        Some(ItemCost::new(item("minecraft:emerald", 1).item, 2)),
+        book,
+        4,
+        10,
+        0.0,
+    ));
+    offers
+}
+
+fn p4_menu() -> (Menu, Inventory) {
+    let inv = Inventory::default();
+    let menu = menus::merchant_menu(1, 2, p4_offers(), 5, 0, true, true);
+    (menu, inv)
+}
+
+#[test]
+fn merchant_nonfirst_p4_selection_takes_p4_not_the_earlier_bookshelf() {
+    let world = test_world("merchant-p4");
+    let (mut menu, mut inv) = p4_menu();
+    menus::set_merchant_selection_hint(&mut menu, 1);
+    slot_set(&mut menu, &mut inv, 0, item("minecraft:cobbled_deepslate", 3));
+    slot_set(&mut menu, &mut inv, 1, item("minecraft:emerald", 2));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    let result = slot_get(&menu, &inv, 2);
+    assert_eq!(result.item.name(), "minecraft:enchanted_book", "slot 2 must show the selected P4 offer, not the earlier bookshelf");
+    assert_eq!(result.count, 1);
+    assert_eq!(
+        result.patch.get_named("stored_enchantments"),
+        Some(&DataComponent::Enchantments(vec![(0, 4)])),
+        "the P4 (Protection IV) enchantments survive into the result slot"
+    );
+    assert_eq!(menu.merchant.as_ref().unwrap().active_offer, Some(1));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    }
+    assert_eq!(carried(&menu).item.name(), "minecraft:enchanted_book");
+    assert_eq!(carried(&menu).count, 1);
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the cobbled cost is consumed exactly once");
+    assert!(slot_get(&menu, &inv, 1).is_empty(), "the emerald cost is consumed exactly once");
+    let state = menu.merchant.as_ref().unwrap();
+    assert_eq!(state.offers.get(1).unwrap().uses, 1, "the traded offer is the P4 offer");
+    assert_eq!(state.offers.get(0).unwrap().uses, 0, "the bookshelf offer was not traded");
+    assert!(
+        state.events.iter().any(|e| matches!(e, crate::MerchantEvent::Traded(1))),
+        "the take records the non-first offer index"
+    );
+    assert!(
+        !state.events.iter().any(|e| matches!(e, crate::MerchantEvent::Traded(0))),
+        "no take of the earlier bookshelf offer was recorded"
+    );
+}
+
+#[test]
+fn merchant_nonfirst_p4_selection_accepts_reversed_payment_slots() {
+    let world = test_world("merchant-p4-reversed");
+    let (mut menu, mut inv) = p4_menu();
+    menus::set_merchant_selection_hint(&mut menu, 1);
+    // Emerald in slot 0, cobbled deepslate in slot 1: the reversed
+    // `satisfiedBy` order must still activate the P4 offer.
+    slot_set(&mut menu, &mut inv, 0, item("minecraft:emerald", 2));
+    slot_set(&mut menu, &mut inv, 1, item("minecraft:cobbled_deepslate", 3));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert_eq!(slot_get(&menu, &inv, 2).item.name(), "minecraft:enchanted_book");
+    assert_eq!(menu.merchant.as_ref().unwrap().active_offer, Some(1));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    }
+    assert_eq!(carried(&menu).item.name(), "minecraft:enchanted_book");
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the emerald cost is consumed from slot 0");
+    assert!(slot_get(&menu, &inv, 1).is_empty(), "the cobbled cost is consumed from slot 1");
+}
+
+#[test]
+fn merchant_nonfirst_selection_never_falls_back_to_an_earlier_offer() {
+    // Payments that satisfy only the FIRST (bookshelf) offer while the
+    // selection hint points at the P4 offer: vanilla's hint lookup does not
+    // fall through to a scan, so slot 2 stays empty and nothing is takeable.
+    let world = test_world("merchant-p4-hint");
+    let (mut menu, mut inv) = p4_menu();
+    menus::set_merchant_selection_hint(&mut menu, 1);
+    slot_set(&mut menu, &mut inv, 0, item("minecraft:emerald", 9));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert!(slot_get(&menu, &inv, 2).is_empty(), "no bookshelf result leaks into the P4 selection");
+    assert_eq!(menu.merchant.as_ref().unwrap().active_offer, None);
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    }
+    assert!(carried(&menu).is_empty(), "the stale/foreign result cannot be taken");
+    assert_eq!(slot_get(&menu, &inv, 0).count, 9, "insufficient-for-P4 payment is not consumed");
+}
+
+#[test]
+fn merchant_exhausted_p4_offer_is_not_substituted_by_a_reversed_match() {
+    // The P4 offer is satisfied but out of stock. Vanilla keeps it active
+    // with an empty result; the reversed retry must not substitute another
+    // offer that the same payments satisfy in reverse.
+    let world = test_world("merchant-p4-exhausted");
+    let (mut menu, mut inv) = p4_menu();
+    {
+        let offers = &mut menu.merchant.as_mut().unwrap().offers;
+        offers.0[1].uses = offers.0[1].max_uses;
+    }
+    menus::set_merchant_selection_hint(&mut menu, 1);
+    slot_set(&mut menu, &mut inv, 0, item("minecraft:cobbled_deepslate", 3));
+    slot_set(&mut menu, &mut inv, 1, item("minecraft:emerald", 2));
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert!(slot_get(&menu, &inv, 2).is_empty(), "an out-of-stock offer shows no takeable result");
+    assert_eq!(
+        menu.merchant.as_ref().unwrap().active_offer,
+        Some(1),
+        "the exhausted hint offer stays active instead of a reversed substitution"
+    );
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    }
+    assert!(carried(&menu).is_empty(), "the exhausted P4 offer cannot be taken");
+    assert_eq!(slot_get(&menu, &inv, 0).count, 3, "payments are not consumed by an exhausted offer");
+    assert_eq!(slot_get(&menu, &inv, 1).count, 2, "payments are not consumed by an exhausted offer");
+}

@@ -18,21 +18,46 @@ const MAX_UNACKNOWLEDGED_BATCHES: i32 = 10;
 const RESOLVE_ATTEMPTS_PER_SLOT: usize = 4;
 /// Minimum lookahead probes per tick so parallel off-thread chunk framing stays saturated.
 const MIN_RESOLVE_ATTEMPTS: usize = 16;
+/// Consecutive send ticks blocked at the unacknowledged-batch gate (with
+/// chunks still pending) before the gate is assumed to have lost an ack
+/// and reset. ~10 s at 20 ticks/s: far above any real ack round trip,
+/// well inside the 30 s keepalive timeout that bounds a dead client.
+/// Recovery never re-queues an already-sent (`seen`) chunk — it only
+/// re-opens the pacing gate for chunks still in `pending`.
+const ACK_STALL_RECOVERY_TICKS: u32 = 200;
+
+/// One tick of the fractional `player-max-chunk-load-rate` token bucket.
+///
+/// Whole credits never exceed `ceil(per_tick)`, but the fraction carries
+/// over even when the tick spends that many. Callers accrue only while the deferred
+/// queue is non-empty, so an idle player banks no burst credit.
+pub fn load_quota_after_accrual(current: f64, rate_per_sec: f64) -> f64 {
+    if !(rate_per_sec > 0.0) || !rate_per_sec.is_finite() {
+        return current.max(0.0);
+    }
+    let per_tick = rate_per_sec / 20.0;
+    // Keep fractional credit even when the next spend is ceil(per_tick)
+    // (e.g. at 35/s: 1.75, 2.50, 2.25, 2). Never bank a whole idle tick.
+    (current.max(0.0) + per_tick).min((per_tick + 1.0).next_down())
+}
 
 /// What the resolver knows about one pending chunk
 /// (`ChunkMap.getChunkToSend`, ChunkMap, plus the port's
 /// off-thread frame cache):
 ///
-/// - `Send` — the chunk's framed bytes are ready: it is written, in
-///   nearest-first order, like a `LevelChunk` out of `getChunkToSend`.
+/// - `Send` — the chunk's framed bytes are ready: it is written,
+///   nearest-first among the batch's ready candidates, like a
+///   `LevelChunk` out of `getChunkToSend`.
 /// - `Wait` — the chunk is sendable but its packet is still being built
 ///   (`getChunkToSend` cannot hit this: vanilla's pending set only ever
 ///   holds already-sendable chunks — `markChunkPendingToSend` looks the
-///   chunk up first, ChunkMap). A `Wait` chunk stays pending
-///   AND ends the batch's candidate walk: sending the farther chunk behind
-///   it would put a farther chunk on the wire before a nearer one, which
-///   vanilla never does (`collectChunksToSend` sorts the batch
-///   nearest-first, PlayerChunkSender).
+///   chunk up first, ChunkMap). A `Wait` chunk stays pending and is
+///   retried on a later tick, but it does NOT end the batch's candidate
+///   walk: already-ready chunks behind it are sent in the same batch,
+///   nearest-first among themselves (`collectChunksToSend` sorts the
+///   batch nearest-first, PlayerChunkSender). Blocking the batch behind
+///   one in-flight frame would stall the whole view on the slowest
+///   off-thread framing.
 /// - `Gone` — the chunk cannot be sent right now for a reason a frame job
 ///   will not fix (unloaded, halo, still `Decorated`): vanilla's
 ///   `getChunkToSend` analogue returning null. It stays pending
@@ -279,6 +304,9 @@ pub struct ChunkSender {
     batch_quota: f32,
     unacknowledged_batches: i32,
     max_unacknowledged_batches: i32,
+    /// Consecutive send calls refused by the unacknowledged-batch gate
+    /// while `pending` was non-empty; see [`ACK_STALL_RECOVERY_TICKS`].
+    unacked_stall_ticks: u32,
     /// Paper `paper-global.chunk-loading-basic.player-max-chunk-send-rate`
     /// (chunks/sec; `<= 0.0` = unlimited).
     pub max_send_rate_per_sec: f64,
@@ -320,6 +348,7 @@ impl Default for ChunkSender {
             batch_quota: 0.0,
             unacknowledged_batches: 0,
             max_unacknowledged_batches: 1,
+            unacked_stall_ticks: 0,
             max_send_rate_per_sec: -1.0,
             max_load_rate_per_sec: -1.0,
             load_quota: 0.0,
@@ -352,8 +381,66 @@ impl ChunkSender {
     /// chunk still loading. A view chunk that is not ready yet is marked when
     /// it becomes ready (`ChunkMap.onChunkReadyToSend`, ChunkMap).
     pub fn mark_pending(&mut self, pos: ChunkPos) {
-        if self.pending.insert(pack(pos)) {
-            self.candidates_dirty = true;
+        // `seen` means the client already holds this chunk: re-pending it
+        // would resend the full packet. Callers re-mark seen chunks on
+        // view-resize re-entry, eligibility regain, and stale deferred
+        // load drains — all must be no-ops here. A chunk only becomes
+        // re-markable after `drop_chunk` removes it from `seen`.
+        if self.seen.contains(&pos) {
+            return;
+        }
+        self.pending.insert(pack(pos));
+        // Even when already pending: a promotion (`handle_ready_chunk`)
+        // re-marks a chunk that was `Probe::Gone`/`Wait`, and the
+        // candidate cursor may already have deferred past it. Forcing a
+        // rebuild re-probes it on the next send instead of stranding it.
+        self.candidates_dirty = true;
+    }
+
+    /// Queue one deferred (rate-limited) load request, deduplicated
+    /// against the existing queue and against `seen`. The `contains`
+    /// scan is over the deferred queue (bounded by the view) and runs
+    /// only on view-change events (enter/resize), never per tick.
+    /// Returns true when the request was newly queued.
+    pub fn queue_pending_load(&mut self, pos: ChunkPos) -> bool {
+        if self.seen.contains(&pos) || self.pending_loads.contains(&pos) {
+            return false;
+        }
+        self.pending_loads.push_back(pos);
+        true
+    }
+
+    /// A blocked movement can overtake edge loads, but still spends a normal
+    /// load credit. `seen` describes client delivery, not server residency.
+    pub fn prioritize_load(&mut self, pos: ChunkPos) {
+        if let Some(i) = self.pending_loads.iter().position(|&old| old == pos) {
+            if i == 0 {
+                return;
+            }
+            self.pending_loads.remove(i);
+        }
+        self.pending_loads.push_front(pos);
+    }
+
+    /// Pop the oldest deferred load request.
+    pub fn pop_pending_load(&mut self) -> Option<ChunkPos> {
+        self.pending_loads.pop_front()
+    }
+
+    /// Drop deferred load requests outside `view`. Runs on view-change
+    /// events (move crossing / resize) only, so the queue cannot grow
+    /// without bound during sustained flight: entries behind the player
+    /// leave with the view instead of waiting to be popped at the front.
+    pub fn retain_pending_loads_in_view(&mut self, view: TrackingView) {
+        if !self.pending_loads.is_empty() {
+            self.pending_loads.retain(|c| view.contains(c.x, c.z));
+            // A turn or teleport can place yesterday's tail right beside the
+            // player. Reprioritize the surviving backlog on view changes only.
+            self.pending_loads.make_contiguous().sort_unstable_by_key(|pos| {
+                let dx = i64::from(pos.x) - i64::from(view.center.x);
+                let dz = i64::from(pos.z) - i64::from(view.center.z);
+                (dx * dx + dz * dz, pos.x, pos.z)
+            });
         }
     }
 
@@ -388,6 +475,7 @@ impl ChunkSender {
         self.seen.clear();
         self.view = None;
         self.unacknowledged_batches = 0;
+        self.unacked_stall_ticks = 0;
         self.batch_quota = 0.0;
         self.load_quota = 0.0;
         self.level = next_level;
@@ -414,6 +502,7 @@ impl ChunkSender {
     pub fn drop_chunk(&mut self, conn: &ConnHandle, pos: ChunkPos, alive: bool) {
         self.seen.remove(&pos);
         if self.pending.remove(&pack(pos)) {
+            self.candidates_dirty = true;
             return;
         }
         if alive {
@@ -450,9 +539,10 @@ impl ChunkSender {
                     sent += 1;
                 }
                 Probe::Wait => {}
-                Probe::Gone => {
-                    self.pending.remove(&key);
-                }
+                // Same contract as the Java path: a `Gone` chunk stays
+                // pending and is re-probed later (it becomes sendable when
+                // its promotion lands), never silently dropped.
+                Probe::Gone => {}
             }
         }
         sent
@@ -465,6 +555,7 @@ impl ChunkSender {
 
     /// `onChunkBatchReceivedByClient` (PlayerChunkSender).
     pub fn on_batch_received(&mut self, desired: f32) {
+        self.unacked_stall_ticks = 0;
         self.unacknowledged_batches -= 1;
         // 26.2 clamp (PlayerChunkSender): a client acking more
         // batches than were sent must not drive the counter negative — a
@@ -511,8 +602,11 @@ impl ChunkSender {
     }
 
     /// Level-guarded framed chunk batch send: refuses to transmit if `level`
-    /// does not match the sender's bound [`Self::level_id`], dropping any
-    /// stale pending entries instead of sending wrong-dimension chunks.
+    /// does not match the sender's bound [`Self::level_id`]. The pending
+    /// queues are left intact: the dimension-change path resets this
+    /// sender (and re-queues the new view) before the switch, so a
+    /// mismatched call is a stale caller for one tick, and clearing here
+    /// would silently discard still-wanted chunks of the bound level.
     pub fn send_next_chunks_framed_for_level(
         &mut self,
         level: u8,
@@ -521,12 +615,6 @@ impl ChunkSender {
         resolve: &mut dyn FnMut(ChunkPos) -> Probe,
     ) -> usize {
         if self.level != level {
-            self.pending.clear();
-            self.pending_loads.clear();
-            self.candidates.clear();
-            self.candidates_pos = None;
-            self.candidates_cursor = 0;
-            self.candidates_dirty = true;
             return 0;
         }
         self.send_next_chunks_inner(player_pos, conn, resolve, true)
@@ -541,10 +629,15 @@ impl ChunkSender {
     /// prefix of pending — the client never sees a farther chunk before a
     /// nearer one. The port's resolver frames off-thread, so a pending
     /// chunk can be sendable-but-not-framed ([`Probe::Wait`]): it stays
-    /// pending and closes the batch's send prefix — letting the chunks
-    /// behind it pass would be the out-of-order wire the vanilla rule
-    /// forbids — while the walk keeps resolving past it so the blocked
-    /// chunks' frame jobs still start this tick. A [`Probe::Gone`]
+    /// pending, but it does not close the batch: the walk continues past
+    /// it and already-ready chunks behind it are sent this tick,
+    /// nearest-first among the ready candidates. The `Wait` chunk is
+    /// retried on a later tick (the candidate cursor does not advance
+    /// past it). This deliberately departs from vanilla's nearest-first
+    /// prefix — vanilla's pending set cannot hold an unframed chunk, so
+    /// it never has a `Wait` to skip — because blocking every ready
+    /// chunk behind one off-thread frame job would stall the view.
+    /// A [`Probe::Gone`]
     /// answer is vanilla's stale-pending case (`getChunkToSend` null): it
     /// stays pending, costs an attempt, and the walk continues. Attempts
     /// are capped at `RESOLVE_ATTEMPTS_PER_SLOT` per slot, so a poisoned
@@ -571,11 +664,24 @@ impl ChunkSender {
             self.candidates_cursor = 0;
             self.candidates_dirty = false;
         }
+        // A cursor deferred past the end (see the starved walk below)
+        // wraps: deferred entries are re-probed on this walk, in order.
+        if self.candidates_cursor >= order.len() {
+            self.candidates_cursor = 0;
+        }
         // Do not head-of-line block ready chunks behind an in-flight `Probe::Wait`
         // chunk: a waiting chunk stays pending (and its frame job runs in parallel)
         // while already-ready chunks continue streaming in nearest-first order.
         let mut probed = 0usize;
         let mut new_cursor = self.candidates_cursor;
+        // Set when the attempt cap, not the slot cap, ends the walk with
+        // slots unfilled: every probed entry was `Wait`/`Gone`. The next
+        // walk then starts past that unresolved prefix (deferring it, not
+        // dropping it — it stays in `pending` and is re-probed after the
+        // cursor wraps or a promotion re-marks it) so a cluster of
+        // not-yet-sendable chunks cannot starve ready chunks behind it
+        // forever. One walk's sends/resolve order are unchanged.
+        let mut starved_at: Option<usize> = None;
         for (offset, &(_, x, z)) in order[self.candidates_cursor..].iter().enumerate() {
             let idx = self.candidates_cursor + offset;
             let pos = ChunkPos::new(x, z);
@@ -586,7 +692,11 @@ impl ChunkSender {
                 }
                 continue;
             }
-            if sent.len() == slots || probed == attempts {
+            if sent.len() == slots {
+                break;
+            }
+            if probed == attempts {
+                starved_at = Some(idx);
                 break;
             }
             probed += 1;
@@ -604,6 +714,9 @@ impl ChunkSender {
                 // Vanilla's `getChunkToSend` null (stale pending): skip it.
                 Probe::Gone => {}
             }
+        }
+        if let Some(idx) = starved_at {
+            new_cursor = idx;
         }
         self.candidates_cursor = new_cursor;
         if self.pending.is_empty() {
@@ -631,7 +744,24 @@ impl ChunkSender {
                             resolve: &mut dyn FnMut(ChunkPos) -> Probe,
                             framed: bool) -> usize {
         if self.unacknowledged_batches >= self.max_unacknowledged_batches {
-            return 0;
+            if self.pending.is_empty() {
+                return 0;
+            }
+            self.unacked_stall_ticks = self.unacked_stall_ticks.saturating_add(1);
+            if self.unacked_stall_ticks < ACK_STALL_RECOVERY_TICKS {
+                return 0;
+            }
+            // Lost-ack recovery: a batch finished on the wire but its
+            // `ChunkBatchReceived` never arrived (dropped in translation,
+            // a client that stopped acking) would otherwise stall every
+            // still-pending chunk until reconnect. Resetting the gate
+            // sends only chunks still in `pending` — chunks in the lost
+            // batch stay `seen` and are never resent.
+            self.unacknowledged_batches = 0;
+            self.unacked_stall_ticks = 0;
+            if self.batch_quota < 1.0 {
+                self.batch_quota = 1.0;
+            }
         }
         let rate_cap = if self.max_send_rate_per_sec > 0.0 {
             (self.max_send_rate_per_sec / 20.0) as f32
@@ -666,6 +796,7 @@ impl ChunkSender {
             return 0;
         }
         if written > 0 {
+            self.unacked_stall_ticks = 0;
             self.unacknowledged_batches += 1;
             conn.send(wp::ChunkBatchStart::ID, &wp::ChunkBatchStart);
             for (pos, body) in &sent {
@@ -762,6 +893,9 @@ impl BedrockChunkSender {
     }
 
     pub fn mark_pending(&mut self, pos: ChunkPos) {
+        if self.seen.contains(&pos) {
+            return;
+        }
         self.pending.insert(pack(pos));
     }
 
@@ -1353,5 +1487,178 @@ mod tests {
         assert_eq!(sent_new, 1);
         assert!(sender.seen.contains(&new_center));
         assert!(rx.try_recv().is_ok(), "fresh destination chunks transmit cleanly");
+    }
+
+    fn test_conn() -> (beichen_net::ConnHandle, tokio::sync::mpsc::UnboundedReceiver<beichen_net::OutMsg>) {
+        use beichen_net::{ConnHandle, OutBatch};
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            ConnHandle {
+            id: 7,
+            tx: tx.clone(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+                protocol: beichen_net::ClientProtocol::Java777,
+                sink: false,
+            },
+            rx,
+        )
+    }
+
+    /// The load token bucket issues exactly the configured rate: the
+    /// fraction must survive the cap (30/s at 20 TPS is 1.5/tick — a cap
+    /// at 1.5 floors to 1/tick = 20/s forever), for sub- and super-tick
+    /// rates alike, and the idle burst stays bounded by one tick.
+    #[test]
+    fn load_quota_preserves_fraction_at_the_configured_rate() {
+        for rate in [10.0f64, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0] {
+            let mut quota = 0.0f64;
+            let mut issued = 0usize;
+            for _ in 0..200 {
+                quota = load_quota_after_accrual(quota, rate);
+                let budget = quota.floor() as usize;
+                for _ in 0..budget {
+                    issued += 1;
+                    quota -= 1.0;
+                }
+            }
+            assert_eq!(issued as f64, rate * 10.0, "rate {rate}/s over 200 ticks");
+        }
+        // No spending: the balance still caps at one tick's whole requests.
+        let mut quota = 0.0f64;
+        for _ in 0..200 {
+            quota = load_quota_after_accrual(quota, 30.0);
+        }
+        assert_eq!(quota.floor(), 2.0, "30/s bursts at most ceil(1.5) after idle accrual");
+        assert_eq!(load_quota_after_accrual(0.5, 0.0), 0.5);
+        assert_eq!(load_quota_after_accrual(0.5, f64::NAN), 0.5);
+    }
+
+    /// A `seen` chunk (the client already holds it) is never re-pended:
+    /// resize re-entry, eligibility regain, and stale deferred-load
+    /// drains all re-mark seen chunks and must be no-ops. After the
+    /// chunk leaves (`drop_chunk` removes it from `seen`) it is
+    /// markable again, exactly once.
+    #[test]
+    fn seen_chunk_is_never_re_pended_until_it_leaves() {
+        let mut sender = ChunkSender::default();
+        let pos = ChunkPos::new(3, -2);
+        sender.seen.insert(pos);
+        sender.mark_pending(pos);
+        assert!(!sender.is_pending(pos), "seen chunk must not be re-pended (duplicate full send)");
+        assert!(!sender.queue_pending_load(pos), "seen chunk needs no load request");
+        sender.seen.remove(&pos);
+        sender.mark_pending(pos);
+        assert!(sender.is_pending(pos), "after leaving, the chunk is markable again");
+    }
+
+    /// Deferred load requests dedupe on the view-change events that
+    /// (re)queue them, and retaining to the current view drops the
+    /// entries a turn/resize left behind.
+    #[test]
+    fn deferred_load_queue_dedupes_and_retains_in_view_only() {
+        let mut sender = ChunkSender::default();
+        assert!(sender.queue_pending_load(ChunkPos::new(5, 0)));
+        assert!(!sender.queue_pending_load(ChunkPos::new(5, 0)), "duplicate queue entry");
+        assert!(sender.queue_pending_load(ChunkPos::new(100, 0)));
+        sender.retain_pending_loads_in_view(TrackingView { center: ChunkPos::new(0, 0), view_distance: 4 });
+        assert_eq!(sender.pop_pending_load(), Some(ChunkPos::new(5, 0)));
+        assert_eq!(sender.pop_pending_load(), None, "out-of-view entry was retained away");
+        let near = ChunkPos::new(1, 0);
+        let edge = ChunkPos::new(4, 0);
+        sender.queue_pending_load(edge);
+        sender.queue_pending_load(near);
+        sender.retain_pending_loads_in_view(TrackingView { center: ChunkPos::new(0, 0), view_distance: 4 });
+        assert_eq!(sender.pending_loads.front(), Some(&near));
+        sender.prioritize_load(edge);
+        sender.prioritize_load(edge);
+        assert_eq!(sender.pop_pending_load(), Some(edge));
+        assert_eq!(sender.pop_pending_load(), Some(near));
+        assert_eq!(sender.pop_pending_load(), None);
+    }
+
+    /// A probe window full of `Gone` chunks (attempt cap exhausted with
+    /// slots unfilled) defers instead of re-probing the same prefix
+    /// forever: ready chunks behind the prefix send, and every deferred
+    /// chunk is still delivered once it becomes sendable.
+    #[test]
+    fn gone_prefix_defers_instead_of_starving_ready_chunks_behind_it() {
+        let mut sender = ChunkSender::default();
+        sender.batch_quota = 1.0;
+        for x in 0..20 {
+            sender.mark_pending(ChunkPos::new(x, 0));
+        }
+        let first = sender.collect_next(ChunkPos::new(0, 0), &mut |p| {
+            if p.x < 16 { Probe::Gone } else { Probe::Send(bytes::Bytes::from(vec![p.x as u8])) }
+        });
+        assert!(first.is_empty(), "the attempt-capped first walk reaches only the Gone prefix");
+        let second = sender.collect_next(ChunkPos::new(0, 0), &mut |p| {
+            if p.x < 16 { Probe::Gone } else { Probe::Send(bytes::Bytes::from(vec![p.x as u8])) }
+        });
+        assert_eq!(second.iter().map(|(p, _)| p.x).collect::<Vec<_>>(), vec![16], "ready chunk behind the Gone prefix sends next walk");
+        let mut delivered: Vec<i32> = second.iter().map(|(p, _)| p.x).collect();
+        for _ in 0..100 {
+            if sender.pending.is_empty() {
+                break;
+            }
+            delivered.extend(sender.collect_next(ChunkPos::new(0, 0), &mut |p| Probe::Send(bytes::Bytes::from(vec![p.x as u8]))).iter().map(|(p, _)| p.x));
+        }
+        assert!(sender.pending.is_empty(), "deferred chunks are not stranded: {delivered:?}");
+        delivered.sort_unstable();
+        assert_eq!(delivered, (0..20).collect::<Vec<_>>(), "every chunk delivered exactly once");
+    }
+
+    /// A lost batch ack must not stall still-pending chunks forever:
+    /// after the recovery bound the gate resets and pending chunks
+    /// flow, while chunks from the unacked batch stay `seen` and are
+    /// never resent.
+    #[test]
+    fn lost_batch_ack_recovers_without_resending_seen_chunks() {
+        let (conn, _rx) = test_conn();
+        let mut sender = ChunkSender::default();
+        sender.mark_pending(ChunkPos::new(0, 0));
+        let first = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
+        assert_eq!(first, 1);
+        assert_eq!(sender.unacknowledged_batches, 1, "pre-ack cap is one batch");
+        sender.mark_pending(ChunkPos::new(1, 0));
+        sender.mark_pending(ChunkPos::new(2, 0));
+        for _ in 0..ACK_STALL_RECOVERY_TICKS - 1 {
+            assert_eq!(
+                sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[2]))),
+                0,
+                "gate stays closed inside the recovery bound"
+            );
+        }
+        let recovered = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[3])));
+        assert_eq!(recovered, 2, "only the still-pending chunks send after recovery");
+        assert_eq!(sender.seen.len(), 3, "the lost batch's chunk is held exactly once, not resent");
+        assert!(sender.pending.is_empty());
+    }
+
+    /// A level-mismatched send refuses to transmit but keeps the queues:
+    /// the dimension path owns the reset, and a stale caller for one
+    /// tick must not silently discard still-wanted chunks.
+    #[test]
+    fn level_mismatched_send_keeps_pending_for_the_bound_level() {
+        let (conn, _rx) = test_conn();
+        let mut sender = ChunkSender::default();
+        sender.set_level(0);
+        let pos = ChunkPos::new(4, 4);
+        sender.mark_pending(pos);
+        assert!(sender.queue_pending_load(ChunkPos::new(9, 9)));
+        let leaked = sender.send_next_chunks_framed_for_level(1, pos, &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[9])));
+        assert_eq!(leaked, 0);
+        assert!(sender.is_pending(pos), "pending survives a mismatched stale call");
+        assert_eq!(sender.pending_loads.len(), 1, "deferred loads survive too");
+        let sent = sender.send_next_chunks_framed_for_level(0, pos, &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[9])));
+        assert_eq!(sent, 1, "the bound level sends on the next call");
     }
 }

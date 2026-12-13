@@ -8,11 +8,11 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
-use bytes::{Buf, Bytes, BytesMut};
+use anyhow::{Result, bail};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use flate2::{Decompress, FlushDecompress, Status};
 use mc_protocol::codec::{MAX_FRAME_LENGTH, MAX_UNCOMPRESSED_LENGTH};
-use mc_protocol::{Decode, Encode, VarInt};
+use mc_protocol::{Decode, VarInt};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -206,6 +206,16 @@ fn encode_varint_stack(v: i32, out: &mut [u8; 5]) -> usize {
     }
 }
 
+/// Write a VarInt into any `BufMut` (`Vec<u8>` enqueue path and `BytesMut`
+/// pre-cipher path alike) via the stack buffer, so both produce byte-identical
+/// frames from one implementation without a dedicated sink trait.
+#[inline]
+fn put_varint<O: BufMut>(out: &mut O, value: i32) {
+    let mut buf = [0u8; 5];
+    let len = encode_varint_stack(value, &mut buf);
+    out.put_slice(&buf[..len]);
+}
+
 /// Encode one framed packet using the thread-local zlib deflater at the configured level
 /// (`0..=9`, or `-1` for default level 6) with zero intermediate heap allocations.
 fn encode_frame_with_level(
@@ -215,29 +225,39 @@ fn encode_frame_with_level(
     level: i32,
     out: &mut Vec<u8>,
 ) {
+    encode_frame_with_level_to(id, body, threshold, level, out);
+}
+
+fn encode_frame_with_level_to<O: BufMut>(
+    id: i32,
+    body: &[u8],
+    threshold: Option<usize>,
+    level: i32,
+    out: &mut O,
+) {
     let mut id_buf = [0u8; 5];
     let id_len = encode_varint_stack(id, &mut id_buf);
     let uncomp_len = id_len + body.len();
 
     let Some(thresh) = threshold else {
-        VarInt(uncomp_len as i32).encode(out);
-        out.extend_from_slice(&id_buf[..id_len]);
-        out.extend_from_slice(body);
+        put_varint(out, uncomp_len as i32);
+        out.put_slice(&id_buf[..id_len]);
+        out.put_slice(body);
         return;
     };
 
     if uncomp_len < thresh {
         // Uncompressed frame (`dataLength = 0`)
-        VarInt((1 + uncomp_len) as i32).encode(out);
-        out.push(0);
-        out.extend_from_slice(&id_buf[..id_len]);
-        out.extend_from_slice(body);
+        put_varint(out, (1 + uncomp_len) as i32);
+        out.put_u8(0);
+        out.put_slice(&id_buf[..id_len]);
+        out.put_slice(body);
         return;
     }
 
     TL_COMPRESS_SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (ref mut raw, ref mut dst) = *guard;
+        let (raw, dst) = &mut *guard;
         let eff_level: u32 = if (0..=9).contains(&level) { level as u32 } else { 6 };
 
         raw.clear();
@@ -250,9 +270,9 @@ fn encode_frame_with_level(
 
         let mut dlen_buf = [0u8; 5];
         let dlen_len = encode_varint_stack(uncomp_len as i32, &mut dlen_buf);
-        VarInt((dlen_len + dst.len()) as i32).encode(out);
-        out.extend_from_slice(&dlen_buf[..dlen_len]);
-        out.extend_from_slice(dst);
+        put_varint(out, (dlen_len + dst.len()) as i32);
+        out.put_slice(&dlen_buf[..dlen_len]);
+        out.put_slice(dst);
 
         if raw.capacity() > 131_072 {
             *raw = Vec::with_capacity(4096);
@@ -261,6 +281,25 @@ fn encode_frame_with_level(
             *dst = Vec::with_capacity(4096);
         }
     });
+}
+
+/// Encode one packet as a complete PRE-cipher wire frame (`VarInt frame_len | [VarInt data_len] | payload`)
+/// at the given compression threshold/level. Encoding writes directly into the returned
+/// `BytesMut` and freezes it — no intermediate `Vec` pass. The frozen backing may have
+/// spare capacity, so the S2C cache leader (which is the only retainer) copies it into an
+/// exact-sized `Bytes` once, outside any lock, before caching.
+/// Per-connection encryption is applied later by [`McConn::enqueue_raw_wire_frame`], never here.
+pub(crate) fn encode_packet_pre_cipher(
+    id: i32,
+    body: &[u8],
+    threshold: Option<usize>,
+    level: i32,
+) -> Bytes {
+    // Bounded initial capacity: `BytesMut` growth is amortized, so a compressed chunk
+    // never retains a body-sized backing allocation for a much smaller wire frame.
+    let mut out = BytesMut::with_capacity(body.len().saturating_add(16).min(8192));
+    encode_frame_with_level_to(id, body, threshold, level, &mut out);
+    out.freeze()
 }
 
 /// Try decoding a leading VarInt21 frame length prefix without consuming bytes on incomplete input.
@@ -476,6 +515,11 @@ impl McConn {
     #[inline]
     pub fn compression_threshold(&self) -> Option<usize> {
         self.compression_threshold
+    }
+
+    #[inline]
+    pub fn compression_level(&self) -> i32 {
+        self.compression_level
     }
 
     #[inline]
@@ -956,6 +1000,21 @@ impl McConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_cipher_frame_matches_encode_frame_with_level() {
+        let body = vec![b'B'; 4096];
+        for (threshold, level) in [(None, -1), (Some(64), 0), (Some(64), 9), (Some(8192), 6)] {
+            let mut expected = Vec::new();
+            encode_frame_with_level(11, &body, threshold, level, &mut expected);
+            let wire = encode_packet_pre_cipher(11, &body, threshold, level);
+            assert_eq!(
+                wire.as_ref(),
+                expected.as_slice(),
+                "threshold={threshold:?} level={level}"
+            );
+        }
+    }
 
     #[test]
     fn compression_level_changes_encoded_size_and_roundtrips() {

@@ -2881,6 +2881,12 @@ impl beichen_plugin_host::bedrock::beichenmc::bedrock::host::Host for FakeCtx {
     }
 }
 
+impl beichen_plugin_host::db_write::beichenmc::db_write::db_write::Host for FakeCtx {
+    fn execute(&mut self, _statement: String, _params: Vec<String>) -> R<Result<u64, String>> {
+        Ok(Err("no named-statement connection granted".into()))
+    }
+}
+
 impl beichen_plugin_host::runtime_tuning::beichenmc::runtime_tuning::runtime_tuning::Host
     for FakeCtx
 {

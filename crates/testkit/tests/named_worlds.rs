@@ -200,3 +200,72 @@ fn a_late_joiner_is_told_about_a_runtime_level() {
     late.sync(&mut srv, 4);
     assert!(srv.player("Late").has_client_loaded(), "the late joiner is in play");
 }
+
+/// G04/#3: a lobby swap queues its evacuees out (`CrossLevelOp::MovePlayer`)
+/// and unloads in the same call, before the `CROSS_LEVEL` phase drains the
+/// queue. `remove_level` applies only the queued moves that leave the
+/// level — unrelated queued ops (a move elsewhere) stay queued in
+/// order, unforced — and refuses untouched when a player with no queued
+/// way out is still inside.
+#[test]
+fn remove_level_applies_only_queued_evacuees_and_refuses_otherwise() {
+    use beichen_server::CrossLevelOp;
+
+    let (mut srv, mut c) = boot();
+    let mut other = FakeClient::connect(&mut srv, "Other");
+    srv.tp("Other", 8.5, 201.0, 0.5);
+    let id = srv.server.add_level("beichen:lobby", None).expect("lobby");
+    let evacuee = srv.eid(N);
+    let outsider = srv.eid("Other");
+    srv.server.change_level(evacuee, id, mc_data::math::Vec3::new(0.5, 201.0, 0.5), 0.0, 0.0);
+    c.sync(&mut srv, 3);
+    assert_eq!(srv.player(N).level, id, "the evacuee is in the lobby");
+
+    let queue = &mut srv.server.effects_mut().cross_level;
+    // Stale inbound transfer, then an unrelated move for the same player.
+    queue.push(CrossLevelOp::MovePlayer {
+        eid: outsider,
+        to: id,
+        pos: mc_data::math::Vec3::new(0.5, 201.0, 0.5),
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    queue.push(CrossLevelOp::MovePlayer {
+        eid: outsider,
+        to: LevelId::OVERWORLD,
+        pos: mc_data::math::Vec3::new(5.5, 201.0, 0.5),
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    // The swap's evacuee move out to the overworld.
+    queue.push(CrossLevelOp::MovePlayer {
+        eid: evacuee,
+        to: LevelId::OVERWORLD,
+        pos: mc_data::math::Vec3::new(0.5, 201.0, 0.5),
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+
+    assert!(srv.server.remove_level(id), "queued evacuees leave, then the level unloads");
+    assert_eq!(srv.player(N).level, LevelId::OVERWORLD, "the evacuee was applied out");
+    assert_eq!(srv.player("Other").level, LevelId::OVERWORLD, "the outsider was not forced in");
+    assert_eq!(srv.server.level_by_dimension("beichen:lobby"), None, "the level is gone");
+    let remaining = &srv.server.effects().cross_level;
+    assert_eq!(remaining.len(), 1, "only the unrelated op stays queued");
+    assert!(
+        matches!(remaining[0], CrossLevelOp::MovePlayer { eid, to, .. } if eid == outsider && to == LevelId::OVERWORLD),
+        "only the stale inbound move was invalidated"
+    );
+    other.sync(&mut srv, 2);
+    assert_eq!(srv.player("Other").level, LevelId::OVERWORLD);
+    assert_eq!(srv.player("Other").pos.x, 5.5, "unrelated move drained normally");
+
+    // A player still inside with no queued way out: refusal, level intact.
+    let id2 = srv.server.add_level("beichen:lobby", None).expect("recreate");
+    srv.server.change_level(evacuee, id2, mc_data::math::Vec3::new(0.5, 201.0, 0.5), 0.0, 0.0);
+    c.sync(&mut srv, 3);
+    assert!(!srv.server.remove_level(id2), "occupied with no queued evac: refused");
+    assert_eq!(srv.server.level_by_dimension("beichen:lobby"), Some(id2), "the level still resolves");
+    assert_eq!(srv.player(N).level, id2, "nobody was moved by the refused unload");
+    other.sync(&mut srv, 1);
+}

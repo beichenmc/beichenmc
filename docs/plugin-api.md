@@ -27,7 +27,9 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
 | `beichenmc:tick-batch@0.1.0` | `crates/plugin-host/wit-tick-batch/` | none | Optional batched per-tick player/world snapshot callback to collapse high-frequency per-player crossings into one WASM call per tick. |
 | `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
+| `beichenmc:damage@0.1.0` | `crates/plugin-host/wit-damage/` | none | Optional guest export for committed player damage. |
 | `beichenmc:item-meta@0.1.0` | `crates/plugin-host/wit-item-meta/` | none | Optional host import for reading item-stack display metadata (`item-meta.get-item-name`) without loading `mc-data` in guest WASM. |
+| `beichenmc:db-write@0.1.0` | `crates/plugin-host/wit-db-write/` | `[db]` | Asynchronous, operator-owned prepared statements on a separate pool. |
 | `beichenmc:runtime-tuning@0.1.0` | `crates/plugin-host/wit-runtime-tuning/` | none | Optional host import for live view-distance and mob-cap tuning, container memory limit inspection, and zero-generation pregen coverage queries. |
 
 ## Type Conventions
@@ -93,7 +95,8 @@ call_budget_ms = 25
 ### Sandbox limits and capability gates
 
 - **`memory_mib`**: linear memory cap per plugin instance.
-- **`call_budget_ms`** (default `25`): per-call guest CPU wall-time budget tracked at 1 ms epoch ticks. Time spent inside host imports is paused so host work never traps a healthy guest.
+- **`call_budget_ms`** (default `25`): per-call guest CPU budget. Host imports pause the CPU budget; a separate wall-time safety cap bounds stuck callbacks.
+- **`defer_periodic_after_ms`** (off by default): for housekeeping plugins only. When previous guest windows in the same tick already meet this wall-time threshold, periodic tasks with a period of two ticks or more run one tick late, then resume their original cadence. Never delays one-shots, every-tick work or synchronous events.
 - **`fuel_per_call`** (opt-in): deterministic WASM instruction cap per call. The host enables fuel instrumentation only when at least one loaded manifest sets `fuel_per_call` (fail-closed if requested on an unmetered engine).
 - **`[db]`**: `allow = true`, `connection = "<name>"` binds the guest to a named `[db.<name>]` connection from `server.toml` (connection credentials never reach the guest).
 - **`[egress]`**: controls outbound HTTP destinations and optional `allow-udp-bind = [...]` bindings for `beichenmc:udp`.
@@ -535,6 +538,16 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | `world-nbt.ack-block-changes(player: string, sequence: s32)` | Send a block-change sequence acknowledgment to `player`. |
 | `world-nbt.set-movement-bypass(player: string, bypass: bool)` | Temporarily enable or disable server movement validation for `player`. |
 
+#### `beichenmc:damage@0.1.0`
+
+`damage.on-committed(hit: receipt)` observes a player hit after all vetoes, mitigation and health writes, before death or totem handling. `victim` and the optional responsible player `attacker` are UUIDs; `cause` and optional `direct-type` are registry names. `dealt` is actual health lost (excluding overkill); `absorbed` counts lost absorption hearts in health points. An absorption-only hit reports zero `dealt`. Cancelled hits and hits that change neither value produce no receipt. Like other nested notifications, hits raised by guest host calls are delivered in order when the guest returns, not reentrantly. This callback cannot cancel damage.
+
+#### `beichenmc:db-write@0.1.0`
+
+`db-write.execute(statement: string, params: list<string>) -> result<u64, string>` submits a single named operation. The result ID, limits and result queue are shared with `db.query`; collect the eventual outcome using `db.take-results`. Successful submission does **not** mean the operation succeeded.
+
+The manifest must grant `[db] allow = true`, a read `connection` and a distinct `write-connection`. The operator configures a separate, least-privilege `[db.<writer>]` pool with `url_file`, `write_plugin` (the exact plugin ID) and `[db.<writer>.statements]` mapping each accepted name to a prepared statement. Guest parameters are bound to `?` placeholders as text, never substituted into SQL. A writer pool cannot be used through `db.query`. Omit the writer for read-only access.
+
 #### `beichenmc:block-physics@0.1.0`
 
 | Export | Description |
@@ -688,6 +701,7 @@ Every record, enum, variant, flags, resource, and type alias across `beichenmc:p
 | `world-nbt` | `block-pos` | record | `x`, `y`, `z` |
 | `world-nbt` | `entity-nbt-info` | record | `uuid`, `kind`, `x`, `y`, `z`, `nbt` |
 | `block-physics` | `block-pos` | record | `x`, `y`, `z` |
+| `damage` | `receipt` | record | `victim`, `attacker`, `cause`, `direct-type`, `dealt`, `absorbed` |
 
 ## Events
 

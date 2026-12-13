@@ -125,6 +125,32 @@ pub struct Profile {
     warn_suppressed: u32,
     /// Ring of the last 256 slow ticks for `/profiler spikes`.
     spikes: VecDeque<beichen_profiler::SpikeRec>,
+    /// Per-tick guest aggregates (reset at every `finish_tick` fold):
+    /// closed [`PluginWindow`]s, their thread-CPU time for the measured
+    /// subset (profiler session, or windows after the tick's guest wall
+    /// passed the screen — see `GUEST_CPU_SCREEN_NS`), the wall that
+    /// subset covers, and the longest single window with the phase it ran
+    /// under (its source class: events dispatch, player-tick, game-hook…).
+    cur_guest_calls: u64,
+    cur_guest_cpu_ns: u64,
+    cur_guest_cpu_wall_ns: u64,
+    cur_guest_longest_ns: u64,
+    cur_guest_longest_phase: u8,
+    /// Since-boot sums of the measured guest CPU subset and its wall.
+    sum_guest_cpu_ns: u64,
+    sum_guest_cpu_wall_ns: u64,
+    /// `pump_events` segment wall for the in-flight tick (`note_pump`):
+    /// the drain+route loop (decode, move handling, guest event dispatch)
+    /// versus the batched guest `tick-batch` flush at its tail.
+    cur_pump_route_ns: u64,
+    cur_pump_batch_ns: u64,
+    sum_pump_route_ns: u64,
+    sum_pump_batch_ns: u64,
+    /// Last finished tick's (wall, on-cpu, runqueue-wait) split, for the
+    /// pace loop's behind-schedule line (`tick.rs`).
+    last_wall_ns: u64,
+    last_cpu_ns: u64,
+    last_runq_ns: u64,
 }
 
 /// Wall time above which a tick counts as slow for the `kind*`/`cpu_*`
@@ -177,7 +203,35 @@ impl Profile {
             last_warn_ms: 0,
             warn_suppressed: 0,
             spikes: VecDeque::with_capacity(SPIKES),
+            cur_guest_calls: 0,
+            cur_guest_cpu_ns: 0,
+            cur_guest_cpu_wall_ns: 0,
+            cur_guest_longest_ns: 0,
+            cur_guest_longest_phase: 0,
+            sum_guest_cpu_ns: 0,
+            sum_guest_cpu_wall_ns: 0,
+            cur_pump_route_ns: 0,
+            cur_pump_batch_ns: 0,
+            sum_pump_route_ns: 0,
+            sum_pump_batch_ns: 0,
+            last_wall_ns: 0,
+            last_cpu_ns: 0,
+            last_runq_ns: 0,
         }
+    }
+
+    /// Record one `pump_events` call's segments (`server.rs`): `route_ns`
+    /// is the drain+dispatch loop, `batch_ns` the batched guest
+    /// `tick-batch` flush. Two `Instant` reads per tick at the call site;
+    /// this is two adds.
+    pub fn note_pump(&mut self, route_ns: u64, batch_ns: u64) {
+        self.cur_pump_route_ns = self.cur_pump_route_ns.saturating_add(route_ns);
+        self.cur_pump_batch_ns = self.cur_pump_batch_ns.saturating_add(batch_ns);
+    }
+
+    /// (wall, on-cpu, runqueue-wait) ns of the last finished tick.
+    pub fn last_tick_split(&self) -> (u64, u64, u64) {
+        (self.last_wall_ns, self.last_cpu_ns, self.last_runq_ns)
     }
 
     /// `/profiler` session flag — the per-phase schedstat pair in `time`.
@@ -315,6 +369,21 @@ impl Profile {
             self.cpu_sum_ns as f64 / n / 1e6,
             self.runq_sum_ns as f64 / n / 1e6
         );
+        // Guest CPU is a measured subset (profiler sessions + windows after
+        // the per-tick screen), so it is reported against the wall it
+        // covers, never as a whole-tick total.
+        out += &format!(
+            "guest cpu (measured subset) since boot: {:.3} ms cpu over {:.3} ms measured wall ({} ticks)\n",
+            self.sum_guest_cpu_ns as f64 / 1e6,
+            self.sum_guest_cpu_wall_ns as f64 / 1e6,
+            self.ticks_seen
+        );
+        out += &format!(
+            "pump_events since boot: route/dispatch {:.3} ms/tick, guest tick-batch flush {:.3} ms/tick ({} ticks)\n",
+            self.sum_pump_route_ns as f64 / n / 1e6,
+            self.sum_pump_batch_ns as f64 / n / 1e6,
+            self.ticks_seen
+        );
         for ph in PHASES.iter().copied().chain(crate::tick_phase::label::legend().into_iter().map(|(id, _)| id)) {
             let i = ph as usize % SLOTS;
             if self.slow25[i] > 0 {
@@ -397,12 +466,50 @@ pub fn section_close_on(profile: &mut Profile) {
 // the type and every call site are always compiled now.)
 // ---------------------------------------------------------------------------
 
+/// Guest wall time in the current tick after which later windows also
+/// snapshot thread CPU (`CLOCK_THREAD_CPUTIME_ID`): ticks whose guest
+/// wall stays below the screen pay no CPU-clock syscall per window —
+/// their total wall still lands in the `plugins` row — while a tick
+/// already over the screen is exactly the tick worth splitting into
+/// guest CPU vs waiting. A `/profiler` session measures every window.
+const GUEST_CPU_SCREEN_NS: u64 = 5_000_000;
+
+thread_local! {
+    /// Guest wall accumulated this tick (screen input + reset by
+    /// `begin_tick_on`). Tick-thread only in practice: guest windows run
+    /// on the thread that owns the `Profile` they close into.
+    static GUEST_TICK_WALL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A `/profiler` session is live (set by `begin_tick_on` from the
+    /// profile flag): measure CPU for every window.
+    static GUEST_MEASURE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reset the per-tick guest screen at tick start.
+fn reset_guest_tick(measure_all: bool) {
+    GUEST_TICK_WALL.with(|w| w.set(0));
+    GUEST_MEASURE_ALL.with(|m| m.set(measure_all));
+}
+
+/// Wall time spent in completed guest windows this tick, excluding nested native work.
+pub fn elapsed_guest_wall() -> std::time::Duration {
+    std::time::Duration::from_nanos(GUEST_TICK_WALL.with(std::cell::Cell::get))
+}
+
+/// Whether a window opening now should snapshot thread CPU: session on,
+/// or this tick's guest wall already passed [`GUEST_CPU_SCREEN_NS`].
+fn guest_cpu_wanted() -> bool {
+    GUEST_MEASURE_ALL.with(|m| m.get())
+        || GUEST_TICK_WALL.with(|w| w.get() >= GUEST_CPU_SCREEN_NS)
+}
+
 pub struct PluginWindow {
     t0: std::time::Instant,
     /// Phase published before the window opened (`0` between ticks).
     prev: u8,
     /// Wall time of native sections measured with [`Self::native`].
     native_ns: u64,
+    /// Thread-CPU snapshot at open, when the screen wanted the split.
+    cpu0: Option<u64>,
 }
 
 impl PluginWindow {
@@ -414,7 +521,8 @@ impl PluginWindow {
         // Belt-and-braces: a guest call that wedges should not name a stale
         // inbound packet as well (the packet probe is per-packet and this
         // window is a whole dispatch).
-        Self { t0: std::time::Instant::now(), prev, native_ns: 0 }
+        let cpu0 = guest_cpu_wanted().then(beichen_profiler::thread_cpu_ns);
+        Self { t0: std::time::Instant::now(), prev, native_ns: 0, cpu0 }
     }
 
     /// Time a native section that runs inside the window; its time is
@@ -439,9 +547,30 @@ impl PluginWindow {
             return;
         }
         let ns = self.t0.elapsed().as_nanos() as u64;
+        let guest_ns = ns.saturating_sub(self.native_ns);
         let slot = crate::tick_phase::phase::PLUGINS as usize % SLOTS;
+        GUEST_TICK_WALL.with(|w| w.set(w.get().saturating_add(guest_ns)));
         // SAFETY: caller's contract above.
-        unsafe { (*profile).cur[slot] += ns.saturating_sub(self.native_ns) };
+        unsafe {
+            let p = &mut *profile;
+            p.cur[slot] += guest_ns;
+            p.cur_guest_calls = p.cur_guest_calls.saturating_add(1);
+            if guest_ns > p.cur_guest_longest_ns {
+                p.cur_guest_longest_ns = guest_ns;
+                p.cur_guest_longest_phase = self.prev;
+            }
+            if let Some(c0) = self.cpu0 {
+                // Native sections run on this thread inside the window;
+                // their wall stands in for their CPU (the same convention
+                // as the guest-call budget in plugin-host).
+                p.cur_guest_cpu_ns = p.cur_guest_cpu_ns.saturating_add(
+                    beichen_profiler::thread_cpu_ns()
+                        .saturating_sub(c0)
+                        .saturating_sub(self.native_ns),
+                );
+                p.cur_guest_cpu_wall_ns = p.cur_guest_cpu_wall_ns.saturating_add(guest_ns);
+            }
+        }
     }
 }
 
@@ -456,6 +585,7 @@ pub fn begin_tick_on(core: &ServerCore, services: &mut RuntimeServices) {
     let p = &mut services.tick_profile;
     p.sched0 = read_sched(&mut p.sched);
     p.t0 = Some(std::time::Instant::now());
+    reset_guest_tick(p.profiling);
     if let Some(g) = services.game.as_deref_mut() {
         g.reset_longest_host_call();
     }
@@ -546,6 +676,20 @@ pub fn finish_tick_on(
     }
     p.cur = [0; SLOTS];
     p.cur_cpu = [0; SLOTS];
+    p.sum_guest_cpu_ns = p.sum_guest_cpu_ns.saturating_add(p.cur_guest_cpu_ns);
+    p.sum_guest_cpu_wall_ns = p.sum_guest_cpu_wall_ns.saturating_add(p.cur_guest_cpu_wall_ns);
+    p.sum_pump_route_ns = p.sum_pump_route_ns.saturating_add(p.cur_pump_route_ns);
+    p.sum_pump_batch_ns = p.sum_pump_batch_ns.saturating_add(p.cur_pump_batch_ns);
+    p.cur_guest_calls = 0;
+    p.cur_guest_cpu_ns = 0;
+    p.cur_guest_cpu_wall_ns = 0;
+    p.cur_guest_longest_ns = 0;
+    p.cur_guest_longest_phase = 0;
+    p.cur_pump_route_ns = 0;
+    p.cur_pump_batch_ns = 0;
+    p.last_wall_ns = wall;
+    p.last_cpu_ns = cpu;
+    p.last_runq_ns = runq;
     p.cpu_ticks += 1;
     if core.tick_count % TICKS as u64 == 0 {
         tracing::debug!("tick phases (1m avg/max ms): {}", services.tick_profile.rollup(core.tick_count));
@@ -608,9 +752,11 @@ fn log_slow_tick_on(
         suppressed = u32::MAX;
     }
     let longest = services.game.as_deref().and_then(|g| g.longest_host_call());
+    let imports_agg = services.game.as_deref().map(|g| g.tick_host_agg()).unwrap_or((0, 0));
     if suppressed != u32::MAX {
+        let guest = guest_note(&services.tick_profile, imports_agg);
         tracing::warn!(
-            "slow tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}):{parts} unattributed {:.1};{} | players {} tracked {} entities {entities} chunks {chunks}{}{}{}",
+            "slow tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}):{parts} unattributed {:.1};{} | players {} tracked {} entities {entities} chunks {chunks}{}{}{}{}",
             core.tick_count,
             wall as f64 / 1e6,
             cpu as f64 / 1e6,
@@ -622,6 +768,7 @@ fn log_slow_tick_on(
             players.tracker.tracked.len(),
             if plugins.is_empty() { String::new() } else { format!(" [{plugins}]") },
             host_note(longest),
+            guest,
             if suppressed == 0 { String::new() } else { format!(" (+{suppressed} suppressed)") },
         );
     }
@@ -725,6 +872,51 @@ fn host_note(longest: Option<(u64, &'static str)>) -> String {
     }
 }
 
+/// Slow-tick guest/import/pump attribution from the in-flight tick's
+/// aggregates. Names are phases and import *classes* only (the longest
+/// import's site name rides in [`host_note`]) — never player, plugin
+/// payload, or packet data. Empty when nothing reached a millisecond.
+/// `imports` is `(summed ns, windows)` from `GameHooks::tick_host_agg`:
+/// complete while a profiler session runs, stall windows only otherwise.
+fn guest_note(p: &Profile, imports: (u64, u64)) -> String {
+    let mut out = String::new();
+    if p.cur_guest_calls > 0 {
+        let phase = match p.cur_guest_longest_phase {
+            0 | crate::tick_phase::phase::PLUGINS => "tick".to_string(),
+            ph => crate::tick_phase::phase::name(ph),
+        };
+        if p.cur_guest_cpu_wall_ns >= 1_000_000 {
+            out += &format!(
+                " [guest cpu {:.1}ms/{:.1}ms calls {} longest {:.1}ms in {}",
+                p.cur_guest_cpu_ns as f64 / 1e6,
+                p.cur_guest_cpu_wall_ns as f64 / 1e6,
+                p.cur_guest_calls,
+                p.cur_guest_longest_ns as f64 / 1e6,
+                phase
+            );
+        } else {
+            out += &format!(
+                " [guest calls {} longest {:.1}ms in {}",
+                p.cur_guest_calls,
+                p.cur_guest_longest_ns as f64 / 1e6,
+                phase
+            );
+        }
+        if imports.0 >= 1_000_000 {
+            out += &format!(" imports {:.1}ms/{}", imports.0 as f64 / 1e6, imports.1);
+        }
+        out += "]";
+    }
+    if p.cur_pump_route_ns >= 1_000_000 || p.cur_pump_batch_ns >= 1_000_000 {
+        out += &format!(
+            " [pump route {:.1}ms batch {:.1}ms]",
+            p.cur_pump_route_ns as f64 / 1e6,
+            p.cur_pump_batch_ns as f64 / 1e6
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -758,10 +950,15 @@ mod tests {
         assert!(table.contains("plugins"), "{table}");
     }
 
+    // The stall watchdog reads a process-wide phase. Simulate a single
+    // tick thread, even when the Rust test runner parallelizes these cases.
+    static PHASE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A window measures wall time into the `plugins` slot and leaves the
     /// enclosing phase published again afterwards.
     #[test]
     fn plugin_window_measures_and_restores_phase() {
+        let _phase_guard = PHASE_TEST.lock().unwrap();
         use crate::tick_phase::{current_phase, phase, set_phase};
 
         // Closes over a null server: the clock still runs, nothing is stored.
@@ -793,5 +990,90 @@ mod tests {
         assert_eq!(host_note(Some((749_100_000, "storage.append-file"))), " [host storage.append-file 749.1 ms]");
         assert_eq!(host_note(Some((999_999, "storage.read-file"))), "");
         assert_eq!(host_note(None), "");
+    }
+
+    /// A measured window (profiler session on) lands guest calls, thread
+    /// CPU over its wall, and its enclosing phase as the longest window's
+    /// source class.
+    #[test]
+    fn plugin_window_records_guest_aggregates_when_measured() {
+        let _phase_guard = PHASE_TEST.lock().unwrap();
+        use crate::tick_phase::{phase, set_phase};
+
+        reset_guest_tick(true);
+        set_phase(phase::EVENTS);
+        let mut p = Profile::new(25);
+        let w = PluginWindow::new();
+        // Busy-wait (not sleep) so thread CPU actually accrues.
+        let spin = std::time::Instant::now();
+        while spin.elapsed() < std::time::Duration::from_millis(2) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: `p` outlives the call and is unaliased here.
+        unsafe { w.close(&mut p) };
+        set_phase(0);
+        assert_eq!(p.cur_guest_calls, 1);
+        assert!(p.cur_guest_cpu_wall_ns >= 2_000_000, "measured wall covers the window");
+        assert!(p.cur_guest_cpu_ns > 0, "thread CPU was snapshotted");
+        assert!(p.cur_guest_longest_ns >= 2_000_000);
+        assert_eq!(p.cur_guest_longest_phase, phase::EVENTS, "source class is the enclosing phase");
+        reset_guest_tick(false);
+    }
+
+    /// Below the screen and outside a session, windows still count calls
+    /// and wall (the screen input) but pay no CPU snapshot; once the
+    /// tick's guest wall passes the screen, later windows are measured.
+    #[test]
+    fn plugin_window_cpu_screen_arms_after_guest_wall() {
+        let _phase_guard = PHASE_TEST.lock().unwrap();
+        reset_guest_tick(false);
+        let mut p = Profile::new(25);
+        let w = PluginWindow::new();
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        // SAFETY: `p` outlives the call and is unaliased here.
+        unsafe { w.close(&mut p) };
+        assert_eq!(p.cur_guest_calls, 1);
+        assert_eq!(p.cur_guest_cpu_wall_ns, 0, "first window opened below the screen: unmeasured");
+        let w = PluginWindow::new();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        // SAFETY: `p` outlives the call and is unaliased here.
+        unsafe { w.close(&mut p) };
+        assert_eq!(p.cur_guest_calls, 2);
+        assert!(p.cur_guest_cpu_wall_ns >= 1_000_000, "second window opened past the screen: measured");
+        reset_guest_tick(false);
+    }
+
+    /// `note_pump` accumulates the tick's route/batch segments, and the
+    /// guest note renders cpu/imports/pump segments only past 1 ms —
+    /// phase and import-class names only, never payloads.
+    #[test]
+    fn pump_notes_and_guest_note_render() {
+        let mut p = Profile::new(25);
+        assert_eq!(p.last_tick_split(), (0, 0, 0));
+        assert_eq!(guest_note(&p, (0, 0)), "");
+        p.note_pump(3_000_000, 2_000_000);
+        p.note_pump(1_000_000, 500_000);
+        assert_eq!(p.cur_pump_route_ns, 4_000_000);
+        assert_eq!(p.cur_pump_batch_ns, 2_500_000);
+
+        p.cur_guest_calls = 7;
+        p.cur_guest_cpu_ns = 9_000_000;
+        p.cur_guest_cpu_wall_ns = 12_000_000;
+        p.cur_guest_longest_ns = 8_000_000;
+        p.cur_guest_longest_phase = crate::tick_phase::phase::PLAYER_TICK;
+        let note = guest_note(&p, (20_000_000, 42));
+        assert!(note.contains("guest cpu 9.0ms/12.0ms calls 7"), "{note}");
+        assert!(note.contains("longest 8.0ms in player-tick"), "{note}");
+        assert!(note.contains("imports 20.0ms/42"), "{note}");
+        assert!(note.contains("[pump route 4.0ms batch 2.5ms]"), "{note}");
+
+        // Unmeasured guest work still reports calls + longest, no cpu split.
+        p.cur_guest_cpu_wall_ns = 0;
+        p.cur_pump_route_ns = 0;
+        p.cur_pump_batch_ns = 0;
+        let note = guest_note(&p, (0, 0));
+        assert!(note.contains("guest calls 7 longest 8.0ms in player-tick"), "{note}");
+        assert!(!note.contains("cpu"), "{note}");
+        assert!(!note.contains("pump"), "{note}");
     }
 }

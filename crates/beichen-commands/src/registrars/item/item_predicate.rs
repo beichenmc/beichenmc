@@ -569,16 +569,9 @@ fn firework_element(tag: &Tag) -> Result<FireworkPredicate, String> {
     Ok(FireworkPredicate { shape, twinkle: flag_of(c, "has_twinkle")?, trail: flag_of(c, "has_trail")? })
 }
 
-/// A written page's expected content: plain text, or a text component whose only key is `text`.
+/// A written page's expected content decoded via the standard SNBT text component parser.
 fn page_text(tag: &Tag) -> Result<Text, String> {
-    match tag {
-        Tag::String(s) => Ok(Text::literal(s.clone())),
-        Tag::Compound(c) if c.len() == 1 => match c.get("text") {
-            Some(Tag::String(s)) => Ok(Text::literal(s.clone())),
-            _ => Err("only a plain text page component is supported yet".to_string()),
-        },
-        other => Err(format!("text component {} is not supported yet", mc_nbt::snbt::to_snbt(other))),
-    }
+    crate::snbt_component(tag)
 }
 
 /// `AttributeModifiersPredicate.EntryPredicate`: the attribute, modifier id, amount, operation and slot.
@@ -636,19 +629,7 @@ fn operation_id(name: &str) -> Result<i32, String> {
 
 /// `EquipmentSlotGroup.CODEC` by its serialized name.
 fn slot_group(name: &str) -> Result<EquipmentSlotGroup, String> {
-    Ok(match name {
-        "any" => EquipmentSlotGroup::Any,
-        "mainhand" => EquipmentSlotGroup::MainHand,
-        "offhand" => EquipmentSlotGroup::OffHand,
-        "hand" => EquipmentSlotGroup::Hand,
-        "feet" => EquipmentSlotGroup::Feet,
-        "legs" => EquipmentSlotGroup::Legs,
-        "chest" => EquipmentSlotGroup::Chest,
-        "head" => EquipmentSlotGroup::Head,
-        "armor" => EquipmentSlotGroup::Armor,
-        "body" => EquipmentSlotGroup::Body,
-        other => return Err(format!("unknown equipment slot group '{other}'")),
-    })
+    EquipmentSlotGroup::from_name(name).ok_or_else(|| format!("unknown equipment slot group '{name}'"))
 }
 
 /// A container or bundle element: an advancement `ItemPredicate` (`items`, `count`, `components`,
@@ -1061,5 +1042,42 @@ mod tests {
     fn tags_match_by_registry_membership() {
         assert!(parse("#minecraft:logs").unwrap().test(&stack("minecraft:oak_log", 1)));
         assert!(!parse("#minecraft:logs").unwrap().test(&stack("minecraft:stone", 1)));
+    }
+
+    #[test]
+    fn attribute_modifiers_predicate_accepts_saddle_slot_group() {
+        let p = parse("*[attribute_modifiers~{modifiers:{contains:[{slot:\"saddle\"}]}}]").expect("parse saddle slot");
+        let mut s = stack("minecraft:saddle", 1);
+        s.patch.set_named(
+            "minecraft:attribute_modifiers",
+            DataComponent::AttributeModifiers(vec![AttributeModifierEntry {
+                attribute: 0,
+                modifier_id: "minecraft:test".parse().unwrap(),
+                amount: 1.0,
+                operation: 0,
+                slot: EquipmentSlotGroup::Saddle,
+                display: mc_protocol::item::AttributeDisplay::Default,
+            }]),
+        );
+        assert!(p.test(&s));
+    }
+
+    #[test]
+    fn written_book_predicate_accepts_styled_page_components() {
+        let p = parse("*[written_book_content~{pages:{contains:[{text:\"hi\",bold:1b}]}}]")
+            .expect("parse styled page component");
+        let mut s = stack("minecraft:written_book", 1);
+        let page = Text::literal("hi").bold();
+        s.patch.set_named(
+            "minecraft:written_book_content",
+            DataComponent::WrittenBookContent(mc_protocol::item::WrittenBookContent {
+                title: mc_protocol::item::Filterable::raw("Book".to_string()),
+                author: "Alice".to_string(),
+                generation: 0,
+                pages: vec![mc_protocol::item::Filterable::raw(page)],
+                resolved: false,
+            }),
+        );
+        assert!(p.test(&s));
     }
 }

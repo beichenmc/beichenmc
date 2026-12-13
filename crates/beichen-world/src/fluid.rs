@@ -922,6 +922,8 @@ fn get_spread(
     pos: BlockPos,
     state: BlockState,
 ) -> smallvec::SmallVec<[(u8, i32, bool, bool); 4]> {
+    #[cfg(feature = "fleet-profile")]
+    let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::SlopeSearch);
     let mut lowest = 1000i32;
     let mut result: smallvec::SmallVec<[(u8, i32, bool, bool); 4]> = smallvec::SmallVec::new();
     // Lazily-created context (vanilla creates it on first passable side).
@@ -1138,6 +1140,8 @@ fn spread_to_sides(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos
 /// (`ServerLevel.tickFluid` guarantees the scheduled fluid matches the
 /// world's fluid type; the level/falling reconciliation happens here.)
 pub fn tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState, kind: FluidKind) {
+    #[cfg(feature = "fleet-profile")]
+    let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::FluidTick);
     let Some(cell) = cell_at(server, pos) else {
         return;
     };

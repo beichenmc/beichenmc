@@ -713,13 +713,14 @@ fn does_block_have_partial_collision(ty: PathType) -> bool {
 /// `WalkNodeEvaluator.getFloorLevel` — `WalkNodeEvaluator`.
 pub fn get_floor_level(world: &dyn MobWorld, pos: BlockPos) -> f64 {
     let target = BlockPos::new(pos.x, pos.y - 1, pos.z);
-    let shape = world.collision_shape(target);
-    let max_y = shape.iter().map(|a| a.max_y).fold(0.0_f64, f64::max);
-    if shape.is_empty() {
-        target.y as f64
-    } else {
-        target.y as f64 + max_y
-    }
+    world.block_state(target).with_collision_shape_at(target.x, target.z, |shape| {
+        let max_y = shape.iter().map(|a| a.max_y).fold(0.0_f64, f64::max);
+        if shape.is_empty() {
+            target.y as f64
+        } else {
+            target.y as f64 + max_y
+        }
+    })
 }
 
 /// `WalkNodeEvaluator.getPathTypeStatic` — `WalkNodeEvaluator`.

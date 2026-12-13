@@ -181,11 +181,21 @@ impl Server {
     /// player record or a tracked entity must not silently resolve to a
     /// different dimension. `level()` therefore keeps answering for the id
     /// (with an empty level), and [`Self::level_by_dimension`] stops finding
-    /// it. Refuses while a player is still in the level in either direction.
+    /// it. Queued cross-level moves out of the level are applied first
+    /// (only those — unrelated queued ops stay queued, in order); refuses
+    /// while a player is still in the level afterwards, leaving the level
+    /// fully intact.
     pub fn remove_level(&mut self, id: LevelId) -> bool {
         if id == LevelId::OVERWORLD || self.0.worlds.levels.get(id.0 as usize).is_none() {
             return false;
         }
+        // Apply only the cross-level player moves already queued to leave
+        // this level (a lobby swap teleports its players out and unloads in
+        // the same guest call, before the `CROSS_LEVEL` phase would drain
+        // the queue). Every other queued op stays put, in order. If anyone
+        // is still inside afterwards the removal refuses below with the
+        // level untouched — nothing is deleted on a failed unload.
+        self.evacuate_queued_players(id);
         if self.0.players.players.values().any(|p| p.level == id) {
             return false;
         }
@@ -229,6 +239,14 @@ impl Server {
         let entities = std::mem::take(&mut self.0.worlds.levels[id.0 as usize].entities);
         self.0.worlds.levels[id.0 as usize] = Level::new(id, dim, spec, world, Some(data));
         self.0.worlds.levels[id.0 as usize].entities = entities;
+        // Only a successful unload invalidates pending transfers to this
+        // slot. The next cross-level drain must not send anyone into a
+        // tombstone, even when the same dimension key was re-created.
+        self.0.effects.cross_level.retain(|op| match op {
+            CrossLevelOp::MovePlayer { to, .. } => *to != id,
+            CrossLevelOp::MoveEntity { from, to, .. } => *from != id && *to != id,
+            CrossLevelOp::Sound { level, .. } => *level != id,
+        });
         // Drop the tracker's knowledge of entities that lived there.
         let stale: Vec<i32> = self
             .players.tracker
@@ -243,6 +261,59 @@ impl Server {
         crate::trim_allocator();
         true
     }
+    /// Applies, in queue order, the queued `MovePlayer` ops that move a
+    /// living player out of `id` — the evacuation half of [`Self::remove_level`].
+    /// Unrelated ops (moves into `id`, same-level moves, entity moves,
+    /// sounds) are put back in their original relative order, and ops
+    /// queued while evacuating append behind them. The game-mode slot is
+    /// held while the moves apply, so `change_level`'s dimension-change
+    /// hook cannot reenter a guest (or compiled mode) that is
+    /// mid-call in `remove_level`; the caller that queued the moves
+    /// already knows where its players went.
+    fn evacuate_queued_players(&mut self, id: LevelId) {
+        let queued = std::mem::take(&mut self.0.effects.cross_level);
+        if queued.is_empty() {
+            return;
+        }
+        let mut evac: Vec<CrossLevelOp> = Vec::new();
+        let mut keep: Vec<CrossLevelOp> = Vec::with_capacity(queued.len());
+        for op in queued {
+            let evacuate = matches!(&op, CrossLevelOp::MovePlayer { eid, to, .. }
+                if *to != id
+                    && self
+                        .0
+                        .players
+                        .players
+                        .get(eid)
+                        .is_some_and(|p| !p.dead && p.level == id));
+            if evacuate {
+                evac.push(op);
+            } else {
+                keep.push(op);
+            }
+        }
+        self.0.effects.cross_level = keep;
+        if evac.is_empty() {
+            return;
+        }
+        let slot = self.take_game_slot();
+        for op in evac {
+            let CrossLevelOp::MovePlayer { eid, to, pos, yaw, pitch } = op else {
+                continue;
+            };
+            if self.0.players.players.get(&eid).is_none_or(|p| p.dead) {
+                continue;
+            }
+            let cur = self.entity_level(eid);
+            if to == cur {
+                self.teleport_player(eid, to, pos, yaw, pitch);
+            } else {
+                self.change_level(eid, to, pos, yaw, pitch);
+            }
+        }
+        let _ = self.swap_game_slot(slot);
+    }
+
     /// The loaded level whose dimension id is `dimension`
     /// (`minecraft:the_nether`, …), if that dimension is loaded
     /// (`MinecraftServer.getLevel`).

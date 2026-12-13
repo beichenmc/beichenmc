@@ -4,8 +4,8 @@
 //! read after a write sees the write across both surfaces. The data-file
 //! calls (`append-file`/`write-file`/`rename-file`) queue on the fs-writer thread, in FIFO order with the file's other
 //! jobs, so no mutation waits for the disk on the tick thread; a renamed file reads at its new name from the moment the call
-//! returns. `remove-file` is the one call that waits: it settles the file's queued jobs and unlinks the file on the caller, so
-//! the file is gone from the disk when it returns (UHC `clear_save` depends on it). `read-file` answers from the queue or the disk;
+//! returns. `remove-file` queues the unlink in the same FIFO. A store with a commit file fences publication and
+//! deletion on the outcomes of earlier writes, not just their submission order. `read-file` answers from the queue or the disk;
 //! a read of a path whose queued appends are not in memory still waits until that path's last queued job has run. The writer is one
 //! FIFO thread, so that wait also covers jobs queued earlier to other paths (a per-path chain would not); jobs queued after it never
 //! delay the read.
@@ -18,6 +18,8 @@
 use super::super::ctx::PluginState;
 use super::super::ctx::ServerCtx;
 use super::{Api, ApiR};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use beichen_plugin_host::bindings::beichenmc::plugin as wit;
 
@@ -52,6 +54,16 @@ fn is_kv_mirror_file(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(p), None) if p == "data.yml" || p == "data.yml.tmp")
 }
 
+/// Like [`valid_store_path`], and also requires at least one normal path
+/// component so canonical `"."` spellings (`"."`, `"./."`, `"./"`, …) are
+/// rejected as a commit file.
+pub fn valid_commit_file_path(name: &str) -> bool {
+    valid_store_path(name)
+        && std::path::Path::new(name)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Most one plugin data file may hold (S14): the file API runs on the tick
 /// thread, so a guest must not grow one file without bound. Sized above the
 /// first-party telemetry and fingerprint logs (`plugins/uhc`), which append
@@ -59,6 +71,51 @@ fn is_kv_mirror_file(name: &str) -> bool {
 pub const MAX_STORE_FILE_BYTES: u64 = 256 << 20;
 /// Most the whole plugin data directory may hold (S14, see `store_total`).
 pub const MAX_STORE_TOTAL_BYTES: u64 = 2 << 30;
+
+/// An opted-in store publishes a snapshot by replacing one commit file.
+/// The writer owns the ordering: an error remains a dependency even after
+/// the tick thread has consumed its one-shot error report. Only a complete
+/// replacement repairs a missing file; an append cannot restore a lost prefix.
+pub(crate) struct CommitFence {
+    marker: PathBuf,
+    failed: Mutex<std::collections::HashSet<PathBuf>>,
+}
+
+impl CommitFence {
+    fn record(&self, path: &Path, landed: bool, replacement: bool) {
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if !landed {
+            failed.insert(path.to_owned());
+        } else if replacement {
+            failed.remove(path);
+        }
+    }
+
+    fn can_publish(&self) -> bool {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        failed.is_empty() || (failed.len() == 1 && failed.contains(&self.marker))
+    }
+
+    /// Retiring a healthy file requires zero outstanding write/append failures;
+    /// removing a failed/superseded non-marker file itself is always allowed so
+    /// a plugin that recovers into a new generation (`wal2` / `seg2`) and
+    /// unlinks the failed file can clear the fence cleanly.
+    fn can_retire(&self, path: &Path) -> bool {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        failed.is_empty() || (path != self.marker && failed.contains(path))
+    }
+
+    fn is_failed_non_marker(&self, path: &Path) -> bool {
+        path != self.marker
+            && self.failed.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+    }
+
+    fn clear_removed(&self, path: &Path) {
+        if path != self.marker {
+            self.failed.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        }
+    }
+}
 
 /// Bytes of the regular file at `path`; 0 when absent.
 fn file_len(path: &std::path::Path) -> u64 {
@@ -96,6 +153,24 @@ pub(crate) fn dir_bytes(dir: &std::path::Path) -> u64 {
 }
 
 impl PluginState {
+    pub(crate) fn set_commit_file(&mut self, name: Option<String>) {
+        self.commit_fence = name.and_then(|name| {
+            if !valid_commit_file_path(&name) {
+                return None;
+            }
+            let mut marker = self.store_dir.clone();
+            for c in std::path::Path::new(&name).components() {
+                if let std::path::Component::Normal(p) = c {
+                    marker.push(p);
+                }
+            }
+            // During hot reload never open a queued (possibly rejected)
+            // snapshot from the previous instance as a committed generation.
+            settle(&marker);
+            Some(Arc::new(CommitFence { marker, failed: Mutex::default() }))
+        });
+    }
+
     /// `DataStore` read — dotted-key navigation into `data.yml`.
     pub fn data_get(&self, key: &str) -> Option<serde_yaml::Value> {
         // Walk `self.data` by reference and clone only the matched leaf —
@@ -351,10 +426,14 @@ impl PluginState {
 
     /// The outcome callback of a queued write or append to `path`: a write the disk refused goes on the failed list, so a later store
     /// operation takes its booking back (`reconcile_failed`).
-    fn failure_reporter(&self, path: &std::path::Path) -> impl FnOnce(bool) + Send + 'static {
-        let failed = std::sync::Arc::clone(&self.store_failed);
+    fn failure_reporter(&self, path: &Path, replacement: bool) -> impl FnOnce(bool) + Send + 'static {
+        let failed = Arc::clone(&self.store_failed);
+        let fence = self.commit_fence.clone();
         let path = path.to_path_buf();
         move |landed| {
+            if let Some(fence) = fence {
+                fence.record(&path, landed, replacement);
+            }
             if !landed {
                 failed.lock().unwrap_or_else(|e| e.into_inner()).push(path);
             }
@@ -369,6 +448,14 @@ impl PluginState {
         let path = self.resolve_store_path(name)?;
         let len = data.len() as u64;
         let on_caller = beichen_world::fswriter::queue_full(len, self.queue_limit);
+        if let Some(fence) = &self.commit_fence {
+            if path == fence.marker {
+                return Err("a commit file requires a whole-file replacement".into());
+            }
+            if on_caller {
+                return Err("ordered storage queue full; retry".into());
+            }
+        }
         let had_pending_remove = self.is_pending_remove(&path);
         if on_caller {
             settle(&path);
@@ -385,8 +472,10 @@ impl PluginState {
         if on_caller {
             beichen_world::fswriter::append_file(&path, data).map_err(|e| e.to_string())?;
         } else {
-            let report = self.failure_reporter(&path);
-            beichen_world::fswriter::append_queued_then(path.clone(), data.to_vec(), "plugin storage", report);
+            let report = self.failure_reporter(&path, false);
+            beichen_world::fswriter::append_queued_with_sync(
+                path.clone(), data.to_vec(), "plugin storage", self.commit_fence.is_some(), report,
+            );
         }
         self.account(&path, old, new);
         Ok(())
@@ -403,6 +492,10 @@ impl PluginState {
         let path = self.resolve_store_path(name)?;
         let new = data.len() as u64;
         let on_caller = beichen_world::fswriter::queue_full(new, self.queue_limit);
+        if on_caller && self.commit_fence.is_some() {
+            // The caller must not overtake queued writes to other paths.
+            return Err("ordered storage queue full; retry".into());
+        }
         let had_pending_remove = self.is_pending_remove(&path);
         if on_caller {
             settle(&path);
@@ -418,8 +511,23 @@ impl PluginState {
         if on_caller {
             beichen_world::fswriter::replace_file(&path, None, &data).map_err(|e| e.to_string())?;
         } else {
-            let report = self.failure_reporter(&path);
-            beichen_world::fswriter::write_queued_then(path.clone(), data, "plugin storage", report);
+            let report = self.failure_reporter(&path, true);
+            if let Some(fence) = self.commit_fence.as_ref().filter(|f| f.marker == path) {
+                let fence = Arc::clone(fence);
+                beichen_world::fswriter::write_queued_if_then(
+                    path.clone(), data, "plugin storage",
+                    move || {
+                        if fence.can_publish() {
+                            return true;
+                        }
+                        tracing::error!("plugin storage: retaining {} after a failed dependency", fence.marker.display());
+                        false
+                    },
+                    report,
+                );
+            } else {
+                beichen_world::fswriter::write_queued_then(path.clone(), data, "plugin storage", report);
+            }
         }
         self.account(&path, old, new);
         Ok(())
@@ -460,6 +568,9 @@ impl PluginState {
         let to = self.resolve_store_path(to_name)?;
         if from == to {
             return Ok(());
+        }
+        if self.commit_fence.is_some() {
+            return Err("ordered storage requires whole-file replacements instead of rename".into());
         }
         self.reconcile_failed();
         let refused_from = self.store_refused.remove(&from);
@@ -522,6 +633,34 @@ impl PluginState {
             }
         };
         if !present {
+            // Even when a failed write/append never materialized on disk
+            // (e.g. `<file>.tmp` failed before rename), an explicit
+            // `storage_remove` on that failed non-marker path still cleans up
+            // any residue (`NotFound` is Ok) and clears it from the commit
+            // fence in FIFO order so recovery into a new generation never
+            // wedges the fence.
+            if !self.is_pending_remove(&path)
+                && let Some(fence) = self.commit_fence.clone()
+                && fence.is_failed_non_marker(&path)
+            {
+                let remove_path = path.clone();
+                let failed = Arc::clone(&self.store_failed);
+                beichen_world::fswriter::submit(move || {
+                    if fence.can_retire(&remove_path) {
+                        match beichen_world::fswriter::remove_file_durable(&remove_path) {
+                            Ok(()) => fence.clear_removed(&remove_path),
+                            Err(e) => {
+                                tracing::error!("plugin storage: removing {} failed: {e}", remove_path.display());
+                                failed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(remove_path);
+                            }
+                        }
+                    }
+                });
+                self.store_refused.remove(&path);
+            }
             return false;
         }
         let old = self.booked_len(&path);
@@ -530,15 +669,21 @@ impl PluginState {
         self.pending_removes.insert(path.clone(), seq);
         self.prune_completed_removes();
         let remove_path = path.clone();
-        let done = std::sync::Arc::clone(&self.remove_completed);
-        let failed = std::sync::Arc::clone(&self.store_failed);
+        let done = Arc::clone(&self.remove_completed);
+        let failed = Arc::clone(&self.store_failed);
+        let fence = self.commit_fence.clone();
         beichen_world::fswriter::submit(move || {
-            if let Err(e) = beichen_world::fswriter::remove_file_durable(&remove_path) {
+            if fence.as_ref().is_some_and(|f| !f.can_retire(&remove_path)) {
+                tracing::error!("plugin storage: retaining {} after an incomplete commit", remove_path.display());
+                failed.lock().unwrap_or_else(|e| e.into_inner()).push(remove_path);
+            } else if let Err(e) = beichen_world::fswriter::remove_file_durable(&remove_path) {
                 tracing::error!("plugin storage: removing {} failed: {e}", remove_path.display());
                 failed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(remove_path);
+            } else if let Some(fence) = fence {
+                fence.clear_removed(&remove_path);
             }
             done.fetch_max(seq, std::sync::atomic::Ordering::Release);
         });
@@ -994,6 +1139,177 @@ mod tests {
         assert_eq!(state.storage_read("log.txt"), Some(want.clone()));
         beichen_world::fswriter::drain();
         assert_eq!(std::fs::read(dir.join("log.txt")).unwrap(), want);
+    }
+
+    #[test]
+    fn failed_dependency_or_commit_keeps_previous_snapshot_and_recovery_files() {
+        for failure in ["segment", "index", "dictionary"] {
+            let dir = store_dir(&format!("journal-{failure}"));
+            std::fs::create_dir_all(dir.join(format!("{failure}.tmp"))).unwrap();
+            std::fs::write(dir.join("index"), b"previous").unwrap();
+            std::fs::write(dir.join("journal"), b"uncommitted").unwrap();
+            let mut state = PluginState::load(dir.clone(), Some(1));
+            state.set_commit_file(Some("index".into()));
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            beichen_world::fswriter::submit(move || { let _ = gate.recv(); });
+            for file in ["dictionary", "segment", "index"] {
+                state.storage_write(file, b"new".to_vec()).unwrap();
+            }
+            assert!(state.storage_remove("journal"));
+            release.send(()).unwrap();
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("index")).unwrap(), b"previous");
+            assert_eq!(state.storage_read("journal").unwrap(), b"uncommitted");
+            // Consuming the one-shot failure on the tick thread cannot
+            // allow an unrelated purge to unlink the last recovery copy.
+            assert!(state.storage_write(failure, b"retry".to_vec()).is_err());
+            assert!(state.storage_remove("journal"));
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("journal")).unwrap(), b"uncommitted");
+            std::fs::remove_dir(dir.join(format!("{failure}.tmp"))).unwrap();
+            if failure != "index" {
+                state.storage_write(failure, b"repaired".to_vec()).unwrap();
+                assert!(state.storage_write("index", b"new".to_vec()).is_err());
+            }
+            state.storage_write("index", b"new".to_vec()).unwrap();
+            assert!(state.storage_remove("journal"));
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("index")).unwrap(), b"new");
+            assert!(!dir.join("journal").exists());
+        }
+    }
+
+    #[test]
+    fn ordered_store_does_not_publish_on_the_caller_under_pressure() {
+        let dir = store_dir("ordered-bound");
+        let mut state = PluginState::load(dir.clone(), Some(1));
+        state.set_commit_file(Some("index".into()));
+        state.queue_limit = 1;
+        assert!(state.storage_write("index", vec![1, 2]).is_err());
+        assert!(state.storage_append("journal", &[1, 2]).is_err());
+        assert!(state.storage_append("index", &[1]).is_err());
+        assert!(!dir.join("index").exists());
+    }
+
+    #[test]
+    fn commit_file_rejects_canonical_dot_spellings() {
+        for bad in [".", "./", "./.", "././", ""] {
+            assert!(
+                !super::valid_commit_file_path(bad),
+                "{bad:?} must be rejected as commit-file"
+            );
+        }
+        assert!(super::valid_commit_file_path("manifest.bin"));
+        assert!(super::valid_commit_file_path("./manifest.bin"));
+        assert!(super::valid_commit_file_path("meta/manifest.bin"));
+    }
+
+    /// Recovery after a failed WAL append:
+    /// (a) A failed `storage_append(wal1)` blocks `manifest.bin` AND blocks
+    ///     retiring a healthy `wal0`.
+    /// (b) After writing replacement `wal2` and calling `storage_remove(wal1)`,
+    ///     `wal1` is unlinked and cleared from `CommitFence::failed`, allowing
+    ///     `manifest.bin` to publish and `wal0` to retire.
+    #[test]
+    fn commit_fence_recovers_when_failed_wal_is_rewritten_and_removed() {
+        let dir = store_dir("fence-wal-recover");
+        std::fs::create_dir_all(dir.join("w/0")).unwrap();
+        std::fs::write(dir.join("manifest.bin"), b"v1").unwrap();
+        std::fs::write(dir.join("w/0/wal-0.bcp"), b"healthy-old").unwrap();
+        // Make `wal-1.bcp` a directory first so `storage_append` fails on disk
+        // (then replace it with a regular file to represent an existing WAL
+        // whose append failed, e.g. ENOSPC/I/O error).
+        std::fs::create_dir_all(dir.join("w/0/wal-1.bcp")).unwrap();
+
+        let mut state = PluginState::load(dir.clone(), Some(1));
+        state.set_commit_file(Some("manifest.bin".into()));
+
+        // (a) Append to wal-1 fails -> blocks manifest.bin and healthy wal-0 retirement.
+        state.storage_append("w/0/wal-1.bcp", b"frame").unwrap();
+        assert!(beichen_world::fswriter::drain());
+
+        // Replace blocker dir with a regular file so a real unlink happens on cleanup.
+        std::fs::remove_dir(dir.join("w/0/wal-1.bcp")).unwrap();
+        std::fs::write(dir.join("w/0/wal-1.bcp"), b"partial-wal1").unwrap();
+
+        state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+        assert!(state.storage_remove("w/0/wal-0.bcp"));
+        assert!(beichen_world::fswriter::drain());
+        assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v1", "manifest must not publish while wal-1 failed");
+        assert_eq!(std::fs::read(dir.join("w/0/wal-0.bcp")).unwrap(), b"healthy-old", "healthy wal-0 must not retire while wal-1 failed");
+
+        // (b) Plugin recovers by writing replacement wal-2 and removing failed wal-1.
+        state.storage_write("w/0/wal-2.bcp", b"rewritten".to_vec()).unwrap();
+        assert!(state.storage_remove("w/0/wal-1.bcp"));
+        assert!(beichen_world::fswriter::drain());
+        assert!(!dir.join("w/0/wal-1.bcp").exists(), "failed wal-1 must be unlinked");
+        assert_eq!(std::fs::read(dir.join("w/0/wal-2.bcp")).unwrap(), b"rewritten");
+
+        // Consume one-shot refusal on manifest.bin from the blocked attempt, then publish.
+        assert!(state.storage_write("manifest.bin", b"v2".to_vec()).is_err());
+        state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+        assert!(state.storage_remove("w/0/wal-0.bcp"));
+        assert!(beichen_world::fswriter::drain());
+        assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v2", "manifest must publish after wal-1 cleanup");
+        assert!(!dir.join("w/0/wal-0.bcp").exists(), "healthy wal-0 must retire after manifest publishes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (c) A failed `storage_write(seg1)` blocks `manifest.bin` until `seg1` is
+    /// either replaced (`storage_write(seg1)`) or explicitly cleaned up
+    /// (`storage_remove(seg1)`), even when `seg1` never materialized on disk.
+    #[test]
+    fn commit_fence_failed_segment_unblocks_on_replace_or_remove() {
+        // Case 1: unblocked by explicit `storage_remove(seg1)` after switching to `seg2`.
+        {
+            let dir = store_dir("fence-seg-remove");
+            std::fs::create_dir_all(dir.join("s/0/seg-1.bcp.tmp")).unwrap();
+            std::fs::write(dir.join("manifest.bin"), b"v1").unwrap();
+            let mut state = PluginState::load(dir.clone(), Some(1));
+            state.set_commit_file(Some("manifest.bin".into()));
+
+            state.storage_write("s/0/seg-1.bcp", b"bad".to_vec()).unwrap();
+            state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v1", "manifest blocked by failed seg-1");
+            assert!(!dir.join("s/0/seg-1.bcp").exists());
+
+            // Recover by writing seg-2 and cleaning up failed seg-1 (even though absent on disk).
+            state.storage_write("s/0/seg-2.bcp", b"good".to_vec()).unwrap();
+            let _ = state.storage_remove("s/0/seg-1.bcp");
+            assert!(beichen_world::fswriter::drain());
+
+            // Consume one-shot manifest refusal, then publish v2.
+            assert!(state.storage_write("manifest.bin", b"v2".to_vec()).is_err());
+            state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v2");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case 2: unblocked by whole-file replacement `storage_write(seg1)`.
+        {
+            let dir = store_dir("fence-seg-replace");
+            std::fs::create_dir_all(dir.join("s/0/seg-1.bcp.tmp")).unwrap();
+            std::fs::write(dir.join("manifest.bin"), b"v1").unwrap();
+            let mut state = PluginState::load(dir.clone(), Some(1));
+            state.set_commit_file(Some("manifest.bin".into()));
+
+            state.storage_write("s/0/seg-1.bcp", b"bad".to_vec()).unwrap();
+            state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v1");
+
+            std::fs::remove_dir(dir.join("s/0/seg-1.bcp.tmp")).unwrap();
+            assert!(state.storage_write("s/0/seg-1.bcp", b"retry".to_vec()).is_err());
+            state.storage_write("s/0/seg-1.bcp", b"repaired".to_vec()).unwrap();
+            assert!(state.storage_write("manifest.bin", b"v2".to_vec()).is_err());
+            state.storage_write("manifest.bin", b"v2".to_vec()).unwrap();
+            assert!(beichen_world::fswriter::drain());
+            assert_eq!(std::fs::read(dir.join("s/0/seg-1.bcp")).unwrap(), b"repaired");
+            assert_eq!(std::fs::read(dir.join("manifest.bin")).unwrap(), b"v2");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// M1: a queued write the disk refuses leaves the queue: a read answers the disk's file, and the store books the bytes the

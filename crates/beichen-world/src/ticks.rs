@@ -451,8 +451,14 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             let Some(container) = self.containers.get_mut(&cp) else {
                 continue;
             };
+            // Defer removing this visit's ticks from `scheduled` until the
+            // visit ends: nothing in the visit reads the set, and no tick can
+            // be re-scheduled during collection. The set mirrors the queue
+            // one-to-one, so a visit that empties the queue can drop the
+            // whole set with one `clear` instead of hashing every popped
+            // (pos, key) back out of it.
+            let run_start = self.to_run.len();
             if let Some(tick) = container.queue.pop() {
-                container.scheduled.remove(&(tick.pos, tick.key));
                 self.to_run.push_back(tick);
             }
 
@@ -474,8 +480,19 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
                     }
                 }
                 let tick = container.queue.pop().unwrap();
-                container.scheduled.remove(&(tick.pos, tick.key));
                 self.to_run.push_back(tick);
+            }
+
+            // Clearing a hash set also touches empty buckets. A chunk that
+            // once had a huge backlog may now have just one due tick. Limit
+            // the bulk reset to roughly one control group per drained key.
+            let drained = self.to_run.len() - run_start;
+            if container.queue.is_empty() && container.scheduled.capacity() <= drained * 16 {
+                container.scheduled.clear();
+            } else {
+                for tick in self.to_run.range(run_start..) {
+                    container.scheduled.remove(&(tick.pos, tick.key));
+                }
             }
 
             // Requeue or reschedule the container by its new head.
@@ -999,6 +1016,9 @@ pub fn tick_level_scheduled(server: &mut impl LevelAccess) -> Vec<BlockPos> {
 /// Non-generic core of [`tick_level_scheduled`], compiled once inside `libbeichen_world.rlib`.
 #[inline(never)]
 pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPos> {
+    #[cfg(feature = "fleet-profile")]
+    let _scheduled_guard =
+        crate::tick_profile::Guard::new(crate::tick_profile::Phase::Scheduled);
     let server = &mut server;
     // `tickTime`: gameTime++ first — this tick's triggers see the new time.
     let prev = server.world_ticks().game_time;
@@ -1020,7 +1040,12 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
     // `DistanceManager.runAllUpdates` happens before `LevelTicks.tick`
     // (`ServerChunkCache`): publish this tick's ticket levels
     // first, or a player that just moved would still see last tick's squares.
-    server.refresh_tickets();
+    {
+        #[cfg(feature = "fleet-profile")]
+        let _tickets_guard =
+            crate::tick_profile::Guard::new(crate::tick_profile::Phase::Tickets);
+        server.refresh_tickets();
+    }
 
     let epoch = server.world().tickable_epoch;
     let mut host_ticks: Vec<BlockPos> = Vec::new();
@@ -1029,6 +1054,9 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
     let mut newly_parked: Vec<(i64, ChunkPos)> = Vec::new();
 
     if blocks_due_or_parked {
+        #[cfg(feature = "fleet-profile")]
+        let _block_collect_guard =
+            crate::tick_profile::Guard::new(crate::tick_profile::Phase::BlockCollect);
         if server.world_ticks().blocks.has_parked()
             && server.world_ticks().blocks.parked_epoch != epoch
         {
@@ -1064,6 +1092,8 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
                     .world_ticks_mut()
                     .blocks
                     .collect_ready(now, MAX_TICKS_PER_TICK, &tickable_due);
+                #[cfg(feature = "fleet-profile")]
+                drop(_block_collect_guard);
                 drain_block_ticks(*server, false, &mut host_ticks);
             }
         }
@@ -1076,6 +1106,9 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
         wt.fluids.has_due(now) || (wt.fluids.has_parked() && wt.fluids.parked_epoch != epoch)
     };
     if fluids_check {
+        #[cfg(feature = "fleet-profile")]
+        let _fluid_collect_guard =
+            crate::tick_profile::Guard::new(crate::tick_profile::Phase::FluidCollect);
         let epoch_now = server.world().tickable_epoch;
         if server.world_ticks().fluids.has_parked()
             && server.world_ticks().fluids.parked_epoch != epoch_now
@@ -1112,6 +1145,8 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
                     .world_ticks_mut()
                     .fluids
                     .collect_ready(now, MAX_TICKS_PER_TICK, &tickable_due);
+                #[cfg(feature = "fleet-profile")]
+                drop(_fluid_collect_guard);
                 drain_fluid_ticks(*server);
             }
         }
@@ -1165,9 +1200,14 @@ fn drain_block_ticks(
     inline_empty_hosts: bool,
     host_ticks: &mut Vec<BlockPos>,
 ) {
+    #[cfg(feature = "fleet-profile")]
+    let _drain_guard =
+        crate::tick_profile::Guard::new(crate::tick_profile::Phase::BlockDrain);
     let server = &mut server;
     while let Some(run) = server.world_ticks_mut().blocks.to_run.pop_front() {
         let (pos, block) = (run.pos, run.key);
+        #[cfg(feature = "fleet-profile")]
+        let _kind = crate::tick_profile::BlockGuard::new(block);
         server.scheduled_tick_runs(pos, RunKey::Block(block), run.trigger, run.priority);
         crate::probe::set_pos(pos);
         // `CommandBlock.tick` (`CommandBlock`), `DispenserBlock.tick` → `dispenseFrom`
@@ -1200,6 +1240,9 @@ fn drain_block_ticks(
 
 #[inline(never)]
 fn drain_fluid_ticks(mut server: &mut dyn LevelAccess) {
+    #[cfg(feature = "fleet-profile")]
+    let _drain_guard =
+        crate::tick_profile::Guard::new(crate::tick_profile::Phase::FluidDrain);
     let server = &mut server;
     while let Some(run) = server.world_ticks_mut().fluids.to_run.pop_front() {
         let (pos, fluid) = (run.pos, run.key);
@@ -1994,6 +2037,49 @@ mod container_unload_tests {
         ticks.schedule_block(BlockPos::new(7, 64, 7), stone, 3, 0, true);
         check(&ticks, &mut blocks, &mut fluids);
         check(&ticks, &mut blocks, &mut fluids);
+    }
+
+    /// Collection removes a tick from the dedup set as it is collected, and
+    /// only that tick: a container left partly drained (here by the per-tick
+    /// cap) keeps its remaining ticks scheduled (a repeat schedule of one is
+    /// still a duplicate), while a container emptied by collection leaves
+    /// the set empty, so its positions can be scheduled again.
+    #[test]
+    fn a_partially_drained_container_keeps_its_remaining_ticks_scheduled() {
+        let stone = Block::from_name("minecraft:stone").expect("stone");
+        let mut ticks = WorldTicks::with_seed(7, 9);
+        let (a, b, c) = (BlockPos::new(3, 64, 3), BlockPos::new(4, 64, 3), BlockPos::new(5, 64, 3));
+        ticks.schedule_block(a, stone, 0, 0, true);
+        ticks.schedule_block(b, stone, 0, 1, true);
+        ticks.schedule_block(c, stone, 10, 0, true);
+
+        // Cap 1: only `a` is collected; `b` and `c` stay queued and scheduled.
+        ticks.blocks.collect(0, 1, |_| true);
+        assert_eq!(ticks.blocks.to_run.iter().map(|t| t.pos).collect::<Vec<_>>(), vec![a]);
+        assert!(!ticks.blocks.has_scheduled(a, stone), "the collected tick leaves the dedup set");
+        assert!(ticks.blocks.has_scheduled(b, stone), "the capped-out due tick stays scheduled");
+        assert!(ticks.blocks.has_scheduled(c, stone), "the future tick stays scheduled");
+        ticks.schedule_block(b, stone, 0, 0, true);
+        assert_eq!(
+            ticks.saved_ticks_of(ChunkPos::new(0, 0)).0.len(),
+            2,
+            "re-scheduling a still-queued tick is a duplicate"
+        );
+
+        // Both remaining ticks collect at their trigger: the queue empties and
+        // the dedup set with it, so the same positions schedule again.
+        ticks.blocks.to_run.clear();
+        ticks.blocks.collect(10, usize::MAX, |_| true);
+        assert_eq!(ticks.blocks.to_run.iter().map(|t| t.pos).collect::<Vec<_>>(), vec![b, c]);
+        assert!(!ticks.blocks.has_scheduled(b, stone));
+        assert!(!ticks.blocks.has_scheduled(c, stone));
+        ticks.blocks.to_run.clear();
+        ticks.schedule_block(a, stone, 0, 0, true);
+        ticks.schedule_block(b, stone, 0, 0, true);
+        assert!(ticks.blocks.has_scheduled(a, stone), "a drained position schedules again");
+        assert!(ticks.blocks.has_scheduled(b, stone), "a drained position schedules again");
+        ticks.blocks.collect(10, usize::MAX, |_| true);
+        assert_eq!(ticks.blocks.to_run.iter().map(|t| t.pos).collect::<Vec<_>>(), vec![a, b]);
     }
 }
 

@@ -159,3 +159,80 @@ fn generated_leaves_settle_to_vanilla_distances() {
         at_seven.first()
     );
 }
+
+/// Two sources schedule in order, then waves cross x=15/16 in both directions.
+/// Enclose wet leaves so unrelated flowing water cannot schedule extra reticks.
+#[test]
+fn leaf_chain_across_chunk_boundary_propagates_one_leaf_per_tick() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.cmd("gamerule random_tick_speed 0");
+    srv.cmd("fill 11 203 7 21 206 9 minecraft:stone");
+    let chain = [
+        ("minecraft:oak_leaves", false, false),
+        ("minecraft:jungle_leaves", false, false),
+        ("minecraft:birch_leaves", false, true),
+        ("minecraft:oak_leaves", true, false),
+        ("minecraft:oak_leaves", true, true),
+        ("minecraft:oak_leaves", false, false),
+        ("minecraft:oak_leaves", false, false),
+    ];
+    for (i, (kind, persistent, wet)) in chain.iter().enumerate() {
+        srv.cmd(&format!(
+            "setblock {} 205 8 {kind}[distance=7,persistent={persistent},waterlogged={wet}]",
+            i + 13
+        ));
+    }
+    let check = |srv: &TestServer, distances: [u8; 7]| {
+        for (i, (kind, persistent, wet)) in chain.iter().enumerate() {
+            let pos = BlockPos::new(13 + i as i32, 205, 8);
+            let state = srv.server.overworld().world.block_state(pos);
+            assert_eq!(state.block().name(), *kind, "{pos:?}");
+            assert_eq!(state.property("distance").unwrap().parse::<u8>().unwrap(), distances[i], "{pos:?}");
+            assert_eq!(state.property("persistent"), Some(if *persistent { "true" } else { "false" }), "{pos:?}");
+            assert_eq!(state.property("waterlogged"), Some(if *wet { "true" } else { "false" }), "{pos:?}");
+        }
+    };
+    let pending = |srv: &TestServer, cx| {
+        srv.server.overworld().world_ticks.saved_ticks_of(ChunkPos::new(cx, 0)).0
+            .into_iter()
+            .filter(|t| t.pos.y == 205 && t.pos.z == 8 && (13..=19).contains(&t.pos.x))
+            .map(|t| (t.pos.x, t.delay))
+            .collect::<Vec<_>>()
+    };
+    srv.tick_n(8);
+    check(&srv, [7; 7]);
+    assert!(pending(&srv, 0).is_empty() && pending(&srv, 1).is_empty());
+
+    srv.cmd("setblock 12 205 8 minecraft:oak_log");
+    srv.cmd("setblock 15 204 8 minecraft:oak_log");
+    check(&srv, [7; 7]);
+    assert_eq!(pending(&srv, 0), [(13, 1), (15, 1)]);
+    srv.tick();
+    check(&srv, [1, 7, 1, 7, 7, 7, 7]);
+    srv.tick();
+    check(&srv, [1, 2, 1, 2, 7, 7, 7]);
+    srv.tick();
+    check(&srv, [1, 2, 1, 2, 3, 7, 7]);
+    srv.tick_n(5);
+    check(&srv, [1, 2, 1, 2, 3, 4, 5]);
+
+    srv.cmd("setblock 12 205 8 minecraft:stone");
+    srv.cmd("setblock 15 204 8 minecraft:stone");
+    assert_eq!(pending(&srv, 0), [(13, 1), (15, 1)]);
+    srv.tick();
+    check(&srv, [3, 2, 3, 2, 3, 4, 5]);
+    srv.tick_n(10);
+    check(&srv, [7; 7]);
+    srv.cmd("setblock 20 205 8 minecraft:oak_log");
+    assert_eq!(pending(&srv, 1), [(19, 1)]);
+    for tick in 1..=7 {
+        srv.tick();
+        check(&srv, std::array::from_fn(|i| if 7 - i <= tick { (7 - i) as u8 } else { 7 }));
+    }
+    srv.cmd("setblock 20 205 8 minecraft:air");
+    srv.cmd("setblock 12 205 8 minecraft:birch_log");
+    srv.tick_n(12);
+    check(&srv, [1, 2, 3, 4, 5, 6, 7]);
+    assert!(pending(&srv, 0).is_empty() && pending(&srv, 1).is_empty());
+}

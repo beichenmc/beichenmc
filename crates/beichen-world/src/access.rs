@@ -76,6 +76,19 @@ pub trait LevelAccess {
 
     /// `Level.getBlockState` — the host's `set_block` pipeline's read half.
     fn get_block(&self, pos: BlockPos) -> BlockState;
+    /// Same-chunk fast path for multi-cell read loops (leaf distance):
+    /// `Some(chunk)` only when this host's [`get_block`](Self::get_block)
+    /// returns exactly `chunk.get_block(cell)` for every cell in `cp`
+    /// (hot-resident chunk store, height-range AIR rule included).
+    /// The default `None` keeps callers on the per-cell `get_block`
+    /// fallback — hosts with synthetic or region reads, and hosts whose
+    /// `world()` is unreachable, override nothing and observe no change.
+    /// Overrides must be pure probes satisfying that identity; a `Some`
+    /// borrow is tied to `&self`, so no `&mut` call may intervene between
+    /// resolving it and reading through it.
+    fn hot_chunk(&self, _cp: ChunkPos) -> Option<&mc_world::Chunk> {
+        None
+    }
     /// `Level.dimension()` — the level's dimension id
     /// (`minecraft:overworld` / `minecraft:the_nether` / `minecraft:the_end`).
     /// Portal code branches on it (`BaseFireBlock.inPortalDimension`,
@@ -709,6 +722,8 @@ impl LevelAccess for &mut (dyn LevelAccess + '_) {
     fn world_ticks_mut(&mut self) -> &mut WorldTicks { (**self).world_ticks_mut() }
     #[inline(always)]
     fn get_block(&self, pos: BlockPos) -> BlockState { (**self).get_block(pos) }
+    #[inline(always)]
+    fn hot_chunk(&self, cp: ChunkPos) -> Option<&mc_world::Chunk> { (**self).hot_chunk(cp) }
     #[inline(always)]
     fn dimension(&self) -> &mc_protocol::Identifier { (**self).dimension() }
     #[inline(always)]

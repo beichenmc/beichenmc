@@ -322,8 +322,10 @@ fn clone(ctx: &mut CommandCtx, form: Form, pred: Pred, mode: Mode, strict: bool)
         return Err(lang_msg("commands.clone.overlap", &[]));
     }
 
-    let span = |lo: i32, hi: i32| (hi - lo + 1) as i64;
-    let area = span(from.0.x, from.1.x) * span(from.0.y, from.1.y) * span(from.0.z, from.1.z);
+    let span = |lo: i32, hi: i32| i64::from(hi) - i64::from(lo) + 1;
+    let area = span(from.0.x, from.1.x)
+        .saturating_mul(span(from.0.y, from.1.y))
+        .saturating_mul(span(from.0.z, from.1.z));
     let limit = beichen_world::gamerules::get_int(&ctx.server.core().gamerules, "max_block_modifications");
     if area > limit {
         return Err(lang_msg(

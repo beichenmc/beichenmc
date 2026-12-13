@@ -132,6 +132,15 @@ impl LevelAccess for LevelCtx<'_> {
         self.level.world.block_state(pos)
     }
 
+    /// `World::block_state` delegates to the hot chunk's `get_block` for a
+    /// resident chunk; the height ranges must match for that identity to
+    /// hold out of build height (cold-only/absent chunks stay on
+    /// `get_block`, which reads the cold store).
+    fn hot_chunk(&self, cp: ChunkPos) -> Option<&mc_world::Chunk> {
+        let lc = self.level.world.chunk(cp)?;
+        (lc.chunk.range == self.level.world.range).then_some(&lc.chunk)
+    }
+
     fn dimension_name(&self) -> &str {
         &self.level.dimension_name
     }

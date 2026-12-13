@@ -368,6 +368,125 @@ impl BlockState {
         &store.shape_flat[s as usize..e as usize]
     }
 
+    /// Vanilla block offset (`BlockBehaviour` offset type `XZ`) for this state at
+    /// column (`x`, `z`): the pseudorandom XZ translation vanilla applies to the
+    /// shape (`Vec3` with `y = 0`). `(0, 0)` for states without an offset
+    /// function ([`BlockStatePhysics::has_offset_function`]).
+    ///
+    /// The offset depends only on `x`/`z` (never the world seed): with
+    /// `seed = Mth.getSeed(x, 0, z)` (see [`mc_random::block_seed`], whose mixing
+    /// constants are the offset hash), each axis reads a nibble of the seed,
+    /// `((nibble / 15) - 0.5) * 0.5`, clamped to `±0.125` for pointed dripstone
+    /// and sulfur spikes and `±0.25` (the formula's own range) for the rest.
+    pub fn shape_offset(self, x: i32, z: i32) -> (f64, f64) {
+        if !self.physics().has_offset_function {
+            return (0.0, 0.0);
+        }
+        let seed = mc_random::block_seed(x, 0, z);
+        let axis = |shift: i64| (((seed >> shift) & 15) as f64 / 15.0 - 0.5) * 0.5;
+        let limit = match self.block().name() {
+            "minecraft:pointed_dripstone" | "minecraft:sulfur_spike" => 0.125,
+            _ => 0.25,
+        };
+        (axis(0).clamp(-limit, limit), axis(8).clamp(-limit, limit))
+    }
+
+    /// The offset delta between the shape at column (`x`, `z`) and the extracted
+    /// shape. Extraction ran `getCollisionShape(EmptyBlockGetter, ZERO)`, which
+    /// already applies `shape_offset(0, 0)` — `(-0.25, -0.25)` for bamboo,
+    /// `(-0.125, -0.125)` clamped for pointed dripstone — so the shape at a real
+    /// position is the extracted shape translated by this delta. Zero for every
+    /// state without an offset function; hot paths add it to the block position
+    /// when moving boxes to world space instead of materializing a shifted shape.
+    pub fn shape_offset_delta(self, x: i32, z: i32) -> (f64, f64) {
+        if !self.physics().has_offset_function {
+            return (0.0, 0.0);
+        }
+        let (ox, oz) = self.shape_offset(x, z);
+        let (bx, bz) = self.shape_offset(0, 0);
+        (ox - bx, oz - bz)
+    }
+
+    fn shifted_shape(
+        self,
+        shape: &'static [Aabb],
+        x: i32,
+        z: i32,
+    ) -> std::borrow::Cow<'static, [Aabb]> {
+        let (dx, dz) = self.shape_offset_delta(x, z);
+        if shape.is_empty() || (dx == 0.0 && dz == 0.0) {
+            std::borrow::Cow::Borrowed(shape)
+        } else {
+            std::borrow::Cow::Owned(shape.iter().map(|b| b.moved(dx, 0.0, dz)).collect())
+        }
+    }
+
+    /// Run `f` over `shape` translated by this state's offset delta at
+    /// (`x`, `z`), without heap allocation for shapes of up to 16 boxes (every
+    /// offset block's collision/outline shape fits): the shifted boxes live in
+    /// a stack buffer. Larger shapes fall back to one heap buffer. A zero
+    /// delta passes the borrowed extracted slice straight through.
+    fn with_shifted<R>(
+        self,
+        shape: &'static [Aabb],
+        x: i32,
+        z: i32,
+        f: impl FnOnce(&[Aabb]) -> R,
+    ) -> R {
+        let (dx, dz) = self.shape_offset_delta(x, z);
+        if shape.is_empty() || (dx == 0.0 && dz == 0.0) {
+            return f(shape);
+        }
+        if shape.len() <= 16 {
+            let mut buf = [Aabb::UNIT; 16];
+            for (i, b) in shape.iter().enumerate() {
+                buf[i] = b.moved(dx, 0.0, dz);
+            }
+            f(&buf[..shape.len()])
+        } else {
+            let owned: Vec<Aabb> = shape.iter().map(|b| b.moved(dx, 0.0, dz)).collect();
+            f(&owned)
+        }
+    }
+
+    /// [`Self::with_collision_shape_at`] over the collision shape: run `f` with
+    /// the offset-shifted boxes at column (`x`, `z`) (stack-buffered, no heap
+    /// allocation on the shapes offset blocks carry).
+    pub fn with_collision_shape_at<R>(
+        self,
+        x: i32,
+        z: i32,
+        f: impl FnOnce(&[Aabb]) -> R,
+    ) -> R {
+        self.with_shifted(self.collision_shape(), x, z, f)
+    }
+
+    /// [`Self::with_collision_shape_at`] over the outline shape.
+    pub fn with_outline_shape_at<R>(
+        self,
+        x: i32,
+        z: i32,
+        f: impl FnOnce(&[Aabb]) -> R,
+    ) -> R {
+        self.with_shifted(self.outline_shape(), x, z, f)
+    }
+
+    /// Collision shape AABBs at column (`x`, `z`) — [`Self::collision_shape`]
+    /// shifted by the block offset delta (see [`Self::shape_offset_delta`]).
+    /// Borrowed (zero-cost) whenever the delta is zero, which is every
+    /// non-offset state; otherwise one owned copy. Prefer
+    /// [`Self::shape_offset_delta`] or [`Self::with_collision_shape_at`] on
+    /// per-tick paths so no heap allocation happens per shape.
+    pub fn collision_shape_at(self, x: i32, z: i32) -> std::borrow::Cow<'static, [Aabb]> {
+        self.shifted_shape(self.collision_shape(), x, z)
+    }
+
+    /// Outline/raycast shape AABBs at column (`x`, `z`), offset like
+    /// [`Self::collision_shape_at`].
+    pub fn outline_shape_at(self, x: i32, z: i32) -> std::borrow::Cow<'static, [Aabb]> {
+        self.shifted_shape(self.outline_shape(), x, z)
+    }
+
     /// Occlusion shape AABBs (`getOcclusionShape`) — what the light engine uses
     /// when `can_occlude`.
     #[inline]

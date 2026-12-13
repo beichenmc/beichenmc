@@ -156,6 +156,11 @@ fn find_by_uuid_server(s: &beichen_server::Server, level: LevelId, uuid: uuid::U
 /// 300-tick `getDimensionChangingDelay` (`Entity`).
 #[test]
 fn a_dropped_item_crosses_a_nether_portal() {
+    dropped_item_trip(5.5);
+    dropped_item_trip(6.0); // Seam between the two cells of the X-axis frame.
+}
+
+fn dropped_item_trip(x: f64) {
     let mut srv = boot();
     // Overworld frame at (4, 201, 0): cells (5, 202..204, 0).
     place_portal(&mut srv, LevelId::OVERWORLD, BlockPos::new(4, 201, 0));
@@ -165,7 +170,7 @@ fn a_dropped_item_crosses_a_nether_portal() {
     place_portal(&mut srv, NETHER, BlockPos::new(0, 101, 0));
     srv.tick_n(4);
 
-    let eid = srv.summon("minecraft:item", 5.5, 202.0, 0.5, "{Item:{id:\"minecraft:stone\",count:1}}");
+    let eid = srv.summon("minecraft:item", x, 202.0, 0.5, "{Item:{id:\"minecraft:stone\",count:1}}");
     srv.tick_n(1);
     let uuid = uuid_of(&srv.server, eid);
     srv.tick_until("the item arms its portal process", 40, |s| {
@@ -738,6 +743,59 @@ fn a_pearl_drags_its_non_player_owner_through() {
         find_by_uuid(&srv, LevelId::OVERWORLD, owner_uuid).is_none(),
         "the owner left the overworld"
     );
+}
+
+/// Cross the seam of an X frame, then return through a Z frame without
+/// changing mode. A full-block contact box would also trigger at the edges.
+#[test]
+fn survival_crosses_both_frame_seams_but_not_the_outer_margins() {
+    use beichen_world::portal::shape::{Axis, portal_state};
+
+    const NAME: &str = "Seam";
+    let mut srv = boot();
+    place_portal(&mut srv, LevelId::OVERWORLD, BlockPos::new(4, 201, 0));
+    nether_pocket(&mut srv, BlockPos::new(-3, 45, 0), 20);
+    for cmd in [
+        "fill -5 43 -2 -1 49 3 minecraft:stone",
+        "fill -4 45 -1 -2 48 2 minecraft:air",
+        "fill -3 44 -1 -3 48 2 minecraft:obsidian",
+        "fill -3 45 0 -3 47 1 minecraft:air",
+        "setblock -3 45 0 minecraft:fire",
+    ] {
+        srv.cmd(&format!("execute in minecraft:the_nether run {cmd}"));
+    }
+    srv.tick_n(4);
+    for z in 0..=1 {
+        assert_eq!(srv.server.level(NETHER).world.block_state(BlockPos::new(-3, 45, z)), portal_state(Axis::Z));
+    }
+
+    let mut c = beichen_testkit::FakeClient::connect(&mut srv, NAME);
+    srv.cmd("gamemode survival Seam");
+    c.sync(&mut srv, 4);
+    let id = player_eid(&srv.server, NAME);
+    srv.tp(NAME, 6.0, 202.0, 0.03);
+    c.sync(&mut srv, 4);
+    assert!(srv.player(NAME).portal_process.is_none(), "outside the X plane");
+    srv.tp(NAME, 6.0, 202.0, 0.5);
+    c.until_server(&mut srv, "cross the X seam", 400, |s| s.players.players[&id].level == NETHER);
+    assert_eq!(srv.player(NAME).level, NETHER);
+    assert!((srv.player(NAME).pos.y - 45.0).abs() < 2.0, "linked to the Z frame");
+
+    // Leave the arrival plane long enough for the cooldown and old process to expire.
+    srv.cmd("execute in minecraft:the_nether run tp Seam -2.03 45.0 1.0");
+    c.sync(&mut srv, 32);
+    assert_eq!(srv.player(NAME).portal_cooldown, 0, "outside the Z plane");
+    assert!(srv.player(NAME).portal_process.is_none());
+    srv.cmd("execute in minecraft:the_nether run tp Seam -2.28125 45.0 1.03125");
+    c.sync(&mut srv, 80);
+    assert_eq!(srv.player(NAME).level, NETHER, "must not bypass the Survival delay");
+    assert_eq!(srv.player(NAME).portal_process.map(|p| p.time), Some(80));
+    c.until_server(&mut srv, "return through the Z seam", 150, |s| {
+        s.players.players[&id].level == LevelId::OVERWORLD
+    });
+    let p = srv.player(NAME);
+    assert_eq!(p.level, LevelId::OVERWORLD);
+    assert!((p.pos.x - 6.0).abs() < 2.0 && (p.pos.y - 202.0).abs() < 2.0, "linked back to the X frame");
 }
 
 /// The player path is unchanged: a creative player still crosses on the

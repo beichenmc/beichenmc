@@ -1116,6 +1116,47 @@ fn parse_component_patch_accepts_bare_removals() {
 }
 
 #[test]
+fn parse_component_patch_handles_quoted_commas_brackets_and_escapes() {
+    let patch = parse_component_patch("custom_name=\"Hello, world\",max_stack_size=16").unwrap();
+    assert!(patch.get_named("minecraft:custom_name").is_some());
+    assert_eq!(
+        patch.get_named("minecraft:max_stack_size"),
+        Some(&mc_protocol::item::DataComponent::Int(16))
+    );
+
+    let patch = parse_component_patch("custom_name=\"[VIP] Sword\",!enchantments").unwrap();
+    assert!(patch.get_named("minecraft:custom_name").is_some());
+    assert_eq!(patch.removed(), vec![component_id("enchantments").unwrap()]);
+
+    let patch = parse_component_patch("custom_name=\"say \\\"hi, there\\\"\",max_stack_size=8").unwrap();
+    assert!(patch.get_named("minecraft:custom_name").is_some());
+    assert_eq!(
+        patch.get_named("minecraft:max_stack_size"),
+        Some(&mc_protocol::item::DataComponent::Int(8))
+    );
+
+    assert!(parse_component_patch("").unwrap().is_empty());
+    assert!(parse_component_patch("   ").unwrap().is_empty());
+    assert!(parse_component_patch("max_stack_size=1,").is_err());
+    assert!(parse_component_patch(",max_stack_size=1").is_err());
+}
+
+#[test]
+fn snbt_stack_template_handles_removals_and_prototype_defaults() {
+    let tag = mc_nbt::snbt::parse(
+        "{id:\"minecraft:diamond_sword\",count:1,components:{\"!minecraft:attribute_modifiers\":{},max_stack_size:1}}",
+    )
+    .unwrap();
+    let tpl = snbt_stack_template(tag.as_compound().unwrap()).unwrap();
+    assert_eq!(tpl.patch.removed(), vec![component_id("attribute_modifiers").unwrap()]);
+    // `max_stack_size=1` matches diamond_sword's prototype default and is pruned.
+    assert!(tpl.patch.added().is_empty());
+
+    let bad = mc_nbt::snbt::parse("{id:\"minecraft:stone\",components:{\"!minecraft:nope\":{}}}").unwrap();
+    assert!(snbt_stack_template(bad.as_compound().unwrap()).is_err());
+}
+
+#[test]
 fn viewdistance_requires_op_level_2_and_validates_min_2() {
     let d = fresh();
     for line in ["viewdistance", "viewdistance 8"] {

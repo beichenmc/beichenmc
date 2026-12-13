@@ -1159,3 +1159,97 @@ fn collide_is_bit_exact_on_a_seeded_arena() {
 }
 
 const GOLDEN_COLLIDE_ARENA: u64 = 0x9993_5ebb_88f8_999f;
+
+const DRIP_TIP_UP: &[(&str, &str)] = &[("thickness", "tip"), ("vertical_direction", "up"), ("waterlogged", "false")];
+
+/// Pointed dripstone block offset: the extracted shape carries the offset at
+/// (0,0); collision at a real column shifts by the delta to that column's
+/// offset. The stopping margin of a player box against the shifted face is
+/// the observable behavior (#19): with the ZERO shape the box would stop
+/// ~0.24 earlier than vanilla allows.
+#[test]
+fn dripstone_tip_margin_uses_column_offset() {
+    // Tip at (1,0,0): offset(1,0) = (0.11666.., -0.01666..), baked offset(0,0)
+    // = (-0.125, -0.125) clamped, delta = (0.24166.., 0.10833..). Extracted tip
+    // box x[0.1875..0.5625] z[0.1875..0.5625] (top y=0.6875) becomes world
+    // x[1.42916..1.80416] z[0.29583..0.67083].
+    let g = test_getter(&[(1, 0, 0, "minecraft:pointed_dripstone", DRIP_TIP_UP)]);
+    let start = player_box(0.5, 0.0, 0.48);
+    let (movement, flags) = collide(start, Vec3::new(1.0, 0.0, 0.0), 0.0, true, &g, &[], None);
+    assert!(flags.x_blocked, "tip blocks horizontal movement, got {movement:?}");
+    let stop = 0.5 + movement.x;
+    assert!(
+        (stop - 1.1291666666666667).abs() < 1e-6,
+        "center stops at shifted face 1.42916 minus half width 0.3, got {stop}"
+    );
+    // Standing on the tip still lands on its top in the shifted footprint.
+    let above = player_box(1.62, 2.0, 0.48);
+    let (down, dflags) = collide(above, Vec3::new(0.0, -3.0, 0.0), 0.0, false, &g, &[], None);
+    assert!(dflags.on_ground);
+    assert!((2.0 + down.y - 0.6875).abs() < 1e-6, "lands on tip top 0.6875, got {}", 2.0 + down.y);
+}
+
+#[test]
+fn dripstone_margin_negative_coordinates() {
+    // Tip at (-1,0,-1): offset(-1,-1) = (-0.08333.., -0.08333..), delta
+    // (0.04166.., 0.04166..); world x[-0.77083..-0.39583]. The delta is small
+    // but nonzero — the ZERO shape would stop the box at -1.1125 instead.
+    let g = test_getter(&[(-1, 0, -1, "minecraft:pointed_dripstone", DRIP_TIP_UP)]);
+    let start = player_box(-1.5, 0.0, -0.582);
+    let (movement, flags) = collide(start, Vec3::new(1.0, 0.0, 0.0), 0.0, true, &g, &[], None);
+    assert!(flags.x_blocked, "tip blocks horizontal movement, got {movement:?}");
+    let stop = -1.5 + movement.x;
+    assert!(
+        (stop - -1.0708333333333333).abs() < 1e-6,
+        "center stops at shifted face -0.77083 minus half width 0.3, got {stop}"
+    );
+}
+
+#[test]
+fn bamboo_margin_uses_column_offset() {
+    // Bamboo at (5,0,5): offset(5,5) = (-0.18333.., -0.01666..) unclamped,
+    // baked (-0.25, -0.25), delta (0.06666.., 0.23333..); world stalk
+    // x[5.22292..5.41042] z[5.38958..5.57708]. Approaching from +x stops at
+    // the shifted east face.
+    let g = test_getter(&[(5, 0, 5, "minecraft:bamboo", &[])]);
+    let start = player_box(5.9, 0.0, 5.48);
+    let (movement, flags) = collide(start, Vec3::new(-1.0, 0.0, 0.0), 0.0, true, &g, &[], None);
+    assert!(flags.x_blocked, "bamboo blocks horizontal movement, got {movement:?}");
+    let stop = 5.9 + movement.x;
+    assert!(
+        (stop - 5.710416666666667).abs() < 1e-6,
+        "center stops at shifted max_x 5.41042 plus half width 0.3, got {stop}"
+    );
+}
+
+#[test]
+fn raycast_uses_offset_shape() {
+    // Same tip at (1,0,0): a west-to-east ray at z=0.48 hits the shifted west
+    // face (x=1.42916) in both collider and outline modes, not the ZERO face
+    // at 1.1875 — placement/attack targeting uses the same shifted margin.
+    let g = test_getter(&[(1, 0, 0, "minecraft:pointed_dripstone", DRIP_TIP_UP)]);
+    for mode in [ShapeMode::Collider, ShapeMode::Outline] {
+        let hit = crate::clip_blocks(Vec3::new(0.5, 0.3, 0.48), Vec3::new(3.0, 0.3, 0.48), &g, mode, FluidMode::None)
+            .expect("ray hits the shifted tip face");
+        assert_eq!(hit.pos, BlockPos::new(1, 0, 0));
+        assert!(
+            (hit.location.x - 1.4291666666666667).abs() < 1e-6,
+            "face at {}, want shifted 1.42916..",
+            hit.location.x
+        );
+    }
+}
+
+#[test]
+fn spectator_passes_through_offset_blocks() {
+    // noPhysics (spectator) movement teleports through the shifted shape; the
+    // same move with physics (survival body) stops at its face.
+    let g = test_getter(&[(1, 0, 0, "minecraft:pointed_dripstone", DRIP_TIP_UP)]);
+    let mut st = walker(Vec3::new(0.5, 0.0, 0.48), Vec3::new(1.5, 0.0, 0.0), 0.0);
+    st.no_physics = true;
+    crate::entity_move(&mut st, Vec3::new(1.5, 0.0, 0.0), &g, &[]);
+    assert!((st.pos.x - 2.0).abs() < 1e-9, "spectator move is unclipped, got x={}", st.pos.x);
+    let mut body = walker(Vec3::new(0.5, 0.0, 0.48), Vec3::new(1.5, 0.0, 0.0), 0.0);
+    crate::entity_move(&mut body, Vec3::new(1.5, 0.0, 0.0), &g, &[]);
+    assert!(body.pos.x < 1.2, "survival move stops at the shifted face, got x={}", body.pos.x);
+}

@@ -340,22 +340,32 @@ fn dead_player_leaving_its_view_sends_no_forget() {
     assert_eq!(forgets(&c), 0, "a dead player's view drop sent ForgetLevelChunk (vanilla dropChunk checks isAlive)");
 }
 
-/// A nearer pending chunk whose frame is still in flight is not passed by a
-/// farther ready one — the wire order vanilla's `collectChunksToSend`
-/// guarantees (`PlayerChunkSender`): its `pendingChunks` only
-/// ever holds already-sendable chunks, so the client receives the
-/// nearest-first prefix of them.
+/// A nearer pending chunk whose frame is still in flight does not hold
+/// back farther ready chunks.
 ///
-/// Setup: with the join view settled and held, a block edit invalidates the
-/// centre chunk's pre-framed packet, and the centre plus a farther view
-/// chunk are marked pending again (what `applyChunkTrackingView` would do).
-/// The centre's frame job runs on the IO pool, so on the first tick after
-/// marking it is in flight while the farther chunk's frame is cached. The
-/// client must not receive the farther chunk while the nearer one is still
-/// waiting — before the ordering fix (`Probe::Wait` ends the batch's
-/// candidate walk) the farther chunk went out in that first batch.
+/// Vanilla's `pendingChunks` only ever holds already-sendable chunks
+/// (`markChunkPendingToSend` looks the chunk up first, `ChunkMap`), so
+/// vanilla never faces a sendable-but-unframed entry. The port frames
+/// off-thread, which creates one (`Probe::Wait`), and the sender's
+/// contract for it is explicit: the waiting chunk stays pending and is
+/// retried on a later tick, but it does not head-of-line block the
+/// batch — already-ready chunks behind it stream immediately, still
+/// nearest-first among themselves (the `collectChunksToSend` sort in
+/// `collect_into`, chunk_stream.rs).
+///
+/// Setup: with the join view settled and held, a block edit invalidates
+/// the centre chunk's pre-framed packet, and the centre plus two farther
+/// view chunks are marked pending again (what `applyChunkTrackingView`
+/// would do). This is deterministic, not a race against the IO pool: the
+/// centre's frame job does not exist until the sender's first probe of
+/// it starts one (`World::framed_probe_with_priority` returns
+/// `InFlight` from that same call on a cache miss), so on the first tick
+/// after marking the centre is `Wait` by construction while the farther
+/// chunks' frames are cached from the settle. That tick must deliver
+/// exactly the two ready chunks, nearest-first, and not the centre; the
+/// centre follows on a later tick, exactly once.
 #[test]
-fn a_nearer_in_flight_chunk_is_not_passed_by_a_farther_ready_one() {
+fn a_nearer_in_flight_chunk_does_not_hold_back_farther_ready_ones() {
     let mut srv = TestServer::new().expect("boot");
     srv.setup_platform();
     srv.cmd("gamerule random_tick_speed 0");
@@ -387,6 +397,9 @@ fn a_nearer_in_flight_chunk_is_not_passed_by_a_farther_ready_one() {
     assert_eq!(view.center, player_chunk, "the view re-centred on the player's chunk");
     let near = view.center;
     let far = ChunkPos::new(view.center.x + view.view_distance - 1, view.center.z);
+    // One step farther than `far` (and still inside the view): the two
+    // ready candidates must arrive nearest-first between themselves.
+    let farther = ChunkPos::new(far.x, far.z + 1);
 
     // Invalidate the near chunk's pre-framed packet (any block edit does it:
     // `Chunk::set_block` → `invalidate_cache`). The next `framed_chunk` miss
@@ -398,44 +411,83 @@ fn a_nearer_in_flight_chunk_is_not_passed_by_a_farther_ready_one() {
         "the marker write landed in the near chunk"
     );
 
-    // Re-pend the two chunks (server-side `markChunkPendingToSend`), then run
-    // exactly one send tick: with the near chunk's frame in flight, the far
-    // chunk's cached frame must NOT be written ahead of it.
+    // Chunk positions a client journal holds, in wire order.
+    let chunk_positions = |c: &FakeClient| -> Vec<ChunkPos> {
+        c.packets()
+            .iter()
+            .filter(|(id, _)| *id == wp::LevelChunkWithLight::ID)
+            .map(|(_, body)| {
+                ChunkPos::new(
+                    i32::from_be_bytes(body[0..4].try_into().expect("chunk x")),
+                    i32::from_be_bytes(body[4..8].try_into().expect("chunk z")),
+                )
+            })
+            .collect()
+    };
+
+    // Re-pend the three chunks (server-side `markChunkPendingToSend`), then
+    // run exactly one send tick. The near chunk's first probe starts its
+    // frame job and answers `Wait` in that same call, so this tick cannot
+    // deliver it; the farther chunks' cached frames are ready, so the
+    // sender must not head-of-line block them behind the near chunk.
     {
         let sender = &mut srv.player_mut("Order").chunk_sender;
+        // The sender no longer re-pends a chunk the client already holds
+        // (`seen` guard in `mark_pending`), so simulate the not-held
+        // state this probe needs before re-pending the three chunks.
+        for pos in [near, far, farther] {
+            sender.seen.remove(&pos);
+        }
         sender.mark_pending(near);
         sender.mark_pending(far);
+        sender.mark_pending(farther);
     }
     c.clear_journal();
     c.sync(&mut srv, 1);
-    for (id, body) in c.packets() {
-        if id == wp::LevelChunkWithLight::ID {
-            let x = i32::from_be_bytes(body[0..4].try_into().expect("chunk x"));
-            let z = i32::from_be_bytes(body[4..8].try_into().expect("chunk z"));
-            assert_ne!(
-                (x, z),
-                (far.x, far.z),
-                "the farther chunk was sent while a nearer pending chunk's frame was in flight"
-            );
-        }
-    }
+    assert_eq!(
+        chunk_positions(&c),
+        vec![far, farther],
+        "the first tick delivers exactly the ready chunks, nearest-first, while the near chunk's frame is in flight"
+    );
+    assert!(
+        srv.player("Order").chunk_sender.is_pending(near),
+        "the waiting near chunk stays pending for a later retry"
+    );
+    assert!(
+        !srv.player("Order").chunk_sender.is_pending(far),
+        "the ready far chunk left the pending set in the first tick"
+    );
 
-    // Once the near frame lands the near chunk goes first; the far one
-    // follows (its own batch or a later one) — never before.
+    // The near chunk is retried on later ticks and delivered as soon as
+    // its frame lands (the off-thread job, or the bounded inline
+    // fail-safe in `framed_probe_with_priority` after a few misses).
     c.until(&mut srv, "the near chunk resent", 200, |c| {
-        c.packets().iter().any(|(id, body)| {
-            *id == wp::LevelChunkWithLight::ID
-                && i32::from_be_bytes(body[0..4].try_into().unwrap()) == near.x
-                && i32::from_be_bytes(body[4..8].try_into().unwrap()) == near.z
-        })
+        chunk_positions(c).contains(&near)
     });
-    c.until(&mut srv, "the far chunk sent after the near one", 200, |c| {
-        c.packets().iter().any(|(id, body)| {
-            *id == wp::LevelChunkWithLight::ID
-                && i32::from_be_bytes(body[0..4].try_into().unwrap()) == far.x
-                && i32::from_be_bytes(body[4..8].try_into().unwrap()) == far.z
-        })
-    });
+    assert!(
+        !srv.player("Order").chunk_sender.is_pending(near),
+        "the retried near chunk left the pending set once delivered"
+    );
+
+    // Exactly once each: give any duplicate a few ticks to surface, then
+    // replay the whole post-marking journal. The far chunks stay ahead of
+    // the near one on the wire — that is the no-head-of-line-blocking
+    // contract — with the ready pair in nearest-first order between
+    // themselves.
+    c.sync(&mut srv, 5);
+    let sent = chunk_positions(&c);
+    for pos in [near, far, farther] {
+        assert_eq!(
+            sent.iter().filter(|&&p| p == pos).count(),
+            1,
+            "{pos:?} was delivered exactly once (wire order: {sent:?})"
+        );
+    }
+    let wire_index = |pos: ChunkPos| sent.iter().position(|&p| p == pos).expect("delivered above");
+    assert!(
+        wire_index(far) < wire_index(farther) && wire_index(farther) < wire_index(near),
+        "ready chunks streamed in the first tick, nearest-first, before the retried near chunk (wire order: {sent:?})"
+    );
 }
 
 /// Regression guard for chunk-sent pairing: an entity summoned into a chunk the viewer does not hold yet is paired
@@ -612,12 +664,16 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
     let view6 = expected_at(6);
     let view3 = expected_at(3);
 
-    // Wait for Wide's initial vd=4 view to settle completely.
+    // Both clients must have consumed the initial view before the resize window.
+    // Tight's sync advances the server too, but only pumps Tight's journal.
     let deadline = std::time::Instant::now() + beichen_testkit::HANG_GUARD;
     for _ in 0..SETTLE_TICKS {
         wide.sync(&mut srv, 1);
         tight.sync(&mut srv, 1);
-        if view4.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)) {
+        wide.pump(&mut srv);
+        if view4.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c))
+            && view3.iter().all(|c| srv.player("Tight").chunk_sender.seen.contains(c))
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -626,6 +682,10 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
     assert!(
         view4.iter().all(|c| srv.player("Wide").chunk_sender.seen.contains(c)),
         "initial vd=4 view did not settle"
+    );
+    assert!(
+        view3.iter().all(|c| srv.player("Tight").chunk_sender.seen.contains(c)),
+        "initial vd=3 view did not settle"
     );
     wide.clear_journal();
     tight.clear_journal();
@@ -651,6 +711,7 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
     for _ in 0..SETTLE_TICKS {
         wide.sync(&mut srv, 1);
         tight.sync(&mut srv, 1);
+        wide.pump(&mut srv);
         for (id, body) in wide.packets() {
             if id == wp::SetChunkCacheRadius::ID && decode_cache_radius(&body) == 6 {
                 wide_first_radius_idx.get_or_insert(wide_seen_packets);
@@ -701,6 +762,7 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
 
     wide.sync(&mut srv, 4);
     tight.sync(&mut srv, 4);
+    wide.pump(&mut srv);
     let mut forgot = 0usize;
     let mut last_forget_idx: Option<usize> = None;
     let mut shrink_radius_idx: Option<usize> = None;
@@ -720,11 +782,86 @@ fn viewdistance_command_expands_and_shrinks_live_views_respecting_client_slider(
         lf_idx < sr_idx,
         "ForgetLevelChunk (pkt #{lf_idx}) must precede SetChunkCacheRadius(3) (pkt #{sr_idx})"
     );
-    let seen_set: HashSet<ChunkPos> = srv.player("Wide").chunk_sender.seen.iter().copied().collect();
+    let seen_set: HashSet<ChunkPos> = srv.player("Wide").chunk_sender.seen.iter().collect();
     assert_eq!(
         seen_set,
         view3,
         "Wide seen set must converge exactly to view(3)"
+    );
+}
+
+/// Shrink-then-expand through the client slider: chunks that stay in
+/// view are never resent, chunks that leave are forgotten once, and
+/// chunks that re-enter arrive exactly once again.
+///
+/// The resize path used to queue already-ticking entering chunks as
+/// deferred loads *and* mark them pending, so the later drain could
+/// re-pend a chunk the client already held (a duplicate full send) —
+/// and a seen chunk re-marked on any view change resent in full. The
+/// `Held` replay is the oracle: a duplicate write while held, or a
+/// missing view chunk after settling, fails the test.
+#[test]
+fn view_shrink_then_expand_resends_leaving_chunks_exactly_once() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.server.core.config.view_distance = 4;
+    let mut c = FakeClient::connect(&mut srv, "Resizer");
+    srv.tp("Resizer", 0.5, 201.0, 0.5);
+    let mut held = Held::default();
+    let view_set = |srv: &TestServer, vd: i32| -> HashSet<ChunkPos> {
+        let center = srv.player("Resizer").view.center;
+        let mut set = HashSet::new();
+        TrackingView { center, view_distance: vd }.for_each(|p| {
+            set.insert(p);
+        });
+        set
+    };
+    let settle = |srv: &mut TestServer, c: &mut FakeClient, held: &mut Held, vd: i32| {
+        for _ in 0..2000 {
+            c.sync(srv, 1);
+            held.apply(c);
+            let want = view_set(srv, vd);
+            let seen: HashSet<ChunkPos> = srv.player("Resizer").chunk_sender.seen.iter().collect();
+            if srv.player("Resizer").view.view_distance == vd && seen == want && want.iter().all(|p| held.chunks.contains(p)) {
+                return;
+            }
+        }
+        panic!("view at distance {vd} never settled exactly-once");
+    };
+    settle(&mut srv, &mut c, &mut held, 4);
+    assert!(held.duplicates.is_empty(), "join resent held chunks: {:?}", held.duplicates);
+
+    c.send_client_options(&mut srv, client_options_vd(3));
+    settle(&mut srv, &mut c, &mut held, 3);
+    assert!(
+        held.duplicates.is_empty(),
+        "shrink resent chunks that stayed in view: {:?}",
+        held.duplicates
+    );
+
+    // Re-enter a clean, previously delivered column after it has left the
+    // hot tier. A thaw is synchronous and has no later ready notification.
+    let center = srv.player("Resizer").view.center;
+    let edge = ChunkPos::new(center.x + 5, center.z);
+    assert!(!held.chunks.contains(&edge));
+    assert!(view_set(&srv, 4).contains(&edge));
+    let world = &mut srv.server.worlds.levels[0].world;
+    let lc = world.chunks.get_mut(&edge).expect("recently viewed column");
+    lc.chunk.block_entities.clear();
+    lc.chunk.set_dirty(false);
+    assert!(world.freeze_cold_chunk(edge));
+    c.send_client_options(&mut srv, client_options_vd(4));
+    settle(&mut srv, &mut c, &mut held, 4);
+    assert!(held.chunks.contains(&edge), "cold column returned without reconnect");
+    assert!(
+        held.duplicates.is_empty(),
+        "expand resent chunks the client already held: {:?}",
+        held.duplicates
+    );
+    let want4 = view_set(&srv, 4);
+    assert!(
+        want4.iter().all(|p| held.chunks.contains(p)),
+        "expanded view missing after settle"
     );
 }
 

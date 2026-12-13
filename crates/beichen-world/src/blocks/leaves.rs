@@ -7,7 +7,7 @@ use super::connect::offset;
 use super::{at, prop, schedule_tick, set};
 use crate::access::LevelAccess;
 use mc_data::block::BlockState;
-use mc_data::math::BlockPos;
+use mc_data::math::{BlockPos, ChunkPos};
 
 /// Digit names for `set(state, "distance", …)`, so a distance write allocates nothing.
 const DISTANCE_NAMES: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
@@ -62,8 +62,16 @@ fn distance_at(state: BlockState) -> u32 {
 /// `LeavesBlock.updateDistance`: min over 6 neighbors + 1, cap 7.
 pub fn leaf_distance(server: &impl LevelAccess, state: BlockState, pos: BlockPos) -> BlockState {
     let mut d = 7u32;
+    // Keep the borrow inside this read-only pass. Cross-border neighbours,
+    // cold chunks and custom level views still use the host's block lookup.
+    let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let chunk = server.hot_chunk(cp);
     for dirn in dir::ALL {
-        let n = at(server, offset(pos, dirn));
+        let p = offset(pos, dirn);
+        let n = match chunk {
+            Some(c) if p.x >> 4 == cp.x && p.z >> 4 == cp.z => c.get_block(p),
+            _ => at(server, p),
+        };
         d = d.min(distance_at(n).saturating_add(1).min(7));
         if d == 1 {
             break;

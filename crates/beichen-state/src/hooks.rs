@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::domains::{DbSlot, EffectQueue, PlayerSet, ServerCore, WorldSet};
 use crate::gui::GuiState;
 use crate::level::{Level, LevelId};
-use crate::permissions::{PermDefault, PermissionCache};
+use crate::permissions::{PermDefault, PermissionCache, PermissionInheritance};
 use crate::profile::Profile;
 use crate::region_jobs::RegionJobs;
 use crate::schematic_baker::SchematicBaker;
@@ -139,6 +139,10 @@ pub struct PluginCommandPermRule {
     pub nodes: Vec<(String, Option<PermDefault>)>,
     pub parent: Option<String>,
     pub op: u8,
+    /// The declaring plugin's `[permissions]` children tree (empty when it
+    /// declares none): a granted ancestor node satisfies this rule's nodes
+    /// unless the node itself is explicitly denied.
+    pub inheritance: PermissionInheritance,
 }
 
 /// Complete registration descriptor for one manifest-declared plugin command root.
@@ -406,6 +410,15 @@ pub trait HostOps {
     }
     fn set_listen_mask(&mut self, mask: EventMask);
     fn set_native_listen_mask(&mut self, _mask: EventMask) {}
+    /// Monotonic identity of the *effective* native `PlayerPortal` handler
+    /// set, published by the native host whenever that set changes — even
+    /// when the aggregate OR listen mask is unchanged (a second portal
+    /// listener enabling its veto next to a first, or a swap of listeners
+    /// behind the same bit). Implementations drop portal-prefetch trust
+    /// only when `version` differs from the last one they saw, so repeated
+    /// publication of the same version (the steady-state per-tick sync) is
+    /// a no-op. Default: no-op for hosts without native addons.
+    fn set_native_portal_handler_version(&mut self, _version: u64) {}
     fn set_game_hooks(&mut self, game: Box<dyn GameHooks>);
 
     // ---- Default-derived domain helpers (zero Server boilerplate) ----
@@ -1200,6 +1213,8 @@ pub enum EventKind {
     /// `RegionJobFinished` (`region_jobs`): a bulk-write job ended, all its writes ran or it was
     /// cancelled. Observe-only.
     RegionJobFinished,
+    /// Observe player health or absorption actually lost, before death handling.
+    DamageCommitted,
 }
 /// Bitset over [`EventKind`] — `GameMode::listens()` result, snapshotted
 /// into `Server::listen_mask` by `set_game`. `EMPTY` = the mode overrides
@@ -1417,6 +1432,8 @@ pub trait GameHooks: Send {
     fn on_damage_ctx(&mut self, host: &mut dyn HostOps, info: &mut DamageInfo) -> bool {
         self.on_damage(host, info.victim, info.amount)
     }
+    /// Observer only. `dealt` is actual health loss, not overkill or absorption.
+    fn on_damage_committed(&mut self, _host: &mut dyn HostOps, _info: &DamageInfo, _dealt: f32, _absorbed: f32) {}
     /// `PlayerDeathEvent` position: fired inside `die` after the drops list
     /// is captured but before items scatter. The outcome suppresses the
     /// drop scatter and/or the public death message.
@@ -2305,6 +2322,11 @@ pub trait GameHooks: Send {
     /// Longest guest hostcall recorded in the current tick `(nanos, import_name)`.
     fn longest_host_call(&self) -> Option<(u64, &'static str)> {
         None
+    }
+
+    /// Sum of measured host-import windows (nanoseconds, count) for this tick.
+    fn tick_host_agg(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     /// Loaded plugin `(name, file_path)` metadata for `/profiler` reports.

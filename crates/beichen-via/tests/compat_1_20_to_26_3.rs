@@ -2075,3 +2075,244 @@ fn layer8_264_to_263_commands_resource_keys_fluid_tags_env_attr_and_block_transf
     assert_eq!(read_varint(&mut pr).unwrap(), shovel_263);
     assert!(pr.is_empty());
 }
+
+// ============================================================================
+// PLAYTEST 2026-12-12 (#9 mining, #21 trades, #22 axe animation): 769 -> 778
+// ============================================================================
+
+#[test]
+fn playtest_769_mining_sequence_attack_swing_and_select_trade() {
+    let maps = require_via_mappings!();
+    let backend = ProtocolVersion::V26_4;
+    let mut sess = ViaSession::new(ProtocolVersion::V1_21_4, backend);
+
+    let id_action_769 = maps.play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::PlayerAction).unwrap();
+    let id_action_778 = maps.play_c2s(backend, PlayServerbound::PlayerAction).unwrap();
+    let id_swing_769 = maps.play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::Swing).unwrap();
+    let id_punch_778 = maps.play_c2s(backend, PlayServerbound::Punch).unwrap();
+    let id_interact_769 = maps.play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::Interact).unwrap();
+    let id_attack_778 = maps.play_c2s(backend, PlayServerbound::Attack).unwrap();
+    let id_select_769 = maps.play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::SelectTrade).unwrap();
+    let id_select_778 = maps.play_c2s(backend, PlayServerbound::SelectTrade).unwrap();
+
+    let action_body = |action: i32, sequence: i32| {
+        let mut b = Vec::new();
+        write_varint(&mut b, action);
+        0x0102_0304_0506_0708i64.encode(&mut b); // BlockPos-packed i64
+        b.push(1u8); // direction UP
+        write_varint(&mut b, sequence);
+        b
+    };
+    let swing_body = |hand: i32| {
+        let mut b = Vec::new();
+        write_varint(&mut b, hand);
+        b
+    };
+    let assert_action = |out: &Vec<(i32, Vec<u8>)>, want: i32, tail_seq: i32| {
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, id_action_778);
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), want, "778 PlayerAction ordinal");
+        let _pos = read_i64(&mut r).unwrap();
+        assert_eq!(r[0], 1, "direction byte preserved");
+        let mut r2 = &r[1..];
+        assert_eq!(read_varint(&mut r2).unwrap(), tail_seq, "sequence preserved after the remapped action");
+        assert!(r2.is_empty());
+    };
+
+    // Mining sequence: START (769 ordinal 0 -> 778 ordinal 0). The periodic
+    // mining swing right after START must not become a Punch.
+    let out = sess
+        .translate_serverbound(Phase::Play, id_action_769, &action_body(0, 41))
+        .unwrap();
+    assert_action(&out, 0, 41);
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(0)).unwrap();
+    assert!(out.is_empty(), "periodic mining swing must not synthesize a Punch");
+
+    // STOP (769 ordinal 2 -> 778 ordinal 3, shifted by CHANGE_DESTROY_DIRECTION).
+    let out = sess
+        .translate_serverbound(Phase::Play, id_action_769, &action_body(2, 42))
+        .unwrap();
+    assert_action(&out, 3, 42);
+    // The STOP companion swing is suppressed exactly once.
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(0)).unwrap();
+    assert!(out.is_empty(), "the STOP companion swing is suppressed");
+
+    // Axe attack: 769 Interact(mode=1 ATTACK) becomes the 778 Attack packet,
+    // and its companion main-hand Swing becomes the Punch the backend needs
+    // to broadcast the swing (its melee path never swings itself).
+    let mut attack_body = Vec::new();
+    write_varint(&mut attack_body, 77); // target entity
+    write_varint(&mut attack_body, 1); // mode ATTACK
+    write_bool(&mut attack_body, false); // sneaking
+    let out = sess
+        .translate_serverbound(Phase::Play, id_interact_769, &attack_body)
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, id_attack_778);
+    let mut r = out[0].1.as_slice();
+    assert_eq!(read_varint(&mut r).unwrap(), 77);
+    assert!(r.is_empty());
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(0)).unwrap();
+    assert_eq!(out.len(), 1, "the attack companion swing must forward as a Punch");
+    assert_eq!(out[0].0, id_punch_778);
+    assert!(out[0].1.is_empty(), "Punch has an empty body");
+
+    // A standalone air swing after the attack also forwards.
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(0)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, id_punch_778);
+
+    // Off-hand swings never become a (main-hand-only) Punch.
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(1)).unwrap();
+    assert!(out.is_empty(), "off-hand swing is dropped, not turned into a main-hand Punch");
+
+    // Trade selection: the 769->778 SelectTrade body is the raw offer index.
+    let mut sel = Vec::new();
+    write_varint(&mut sel, 1);
+    let out = sess.translate_serverbound(Phase::Play, id_select_769, &sel).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, id_select_778);
+    assert_eq!(out[0].1, sel, "SelectTrade index body is preserved byte-for-byte");
+
+    // ABORT (769 ordinal 1 -> 778 ordinal 2), then its companion swing is suppressed.
+    let out = sess
+        .translate_serverbound(Phase::Play, id_action_769, &action_body(1, 43))
+        .unwrap();
+    assert_action(&out, 2, 43);
+    let out = sess.translate_serverbound(Phase::Play, id_swing_769, &swing_body(0)).unwrap();
+    assert!(out.is_empty(), "the ABORT companion swing is suppressed");
+}
+
+#[test]
+fn playtest_778_swing_animation_to_769_animate() {
+    let maps = require_via_mappings!();
+    let mut sess = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_4);
+    let swing_778 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::SwingAnimation).unwrap();
+    let animate_769 = maps.play_s2c(ProtocolVersion::V1_21_4, PlayClientbound::Animate).unwrap();
+
+    let swing_body = |hand: i32, anim: i32| {
+        let mut b = Vec::new();
+        write_varint(&mut b, 55); // entity
+        write_varint(&mut b, hand);
+        write_varint(&mut b, anim);
+        write_varint(&mut b, 6); // duration
+        b
+    };
+
+    // WHACK main hand -> Animate SWING_MAIN_HAND (action byte 0).
+    let out = sess
+        .translate_clientbound(Phase::Play, swing_778, &swing_body(0, 1))
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, animate_769);
+    let mut r = out[0].1.as_slice();
+    assert_eq!(read_varint(&mut r).unwrap(), 55);
+    assert_eq!(read_u8(&mut r).unwrap(), 0, "SWING_MAIN_HAND");
+    assert!(r.is_empty());
+
+    // WHACK off hand -> Animate SWING_OFF_HAND (action byte 3).
+    let out = sess
+        .translate_clientbound(Phase::Play, swing_778, &swing_body(1, 1))
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let mut r = out[0].1.as_slice();
+    assert_eq!(read_varint(&mut r).unwrap(), 55);
+    assert_eq!(read_u8(&mut r).unwrap(), 3, "SWING_OFF_HAND");
+
+    // NONE animation plays no swing on a <=26.2 client.
+    let out = sess
+        .translate_clientbound(Phase::Play, swing_778, &swing_body(0, 0))
+        .unwrap();
+    assert!(out.is_empty(), "SWING_ANIMATION_NONE is dropped for <=26.2 clients");
+}
+
+#[test]
+fn playtest_778_merchant_offers_two_offers_with_p4_round_trip_via_769() {
+    let maps = require_via_mappings!();
+    let v778 = ProtocolVersion::V26_4;
+    let v769 = ProtocolVersion::V1_21_4;
+    let item778 = |name: &str| {
+        maps.registry_id_by_name(RegistryKind::Item, v778, name).unwrap()
+    };
+    let emerald = item778("minecraft:emerald");
+    let bookshelf = item778("minecraft:bookshelf");
+    let cobbled = item778("minecraft:cobbled_deepslate");
+    let book = item778("minecraft:enchanted_book");
+    let stored_ench_cid = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, v778, "minecraft:stored_enchantments")
+        .unwrap();
+    let damage_cid = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, v778, "minecraft:damage")
+        .unwrap();
+    // Protection IV in the 778 synced enchantment registry (any id round-trips
+    // through the no-cfg translator; resolve the real one when present).
+    let protection = maps
+        .synced_registry(v778, "minecraft:enchantment")
+        .and_then(|spec| spec.entries.iter().position(|(k, _)| k == "minecraft:protection"))
+        .unwrap_or(0) as i32;
+
+    let mut mo = Vec::new();
+    write_varint(&mut mo, 7); // container_id
+    write_varint(&mut mo, 2); // two offers: bookshelf first, P4 second
+    // Offer 0: emerald x9 -> bookshelf, no second cost.
+    write_varint(&mut mo, emerald);
+    write_varint(&mut mo, 9);
+    write_varint(&mut mo, 0); // empty exact matcher
+    write_varint(&mut mo, 1); // result count
+    write_varint(&mut mo, bookshelf);
+    write_varint(&mut mo, 0); // 0 added components
+    write_varint(&mut mo, 0); // 0 removed components
+    write_bool(&mut mo, false); // no cost_b
+    write_bool(&mut mo, false); // not exhausted
+    1i32.encode(&mut mo); // uses
+    12i32.encode(&mut mo); // max_uses
+    2i32.encode(&mut mo); // xp
+    3i32.encode(&mut mo); // special_price_diff
+    0.05f32.encode(&mut mo); // price_multiplier
+    4i32.encode(&mut mo); // demand
+    // Offer 1 (P4): cobbled_deepslate x3 (matcher: damage=5) + emerald x2
+    // -> enchanted book with stored Protection IV.
+    write_varint(&mut mo, cobbled);
+    write_varint(&mut mo, 3);
+    write_varint(&mut mo, 1); // matcher entries
+    write_varint(&mut mo, damage_cid);
+    write_varint(&mut mo, 5);
+    write_varint(&mut mo, 1); // result count
+    write_varint(&mut mo, book);
+    write_varint(&mut mo, 1); // 1 added component
+    write_varint(&mut mo, 0); // 0 removed components
+    write_varint(&mut mo, stored_ench_cid);
+    write_varint(&mut mo, 1); // 1 stored enchantment
+    write_varint(&mut mo, protection);
+    write_varint(&mut mo, 4); // Protection IV
+    write_bool(&mut mo, true); // cost_b present
+    write_varint(&mut mo, emerald);
+    write_varint(&mut mo, 2);
+    write_varint(&mut mo, 0); // empty exact matcher
+    write_bool(&mut mo, false); // not exhausted
+    0i32.encode(&mut mo); // uses
+    4i32.encode(&mut mo); // max_uses
+    10i32.encode(&mut mo); // xp
+    (-1i32).encode(&mut mo); // special_price_diff
+    0.2f32.encode(&mut mo); // price_multiplier
+    2i32.encode(&mut mo); // demand
+    // villager_level, villager_xp, show_progress, can_restock
+    write_varint(&mut mo, 5);
+    write_varint(&mut mo, 99);
+    write_bool(&mut mo, true);
+    write_bool(&mut mo, false);
+
+    let mut mo_769 = Vec::new();
+    translate_merchant_offers(&mut mo.as_slice(), &mut mo_769, v778, v769)
+        .expect("MerchantOffers 778 -> 769");
+    let mut back = Vec::new();
+    let mut r = mo_769.as_slice();
+    translate_merchant_offers(&mut r, &mut back, v769, v778)
+        .expect("MerchantOffers 769 -> 778");
+    assert!(r.is_empty(), "no trailing bytes after the 769 MerchantOffers decode");
+    assert_eq!(
+        back, mo,
+        "two-offer MerchantOffers (bookshelf, then P4 with cost_b + stored enchantments) round-trips 778 -> 769 -> 778 byte-for-byte"
+    );
+}

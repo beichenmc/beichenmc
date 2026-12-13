@@ -956,13 +956,119 @@ fn remove_level_snapshot(store_dir: &std::path::Path, name: &str) -> Result<(), 
     Ok(())
 }
 
-/// `LobbyWorldService.restoreLobby`'s copy: the snapshot's files
-/// are written over the dimension folder's, one file at a time, so a file the
-/// snapshot does not hold stays where it is — the copy never deletes first,
-/// exactly as the compiled `NativeLobbyFiles::restore` copies
-/// (`plugins/lib/uhc/src/lobby_world.rs`, whose `copy_tree` overwrites and
-/// never removes). Java unloads the world before the copy; here a
-/// loaded level is refused before anything is written.
+/// Sweep staging/backup siblings an interrupted replacement left beside
+/// `dest` (see [`replace_level_dir_staged`]). Level-file calls from a
+/// guest run on the tick thread, so replacements are serialised in
+/// practice and a same-prefix sibling can only be crash residue.
+///
+/// Only delete `.backup` siblings when `remove_backups` is `true` (i.e.
+/// `dest` exists on disk); if a prior swap failed after moving `dest`
+/// aside, keep `.backup` intact until `dest` exists or a new swap succeeds.
+fn sweep_stale_level_staging(parent: &std::path::Path, stem: &str, remove_backups: bool) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = format!(".{stem}-");
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        if name.contains(".staging") || (remove_backups && name.contains(".backup")) {
+            super::bundle::delete_tree(&entry.path());
+        }
+    }
+}
+
+/// Coherently replace the level folder at `dest`: build the new tree in a
+/// staging sibling first (a staging failure deletes it and leaves `dest`
+/// untouched), then rename the previous tree aside, rename the staging
+/// tree into place and delete the old tree — rolling the previous folder
+/// back if the install rename fails (G04). The outcome is either exactly
+/// the staged tree or exactly the previous one, never a file-by-file mix
+/// and never old-only files surviving the replacement.
+fn replace_level_dir_staged(
+    dest: &std::path::Path,
+    stage: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let stem = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "level".to_string());
+    let dest_exists = dest.symlink_metadata().is_ok();
+    sweep_stale_level_staging(&parent, &stem, dest_exists);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique = format!("{stem}-{}-{nanos}", std::process::id());
+    let staging = parent.join(format!(".{unique}.staging"));
+    let backup = parent.join(format!(".{unique}.backup"));
+    if staging.symlink_metadata().is_ok() || backup.symlink_metadata().is_ok() {
+        return Err(format!(
+            "staging path already exists beside {}; refusing to replace",
+            dest.display()
+        ));
+    }
+    if let Err(e) = stage(&staging) {
+        super::bundle::delete_tree(&staging);
+        return Err(format!(
+            "could not stage replacement for {} (previous level folder untouched): {e}",
+            dest.display()
+        ));
+    }
+    if dest.symlink_metadata().is_ok() {
+        if let Err(e) = std::fs::rename(dest, &backup) {
+            super::bundle::delete_tree(&staging);
+            return Err(format!(
+                "could not set aside {} for replacement (previous level folder untouched): {e}",
+                dest.display()
+            ));
+        }
+        if let Err(e) = std::fs::rename(&staging, dest) {
+            let rollback = std::fs::rename(&backup, dest);
+            super::bundle::delete_tree(&staging);
+            return Err(match rollback {
+                Ok(()) => format!(
+                    "could not install replacement for {} (previous level folder restored): {e}",
+                    dest.display()
+                ),
+                Err(re) => format!(
+                    "could not install replacement for {} ({e}); rollback also failed ({re}); previous level folder kept at {}",
+                    dest.display(),
+                    backup.display()
+                ),
+            });
+        }
+        super::bundle::delete_tree(&backup);
+    } else if let Err(e) = std::fs::rename(&staging, dest) {
+        super::bundle::delete_tree(&staging);
+        return Err(format!(
+            "could not install replacement for {}: {e}",
+            dest.display()
+        ));
+    } else {
+        // `dest` is now safely installed; sweep any `.backup` residue left by an
+        // earlier interrupted swap.
+        sweep_stale_level_staging(&parent, &stem, true);
+    }
+    Ok(())
+}
+
+/// `LobbyWorldService.restoreLobby`'s replacement: the snapshot tree
+/// replaces the dimension folder coherently (staged beside it and swapped
+/// by rename, previous folder rolled back on failure — G04), so a file the
+/// snapshot does not hold cannot linger from the old world and a failed
+/// copy cannot leave a mixed tree. Java unloads the world before the
+/// replacement; here a loaded level is refused before anything is staged.
 fn restore_level_files(
     server: &mut dyn beichen_state::hooks::HostOps,
     store_dir: &std::path::Path,
@@ -980,19 +1086,42 @@ fn restore_level_files(
     if !source.is_dir() {
         return Err(format!("no snapshot named {name:?}"));
     }
-    super::bundle::copy_tree_over(&source, &dir, Some(store_dir))
-        .map_err(|e| format!("could not restore level folder: {e}"))
+    replace_level_dir_staged(&dir, |staging| {
+        super::bundle::copy_tree_over(&source, staging, Some(store_dir))
+    })
+    .map_err(|e| format!("could not restore level folder: {e}"))
 }
 
 /// `LobbyWorldService.resetToBundledWorld` without its game-state
 /// guard: the bundle — a path inside the plugin's data directory, confined
 /// like `storage.read-file` — is unpacked the way `create-level-from-bundle`
-/// unpacks it and written over the dimension folder's files in the same
-/// not-delete-first order as [`restore_level_files`] ( installs the
-/// fresh bundle unconditionally, no region-data gate). A loaded level is
-/// refused before anything is written; a bundle that is absent or holds no
-/// region data (Java's `Bundled lobby archive is incomplete`) is
-/// refused before the unpack.
+/// unpacks it into a staging tree and swapped over the dimension folder
+/// through the same coherent replacement as [`restore_level_files`]
+/// (G04: exactly the bundle, or exactly the previous folder). A loaded
+/// level is refused before anything is staged; a bundle that is absent or
+/// holds no region data (Java's `Bundled lobby archive is incomplete`) is
+/// refused while staging, leaving the previous folder untouched.
+fn resolve_reset_bundle_source(
+    world_dir: &std::path::Path,
+    store_dir: &std::path::Path,
+    plugin: &str,
+    bundle: &str,
+) -> Result<std::path::PathBuf, String> {
+    // Same candidate order as `create-level-from-bundle`, with symmetric
+    // symlink checks under `<world>/<plugin>` and `<store_dir>`.
+    let world_plugin_root = world_dir.join(plugin);
+    let rel_bundle = std::path::Path::new(bundle);
+    let rel_tree = rel_bundle.with_extension("");
+    beichen_state::bundle::reject_symlinks_under(&world_plugin_root, &rel_tree)?;
+    let world_tree = world_plugin_root.join(&rel_tree);
+    if super::bundle::has_region_data(&world_tree) {
+        Ok(world_tree)
+    } else {
+        beichen_state::bundle::reject_symlinks_under(store_dir, rel_bundle)?;
+        Ok(store_dir.join(bundle))
+    }
+}
+
 fn reset_level_files_from_bundle(
     server: &mut dyn beichen_state::hooks::HostOps,
     store_dir: &std::path::Path,
@@ -1007,22 +1136,22 @@ fn reset_level_files_from_bundle(
     if level_id_for(server, key).is_some() {
         return Err(format!("the level {key:?} is loaded; unload it first"));
     }
-    // Same candidate order as `create-level-from-bundle`.
-    let world_copy = server.core().config.world_dir.join(plugin).join(bundle);
-    let world_tree = world_copy.with_extension("");
-    let source = if super::bundle::has_region_data(&world_tree) {
-        world_tree
-    } else {
-        beichen_state::bundle::reject_symlinks_under(store_dir, std::path::Path::new(bundle))?;
-        store_dir.join(bundle)
-    };
-    match super::bundle::install_bundle_over(&source, &dir) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "bundle {bundle:?} is missing or holds no region data"
-        )),
-        Err(e) => Err(format!("could not reset level folder: {e}")),
-    }
+    let source = resolve_reset_bundle_source(
+        &server.core().config.world_dir,
+        store_dir,
+        plugin,
+        bundle,
+    )?;
+    replace_level_dir_staged(&dir, |staging| {
+        match super::bundle::install_bundle_over(&source, staging) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "bundle {bundle:?} is missing or holds no region data"
+            )),
+            Err(e) => Err(e),
+        }
+    })
+    .map_err(|e| format!("could not reset level folder: {e}"))
 }
 
 /// `LootCratesScen`'s named loot chest (`LootCratesScen.placeCrate`, `named.customName(...)`,
@@ -1453,8 +1582,17 @@ impl wit::world::Host for ServerCtx {
                 return Ok(None);
             }
             // Prefer the deployed tree, then the plugin copy, then the archive.
-            let world_copy = api.server.core().config.world_dir.join(api.plugin).join(&bundle);
-            let world_tree = world_copy.with_extension("");
+            let world_plugin_root = api.server.core().config.world_dir.join(api.plugin);
+            let rel_bundle = std::path::Path::new(&bundle);
+            let rel_tree = rel_bundle.with_extension("");
+            if beichen_state::bundle::reject_symlinks_under(&world_plugin_root, &rel_tree).is_err()
+                || beichen_state::bundle::reject_symlinks_under(&world_plugin_root, rel_bundle)
+                    .is_err()
+            {
+                return Ok(None);
+            }
+            let world_copy = world_plugin_root.join(rel_bundle);
+            let world_tree = world_plugin_root.join(&rel_tree);
             let in_plugin = api.shared.store_file(&bundle);
             let entry = if super::bundle::has_region_data(&world_tree) {
                 world_tree
@@ -1473,17 +1611,12 @@ impl wit::world::Host for ServerCtx {
         )
     }
 
-    /// `Bukkit.unloadWorld(world, true)`. A cross-level `player.teleport` is queued for the
-    /// `CROSS_LEVEL` system, which runs after the plugin call returns, so a plugin that moves the
-    /// level's players out and unloads it in the same call would still find them inside. The
-    /// queued moves are applied first; Bukkit's teleport is immediate, so its `unloadWorld` sees
-    /// the same thing.
+    /// `remove_level` applies only evacuations from this level, leaving unrelated queued moves alone.
     fn unload_level(&mut self, world: wt::WorldId) -> R<bool> {
         let api = self.api()?;
         let Some(id) = api.server.level_by_dimension(&world) else {
             return Ok(false);
         };
-        api.server.cross_level_flush();
         Ok(api.server.remove_level(id))
     }
 
@@ -1968,5 +2101,198 @@ mod border_float_tests {
         let c = plugin_border(&b).expect("finite");
         assert_eq!((c.size, c.center_x, c.damage_amount), (1.0, BORDER_MAX_CENTER, 0.0));
         assert_eq!((c.warning_distance, c.warning_time_ticks), (5, 300));
+    }
+}
+
+#[cfg(test)]
+mod level_replace_tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "beichen-level-replace-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).expect("temp base");
+        base
+    }
+
+    fn write(path: &std::path::Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, text).expect("write");
+    }
+
+    fn files_under(root: &std::path::Path) -> Vec<String> {
+        fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<String>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("read dir")
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(base)
+                            .expect("under base")
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if root.is_dir() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    fn staging_leftovers(parent: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(parent)
+            .expect("parent")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".staging") || n.contains(".backup"))
+            .collect()
+    }
+
+    /// G04: the staged swap installs exactly the staged tree — a region
+    /// file the replacement does not hold cannot linger from the old world.
+    #[test]
+    fn staged_replace_installs_exactly_the_staged_tree() {
+        let base = temp_base("ok");
+        let dest = base.join("uhcmundo_lobby");
+        write(&dest.join("region/r.0.0.mca"), "old-region");
+        write(&dest.join("region/r.9.9.mca"), "old-only-region");
+        write(&dest.join("level.dat"), "old-dat");
+
+        replace_level_dir_staged(&dest, |staging| {
+            write(&staging.join("region/r.0.0.mca"), "new-region");
+            write(&staging.join("level.dat"), "new-dat");
+            Ok(())
+        })
+        .expect("staged replace");
+
+        assert_eq!(files_under(&dest), vec!["level.dat", "region/r.0.0.mca"]);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("region/r.0.0.mca")).expect("read"),
+            "new-region"
+        );
+        assert!(
+            staging_leftovers(&base).is_empty(),
+            "no staging siblings left: {:?}",
+            staging_leftovers(&base)
+        );
+        super::super::bundle::delete_tree(&base);
+    }
+
+    /// G04: a staging failure leaves the previous folder byte-for-byte
+    /// intact (never a mixed tree) and says so.
+    #[test]
+    fn staged_replace_failure_leaves_the_previous_folder_intact() {
+        let base = temp_base("fail");
+        let dest = base.join("uhcmundo_lobby");
+        write(&dest.join("region/r.0.0.mca"), "old-region");
+        write(&dest.join("level.dat"), "old-dat");
+
+        let err = replace_level_dir_staged(&dest, |staging| {
+            write(&staging.join("level.dat"), "partial-dat");
+            Err("simulated copy failure".to_string())
+        })
+        .expect_err("staging must fail");
+        assert!(err.contains("untouched"), "truthful status: {err}");
+        assert_eq!(files_under(&dest), vec!["level.dat", "region/r.0.0.mca"]);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("level.dat")).expect("read"),
+            "old-dat"
+        );
+        assert!(staging_leftovers(&base).is_empty());
+        super::super::bundle::delete_tree(&base);
+    }
+
+    /// A replacement into a folder that does not exist yet installs the
+    /// staged tree (restore onto a never-created lobby dimension).
+    #[test]
+    fn staged_replace_into_a_missing_folder_installs_it() {
+        let base = temp_base("missing");
+        let dest = base.join("uhcmundo_lobby");
+        replace_level_dir_staged(&dest, |staging| {
+            write(&staging.join("level.dat"), "fresh-dat");
+            Ok(())
+        })
+        .expect("install into missing dest");
+        assert_eq!(files_under(&dest), vec!["level.dat"]);
+        super::super::bundle::delete_tree(&base);
+    }
+
+    /// When `dest` does not exist yet (e.g. a previous swap failed after moving
+    /// `dest` aside), `sweep_stale_level_staging` must NOT delete `.backup`
+    /// while staging can still fail; once a replacement succeeds, stale
+    /// `.backup` siblings are cleaned up.
+    #[test]
+    fn stale_backup_is_preserved_while_dest_is_missing_until_swap_succeeds() {
+        let base = temp_base("backup-preserve");
+        let dest = base.join("uhcmundo_lobby");
+        let old_backup = base.join(".uhcmundo_lobby-999-1.backup");
+        let old_staging = base.join(".uhcmundo_lobby-999-1.staging");
+        write(&old_backup.join("level.dat"), "preserved-backup");
+        write(&old_staging.join("level.dat"), "stale-staging");
+
+        // Staging fails while `dest` is absent: `.staging` is swept, `.backup` stays!
+        let err = replace_level_dir_staged(&dest, |_staging| Err("bad bundle".to_string()))
+            .expect_err("staging must fail");
+        assert!(err.contains("bad bundle"));
+        assert!(!dest.exists(), "dest still absent");
+        assert!(!old_staging.exists(), "stale staging is swept");
+        assert_eq!(
+            std::fs::read_to_string(old_backup.join("level.dat")).expect("backup kept"),
+            "preserved-backup"
+        );
+
+        // Once a subsequent replacement succeeds into `dest`, `.backup` is swept.
+        replace_level_dir_staged(&dest, |staging| {
+            write(&staging.join("level.dat"), "recovered-dat");
+            Ok(())
+        })
+        .expect("install replacement");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("level.dat")).expect("new dest"),
+            "recovered-dat"
+        );
+        assert!(
+            staging_leftovers(&base).is_empty(),
+            "backup cleaned up once dest exists: {:?}",
+            staging_leftovers(&base)
+        );
+        super::super::bundle::delete_tree(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_bundle_source_rejects_symlinks_under_world_plugin_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_base("world-tree-symlink");
+        let world_dir = base.join("world");
+        let store_dir = base.join("store");
+        let outside = base.join("outside-tree");
+        write(&outside.join("region/r.0.0.mca"), "secret");
+        std::fs::create_dir_all(world_dir.join("myplug")).expect("mkdir plugin world dir");
+        std::fs::create_dir_all(&store_dir).expect("mkdir store dir");
+        symlink(&outside, world_dir.join("myplug/lobby")).expect("create symlink");
+
+        let err = resolve_reset_bundle_source(&world_dir, &store_dir, "myplug", "lobby.zip")
+            .expect_err("symlink under world_dir/<plugin> must be refused");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        super::super::bundle::delete_tree(&base);
     }
 }

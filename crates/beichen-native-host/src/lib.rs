@@ -53,6 +53,8 @@ pub(crate) struct LoadedAddon {
     /// Cached `vtable.listened_events` mask, refreshed on load / `sync_listen_mask` / `on_tick`
     /// so hot event dispatches never pay a per-event FFI `catch_unwind` call (`FT7`).
     pub cached_mask: u64,
+    #[cfg(test)]
+    pub(crate) force_panic_next: bool,
     // Kept last so `destroy()` runs before the dynamic library is unmapped.
     _lib: Option<Library>,
 }
@@ -150,17 +152,25 @@ impl LoadedAddon {
             return CommandResponse::default();
         };
         let mut out = Vec::new();
+        #[cfg(test)]
+        let force_panic = std::mem::take(&mut self.force_panic_next);
         // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
         let rc = self.with_host_handle(server, |host, vt| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                (vt.on_command)(
-                    vt.addon_ctx,
-                    host,
-                    payload.as_ptr(),
-                    payload.len(),
-                    Some(write_to_vec),
-                    (&mut out as *mut Vec<u8>).cast::<c_void>(),
-                )
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if force_panic {
+                    panic!("simulated addon on_command panic");
+                }
+                unsafe {
+                    (vt.on_command)(
+                        vt.addon_ctx,
+                        host,
+                        payload.as_ptr(),
+                        payload.len(),
+                        Some(write_to_vec),
+                        (&mut out as *mut Vec<u8>).cast::<c_void>(),
+                    )
+                }
             }))
         });
         let rc = match rc {
@@ -188,17 +198,25 @@ impl LoadedAddon {
         }
         let payload = serde_json::to_vec(req).ok()?;
         let mut out = Vec::new();
+        #[cfg(test)]
+        let force_panic = std::mem::take(&mut self.force_panic_next);
         // SAFETY: synchronous tick-thread callback; stack `ScopedHostCtx` stays alive across call.
         let rc = self.with_host_handle(server, |host, vt| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                (vt.on_tab_complete)(
-                    vt.addon_ctx,
-                    host,
-                    payload.as_ptr(),
-                    payload.len(),
-                    Some(write_to_vec),
-                    (&mut out as *mut Vec<u8>).cast::<c_void>(),
-                )
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if force_panic {
+                    panic!("simulated addon on_tab_complete panic");
+                }
+                unsafe {
+                    (vt.on_tab_complete)(
+                        vt.addon_ctx,
+                        host,
+                        payload.as_ptr(),
+                        payload.len(),
+                        Some(write_to_vec),
+                        (&mut out as *mut Vec<u8>).cast::<c_void>(),
+                    )
+                }
             }))
         });
         let rc = match rc {
@@ -292,6 +310,19 @@ pub struct NativePluginGame {
     pub(crate) addons: Vec<LoadedAddon>,
     pub(crate) cached_combined_mask: u64,
     pub(crate) last_published_mask: u64,
+    /// Effective native `PlayerPortal` handler identity: indices of addons
+    /// that are enabled and whose cached mask carries `nm::PORTAL`. The
+    /// aggregate OR mask cannot express a change here (a second listener
+    /// behind the already-set bit, or a swap of listeners), yet portal
+    /// prefetch trust is earned per handler set — a newly enabled listener
+    /// may veto trips the previous set allowed. Rebuilt only when the set
+    /// actually changes.
+    pub(crate) portal_listeners: Vec<usize>,
+    /// Monotonic version bumped on every effective portal-handler change;
+    /// never 0 (0 is the server's "nothing published yet" sentinel).
+    pub(crate) portal_handler_version: u64,
+    /// Version last handed to `HostOps::set_native_portal_handler_version`.
+    pub(crate) published_portal_version: u64,
     /// Per-break outcome carried from `on_block_break` to `on_block_break_exp`
     /// and `on_block_drop_item` for the same `(player, pos)`:
     /// `(player, pos, suppress_drops, dropped_xp)`.
@@ -304,12 +335,77 @@ impl NativePluginGame {
         for addon in &mut addons {
             combined |= addon.refresh_listened_mask();
         }
+        let portal_listeners: Vec<usize> = addons
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.enabled && (a.cached_mask & beichen_native_abi::event_mask::PORTAL) != 0
+            })
+            .map(|(i, _)| i)
+            .collect();
         Self {
             inner,
             addons,
             cached_combined_mask: combined,
             last_published_mask: 0,
+            portal_listeners,
+            portal_handler_version: 1,
+            published_portal_version: 0,
             pending_block_break: None,
+        }
+    }
+
+    /// Re-derive the effective portal-listener set from the cached masks.
+    /// Bumps `portal_handler_version` iff the set changed since last time.
+    /// Runs on the mask-sync paths (per-tick `sync_listen_mask`, dispatch
+    /// recompute after a disable), never on hot event dispatch, which stays
+    /// O(1) via `cached_combined_mask`. Comparison is allocation-free in
+    /// the unchanged steady state; a changed set rebuilds the Vec once.
+    pub(crate) fn refresh_portal_identity(&mut self) {
+        // Walk enabled portal listeners in order against the stored set:
+        // every current listener must be the next stored entry, and no
+        // stored entry may remain unmatched (a removed listener).
+        let mut changed = false;
+        let mut matched = 0usize;
+        for (i, addon) in self.addons.iter().enumerate() {
+            let listens = addon.enabled
+                && (addon.cached_mask & beichen_native_abi::event_mask::PORTAL) != 0;
+            if listens {
+                if self.portal_listeners.get(matched) != Some(&i) {
+                    changed = true;
+                    break;
+                }
+                matched += 1;
+            }
+        }
+        if !changed && matched != self.portal_listeners.len() {
+            changed = true;
+        }
+        if changed {
+            self.portal_listeners = self
+                .addons
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    a.enabled && (a.cached_mask & beichen_native_abi::event_mask::PORTAL) != 0
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.portal_handler_version = match self.portal_handler_version.wrapping_add(1) {
+                0 => 1,
+                v => v,
+            };
+        }
+    }
+
+    /// Publish the portal-handler version to the host iff it changed since
+    /// the last publication — including when the aggregate mask did not.
+    /// Steady-state calls (every tick) compare and return.
+    pub(crate) fn publish_portal_identity(&mut self, host: &mut dyn HostOps) {
+        self.refresh_portal_identity();
+        if self.published_portal_version != self.portal_handler_version {
+            self.published_portal_version = self.portal_handler_version;
+            host.set_native_portal_handler_version(self.portal_handler_version);
         }
     }
 
@@ -323,6 +419,7 @@ impl NativePluginGame {
             .addons
             .iter()
             .fold(0u64, |acc, a| acc | a.listened_native_mask());
+        self.refresh_portal_identity();
     }
 
     pub(crate) fn sync_listen_mask(&mut self, host: &mut dyn HostOps) {
@@ -335,6 +432,10 @@ impl NativePluginGame {
             self.last_published_mask = cur;
             host.set_native_listen_mask(native_mask_to_hook_mask(cur));
         }
+        // The OR mask above cannot see a portal-listener set change behind
+        // an unchanged aggregate; publish the identity version separately
+        // (it no-ops when the set is unchanged).
+        self.publish_portal_identity(host);
     }
 }
 
@@ -396,6 +497,10 @@ pub fn install(server: &mut dyn HostOps) {
     let mut wrapped = NativePluginGame::new(prev_inner, loaded);
     let native_bits = wrapped.combined_native_mask();
     wrapped.last_published_mask = native_bits;
+    // Baseline the server's portal-handler version before the game slot is
+    // replaced, so the first per-tick sync does not re-clear trust that
+    // `set_game_hooks` below has already dropped.
+    wrapped.publish_portal_identity(server);
     server.set_game_hooks(Box::new(wrapped));
     // Keep inner/WASM and native addon listen masks independent so dynamic
     // guest listener updates never overwrite active native addon bits.
@@ -475,6 +580,8 @@ fn load_one_addon(
         state,
         enabled: false,
         cached_mask: 0,
+        #[cfg(test)]
+        force_panic_next: false,
         _lib: Some(lib),
     };
     let enable_rc = {
@@ -675,7 +782,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
 
-    struct DummyHost;
+    #[derive(Default)]
+    struct DummyHost {
+        native_masks: Vec<EventMask>,
+        native_portal_versions: Vec<u64>,
+    }
 
     impl HostOps for DummyHost {
         fn core(&self) -> &ServerCore { unimplemented!() }
@@ -702,6 +813,12 @@ mod tests {
         fn take_plugin_prewarm(&mut self) -> Option<beichen_state::hooks::PluginPrewarmHandle> { unimplemented!() }
         fn set_plugin_commands(&mut self, _: Vec<String>) { unimplemented!() }
         fn set_listen_mask(&mut self, _: EventMask) {}
+        fn set_native_listen_mask(&mut self, mask: EventMask) {
+            self.native_masks.push(mask);
+        }
+        fn set_native_portal_handler_version(&mut self, version: u64) {
+            self.native_portal_versions.push(version);
+        }
         fn set_game_hooks(&mut self, _: Box<dyn GameHooks>) { unimplemented!() }
         fn run_command(&mut self, _: Option<i32>, _: &str) -> String { unimplemented!() }
         fn run_command_as(&mut self, _: Option<i32>, _: &str, _: &str, _: u8) -> String { unimplemented!() }
@@ -873,7 +990,7 @@ mod tests {
             loot: loot.clone(),
         };
         let mut game = NativePluginGame::new(Some(Box::new(inner)), Vec::new());
-        let mut host = DummyHost;
+        let mut host = DummyHost::default();
 
         assert!(game.listens().has(EventKind::GuiClickApplied));
         assert!(game.listens().has(EventKind::InventoryChanged));
@@ -962,6 +1079,18 @@ mod tests {
     extern "C" fn noop_disable(_: *mut c_void, _: HostHandle) {}
     extern "C" fn noop_tick(_: *mut c_void, _: HostHandle, _: u64) {}
     extern "C" fn all_events_mask(_: *mut c_void) -> u64 { nm::ALL }
+    extern "C" fn portal_chat_mask(_: *mut c_void) -> u64 { nm::PORTAL | nm::CHAT }
+    extern "C" fn chat_only_mask(_: *mut c_void) -> u64 { nm::CHAT }
+    extern "C" fn chat_join_mask(_: *mut c_void) -> u64 { nm::CHAT | nm::JOIN }
+
+    fn addon_with_mask(
+        name: &'static str,
+        mask: unsafe extern "C" fn(*mut c_void) -> u64,
+    ) -> LoadedAddon {
+        let mut addon = synthetic_addon(name, cancel_loot_event);
+        addon.vtable.listened_events = mask;
+        addon
+    }
     extern "C" fn noop_owns(_: *mut c_void, _: *const u8, _: usize) -> bool { false }
     extern "C" fn noop_cmd(
         _: *mut c_void,
@@ -1056,6 +1185,8 @@ mod tests {
             }),
             enabled: true,
             cached_mask: nm::ALL,
+            #[cfg(test)]
+            force_panic_next: false,
             _lib: None,
         }
     }
@@ -1063,7 +1194,7 @@ mod tests {
     #[test]
     fn host_trampoline_catches_panic_and_returns_status_err() {
         let mut addon = synthetic_addon("panic-test", failing_event);
-        let mut host = DummyHost;
+        let mut host = DummyHost::default();
         let payload = serde_json::to_vec(&beichen_native_abi::NativeEvent::Quit {
             eid: 1,
             uuid: Uuid::nil().to_string(),
@@ -1079,7 +1210,7 @@ mod tests {
     fn loot_generate_cancel_clears_drops() {
         let addon = synthetic_addon("loot-cancel", cancel_loot_event);
         let mut game = NativePluginGame::new(None, vec![addon]);
-        let mut host = DummyHost;
+        let mut host = DummyHost::default();
         let mut drops = vec![ItemStack {
             item: mc_data::item::Item(1),
             count: 3,
@@ -1124,7 +1255,7 @@ mod tests {
         let mut game = NativePluginGame::new(None, vec![addon]);
         // `NativePluginGame::new` queries `listened_events` once.
         assert_eq!(LISTENED_CALLS.load(Ordering::Relaxed), 1);
-        let mut host = DummyHost;
+        let mut host = DummyHost::default();
         // Dispatching an unsubscribed event (`nm::MOVE`) must NOT call `listened_events`
         // or touch `DummyHost` (which panics on `unimplemented!()`).
         assert!(game.on_move_allowed(&mut host, 1, Vec3::ZERO));
@@ -1135,5 +1266,191 @@ mod tests {
             "hot event checks must read cached_mask without FFI calls"
         );
         game.addons[0].enabled = false;
+    }
+
+    /// True overlapping masks: addon A always carries `PORTAL|CHAT`; addon B
+    /// joins as a portal listener while A remains. The aggregate OR mask
+    /// (`PORTAL|CHAT`) never changes, so no mask is ever re-published — but
+    /// the effective portal-handler set changes `{A} -> {A, B}` and the
+    /// portal-handler version must advance (that is what drops prefetch
+    /// trust earned under A alone). Unchanged syncs publish nothing.
+    #[test]
+    fn second_portal_listener_publishes_identity_change_behind_same_aggregate_mask() {
+        let mut game = NativePluginGame::new(
+            None,
+            vec![
+                addon_with_mask("portal-a", portal_chat_mask),
+                addon_with_mask("chat-b", chat_only_mask),
+            ],
+        );
+        let mut host = DummyHost::default();
+        game.sync_listen_mask(&mut host);
+        assert_eq!(game.combined_native_mask(), nm::PORTAL | nm::CHAT);
+        assert_eq!(game.portal_listeners, vec![0]);
+        assert_eq!(host.native_masks.len(), 1);
+        assert_eq!(host.native_portal_versions, vec![1]);
+
+        // Non-change: steady-state syncs must not re-publish anything.
+        game.sync_listen_mask(&mut host);
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_masks.len(), 1);
+        assert_eq!(host.native_portal_versions, vec![1]);
+        assert_eq!(game.portal_handler_version, 1);
+
+        // B enables portal handling next to A: aggregate unchanged.
+        game.addons[1].vtable.listened_events = portal_chat_mask;
+        game.sync_listen_mask(&mut host);
+        assert_eq!(
+            game.combined_native_mask(),
+            nm::PORTAL | nm::CHAT,
+            "aggregate mask must be unchanged (true overlap)"
+        );
+        assert_eq!(host.native_masks.len(), 1, "no mask re-publication behind the same aggregate");
+        assert_eq!(game.portal_listeners, vec![0, 1]);
+        assert_eq!(host.native_portal_versions, vec![1, 2]);
+
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_portal_versions, vec![1, 2], "non-change sync publishes nothing");
+        for addon in &mut game.addons {
+            addon.enabled = false;
+        }
+    }
+
+    /// Swap behind the same aggregate: the sole portal listener moves from
+    /// addon A to addon B while `PORTAL|CHAT` stays constant. Identity is
+    /// the listener *set*, so the version must advance.
+    #[test]
+    fn portal_listener_swap_publishes_identity_change_behind_same_aggregate_mask() {
+        let mut game = NativePluginGame::new(
+            None,
+            vec![
+                addon_with_mask("portal-a", portal_chat_mask),
+                addon_with_mask("chat-b", chat_only_mask),
+            ],
+        );
+        let mut host = DummyHost::default();
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_portal_versions, vec![1]);
+        assert_eq!(game.portal_listeners, vec![0]);
+
+        game.addons[0].vtable.listened_events = chat_only_mask;
+        game.addons[1].vtable.listened_events = portal_chat_mask;
+        game.sync_listen_mask(&mut host);
+        assert_eq!(game.combined_native_mask(), nm::PORTAL | nm::CHAT);
+        assert_eq!(host.native_masks.len(), 1, "swap behind the same aggregate republishes no mask");
+        assert_eq!(game.portal_listeners, vec![1]);
+        assert_eq!(host.native_portal_versions, vec![1, 2]);
+
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_portal_versions, vec![1, 2]);
+        for addon in &mut game.addons {
+            addon.enabled = false;
+        }
+    }
+
+    /// Non-portal mask churn must not bump the portal version (B toggling
+    /// CHAT/JOIN while A is the only portal listener), while B leaving the
+    /// portal set behind A's overlapping `PORTAL|CHAT` must bump it even
+    /// though the aggregate mask does not change.
+    #[test]
+    fn portal_identity_ignores_non_portal_churn_but_tracks_removal_behind_overlap() {
+        let mut game = NativePluginGame::new(
+            None,
+            vec![
+                addon_with_mask("portal-a", portal_chat_mask),
+                addon_with_mask("chat-b", chat_only_mask),
+            ],
+        );
+        let mut host = DummyHost::default();
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_portal_versions, vec![1]);
+
+        // B gains JOIN: aggregate mask changes, portal set does not.
+        game.addons[1].vtable.listened_events = chat_join_mask;
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_masks.len(), 2, "aggregate mask change still publishes");
+        assert_eq!(host.native_portal_versions, vec![1], "non-portal churn must not invalidate portal trust");
+        assert_eq!(game.portal_listeners, vec![0]);
+
+        // B joins portal handling, then leaves it (disabled) while A
+        // remains: identity changes twice, aggregate ends where it started.
+        game.addons[1].vtable.listened_events = portal_chat_mask;
+        game.sync_listen_mask(&mut host);
+        assert_eq!(host.native_portal_versions, vec![1, 2]);
+        game.addons[1].enabled = false;
+        game.sync_listen_mask(&mut host);
+        assert_eq!(game.combined_native_mask(), nm::PORTAL | nm::CHAT);
+        assert_eq!(game.portal_listeners, vec![0]);
+        assert_eq!(host.native_portal_versions, vec![1, 2, 3]);
+
+        for addon in &mut game.addons {
+            addon.enabled = false;
+        }
+    }
+
+    /// Panicking inside `on_command` or `suggest_command` disables the addon
+    /// and must immediately recompute the cached listen mask and publish the
+    /// updated portal-handler identity without waiting for the next `on_tick`.
+    #[test]
+    fn command_and_tab_complete_panics_immediately_refresh_mask_and_portal_identity() {
+        unsafe extern "C" fn owns_boom(
+            _: *mut c_void,
+            label_ptr: *const u8,
+            label_len: usize,
+        ) -> bool {
+            let s = unsafe { std::slice::from_raw_parts(label_ptr, label_len) };
+            s == b"boom"
+        }
+
+        // 1. Panic inside `on_command`:
+        {
+            let mut a = addon_with_mask("portal-boom-cmd", portal_chat_mask);
+            a.vtable.owns_command = owns_boom;
+            a.force_panic_next = true;
+            let b = addon_with_mask("portal-steady", portal_chat_mask);
+            let mut game = NativePluginGame::new(None, vec![a, b]);
+            let mut host = DummyHost::default();
+            game.sync_listen_mask(&mut host);
+            assert_eq!(host.native_portal_versions, vec![1]);
+            assert_eq!(game.portal_listeners, vec![0, 1]);
+
+            let (handled, _) = game.on_command(&mut host, None, "boom", &[]);
+            assert!(!handled);
+            assert!(!game.addons[0].enabled, "panicked addon must be disabled");
+            assert_eq!(game.portal_listeners, vec![1]);
+            assert_eq!(
+                host.native_portal_versions,
+                vec![1, 2],
+                "portal identity must publish immediately on on_command panic"
+            );
+            game.addons[1].enabled = false;
+        }
+
+        // 2. Panic inside `suggest_command`:
+        {
+            let mut a = addon_with_mask("portal-boom-tab", portal_chat_mask);
+            a.vtable.owns_command = owns_boom;
+            a.force_panic_next = true;
+            let mut game = NativePluginGame::new(None, vec![a]);
+            let mut host = DummyHost::default();
+            game.sync_listen_mask(&mut host);
+            assert_eq!(game.combined_native_mask(), nm::PORTAL | nm::CHAT);
+            assert_eq!(host.native_portal_versions, vec![1]);
+
+            let res = game.suggest_command(&mut host, None, "boom arg");
+            assert!(res.is_none());
+            assert!(!game.addons[0].enabled, "panicked addon must be disabled");
+            assert_eq!(
+                game.combined_native_mask(),
+                0,
+                "cached listen mask must recompute immediately on suggest_command panic"
+            );
+            assert!(game.portal_listeners.is_empty());
+            assert_eq!(
+                host.native_portal_versions,
+                vec![1, 2],
+                "portal identity must publish immediately on suggest_command panic"
+            );
+        }
     }
 }

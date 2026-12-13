@@ -38,6 +38,8 @@ mod interact_swing_reset;
 mod login_protocol_gate;
 #[path = "../move_acceptance.rs"]
 mod move_acceptance;
+#[path = "../movement_boundaries.rs"]
+mod movement_boundaries;
 #[path = "../p1_packet_parity.rs"]
 mod p1_packet_parity;
 #[path = "../p2_packets.rs"]

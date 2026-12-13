@@ -146,9 +146,9 @@ pub fn hurt_player_full(
 ) -> Option<HurtResult> {
     // Creative/spectator invulnerability (`isInvulnerableTo` subset —
     // `GameMode.isCreative` ignores everything but void/kill).
-    let (gamemode, health, dead, client_loaded) = {
+    let (gamemode, dead, client_loaded) = {
         let p = server.players().players.get(&eid)?;
-        (p.gamemode, p.health, p.dead, p.has_client_loaded())
+        (p.gamemode, p.dead, p.has_client_loaded())
     };
     // `LivingEntity.hurtServer` (`LivingEntity`): dead/dying
     // entities reject damage entirely. Without this gate an already-dead
@@ -251,24 +251,19 @@ pub fn hurt_player_full(
             p.last_hurt,
         )
     };
+    let damage_info = |amount| beichen_state::hooks::DamageInfo {
+        victim: eid,
+        attacker,
+        cause: ty,
+        // A melee swing names the attacker directly, not a separate entity.
+        direct_entity_type: source.direct_type_name,
+        direct_eid: source.direct_eid,
+        amount,
+    };
     if reaches_event && server.listens(beichen_state::hooks::EventKind::DamageCtx) {
         let mut g = server.take_game_slot();
         let mut allowed = true;
-        let mut info = beichen_state::hooks::DamageInfo {
-            victim: eid,
-            attacker,
-            cause: ty,
-            // `event.getDamageSource().getDirectEntity().getType()`: every
-            // caller that builds a typed source fills `direct_type_name`;
-            // a player melee names its attacker there instead of a separate
-            // entity, so `None` means "the direct entity is the attacker".
-            direct_entity_type: source.direct_type_name,
-            // `source.getDirectEntity().getId()` — the landed projectile's
-            // network id (R80). `None` for environment damage; a melee swing
-            // resolves to the attacker, which the caller already names.
-            direct_eid: source.direct_eid,
-            amount,
-        };
+        let mut info = damage_info(amount);
         if let Some(g) = g.as_mut() {
             allowed = g.on_damage_ctx(server.as_host_ops_mut(), &mut info);
         } else {
@@ -280,6 +275,16 @@ pub fn hurt_player_full(
         }
         // `event.setDamage` — mode/scenario edits feed the armor pipeline.
         amount = info.amount.max(0.0);
+    }
+    // Re-read health and dead state after `on_damage_ctx` (matching `absorption`
+    // below) so hook-side heals, partial damage, or kills are preserved and never
+    // clobbered by a stale pre-hook snapshot.
+    let (mut health, dead_after_hook) = {
+        let p = server.players().players.get(&eid)?;
+        (p.health.max(0.0), p.dead)
+    };
+    if dead_after_hook {
+        return None;
     }
     // `LivingEntity.hurtServer` (LivingEntity): a sleeper wakes once the
     // hurt is past its early-outs (invulnerable, dead, fire resistance on fire), before
@@ -704,6 +709,16 @@ pub fn hurt_player_full(
     // the weather slider. `playHurtSound` runs only on `tookFullDamage` and
     // only when the blow did not kill (the death branch plays the death sound
     // instead, `LivingEntity`).
+    // Refresh live health/dead after `on_pvp_hit` / `trigger_on_mob_hurt` so
+    // hurt sound, committed health write, and `DamageReceipt.dealt` reflect
+    // the exact post-hook health.
+    {
+        let p = server.players().players.get(&eid)?;
+        if p.dead {
+            return Some(result);
+        }
+        health = p.health.max(0.0);
+    }
     if result.took_full_damage && health - result.dealt > 0.0 {
         server.broadcast_sound_except(server.player_level(eid), eid, sound, pos, SoundSource::Players, 1.0, 1.0);
     }
@@ -749,6 +764,19 @@ pub fn hurt_player_full(
         // the invulnerability window absorbed from repeating an unchanged
         // snapshot.)
         p.sync_meta_absorption();
+    }
+    // Do not infer this at the next tick: a heal, second hit, death or disconnect
+    // can all intervene. Report the exact committed deltas, never raw damage.
+    if server.listens(beichen_state::hooks::EventKind::DamageCommitted) {
+        let dealt = (health - new_health.max(0.0)).max(0.0);
+        let absorbed = (absorption - new_absorption).max(0.0);
+        if dealt > 0.0 || absorbed > 0.0 {
+            let mut slot = server.take_game_slot();
+            if let Some(g) = slot.as_mut() {
+                g.on_damage_committed(server.as_host_ops_mut(), &damage_info(amount), dealt, absorbed);
+            }
+            let _ = server.swap_game_slot(slot);
+        }
     }
     // `Player.actuallyHurt` (Player): `if (dmg != 0.0F) causeFoodExhaustion(source.getFoodExhaustion())`,
     // with `dmg` after armor, resistance and absorption. Per-damage-type exhaustion (lava 0.1, cactus 0.1, most

@@ -576,9 +576,13 @@ fn step_arrow(state: &mut Kinematics, getter: &dyn BlockGetter) -> StepResult {
     // `inGround` here: `lerpMotion` and `startFalling` do (`AbstractArrow`).
     if !state.no_physics {
         let st = getter.block_state(block_pos);
+        // Offset blocks (bamboo / pointed dripstone) collide at their
+        // per-column shifted shape, not the ZERO-extracted one: fold the
+        // offset delta into the world move.
+        let (off_x, off_z) = st.shape_offset_delta(block_pos.x, block_pos.z);
         if !st.physics().is_air && !st.collision_shape().is_empty() {
             for part in st.collision_shape() {
-                let world_box = part.moved(block_pos.x as f64, block_pos.y as f64, block_pos.z as f64);
+                let world_box = part.moved(block_pos.x as f64 + off_x, block_pos.y as f64, block_pos.z as f64 + off_z);
                 if world_box.contains_point(feet) {
                     state.vel = Vec3::ZERO;
                     state.in_ground = true;

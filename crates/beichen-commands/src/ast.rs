@@ -513,6 +513,9 @@ pub struct PluginCommandPermission {
     pub nodes: Vec<(String, Option<beichen_state::permissions::PermDefault>)>,
     pub parent: Option<String>,
     pub op: u8,
+    /// The declaring plugin's permission-children tree (see
+    /// `PluginCommandPermRule::inheritance`).
+    pub inheritance: beichen_state::permissions::PermissionInheritance,
 }
 
 #[derive(Debug)]

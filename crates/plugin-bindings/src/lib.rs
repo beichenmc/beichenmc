@@ -87,6 +87,17 @@ pub mod bindings {
         };
     }
 
+    /// Optional player damage receipts, after mitigation and before death handling.
+    pub mod damage {
+        wit_bindgen::generate!({
+            world: "damage-extension",
+            path: "../plugin-host/wit-damage",
+            pub_export_macro: true,
+            export_macro_name: "export_damage",
+        });
+        pub use exports::beichenmc::damage::damage::{Guest as DamageGuest, Receipt};
+    }
+
     /// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
     /// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
     /// `on-block-spread`).
@@ -101,6 +112,14 @@ pub mod bindings {
         pub use exports::beichenmc::block_physics::block_physics::{
             BlockPos, Guest as BlockPhysicsGuest,
         };
+    }
+
+    pub mod db_write {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-db-write",
+        });
+        pub use beichenmc::db_write::db_write::execute;
     }
 
     /// Optional host import (`beichenmc:item-meta@0.1.0`) for reading item
@@ -145,5 +164,6 @@ pub mod bindings {
 }
 
 pub use bindings::block_physics::BlockPhysicsGuest;
+pub use bindings::damage::DamageGuest;
 pub use bindings::tick_batch::TickBatchGuest;
 pub use bindings::Guest;

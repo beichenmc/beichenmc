@@ -13,7 +13,7 @@ use beichen_anticheat::engine::{AnticheatEngine, ViolationEvent};
 use beichen_anticheat::{CheckKind, PlayerId};
 use beichen_net::config::{AnticheatServerConfig, Config as ServerConfig, Forwarding};
 use mc_data::math::Vec3;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const RECENT_LOG_CAP: usize = 32;
 pub const ALERT_COOLDOWN_US: u64 = 2_000_000;
@@ -187,6 +187,7 @@ pub struct AnticheatRuntime {
     pub last_combat_flush_tick: u64,
     pub last_rot: FxHashMap<PlayerId, (f32, f32)>,
     pub last_ore_tick: FxHashMap<PlayerId, u64>,
+    pub seen_player_input: FxHashSet<PlayerId>,
     pub target_motion: FxHashMap<i32, TargetMotionTrack>,
     pub decoys: FxHashMap<(i32, u32), ActiveDecoy>,
     pub decoy_by_eid: FxHashMap<(i32, i32), u32>,
@@ -252,6 +253,7 @@ impl AnticheatRuntime {
             last_combat_flush_tick: 0,
             last_rot: FxHashMap::default(),
             last_ore_tick: FxHashMap::default(),
+            seen_player_input: FxHashSet::default(),
             target_motion: FxHashMap::default(),
             decoys: FxHashMap::default(),
             decoy_by_eid: FxHashMap::default(),

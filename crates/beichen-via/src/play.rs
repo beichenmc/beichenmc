@@ -77,6 +77,9 @@ pub struct PlayState {
     pub entity_types: FxHashMap<i32, String>,
     /// Pending clientbound teleports `teleport_id -> (x, y, z, yaw, pitch)` for 26.3 `AcceptTeleportation`.
     pub pending_teleports: FxHashMap<i32, (f64, f64, f64, f32, f32)>,
+    /// Position already carried by an upgraded teleport ACK. Only the
+    /// immediately following legacy position-and-look may be its echo.
+    pub teleport_echo: Option<(f64, f64, f64, f32, f32)>,
     /// Last known player position/rotation `(x, y, z, yaw, pitch)`.
     pub player_pos: (f64, f64, f64, f32, f32),
     /// Monotonic `globalIndex` counter when upgrading `1.21.4 -> 1.21.5+` `PlayerChat`.
@@ -89,9 +92,18 @@ pub struct PlayState {
     /// `jump_strength` attribute modifier on `>=1.20.5` clients.
     pub neg_jump_boost_active: bool,
     /// Suppresses the companion `Swing(MAIN_HAND)` sent by `<=26.2` clients right after
-    /// `Attack`/`Interact`/`UseItem`/`UseItemOn`/`PlayerAction` so it never synthesizes a
-    /// spurious `26.3+` `Punch` that resets `attack_strength_ticks`.
+    /// `Interact`/`UseItem`/`UseItemOn`/`PlayerAction` so it never synthesizes a
+    /// spurious `26.3+` `Punch` that resets `attack_strength_ticks`. The backend
+    /// already broadcasts those swings itself (`interact_swing`/`swing_for_use`),
+    /// and its swing-state gate refuses a second broadcast in the same window.
     pub suppress_next_main_swing: bool,
+    /// Set by an `Attack` / `Interact(mode=ATTACK)` from a `<=26.2` client: the
+    /// companion `Swing(MAIN_HAND)` sent right after it must still become a
+    /// `26.3+` `Punch`, because the backend's melee-attack path never swings
+    /// itself — the `Punch` handler (`handle_punch` -> `swing_animate`) is the
+    /// only swing broadcast for a landed attack, mirroring a native 26.3+
+    /// client (which sends its punch right after the attack packet).
+    pub forward_next_main_swing: bool,
     /// True while a `<=26.2` client is actively mining a block (`START_DESTROY_BLOCK` .. `ABORT`/`STOP`),
     /// suppressing periodic mining swings from becoming `26.3+` `Punch` packets.
     pub is_mining: bool,
@@ -105,11 +117,13 @@ impl PlayState {
         self.current_min_y = -64;
         self.entity_types.clear();
         self.pending_teleports.clear();
+        self.teleport_echo = None;
         self.player_pos = (0.0, 64.0, 0.0, 0.0, 0.0);
         self.chat_global_index = 0;
         self.open_container = None;
         self.neg_jump_boost_active = false;
         self.suppress_next_main_swing = false;
+        self.forward_next_main_swing = false;
         self.is_mining = false;
     }
 
@@ -654,9 +668,11 @@ pub fn translate_play_clientbound(
             play.entity_types.clear();
             play.entity_types.insert(player_eid, "minecraft:player".to_owned());
             play.pending_teleports.clear();
+            play.teleport_echo = None;
             play.open_container = None;
             play.neg_jump_boost_active = false;
             play.suppress_next_main_swing = false;
+            play.forward_next_main_swing = false;
             play.is_mining = false;
 
             // Decode source Login across 763 / 764..=765 / 766..=767 / 768..=775 / 776..=777
@@ -828,9 +844,11 @@ pub fn translate_play_clientbound(
             play.entity_types
                 .insert(play.player_entity_id, "minecraft:player".to_owned());
             play.pending_teleports.clear();
+            play.teleport_echo = None;
             play.open_container = None;
             play.neg_jump_boost_active = false;
             play.suppress_next_main_swing = false;
+            play.forward_next_main_swing = false;
             play.is_mining = false;
             let (spawn, data_to_keep) = if src == ProtocolVersion::V1_20 {
                 let dim_type_name = read_str(&mut r)?;
@@ -2917,6 +2935,7 @@ pub fn translate_play_serverbound(
     play: &mut PlayState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
     let maps = ViaMappings::global();
+    let teleport_echo = play.teleport_echo.take();
     let Some(canon_u16) = maps.raw_to_canonical(Phase::Play, Direction::Serverbound, src, raw_id)
     else {
         return Ok(Vec::new());
@@ -2929,14 +2948,30 @@ pub fn translate_play_serverbound(
     let mut out = Vec::with_capacity(body.len() + 32);
 
     // Track non-punch actions from <=26.2 clients so their companion `Swing` packets
-    // (block place, item/rod/bucket use, entity interact/attack, block mining) never
+    // (block place, item/rod/bucket use, entity interact, block mining) never
     // synthesize a spurious 26.3+ `Punch` that resets `attack_strength_ticks`.
+    // Attacks are the exception: the backend's melee path never swings itself,
+    // so the companion swing is forwarded as the native client's own punch
+    // (see `forward_next_main_swing`).
     if src < ProtocolVersion::V26_3 && dst >= ProtocolVersion::V26_3 {
         match canon {
-            PlayServerbound::Interact
-            | PlayServerbound::Attack
-            | PlayServerbound::UseItemOn
-            | PlayServerbound::UseItem => {
+            PlayServerbound::Attack => {
+                play.forward_next_main_swing = true;
+                play.suppress_next_main_swing = false;
+            }
+            PlayServerbound::Interact => {
+                // `<=1.21.11` wire: `target | mode | …`; mode 1 is ATTACK.
+                // (26.1+ clients send attacks as the separate `Attack` packet.)
+                let mut peek = body;
+                let _ = read_varint(&mut peek);
+                if src < ProtocolVersion::V26_1 && matches!(read_varint(&mut peek), Ok(1)) {
+                    play.forward_next_main_swing = true;
+                    play.suppress_next_main_swing = false;
+                } else {
+                    play.suppress_next_main_swing = true;
+                }
+            }
+            PlayServerbound::UseItemOn | PlayServerbound::UseItem => {
                 play.suppress_next_main_swing = true;
             }
             PlayServerbound::PlayerAction => {
@@ -2965,6 +3000,7 @@ pub fn translate_play_serverbound(
             | PlayServerbound::MovePlayerRot
             | PlayServerbound::MovePlayerStatusOnly => {
                 play.suppress_next_main_swing = false;
+                play.forward_next_main_swing = false;
             }
             _ => {}
         }
@@ -2977,6 +3013,13 @@ pub fn translate_play_serverbound(
             let hand = read_varint(&mut r)?;
             if hand != 0 {
                 // `Punch` is main-hand only; offhand swings never trigger a punch.
+                return Ok(Vec::new());
+            }
+            if play.forward_next_main_swing {
+                play.forward_next_main_swing = false;
+                if let Some(pid) = maps.play_c2s(dst, PlayServerbound::Punch) {
+                    return Ok(vec![(pid, Vec::new())]);
+                }
                 return Ok(Vec::new());
             }
             if play.suppress_next_main_swing {
@@ -3211,6 +3254,15 @@ pub fn translate_play_serverbound(
                 read_f32(&mut pr),
                 read_f32(&mut pr),
             ) {
+                // Before 26.3 the client confirms a teleport with an ID,
+                // then echoes its position separately. We already folded
+                // that exact sample into the ACK. Counting it as movement
+                // can kick a player on two teleports in one client tick.
+                // Keep changed coordinates, rotation, flags and malformed
+                // packets on the ordinary backend validation path.
+                if pr == [0] && teleport_echo == Some((x, y, z, yaw, pitch)) {
+                    return Ok(Vec::new());
+                }
                 play.player_pos = (x, y, z, yaw, pitch);
             }
             let mut b = body.to_vec();
@@ -3402,7 +3454,7 @@ pub fn translate_play_serverbound(
             let tid = read_varint(&mut r)?;
             let src_coords = src >= ProtocolVersion::V26_3;
             let dst_coords = dst >= ProtocolVersion::V26_3;
-            let tracked = play.pending_teleports.remove(&tid).unwrap_or(play.player_pos);
+            let tracked = play.pending_teleports.remove(&tid);
             let coords = if src_coords {
                 (
                     read_f64(&mut r)?,
@@ -3412,7 +3464,10 @@ pub fn translate_play_serverbound(
                     read_f32(&mut r)?,
                 )
             } else {
-                tracked
+                if dst_coords && src >= ProtocolVersion::V1_21_2 && r.is_empty() {
+                    play.teleport_echo = tracked;
+                }
+                tracked.unwrap_or(play.player_pos)
             };
             play.player_pos = coords;
             write_varint(&mut out, tid);

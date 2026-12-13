@@ -25,6 +25,7 @@
 //! the `CrossLevelOp::MoveEntity` drain (`crate::level`) for every other
 //! entity.
 
+use mc_data::block::BlockState;
 use mc_data::math::{Aabb, BlockPos, ChunkPos, Vec3};
 use mc_protocol::packets::play_clientbound_world as wp;
 
@@ -38,12 +39,6 @@ use beichen_world::portal::shape::Axis;
 use beichen_state::level::LevelId;
 use beichen_combat::CombatOps as _;
 use crate::host::WorldOps as _;
-
-/// `Block.column(4.0, 16.0, 0.0, 16.0)` — the nether portal block's collision
-/// shape: a 4/16 square column centred in the cell, full height
-/// (`NetherPortalBlock`; `rotateHorizontalAxis` of a square column is
-/// itself, so the axis does not matter).
-const PORTAL_INSET: f64 = 6.0 / 16.0;
 
 /// `Relative.DELTA` (`Relative`): the delta movement is relative too.
 const RELATIVE_DELTA: i32 =
@@ -687,8 +682,7 @@ fn portal_cells(server: &beichen_state::ServerState, level: LevelId, box_: &Aabb
         for y in min_y..=max_y {
             for z in min_z..=max_z {
                 let pos = BlockPos::new(x, y, z);
-                let name = world.block_state(pos).block().name();
-                let Some((kind, cell)) = portal_cell_shape(name, pos) else { continue };
+                let Some((kind, cell)) = portal_cell_shape(world.block_state(pos), pos) else { continue };
                 if cell.intersects(box_) {
                     return Some((kind, pos));
                 }
@@ -1203,25 +1197,15 @@ pub fn set_as_inside_portal(
     }
 }
 
-/// The `(PortalKind, cell)` for a portal block name — the block class decides
-/// the shape (`Block.getEntityInsideCollisionShape`,
-/// `BlockBehaviour`, overridden only by the end portal,
-/// `EndPortalBlock`).
-pub fn portal_cell_shape(name: &str, pos: BlockPos) -> Option<(PortalKind, Aabb)> {
+/// World-space contact shape shared by player and entity portal scans.
+pub fn portal_cell_shape(state: BlockState, pos: BlockPos) -> Option<(PortalKind, Aabb)> {
     let (x, y, z) = (pos.x, pos.y, pos.z);
-    match name {
-        // `NetherPortalBlock.SHAPES` — a 4/16 square column, full height
-        // (`NetherPortalBlock`).
+    match state.block().name() {
+        // Each Nether portal state has one outline box. It spans the full
+        // cell along the frame axis, so adjacent cells meet without gaps.
         "minecraft:nether_portal" => Some((
             PortalKind::Nether,
-            Aabb::new(
-                x as f64 + PORTAL_INSET,
-                y as f64,
-                z as f64 + PORTAL_INSET,
-                x as f64 + 1.0 - PORTAL_INSET,
-                y as f64 + 1.0,
-                z as f64 + 1.0 - PORTAL_INSET,
-            ),
+            state.outline_shape()[0].moved(x as f64, y as f64, z as f64),
         )),
         // `EndPortalBlock.SHAPE = Block.column(16, 6, 12)`
         // (`EndPortalBlock`): full XZ, y 6/16..12/16.

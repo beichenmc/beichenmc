@@ -165,6 +165,8 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-udp"))
         .chain(wit_files("wit-world-nbt"))
         .chain(wit_files("wit-block-physics"))
+        .chain(wit_files("wit-damage"))
+        .chain(wit_files("wit-db-write"))
         .chain(wit_files("wit-item-meta"));
     let mut wit = Wit {
         ifaces: BTreeMap::new(),
@@ -436,10 +438,26 @@ fn tick_batch_0_1_0_is_frozen_independently() {
 }
 
 #[test]
+fn damage_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-damage")),
+        "2273a3b2779c31ea5fb7b479617c2d300aac6e3a0fae0ee9f6cb17a673da6cca"
+    );
+}
+
+#[test]
 fn block_physics_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-block-physics")),
         "ee0c7bdfd180236cf15476afa87e4500562ec8d4dfff688ab82f3d47f158c01a"
+    );
+}
+
+#[test]
+fn db_write_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-db-write")),
+        "e0940fb68eef4f2efa74b7fe4a57de34931040dcd2ee7d67b61c4b96f1ce5055"
     );
 }
 

@@ -93,6 +93,8 @@ pub mod sculk_sensor;
 pub mod sculk_catalyst;
 pub mod sculk_shrieker;
 pub mod sculk_spreader;
+#[cfg(feature = "fleet-profile")]
+pub mod tick_profile;
 pub mod ticks;
 pub mod tickets;
 pub mod vibration;

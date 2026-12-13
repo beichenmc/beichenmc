@@ -6,6 +6,8 @@
 //! Bedrock gameplay & `ItemStackRequest` inventory packets into Java 26.4 serverbound packets.
 
 use beichen_bedrock::bridge::JavaToBedrockEncoder;
+use beichen_bedrock::proto::codec::BedrockCodec;
+use beichen_bedrock::proto::spec::CanonicalContainerEnum;
 use mc_data::item::Item;
 use mc_data::math::{BlockPos, Vec3};
 use mc_data::packets::play::{clientbound as jc, serverbound as js};
@@ -23,12 +25,13 @@ use crate::proto::inventory::{
     decode_item_stack_request, ItemStackRequestAction, ItemStackRequestEntry,
     ItemStackResponseEntry, ItemStackResponseStatus, StackRequestSlotInfo,
 };
-use crate::proto::io::BedrockBlockPos;
+use crate::proto::io::{BedrockBlockPos, Vec3f};
 use crate::proto::packets::{
     decode_command_request, decode_container_close, decode_request_chunk_radius,
-    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_CHAT, PKT_COMMAND_REQUEST,
-    PKT_CONTAINER_CLOSE, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST, PKT_MOB_EQUIPMENT,
-    PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT, PKT_REQUEST_CHUNK_RADIUS,
+    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_ANIMATE, PKT_CHAT,
+    PKT_COMMAND_REQUEST, PKT_CONTAINER_CLOSE, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST,
+    PKT_MOB_EQUIPMENT, PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT,
+    PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, PKT_REQUEST_CHUNK_RADIUS,
     PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
 };
 
@@ -61,6 +64,7 @@ pub struct SessionTranslator {
     pub sprinting: bool,
     pub sneaking: bool,
     pub action_sequence: i32,
+    last_player_input: jsb::PlayerInput,
 }
 
 impl SessionTranslator {
@@ -73,10 +77,17 @@ impl SessionTranslator {
         cfg: &GeyserConfig,
         protocol_version: i32,
     ) -> Self {
+        let game_version = if protocol_version == cfg.protocol_version {
+            cfg.game_version.clone()
+        } else {
+            BedrockCodec::for_protocol(protocol_version)
+                .map(|c| c.spec().default_game_version.to_string())
+                .unwrap_or_else(|| cfg.game_version.clone())
+        };
         let encoder = JavaToBedrockEncoder::new(
             identity,
             protocol_version,
-            cfg.game_version.clone(),
+            game_version,
             cfg.view_distance,
             cfg.show_coordinates,
         );
@@ -85,6 +96,15 @@ impl SessionTranslator {
             sprinting: false,
             sneaking: false,
             action_sequence: 1,
+            last_player_input: jsb::PlayerInput {
+                forward: false,
+                backward: false,
+                left: false,
+                right: false,
+                jump: false,
+                shift: false,
+                sprint: false,
+            },
         }
     }
 
@@ -151,6 +171,13 @@ impl SessionTranslator {
                     self.encoder.pos_z = f64::from(inp.position.z);
                     self.encoder.yaw = inp.yaw;
                     self.encoder.pitch = inp.pitch;
+                    if (inp.input_flags & input_flags::VERTICAL_COLLISION) != 0
+                        && inp.delta.y <= 0.0
+                    {
+                        self.encoder.on_ground = true;
+                    } else if (inp.input_flags & input_flags::JUMPING) != 0 || inp.delta.y > 0.05 {
+                        self.encoder.on_ground = false;
+                    }
 
                     out.to_java.push(JavaOutbound::from_packet(
                         js::MOVE_PLAYER_POS_ROT,
@@ -161,7 +188,9 @@ impl SessionTranslator {
                             y_rot: self.encoder.yaw,
                             x_rot: self.encoder.pitch,
                             on_ground: self.encoder.on_ground,
-                            horizontal_collision: false,
+                            horizontal_collision: (inp.input_flags
+                                & input_flags::HORIZONTAL_COLLISION)
+                                != 0,
                         },
                     ));
 
@@ -179,7 +208,53 @@ impl SessionTranslator {
                             },
                         ));
                     }
-                    self.sneaking = (inp.input_flags & input_flags::SNEAKING) != 0;
+                    self.sneaking = (inp.input_flags & input_flags::START_SNEAKING) != 0
+                        || ((inp.input_flags & input_flags::SNEAKING) != 0
+                            && (inp.input_flags & input_flags::STOP_SNEAKING) == 0);
+
+                    let next_input = jsb::PlayerInput {
+                        forward: inp.move_vec.y > 0.05,
+                        backward: inp.move_vec.y < -0.05,
+                        left: inp.move_vec.x > 0.05,
+                        right: inp.move_vec.x < -0.05,
+                        jump: (inp.input_flags & input_flags::JUMPING) != 0,
+                        shift: self.sneaking,
+                        sprint: self.sprinting,
+                    };
+                    if next_input != self.last_player_input {
+                        self.last_player_input = next_input;
+                        out.to_java.push(JavaOutbound::from_packet(
+                            js::PLAYER_INPUT,
+                            &next_input,
+                        ));
+                    }
+
+                    if (inp.input_flags & input_flags::START_GLIDING) != 0 {
+                        out.to_java.push(JavaOutbound::from_packet(
+                            js::PLAYER_COMMAND,
+                            &jsb::PlayerCommand {
+                                id: self.encoder.player_entity_id,
+                                action: 6, // START_FALL_FLYING
+                                data: 0,
+                            },
+                        ));
+                    }
+
+                    if let Some(inter) = inp.item_interaction {
+                        self.translate_item_use(
+                            inter.action_type,
+                            inter.block_pos,
+                            inter.face,
+                            inter.click_pos,
+                            &mut out,
+                        );
+                    }
+
+                    for ba in &inp.block_actions {
+                        if let Some(pos) = ba.pos {
+                            self.translate_block_action(ba.action_type, pos, ba.face, &mut out);
+                        }
+                    }
 
                     if let Some(req) = inp.item_stack_request {
                         self.handle_item_stack_requests(&[req], &mut out);
@@ -236,47 +311,43 @@ impl SessionTranslator {
                 if let Ok((_rid, action, pos, face)) =
                     self.encoder.codec.decode_player_action(&pkt.body)
                 {
-                    self.action_sequence = self.action_sequence.wrapping_add(1);
-                    let seq = self.action_sequence;
-                    let bp = BlockPos::new(pos.x, pos.y, pos.z);
-                    let dir = (face.clamp(0, 5)) as u8;
                     match action {
-                        0 => out.to_java.push(JavaOutbound::from_packet(
-                            js::PLAYER_ACTION,
-                            &jsb::PlayerAction {
-                                action: 0,
-                                pos: bp,
-                                direction: dir,
-                                sequence: seq,
-                            },
-                        )),
-                        1 => out.to_java.push(JavaOutbound::from_packet(
-                            js::PLAYER_ACTION,
-                            &jsb::PlayerAction {
-                                action: 2,
-                                pos: bp,
-                                direction: dir,
-                                sequence: seq,
-                            },
-                        )),
-                        2 | 13 | 26 => out.to_java.push(JavaOutbound::from_packet(
-                            js::PLAYER_ACTION,
-                            &jsb::PlayerAction {
-                                action: 3,
-                                pos: bp,
-                                direction: dir,
-                                sequence: seq,
-                            },
-                        )),
+                        0 | 1 | 2 | 13 | 26 => {
+                            self.translate_block_action(action, pos, face, &mut out);
+                        }
                         7 => out.to_java.push(JavaOutbound::from_packet(
                             js::CLIENT_COMMAND,
                             &jsb::ClientCommand { action: 0 },
                         )),
-                        9 | 10 => out.to_java.push(JavaOutbound::from_packet(
+                        9 | 10 => {
+                            self.sprinting = action == 9;
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::PLAYER_COMMAND,
+                                &jsb::PlayerCommand {
+                                    id: self.encoder.player_entity_id,
+                                    action: if action == 9 { 1 } else { 2 },
+                                    data: 0,
+                                },
+                            ));
+                        }
+                        11 | 12 => {
+                            self.sneaking = action == 11;
+                            let mut next = self.last_player_input;
+                            next.shift = self.sneaking;
+                            if next != self.last_player_input {
+                                self.last_player_input = next;
+                                out.to_java
+                                    .push(JavaOutbound::from_packet(js::PLAYER_INPUT, &next));
+                            }
+                        }
+                        14 => {
+                            out.to_bedrock.extend(self.encoder.on_dimension_change_ack());
+                        }
+                        15 => out.to_java.push(JavaOutbound::from_packet(
                             js::PLAYER_COMMAND,
                             &jsb::PlayerCommand {
                                 id: self.encoder.player_entity_id,
-                                action: if action == 9 { 1 } else { 2 },
+                                action: 6, // START_FALL_FLYING
                                 data: 0,
                             },
                         )),
@@ -284,10 +355,26 @@ impl SessionTranslator {
                     }
                 }
             }
+            PKT_ANIMATE => {
+                if let Ok((action_id, _rid)) = self.encoder.codec.decode_animate(&pkt.body)
+                    && action_id == 1
+                {
+                    out.to_java
+                        .push(JavaOutbound::from_packet(js::PUNCH, &jsb::Punch));
+                }
+            }
+            PKT_POSITION_TRACKING_DB_CLIENT_REQUEST => {
+                if let Ok((_action, tracking_id)) = self
+                    .encoder
+                    .codec
+                    .decode_position_tracking_db_client_request(&pkt.body)
+                {
+                    out.to_bedrock
+                        .push(self.encoder.handle_position_tracking_request(tracking_id));
+                }
+            }
             PKT_INVENTORY_TRANSACTION => {
                 if let Ok(tx) = self.encoder.codec.decode_inventory_transaction(&pkt.body) {
-                    self.action_sequence = self.action_sequence.wrapping_add(1);
-                    let seq = self.action_sequence;
                     match tx {
                         BedrockInventoryTx::ItemUseOnEntity {
                             entity_runtime_id,
@@ -319,49 +406,23 @@ impl SessionTranslator {
                             click_pos,
                             ..
                         } => {
-                            if action_type == 0 {
-                                out.to_java.push(JavaOutbound::from_packet(
-                                    js::USE_ITEM_ON,
-                                    &jsb::UseItemOn {
-                                        hand: 0,
-                                        block_hit: BlockHitResult {
-                                            pos: BlockPos::new(
-                                                block_pos.x,
-                                                block_pos.y,
-                                                block_pos.z,
-                                            ),
-                                            direction: (face.clamp(0, 5)) as u8,
-                                            cursor: Vec3::new(
-                                                f64::from(click_pos.x),
-                                                f64::from(click_pos.y),
-                                                f64::from(click_pos.z),
-                                            ),
-                                            inside: false,
-                                            world_border_hit: false,
-                                        },
-                                        sequence: seq,
-                                    },
-                                ));
-                            } else if action_type == 1 {
-                                out.to_java.push(JavaOutbound::from_packet(
-                                    js::USE_ITEM,
-                                    &jsb::UseItem {
-                                        hand: 0,
-                                        sequence: seq,
-                                        y_rot: self.encoder.yaw,
-                                        x_rot: self.encoder.pitch,
-                                    },
-                                ));
-                            }
+                            self.translate_item_use(
+                                action_type,
+                                block_pos,
+                                face,
+                                click_pos,
+                                &mut out,
+                            );
                         }
                         BedrockInventoryTx::ItemRelease { .. } => {
+                            self.action_sequence = self.action_sequence.wrapping_add(1);
                             out.to_java.push(JavaOutbound::from_packet(
                                 js::PLAYER_ACTION,
                                 &jsb::PlayerAction {
                                     action: 6,
                                     pos: BlockPos::new(0, 0, 0),
                                     direction: 0,
-                                    sequence: seq,
+                                    sequence: self.action_sequence,
                                 },
                             ));
                         }
@@ -388,6 +449,112 @@ impl SessionTranslator {
         }
 
         out
+    }
+
+    /// Translate a Bedrock block-breaking action (`PlayerAction` or embedded `PlayerAuthInput.block_actions`)
+    /// into Java 26.4 `PlayerAction` (or `Attack` when punching a projected ItemFrame block).
+    fn translate_block_action(
+        &mut self,
+        action: i32,
+        pos: BedrockBlockPos,
+        face: i32,
+        out: &mut TranslateOut,
+    ) {
+        if action == 0
+            && let Some(frame_eid) = self.encoder.item_frame_at(pos)
+        {
+            out.to_java.push(JavaOutbound::from_packet(
+                js::ATTACK,
+                &jsb::Attack {
+                    entity_id: frame_eid,
+                },
+            ));
+            return;
+        }
+        let java_action = match action {
+            0 => 0,          // START_DESTROY_BLOCK
+            1 => 2,          // ABORT_DESTROY_BLOCK
+            2 | 13 | 26 => 3, // STOP_DESTROY_BLOCK
+            _ => return,
+        };
+        self.action_sequence = self.action_sequence.wrapping_add(1);
+        out.to_java.push(JavaOutbound::from_packet(
+            js::PLAYER_ACTION,
+            &jsb::PlayerAction {
+                action: java_action,
+                pos: BlockPos::new(pos.x, pos.y, pos.z),
+                direction: (face.clamp(0, 5)) as u8,
+                sequence: self.action_sequence,
+            },
+        ));
+    }
+
+    /// Translate a Bedrock `ItemUse` (`InventoryTransaction` or embedded `PlayerAuthInput.item_interaction`)
+    /// into Java 26.4 `UseItemOn`, `UseItem`, or `Interact` (when targeting a projected ItemFrame block).
+    fn translate_item_use(
+        &mut self,
+        action_type: u32,
+        block_pos: BedrockBlockPos,
+        face: i32,
+        click_pos: Vec3f,
+        out: &mut TranslateOut,
+    ) {
+        if action_type == 0 {
+            if let Some(frame_eid) = self.encoder.item_frame_at(block_pos) {
+                out.to_java.push(JavaOutbound::from_packet(
+                    js::INTERACT,
+                    &jsb::Interact {
+                        entity_id: frame_eid,
+                        hand: 0,
+                        location: Vec3::ZERO,
+                        using_secondary_action: self.sneaking,
+                    },
+                ));
+                return;
+            }
+            self.encoder.set_last_interacted_block(block_pos);
+            self.action_sequence = self.action_sequence.wrapping_add(1);
+            out.to_java.push(JavaOutbound::from_packet(
+                js::USE_ITEM_ON,
+                &jsb::UseItemOn {
+                    hand: 0,
+                    block_hit: BlockHitResult {
+                        pos: BlockPos::new(block_pos.x, block_pos.y, block_pos.z),
+                        direction: (face.clamp(0, 5)) as u8,
+                        cursor: Vec3::new(
+                            f64::from(click_pos.x),
+                            f64::from(click_pos.y),
+                            f64::from(click_pos.z),
+                        ),
+                        inside: false,
+                        world_border_hit: false,
+                    },
+                    sequence: self.action_sequence,
+                },
+            ));
+        } else if action_type == 1 {
+            self.action_sequence = self.action_sequence.wrapping_add(1);
+            out.to_java.push(JavaOutbound::from_packet(
+                js::USE_ITEM,
+                &jsb::UseItem {
+                    hand: 0,
+                    sequence: self.action_sequence,
+                    y_rot: self.encoder.yaw,
+                    x_rot: self.encoder.pitch,
+                },
+            ));
+        }
+    }
+
+    /// Resolve a protocol-specific Bedrock `FullContainerName.container_id` wire byte
+    /// into its canonical [`CanonicalContainerEnum`] using the active [`ProtocolSpec`].
+    #[inline]
+    fn container_enum(&self, wire_id: u8) -> Option<CanonicalContainerEnum> {
+        self.encoder
+            .codec
+            .spec()
+            .container_enums
+            .from_wire(wire_id)
     }
 
     /// Translate one or more Bedrock `ItemStackRequestEntry` records into Java 26.4
@@ -423,7 +590,8 @@ impl SessionTranslator {
                     } => {
                         // Creative pull followed by Place into a player slot -> SetCreativeModeSlot
                         if let Some((item, base_count)) = pending_creative.take()
-                            && source.container_id == 60
+                            && self.container_enum(source.container_id)
+                                == Some(CanonicalContainerEnum::CreatedOutput)
                             && let Some((0, dst_slot)) = self.map_bedrock_slot(destination)
                         {
                             let final_count = i32::from((*count).max(base_count).max(1));
@@ -462,7 +630,9 @@ impl SessionTranslator {
                         }
                     }
                     ItemStackRequestAction::Drop { count, source, .. } => {
-                        if source.container_id == 59 {
+                        if self.container_enum(source.container_id)
+                            == Some(CanonicalContainerEnum::Cursor)
+                        {
                             // Drop from cursor -> click slot -999 (button 1 = single, 0 = full stack).
                             let button = if *count == 1 { 1 } else { 0 };
                             push_container_click(
@@ -489,7 +659,9 @@ impl SessionTranslator {
                         }
                     }
                     ItemStackRequestAction::Destroy { source, .. } => {
-                        if source.container_id == 59 {
+                        if self.container_enum(source.container_id)
+                            == Some(CanonicalContainerEnum::Cursor)
+                        {
                             push_container_click(&mut out.to_java, active_cid, state_id, -999, 0, 0);
                             handled_any = true;
                         } else if let Some((cid, slot_num)) = self.map_bedrock_slot(source) {
@@ -586,8 +758,12 @@ impl SessionTranslator {
         state_id: i32,
         to_java: &mut Vec<JavaOutbound>,
     ) -> bool {
-        // Bedrock Cursor = 59.
-        if source.container_id != 59 && destination.container_id == 59 {
+        let src_kind = self.container_enum(source.container_id);
+        let dst_kind = self.container_enum(destination.container_id);
+        let src_is_cursor = src_kind == Some(CanonicalContainerEnum::Cursor);
+        let dst_is_cursor = dst_kind == Some(CanonicalContainerEnum::Cursor);
+
+        if !src_is_cursor && dst_is_cursor {
             // Take from slot -> cursor.
             if let Some((cid, src_slot)) = self.map_bedrock_slot(source) {
                 push_container_click(to_java, cid, state_id, src_slot, 0, 0);
@@ -595,7 +771,7 @@ impl SessionTranslator {
             }
             return false;
         }
-        if source.container_id == 59 && destination.container_id != 59 {
+        if src_is_cursor && !dst_is_cursor {
             // Place from cursor -> slot.
             if let Some((cid, dst_slot)) = self.map_bedrock_slot(destination) {
                 let button = if count == 1 { 1 } else { 0 };
@@ -604,7 +780,7 @@ impl SessionTranslator {
             }
             return false;
         }
-        if source.container_id != 59 && destination.container_id != 59 {
+        if !src_is_cursor && !dst_is_cursor {
             // Direct slot -> slot move (e.g. shift-click or crafting output -> inventory).
             let Some((src_cid, src_slot)) = self.map_bedrock_slot(source) else {
                 return false;
@@ -613,7 +789,13 @@ impl SessionTranslator {
                 return false;
             };
             if src_cid == dst_cid {
-                if source.container_id == 60 || source.container_id == 14 {
+                if matches!(
+                    src_kind,
+                    Some(
+                        CanonicalContainerEnum::CreatedOutput
+                            | CanonicalContainerEnum::CraftingOutput
+                    )
+                ) {
                     // Taking crafted output directly into inventory -> QUICK_MOVE on output slot.
                     push_container_click(to_java, src_cid, state_id, src_slot, 0, 1);
                 } else {
@@ -635,14 +817,17 @@ impl SessionTranslator {
         state_id: i32,
         to_java: &mut Vec<JavaOutbound>,
     ) -> bool {
-        if source.container_id == 59 {
+        let src_kind = self.container_enum(source.container_id);
+        let dst_kind = self.container_enum(destination.container_id);
+
+        if src_kind == Some(CanonicalContainerEnum::Cursor) {
             if let Some((cid, dst_slot)) = self.map_bedrock_slot(destination) {
                 push_container_click(to_java, cid, state_id, dst_slot, 0, 0);
                 return true;
             }
             return false;
         }
-        if destination.container_id == 59 {
+        if dst_kind == Some(CanonicalContainerEnum::Cursor) {
             if let Some((cid, src_slot)) = self.map_bedrock_slot(source) {
                 push_container_click(to_java, cid, state_id, src_slot, 0, 0);
                 return true;
@@ -659,7 +844,7 @@ impl SessionTranslator {
             return false;
         }
         // If destination is a hotbar slot (0..=8), use Java SWAP (container_input=2).
-        if destination.container_id == 28 && destination.slot < 9 {
+        if dst_kind == Some(CanonicalContainerEnum::Hotbar) && destination.slot < 9 {
             push_container_click(
                 to_java,
                 src_cid,
@@ -670,7 +855,7 @@ impl SessionTranslator {
             );
             return true;
         }
-        if source.container_id == 28 && source.slot < 9 {
+        if src_kind == Some(CanonicalContainerEnum::Hotbar) && source.slot < 9 {
             push_container_click(
                 to_java,
                 dst_cid,
@@ -690,74 +875,103 @@ impl SessionTranslator {
 
     /// Map a Bedrock `StackRequestSlotInfo` (`FullContainerName.container_id`, `slot`) into
     /// `(java_container_id, java_slot_num)` for the currently open window (or player inventory `0`).
+    ///
+    /// Resolves `container_id` via the active [`ProtocolSpec::container_enums`] table so both
+    /// `944` (`26.10`) and `2225`/`2259+` (`1.26.66+`/`1.26.70+`) container enum layouts map cleanly.
     fn map_bedrock_slot(&self, info: &StackRequestSlotInfo) -> Option<(i32, i16)> {
+        let kind = self.container_enum(info.container_id)?;
         let open_cid = self.encoder.open_container_id().map(i32::from);
         let local_count = self.encoder.open_container_local_count();
         let slot = usize::from(info.slot);
 
         if let Some(cid) = open_cid {
-            match info.container_id {
+            match kind {
                 // Player hotbar (0..=8) inside an open container menu sits at `local_count + 27..36`.
-                28 if slot < 9 => return Some((cid, (local_count + 27 + slot) as i16)),
+                CanonicalContainerEnum::Hotbar if slot < 9 => {
+                    return Some((cid, (local_count + 27 + slot) as i16));
+                }
                 // Player main inventory (9..=35 in Bedrock) sits at `local_count + 0..27`.
-                29 if (9..36).contains(&slot) => {
+                CanonicalContainerEnum::Inventory if (9..36).contains(&slot) => {
                     return Some((cid, (local_count + (slot - 9)) as i16));
                 }
                 // Combined hotbar+inventory (0..=8 hotbar, 9..=35 main).
-                12 if slot < 9 => return Some((cid, (local_count + 27 + slot) as i16)),
-                12 if (9..36).contains(&slot) => {
+                CanonicalContainerEnum::HotbarAndInventory if slot < 9 => {
+                    return Some((cid, (local_count + 27 + slot) as i16));
+                }
+                CanonicalContainerEnum::HotbarAndInventory if (9..36).contains(&slot) => {
                     return Some((cid, (local_count + (slot - 9)) as i16));
                 }
                 // Generic storage containers (Chest/Barrel/Shulker/Hopper/Dispenser/Crafter).
-                7 | 30 | 58 | 62 if slot < local_count => return Some((cid, slot as i16)),
+                CanonicalContainerEnum::Container
+                | CanonicalContainerEnum::ShulkerBox
+                | CanonicalContainerEnum::Barrel
+                | CanonicalContainerEnum::Crafter
+                    if slot < local_count =>
+                {
+                    return Some((cid, slot as i16));
+                }
                 // Workstation local slots mapped to Java menu slot indices:
                 // Crafting table 3x3: Bedrock CraftingInput slots 32..=40 -> Java 1..=9; Output -> 0.
-                13 if (32..41).contains(&slot) => return Some((cid, (slot - 31) as i16)),
-                14 | 60 => return Some((cid, 0)),
-                // Anvil (0=input, 1=material, 2=result)
-                0 => return Some((cid, 0)),
-                1 => return Some((cid, 1)),
-                2 => return Some((cid, 2)),
-                // Smithing table (61=template->0, 3=base->1, 4=addition->2, 5=result->3)
-                61 => return Some((cid, 0)),
-                3 => return Some((cid, 1)),
-                4 => return Some((cid, 2)),
-                5 => return Some((cid, 3)),
+                CanonicalContainerEnum::CraftingInput if (32..41).contains(&slot) => {
+                    return Some((cid, (slot - 31) as i16));
+                }
+                CanonicalContainerEnum::CraftingOutput | CanonicalContainerEnum::CreatedOutput => {
+                    return Some((cid, 0));
+                }
+                // Anvil (input=0, material=1, result=2)
+                CanonicalContainerEnum::AnvilInput => return Some((cid, 0)),
+                CanonicalContainerEnum::AnvilMaterial => return Some((cid, 1)),
+                CanonicalContainerEnum::AnvilResult => return Some((cid, 2)),
+                // Smithing table (template->0, base->1, addition->2, result->3)
+                CanonicalContainerEnum::SmithingTableTemplate => return Some((cid, 0)),
+                CanonicalContainerEnum::SmithingTableInput => return Some((cid, 1)),
+                CanonicalContainerEnum::SmithingTableMaterial => return Some((cid, 2)),
+                CanonicalContainerEnum::SmithingTableResult => return Some((cid, 3)),
                 // Beacon payment -> slot 0
-                8 => return Some((cid, 0)),
-                // Brewing stand (9=ingredient->3, 10=bottle 0..2->0..2, 11=fuel->4)
-                9 => return Some((cid, 3)),
-                10 if slot < 3 => return Some((cid, slot as i16)),
-                11 => return Some((cid, 4)),
-                // Enchanting table (22=item->0, 23=lapis->1)
-                22 => return Some((cid, 0)),
-                23 => return Some((cid, 1)),
-                // Furnace / BlastFurnace / Smoker (25|45|46=ingredient->0, 24=fuel->1, 26=result->2)
-                25 | 45 | 46 => return Some((cid, 0)),
-                24 => return Some((cid, 1)),
-                26 => return Some((cid, 2)),
+                CanonicalContainerEnum::BeaconPayment => return Some((cid, 0)),
+                // Brewing stand (ingredient->3, bottle 0..2->0..2, fuel->4)
+                CanonicalContainerEnum::BrewingInput => return Some((cid, 3)),
+                CanonicalContainerEnum::BrewingResult if slot < 3 => {
+                    return Some((cid, slot as i16));
+                }
+                CanonicalContainerEnum::BrewingFuel => return Some((cid, 4)),
+                // Enchanting table (item->0, lapis->1)
+                CanonicalContainerEnum::EnchantingInput => return Some((cid, 0)),
+                CanonicalContainerEnum::EnchantingMaterial => return Some((cid, 1)),
+                // Furnace / BlastFurnace / Smoker (ingredient->0, fuel->1, result->2)
+                CanonicalContainerEnum::FurnaceIngredient
+                | CanonicalContainerEnum::BlastFurnaceIngredient
+                | CanonicalContainerEnum::SmokerIngredient => return Some((cid, 0)),
+                CanonicalContainerEnum::FurnaceFuel => return Some((cid, 1)),
+                CanonicalContainerEnum::FurnaceResult => return Some((cid, 2)),
                 // Horse equip
-                27 if slot < local_count => return Some((cid, slot as i16)),
-                // Villager trade (31|47=in1->0, 32|48=in2->1, 33|49=result->2)
-                31 | 47 => return Some((cid, 0)),
-                32 | 48 => return Some((cid, 1)),
-                33 | 49 => return Some((cid, 2)),
-                // Loom (41=banner->0, 42=dye->1, 43=pattern->2, 44=result->3)
-                41 => return Some((cid, 0)),
-                42 => return Some((cid, 1)),
-                43 => return Some((cid, 2)),
-                44 => return Some((cid, 3)),
-                // Grindstone (50=in1->0, 51=in2->1, 52=result->2)
-                50 => return Some((cid, 0)),
-                51 => return Some((cid, 1)),
-                52 => return Some((cid, 2)),
-                // Stonecutter (53=input->0, 54=result->1)
-                53 => return Some((cid, 0)),
-                54 => return Some((cid, 1)),
-                // Cartography (55=map->0, 56=additional->1, 57=result->2)
-                55 => return Some((cid, 0)),
-                56 => return Some((cid, 1)),
-                57 => return Some((cid, 2)),
+                CanonicalContainerEnum::HorseEquip if slot < local_count => {
+                    return Some((cid, slot as i16));
+                }
+                // Villager trade (in1->0, in2->1, result->2)
+                CanonicalContainerEnum::TradeIngredient1
+                | CanonicalContainerEnum::Trade2Ingredient1 => return Some((cid, 0)),
+                CanonicalContainerEnum::TradeIngredient2
+                | CanonicalContainerEnum::Trade2Ingredient2 => return Some((cid, 1)),
+                CanonicalContainerEnum::TradeResult | CanonicalContainerEnum::Trade2Result => {
+                    return Some((cid, 2));
+                }
+                // Loom (banner->0, dye->1, pattern->2, result->3)
+                CanonicalContainerEnum::LoomInput => return Some((cid, 0)),
+                CanonicalContainerEnum::LoomDye => return Some((cid, 1)),
+                CanonicalContainerEnum::LoomMaterial => return Some((cid, 2)),
+                CanonicalContainerEnum::LoomResult => return Some((cid, 3)),
+                // Grindstone (in1->0, in2->1, result->2)
+                CanonicalContainerEnum::GrindstoneInput => return Some((cid, 0)),
+                CanonicalContainerEnum::GrindstoneAdditional => return Some((cid, 1)),
+                CanonicalContainerEnum::GrindstoneResult => return Some((cid, 2)),
+                // Stonecutter (input->0, result->1)
+                CanonicalContainerEnum::StonecutterInput => return Some((cid, 0)),
+                CanonicalContainerEnum::StonecutterResult => return Some((cid, 1)),
+                // Cartography (map->0, additional->1, result->2)
+                CanonicalContainerEnum::CartographyInput => return Some((cid, 0)),
+                CanonicalContainerEnum::CartographyAdditional => return Some((cid, 1)),
+                CanonicalContainerEnum::CartographyResult => return Some((cid, 2)),
                 _ => {}
             }
         }
@@ -765,16 +979,22 @@ impl SessionTranslator {
         // Player inventory (Java container_id = 0):
         // 0 = 2x2 craft output, 1..=4 = 2x2 craft input, 5..=8 = armor,
         // 9..=35 = main inventory, 36..=44 = hotbar, 45 = offhand.
-        match info.container_id {
-            28 if slot < 9 => Some((0, (36 + slot) as i16)),
-            29 if (9..36).contains(&slot) => Some((0, slot as i16)),
-            12 if slot < 9 => Some((0, (36 + slot) as i16)),
-            12 if (9..36).contains(&slot) => Some((0, slot as i16)),
-            6 if slot < 4 => Some((0, (5 + slot) as i16)),
-            34 => Some((0, 45)),
+        match kind {
+            CanonicalContainerEnum::Hotbar if slot < 9 => Some((0, (36 + slot) as i16)),
+            CanonicalContainerEnum::Inventory if (9..36).contains(&slot) => Some((0, slot as i16)),
+            CanonicalContainerEnum::HotbarAndInventory if slot < 9 => Some((0, (36 + slot) as i16)),
+            CanonicalContainerEnum::HotbarAndInventory if (9..36).contains(&slot) => {
+                Some((0, slot as i16))
+            }
+            CanonicalContainerEnum::Armor if slot < 4 => Some((0, (5 + slot) as i16)),
+            CanonicalContainerEnum::Offhand => Some((0, 45)),
             // Player 2x2 crafting grid: Bedrock UI slots 28..=31 -> Java 1..=4.
-            13 if (28..32).contains(&slot) => Some((0, (slot - 27) as i16)),
-            14 | 60 => Some((0, 0)),
+            CanonicalContainerEnum::CraftingInput if (28..32).contains(&slot) => {
+                Some((0, (slot - 27) as i16))
+            }
+            CanonicalContainerEnum::CraftingOutput | CanonicalContainerEnum::CreatedOutput => {
+                Some((0, 0))
+            }
             _ => None,
         }
     }

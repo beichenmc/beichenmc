@@ -1066,8 +1066,8 @@ struct FrameSlot {
 pub enum FrameProbe {
     /// The framed `LevelChunkWithLight` bytes, ready to write.
     Ready(Bytes),
-    /// Sendable once the in-flight frame job lands (or the inline
-    /// fail-safe fires); the sender waits at it.
+    /// Sendable once the frame job lands or the inline fail-safe fires.
+    /// The sender retries it without holding up other ready frames.
     InFlight,
     /// Cannot be sent now for a reason a frame job will not fix; the
     /// sender skips it like vanilla's stale `pendingChunks` entries.
@@ -1853,8 +1853,13 @@ impl World {
     }
 
     pub fn request_load(&mut self, pos: ChunkPos) {
-        // A view, ticket or spawn-area request makes the chunk ticking, not
-        // ring support (see [`World::halo`]).
+        // Upgrade an in-flight pregen probe to a real view load. Otherwise a
+        // stored reply is consumed without installation, or newly generated
+        // terrain becomes halo-only and the viewer gets no ready notification.
+        // Keep the walk's claim: it will settle through the resident path.
+        if !self.pregen_probes.is_empty() {
+            self.pregen_probes.remove(&pos);
+        }
         let was_halo = self.unmark_halo(pos);
         if self.cold_chunks.contains(pos) {
             self.thaw_cold_chunk(pos);
@@ -2662,6 +2667,16 @@ impl World {
     #[inline]
     pub fn is_loaded(&self, pos: ChunkPos) -> bool {
         self.chunks.contains_key(&pos) || self.cold_chunks.contains(pos)
+    }
+
+    /// A frozen full column is not ticking, but can be sent straight from the
+    /// frame cache. Thawing it does not produce a new promotion notification.
+    #[inline]
+    pub fn is_sendable(&self, pos: ChunkPos) -> bool {
+        match self.chunks.get(&pos) {
+            Some(chunk) => chunk.is_ticking(),
+            None => self.cold_chunks.get(pos).is_some_and(|c| c.status == ChunkStatus::Full && !c.in_halo),
+        }
     }
 
     /// Total loaded chunk count across both hot [`Self::chunks`] and LZ4 [`Self::cold_chunks`].
@@ -4246,6 +4261,8 @@ impl World {
     /// Runs against `EngineWorld` (all loaded chunks) so cross-chunk bumps
     /// resolve like vanilla's global `DataLayerStorageMap`.
     fn run_light_init(&mut self, pos: ChunkPos, lighted: bool) {
+        #[cfg(feature = "fleet-profile")]
+        let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::LightInit);
         // Proactive thaw barrier (EM3): ensure all 3×3 neighbors are hot so
         // light init sees neighboring blocks and light layers seamlessly.
         self.thaw_cold_3x3(pos);
@@ -4283,6 +4300,8 @@ impl World {
     /// run once per tick; `world::light_glue::flush_light_updates` turns
     /// the sections into `light_update` packets for chunk viewers.
     pub fn tick_light(&mut self) -> Vec<mc_world::light::DirtyLightSection> {
+        #[cfg(feature = "fleet-profile")]
+        let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::LightFlush);
         if self.light.has_light_work() {
             let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
             let mut world = EngineWorld { chunks };
@@ -6409,14 +6428,11 @@ impl World {
 
     /// Chunk positions of the `Loaded` completions waiting in the backlog, in arrival order. The host starts
     /// their POI reads from these before they install.
-    pub fn backlog_loaded_positions(&self) -> Vec<ChunkPos> {
-        self.io_backlog
-            .iter()
-            .filter_map(|resp| match resp {
-                IoResp::Loaded { pos, .. } if !self.pregen_probes.contains(pos) => Some(*pos),
-                _ => None,
-            })
-            .collect()
+    pub fn backlog_loaded_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.io_backlog.iter().filter_map(|resp| match resp {
+            IoResp::Loaded { pos, .. } if !self.pregen_probes.contains(pos) => Some(*pos),
+            _ => None,
+        })
     }
 
     /// The chunk of the front completion when it is a `Loaded` one. The host installs it only when its POI is resident.
@@ -6516,15 +6532,8 @@ impl IoBudget {
         }
     }
 
-    /// Whether `cost` still fits: what the per-item charges have already
-    /// taken, plus the wall time actually spent, plus this unit.
-    ///
-    /// Both sides matter. The per-item charge is what keeps a phase from
-    /// overrunning when the clock under-reports (a coarse monotonic clock, a
-    /// work unit that is mostly waiting), and the real elapsed time is what
-    /// keeps it honest when a phase costs far more than its constant. Taking
-    /// the max of the two would let either under-report; taking their sum
-    /// bounds the phase by the share on both accounts.
+    /// Whether the larger of elapsed time and work charged so far leaves
+    /// room for one more unit at `cost`.
     pub fn allows(&self, cost: std::time::Duration) -> bool {
         self.used_ns().saturating_add(cost.as_nanos() as u64) <= self.share_ns
     }
@@ -7517,6 +7526,28 @@ mod spike_budgets {
             "ring support stays decorated until a view asks for it"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_demand_upgrades_an_inflight_pregen_probe_without_losing_terrain() {
+        let (mut w, dir) = open("pregen_claimed_by_view");
+        let pos = ChunkPos::new(3, -2);
+        // Deliver the existing disk read directly, while the probe is still
+        // in flight. There must not be a second read or a reconnect.
+        w.loading.insert(pos);
+        w.pregen_probes.insert(pos);
+        w.pregen_keep(pos, false);
+        w.request_load(pos);
+        let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+        let at = mc_data::math::BlockPos::new(49, -32, -31);
+        let marker = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        chunk.set_block(at, marker);
+        w.on_io_resp(crate::chunkio::IoResp::Loaded { pos, chunk: Some(chunk), error: None });
+        assert_eq!(w.block_state(at), marker);
+        assert!(w.is_ticking(pos), "the view, not a halo-only claim, owns promotion");
+        assert!(w.take_pregen_stored().is_empty());
+        drop(w);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A `/pregen`-generated chunk is installed as ring support (halo) but
@@ -9293,6 +9324,9 @@ mod security_tests {
         assert_eq!(w.cold_chunks.len(), 3);
         assert_eq!(w.chunks.len(), 0);
         assert!(w.is_loaded(far));
+        assert!(w.is_sendable(far), "resident cold columns can be framed");
+        assert!(!w.is_ticking(far), "eligibility must not thaw the column");
+        assert!(!w.is_sendable(ChunkPos::new(78, -2)));
         assert_eq!(w.loaded_count(), 3);
 
         // Safe `&self` block_state read still sees stone in cold chunk.

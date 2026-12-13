@@ -535,8 +535,10 @@ fn fill_cells(
     );
     check_loaded(ctx, a)?;
     check_loaded(ctx, b)?;
-    let span = |lo: i32, hi: i32| (hi - lo + 1) as i64;
-    let area = span(min.x, max.x) * span(min.y, max.y) * span(min.z, max.z);
+    let span = |lo: i32, hi: i32| i64::from(hi) - i64::from(lo) + 1;
+    let area = span(min.x, max.x)
+        .saturating_mul(span(min.y, max.y))
+        .saturating_mul(span(min.z, max.z));
     // `GameRules.MAX_BLOCK_MODIFICATIONS` (FillCommand).
     let limit =
         beichen_world::gamerules::get_int(&ctx.server.core().gamerules, "max_block_modifications");
@@ -645,8 +647,10 @@ pub(crate) fn if_blocks_count(
 ) -> Result<Option<usize>, String> {
     let min = BlockPos::new(start.x.min(end.x), start.y.min(end.y), start.z.min(end.z));
     let max = BlockPos::new(start.x.max(end.x), start.y.max(end.y), start.z.max(end.z));
-    let span = |lo: i32, hi: i32| (hi - lo + 1) as i64;
-    let area = span(min.x, max.x) * span(min.y, max.y) * span(min.z, max.z);
+    let span = |lo: i32, hi: i32| i64::from(hi) - i64::from(lo) + 1;
+    let area = span(min.x, max.x)
+        .saturating_mul(span(min.y, max.y))
+        .saturating_mul(span(min.z, max.z));
     if area > 32768 {
         return Err(lang_msg("commands.execute.blocks.toobig", &["32768", &area.to_string()]));
     }

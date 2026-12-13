@@ -20,7 +20,7 @@ use beichen_via::{
     ConfigClientbound, ConfigServerbound, LoginClientbound, LoginServerbound, Phase,
     PlayClientbound, PlayServerbound, ProtocolVersion, ViaMappings, ViaSession,
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use mc_nbt::Tag;
 use mc_protocol::item::ProfileProperty;
 use mc_protocol::{Decode, Encode, VarInt};
@@ -44,18 +44,24 @@ use crate::config::AuthMode;
 use crate::crypto::{
     ct_eq, minecraft_server_hash, offline_uuid, verify_has_joined, SessionKeys264, X25519Keypair,
 };
-use crate::framing::{McConn, PacketLimiter, RawPacket};
+use crate::framing::{McConn, PacketLimiter, RawPacket, encode_packet_pre_cipher};
 use crate::haproxy::read_proxy_protocol;
 use crate::limbo::{
-    run_auth_limbo, run_bot_verify_limbo, run_reconnect_limbo, send_formatted_system_chat,
-    send_raw_json_system_chat, send_system_chat, transition_play_to_config, AuthLimboMode,
-    AuthLimboResult,
-    ReconnectLimboResult, RESTART_LIMBO_CHANNEL,
+    enqueue_formatted_system_chat, enqueue_raw_json_system_chat, enqueue_system_chat,
+    run_auth_limbo, run_bot_verify_limbo, run_reconnect_limbo, send_system_chat,
+    transition_play_to_config, AuthLimboMode, AuthLimboResult, ReconnectLimboResult,
+    RESTART_LIMBO_CHANNEL,
 };
 use crate::plhide::{filter_commands_packet_for, is_command_blocked_for};
-use crate::state::{ConnectedPlayerInfo, PlayerControl, ProxyState};
+use crate::state::{
+    ConnectedPlayerInfo, PlayerControl, ProxyState, S2cFrameCacheBegin, S2cFrameCacheContext,
+};
 use crate::status::handle_status_phase;
-use crate::telemetry_bridge::{encode_tcp_info_payload, sample_edge_tcp_info};
+use crate::telemetry_bridge::{
+    CLIENT_META_CHANNEL, EdgeClientMeta, TRANSLATOR_KIND_BEICHEN_VIA, TRANSLATOR_KIND_GEYSER,
+    TRANSLATOR_KIND_NATIVE, encode_client_meta_payload, encode_tcp_info_payload,
+    sample_edge_tcp_info,
+};
 
 /// Entrypoint spawned per accepted client TCP socket.
 pub async fn handle_client(state: Arc<ProxyState>, mut stream: TcpStream, raw_peer: SocketAddr) {
@@ -324,6 +330,10 @@ async fn drive_session(
     let was_offline_session_resume = matches!(
         decision,
         LoginDecision::OfflineAutoLogin { floodgate: false, .. }
+    );
+    let is_floodgate_login = matches!(
+        decision,
+        LoginDecision::OfflineAutoLogin { floodgate: true, .. }
     );
     let (use_online, mut uuid, mut needs_auth_limbo, pending_rename_from) = match decision {
         LoginDecision::Reject(reason) => {
@@ -981,6 +991,8 @@ async fn drive_session(
         });
     }
 
+    let is_bedrock = is_floodgate_login || ((uuid.as_u128() >> 64) == 0 && uuid != Uuid::nil());
+
     let result = run_backend_loop(
         &state,
         client,
@@ -989,7 +1001,9 @@ async fn drive_session(
         peer,
         uuid,
         &username,
+        session_id,
         use_online,
+        is_bedrock,
         properties,
         initial_routes,
         &mut ctrl_rx,
@@ -997,6 +1011,9 @@ async fn drive_session(
     )
     .await;
 
+    // Owner-guarded: if a newer session replaced this player, its
+    // hidden entry (tagged with the new session id) survives.
+    state.perms.clear_hidden(uuid, session_id);
     state.unregister_player_session(&username, session_id);
     state.auth.on_player_disconnect(&username, peer.ip()).await;
     result
@@ -1072,7 +1089,9 @@ async fn run_backend_loop(
     peer: SocketAddr,
     uuid: Uuid,
     username: &str,
+    session_id: u64,
     is_premium: bool,
+    is_bedrock: bool,
     mut properties: Vec<ProfileProperty>,
     mut candidate_servers: Vec<String>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
@@ -1339,6 +1358,8 @@ async fn run_backend_loop(
             peer,
             uuid,
             username,
+            session_id,
+            is_bedrock,
             &mut via,
             ctrl_rx,
             &mut active_resource_packs,
@@ -1912,6 +1933,247 @@ async fn bridge_configuration(
     Ok(ConfigBridgeOutcome::Completed)
 }
 
+/// Play S2C packet kinds whose Via translation is provably pure given
+/// `(src, dst, sections, min_y, biome_map)` and which mutate no per-session state:
+/// `LevelChunkWithLight` reads sections/min_y/biome_map, `ChunksBiomes` reads biome_map,
+/// and `LightUpdate`/`SectionBlocksUpdate` read only src/dst (plus the static
+/// global mappings). `BlockUpdate` is likewise pure, but a single-block update
+/// (~11 bytes) is never cache-eligible: it is excluded here and from `pure_s2c_ids`
+/// so it always takes the live path without hashing/probing. Stateful/filtered/
+/// intercepted kinds (Login, Commands, chat, payloads, ...) are never cacheable
+/// and always take the live per-session path.
+fn is_pure_cacheable_s2c(canon: PlayClientbound) -> bool {
+    matches!(
+        canon,
+        PlayClientbound::LevelChunkWithLight
+            | PlayClientbound::ChunksBiomes
+            | PlayClientbound::LightUpdate
+            | PlayClientbound::SectionBlocksUpdate
+    )
+}
+
+/// Minimum body sizes at which hashing + cache lookup can plausibly beat translating
+/// (+ deflating) a packet again for another session. Below these, translating the tiny
+/// packet directly is cheaper than hashing its body (and, for chunk kinds, the biome
+/// map) and probing the cache, so no cache work is done at all.
+const S2C_CACHE_MIN_CHUNK_BODY_BYTES: usize = 512;
+const S2C_CACHE_MIN_BULK_BODY_BYTES: usize = 1024;
+
+/// Whether a pure packet is worth a cache probe at all, by kind and body size.
+///
+/// - `LevelChunkWithLight`: chunk translation+deflate dominates hashing once the body
+///   clears a few hundred bytes; always preserved (all versions, compressed or not).
+/// - `ChunksBiomes`/`LightUpdate`/`SectionBlocksUpdate`: only bulk bodies (>= 1 KiB,
+///   >= 2 KiB uncompressed where framing is a plain copy and translation is mostly
+///   varint remapping) — small light/section updates go straight to live translation.
+///
+/// All other kinds — including `BlockUpdate`, which is not cache-eligible at all —
+/// return false at any body size.
+///
+/// Native-passthrough sessions never reach this check (the cache lives only on the
+/// translated path), so passthrough pays no hashing or probing cost.
+fn s2c_cache_worth_it(canon: PlayClientbound, body_len: usize, threshold: Option<usize>) -> bool {
+    let min_body = match canon {
+        PlayClientbound::LevelChunkWithLight => S2C_CACHE_MIN_CHUNK_BODY_BYTES,
+        PlayClientbound::ChunksBiomes
+        | PlayClientbound::LightUpdate
+        | PlayClientbound::SectionBlocksUpdate => S2C_CACHE_MIN_BULK_BODY_BYTES,
+        _ => return false,
+    };
+    let min_body = if threshold.is_none() {
+        min_body * 2
+    } else {
+        min_body
+    };
+    body_len >= min_body
+}
+
+/// One S2C cache follower packet parked while its single-flight leader
+/// finishes (N04). At most one exists per session: the play loop stops
+/// reading S2C while parked, so retained memory is bounded to the single
+/// frame already read from the backend socket. Parking instead of awaiting
+/// inside the S2C arm keeps the loop polling C2S movement/ACKs and control
+/// signals; exact ordering is preserved because the parked packet is
+/// delivered (cache hit, live leader translation, or deadline fallback)
+/// before any later S2C packet is read. If the session exits while parked
+/// (disconnect/kick/switch), dropping it cancels the wait — the leader and
+/// the cached flight are unaffected.
+struct PendingS2cCacheWait {
+    pkt_id: i32,
+    body: Bytes,
+    context: S2cFrameCacheContext,
+    digest: u64,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+}
+
+/// Upper bound on a parked follower wait. Leader translation is bounded CPU
+/// work with no awaits, so this only fires if a leader wedges; the follower
+/// then translates live (one duplicate translation) instead of stalling
+/// behind it forever.
+const S2C_FLIGHT_WAIT_BOUND: Duration = Duration::from_secs(5);
+
+enum S2cCacheAttempt {
+    /// Packet delivered to the client (cache hit or leader translation).
+    Handled,
+    /// Cache bypassed: caller runs the normal live-translation path.
+    LiveTranslate,
+    /// Identical flight in progress elsewhere: park until it completes.
+    WaitPending(PendingS2cCacheWait),
+}
+
+/// One non-awaiting attempt at delivering a cacheable S2C packet through the
+/// single-flight frame cache. Never sleeps: a follower is returned as
+/// [`S2cCacheAttempt::WaitPending`] for the play loop to park. Bounded
+/// internal retries cover the race where a flight completes between `begin`
+/// and subscription (the `watch` value is retained, so late subscribers
+/// observe completion via `borrow()` instead of waiting forever).
+#[allow(clippy::too_many_arguments)]
+fn attempt_s2c_cache(
+    state: &ProxyState,
+    via: &mut ViaSession,
+    client: &mut McConn,
+    username: &str,
+    backend_ver: ProtocolVersion,
+    client_ver: ProtocolVersion,
+    pkt_id: i32,
+    body: &Bytes,
+    digest: u64,
+    context: S2cFrameCacheContext,
+    deadline: tokio::time::Instant,
+) -> S2cCacheAttempt {
+    for _ in 0..4 {
+        match state
+            .s2c_frame_cache
+            .begin_with_digest(digest, &context, via.config.biome_map(), body)
+        {
+            S2cFrameCacheBegin::Hit(wire) => {
+                client.enqueue_raw_wire_frame(&wire);
+                return S2cCacheAttempt::Handled;
+            }
+            S2cFrameCacheBegin::Wait(done) => {
+                let done_rx = done.subscribe();
+                if *done_rx.borrow() {
+                    // Flight already finished: retry immediately (hit, next
+                    // leader, or bypass) instead of parking on a spent watch.
+                    continue;
+                }
+                return S2cCacheAttempt::WaitPending(PendingS2cCacheWait {
+                    pkt_id,
+                    body: body.clone(),
+                    context,
+                    digest,
+                    done_rx,
+                    deadline,
+                });
+            }
+            S2cFrameCacheBegin::Leader(guard) => {
+                // No cache lock is held here: translate + compress freely.
+                match via.translate_clientbound(Phase::Play, pkt_id, body) {
+                    Ok(translated) if translated.len() == 1 => {
+                        let wire = encode_packet_pre_cipher(
+                            translated[0].0,
+                            &translated[0].1,
+                            context.threshold,
+                            context.level,
+                        );
+                        client.enqueue_raw_wire_frame(&wire);
+                        // Move (no clone) the same `Bytes` into the cache.
+                        guard.complete(Some(wire));
+                    }
+                    Ok(translated) => {
+                        guard.complete(None);
+                        client.enqueue_packets_batch(&translated);
+                    }
+                    Err(e) => {
+                        guard.complete(None);
+                        tracing::warn!(
+                            player = %username,
+                            pkt_id,
+                            src = %backend_ver,
+                            dst = %client_ver,
+                            err = %e,
+                            "S2C play packet translation error (dropped packet to keep session alive)"
+                        );
+                    }
+                }
+                return S2cCacheAttempt::Handled;
+            }
+            S2cFrameCacheBegin::Bypass => return S2cCacheAttempt::LiveTranslate,
+        }
+    }
+    // Flights kept completing/restarting under us: give up on the cache for
+    // this packet rather than spin; live translation is always correct.
+    S2cCacheAttempt::LiveTranslate
+}
+
+/// Live translation for a parked cacheable packet whose flight wait timed
+/// out. Login secure-chat stripping and Commands filtering cannot apply:
+/// cacheable kinds are disjoint from every intercepted S2C id.
+#[allow(clippy::too_many_arguments)]
+fn live_translate_cacheable(
+    via: &mut ViaSession,
+    client: &mut McConn,
+    username: &str,
+    backend_ver: ProtocolVersion,
+    client_ver: ProtocolVersion,
+    pkt_id: i32,
+    body: &[u8],
+) {
+    match via.translate_clientbound(Phase::Play, pkt_id, body) {
+        Ok(translated) => client.enqueue_packets_batch(&translated),
+        Err(e) => tracing::warn!(
+            player = %username,
+            pkt_id,
+            src = %backend_ver,
+            dst = %client_ver,
+            err = %e,
+            "S2C play packet translation error (dropped packet to keep session alive)"
+        ),
+    }
+}
+
+/// Correlate a translated disconnect with the last dig and backend ack,
+/// without retaining positions, chat, identity, or arbitrary wire data.
+#[derive(Default)]
+struct DigTrace {
+    last: Option<(Instant, i32, i32)>,
+    ack: Option<i32>,
+    last_backend_id: Option<i32>,
+}
+
+impl DigTrace {
+    fn action(&mut self, now: Instant, mut body: &[u8], version: ProtocolVersion) {
+        use beichen_via::wire::{read_i64, read_u8, read_varint};
+        let Ok(action) = read_varint(&mut body) else { return };
+        let dig = if version >= ProtocolVersion::V26_3 {
+            matches!(action, 0 | 2 | 3)
+        } else {
+            matches!(action, 0..=2)
+        };
+        if !dig || read_i64(&mut body).is_err() || read_u8(&mut body).is_err() {
+            return;
+        }
+        if let Ok(sequence) = read_varint(&mut body) {
+            self.last = Some((now, action, sequence));
+            self.ack = None;
+            self.last_backend_id = None;
+        }
+    }
+
+    fn closed(&self, side: &'static str, version: ProtocolVersion) {
+        let Some((at, action, sequence)) = self.last else { return };
+        let elapsed = at.elapsed();
+        if elapsed <= Duration::from_secs(5) {
+            tracing::info!(
+                side, protocol = version.protocol(), action, sequence, ack = ?self.ack,
+                last_backend_id = ?self.last_backend_id, dig_age_ms = elapsed.as_millis() as u64,
+                "translated session closed shortly after mining"
+            );
+        }
+    }
+}
+
 /// Full-duplex Play-phase bridge with:
 /// - **Zero-copy fast path** when `via.is_passthrough()`
 /// - **Full bidirectional 769..=777 translation** via `beichen-via`
@@ -1932,6 +2194,8 @@ async fn bridge_play(
     peer: SocketAddr,
     uuid: Uuid,
     username: &str,
+    session_id: u64,
+    is_bedrock: bool,
     via: &mut ViaSession,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
     active_resource_packs: &mut bool,
@@ -1956,9 +2220,27 @@ async fn bridge_play(
     let b_transfer = maps.play_s2c(backend_ver, PlayClientbound::Transfer);
     let b_rp_push = maps.play_s2c(backend_ver, PlayClientbound::ResourcePackPush);
     let b_rp_pop = maps.play_s2c(backend_ver, PlayClientbound::ResourcePackPop);
+    // Raw backend ids of the provably pure broadcast kinds eligible for the S2C frame cache
+    // (disjoint from every intercepted id above). Native-passthrough sessions never consult
+    // this table (their packets take the passthrough branch), so skip even the one-time
+    // mapping lookups for them; the dummy entries are unreachable on that path.
+    let pure_s2c_ids: [(PlayClientbound, Option<i32>); 4] = if passthrough {
+        std::array::from_fn(|_| (PlayClientbound::LevelChunkWithLight, None))
+    } else {
+        [
+            PlayClientbound::LevelChunkWithLight,
+            PlayClientbound::ChunksBiomes,
+            PlayClientbound::LightUpdate,
+            PlayClientbound::SectionBlocksUpdate,
+        ]
+        .map(|canon| (canon, maps.play_s2c(backend_ver, canon)))
+    };
 
     let c_chat = maps.play_c2s(client_ver, PlayServerbound::Chat);
     let c_chat_session = maps.play_c2s(client_ver, PlayServerbound::ChatSessionUpdate);
+    let c_action = maps.play_c2s(client_ver, PlayServerbound::PlayerAction);
+    let b_block_ack = maps.play_s2c(backend_ver, PlayClientbound::BlockChangedAck);
+    let mut dig = DigTrace::default();
     let c_chat_ack = maps.play_c2s(client_ver, PlayServerbound::ChatAck);
     let c_cmd = maps.play_c2s(client_ver, PlayServerbound::ChatCommand);
     let c_signed_cmd = maps.play_c2s(client_ver, PlayServerbound::ChatCommandSigned);
@@ -2005,7 +2287,29 @@ async fn bridge_play(
     let client_raw_fd = client.raw_fd();
     let mut tcp_timer = tokio::time::interval(Duration::from_millis(tcp_info_interval_ms));
     tcp_timer.tick().await;
+    // Live permission refresh: a backend (re)entry forgets this session's
+    // vanish report (the new backend re-reports on join if still
+    // vanished), and the loop below watches the permission cache
+    // generation to re-announce command roots when a mid-session
+    // LuckPerms change lands. The caches hold at most one Commands
+    // packet: `last_commands_client` is the pre-filter client-format
+    // body (re-filtered on refresh — never retranslated, so Via state
+    // is untouched), `last_commands_sent` the filtered bytes last
+    // written (the diff-before-send guard).
+    // Owner-guarded by session id inside the cache: a replaced (stale)
+    // connection clears only its OWN entry, never its replacement's.
+    // Never resolve the owning id by username here — after a duplicate
+    // login the registry lookup would return the replacement's id.
+    state.perms.clear_hidden(uuid, session_id);
+    let mut perm_timer = tokio::time::interval(Duration::from_secs(1));
+    perm_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    perm_timer.tick().await;
+    let mut last_perm_gen = state.perms.generation();
+    let mut last_commands_client: Option<Vec<(i32, Bytes)>> = None;
+    let mut last_commands_sent: Option<Vec<(i32, Bytes)>> = None;
     let mut last_client_rx = Instant::now();
+    // Parked S2C single-flight follower (N04); see `PendingS2cCacheWait`.
+    let mut pending_wait: Option<PendingS2cCacheWait> = None;
 
     let mut backend = backend;
     let mut seen_login = false;
@@ -2033,8 +2337,35 @@ async fn bridge_play(
             || Some(id) == c_signed_cmd
     };
 
+    // Authenticated edge client metadata -> backend (`beichen:client_meta`), once per
+    // backend leg. The real pre-translation protocol + Bedrock/Floodgate origin,
+    // HMAC-signed with the forwarding secret the backend verifies (`tcp_info_secret`,
+    // falling back to the same Velocity secret). This write originates on the trusted
+    // proxy->backend leg only: client-sent frames on this channel are reserved and
+    // dropped by `inspect_c2s_custom_payload` in every phase (config + play,
+    // translated and raw-passthrough alike), so a client can neither forge nor
+    // replay another session's signed meta through the proxy. No secret (legacy
+    // forwarding only) -> send nothing; the backend falls back to its handshake.
+    if !fwd_secret.is_empty()
+        && let Some(cp_id) = b_c2s_custom_payload
+    {
+        let meta = build_edge_client_meta(client_ver, is_bedrock, passthrough);
+        let signed = encode_client_meta_payload(&meta, &fwd_secret);
+        let mut body = Vec::with_capacity(CLIENT_META_CHANNEL.len() + signed.len() + 8);
+        mc_protocol::write_utf8(&mut body, CLIENT_META_CHANNEL, 32767);
+        body.extend_from_slice(&signed);
+        backend.enqueue_packet(cp_id, &body);
+    }
+
     loop {
-        let allow_s2c_read = !client.write_backpressured();
+        let has_pending_wait = pending_wait.is_some();
+        let pending_deadline = pending_wait
+            .as_ref()
+            .map(|p| p.deadline)
+            .unwrap_or_else(tokio::time::Instant::now);
+        // While a follower packet is parked, later S2C packets must not be
+        // read ahead of it (exact ordering); C2S/control stay ungated.
+        let allow_s2c_read = !has_pending_wait && !client.write_backpressured();
         let allow_c2s_read = !backend.write_backpressured();
         tokio::select! {
             // 1. External control signals (/send, /alert, /ban, /kick, /skin, ConnectOther, duplicate kick)
@@ -2047,21 +2378,21 @@ async fn bridge_play(
                     }
                     PlayerControl::SendSystemChat(msg) => {
                         if seen_login {
-                            let _ = send_system_chat(state, client, client_ver, &msg).await;
+                            enqueue_system_chat(state, client, client_ver, &msg);
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendSystemChat(msg));
                         }
                     }
                     PlayerControl::SendFormattedChat(msg) => {
                         if seen_login {
-                            let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+                            enqueue_formatted_system_chat(client, client_ver, &msg);
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendFormattedChat(msg));
                         }
                     }
                     PlayerControl::SendRawJsonChat(raw_json) => {
                         if seen_login {
-                            let _ = send_raw_json_system_chat(client, client_ver, &raw_json).await;
+                            enqueue_raw_json_system_chat(client, client_ver, &raw_json);
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendRawJsonChat(raw_json));
                         }
@@ -2085,7 +2416,7 @@ async fn bridge_play(
                             let mut msg = Vec::with_capacity(channel.len() + payload.len() + 8);
                             mc_protocol::write_utf8(&mut msg, &channel, 32767);
                             msg.extend_from_slice(&payload);
-                            let _ = backend.write_packet(cp_id, &msg).await;
+                            backend.enqueue_packet(cp_id, &msg);
                         }
                     }
                 }
@@ -2098,18 +2429,132 @@ async fn bridge_play(
                     let mut body = Vec::with_capacity(tcp_info_channel.len() + signed.len() + 8);
                     mc_protocol::write_utf8(&mut body, &tcp_info_channel, 32767);
                     body.extend_from_slice(&signed);
-                    if backend.write_packet(cp_id, &body).await.is_ok() {
-                        state.metrics.tcp_info_frames_sent.fetch_add(1, Ordering::Relaxed);
+                    backend.enqueue_packet(cp_id, &body);
+                    state.metrics.tcp_info_frames_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            // 2a. Live permission refresh: the cache generation only
+            // moves on a real LuckPerms sync/reload, so sessions pay one
+            // atomic load per second and re-filter at most one cached
+            // Commands packet per change — sent only when the filtered
+            // bytes actually differ (never a per-second full tree, never
+            // a retranslation: the cached bodies are already in client
+            // format, so Via state is untouched).
+            _ = perm_timer.tick() => {
+                let generation = state.perms.generation();
+                if generation != last_perm_gen {
+                    last_perm_gen = generation;
+                    if let Some(client_bodies) = last_commands_client.as_ref().filter(|b| !b.is_empty()) {
+                        let bypass = state.perms.has_permission(uuid, username, &plhide_cfg.bypass_permission);
+                        let user_groups = state.perms.user_groups(uuid, username);
+                        let announced = announced_proxy_commands(state, server_name, uuid, username);
+                        let mut refreshed: Vec<(i32, Bytes)> = Vec::with_capacity(client_bodies.len());
+                        for (tid, body) in client_bodies {
+                            let sent = filter_commands_packet_for(
+                                body,
+                                client_ver,
+                                &plhide_cfg,
+                                &user_groups,
+                                bypass,
+                                announce_cmds,
+                                &announced,
+                            )
+                            .map(Bytes::from)
+                            .unwrap_or_else(|| body.clone());
+                            refreshed.push((*tid, sent));
+                        }
+                        if last_commands_sent.as_ref() != Some(&refreshed) {
+                            // Queue, never drain: a synchronous flush here
+                            // would park the whole select loop until a slow
+                            // or stalled client reader empties its socket
+                            // buffer, starving every C2S packet behind it.
+                            // The queued bytes flush from the client
+                            // `poll_io` arm on write readiness (in exact
+                            // queue order behind everything already
+                            // pending), and a write failure there still
+                            // surfaces as a client disconnect.
+                            for (tid, body) in &refreshed {
+                                client.enqueue_packet(*tid, body);
+                            }
+                            last_commands_sent = Some(refreshed);
+                        }
                     }
                 }
             }
 
-            // 3. Backend -> Client packets + non-blocking C2S flush (full-duplex)
-            b_res = backend.poll_io(allow_s2c_read) => {
+            // 2b. Parked S2C cache follower (N04): the single-flight leader
+            // finished — deliver the parked packet now. C2S and control were
+            // polled normally while parked; S2C reads stayed gated above so
+            // this packet keeps its exact place in the outbound order.
+            _wait_done = async {
+                match pending_wait.as_mut() {
+                    Some(p) => {
+                        let _ = p.done_rx.changed().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if has_pending_wait => {
+                let parked = pending_wait.take().expect("guarded by has_pending_wait");
+                match attempt_s2c_cache(
+                    state,
+                    via,
+                    client,
+                    username,
+                    backend_ver,
+                    client_ver,
+                    parked.pkt_id,
+                    &parked.body,
+                    parked.digest,
+                    parked.context,
+                    parked.deadline,
+                ) {
+                    S2cCacheAttempt::Handled => {}
+                    S2cCacheAttempt::LiveTranslate => live_translate_cacheable(
+                        via,
+                        client,
+                        username,
+                        backend_ver,
+                        client_ver,
+                        parked.pkt_id,
+                        &parked.body,
+                    ),
+                    S2cCacheAttempt::WaitPending(new_parked) => {
+                        pending_wait = Some(new_parked);
+                    }
+                }
+            }
+
+            // 2c. Parked follower deadline (N04): leader wedged — translate
+            // live once instead of stalling this session's S2C forever.
+            _ = tokio::time::sleep_until(pending_deadline), if has_pending_wait => {
+                let parked = pending_wait.take().expect("guarded by has_pending_wait");
+                tracing::warn!(
+                    player = %username,
+                    pkt_id = parked.pkt_id,
+                    "S2C cache follower wait exceeded bound; translating live"
+                );
+                live_translate_cacheable(
+                    via,
+                    client,
+                    username,
+                    backend_ver,
+                    client_ver,
+                    parked.pkt_id,
+                    &parked.body,
+                );
+            }
+
+            // 3. Backend -> Client packets + non-blocking C2S flush (full-duplex).
+            // Keep flushing queued C2S bytes even while S2C reads are gated on a parked
+            // single-flight follower (N04) or client backpressure; `allow_s2c_read`
+            // guarantees no subsequent S2C frame is read out of order.
+            b_res = backend.poll_io(allow_s2c_read), if allow_s2c_read || backend.has_pending_writes() => {
                 let first_frame = match b_res {
                     Ok(crate::framing::ConnIoEvent::Flushed) => continue,
                     Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
                     Ok(crate::framing::ConnIoEvent::Frame(None)) => {
+                        dig.closed("backend_eof", client_ver);
                         let idle = last_client_rx.elapsed();
                         if is_client_timeout_disconnect("EOF", idle) {
                             return Ok(PlayLoopExit::ClientTimedOut {
@@ -2126,6 +2571,7 @@ async fn bridge_play(
                         });
                     }
                     Err(e) => {
+                        dig.closed("backend_io", client_ver);
                         let reason = e.to_string();
                         let idle = last_client_rx.elapsed();
                         if is_client_timeout_disconnect(&reason, idle) {
@@ -2191,12 +2637,19 @@ async fn bridge_play(
                     continue;
                 };
                 let pkt = frame.into_raw_packet()?;
+                if !passthrough {
+                    dig.last_backend_id = Some(pkt.id);
+                    if Some(pkt.id) == b_block_ack {
+                        dig.ack = beichen_via::wire::read_varint(&mut pkt.body.as_ref()).ok();
+                    }
+                }
 
                 // Intercept backend Play Disconnect:
                 // 1. Silent client / keepalive timeout -> ClientTimedOut (skip failover / Limbo)
                 // 2. Shutdown / restart reason -> BackendDropped (enter Restart-Limbo)
                 // 3. Explicit player kick (ban, whitelist, /kick, anticheat) -> pass through cleanly!
                 if Some(pkt.id) == b_disconnect {
+                    dig.closed("backend_disconnect", client_ver);
                     let reason = extract_disconnect_text(&pkt.body, backend_ver);
                     let idle = last_client_rx.elapsed();
                     if is_client_timeout_disconnect(&reason, idle) {
@@ -2284,6 +2737,35 @@ async fn bridge_play(
                             // Never leak internal proxy control messages to the Minecraft client!
                             continue;
                         }
+                        // Backend-reported vanish state (`beichen:vanish`, payload
+                        // `<uuid>|1` / `<uuid>|0`): bound to THIS session's player
+                        // only — reports naming anyone else are ignored, and the
+                        // C2S direction is reserved-dropped (see
+                        // `is_proxy_reserved_c2s_channel`), so clients can never
+                        // forge vanish state. Consumed here, never forwarded.
+                        // The report is applied under THIS connection's owning
+                        // session id, and only while that session is still the
+                        // registered one for the username: a replaced (stale)
+                        // connection whose backend re-reports late must not bind
+                        // its state to the replacement session that a by-name
+                        // registry lookup would now return.
+                        if channel == VANISH_CHANNEL {
+                            if let Ok(payload) = std::str::from_utf8(r)
+                                && let Some((raw_uuid, verb)) = payload.split_once('|')
+                                && let Ok(subject) = Uuid::parse_str(raw_uuid.trim())
+                                && subject == uuid
+                                && state
+                                    .find_player(username)
+                                    .is_some_and(|p| p.session_id == session_id)
+                            {
+                                match verb.trim() {
+                                    "1" => state.perms.set_hidden(uuid, session_id),
+                                    "0" => state.perms.set_visible(uuid, session_id),
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
                         if bungee_enabled && (channel == BUNGEECORD_CHANNEL || channel == "BungeeCord") {
                             match handle_bungee_plugin_message(state, username, uuid, peer, server_name, r) {
                                 BungeeAction::None => {}
@@ -2301,7 +2783,7 @@ async fn bridge_play(
                                         let mut msg = Vec::with_capacity(channel.len() + reply_bytes.len() + 8);
                                         mc_protocol::write_utf8(&mut msg, &channel, 32767);
                                         msg.extend_from_slice(&reply_bytes);
-                                        let _ = backend.write_packet(cp_id, &msg).await;
+                                        backend.enqueue_packet(cp_id, &msg);
                                     }
                                 }
                             }
@@ -2334,12 +2816,17 @@ async fn bridge_play(
                         {
                             client.enqueue_packets_batch(&translated);
                         } else {
-                            client.write_packet(disguised_id, &disguised_body).await?;
+                            // Queued like the translated branch above: never
+                            // synchronously drain the client socket inside
+                            // the play select loop (a stalled reader would
+                            // starve C2S). Write errors still surface from
+                            // the client `poll_io` arm as a disconnect.
+                            client.enqueue_packet(disguised_id, &disguised_body);
                         }
                         if let Some(ack_id) = b_c2s_chat_ack {
                             let mut ack_body = Vec::with_capacity(2);
                             VarInt(1).encode(&mut ack_body);
-                            let _ = backend.write_packet(ack_id, &ack_body).await;
+                            backend.enqueue_packet(ack_id, &ack_body);
                         }
                         continue;
                     }
@@ -2355,11 +2842,12 @@ async fn bridge_play(
                         && backend_ver >= ProtocolVersion::V1_20_5
                         && let Some(stripped) = strip_login_enforces_secure_chat(&pkt.body)
                     {
-                        client.write_packet(pkt.id, &stripped).await?;
+                        client.enqueue_packet(pkt.id, &stripped);
                     } else if Some(pkt.id) == b_commands {
                         let bypass = state.perms.has_permission(uuid, username, &plhide_cfg.bypass_permission);
                         let user_groups = state.perms.user_groups(uuid, username);
-                        let announced = announced_proxy_commands(state, server_name);
+                        let announced = announced_proxy_commands(state, server_name, uuid, username);
+                        last_commands_client = Some(vec![(pkt.id, pkt.body.clone())]);
                         if let Some(filtered) = filter_commands_packet_for(
                             &pkt.body,
                             client_ver,
@@ -2369,60 +2857,144 @@ async fn bridge_play(
                             announce_cmds,
                             &announced,
                         ) {
-                            client.write_packet(pkt.id, &filtered).await?;
+                            last_commands_sent = Some(vec![(pkt.id, Bytes::copy_from_slice(&filtered))]);
+                            client.enqueue_packet(pkt.id, &filtered);
                         } else {
-                            client.write_packet(pkt.id, &pkt.body).await?;
+                            last_commands_sent = last_commands_client.clone();
+                            client.enqueue_packet(pkt.id, &pkt.body);
                         }
                     } else {
                         client.enqueue_packet(pkt.id, &pkt.body);
                     }
                 } else {
                     state.metrics.packets_translated.fetch_add(1, Ordering::Relaxed);
-                    match via.translate_clientbound(Phase::Play, pkt.id, &pkt.body) {
-                        Ok(mut translated) => {
-                            if strip_chat_signing
-                                && is_backend_login
-                                && client_ver >= ProtocolVersion::V1_20_5
-                            {
-                                for (tid, tbody) in &mut translated {
-                                    if Some(*tid) == c_login
-                                        && let Some(stripped) =
-                                            strip_login_enforces_secure_chat(tbody)
-                                    {
-                                        *tbody = stripped;
-                                    }
-                                }
+                    // Pure *bulk* broadcast packets reuse the cross-session cache of translated,
+                    // compressed, PRE-cipher wire frames. The cache key is the exact context
+                    // those translators read (versions + raw id, sections, min_y, full biome-map
+                    // content, recipient threshold+level, full input body), bucketed by a keyed
+                    // digest computed before any lock; exact equality decides sharing. Tiny
+                    // packets and ineligible kinds (every single `BlockUpdate`) skip the cache
+                    // entirely — see `is_pure_cacheable_s2c` / `s2c_cache_worth_it` — because
+                    // hashing would cost more than translating.
+                    // Hits enqueue through the usual per-connection encrypting queue, so wire
+                    // bytes, metrics and backpressure behave exactly as the live path. Login
+                    // secure-chat stripping and Commands filtering can never apply here
+                    // (disjoint packet ids).
+                    let cacheable = !is_s2c_intercepted(pkt.id)
+                        && pure_s2c_ids.iter().any(|&(canon, id)| {
+                            id == Some(pkt.id)
+                                && is_pure_cacheable_s2c(canon)
+                                && s2c_cache_worth_it(canon, pkt.body.len(), client.compression_threshold())
+                        });
+                    let mut cache_handled = false;
+                    if cacheable {
+                        let context = S2cFrameCacheContext {
+                            backend_ver,
+                            client_ver,
+                            src_packet_id: pkt.id,
+                            sections: via.play.sections(),
+                            min_y: via.play.min_y(),
+                            threshold: client.compression_threshold(),
+                            level: client.compression_level(),
+                        };
+                        let biome_map = via.config.biome_map();
+                        // Keyed digest before the cache lock; computed once here and reused
+                        // across single-flight retries instead of re-hashing this body.
+                        let digest =
+                            state.s2c_frame_cache.s2c_frame_digest(&context, biome_map, &pkt.body);
+                        // Non-blocking single attempt (N04): hits/leaders deliver
+                        // now, bypasses fall through to live translation below,
+                        // and followers park in `pending_wait` — the select loop
+                        // keeps polling C2S/control instead of awaiting the
+                        // leader here. `pkt.body` is borrowed as a slice for the
+                        // attempt (a parked follower holds one `Bytes` refcount
+                        // clone), so the cache never pins the parent decoder
+                        // frame's backing through this packet.
+                        match attempt_s2c_cache(
+                            state,
+                            via,
+                            client,
+                            username,
+                            backend_ver,
+                            client_ver,
+                            pkt.id,
+                            &pkt.body,
+                            digest,
+                            context,
+                            tokio::time::Instant::now() + S2C_FLIGHT_WAIT_BOUND,
+                        ) {
+                            S2cCacheAttempt::Handled => cache_handled = true,
+                            S2cCacheAttempt::LiveTranslate => {}
+                            S2cCacheAttempt::WaitPending(parked) => {
+                                pending_wait = Some(parked);
+                                cache_handled = true;
                             }
-                            if Some(pkt.id) == b_commands {
-                                let bypass = state.perms.has_permission(uuid, username, &plhide_cfg.bypass_permission);
-                                let user_groups = state.perms.user_groups(uuid, username);
-                                for (tid, tbody) in &mut translated {
-                                    if Some(*tid) == c_commands
-                                        && let Some(filtered) = filter_commands_packet_for(
-                                            tbody,
-                                            client_ver,
-                                            &plhide_cfg,
-                                            &user_groups,
-                                            bypass,
-                                            announce_cmds,
-                                            &announced_proxy_commands(state, server_name),
-                                        )
-                                    {
-                                        *tbody = filtered;
-                                    }
-                                }
-                            }
-                            client.enqueue_packets_batch(&translated);
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                player = %username,
-                                pkt_id = pkt.id,
-                                src = %backend_ver,
-                                dst = %client_ver,
-                                err = %e,
-                                "S2C play packet translation error (dropped packet to keep session alive)"
-                            );
+                    }
+                    if !cache_handled {
+                        match via.translate_clientbound(Phase::Play, pkt.id, &pkt.body) {
+                            Ok(mut translated) => {
+                                if strip_chat_signing
+                                    && is_backend_login
+                                    && client_ver >= ProtocolVersion::V1_20_5
+                                {
+                                    for (tid, tbody) in &mut translated {
+                                        if Some(*tid) == c_login
+                                            && let Some(stripped) =
+                                                strip_login_enforces_secure_chat(tbody)
+                                        {
+                                            *tbody = stripped;
+                                        }
+                                    }
+                                }
+                                if Some(pkt.id) == b_commands {
+                                    let bypass = state.perms.has_permission(uuid, username, &plhide_cfg.bypass_permission);
+                                    let user_groups = state.perms.user_groups(uuid, username);
+                                    // Pre-filter client-format bodies, cached for
+                                    // permission-refresh re-filtering only (the
+                                    // translated bodies are never retranslated).
+                                    last_commands_client = Some(
+                                        translated
+                                            .iter()
+                                            .filter(|(tid, _)| Some(*tid) == c_commands)
+                                            .map(|(tid, body)| (*tid, Bytes::copy_from_slice(body)))
+                                            .collect(),
+                                    );
+                                    for (tid, tbody) in &mut translated {
+                                        if Some(*tid) == c_commands
+                                            && let Some(filtered) = filter_commands_packet_for(
+                                                tbody,
+                                                client_ver,
+                                                &plhide_cfg,
+                                                &user_groups,
+                                                bypass,
+                                                announce_cmds,
+                                                &announced_proxy_commands(state, server_name, uuid, username),
+                                            )
+                                        {
+                                            *tbody = filtered;
+                                        }
+                                    }
+                                    last_commands_sent = Some(
+                                        translated
+                                            .iter()
+                                            .filter(|(tid, _)| Some(*tid) == c_commands)
+                                            .map(|(tid, body)| (*tid, Bytes::copy_from_slice(body)))
+                                            .collect(),
+                                    );
+                                }
+                                client.enqueue_packets_batch(&translated);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    player = %username,
+                                    pkt_id = pkt.id,
+                                    src = %backend_ver,
+                                    dst = %client_ver,
+                                    err = %e,
+                                    "S2C play packet translation error (dropped packet to keep session alive)"
+                                );
+                            }
                         }
                     }
                 }
@@ -2434,13 +3006,13 @@ async fn bridge_play(
                     for pending_ctrl in deferred_pre_login_chat.drain(..) {
                         match pending_ctrl {
                             PlayerControl::SendSystemChat(msg) => {
-                                let _ = send_system_chat(state, client, client_ver, &msg).await;
+                                enqueue_system_chat(state, client, client_ver, &msg);
                             }
                             PlayerControl::SendFormattedChat(msg) => {
-                                let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+                                enqueue_formatted_system_chat(client, client_ver, &msg);
                             }
                             PlayerControl::SendRawJsonChat(raw_json) => {
-                                let _ = send_raw_json_system_chat(client, client_ver, &raw_json).await;
+                                enqueue_raw_json_system_chat(client, client_ver, &raw_json);
                             }
                             _ => {}
                         }
@@ -2450,8 +3022,7 @@ async fn bridge_play(
                 // AuthMe-style `welcome-messages` / `welcome.txt` delivered once on initial backend join!
                 if is_backend_login && !*welcome_sent {
                     *welcome_sent = true;
-                    deliver_welcome_messages(state, client, client_ver, username, server_name, peer)
-                        .await?;
+                    deliver_welcome_messages(state, client, client_ver, username, server_name, peer);
                 }
             }
 
@@ -2460,7 +3031,14 @@ async fn bridge_play(
                 let first_frame = match c_res {
                     Ok(crate::framing::ConnIoEvent::Flushed) => continue,
                     Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
-                    Ok(crate::framing::ConnIoEvent::Frame(None)) | Err(_) => return Ok(PlayLoopExit::ClientDisconnected),
+                    Ok(crate::framing::ConnIoEvent::Frame(None)) => {
+                        dig.closed("client_eof", client_ver);
+                        return Ok(PlayLoopExit::ClientDisconnected);
+                    }
+                    Err(_) => {
+                        dig.closed("client_io", client_ver);
+                        return Ok(PlayLoopExit::ClientDisconnected);
+                    }
                 };
                 last_client_rx = Instant::now();
 
@@ -2496,8 +3074,12 @@ async fn bridge_play(
                     continue;
                 };
                 let Ok(pkt) = frame.into_raw_packet() else {
+                    dig.closed("client_frame", client_ver);
                     return Ok(PlayLoopExit::ClientDisconnected);
                 };
+                if !passthrough && Some(pkt.id) == c_action {
+                    dig.action(last_client_rx, &pkt.body, client_ver);
+                }
 
                 // Security: strip client-forged proxy-reserved channels (`beichen:tcp_info`, `bungeecord:main`,
                 // `BungeeCord`, `sr:messagechannel`, `velocity:player_info`, `beichen:restart_limbo`),
@@ -2527,14 +3109,36 @@ async fn bridge_play(
                 // Tab-complete rate limit (`advanced.tab-complete-rate-limit`), PlHide tab block,
                 // AND native live argument tab-completion for all proxy/auth/ban/skin commands!
                 if Some(pkt.id) == c_tab_complete {
-                    if !tab_limiter.allow() {
-                        continue;
-                    }
                     let mut tr = pkt.body.as_ref();
                     if let (Ok(tx_id), Ok(cmd_input)) = (
                         VarInt::decode(&mut tr).map(|v| v.0),
                         mc_protocol::read_utf8(&mut tr, 32500),
                     ) {
+                        if !tab_limiter.allow() {
+                            // Over the limit: answer this request id with an empty
+                            // result instead of dropping it silently — a dropped
+                            // response leaves the client's completion state hanging
+                            // until the next keystroke, while an empty answer lets
+                            // typing recover immediately once the window clears.
+                            // Guard with `!client.write_backpressured()` so a stalled
+                            // client flooding tab-complete cannot grow `write_buf`
+                            // unboundedly. The limit itself is unchanged (C06).
+                            if !client.write_backpressured()
+                                && let Some(sugg_id) =
+                                    maps.play_s2c(client_ver, PlayClientbound::CommandSuggestions)
+                            {
+                                let resp = mc_protocol::packets::play_clientbound_ui::CommandSuggestions {
+                                    id: tx_id,
+                                    start: cmd_input.encode_utf16().count() as i32,
+                                    length: 0,
+                                    suggestions: Vec::new(),
+                                };
+                                let mut out = Vec::with_capacity(16);
+                                resp.encode(&mut out);
+                                client.enqueue_packet(sugg_id, &out);
+                            }
+                            continue;
+                        }
                         if plhide_cfg.enabled
                             && !state
                                 .perms
@@ -2557,12 +3161,12 @@ async fn bridge_play(
                                 };
                                 let mut out = Vec::with_capacity(16);
                                 resp.encode(&mut out);
-                                let _ = client.write_packet(sugg_id, &out).await;
+                                client.enqueue_packet(sugg_id, &out);
                             }
                             continue;
                         }
                         if let Some((start, length, suggestions)) =
-                            complete_proxy_command(state, uuid, username, &cmd_input)
+                            complete_proxy_command(state, uuid, username, server_name, &cmd_input)
                         {
                             if let Some(sugg_id) =
                                 maps.play_s2c(client_ver, PlayClientbound::CommandSuggestions)
@@ -2583,7 +3187,7 @@ async fn bridge_play(
                                 };
                                 let mut out = Vec::with_capacity(64);
                                 resp.encode(&mut out);
-                                let _ = client.write_packet(sugg_id, &out).await;
+                                client.enqueue_packet(sugg_id, &out);
                             }
                             continue;
                         }
@@ -2596,26 +3200,26 @@ async fn bridge_play(
                     && let Ok(Some(mute)) = state.bans.check_active_mute(username, uuid).await
                 {
                     state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
-                    let _ = send_system_chat(
+                    enqueue_system_chat(
                         state,
                         client,
                         client_ver,
                         &state.bans.format_mute_notice(&mute, now_millis()),
-                    )
-                    .await;
+                    );
                     continue;
                 }
 
                 // Intercept commands: rate-limit -> mute command check -> PlHide -> proxy/auth/ban commands!
                 if Some(pkt.id) == c_cmd || Some(pkt.id) == c_signed_cmd {
                     if !cmd_limiter.allow() {
-                        let _ = send_system_chat(
-                            state,
-                            client,
-                            client_ver,
-                            "[北辰] Estás enviando comandos demasiado rápido / Sending commands too fast.",
-                        )
-                        .await;
+                        if !client.write_backpressured() {
+                            enqueue_system_chat(
+                                state,
+                                client,
+                                client_ver,
+                                "[北辰] Estás enviando comandos demasiado rápido / Sending commands too fast.",
+                            );
+                        }
                         continue;
                     }
 
@@ -2632,13 +3236,12 @@ async fn bridge_play(
                             && let Ok(Some(mute)) = state.bans.check_active_mute(username, uuid).await
                         {
                             state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
-                            let _ = send_system_chat(
+                            enqueue_system_chat(
                                 state,
                                 client,
                                 client_ver,
                                 &state.bans.format_mute_notice(&mute, now_millis()),
-                            )
-                            .await;
+                            );
                             continue;
                         }
 
@@ -2650,7 +3253,7 @@ async fn bridge_play(
                                 &state.perms.user_groups(uuid, username),
                             )
                         {
-                            let _ = send_system_chat(state, client, client_ver, "Unknown or incomplete command.").await;
+                            enqueue_system_chat(state, client, client_ver, "Unknown or incomplete command.");
                             continue;
                         }
 
@@ -2658,33 +3261,37 @@ async fn bridge_play(
                             CommandOutcome::PassToBackend => {}
                             CommandOutcome::Handled(lines) => {
                                 for line in lines {
-                                    let _ = send_system_chat(state, client, client_ver, &line).await;
+                                    enqueue_system_chat(state, client, client_ver, &line);
                                 }
                                 continue;
                             }
                             CommandOutcome::SwitchServer { target, message } => {
-                                let _ = send_system_chat(state, client, client_ver, &message).await;
+                                enqueue_system_chat(state, client, client_ver, &message);
+                                let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::SwitchTo(target));
                             }
                             CommandOutcome::RefreshSkin { properties, messages } => {
                                 for line in messages {
-                                    let _ = send_system_chat(state, client, client_ver, &line).await;
+                                    enqueue_system_chat(state, client, client_ver, &line);
                                 }
+                                let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::RefreshSkin(properties));
                             }
                             CommandOutcome::Kick { messages, reason } => {
                                 for line in messages {
-                                    let _ = send_system_chat(state, client, client_ver, &line).await;
+                                    enqueue_system_chat(state, client, client_ver, &line);
                                 }
+                                let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::Kicked(reason));
                             }
                             CommandOutcome::LogoutToLimbo { messages } => {
                                 for line in messages {
-                                    let _ = send_system_chat(state, client, client_ver, &line).await;
+                                    enqueue_system_chat(state, client, client_ver, &line);
                                 }
+                                let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::LogoutToLimbo);
                             }
@@ -2701,14 +3308,7 @@ async fn bridge_play(
                         && let Some(b_cmd_id) = b_c2s_cmd
                         && let Some(unsigned_body) = signed_command_to_unsigned_body(&pkt.body)
                     {
-                        if backend.write_packet(b_cmd_id, &unsigned_body).await.is_err() {
-                            let _ = client.flush_all_pending().await;
-                            return Ok(PlayLoopExit::BackendDropped {
-                                server: server_name.to_owned(),
-                                addr: server_addr.to_owned(),
-                                reason: "write failed".to_owned(),
-                            });
-                        }
+                        backend.enqueue_packet(b_cmd_id, &unsigned_body);
                         continue;
                     }
                     if Some(pkt.id) == c_chat
@@ -2716,26 +3316,13 @@ async fn bridge_play(
                     {
                         if passthrough {
                             state.metrics.packets_passthrough.fetch_add(1, Ordering::Relaxed);
-                            if backend.write_packet(pkt.id, &stripped).await.is_err() {
-                                let _ = client.flush_all_pending().await;
-                                return Ok(PlayLoopExit::BackendDropped {
-                                    server: server_name.to_owned(),
-                                    addr: server_addr.to_owned(),
-                                    reason: "write failed".to_owned(),
-                                });
-                            }
+                            backend.enqueue_packet(pkt.id, &stripped);
                         } else {
                             state.metrics.packets_translated.fetch_add(1, Ordering::Relaxed);
                             if let Ok(translated) =
                                 via.translate_serverbound(Phase::Play, pkt.id, &stripped)
-                                && backend.write_packets_batch(&translated).await.is_err()
                             {
-                                let _ = client.flush_all_pending().await;
-                                return Ok(PlayLoopExit::BackendDropped {
-                                    server: server_name.to_owned(),
-                                    addr: server_addr.to_owned(),
-                                    reason: "write failed".to_owned(),
-                                });
+                                backend.enqueue_packets_batch(&translated);
                             }
                         }
                         continue;
@@ -2785,17 +3372,17 @@ fn requires_mandatory_totp(
     state.perms.has_permission(uuid, username, req_perm)
 }
 
-async fn deliver_welcome_messages(
+fn deliver_welcome_messages(
     state: &Arc<ProxyState>,
     client: &mut McConn,
     client_ver: ProtocolVersion,
     username: &str,
     server_name: &str,
     peer: SocketAddr,
-) -> Result<()> {
+) {
     let templates = state.welcome_templates.read().clone();
     if templates.is_empty() {
-        return Ok(());
+        return;
     }
     let (max_players, broadcast, delay_ms) = {
         let cfg = state.config.read();
@@ -2818,7 +3405,7 @@ async fn deliver_welcome_messages(
         },
     );
     if lines.is_empty() {
-        return Ok(());
+        return;
     }
     if delay_ms > 0 {
         let st = Arc::clone(state);
@@ -2837,7 +3424,7 @@ async fn deliver_welcome_messages(
         });
     } else if broadcast {
         for line in &lines {
-            send_formatted_system_chat(client, client_ver, line).await?;
+            enqueue_formatted_system_chat(client, client_ver, line);
         }
         for p in state.all_players() {
             if !p.username.eq_ignore_ascii_case(username) {
@@ -2850,10 +3437,9 @@ async fn deliver_welcome_messages(
         }
     } else {
         for line in &lines {
-            send_formatted_system_chat(client, client_ver, line).await?;
+            enqueue_formatted_system_chat(client, client_ver, line);
         }
     }
-    Ok(())
 }
 
 async fn send_login_disconnect(client: &mut McConn, reason: &str) -> Result<()> {
@@ -2990,6 +3576,1100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dig_trace_distinguishes_legacy_stop_from_drop_and_ignores_truncation() {
+        let mut dig = DigTrace::default();
+        let now = Instant::now();
+        let mut body = [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x80, 1];
+        dig.action(now, &body, ProtocolVersion::V1_21_4);
+        body[0] = 3;
+        dig.action(now, &body, ProtocolVersion::V1_21_4);
+        dig.action(now, &body[..11], ProtocolVersion::V26_4);
+        assert_eq!(dig.last, Some((now, 2, 128)));
+        dig.ack = Some(128);
+        dig.last_backend_id = Some(7);
+        body[10] = 0x81;
+        dig.action(now, &body, ProtocolVersion::V26_4);
+        assert_eq!(dig.last, Some((now, 3, 129)));
+        assert_eq!((dig.ack, dig.last_backend_id), (None, None));
+    }
+
+    #[test]
+    fn pure_cacheable_s2c_classification() {
+        for canon in [
+            PlayClientbound::LevelChunkWithLight,
+            PlayClientbound::ChunksBiomes,
+            PlayClientbound::LightUpdate,
+            PlayClientbound::SectionBlocksUpdate,
+        ] {
+            assert!(is_pure_cacheable_s2c(canon), "{canon:?} must be cacheable");
+        }
+        for canon in [
+            PlayClientbound::BlockUpdate,
+            PlayClientbound::Login,
+            PlayClientbound::Commands,
+            PlayClientbound::Disconnect,
+            PlayClientbound::CustomPayload,
+            PlayClientbound::PlayerChat,
+            PlayClientbound::ResourcePackPush,
+        ] {
+            assert!(
+                !is_pure_cacheable_s2c(canon),
+                "{canon:?} must bypass the cache"
+            );
+        }
+    }
+
+    #[test]
+    fn s2c_cache_worth_gate_skips_tiny_and_block_updates_preserves_bulk() {
+        // BlockUpdate is not cache-eligible at all, so never worth hashing/probing,
+        // at any size a real single-block update takes (~11 bytes) or in general.
+        assert!(!s2c_cache_worth_it(
+            PlayClientbound::BlockUpdate,
+            11,
+            Some(256)
+        ));
+        assert!(!s2c_cache_worth_it(PlayClientbound::BlockUpdate, 11, None));
+        assert!(!s2c_cache_worth_it(
+            PlayClientbound::BlockUpdate,
+            8192,
+            Some(256)
+        ));
+        // Tiny bodies of every preserving kind skip cache work entirely.
+        for canon in [
+            PlayClientbound::LevelChunkWithLight,
+            PlayClientbound::ChunksBiomes,
+            PlayClientbound::LightUpdate,
+            PlayClientbound::SectionBlocksUpdate,
+        ] {
+            assert!(
+                !s2c_cache_worth_it(canon, 64, Some(256)),
+                "{canon:?} tiny must skip"
+            );
+            assert!(
+                !s2c_cache_worth_it(canon, 64, None),
+                "{canon:?} tiny must skip"
+            );
+        }
+        // Bulk bodies keep caching across compressed and uncompressed framing.
+        assert!(s2c_cache_worth_it(
+            PlayClientbound::LevelChunkWithLight,
+            512,
+            Some(256)
+        ));
+        assert!(s2c_cache_worth_it(
+            PlayClientbound::LevelChunkWithLight,
+            1024,
+            None
+        ));
+        assert!(!s2c_cache_worth_it(
+            PlayClientbound::LevelChunkWithLight,
+            511,
+            Some(256)
+        ));
+        for canon in [
+            PlayClientbound::ChunksBiomes,
+            PlayClientbound::LightUpdate,
+            PlayClientbound::SectionBlocksUpdate,
+        ] {
+            assert!(
+                s2c_cache_worth_it(canon, 1024, Some(256)),
+                "{canon:?} bulk must cache"
+            );
+            assert!(
+                s2c_cache_worth_it(canon, 2048, None),
+                "{canon:?} bulk uncompressed must cache"
+            );
+            assert!(
+                !s2c_cache_worth_it(canon, 1023, Some(256)),
+                "{canon:?} below bulk min must skip"
+            );
+            assert!(
+                !s2c_cache_worth_it(canon, 2047, None),
+                "{canon:?} below uncompressed min must skip"
+            );
+        }
+        // Non-pure kinds are never worth it regardless of size.
+        assert!(!s2c_cache_worth_it(
+            PlayClientbound::Login,
+            1 << 20,
+            Some(256)
+        ));
+    }
+
+    #[test]
+    fn cached_frame_matches_fresh_translation_across_sessions() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            eprintln!("skipping test: optional runtime `via/mappings.bin.zlib` not present");
+            return;
+        };
+        use crate::state::S2cFrameCache;
+        let src_id = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::BlockUpdate)
+            .expect("26.4 BlockUpdate id");
+        let mut body = Vec::new();
+        body.extend_from_slice(&123_456_789i64.to_be_bytes());
+        VarInt(42).encode(&mut body);
+
+        let translate_fresh = |via: &mut ViaSession| {
+            let translated = via
+                .translate_clientbound(Phase::Play, src_id, &body)
+                .expect("BlockUpdate translation");
+            assert_eq!(translated.len(), 1);
+            encode_packet_pre_cipher(translated[0].0, &translated[0].1, Some(256), 2)
+        };
+        let context = |via: &ViaSession| S2cFrameCacheContext {
+            backend_ver: via.backend_ver,
+            client_ver: via.client_ver,
+            src_packet_id: src_id,
+            sections: via.play.sections(),
+            min_y: via.play.min_y(),
+            threshold: Some(256),
+            level: 2,
+        };
+
+        // Session 1 (leader): fresh translation framed pre-cipher and cached.
+        let mut via1 = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+        let wire1 = translate_fresh(&mut via1);
+        let cache = S2cFrameCache::default();
+        match cache.begin(&context(&via1), via1.config.biome_map(), &body) {
+            S2cFrameCacheBegin::Leader(guard) => guard.complete(Some(wire1.clone())),
+            _ => panic!("first session must lead the cache flight"),
+        }
+
+        // Session 2: identical exact context must hit byte-identical wire bytes, equal to
+        // framing its own fresh translation.
+        let mut via2 = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+        let wire2 = translate_fresh(&mut via2);
+        assert_eq!(wire1, wire2);
+        match cache.begin(&context(&via2), via2.config.biome_map(), &body) {
+            S2cFrameCacheBegin::Hit(wire) => assert_eq!(wire, wire2),
+            _ => panic!("second session with identical context must hit"),
+        }
+
+        // A different biome-map content (server switch / datapack registry change) must miss.
+        via2.config
+            .dynamic_maps
+            .insert("minecraft:worldgen/biome".to_owned(), vec![3, 1, 4]);
+        match cache.begin(&context(&via2), via2.config.biome_map(), &body) {
+            S2cFrameCacheBegin::Leader(guard) => guard.complete(None),
+            _ => panic!("changed biome map must miss"),
+        }
+    }
+
+    /// Regression test (H1 / N04): while a translated session is parked waiting
+    /// on an in-flight S2C cache leader (`has_pending_wait == true`), C2S
+    /// movement and `ChunkBatchReceived` ACKs sent by the client must flush to
+    /// the backend TCP socket immediately BEFORE the S2C flight finishes, while
+    /// subsequent S2C packets stay strictly ordered behind the parked packet.
+    #[tokio::test]
+    async fn parked_s2c_follower_flushes_c2s_and_preserves_s2c_order() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            eprintln!("skipping test: optional runtime `via/mappings.bin.zlib` not present");
+            return;
+        };
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.telemetry.tcp_info_enabled = false;
+        let state = ProxyState::new(cfg, None).expect("proxy state");
+
+        let client_ver = ProtocolVersion::V1_21_11;
+        let backend_ver = ProtocolVersion::V26_4;
+        let mut via = ViaSession::new(client_ver, backend_ver);
+        assert!(!via.is_passthrough(), "test requires translated path");
+
+        let b_light_id = maps
+            .play_s2c(backend_ver, PlayClientbound::LightUpdate)
+            .expect("26.4 LightUpdate id");
+        let c_light_id = maps
+            .play_s2c(client_ver, PlayClientbound::LightUpdate)
+            .expect("1.21.11 LightUpdate id");
+        let b_ka_id = maps
+            .play_s2c(backend_ver, PlayClientbound::KeepAlive)
+            .expect("26.4 KeepAlive id");
+        let c_ka_id = maps
+            .play_s2c(client_ver, PlayClientbound::KeepAlive)
+            .expect("1.21.11 KeepAlive id");
+        let c_move_pos_id = maps
+            .play_c2s(client_ver, PlayServerbound::MovePlayerPos)
+            .expect("1.21.11 MovePlayerPos id");
+        let b_move_pos_id = maps
+            .play_c2s(backend_ver, PlayServerbound::MovePlayerPos)
+            .expect("26.4 MovePlayerPos id");
+        let c_chunk_ack_id = maps
+            .play_c2s(client_ver, PlayServerbound::ChunkBatchReceived)
+            .expect("1.21.11 ChunkBatchReceived id");
+        let b_chunk_ack_id = maps
+            .play_c2s(backend_ver, PlayServerbound::ChunkBatchReceived)
+            .expect("26.4 ChunkBatchReceived id");
+
+        // Wire up localhost TCP pairs for client and backend legs.
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+
+        let (client_peer_stream, client_srv_res) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept(),
+        );
+        let client_peer_stream = client_peer_stream.unwrap();
+        let (client_srv_stream, peer_addr) = client_srv_res.unwrap();
+
+        let (backend_cli_stream, backend_srv_res) = tokio::join!(
+            tokio::net::TcpStream::connect(backend_addr),
+            backend_listener.accept(),
+        );
+        let backend_cli_stream = backend_cli_stream.unwrap();
+        let (backend_peer_stream, _) = backend_srv_res.unwrap();
+
+        let mut client_peer = McConn::new(
+            client_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut backend_peer = McConn::new(
+            backend_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_conn = McConn::new(
+            client_srv_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let backend_conn = McConn::new(
+            backend_cli_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        // Build a cache-eligible LightUpdate body (uncompressed threshold => 2x min bulk bytes)
+        // matching `client_conn`'s exact compression threshold and level.
+        let light_body = Bytes::from(vec![0x5Au8; S2C_CACHE_MIN_BULK_BODY_BYTES * 2 + 64]);
+        assert!(s2c_cache_worth_it(
+            PlayClientbound::LightUpdate,
+            light_body.len(),
+            client_conn.compression_threshold(),
+        ));
+        let context = S2cFrameCacheContext {
+            backend_ver,
+            client_ver,
+            src_packet_id: b_light_id,
+            sections: via.play.sections(),
+            min_y: via.play.min_y(),
+            threshold: client_conn.compression_threshold(),
+            level: client_conn.compression_level(),
+        };
+        let digest = state
+            .s2c_frame_cache
+            .s2c_frame_digest(&context, via.config.biome_map(), &light_body);
+
+        // Pre-claim the single-flight leader so the bridged session parks as a follower.
+        let leader_guard = match state.s2c_frame_cache.begin_with_digest(
+            digest,
+            &context,
+            via.config.biome_map(),
+            &light_body,
+        ) {
+            S2cFrameCacheBegin::Leader(g) => g,
+            _ => panic!("test must acquire single-flight leader guard"),
+        };
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let state_task = Arc::clone(&state);
+        let bridge_handle = tokio::spawn(async move {
+            let mut active_rp = false;
+            let mut welcome_sent = true;
+            let mut armed_restart = None;
+            bridge_play(
+                &state_task,
+                &mut client_conn,
+                backend_conn,
+                "main",
+                &backend_addr.to_string(),
+                peer_addr,
+                Uuid::from_u128(1),
+                "FollowerTest",
+                4_242,
+                false,
+                &mut via,
+                &mut ctrl_rx,
+                &mut active_rp,
+                &mut welcome_sent,
+                &mut armed_restart,
+            )
+            .await
+        });
+
+        // 1. Backend sends the cacheable LightUpdate (parks the session) followed immediately
+        //    by a marker KeepAlive (which must stay behind LightUpdate in S2C order).
+        let marker_ka = 0x1122_3344_5566_7788i64.to_be_bytes();
+        backend_peer
+            .write_packet(b_light_id, &light_body)
+            .await
+            .expect("send LightUpdate");
+        backend_peer
+            .write_packet(b_ka_id, &marker_ka)
+            .await
+            .expect("send marker KeepAlive");
+
+        // Let bridge_play consume LightUpdate and enter `has_pending_wait == true`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // 2. While the S2C flight is STILL open, client sends C2S MovePlayerPos and
+        //    ChunkBatchReceived ACK. Both MUST flush to the backend TCP socket promptly!
+        let mut move_body = Vec::with_capacity(25);
+        move_body.extend_from_slice(&12.5f64.to_be_bytes());
+        move_body.extend_from_slice(&64.0f64.to_be_bytes());
+        move_body.extend_from_slice(&(-7.25f64).to_be_bytes());
+        move_body.push(0x01u8); // on_ground
+        let ack_body = 20.0f32.to_be_bytes();
+
+        client_peer
+            .write_packet(c_move_pos_id, &move_body)
+            .await
+            .expect("send C2S MovePlayerPos");
+        client_peer
+            .write_packet(c_chunk_ack_id, &ack_body)
+            .await
+            .expect("send C2S ChunkBatchReceived");
+
+        let rx_move = tokio::time::timeout(Duration::from_secs(1), backend_peer.read_packet())
+            .await
+            .expect("C2S MovePlayerPos must flush while S2C follower is parked")
+            .expect("read MovePlayerPos")
+            .expect("backend EOF");
+        assert_eq!(rx_move.id, b_move_pos_id, "backend must receive MovePlayerPos");
+
+        let rx_ack = tokio::time::timeout(Duration::from_secs(1), backend_peer.read_packet())
+            .await
+            .expect("C2S ChunkBatchReceived must flush while S2C follower is parked")
+            .expect("read ChunkBatchReceived")
+            .expect("backend EOF");
+        assert_eq!(
+            rx_ack.id, b_chunk_ack_id,
+            "backend must receive ChunkBatchReceived ACK"
+        );
+        assert_eq!(rx_ack.body.as_ref(), &ack_body);
+
+        // 3. No S2C packet may have bypassed the parked LightUpdate while the leader is held.
+        let early_s2c =
+            tokio::time::timeout(Duration::from_millis(60), client_peer.read_packet()).await;
+        assert!(
+            early_s2c.is_err(),
+            "marker KeepAlive must not be delivered ahead of parked S2C flight: {early_s2c:?}"
+        );
+
+        // 4. Complete the flight: client must receive cached LightUpdate FIRST, then KeepAlive.
+        let cached_payload = vec![0xA5u8, 0x5Au8, 0x01u8, 0x02u8];
+        let cached_wire = encode_packet_pre_cipher(c_light_id, &cached_payload, None, 0);
+        leader_guard.complete(Some(cached_wire));
+
+        let s2c_first = tokio::time::timeout(Duration::from_secs(1), client_peer.read_packet())
+            .await
+            .expect("client must receive completed LightUpdate")
+            .expect("read LightUpdate")
+            .expect("client EOF");
+        assert_eq!(s2c_first.id, c_light_id, "first S2C must be cached LightUpdate");
+        assert_eq!(s2c_first.body.as_ref(), cached_payload.as_slice());
+
+        let s2c_second = tokio::time::timeout(Duration::from_secs(1), client_peer.read_packet())
+            .await
+            .expect("client must receive queued KeepAlive after LightUpdate")
+            .expect("read KeepAlive")
+            .expect("client EOF");
+        assert_eq!(s2c_second.id, c_ka_id, "second S2C must be marker KeepAlive");
+        assert_eq!(s2c_second.body.as_ref(), &marker_ka);
+
+        let _ = ctrl_tx.send(PlayerControl::Kick("done".into()));
+        let exit = tokio::time::timeout(Duration::from_secs(1), bridge_handle)
+            .await
+            .expect("bridge_play exit")
+            .expect("bridge_play join")
+            .expect("bridge_play ok");
+        assert!(matches!(exit, PlayLoopExit::Kicked(_)));
+    }
+
+    /// Loopback TCP pair for bridge tests: `(connect side, accept side, accept addr)`.
+    async fn loopback_tcp_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connect_res, accept_res) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept(),
+        );
+        let connect_side = connect_res.unwrap();
+        let (accept_side, peer_addr) = accept_res.unwrap();
+        (connect_side, accept_side, peer_addr)
+    }
+
+    /// Read client packets until the given KeepAlive marker arrives. Anything
+    /// the backend sent before the marker has been processed by then, which
+    /// makes it a synchronization point for consumed S2C packets (e.g.
+    /// `beichen:vanish` reports, which are never forwarded to the client).
+    async fn read_keepalive_marker(peer: &mut McConn, ka_id: i32, marker: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for KeepAlive marker"
+            );
+            let pkt = tokio::time::timeout(Duration::from_millis(200), peer.read_packet())
+                .await
+                .expect("packet read timed out")
+                .expect("read error")
+                .expect("EOF before marker");
+            if pkt.id == ka_id {
+                assert_eq!(pkt.body.as_ref(), marker, "marker body mismatch");
+                return;
+            }
+        }
+    }
+
+    /// Send one `beichen:vanish` body plus a KeepAlive marker on the backend
+    /// leg, then read the client leg until the marker arrives. Marker receipt
+    /// proves the report has been processed (same ordered S2C stream).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_vanish_and_sync(
+        backend: &mut McConn,
+        client: &mut McConn,
+        body: Vec<u8>,
+        payload_id: i32,
+        ka_id: i32,
+        marker: u64,
+    ) {
+        let marker_body = marker.to_be_bytes();
+        backend.write_packet(payload_id, &body).await.unwrap();
+        backend.write_packet(ka_id, &marker_body).await.unwrap();
+        read_keepalive_marker(client, ka_id, &marker_body).await;
+    }
+
+    /// Regression test: with the client reader stalled (S2C socket saturated
+    /// by a bulk flood the client never reads), packets generated inside the
+    /// play select loop — rate-limited tab-complete suggestions and the
+    /// permission-generation Commands refresh — must be QUEUED, not
+    /// synchronously drained. A synchronous drain parks the loop until the
+    /// client reads (or the 30s write timeout), starving C2S movement.
+    /// After the client resumes reading, every queued packet must arrive in
+    /// exact enqueue order behind the bulk already ahead of it.
+    #[tokio::test]
+    async fn blocked_s2c_reader_does_not_starve_c2s_and_queued_packets_keep_order() {
+        let maps = ViaMappings::global();
+        let client_ver = ProtocolVersion::V26_4;
+        let backend_ver = ProtocolVersion::V26_4;
+        let mut via = ViaSession::new(client_ver, backend_ver);
+        assert!(via.is_passthrough(), "test requires the passthrough path");
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.telemetry.tcp_info_enabled = false;
+        cfg.advanced.tab_complete_rate_limit = 1;
+        cfg.advanced.announce_proxy_commands = false;
+        cfg.plhide.enabled = true;
+        cfg.plhide.mode = "blacklist".to_owned();
+        cfg.plhide.commands = vec!["plugins".to_owned()];
+        let bypass_perm = cfg.plhide.bypass_permission.clone();
+        let state = ProxyState::new(cfg, None).expect("proxy state");
+
+        let b_commands_id = maps.play_s2c(backend_ver, PlayClientbound::Commands).unwrap();
+        let sugg_id = maps.play_s2c(client_ver, PlayClientbound::CommandSuggestions).unwrap();
+        let tab_id = maps.play_c2s(client_ver, PlayServerbound::CommandSuggestion).unwrap();
+        let move_id = maps.play_c2s(client_ver, PlayServerbound::MovePlayerPos).unwrap();
+        let ka_id = maps.play_s2c(backend_ver, PlayClientbound::KeepAlive).unwrap();
+
+        let (client_peer_stream, client_srv_stream, peer_addr) = loopback_tcp_pair().await;
+        let (backend_peer_stream, backend_cli_stream, backend_addr) = loopback_tcp_pair().await;
+        // The backend writer runs in its own task (it blocks once the
+        // saturated path stops draining); the reader half stays with the
+        // test so C2S arrivals can be asserted while the flood is parked.
+        let socket = backend_peer_stream.into_std().unwrap();
+        let backend_writer_stream = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+        let backend_peer_stream = TcpStream::from_std(socket).unwrap();
+        let mut backend_peer = McConn::new(
+            backend_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut backend_writer = McConn::new(
+            backend_writer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_peer = McConn::new(
+            client_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_conn = McConn::new(
+            client_srv_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let backend_conn = McConn::new(
+            backend_cli_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        let uuid = Uuid::from_u128(0xB10C_0000_0000_0000_0000_0000_0000_0001);
+        let username = "BlockedTest";
+        let session_id = state.alloc_session_id();
+        let (reg_tx, _reg_rx) = mpsc::unbounded_channel::<PlayerControl>();
+        state.register_player(ConnectedPlayerInfo {
+            session_id,
+            uuid,
+            username: username.to_owned(),
+            protocol: client_ver,
+            peer: peer_addr,
+            current_server: "main".to_owned(),
+            control_tx: reg_tx,
+        });
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let state_task = Arc::clone(&state);
+        let bridge_handle = tokio::spawn(async move {
+            let mut active_rp = false;
+            let mut welcome_sent = true;
+            let mut armed_restart = None;
+            bridge_play(
+                &state_task,
+                &mut client_conn,
+                backend_conn,
+                "main",
+                &backend_addr.to_string(),
+                peer_addr,
+                uuid,
+                username,
+                session_id,
+                false,
+                &mut via,
+                &mut ctrl_rx,
+                &mut active_rp,
+                &mut welcome_sent,
+                &mut armed_restart,
+            )
+            .await
+        });
+
+        // Seed the permission-refresh cache: a Commands tree whose `plugins`
+        // root is PlHide-filtered for this (non-bypass) session.
+        let mut commands_body = Vec::new();
+        VarInt(3).encode(&mut commands_body);
+        commands_body.push(0x00);
+        VarInt(2).encode(&mut commands_body);
+        VarInt(1).encode(&mut commands_body);
+        VarInt(2).encode(&mut commands_body);
+        for name in ["plugins", "help"] {
+            commands_body.push(0x01);
+            VarInt(0).encode(&mut commands_body);
+            mc_protocol::write_utf8(&mut commands_body, name, 32767);
+        }
+        VarInt(0).encode(&mut commands_body); // root index
+        backend_writer
+            .write_packet(b_commands_id, &commands_body)
+            .await
+            .expect("send Commands");
+        let initial = tokio::time::timeout(Duration::from_secs(1), client_peer.read_packet())
+            .await
+            .expect("initial Commands must arrive")
+            .expect("read initial Commands")
+            .expect("client EOF");
+        assert_eq!(initial.id, b_commands_id);
+        // Filtering removes an edge, not the now unreachable literal.
+        // Only node 2 (`help`) may remain attached to root 0.
+        assert_eq!(&initial.body[..4], &[3, 0, 1, 2]);
+
+        // Flood S2C with sequenced bulk packets and never read the client
+        // socket: the sender soon blocks behind the saturated client leg.
+        const BULK_PACKETS: u64 = 1024;
+        const BULK_BODY: usize = 8192;
+        let flood = tokio::spawn(async move {
+            let mut body = vec![0u8; BULK_BODY];
+            for seq in 0..BULK_PACKETS {
+                body[..8].copy_from_slice(&seq.to_be_bytes());
+                backend_writer
+                    .write_packet(ka_id, &body)
+                    .await
+                    .expect("bulk send");
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Two tab-completes for a PlHide-blocked command: the first spends
+        // the single rate-limit token and queues an empty suggestion behind
+        // the stalled bulk; the second exceeds the rate limit while the client
+        // is already write-backpressured, so it is suppressed instead of
+        // growing `write_buf` unboundedly.
+        for tx in [2i32, 3] {
+            let mut tab_body = Vec::new();
+            VarInt(tx).encode(&mut tab_body);
+            mc_protocol::write_utf8(&mut tab_body, "/plugins", 32767);
+            client_peer
+                .write_packet(tab_id, &tab_body)
+                .await
+                .expect("send tab-complete");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Grant the PlHide bypass (bumps the permission generation). The
+        // next perm-timer tick re-filters the cached Commands tree and
+        // must likewise queue its refresh packet, not drain it.
+        let mut lp = crate::config::LuckPermsConfig::default();
+        lp.users
+            .insert(username.to_owned(), vec![bypass_perm]);
+        state.perms.reload_config(lp);
+        // The refresh timer ticks every 1s; wait past one tick.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+
+        // While the client STILL has not read a byte, C2S movement must
+        // reach the backend promptly.
+        let mut move_body = Vec::with_capacity(25);
+        move_body.extend_from_slice(&12.5f64.to_be_bytes());
+        move_body.extend_from_slice(&64.0f64.to_be_bytes());
+        move_body.extend_from_slice(&(-7.25f64).to_be_bytes());
+        move_body.push(0x01u8);
+        client_peer
+            .write_packet(move_id, &move_body)
+            .await
+            .expect("send MovePlayerPos");
+        let rx_move = tokio::time::timeout(Duration::from_secs(1), backend_peer.read_packet())
+            .await
+            .expect("C2S MovePlayerPos must flush while the S2C reader is blocked")
+            .expect("read MovePlayerPos")
+            .expect("backend EOF");
+        assert_eq!(rx_move.id, move_id, "backend must receive MovePlayerPos");
+        assert_eq!(rx_move.body.as_ref(), move_body.as_slice());
+
+        // Resume reading: bulk sequence numbers must be strictly increasing,
+        // the within-limit PlHide suggestion (tx=2) must arrive (while the
+        // over-rate-limit tx=3 was suppressed under write backpressure), and
+        // the refreshed (unfiltered) Commands packet must follow it in exact
+        // queue order.
+        let mut next_bulk_seq = 0u64;
+        let mut sugg_txs: Vec<i32> = Vec::new();
+        let mut refreshed_commands_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(next_bulk_seq == BULK_PACKETS
+            && sugg_txs.len() == 1
+            && refreshed_commands_seen)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "drain incomplete: bulk {next_bulk_seq}/{BULK_PACKETS}, \
+                 suggestions {sugg_txs:?}, refreshed_commands={refreshed_commands_seen}"
+            );
+            let pkt = tokio::time::timeout(Duration::from_millis(500), client_peer.read_packet())
+                .await
+                .expect("drain read timed out")
+                .expect("drain read error")
+                .expect("client EOF during drain");
+            if pkt.id == ka_id {
+                assert!(pkt.body.len() >= 8, "bulk packet truncated");
+                let seq = u64::from_be_bytes(pkt.body[..8].try_into().unwrap());
+                assert_eq!(seq, next_bulk_seq, "bulk packets must keep exact order");
+                next_bulk_seq += 1;
+            } else if pkt.id == sugg_id {
+                let mut r = pkt.body.as_ref();
+                let tx = VarInt::decode(&mut r).expect("suggestion tx id").0;
+                sugg_txs.push(tx);
+            } else if pkt.id == b_commands_id {
+                assert!(
+                    !refreshed_commands_seen,
+                    "refreshed Commands must arrive exactly once"
+                );
+                assert_eq!(
+                    sugg_txs,
+                    vec![2],
+                    "refreshed Commands must queue behind the within-limit suggestion packet"
+                );
+                assert_eq!(pkt.body.as_ref(), commands_body.as_slice(),
+                    "bypass must restore both original root edges");
+                refreshed_commands_seen = true;
+            } else {
+                panic!("unexpected S2C packet id {} during drain", pkt.id);
+            }
+        }
+        assert_eq!(sugg_txs, vec![2], "over-rate-limit tx=3 must be suppressed under backpressure");
+        tokio::time::timeout(Duration::from_secs(2), flood)
+            .await
+            .expect("bulk sender must finish once drained")
+            .expect("bulk sender join");
+
+        let _ = ctrl_tx.send(PlayerControl::Kick("done".into()));
+        let exit = tokio::time::timeout(Duration::from_secs(1), bridge_handle)
+            .await
+            .expect("bridge_play exit")
+            .expect("bridge_play join")
+            .expect("bridge_play ok");
+        assert!(matches!(exit, PlayLoopExit::Kicked(_)));
+    }
+
+    /// Play-loop `PlayerControl::SendSystemChat` (e.g. `/alert`),
+    /// `SendFormattedChat`, and `SendRawJsonChat` must enqueue non-blockingly
+    /// without stalling C2S reads even when the client TCP receive buffer is
+    /// completely saturated, and preserve exact packet order when reading
+    /// resumes.
+    #[tokio::test]
+    async fn play_loop_send_system_chat_enqueues_non_blockingly_and_keeps_order() {
+        let maps = ViaMappings::global();
+        let client_ver = ProtocolVersion::V26_4;
+        let backend_ver = ProtocolVersion::V26_4;
+        let mut via = ViaSession::new(client_ver, backend_ver);
+        assert!(via.is_passthrough(), "test requires the passthrough path");
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.telemetry.tcp_info_enabled = false;
+        let state = ProxyState::new(cfg, None).expect("proxy state");
+
+        let b_login_id = maps.play_s2c(backend_ver, PlayClientbound::Login).unwrap();
+        let sys_chat_id = maps.play_s2c(client_ver, PlayClientbound::SystemChat).unwrap();
+        let ka_id = maps.play_s2c(backend_ver, PlayClientbound::KeepAlive).unwrap();
+        let move_id = maps.play_c2s(client_ver, PlayServerbound::MovePlayerPos).unwrap();
+
+        let (client_peer_stream, client_srv_stream, peer_addr) = loopback_tcp_pair().await;
+        let (backend_peer_stream, backend_cli_stream, backend_addr) = loopback_tcp_pair().await;
+        let socket = backend_peer_stream.into_std().unwrap();
+        let backend_writer_stream = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+        let backend_peer_stream = TcpStream::from_std(socket).unwrap();
+        let mut backend_peer = McConn::new(
+            backend_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut backend_writer = McConn::new(
+            backend_writer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_peer = McConn::new(
+            client_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_conn = McConn::new(
+            client_srv_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let backend_conn = McConn::new(
+            backend_cli_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        let uuid = Uuid::from_u128(0xA1E7_0000_0000_0000_0000_0000_0000_0002);
+        let username = "AlertOrder";
+        let session_id = state.alloc_session_id();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let state_task = Arc::clone(&state);
+        let bridge_handle = tokio::spawn(async move {
+            let mut active_rp = false;
+            let mut welcome_sent = true;
+            let mut armed_restart = None;
+            bridge_play(
+                &state_task,
+                &mut client_conn,
+                backend_conn,
+                "main",
+                &backend_addr.to_string(),
+                peer_addr,
+                uuid,
+                username,
+                session_id,
+                false,
+                &mut via,
+                &mut ctrl_rx,
+                &mut active_rp,
+                &mut welcome_sent,
+                &mut armed_restart,
+            )
+            .await
+        });
+
+        // Mark `seen_login = true` inside `bridge_play` so `SendSystemChat`
+        // takes the live in-play enqueue path instead of deferring.
+        backend_writer
+            .write_packet(b_login_id, &[0u8; 4])
+            .await
+            .expect("send Play Login");
+        let login_pkt = tokio::time::timeout(Duration::from_secs(1), client_peer.read_packet())
+            .await
+            .expect("Play Login must arrive")
+            .expect("read Play Login")
+            .expect("client EOF");
+        assert_eq!(login_pkt.id, b_login_id);
+
+        // Saturate the client TCP receive buffer while `client_peer` stops reading.
+        const BULK_PACKETS: u64 = 1024;
+        const BULK_BODY: usize = 8192;
+        let flood = tokio::spawn(async move {
+            let mut body = vec![0u8; BULK_BODY];
+            for seq in 0..BULK_PACKETS {
+                body[..8].copy_from_slice(&seq.to_be_bytes());
+                backend_writer
+                    .write_packet(ka_id, &body)
+                    .await
+                    .expect("bulk send");
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Dispatch `/alert`-style control chat messages while the client socket
+        // is completely stalled: none may block the play select loop.
+        ctrl_tx
+            .send(PlayerControl::SendSystemChat("alert-plain-1".into()))
+            .unwrap();
+        ctrl_tx
+            .send(PlayerControl::SendFormattedChat("&aalert-fmt-2".into()))
+            .unwrap();
+        ctrl_tx
+            .send(PlayerControl::SendRawJsonChat(r#"{"text":"alert-json-3"}"#.into()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // C2S movement must still reach the backend promptly while S2C is stalled.
+        let mut move_body = Vec::with_capacity(25);
+        move_body.extend_from_slice(&3.5f64.to_be_bytes());
+        move_body.extend_from_slice(&70.0f64.to_be_bytes());
+        move_body.extend_from_slice(&9.25f64.to_be_bytes());
+        move_body.push(0x01u8);
+        client_peer
+            .write_packet(move_id, &move_body)
+            .await
+            .expect("send MovePlayerPos");
+        let rx_move = tokio::time::timeout(Duration::from_secs(1), backend_peer.read_packet())
+            .await
+            .expect("C2S MovePlayerPos must not stall behind SendSystemChat")
+            .expect("read MovePlayerPos")
+            .expect("backend EOF");
+        assert_eq!(rx_move.id, move_id);
+        assert_eq!(rx_move.body.as_ref(), move_body.as_slice());
+
+        // Resume reading on the client: every bulk frame keeps strict sequence
+        // order and all three SystemChat frames arrive in exact enqueue order.
+        let mut next_bulk_seq = 0u64;
+        let mut chat_bodies: Vec<Vec<u8>> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(next_bulk_seq == BULK_PACKETS && chat_bodies.len() == 3) {
+            assert!(
+                Instant::now() < deadline,
+                "drain incomplete: bulk {next_bulk_seq}/{BULK_PACKETS}, chats={}",
+                chat_bodies.len()
+            );
+            let pkt = tokio::time::timeout(Duration::from_millis(500), client_peer.read_packet())
+                .await
+                .expect("drain read timed out")
+                .expect("drain read error")
+                .expect("client EOF during drain");
+            if pkt.id == ka_id {
+                let seq = u64::from_be_bytes(pkt.body[..8].try_into().unwrap());
+                assert_eq!(seq, next_bulk_seq, "bulk packets must keep exact order");
+                next_bulk_seq += 1;
+            } else if pkt.id == sys_chat_id {
+                chat_bodies.push(pkt.body.to_vec());
+            } else {
+                panic!("unexpected S2C packet id {} during drain", pkt.id);
+            }
+        }
+        assert!(
+            chat_bodies[0].windows(b"alert-plain-1".len()).any(|w| w == b"alert-plain-1"),
+            "first chat must be plain alert"
+        );
+        assert!(
+            chat_bodies[1].windows(b"alert-fmt-2".len()).any(|w| w == b"alert-fmt-2"),
+            "second chat must be formatted alert"
+        );
+        assert!(
+            chat_bodies[2].windows(b"alert-json-3".len()).any(|w| w == b"alert-json-3"),
+            "third chat must be raw-json alert"
+        );
+        tokio::time::timeout(Duration::from_secs(2), flood)
+            .await
+            .expect("bulk sender must finish once drained")
+            .expect("bulk sender join");
+
+        let _ = ctrl_tx.send(PlayerControl::Kick("done".into()));
+        let exit = tokio::time::timeout(Duration::from_secs(1), bridge_handle)
+            .await
+            .expect("bridge_play exit")
+            .expect("bridge_play join")
+            .expect("bridge_play ok");
+        assert!(matches!(exit, PlayLoopExit::Kicked(ref r) if r == "done"));
+    }
+
+    /// Regression test: `beichen:vanish` reports arriving on a connection
+    /// that has been REPLACED by a newer session for the same username must
+    /// be discarded. Resolving the session by username would return the
+    /// replacement's id and bind the stale report to it — hiding a visible
+    /// replacement, or unhiding a vanished one.
+    #[tokio::test]
+    async fn stale_session_vanish_reports_are_discarded() {
+        let maps = ViaMappings::global();
+        let client_ver = ProtocolVersion::V26_4;
+        let backend_ver = ProtocolVersion::V26_4;
+        let mut via = ViaSession::new(client_ver, backend_ver);
+        assert!(via.is_passthrough(), "test requires the passthrough path");
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.telemetry.tcp_info_enabled = false;
+        let state = ProxyState::new(cfg, None).expect("proxy state");
+
+        let b_payload_id = maps
+            .play_s2c(backend_ver, PlayClientbound::CustomPayload)
+            .unwrap();
+        let ka_id = maps.play_s2c(backend_ver, PlayClientbound::KeepAlive).unwrap();
+
+        let (client_peer_stream, client_srv_stream, peer_addr) = loopback_tcp_pair().await;
+        let (backend_peer_stream, backend_cli_stream, backend_addr) = loopback_tcp_pair().await;
+        let mut backend_peer = McConn::new(
+            backend_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_peer = McConn::new(
+            client_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_conn = McConn::new(
+            client_srv_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let backend_conn = McConn::new(
+            backend_cli_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        let uuid = Uuid::from_u128(0x57A1_E002);
+        let username = "StaleTest";
+        let own_sid = state.alloc_session_id();
+        let (reg_tx, _reg_rx) = mpsc::unbounded_channel::<PlayerControl>();
+        state.register_player(ConnectedPlayerInfo {
+            session_id: own_sid,
+            uuid,
+            username: username.to_owned(),
+            protocol: client_ver,
+            peer: peer_addr,
+            current_server: "main".to_owned(),
+            control_tx: reg_tx,
+        });
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let state_task = Arc::clone(&state);
+        let bridge_handle = tokio::spawn(async move {
+            let mut active_rp = false;
+            let mut welcome_sent = true;
+            let mut armed_restart = None;
+            bridge_play(
+                &state_task,
+                &mut client_conn,
+                backend_conn,
+                "main",
+                &backend_addr.to_string(),
+                peer_addr,
+                uuid,
+                username,
+                own_sid,
+                false,
+                &mut via,
+                &mut ctrl_rx,
+                &mut active_rp,
+                &mut welcome_sent,
+                &mut armed_restart,
+            )
+            .await
+        });
+
+        let vanish_body = |verb: &str| {
+            let mut body = Vec::new();
+            mc_protocol::write_utf8(&mut body, VANISH_CHANNEL, 32767);
+            // Payload is raw `<uuid>|<verb>` bytes (no length prefix), as
+            // the backend sends it; the bridge reads the remainder as UTF-8.
+            body.extend_from_slice(format!("{uuid}|{verb}").as_bytes());
+            body
+        };
+        // 1. This session is current: its report applies under its own id.
+        send_vanish_and_sync(
+            &mut backend_peer,
+            &mut client_peer,
+            vanish_body("1"),
+            b_payload_id,
+            ka_id,
+            0xA1,
+        )
+        .await;
+        assert!(state.perms.is_hidden(uuid), "own vanish report must hide");
+
+        // Reset to visible, then simulate a duplicate login replacing this
+        // connection with a newer session under the same username.
+        state.perms.set_visible(uuid, own_sid);
+        assert!(!state.perms.is_hidden(uuid));
+        let replacement_sid = state.alloc_session_id();
+        let (repl_tx, _repl_rx) = mpsc::unbounded_channel::<PlayerControl>();
+        state
+            .claim_player_slot(
+                ConnectedPlayerInfo {
+                    session_id: replacement_sid,
+                    uuid,
+                    username: username.to_owned(),
+                    protocol: client_ver,
+                    peer: peer_addr,
+                    current_server: "main".to_owned(),
+                    control_tx: repl_tx,
+                },
+                true,
+            )
+            .expect("replacement claim must succeed");
+
+        // 2. A late report on the stale connection must NOT bind to the
+        //    replacement session (by-name lookup would return its id).
+        send_vanish_and_sync(
+            &mut backend_peer,
+            &mut client_peer,
+            vanish_body("1"),
+            b_payload_id,
+            ka_id,
+            0xA2,
+        )
+        .await;
+        assert!(
+            !state.perms.is_hidden(uuid),
+            "stale vanish report must be discarded, not bound to the replacement"
+        );
+
+        // 3. The replacement's own hidden state (applied under its id) must
+        //    survive a stale unvanish report on the old connection.
+        state.perms.set_hidden(uuid, replacement_sid);
+        assert!(state.perms.is_hidden(uuid));
+        send_vanish_and_sync(
+            &mut backend_peer,
+            &mut client_peer,
+            vanish_body("0"),
+            b_payload_id,
+            ka_id,
+            0xA3,
+        )
+        .await;
+        assert!(
+            state.perms.is_hidden(uuid),
+            "stale unvanish report must not clear the replacement's hidden entry"
+        );
+
+        state.perms.set_visible(uuid, replacement_sid);
+        let _ = ctrl_tx.send(PlayerControl::Kick("done".into()));
+        let exit = tokio::time::timeout(Duration::from_secs(1), bridge_handle)
+            .await
+            .expect("bridge_play exit")
+            .expect("bridge_play join")
+            .expect("bridge_play ok");
+        assert!(matches!(exit, PlayLoopExit::Kicked(_)));
+    }
+
+    #[test]
     fn client_timeout_disconnect_classification() {
         // Live client (<12s idle) + normal backend restart/EOF -> real backend drop (failover allowed)
         assert!(!is_client_timeout_disconnect("EOF", Duration::from_secs(0)));
@@ -3065,6 +4745,8 @@ mod tests {
         assert!(is_proxy_reserved_c2s_channel("BungeeCord", "beichen:tcp_info"));
         assert!(is_proxy_reserved_c2s_channel("velocity:player_info", "beichen:tcp_info"));
         assert!(is_proxy_reserved_c2s_channel("beichen:restart_limbo", "beichen:tcp_info"));
+        assert!(is_proxy_reserved_c2s_channel("beichen:client_meta", "beichen:tcp_info"));
+        assert!(is_proxy_reserved_c2s_channel("BEICHEN:CLIENT_META", "beichen:tcp_info"));
         assert!(!is_proxy_reserved_c2s_channel("minecraft:brand", "beichen:tcp_info"));
         assert!(!is_proxy_reserved_c2s_channel("custom:mod", "beichen:tcp_info"));
     }
@@ -3093,6 +4775,22 @@ mod tests {
             inspect_c2s_custom_payload(&spoofed_bungee, "beichen:tcp_info"),
             C2sCustomPayloadAction::Drop
         );
+
+        // Signed client metadata is proxy-originated only: a client-sent
+        // `beichen:client_meta` frame — forged or a replayed capture of a
+        // genuine signed payload — is dropped by channel, any casing.
+        for channel in ["beichen:client_meta", "Beichen:Client_Meta", "BEICHEN:CLIENT_META"] {
+            let mut spoofed_meta = Vec::new();
+            mc_protocol::write_utf8(&mut spoofed_meta, channel, 32767);
+            spoofed_meta.extend_from_slice(&[1, 0, 0, 3, 1, 0, 2]);
+            spoofed_meta.resize(spoofed_meta.len() + 16, 0xAB);
+            assert_eq!(
+                inspect_c2s_custom_payload(&spoofed_meta, "beichen:tcp_info"),
+                C2sCustomPayloadAction::Drop,
+                "{channel}"
+            );
+        }
+        assert!(is_proxy_reserved_c2s_channel(CLIENT_META_CHANNEL, "beichen:tcp_info"));
 
         // Empty or malformed channel string must fail closed (Drop)
         assert_eq!(
@@ -3131,6 +4829,34 @@ mod tests {
         assert_eq!(redact_sensitive_command_for_log("authme:login secret"), "authme:login <redacted>");
         assert_eq!(redact_sensitive_command_for_log("server uhc"), "server uhc");
         assert_eq!(redact_sensitive_command_for_log("glist"), "glist");
+    }
+
+    #[test]
+    fn builds_edge_client_meta_for_passthrough_via_and_bedrock() {
+        assert_eq!(
+            build_edge_client_meta(ProtocolVersion::V26_4, false, true),
+            EdgeClientMeta {
+                protocol_version: 778,
+                is_bedrock: false,
+                translator_kind: TRANSLATOR_KIND_NATIVE,
+            }
+        );
+        assert_eq!(
+            build_edge_client_meta(ProtocolVersion::V1_21_4, false, false),
+            EdgeClientMeta {
+                protocol_version: 769,
+                is_bedrock: false,
+                translator_kind: TRANSLATOR_KIND_BEICHEN_VIA,
+            }
+        );
+        assert_eq!(
+            build_edge_client_meta(ProtocolVersion::V26_4, true, true),
+            EdgeClientMeta {
+                protocol_version: 778,
+                is_bedrock: true,
+                translator_kind: TRANSLATOR_KIND_GEYSER,
+            }
+        );
     }
 }
 
@@ -3174,12 +4900,39 @@ pub(crate) fn inspect_c2s_custom_payload(
 /// be permitted to spoof toward backend servers in either Configuration or Play phase.
 pub(crate) fn is_proxy_reserved_c2s_channel(channel: &str, tcp_info_channel: &str) -> bool {
     channel.eq_ignore_ascii_case(tcp_info_channel)
-        || channel.eq_ignore_ascii_case("beichen:client_meta")
+        || channel.eq_ignore_ascii_case(CLIENT_META_CHANNEL)
         || channel.eq_ignore_ascii_case(BUNGEECORD_CHANNEL)
         || channel.eq_ignore_ascii_case("BungeeCord")
         || channel.eq_ignore_ascii_case("sr:messagechannel")
         || channel.eq_ignore_ascii_case("velocity:player_info")
         || channel.eq_ignore_ascii_case(RESTART_LIMBO_CHANNEL)
+        || channel.eq_ignore_ascii_case(VANISH_CHANNEL)
+}
+
+/// Backend→proxy vanish-state reports (`<uuid>|1` vanished, `<uuid>|0`
+/// visible), consumed by the S2C custom-payload branch in `bridge_play`
+/// and reserved against client spoofing in the C2S direction.
+pub(crate) const VANISH_CHANNEL: &str = "beichen:vanish";
+
+/// Build the `EdgeClientMeta` payload for a backend join based on client protocol,
+/// Bedrock/Floodgate status, and whether `beichen-via` is running in passthrough mode.
+pub(crate) fn build_edge_client_meta(
+    client_ver: ProtocolVersion,
+    is_bedrock: bool,
+    passthrough: bool,
+) -> EdgeClientMeta {
+    let translator_kind = if is_bedrock {
+        TRANSLATOR_KIND_GEYSER
+    } else if passthrough {
+        TRANSLATOR_KIND_NATIVE
+    } else {
+        TRANSLATOR_KIND_BEICHEN_VIA
+    };
+    EdgeClientMeta {
+        protocol_version: client_ver.protocol(),
+        is_bedrock,
+        translator_kind,
+    }
 }
 
 /// Redact passwords, TOTP codes, and credential arguments from sensitive auth commands before logging.

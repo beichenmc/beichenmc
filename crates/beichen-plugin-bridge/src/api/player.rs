@@ -332,20 +332,24 @@ impl ApiR<'_> {
         else {
             return false;
         };
-        let explicit = p.perms.as_ref().and_then(|pm| pm.has(node)).or_else(|| {
-            if self
-                .shared
-                .perm_cache_nonempty
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                crate::ctx::permission_hint(&self.shared.perm_cache, player, node)
-            } else {
-                None
-            }
-        });
-        permission_verdict(
-            explicit,
-            None,
+        let check_cache = self
+            .shared
+            .perm_cache_nonempty
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let explicit_of = |n: &str| {
+            p.perms.as_ref().and_then(|pm| pm.has(n)).or_else(|| {
+                if check_cache {
+                    crate::ctx::permission_hint(&self.shared.perm_cache, player, n)
+                } else {
+                    None
+                }
+            })
+        };
+        beichen_state::permissions::permission_verdict_inherited(
+            node,
+            explicit_of(node),
+            &explicit_of,
+            &self.shared.perm_inheritance,
             p.op_level > 0,
             self.shared.perm_defaults.get(node).copied(),
             ops_have_everything,
@@ -1604,20 +1608,24 @@ impl wit::player::Host for ServerCtx {
                 Some((eid, uuid)) => {
                     let ps = api.server.players();
                     if let Some(p) = ps.players.get(&eid) {
-                        let explicit = p.perms.as_ref().and_then(|pm| pm.has(&node)).or_else(|| {
-                            if api
-                                .shared
-                                .perm_cache_nonempty
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                crate::ctx::permission_hint(&api.shared.perm_cache, uuid, &node)
-                            } else {
-                                None
-                            }
-                        });
-                        permission_verdict(
-                            explicit,
-                            None,
+                        let check_cache = api
+                            .shared
+                            .perm_cache_nonempty
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let explicit_of = |n: &str| {
+                            p.perms.as_ref().and_then(|pm| pm.has(n)).or_else(|| {
+                                if check_cache {
+                                    crate::ctx::permission_hint(&api.shared.perm_cache, uuid, n)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        beichen_state::permissions::permission_verdict_inherited(
+                            &node,
+                            explicit_of(&node),
+                            &explicit_of,
+                            &api.shared.perm_inheritance,
                             p.op_level > 0,
                             api.shared.perm_defaults.get(&node).copied(),
                             false,
@@ -2202,10 +2210,20 @@ impl wit::player::Host for ServerCtx {
             .unwrap_or_default())
     }
 
-    /// The protocol version the client declared in its handshake. None when offline.
+    /// The client's real protocol version at the edge. Behind the
+    /// translating proxy the backend handshake is the proxy's own
+    /// backend-facing protocol (the same for every client), so the
+    /// HMAC-authenticated `beichen:client_meta` the proxy pushes after
+    /// login outranks it when present; a direct connection answers its
+    /// negotiated session protocol (native Bedrock wire version, else
+    /// the handshake). None when offline. See
+    /// `beichen_player::effective_protocol_version`.
     fn get_protocol_version(&mut self, player: wt::PlayerId) -> R<Option<i32>> {
         let api = self.api()?;
-        Ok(api.r().online_player(&player).map(|p| p.handshake.protocol_version))
+        Ok(api
+            .r()
+            .online_player(&player)
+            .map(|p| p.effective_client_protocol_version()))
     }
 
     /// The host and port the client typed to reach the server. None when offline.

@@ -1368,10 +1368,6 @@ pub trait MobWorld: BlockGetter {
         is_pathfindable(self.block_state(pos), ty)
     }
 
-    fn collision_shape(&self, pos: BlockPos) -> &'static [Aabb] {
-        self.block_state(pos).collision_shape()
-    }
-
     /// `CollisionGetter.noCollision` over an AABB (no entity-entity). The cells walked are one block wider than the box on
     /// every side (`BlockCollisions`' cursor, `BlockCollisions`): a shape that reaches into the box from the
     /// neighbouring cell (a 1.5-high fence or wall in the cell below) counts.
@@ -1386,18 +1382,23 @@ pub trait MobWorld: BlockGetter {
             for y in min_y..=max_y {
                 for z in min_z..=max_z {
                     let pos = BlockPos::new(x, y, z);
-                    for box_ in self.collision_shape(pos) {
-                        let world_box = Aabb::new(
-                            box_.min_x + x as f64,
-                            box_.min_y + y as f64,
-                            box_.min_z + z as f64,
-                            box_.max_x + x as f64,
-                            box_.max_y + y as f64,
-                            box_.max_z + z as f64,
-                        );
-                        if aabb_overlap(aabb, world_box) {
-                            return false;
-                        }
+                    // Per-column block offset (bamboo / pointed dripstone)
+                    // applied via the stack-buffered visitor: no allocation.
+                    let hit = self.block_state(pos).with_collision_shape_at(pos.x, pos.z, |shape| {
+                        shape.iter().any(|box_| {
+                            let world_box = Aabb::new(
+                                box_.min_x + x as f64,
+                                box_.min_y + y as f64,
+                                box_.min_z + z as f64,
+                                box_.max_x + x as f64,
+                                box_.max_y + y as f64,
+                                box_.max_z + z as f64,
+                            );
+                            aabb_overlap(aabb, world_box)
+                        })
+                    });
+                    if hit {
+                        return false;
                     }
                 }
             }
@@ -1651,13 +1652,14 @@ pub trait MobWorld: BlockGetter {
     /// `WalkNodeEvaluator`.
     fn get_floor_level(&self, pos: BlockPos) -> f64 {
         let target = BlockPos::new(pos.x, pos.y - 1, pos.z);
-        let shape = self.collision_shape(target);
-        let max_y = shape.iter().map(|a| a.max_y).fold(0.0_f64, f64::max);
-        if shape.is_empty() {
-            target.y as f64
-        } else {
-            target.y as f64 + max_y
-        }
+        self.block_state(target).with_collision_shape_at(target.x, target.z, |shape| {
+            let max_y = shape.iter().map(|a| a.max_y).fold(0.0_f64, f64::max);
+            if shape.is_empty() {
+                target.y as f64
+            } else {
+                target.y as f64 + max_y
+            }
+        })
     }
 
     fn random(&mut self) -> &mut dyn RandomSource;

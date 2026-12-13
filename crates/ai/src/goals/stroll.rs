@@ -124,7 +124,7 @@ impl PanicGoal {
     /// `PanicGoal.lookForWater` — `PanicGoal`.
     fn look_for_water(ctx: &GoalCtx<'_>, xz_dist: i32) -> Option<BlockPos> {
         let mob_position = ctx.mob.block_position();
-        if !ctx.world.collision_shape(mob_position).is_empty() {
+        if !ctx.world.block_state(mob_position).with_collision_shape_at(mob_position.x, mob_position.z, |shape| shape.is_empty()) {
             return None;
         }
         find_closest_match(mob_position, xz_dist, Self::WATER_CHECK_DISTANCE_VERTICAL, |pos| {

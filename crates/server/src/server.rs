@@ -448,10 +448,12 @@ impl Server {
                     level_seed,
                 );
             }
-            // Vanilla's `getUncachedNoiseBiome` uses the existing generator climate sampler
-            // (`ServerLevel`), not a new locator on
-            // the first cold-chunk query. Prepare our equivalent before natural spawning.
-            if features.contains(Feature::NaturalSpawning) && level.world.generator.is_some() {
+            // At a region-only spawn frontier the winning biome quart can
+            // still land in an unloaded chunk. Prepare the overworld's
+            // sampler before accepting players, not in the first spawn pass.
+            if features.contains(Feature::NaturalSpawning)
+                && (level.world.generator.is_some() || level.id == crate::level::LevelId::OVERWORLD)
+            {
                 level.prewarm_noise_biome();
             }
         }
@@ -647,6 +649,7 @@ impl Server {
                 listen_mask: crate::gameplay::EventMask::EMPTY,
                 base_listen_mask: crate::gameplay::EventMask::EMPTY,
                 native_listen_mask: crate::gameplay::EventMask::EMPTY,
+                native_portal_handler_version: 0,
                 plugin_commands: Vec::new(),
                 command_aliases: std::collections::BTreeMap::new(),
                 plugin_guis: Default::default(),
@@ -718,6 +721,7 @@ impl Server {
     pub fn set_game_hooks(&mut self, g: Box<dyn GameHooks>) {
         let mask = g.listens();
         self.0.services.base_listen_mask = mask;
+        self.0.players.portal_trusted.clear();
         self.apply_listen_mask();
         self.0.services.game.set(g);
     }
@@ -737,8 +741,30 @@ impl Server {
     /// Publish the listen mask computed by loaded native addons.
     /// Combined via bitwise union with `base_listen_mask`.
     pub fn set_native_listen_mask(&mut self, mask: crate::gameplay::EventMask) {
+        if self.0.services.native_listen_mask != mask {
+            self.0.players.portal_trusted.clear();
+        }
         self.0.services.native_listen_mask = mask;
         self.apply_listen_mask();
+    }
+
+    /// Record a new effective native `PlayerPortal` handler identity.
+    ///
+    /// The aggregate listen mask cannot express this change: a second
+    /// native portal listener (or a swap of listeners) behind the already
+    /// set `Portal` bit leaves `native_listen_mask` — and, when a WASM/mode
+    /// listener also carries the bit, the combined mask — unchanged, so
+    /// [`Self::set_native_listen_mask`] / [`Self::apply_listen_mask`] never
+    /// fire. The native host therefore publishes a monotonic version per
+    /// effective handler-set change; trust earned under the previous set
+    /// (a trip some handler allowed) must not carry over to a set that may
+    /// veto. Re-publishing the same version is the steady-state per-tick
+    /// sync case and clears nothing.
+    pub fn set_native_portal_handler_version(&mut self, version: u64) {
+        if self.0.services.native_portal_handler_version != version {
+            self.0.services.native_portal_handler_version = version;
+            self.0.players.portal_trusted.clear();
+        }
     }
 
     fn apply_listen_mask(&mut self) {
@@ -1648,6 +1674,11 @@ impl Server {
 
     /// Drain the inbound channel and dispatch everything.
     pub fn pump_events(&mut self) {
+        let _prof_pump_total = crate::movement_profile::Guard::new(crate::movement_profile::PUMP_TOTAL);
+        // Coarse per-tick segments for the slow-tick line (profile.rs
+        // `note_pump`): route/dispatch vs the batched guest flush below.
+        // Two reads per tick; the loop body itself is untimed here.
+        let pump_t0 = std::time::Instant::now();
         // No `collect()` into a temp Vec: `try_recv` yields owned events one
         // at a time and its borrow ends with the call, so dispatch (`&mut
         // self`) runs free inside the loop (walk-50 move packets arrive at
@@ -1742,9 +1773,13 @@ impl Server {
                 }
             }
         }
+        let pump_route_ns = pump_t0.elapsed().as_nanos() as u64;
         // Deliver batched `PlayerMove` / `ClientTickEnd` events to opting-in
         // `beichenmc:tick-batch@0.1.0` guests in one host->guest crossing.
+        let batch_t0 = std::time::Instant::now();
         self.flush_tick_batch();
+        let pump_batch_ns = batch_t0.elapsed().as_nanos() as u64;
+        self.0.services.tick_profile.note_pump(pump_route_ns, pump_batch_ns);
         // `/profiler` live viewer: answer any `data.json` snapshot requests
         // waiting on the channel (`crate::profiler::drain_viewer`).
         crate::profiler::drain_viewer(self);
@@ -1757,6 +1792,7 @@ impl Server {
         if self.0.effects.move_batch.is_empty() && self.0.effects.client_tick_ends.is_empty() {
             return;
         }
+        let _prof_tick_batch = crate::movement_profile::Guard::new(crate::movement_profile::TICK_BATCH);
         let mut moves = std::mem::take(&mut self.0.effects.move_batch);
         let mut tick_ends = std::mem::take(&mut self.0.effects.client_tick_ends);
         let mut g = self.0.services.game.take();
@@ -2200,11 +2236,14 @@ impl Server {
 
     /// Inbound packet → `ServerboundPlay` decode → `play::handle`.
     fn route_packet(&mut self, conn: ConnId, id: i32, body: &[u8]) {
-        let pkt = match ServerboundPlay::decode(id, body) {
-            Ok(p) => p,
-            Err(e) => {
-                self.play_decode_fault(conn, id, &e);
-                return;
+        let pkt = {
+            let _prof_decode = crate::movement_profile::Guard::new(crate::movement_profile::DECODE);
+            match ServerboundPlay::decode(id, body) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.play_decode_fault(conn, id, &e);
+                    return;
+                }
             }
         };
         let Some(&eid) = self.0.players.conn_eid.get(&conn) else {
@@ -2222,7 +2261,20 @@ impl Server {
     /// close the connection so desynced or malicious clients cannot stay attached.
     fn play_decode_fault(&mut self, conn: ConnId, id: i32, e: &DecodeError) {
         let reason = Self::decode_fault_reason(e);
-        tracing::debug!("conn {conn}: play packet {id:#x} decode fault: {e}; disconnecting");
+        // Some DecodeError variants contain client-controlled strings. Keep the
+        // packet class and fault category, not chat, identifiers or raw payloads.
+        let fault = match e {
+            DecodeError::UnexpectedEof { .. } => "underrun",
+            DecodeError::TrailingBytes(_) => "trailing_bytes",
+            DecodeError::InvalidEnum { .. } => "invalid_enum",
+            DecodeError::InvalidUtf8(_) => "invalid_utf8",
+            DecodeError::InvalidIdentifier(_) => "invalid_identifier",
+            DecodeError::Nbt(_) | DecodeError::BadNbtRoot { .. } => "nbt",
+            DecodeError::UnknownPacket(..) => "unknown_packet",
+            DecodeError::UnknownComponent(_) | DecodeError::UnsupportedComponent(_) => "component",
+            _ => "invalid_packet",
+        };
+        tracing::warn!(connection = conn, packet = id, fault, "play packet rejected; closing connection");
         match self.0.players.conn_eid.get(&conn).copied() {
             Some(eid) => self.disconnect_player(eid, reason),
             None => {
@@ -2363,7 +2415,11 @@ impl Server {
         }
         // Bukkit/Paper `commands.yml` alias expansion (non-colliding aliases
         // registered by `load_command_aliases_from`, bounded against recursion).
-        let alias_key = name.to_ascii_lowercase();
+        let alias_key = if name.is_ascii() {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_lowercase()
+        };
         if let Some(templates) = self.0.services.command_aliases.get(&alias_key).cloned() {
             const MAX_ALIAS_DEPTH: u8 = 8;
             thread_local! {
@@ -3124,6 +3180,9 @@ impl Server {
         // again for the viewers it allows, on `player-join`.
         let newcomer_hidden = self.0.players.hidden_by_default.contains(&identity.uuid);
         player.hidden_by_default = newcomer_hidden;
+        if newcomer_hidden && matches!(self.0.core.config.forwarding, beichen_net::config::Forwarding::Velocity { .. }) {
+            Self::send_proxy_visibility(&player);
+        }
         for other in self.0.players.players.values() {
             if self.0.players.hidden_by_default.contains(&other.identity.uuid) {
                 player.hidden_entities.insert(other.eid);
@@ -3317,7 +3376,7 @@ impl Server {
             if loads {
                 world.request_load(cp);
             }
-            if world.is_ticking(cp) {
+            if world.is_sendable(cp) {
                 self.0.players.players.get_mut(&eid).unwrap().chunk_sender.mark_pending(cp);
             }
         }
@@ -3384,9 +3443,25 @@ impl Server {
         } else {
             self.0.players.hidden_by_default.remove(&uuid);
         }
+        let forwarded = matches!(self.0.core.config.forwarding, beichen_net::config::Forwarding::Velocity { .. });
         for p in self.0.players.players.values_mut().filter(|p| p.identity.uuid == uuid) {
-            p.hidden_by_default = hidden;
+            if p.hidden_by_default != hidden {
+                p.hidden_by_default = hidden;
+                if forwarded {
+                    Self::send_proxy_visibility(p);
+                }
+            }
         }
+    }
+
+    /// The edge consumes this private control packet on the subject's own
+    /// backend leg. No other viewer is told who is hidden.
+    fn send_proxy_visibility(p: &Player) {
+        let payload = format!("{}|{}", p.identity.uuid, u8::from(p.hidden_by_default));
+        p.conn.send(mc_data::packets::play::clientbound::CUSTOM_PAYLOAD, &up::CustomPayload {
+            channel: "beichen:vanish".parse().expect("static channel"),
+            payload: Bytes::from(payload),
+        });
     }
 
     /// `ChunkMap.TrackedEntity.updatePlayers` for a newly added player
@@ -3993,7 +4068,12 @@ impl Server {
             SystemId::DaylightDetectorTick => crate::gameplay::daylight_detector::tick(self),
             SystemId::RegionJobsTick => crate::region_jobs::tick(self),
             SystemId::FlushLevelEvents => Self::flush_level_events(self),
-            SystemId::RegionJobsLightFlush => crate::region_jobs::light_flush(self),
+            SystemId::RegionJobsLightFlush => {
+                #[cfg(feature = "fleet-profile")]
+                let _scope =
+                    beichen_world::tick_profile::Guard::new(beichen_world::tick_profile::Phase::LightPackets);
+                crate::region_jobs::light_flush(self)
+            }
             SystemId::NaturalSpawn => crate::gameplay::spawning::natural_spawn_tick(self),
             SystemId::HealthTick => crate::gameplay::health::tick_player_shim(self),
             SystemId::EntitiesTick => crate::gameplay::entities::tick(self),
@@ -4222,24 +4302,18 @@ impl Server {
             } else {
                 beichen_world::state::IoBudget::new(install_share, cap, Self::CHUNK_INSTALL_COST)
             };
-            let mut promote_budget = if fast_level {
-                beichen_world::state::IoBudget::unlimited(cap)
+            let level = &mut self.0.worlds.levels[i];
+            level.world.begin_io_tick();
+            // Prefetch two install windows, not the entire scatter backlog on
+            // every tick. The head still waits for its own POI before install.
+            level.poi.poll_prefetched();
+            let window = if fast_level { cap } else if joining {
+                2 * Self::CHUNK_INSTALLS_PER_TICK
             } else {
-                // ET2: while a join waits on the spawn area, lift the fixed 16-chunk
-                // count ceiling to `install_cap` while keeping the `4.0 ms` wall bound.
-                beichen_world::state::IoBudget::new(
-                    promote_share,
-                    if joining { cap } else { Self::CHUNK_INSTALLS_PER_TICK },
-                    Self::CHUNK_PROMOTE_COST,
-                )
+                Self::CHUNK_INSTALLS_PER_TICK
             };
-            self.0.worlds.levels[i].world.begin_io_tick();
-            // POI first (`SectionStorage` loads with the chunk): start a read for every chunk load
-            // in the backlog, install the reads that finished, and hold the queue at a chunk whose
-            // POI is not resident yet. A held chunk does not tick, so its POI is never read on the tick thread.
-            self.0.worlds.levels[i].poi.poll_prefetched();
-            for pos in self.0.worlds.levels[i].world.backlog_loaded_positions() {
-                self.0.worlds.levels[i].poi.request_chunk(pos);
+            for pos in level.world.backlog_loaded_positions().take(2 * window) {
+                level.poi.request_chunk(pos);
             }
             loop {
                 // A chunk whose POI is not resident yet holds its install, not the queue behind it: frames, saves and
@@ -4293,6 +4367,14 @@ impl Server {
             // `promoted_pending` without its replay would be encoded and sent
             // before `postProcessGeneration` ran — the order vanilla keeps,
             // see the module docs of `beichen_world::postprocess`).
+            // Start the promotion clock here, not before installs. The two
+            // 2 ms shares are independent: a saturated install queue must not
+            // consume the entire promotion share before replay even starts.
+            let mut promote_budget = if fast_level {
+                beichen_world::state::IoBudget::unlimited(cap)
+            } else {
+                beichen_world::state::IoBudget::new(promote_share, cap, Self::CHUNK_PROMOTE_COST)
+            };
             let pair_cost = Self::CHUNK_PROMOTE_COST + Self::CHUNK_PROMOTE_COST;
             let fits = promote_budget.affordable(pair_cost);
             if fits > 0 {
@@ -5096,6 +5178,7 @@ impl Server {
     /// and the vertical collision that refreshes on-ground). Runs before `tickPlayer` snaps the player back to its
     /// first good position, so the position is unchanged.
     fn player_do_tick_physics(&mut self, id: i32) {
+        let _prof_tick_physics = crate::movement_profile::Guard::new(crate::movement_profile::TICK_PHYSICS);
         // `LivingEntity.aiStep`'s fall-flying hook (`LivingEntity`):
         // `if (isFallFlying()) updateFallFlying();` runs before `travel`, and
         // `LivingEntity.tick`'s tail bumps `fallFlyTicks` on a
@@ -5679,7 +5762,7 @@ impl Server {
                 for pos in whole {
                     let world = &mut self.0.worlds.levels[level.0 as usize].world;
                     world.request_load(pos);
-                    if world.is_ticking(pos) {
+                    if world.is_sendable(pos) {
                         p.chunk_sender.mark_pending(pos);
                     }
                 }
@@ -5713,11 +5796,11 @@ impl Server {
                     // `ChunkMap.applyChunkTrackingView` marks only a ready chunk (ChunkMap); a chunk still
                     // loading is marked by `handle_ready_chunk`. Skip `pending_loads` for already-ticking
                     // chunks so hot chunks never burn `load_quota` ahead of genuinely unloaded ones.
-                    if world.is_ticking(*pos) {
+                    if world.is_sendable(*pos) {
                         p.chunk_sender.mark_pending(*pos);
                     } else if loads {
                         if throttle_loads {
-                            p.chunk_sender.pending_loads.push_back(*pos);
+                            p.chunk_sender.queue_pending_load(*pos);
                         } else {
                             world.request_load(*pos);
                         }
@@ -5728,6 +5811,12 @@ impl Server {
                 for pos in &leaves {
                     p.chunk_sender.drop_chunk(&conn2, *pos, alive);
                 }
+                if !leaves.is_empty() {
+                    // Deferred loads for chunks that just left fall out of
+                    // the queue here instead of accumulating behind the
+                    // player during sustained movement.
+                    p.chunk_sender.retain_pending_loads_in_view(p.view);
+                }
                 self.0.players.tracker.mark_dirty(id);
                 self.0.players.tracker.mark_viewer_dirty(id);
             }
@@ -5736,26 +5825,32 @@ impl Server {
                 let p_level = p.level;
                 let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
                 if p.chunk_sender.max_load_rate_per_sec > 0.0 {
-                    let per_tick = p.chunk_sender.max_load_rate_per_sec / 20.0;
-                    p.chunk_sender.load_quota = (p.chunk_sender.load_quota + per_tick).min(per_tick.max(1.0));
+                    // Preserve fractional credit even when the next spend rounds up.
+                    p.chunk_sender.load_quota = beichen_player::chunk_stream::load_quota_after_accrual(
+                        p.chunk_sender.load_quota,
+                        p.chunk_sender.max_load_rate_per_sec,
+                    );
                     let mut budget = p.chunk_sender.load_quota.floor() as usize;
                     while budget > 0 {
-                        let Some(pos) = p.chunk_sender.pending_loads.pop_front() else { break };
+                        let Some(pos) = p.chunk_sender.pop_pending_load() else { break };
                         if !p.view.contains(pos.x, pos.z) {
                             continue;
                         }
-                        if world.is_ticking(pos) {
+                        if world.is_sendable(pos) {
                             p.chunk_sender.mark_pending(pos);
                             continue;
                         }
+                        // No is_loading shortcut: `request_load` also
+                        // upgrades an in-flight POI-gate probe (halo-only
+                        // install) to a real view load.
                         world.request_load(pos);
                         p.chunk_sender.load_quota -= 1.0;
                         budget -= 1;
                     }
                 } else {
-                    while let Some(pos) = p.chunk_sender.pending_loads.pop_front() {
+                    while let Some(pos) = p.chunk_sender.pop_pending_load() {
                         if p.view.contains(pos.x, pos.z) {
-                            if world.is_ticking(pos) {
+                            if world.is_sendable(pos) {
                                 p.chunk_sender.mark_pending(pos);
                             } else {
                                 world.request_load(pos);
@@ -5778,12 +5873,8 @@ impl Server {
         let levels = &mut self.0.worlds.levels;
         let world = &mut levels[p_level.0 as usize].world;
         let sender = &mut p.chunk_sender;
-        // In flight vs genuinely unsendable: the sender waits at an
-        // in-flight nearer chunk (it stays head of the batch walk —
-        // vanilla's pending set only ever holds sendable chunks, so a
-        // vanilla batch IS the nearest-first prefix) and skips a
-        // not-sendable one like vanilla's stale `pendingChunks` entries
-        // (`getChunkToSend` null, ChunkMap).
+        // The Java sender retries in-flight chunks without blocking the
+        // nearest ready frames. Unsendable chunks have no frame to wait for.
         if pending_cross_level {
             0
         } else if p_conn.is_bedrock() {
@@ -7223,6 +7314,9 @@ impl Server {
     /// section resend; we send per-section groups regardless of count to
     /// keep packets small and ordered).
     fn flush_block_updates(&mut self) {
+        #[cfg(feature = "fleet-profile")]
+        let _scope =
+            beichen_world::tick_profile::Guard::new(beichen_world::tick_profile::Phase::BlockPackets);
         let xray_table = (self.0.services.anticheat.engine.config.enabled
             && self.0.services.anticheat.engine.config.xray.obfuscate)
             .then(|| self.0.services.anticheat.engine.ore_table_arc());
@@ -7343,6 +7437,7 @@ impl Server {
     /// never retried until the 80-tick full recheck (4 s) — past smoke-join's
     /// 1.5 s visibility window.
     pub fn check_chunk_crossing(&mut self, id: i32) {
+        let _prof_chunk_cross = crate::movement_profile::Guard::new(crate::movement_profile::CHUNK_CROSS);
         self.0.players.tracker.mark_dirty(id);
         self.0.players.tracker.mark_viewer_dirty(id);
     }
@@ -7352,6 +7447,7 @@ impl Server {
     /// a chunk boundary (avoiding a full 8,100-entity `snapshot_tracked` rebuild on
     /// sub-chunk movement ticks).
     pub fn check_move_tracking(&mut self, id: i32, old_pos: Vec3, new_pos: Vec3) {
+        let _prof_chunk_cross = crate::movement_profile::Guard::new(crate::movement_profile::CHUNK_CROSS);
         self.0.players.tracker.mark_dirty(id);
         let old_cx = old_pos.x.floor() as i32 >> 4;
         let old_cz = old_pos.z.floor() as i32 >> 4;

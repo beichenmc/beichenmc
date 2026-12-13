@@ -39,6 +39,8 @@ pub const POST_PROCESS_FLAGS: u32 =
 /// mark cleared once its section is done. Chunks that are not resident or
 /// hold no marks are left alone.
 pub fn post_process_generation(server: &mut impl LevelAccess, pos: ChunkPos) {
+    #[cfg(feature = "fleet-profile")]
+    let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::Postprocess);
     let Some(lc) = server.world().chunk(pos) else {
         return;
     };

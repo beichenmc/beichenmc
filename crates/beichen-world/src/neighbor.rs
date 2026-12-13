@@ -153,6 +153,8 @@ fn add_and_run(level: &mut impl LevelAccess, update: Update) {
 /// `CollectingNeighborUpdater.runUpdates`: drain the stack, flushing
 /// `addedThisLayer` in reverse so the first-queued child runs first.
 fn run_updates(level: &mut impl LevelAccess) {
+    #[cfg(feature = "fleet-profile")]
+    let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::Neighbors);
     loop {
         let queue = level.neighbor_queue();
         while let Some(update) = queue.added.pop() {
@@ -236,6 +238,8 @@ fn execute_shape_update(
     neighbor_state: BlockState,
     update_flags: u32,
 ) {
+    #[cfg(feature = "fleet-profile")]
+    let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::Shape);
     let current = level.get_block(pos);
     if update_flags & flags::UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
         && crate::blocks::redstone_wire::is_wire(current)

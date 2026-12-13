@@ -908,6 +908,8 @@ pub(crate) fn move_player(
     on_ground: bool,
     horizontal_collision: bool,
 ) {
+    let _prof_move_total = crate::movement_profile::Guard::new(crate::movement_profile::MOVE_TOTAL);
+    let prof_gate = crate::movement_profile::Guard::new(crate::movement_profile::GATE);
     let drop_second_position = server.0.core.config.drop_second_position_packet;
     let Some(p) = server.0.players.players.get_mut(&eid) else { return };
     let target = pos.map(|(x, y, z)| Vec3 { x, y, z }).unwrap_or(p.pos);
@@ -998,8 +1000,27 @@ pub(crate) fn move_player(
             target.z.floor() as i32 >> 4,
         );
         if !server.level(p_level).world.chunks.contains_key(&target_chunk) {
-            server.send_connection_teleport(eid, start, y_rot, x_rot);
-            return;
+            // A movement demand inside the current view must not wait behind
+            // the far edge. Do not generate terrain for arbitrary packet targets
+            // or opt a non-loading spectator into loading chunks.
+            let p = &server.0.players.players[&eid];
+            let tracked = p.view.contains(target_chunk.x, target_chunk.z);
+            let loading = p.view_loads;
+            let seen = p.chunk_sender.seen.contains(&target_chunk);
+            tracing::debug!(tracked, loading, seen, "move corrected: target column not resident");
+            if tracked && loading {
+                let world = &mut server.0.worlds.levels[p_level.0 as usize].world;
+                if world.is_loaded(target_chunk) {
+                    world.thaw_cold_chunk(target_chunk);
+                } else if !world.is_loading(target_chunk) {
+                    let p = server.0.players.players.get_mut(&eid).unwrap();
+                    p.chunk_sender.prioritize_load(target_chunk);
+                }
+            }
+            if !server.level(p_level).world.chunks.contains_key(&target_chunk) {
+                server.send_connection_teleport(eid, start, y_rot, x_rot);
+                return;
+            }
         }
     }
     let p = server.0.players.players.get_mut(&eid).unwrap();
@@ -1197,6 +1218,7 @@ pub(crate) fn move_player(
     // `player.move(MoverType.PLAYER, delta)`: sneak edge backoff (players
     // only) + `collide` with the step-height attribute. Skipped for
     // spectator/no-physics and sleeping (short-circuits there).
+    prof_gate.stop();
     let mut collided: Option<(Vec3, Vec3)> = None;
     let accepted = if no_physics || sleeping {
         true
@@ -1228,6 +1250,7 @@ pub(crate) fn move_player(
                 )
             })
             .unwrap_or((Vec3::ZERO, false, movement::STEP_HEIGHT, 0.0, false));
+        let prof_collide = crate::movement_profile::Guard::new(crate::movement_profile::PHYSICS_COLLIDE);
         let old_box = movement::player_box(pose_id, cur_pos);
         // `Entity.collide` (`Entity`) and the post-move checks read the entity colliders of the swept box
         // (`EntityGetter.getEntityCollisions`, `EntityGetter`). The sweep is the claimed move, reaching the
@@ -1268,6 +1291,8 @@ pub(crate) fn move_player(
         let start_box = movement::player_box(pose_id, cur_pos);
         let (movement, _) = mc_physics::collide(start_box, d, step, cur_on_ground, &getter, &colliders, Some(ctx));
         collided = Some((d, movement));
+        prof_collide.stop();
+        let prof_validate = crate::movement_profile::Guard::new(crate::movement_profile::PHYSICS_VALIDATE);
         let sim = Vec3::new(cur_pos.x + movement.x, cur_pos.y + movement.y, cur_pos.z + movement.z);
         // `moved wrongly` residual + fail bit (`ServerGamePacketListenerImpl`).
         // For Bedrock clients, use BDS's `movement-correction-threshold` (`0.5` blocks -> `0.25` sq)
@@ -1304,6 +1329,7 @@ pub(crate) fn move_player(
         } else {
             false
         };
+        prof_validate.stop();
         colliders.clear();
         MOVE_COLLIDERS.with(|c| {
             let mut slot = c.borrow_mut();
@@ -1369,6 +1395,7 @@ pub(crate) fn move_player(
     server.mob_ai_players_changed();
     let delta = Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z };
     let server_allows_flight = server.0.core.config.allow_flight;
+    let prof_fluids = crate::movement_profile::Guard::new(crate::movement_profile::FLUIDS);
     let (in_water, in_liquid, in_cobweb, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
         Some(p0) => {
             let world = &server.level(p0.level).world;
@@ -1419,6 +1446,7 @@ pub(crate) fn move_player(
     } else {
         false
     };
+    prof_fluids.stop();
     // `ServerPlayer.resetFallDistance`'s trigger input — taken
     // inside the borrow below, fired after it ends.
     let mut fall_from_height_start: Option<Vec3> = None;
@@ -1598,6 +1626,7 @@ pub(crate) fn move_player(
     // ET4: advance `StepTracker` directly via pure `step_movement_deferred` and
     // only construct `LevelCtx` (O(P) probe snapshot) when a vibration actually
     // triggers AND `world.game_event_listeners` is non-empty!
+    let prof_effects = crate::movement_profile::Guard::new(crate::movement_profile::EFFECTS_STEP);
     {
         let level = server.player_level(eid);
         let effect_pos = crate::gameplay::entities::block_pos_of(Vec3 {
@@ -1691,6 +1720,8 @@ pub(crate) fn move_player(
             }
         }
     }
+    prof_effects.stop();
+    let prof_stats = crate::movement_profile::Guard::new(crate::movement_profile::MOVE_STATS);
     // `ServerPlayer.checkMovementStatistics` (ServerPlayer)
     // → `causeFoodExhaustion`: sprint 0.1/m, swim/water 0.01/m, walk/crouch
     // 0.0/m, airborne nothing. Jump handled above (`jumpFromGround` —
@@ -1756,6 +1787,7 @@ pub(crate) fn move_player(
             }
         }
     }
+    prof_stats.stop();
     // `Entity.setPos` → `levelCallback.onMove` (`Entity`): a
     // moved player re-evaluates its own waypoint connections and, as a
     // transmitter, refreshes the others (`ServerChunkCache.move`,
@@ -1766,9 +1798,14 @@ pub(crate) fn move_player(
         || start.y.floor() as i32 != target.y.floor() as i32
         || start.z.floor() as i32 != target.z.floor() as i32
     {
+        let prof_chunk = crate::movement_profile::Guard::new(crate::movement_profile::CHUNK_CROSS);
         crate::gameplay::waypoints::on_move(server, eid);
+        prof_chunk.stop();
     }
-    if let Some(back) = crate::anticheat_bridge::check_move(server, eid, start, target, y_rot, x_rot, on_ground) {
+    let prof_anticheat = crate::movement_profile::Guard::new(crate::movement_profile::ANTICHEAT);
+    let anticheat_back = crate::anticheat_bridge::check_move(server, eid, start, target, y_rot, x_rot, on_ground);
+    prof_anticheat.stop();
+    if let Some(back) = anticheat_back {
         if is_bedrock {
             if let Some(p) = server.0.players.players.get_mut(&eid) {
                 p.pos = back;
@@ -2137,12 +2174,10 @@ fn is_spam_excluded(command: &str, exclusions: &[String]) -> bool {
             continue;
         }
         let ex_no_slash = ex.strip_prefix('/').unwrap_or(ex);
-        if without_slash.len() >= ex_no_slash.len()
-            && without_slash[..ex_no_slash.len()].eq_ignore_ascii_case(ex_no_slash)
-            && without_slash[ex_no_slash.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace())
+        // A byte offset from a different string may fall inside a code point.
+        if let Some((prefix, rest)) = without_slash.split_at_checked(ex_no_slash.len())
+            && prefix.eq_ignore_ascii_case(ex_no_slash)
+            && rest.chars().next().is_none_or(char::is_whitespace)
         {
             return true;
         }
@@ -2218,11 +2253,19 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
         server.0.services.game = game;
         res
     };
-    if let Some(values) = guest_suggestions {
-        let values: Vec<String> = values.into_iter().filter(|t| crate::command::viewer_hide::visible(&hidden, server.commands(), &before, t)).collect();
+    if let Some(mut values) = guest_suggestions {
+        let Some(p) = server.0.players.players.get(&eid) else { return };
         let slash_utf16 = i32::from(command.starts_with('/'));
         let trimmed = command.strip_prefix('/').unwrap_or(command);
         let last_space = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
+        // A provider can return an entire child name even though the typed
+        // prefix is still incomplete. Apply the same node permissions as the
+        // command tree to the replacement, not just to the input.
+        let prefix = &trimmed[..last_space];
+        values.retain(|t| {
+            crate::command::viewer_hide::visible(&hidden, server.commands(), &before, t)
+                && server.commands().plugin_completion_visible(prefix, t, p)
+        });
         let (start, length) = if values.is_empty() {
             (0, 0)
         } else {
@@ -2261,7 +2304,7 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
     if last_space == 0 {
         // WASM plugin commands (manifest-declared) complete from the root.
         for lit in &server.0.services.plugin_commands {
-            if lit.starts_with(partial)
+            if crate::command::parser::starts_with_ignore_case_unicode(lit, partial)
                 && server.commands().plugin_path_visible(lit, p)
                 && crate::command::viewer_hide::visible(&hidden, server.commands(), &before, lit)
             {
@@ -2342,22 +2385,18 @@ pub(crate) fn apply_player_view_resize(server: &mut Server, eid: i32, new_vd: i3
         // The player's own level streams its chunks — `levels[0]` would
         // pre-load overworld regions for a player standing elsewhere.
         let world = &mut server.0.worlds.levels[p.level.0 as usize].world;
-        if loads {
+        if world.is_sendable(*pos) && p.chunk_sender.level_id() == p.level.0 {
+            p.chunk_sender.mark_pending(*pos);
+        } else if loads {
             if throttle_loads {
-                p.chunk_sender.pending_loads.push_back(*pos);
+                p.chunk_sender.queue_pending_load(*pos);
             } else {
                 world.request_load(*pos);
             }
         }
-        // Only a ready chunk is marked (`ChunkMap.markChunkPendingToSend`, ChunkMap).
-        if world.is_ticking(*pos) && p.chunk_sender.level_id() == p.level.0 {
-            p.chunk_sender.mark_pending(*pos);
-        }
     }
     if !leaves.is_empty() {
-        p.chunk_sender
-            .pending_loads
-            .retain(|c| new_view.contains(c.x, c.z));
+        p.chunk_sender.retain_pending_loads_in_view(new_view);
         // `dropChunk` sends `ForgetLevelChunk` only for a living player (PlayerChunkSender).
         let alive = !p.dead && p.health > 0.0;
         for pos in &leaves {
@@ -2771,6 +2810,17 @@ fn wrap_degrees_f32(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spam_exclusions_match_whole_prefixes_across_unicode_boundaries() {
+        let exclusions = ["/0123456789abcd".into(), "/mecánicas".into(), "msg José".into()];
+        for input in ["0123456789abcé", "0123456789abc界", "0123456789abc𐐀", "msg Josét", "mecánicas2"] {
+            assert!(!is_spam_excluded(input, &exclusions), "{input}");
+        }
+        for input in [" /MECánicas", "msg José\u{2003}hola", "/0123456789ABCD qué"] {
+            assert!(is_spam_excluded(input, &exclusions), "{input}");
+        }
+    }
 
     /// `ChunkMap` clamps the client's requested view distance against the server's
     /// `view-distance`. `Mth.clamp(int, int, int)` is `Math.min(Math.max(value, min), max)`

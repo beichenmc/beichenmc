@@ -879,13 +879,9 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
-                let name = server
-                    .level(level)
-                    .world
-                    .block_state(BlockPos::new(x, y, z))
-                    .block()
-                    .name();
-                match name {
+                let pos = BlockPos::new(x, y, z);
+                let state = server.level(level).world.block_state(pos);
+                match state.block().name() {
                     "minecraft:lava" => in_lava = true,
                     "minecraft:fire" | "minecraft:soul_fire" => in_fire = true,
                     "minecraft:cactus" => in_cactus = true,
@@ -1006,9 +1002,8 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
                         // `state.getEntityInsideCollisionShape(...)` then
                         // `collidedWithShapeMovingFrom` (`Entity`):
                         // the block's shape, not the whole cell, decides.
-                        let pos = BlockPos::new(x, y, z);
                         if let Some((kind, shape)) =
-                            crate::dimension::portal::portal_cell_shape(name, pos)
+                            crate::dimension::portal::portal_cell_shape(state, pos)
                             && shape.intersects(&aabb)
                         {
                             portal_cells.push((kind, pos));

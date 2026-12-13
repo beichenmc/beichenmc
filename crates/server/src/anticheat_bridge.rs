@@ -28,6 +28,7 @@ use beichen_net::config::AnticheatServerConfig;
 use beichen_player::ConnExt as _;
 use mc_data::block::BlockState;
 use mc_data::math::{Aabb, BlockPos, Vec3};
+use mc_physics::BlockGetter;
 use mc_protocol::Encode as _;
 use mc_protocol::item::{EquipmentSlot, ItemStack, Slot};
 use mc_protocol::metadata::{EntityDataItem as DataItem, EntityDataValue as DataValue};
@@ -153,6 +154,7 @@ pub fn on_player_quit(server: &mut Server, eid: i32) {
     server.0.services.anticheat.alert_throttle.retain(|(p, _), _| *p != pid);
     server.0.services.anticheat.last_rot.remove(&pid);
     server.0.services.anticheat.last_ore_tick.remove(&pid);
+    server.0.services.anticheat.seen_player_input.remove(&pid);
     server.0.services.anticheat.target_motion.remove(&eid);
     server.0.services.anticheat.decoys.retain(|(v, _), _| *v != eid);
     server.0.services.anticheat.decoy_by_eid.retain(|(v, _), _| *v != eid);
@@ -834,7 +836,7 @@ fn declared_input_of(p: &Player) -> DeclaredInput {
     }
 }
 
-fn build_player_context(p: &mut Player) -> PlayerContext {
+fn build_player_context(p: &mut Player, has_seen_player_input: bool) -> PlayerContext {
     let may_fly = p
         .may_fly
         .unwrap_or(p.gamemode == player::GAMEMODE_CREATIVE || p.gamemode == player::GAMEMODE_SPECTATOR);
@@ -858,15 +860,30 @@ fn build_player_context(p: &mut Player) -> PlayerContext {
         if sh > 0.0 { sh } else { 0.6 }
     };
     // Only items that actually apply vanilla's 0.2x movement slowdown count for NoSlow
-    // (excludes 0-duration items like ender_eye and kinetic weapons like spears).
+    // (excludes 0-duration items like ender_eye, kinetic weapons like spears, and stale
+    // `use_item_stack` entries whose hand slot was already cleared/replaced by a plugin).
+    let hand_slot = if p.use_item_hand == 1 {
+        45
+    } else {
+        36 + (p.inventory.selected as usize).min(8)
+    };
+    let held_item = p
+        .inventory
+        .slots
+        .get(hand_slot)
+        .and_then(|s| s.0.as_ref())
+        .map(|s| s.item);
     let using_item = p.use_item_stack.as_ref().is_some_and(|s| {
         p.use_item_duration > 0
+            && held_item == Some(s.item)
             && s.item.name() != "minecraft:ender_eye"
             && !crate::gameplay::spear::is_kinetic_weapon(s)
     });
     let entity_push = p.expected_dist.x.abs() > 1.0e-6 || p.expected_dist.z.abs() > 1.0e-6;
-    // Pass Protocol 775 `ServerboundPlayerInput` when any input has been observed (or player is stationary).
-    let declared_input = Some(declared_input_of(p));
+    // Pass Protocol 775 `ServerboundPlayerInput` only once the client has actually
+    // emitted on-foot `PlayerInput` bits; pre-1.21.2 translated clients never send it
+    // on foot and must use the discrete input-grid search instead of all-false `DeclaredInput`.
+    let declared_input = has_seen_player_input.then(|| declared_input_of(p));
     let base_speed = {
         let bs = p.attributes.base_value("movement_speed") as f32;
         if bs > 0.0 && bs.is_finite() { bs } else { 0.1 }
@@ -919,7 +936,57 @@ fn build_player_context(p: &mut Player) -> PlayerContext {
         declared_input,
         gravity,
         jump_strength,
+        swimming: p.pose == player::pose::SWIMMING
+            || (p.shared_flag_bits & player::shared_flags::SWIMMING) != 0,
         ..PlayerContext::default()
+    }
+}
+
+/// Movement-check world adapter: the `CachedWorld4x4` hot path for
+/// resident chunks, with lossless [`beichen_world::World::block_state`]
+/// semantics on a hot miss. The fallback covers frozen (cold-tier)
+/// chunks, unloaded chunks, and outside-build-height positions exactly
+/// like `World::block_state` (and the `PhysicsWorld` getter built on
+/// it); hot hits never allocate. The underlying cached reader keeps
+/// its hot-only semantics for movement physics — only this anticheat
+/// adapter resolves the cold tier.
+struct AnticheatMovementWorld<'a> {
+    cached: beichen_world::state::CachedWorld4x4<'a>,
+}
+
+impl<'a> AnticheatMovementWorld<'a> {
+    #[inline]
+    fn new(world: &'a beichen_world::World) -> Self {
+        Self {
+            cached: beichen_world::state::CachedWorld4x4::new(world),
+        }
+    }
+}
+
+impl BlockGetter for AnticheatMovementWorld<'_> {
+    #[inline]
+    fn block_state(&self, pos: BlockPos) -> BlockState {
+        if let Some(state) = self.cached.hot_block_state(pos) {
+            return state;
+        }
+        self.cached.world().block_state(pos)
+    }
+
+    #[inline]
+    fn moving_piston_shapes(&self, pos: BlockPos) -> Option<Vec<Aabb>> {
+        <beichen_world::state::CachedWorld4x4<'_> as BlockGetter>::moving_piston_shapes(
+            &self.cached, pos,
+        )
+    }
+
+    #[inline]
+    fn has_moving_pistons(&self) -> bool {
+        <beichen_world::state::CachedWorld4x4<'_> as BlockGetter>::has_moving_pistons(&self.cached)
+    }
+
+    #[inline]
+    fn collision_border(&self) -> Option<mc_physics::BorderBox> {
+        <beichen_world::state::CachedWorld4x4<'_> as BlockGetter>::collision_border(&self.cached)
     }
 }
 
@@ -963,7 +1030,13 @@ pub fn check_move(
         let level = p.level;
         let uuid = p.identity.uuid;
         let tcp = player_tcp_telemetry(p);
-        let ctx = build_player_context(p);
+        let di = declared_input_of(p);
+        let pid = PlayerId(eid as u64);
+        if p.vehicle.is_none() && di.bitmask() != 0 {
+            server.0.services.anticheat.seen_player_input.insert(pid);
+        }
+        let has_seen_input = server.0.services.anticheat.seen_player_input.contains(&pid);
+        let ctx = build_player_context(p, has_seen_input);
         (level, uuid, cm, ctx, tcp, sprint_moved)
     };
 
@@ -974,9 +1047,11 @@ pub fn check_move(
     let ts_us = server.0.services.anticheat.now_us();
     let pid = PlayerId(eid as u64);
     let mut events = {
-        let getter = PhysicsWorld {
-            world: &server.0.worlds.levels[level.0 as usize].world,
-        };
+        // Each input hypothesis reads the same immutable neighborhood. Keep
+        // the cache local to this packet so the next one sees all intervening edits.
+        let getter = AnticheatMovementWorld::new(
+            &server.0.worlds.levels[level.0 as usize].world,
+        );
         server.0
             .services.anticheat
             .engine
@@ -1839,5 +1914,108 @@ mod tests {
         redact_equipment_entries(&mut entries, vis);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].slot, EquipmentSlot::Chest);
+    }
+
+    /// The movement adapter must see the same blocks as `World::block_state`
+    /// (the getter behind `PhysicsWorld`) on all three tiers: a resident
+    /// (hot) chunk, a chunk swept into the frozen cold tier, and an
+    /// unloaded chunk — plus outside-build-height positions. The plain
+    /// cached reader keeps its hot-only semantics (air on the frozen
+    /// chunk), so the lossless behavior lives only in this adapter.
+    #[test]
+    fn movement_world_adapter_matches_world_on_hot_swept_cold_and_unloaded() {
+        use mc_data::math::ChunkPos;
+        use mc_physics::BlockGetter as _;
+        use mc_world::chunk::HeightRange;
+
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-ac-movement-world-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut world = beichen_world::World::open_at(
+            dir.clone(),
+            false,
+            None,
+            1,
+            HeightRange::OVERWORLD,
+            false,
+        )
+        .expect("open_at world");
+
+        let stone = mc_data::block::Block::from_name("minecraft:stone")
+            .unwrap()
+            .default_state();
+        let hot_cp = ChunkPos::new(0, 0);
+        let cold_cp = ChunkPos::new(14, 0);
+        for cp in [hot_cp, cold_cp] {
+            let block_pos = BlockPos::new(cp.x * 16 + 3, 64, cp.z * 16 + 7);
+            let mut chunk = mc_world::Chunk::new(cp, HeightRange::OVERWORLD);
+            let _ = chunk.set_block(block_pos, stone);
+            chunk.light_correct = true;
+            chunk.set_dirty(false);
+            world.chunks.insert(
+                cp,
+                beichen_world::LoadedChunk {
+                    chunk,
+                    unviewed_ticks: 0,
+                    status: beichen_world::state::ChunkStatus::Full,
+                    in_halo: false,
+                },
+            );
+        }
+
+        // Freeze via the sweep: the guard around the origin keeps the hot
+        // chunk resident while the far chunk is swept into the cold tier.
+        world.refresh_tickets([hot_cp].into_iter(), 4);
+        assert_eq!(world.sweep_cold_chunks(16), 1, "only the far chunk freezes");
+        assert!(world.chunks.contains_key(&hot_cp), "hot chunk stays resident");
+        assert!(
+            !world.chunks.contains_key(&cold_cp) && world.cold_chunks.contains(cold_cp),
+            "far chunk is frozen in the cold tier"
+        );
+
+        let hot_pos = BlockPos::new(hot_cp.x * 16 + 3, 64, hot_cp.z * 16 + 7);
+        let cold_pos = BlockPos::new(cold_cp.x * 16 + 3, 64, cold_cp.z * 16 + 7);
+        let unloaded_pos = BlockPos::new(2 * 16 + 3, 64, 2 * 16 + 7);
+        let outside = [
+            BlockPos::new(hot_pos.x, -100, hot_pos.z),
+            BlockPos::new(cold_pos.x, 400, cold_pos.z),
+        ];
+
+        let adapter = AnticheatMovementWorld::new(&world);
+        let cached = beichen_world::state::CachedWorld4x4::new(&world);
+
+        // Hot tier: adapter and cached reader both serve the resident block.
+        assert_eq!(adapter.block_state(hot_pos), stone);
+        assert_eq!(cached.block_state(hot_pos), stone);
+
+        // Frozen tier: the cached reader still reports air (unchanged
+        // physics semantics) while the adapter resolves the cold chunk.
+        assert_eq!(cached.block_state(cold_pos), BlockState::AIR);
+        assert_eq!(adapter.block_state(cold_pos), stone);
+
+        // Unloaded and outside-build-height: air, matching `World`.
+        assert_eq!(adapter.block_state(unloaded_pos), BlockState::AIR);
+        for pos in outside {
+            assert_eq!(adapter.block_state(pos), BlockState::AIR, "outside at {pos:?}");
+        }
+
+        // Parity with `World::block_state` across every probed position.
+        for pos in [hot_pos, cold_pos, unloaded_pos, outside[0], outside[1]] {
+            assert_eq!(
+                adapter.block_state(pos),
+                world.block_state(pos),
+                "adapter diverges from World at {pos:?}"
+            );
+        }
+
+        drop(adapter);
+        drop(cached);
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

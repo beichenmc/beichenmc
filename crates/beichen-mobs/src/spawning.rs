@@ -221,6 +221,136 @@ fn note_spawn(category: MobCategory) {
 }
 
 // ---------------------------------------------------------------------------
+// Optional fleet-profile instrumentation (feature `fleet-profile`)
+// ---------------------------------------------------------------------------
+//
+// Coarse-grained only: timers are taken at tick / 64-chunk-batch boundaries
+// and counts are accumulated in plain locals (or per-batch fields) and flushed
+// to the atomics below once per tick, chunk-category call, or batch — never
+// per candidate, and never from a worker thread (workers fill batch-local
+// fields the tick thread folds in at join). With the feature off every use
+// site compiles out. The serial
+// path interleaves candidate evaluation with summon/finalize inside
+// `spawn_category_for_position`, so its finalize time is included in
+// `serial_candidates`; `join_finalize` is the parallel path's distinct serial
+// join (live cap re-check, `summon_mob_raw` entity insertion, finalize).
+#[cfg(feature = "fleet-profile")]
+mod spawn_profile {
+    use super::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(crate) const SETUP_STATE: usize = 0;
+    pub(crate) const GATHER: usize = 1;
+    pub(crate) const SERIAL_CANDIDATES: usize = 2;
+    pub(crate) const FORK_CANDIDATES: usize = 3;
+    pub(crate) const FORK_WORKER_CPU: usize = 4;
+    pub(crate) const JOIN_FINALIZE: usize = 5;
+    pub(crate) const CAPS_CHECKED: usize = 6;
+    pub(crate) const CANDIDATES: usize = 7;
+    pub(crate) const ACCEPTED: usize = 8;
+    pub(crate) const CHUNKS_TRIED_COUNT: usize = 9;
+
+    pub(crate) const NAMES: [&str; 10] = [
+        "setup_state",
+        "gather",
+        "serial_candidates",
+        "fork_candidates",
+        "fork_worker_elapsed",
+        "join_finalize",
+        "caps_checked",
+        "candidates",
+        "accepted",
+        "chunks_tried",
+    ];
+
+    static CALLS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+    pub(crate) fn add(stage: usize, calls: u64, ns: u64) {
+        if calls > 0 {
+            CALLS[stage].fetch_add(calls, Ordering::Relaxed);
+        }
+        if ns > 0 {
+            NS[stage].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn take() -> Vec<(&'static str, u64, u64)> {
+        NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    *name,
+                    CALLS[i].swap(0, Ordering::Relaxed),
+                    NS[i].swap(0, Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    /// Scoped coarse timer; dropping (explicit, at scope end, or on an early
+    /// return) records one timed interval.
+    pub(crate) struct Timer {
+        stage: usize,
+        start: Instant,
+    }
+
+    impl Timer {
+        pub(crate) fn start(stage: usize) -> Self {
+            Self {
+                stage,
+                start: Instant::now(),
+            }
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            add(self.stage, 1, self.start.elapsed().as_nanos() as u64);
+        }
+    }
+
+    /// Plain-local counts flushed once when the scope ends (a chunk/category
+    /// call, or a whole serial tick pass) — one atomic add per nonzero field.
+    pub(crate) struct Counts {
+        pub(crate) caps: u64,
+        pub(crate) candidates: u64,
+        pub(crate) accepted: u64,
+        pub(crate) chunks: u64,
+    }
+
+    impl Counts {
+        pub(crate) fn new() -> Self {
+            Self {
+                caps: 0,
+                candidates: 0,
+                accepted: 0,
+                chunks: 0,
+            }
+        }
+    }
+
+    impl Drop for Counts {
+        fn drop(&mut self) {
+            add(CAPS_CHECKED, self.caps, 0);
+            add(CANDIDATES, self.candidates, 0);
+            add(ACCEPTED, self.accepted, 0);
+            add(CHUNKS_TRIED_COUNT, self.chunks, 0);
+        }
+    }
+}
+
+/// Drain the `fleet-profile` natural-spawn stage totals since the last take:
+/// `(name, calls-or-count, cumulative wall ns)`. Timer stages report calls =
+/// timed intervals and ns = wall time (`fork_worker_elapsed` sums elapsed
+/// time across batches, not CPU time). Count stages report ns = 0.
+#[cfg(feature = "fleet-profile")]
+pub fn spawn_profile_take() -> Vec<(&'static str, u64, u64)> {
+    spawn_profile::take()
+}
+
+// ---------------------------------------------------------------------------
 // Paper / CraftBukkit knobs — the single accessor
 // ---------------------------------------------------------------------------
 
@@ -2062,6 +2192,8 @@ fn tick_level(
     knobs: &SpawnKnobs,
     random: &mut LegacyRandomSource,
 ) {
+    #[cfg(feature = "fleet-profile")]
+    let _prof_setup = spawn_profile::Timer::start(spawn_profile::SETUP_STATE);
     let per_player = knobs.per_player_mob_spawns;
     let game_time = server.level(level_id).world_ticks.game_time();
     let do_mob_spawning = gamerules::get_bool(&server.core().gamerules, rules::SPAWN_MOBS);
@@ -2102,7 +2234,11 @@ fn tick_level(
     if categories.is_empty() {
         return;
     }
+    #[cfg(feature = "fleet-profile")]
+    drop(_prof_setup);
 
+    #[cfg(feature = "fleet-profile")]
+    let _prof_gather = spawn_profile::Timer::start(spawn_profile::GATHER);
     let (mut chunks, mask_valid) =
         collect_spawning_chunks_masked(&server.level(level_id).world.chunks, &players, knobs.mob_spawn_range);
     // Paper skips the shuffle in per-player mode
@@ -2110,6 +2246,8 @@ fn tick_level(
     if !per_player {
         shuffle(&mut chunks, random);
     }
+    #[cfg(feature = "fleet-profile")]
+    drop(_prof_gather);
     if let Some(pool) = tier2_pool
         && chunks.len() >= 64
     {
@@ -2127,11 +2265,19 @@ fn tick_level(
         );
         return;
     }
+    #[cfg(feature = "fleet-profile")]
+    let mut prof_counts = spawn_profile::Counts::new();
+    #[cfg(feature = "fleet-profile")]
+    let _prof_serial = spawn_profile::Timer::start(spawn_profile::SERIAL_CANDIDATES);
     for (cp, _) in chunks {
         if !can_spawn_entities_in_chunk(server, level_id, cp) {
             continue;
         }
         CHUNKS_TRIED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "fleet-profile")]
+        {
+            prof_counts.chunks += 1;
+        }
         spawn_for_chunk(server, level_id, cp, &mut state, &categories, knobs, &players, random);
     }
 }
@@ -2257,6 +2403,10 @@ struct ParallelSpawnBatch {
     passed_validity: u64,
     passed_charge: u64,
     validity_fails: [u64; 7],
+    #[cfg(feature = "fleet-profile")]
+    fork_ns: u64,
+    #[cfg(feature = "fleet-profile")]
+    caps_checked: u64,
 }
 
 /// Tier 2 fork-join natural spawner.
@@ -2286,6 +2436,8 @@ fn tick_level_parallel(
     let hi = random.next_int_bound(i32::MAX) as u64;
     let base_seed = ((hi << 32) | lo) as i64;
 
+    #[cfg(feature = "fleet-profile")]
+    let _prof_fork = spawn_profile::Timer::start(spawn_profile::FORK_CANDIDATES);
     let batches: Vec<ParallelSpawnBatch> = {
         let env = SpawnEnv::from_host(server, level_id);
         let state_ref: &SpawnState = &*state;
@@ -2293,6 +2445,8 @@ fn tick_level_parallel(
 
         let num_batches = chunks.len().div_ceil(64);
         pool.map_indexed(num_batches, |batch_idx| {
+            #[cfg(feature = "fleet-profile")]
+            let prof_batch_t0 = std::time::Instant::now();
             let base_chunk_idx = batch_idx * 64;
             let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
             let cached = beichen_world::state::CachedWorld4x4::new(&env.level.world);
@@ -2309,6 +2463,10 @@ fn tick_level_parallel(
                         let mut chunk_rng = LegacyRandomSource::new(chunk_seed);
 
                         for &category in categories {
+                            #[cfg(feature = "fleet-profile")]
+                            {
+                                out.caps_checked += 1;
+                            }
                             let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_masked(
                                 category, cp, near_mask, mask_valid, knobs, players,
                             );
@@ -2430,6 +2588,10 @@ fn tick_level_parallel(
                             }
                         }
                     }
+                    #[cfg(feature = "fleet-profile")]
+                    {
+                        out.fork_ns = prof_batch_t0.elapsed().as_nanos() as u64;
+                    }
                     out
         })
     };
@@ -2443,6 +2605,12 @@ fn tick_level_parallel(
     let mut passed_charge = 0u64;
     let mut validity_fails = [0u64; 7];
 
+    #[cfg(feature = "fleet-profile")]
+    drop(_prof_fork);
+    #[cfg(feature = "fleet-profile")]
+    let _prof_join = spawn_profile::Timer::start(spawn_profile::JOIN_FINALIZE);
+    #[cfg(feature = "fleet-profile")]
+    let mut prof_accepted: u64 = 0;
     let mut cur_key: Option<(ChunkPos, MobCategory)> = None;
     let mut cur_group: u8 = u8::MAX;
     let mut group_data: Option<GroupData> = None;
@@ -2453,6 +2621,13 @@ fn tick_level_parallel(
     let mut group_stopped = false;
 
     for batch in batches {
+        #[cfg(feature = "fleet-profile")]
+        {
+            spawn_profile::add(spawn_profile::CAPS_CHECKED, batch.caps_checked, 0);
+            spawn_profile::add(spawn_profile::CANDIDATES, batch.candidates_tried, 0);
+            spawn_profile::add(spawn_profile::CHUNKS_TRIED_COUNT, batch.chunks_tried, 0);
+            spawn_profile::add(spawn_profile::FORK_WORKER_CPU, 1, batch.fork_ns);
+        }
         chunks_tried += batch.chunks_tried;
         candidates_tried += batch.candidates_tried;
         passed_distance += batch.passed_distance;
@@ -2537,6 +2712,10 @@ fn tick_level_parallel(
             *random = server.level(level_id).world_ticks.random;
             cluster_size += 1;
             group_size += 1;
+            #[cfg(feature = "fleet-profile")]
+            {
+                prof_accepted += 1;
+            }
             state.after_spawn(cand.data.type_id, cand.pos, server.level(level_id), players);
             if is_max_group_size_reached(server, eid, cand.data.type_id, group_size) {
                 group_stopped = true;
@@ -2563,6 +2742,10 @@ fn tick_level_parallel(
         if *count > 0 {
             VALIDITY_FAILS[slot].fetch_add(*count, Ordering::Relaxed);
         }
+    }
+    #[cfg(feature = "fleet-profile")]
+    {
+        spawn_profile::add(spawn_profile::ACCEPTED, prof_accepted, 0);
     }
 }
 
@@ -2643,7 +2826,13 @@ fn spawn_for_chunk(
     players: &[PlayerSnapshot],
     random: &mut LegacyRandomSource,
 ) {
+    #[cfg(feature = "fleet-profile")]
+    let mut prof_counts = spawn_profile::Counts::new();
     for &category in categories {
+        #[cfg(feature = "fleet-profile")]
+        {
+            prof_counts.caps += 1;
+        }
         // Vanilla local cap, or Paper's per-player `maxSpawns`
         // (`0027-...patch`): the remaining capacity is
         // `limit - mobCounts[category]` of every player the chunk map resolves
@@ -2793,6 +2982,8 @@ fn spawn_category_for_position(
     players: &[PlayerSnapshot],
     random: &mut LegacyRandomSource,
 ) {
+    #[cfg(feature = "fleet-profile")]
+    let mut prof_counts = spawn_profile::Counts::new();
     let y_start = start.y;
     let start_state = server.level(level_id).world.block_state(start);
     // `state.isRedstoneConductor(chunk, start)` — the per-state constant.
@@ -2817,6 +3008,10 @@ fn spawn_category_for_position(
             z += random.next_int_bound(6) - random.next_int_bound(6);
             let pos = BlockPos::new(x, y_start, z);
             CANDIDATES_TRIED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "fleet-profile")]
+            {
+                prof_counts.candidates += 1;
+            }
             let xx = x as f64 + 0.5;
             let zz = z as f64 + 0.5;
             let Some(nearest) = nearest_player_distance_sqr(players, xx, y_start as f64, zz) else {
@@ -2875,6 +3070,10 @@ fn spawn_category_for_position(
             *random = server.level(level_id).world_ticks.random;
             cluster_size += 1;
             group_size += 1;
+            #[cfg(feature = "fleet-profile")]
+            {
+                prof_counts.accepted += 1;
+            }
             state.after_spawn(data.type_id, pos, server.level(level_id), players);
             if cluster_size >= max_spawn_cluster_size(data.type_id) || cluster_size >= max_spawns {
                 return;

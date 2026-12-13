@@ -324,7 +324,19 @@ fn pace_loop(server: &mut Server) {
             let behind = now - next;
             next = now;
             if behind > Duration::from_millis(500) && server.core.tick_count % 20 == 0 {
-                tracing::warn!("tick running behind by {} ms", behind.as_millis());
+                // Wall vs on-CPU vs runqueue of the last finished tick: a
+                // behind-schedule warn whose split is mostly runqueue is
+                // host contention, not tick work (the slow-tick line in
+                // `finish_tick` carries the same split per slow tick).
+                let (wall_ns, cpu_ns, runq_ns) = server.services.tick_profile.last_tick_split();
+                tracing::warn!(
+                    "tick running behind by {} ms (last tick wall {:.1} ms cpu {:.1} runq {:.1} blocked {:.1})",
+                    behind.as_millis(),
+                    wall_ns as f64 / 1e6,
+                    cpu_ns as f64 / 1e6,
+                    runq_ns as f64 / 1e6,
+                    wall_ns.saturating_sub(cpu_ns + runq_ns) as f64 / 1e6,
+                );
             }
         }
     }
@@ -340,9 +352,10 @@ const FAULT_SAVE_BUDGET: Duration = Duration::from_secs(20);
 /// save on a crash), and its failure is logged rather than propagated.
 fn fail_stop(server: Server, fault: TickPanic) -> ! {
     tracing::error!(
-        "tick thread panicked in phase {} at tick {}: {}",
+        "tick thread panicked in phase {} at tick {} ({}): {}",
         fault.phase,
         fault.tick,
+        beichen_fault::take_panic_site().as_deref().unwrap_or("unknown location"),
         fault.message
     );
     tracing::error!(

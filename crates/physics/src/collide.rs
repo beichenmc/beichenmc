@@ -1034,14 +1034,19 @@ fn for_each_block_group_dyn(
                         if shell == 2 || (shell == 1 && !phys.has_large_collision_shape) {
                             continue;
                         }
+                        // Per-column block offset (bamboo / pointed dripstone):
+                        // the extracted shape carries offset(0,0); fold the
+                        // delta to this column's offset into the world move
+                        // below — no shifted copy is materialized.
                         let shapes = state.collision_shape();
+                        let (off_x, off_z) = state.shape_offset_delta(x, z);
                         assert!(
                             shapes.len() <= VOXEL_MAX_PARTS,
                             "collision shape has {} boxes, max {VOXEL_MAX_PARTS}",
                             shapes.len()
                         );
                         for (dst, part) in group[..shapes.len()].iter_mut().zip(shapes) {
-                            dst.write(part.moved(x as f64, y as f64, z as f64));
+                            dst.write(part.moved(x as f64 + off_x, y as f64, z as f64 + off_z));
                         }
                         // SAFETY: `group[..shapes.len()]` were just initialized.
                         let world: &[Aabb] = unsafe {

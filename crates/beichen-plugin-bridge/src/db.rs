@@ -241,14 +241,26 @@ pub fn validate(sql: &str, params: &[DbValue]) -> Result<(), String> {
 /// The named connections and the runtime their queries run on.
 pub struct DbService {
     connections: BTreeMap<String, Arc<dyn DbConnection>>,
+    writers: BTreeMap<String, StatementPool>,
     runtime: LazyLock<tokio::runtime::Runtime, fn() -> tokio::runtime::Runtime>,
     /// Per-query bound; [`QUERY_TIMEOUT`] unless a test shortens it.
     pub timeout: Duration,
 }
 
+struct StatementPool {
+    owner: String,
+    connection: Arc<dyn DbConnection>,
+    statements: BTreeMap<String, String>,
+}
+
 impl Default for DbService {
     fn default() -> Self {
-        Self { connections: BTreeMap::new(), runtime: LazyLock::new(build_runtime), timeout: QUERY_TIMEOUT }
+        Self {
+            connections: BTreeMap::new(),
+            writers: BTreeMap::new(),
+            runtime: LazyLock::new(build_runtime),
+            timeout: QUERY_TIMEOUT,
+        }
     }
 }
 
@@ -265,7 +277,24 @@ impl DbService {
                 anyhow::bail!("db.{name}: url_file {} must contain one mysql:// URL", cfg.url_file.display());
             }
             let conn = MysqlConnection::new(url).map_err(|e| anyhow::anyhow!("db.{name}: {e}"))?;
-            svc.insert(name, Arc::new(conn));
+            if cfg.write_plugin.is_some() || !cfg.statements.is_empty() {
+                let owner = cfg.write_plugin.as_deref().unwrap_or("").trim();
+                if owner.is_empty() || cfg.statements.is_empty() {
+                    anyhow::bail!("db.{name}: a writer requires write_plugin and named statements");
+                }
+                for (key, sql) in &cfg.statements {
+                    if key.trim().is_empty() || validate(sql, &[]).is_err() {
+                        anyhow::bail!("db.{name}: invalid prepared statement {key:?}");
+                    }
+                }
+                svc.writers.insert(name.clone(), StatementPool {
+                    owner: owner.to_owned(),
+                    connection: Arc::new(conn),
+                    statements: cfg.statements.clone(),
+                });
+            } else {
+                svc.insert(name, Arc::new(conn));
+            }
         }
         Ok(svc)
     }
@@ -277,6 +306,27 @@ impl DbService {
 
     pub fn connection(&self, name: &str) -> Option<Arc<dyn DbConnection>> {
         self.connections.get(name).cloned()
+    }
+
+    pub(crate) fn execute_named(
+        &self,
+        client: &mut DbClient,
+        plugin: &str,
+        connection: &str,
+        statement: &str,
+        params: Vec<String>,
+    ) -> Result<u64, String> {
+        let pool = self.writers.get(connection)
+            .filter(|pool| pool.owner == plugin)
+            .ok_or_else(|| "no named-statement connection granted".to_owned())?;
+        let sql = pool.statements.get(statement)
+            .ok_or_else(|| "unknown prepared statement".to_owned())?;
+        if params.len() > MAX_PARAMS {
+            return Err("too many parameters".to_owned());
+        }
+        let params: Vec<_> = params.into_iter().map(DbValue::Text).collect();
+        validate(sql, &params)?;
+        client.submit(self, Arc::clone(&pool.connection), sql.clone(), params)
     }
 
     fn runtime(&self) -> &tokio::runtime::Runtime {
@@ -440,6 +490,34 @@ mod tests {
     }
 
     #[test]
+    fn named_operations_are_owner_scoped_bound_and_share_query_ids() {
+        let mut svc = DbService::default();
+        svc.insert("read", fake(|_, _| Ok(vec![])));
+        svc.writers.insert("edit".into(), StatementPool {
+            owner: "roles".into(),
+            connection: fake(|sql, params| {
+                assert_eq!(sql, "UPDATE members SET tag = ? WHERE id = ?");
+                assert_eq!(params, [DbValue::Text("guest's tag".into()), DbValue::Text("1".into())]);
+                Ok(vec![])
+            }),
+            statements: BTreeMap::from([("set-tag".into(), "UPDATE members SET tag = ? WHERE id = ?".into())]),
+        });
+        let mut client = DbClient::default();
+        assert!(svc.connection("edit").is_none());
+        assert!(svc.execute_named(&mut client, "other", "edit", "set-tag", vec![]).is_err());
+        assert!(svc.execute_named(&mut client, "roles", "edit", "SELECT 1", vec![]).is_err());
+        assert!(svc.execute_named(&mut client, "roles", "read", "set-tag", vec![]).is_err());
+        assert!(svc.execute_named(&mut client, "roles", "edit", "set-tag", vec!["x".repeat(MAX_PARAM_BYTES + 1)]).is_err());
+        let read = client.submit(&svc, svc.connection("read").unwrap(), "SELECT 1".into(), vec![]).unwrap();
+        let write = svc.execute_named(&mut client, "roles", "edit", "set-tag", vec!["guest's tag".into(), "1".into()]).unwrap();
+        assert_ne!(read, write);
+        let done = collect(&mut client, 2);
+        for id in [read, write] {
+            assert!(done.iter().any(|r| r.request_id == id && r.outcome.is_ok()));
+        }
+    }
+
+    #[test]
     fn in_flight_bound_refuses_until_results_are_taken() {
         let mut svc = DbService::default();
         svc.insert("lp", fake(|_, _| Ok(Vec::new())));
@@ -543,14 +621,42 @@ mod tests {
         let bad = dir.join("bad.url");
         std::fs::write(&bad, "postgres://nope\n").unwrap();
         let mut cfg = BTreeMap::new();
-        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: bad.clone() });
+        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: bad.clone(), ..Default::default() });
         let err = DbService::from_config(&cfg).err().expect("refused").to_string();
         assert!(err.contains("must contain one mysql:// URL"), "{err}");
         assert!(!err.contains("postgres"), "the URL must not leak into the error: {err}");
 
-        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: dir.join("missing.url") });
+        cfg.insert("lp".to_string(), DbConnectionConfig { url_file: dir.join("missing.url"), ..Default::default() });
         assert!(DbService::from_config(&cfg).err().expect("refused").to_string().contains("cannot read url_file"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Run against a disposable loopback database with the permission procedures installed.
+    /// Use the same binary prepared calls and text parameters as the guest, including
+    /// the trailing status result; a subsequent query must still see the committed row.
+    #[test]
+    #[ignore = "requires an isolated MariaDB permission fixture"]
+    fn mysql_prepared_permission_calls() {
+        let url = std::env::var("BEICHEN_DB_FIXTURE_URL").expect("BEICHEN_DB_FIXTURE_URL");
+        let opts = mysql_async::Opts::from_url(&url).unwrap();
+        assert_eq!(opts.ip_or_hostname(), "127.0.0.1");
+        assert_eq!(opts.db_name(), Some("beichen_perms_test"));
+        let conn = MysqlConnection::new(&url).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let uuid = "00000000-0000-4000-8000-000000000123";
+        let run = |sql: &str, values: &[&str]| {
+            let params = values.iter().map(|s| DbValue::Text((*s).into())).collect();
+            rt.block_on(conn.run(sql.into(), params)).expect("prepared statement")
+        };
+        let read = "SELECT permission FROM luckperms_user_permissions WHERE uuid = ? AND permission = ?";
+        for value in ["1", "0"] {
+            run("CALL beichen_perms_set_user_permission(?,?,?,?,?,?,?)",
+                &[uuid, "fixture.node", value, "global", "global", "0", "{}"]);
+            assert_eq!(run(read, &[uuid, "fixture.node"]), vec![vec![DbValue::Text("fixture.node".into())]]);
+        }
+        run("CALL beichen_perms_unset_user_permission(?,?,?,?,?)",
+            &[uuid, "fixture.node", "global", "global", "{}"]);
+        assert!(run(read, &[uuid, "fixture.node"]).is_empty());
     }
 
     /// Against a real MariaDB. `BEICHEN_DB_SMOKE_URL=mysql://beichen_lp:<pw>@127.0.0.1:25881/luckperms_db

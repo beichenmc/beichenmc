@@ -47,6 +47,7 @@ pub mod level;
 pub mod level_ctx;
 pub mod probe_move;
 pub mod play;
+pub mod movement_profile;
 pub use crate::boot_plugins::plugins_facade as plugins;
 pub mod profile;
 pub mod profiler;

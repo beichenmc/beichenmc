@@ -55,6 +55,10 @@ impl NativePluginGame {
         }
         if disabled_any {
             self.recompute_cached_mask();
+            // A listener disabled mid-dispatch may have been a portal
+            // handler behind an unchanged aggregate mask; publish the new
+            // identity now instead of waiting for the next tick's sync.
+            self.publish_portal_identity(host);
         }
         outcomes
     }
@@ -161,6 +165,7 @@ impl GameHooks for NativePluginGame {
             addon.cached_mask = 0;
         }
         self.cached_combined_mask = 0;
+        self.publish_portal_identity(host);
         if let Some(inner) = self.inner.as_mut() {
             inner.on_shutdown(host);
         }
@@ -246,13 +251,27 @@ impl GameHooks for NativePluginGame {
                 args: args.to_vec(),
                 raw_line,
             };
+            let mut disabled_any = false;
+            let mut result = None;
             for addon in &mut self.addons {
                 if addon.owns_command(label) {
+                    let was_enabled = addon.enabled;
                     let resp = addon.invoke_command(host, &req);
+                    if was_enabled && !addon.enabled {
+                        disabled_any = true;
+                    }
                     if resp.handled {
-                        return (true, resp.output);
+                        result = Some((true, resp.output));
+                        break;
                     }
                 }
+            }
+            if disabled_any {
+                self.recompute_cached_mask();
+                self.publish_portal_identity(host);
+            }
+            if let Some(res) = result {
+                return res;
             }
         }
         if let Some(inner) = self.inner.as_mut() {
@@ -278,12 +297,27 @@ impl GameHooks for NativePluginGame {
                 player_uuid,
                 command_line: command.to_string(),
             };
+            let mut disabled_any = false;
+            let mut result = None;
             for addon in &mut self.addons {
-                if addon.owns_command(root)
-                    && let Some(s) = addon.invoke_tab_complete(host, &req)
-                {
-                    return Some(s);
+                if addon.owns_command(root) {
+                    let was_enabled = addon.enabled;
+                    let s = addon.invoke_tab_complete(host, &req);
+                    if was_enabled && !addon.enabled {
+                        disabled_any = true;
+                    }
+                    if let Some(s) = s {
+                        result = Some(s);
+                        break;
+                    }
                 }
+            }
+            if disabled_any {
+                self.recompute_cached_mask();
+                self.publish_portal_identity(host);
+            }
+            if let Some(s) = result {
+                return Some(s);
             }
         }
         self.inner
@@ -527,6 +561,12 @@ impl GameHooks for NativePluginGame {
             drops.clear();
         }
         allow
+    }
+
+    fn on_damage_committed(&mut self, host: &mut dyn HostOps, info: &DamageInfo, dealt: f32, absorbed: f32) {
+        if let Some(inner) = &mut self.inner {
+            inner.on_damage_committed(host, info, dealt, absorbed);
+        }
     }
 
     fn on_damage_ctx(&mut self, host: &mut dyn HostOps, info: &mut DamageInfo) -> bool {

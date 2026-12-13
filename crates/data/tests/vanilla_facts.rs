@@ -174,3 +174,81 @@ fn water_and_shapes() {
     // 26.3 `PushReaction.POPPED` (was DESTROY): `Blocks`.
     assert_eq!(torch.physics().push_reaction, PushReaction::Popped);
 }
+
+/// Vanilla block offset (XZ, from `BlockBehaviour`): the pseudorandom per-column
+/// translation baked into the extracted (ZERO) shapes at `shape_offset(0, 0)`.
+/// Bamboo is unclamped (`±0.25`), pointed dripstone clamps to `±0.125`, and
+/// blocks without the offset function report exactly `(0, 0)`.
+#[test]
+fn block_offset_values() {
+    let close = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    let bamboo = Block::from_name("minecraft:bamboo").unwrap().default_state();
+    assert!(bamboo.physics().has_offset_function);
+    // (0,0): nibble 0 on both axes → (-0.25, -0.25) — this is what the
+    // extracted bamboo box [0.15625..0.34375] already carries.
+    let (ox, oz) = bamboo.shape_offset(0, 0);
+    assert!(close(ox, -0.25) && close(oz, -0.25), "bamboo@(0,0) = ({ox}, {oz})");
+    let (ox, oz) = bamboo.shape_offset(1, 0);
+    assert!(close(ox, 0.11666666666666667) && close(oz, -0.016666666666666666), "bamboo@(1,0) = ({ox}, {oz})");
+    let (ox, oz) = bamboo.shape_offset(-1, -1);
+    assert!(close(ox, -0.08333333333333333) && close(oz, -0.08333333333333333), "bamboo@(-1,-1) = ({ox}, {oz})");
+    let (ox, oz) = bamboo.shape_offset(1000, 1000);
+    assert!(close(ox, 0.25) && close(oz, -0.05), "bamboo@(1000,1000) = ({ox}, {oz})");
+
+    let drip = state_from_name_and_props(
+        "minecraft:pointed_dripstone",
+        &[("thickness", "tip"), ("vertical_direction", "up"), ("waterlogged", "false")],
+    )
+    .unwrap();
+    assert!(drip.physics().has_offset_function);
+    // Clamped: at (0,0) raw -0.25 becomes -0.125 (the extracted tip box
+    // [0.1875..0.5625] carries exactly that).
+    let (ox, oz) = drip.shape_offset(0, 0);
+    assert!(close(ox, -0.125) && close(oz, -0.125), "drip@(0,0) = ({ox}, {oz})");
+    let (ox, oz) = drip.shape_offset(5, 5);
+    assert!(close(ox, -0.125) && close(oz, -0.016666666666666666), "drip@(5,5) clamped x = ({ox}, {oz})");
+    let (ox, oz) = drip.shape_offset(-3, 7);
+    assert!(close(ox, -0.125) && close(oz, -0.125), "drip@(-3,7) clamped both = ({ox}, {oz})");
+
+    // Range invariant at far/negative columns: never beyond the clamp.
+    for (x, z) in [(30_000_000, -30_000_000), (-30_000_000, 30_000_000), (12345, -6789)] {
+        let (ox, oz) = drip.shape_offset(x, z);
+        assert!(ox.abs() <= 0.125 && oz.abs() <= 0.125, "drip@({x},{z}) = ({ox}, {oz})");
+        let (ox, oz) = bamboo.shape_offset(x, z);
+        assert!(ox.abs() <= 0.25 && oz.abs() <= 0.25, "bamboo@({x},{z}) = ({ox}, {oz})");
+    }
+
+    // No offset function → no offset anywhere (stone: full cube stays put).
+    let stone = Block::from_name("minecraft:stone").unwrap().default_state();
+    assert!(!stone.physics().has_offset_function);
+    assert_eq!(stone.shape_offset(7, -9), (0.0, 0.0));
+    assert!(matches!(stone.collision_shape_at(7, -9), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn offset_shapes_shift_by_delta_from_zero() {
+    let bamboo = Block::from_name("minecraft:bamboo").unwrap().default_state();
+    // At (0,0) the delta is zero: the extracted shape is returned borrowed.
+    assert!(matches!(bamboo.collision_shape_at(0, 0), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(&*bamboo.collision_shape_at(0, 0), bamboo.collision_shape());
+    // At (1,0): delta = offset(1,0) - offset(0,0) = (0.3666.., 0.2333..) over
+    // the centered 3px stalk the ZERO extraction shifted by (-0.25, -0.25).
+    let shifted = bamboo.collision_shape_at(1, 0);
+    assert_eq!(shifted.len(), 1);
+    let b = shifted[0];
+    let close = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    assert!(close(b.min_x, 0.5229166666666666), "min_x {}", b.min_x);
+    assert!(close(b.max_x, 0.7104166666666666), "max_x {}", b.max_x);
+    assert!(close(b.min_z, 0.3895833333333333), "min_z {}", b.min_z);
+    assert!(close(b.max_z, 0.5770833333333333), "max_z {}", b.max_z);
+    assert_eq!(b.min_y, 0.0);
+    assert_eq!(b.max_y, 1.0);
+    // Delta form (hot paths fold it into the world move) and visitor form
+    // (stack-buffered, what tick-path consumers use) agree with the Cow.
+    let (dx, dz) = bamboo.shape_offset_delta(1, 0);
+    assert!(close(dx, 0.36666666666666664) && close(dz, 0.23333333333333334), "delta = ({dx}, {dz})");
+    assert_eq!(bamboo.shape_offset_delta(0, 0), (0.0, 0.0));
+    let seen = bamboo.with_collision_shape_at(1, 0, |s| (s.len(), s[0].min_x, s[0].max_x));
+    assert_eq!(seen.0, 1);
+    assert!(close(seen.1, b.min_x) && close(seen.2, b.max_x), "visitor box = {seen:?}");
+}

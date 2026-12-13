@@ -874,7 +874,7 @@ impl<'a> Parser<'a> {
             let [x, y, z] = self.delta.map(|d| d.unwrap_or(0.0));
             Some(create_aabb(x, y, z))
         } else {
-            self.distance.and_then(|d| d.max).map(|m| [-m, -m, -m, m + 1.0, m + 1.0, m + 1.0])
+            None
         };
         EntitySelector {
             max_results: self.max_results,
@@ -947,6 +947,12 @@ enum Target<'a> {
 impl Target<'_> {
     fn is_player(&self) -> bool {
         matches!(self, Target::Player(..))
+    }
+    fn level(&self) -> LevelId {
+        match self {
+            Target::Player(_, p) => p.level,
+            Target::Mob(e) => e.level,
+        }
     }
     /// `Entity.getType()`.
     fn entity_type(&self) -> EntityType {
@@ -1114,6 +1120,9 @@ impl EntitySelector {
             let Some(eid) = src.entity else { return Ok(Vec::new()) };
             let Some(t) = find_target(server, eid) else { return Ok(Vec::new()) };
             if !self.includes_entities && !t.is_player() {
+                return Ok(Vec::new());
+            }
+            if self.world_limited && t.level() != src.level {
                 return Ok(Vec::new());
             }
             return Ok(if self.accepts(server, &t, origin, abs_box)? {
@@ -1455,8 +1464,11 @@ mod tests {
         // `..0.5` is an open-min range and `1.5..2.5` a closed one: a single `.` stays in the number.
         let open = EntitySelector::parse("@e[distance=..0.5]").expect("open min range");
         assert_eq!(open.distance, Some(Bounds { min: None, max: Some(0.5) }));
+        assert!(open.aabb.is_none(), "distance-only selector must not impose strict AABB overlap");
         let closed = EntitySelector::parse("@e[distance=1.5..2.5]").expect("closed range");
         assert_eq!(closed.distance, Some(Bounds { min: Some(1.5), max: Some(2.5) }));
+        let boxed = EntitySelector::parse("@e[dx=1]").expect("delta selector");
+        assert!(boxed.aabb.is_some(), "dx/dy/dz selector must create an AABB");
     }
 
     #[test]

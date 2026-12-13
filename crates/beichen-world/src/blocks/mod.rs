@@ -1144,7 +1144,12 @@ pub(crate) fn support_shape<'a>(
                 .unwrap_or_default(),
         );
     }
-    std::borrow::Cow::Borrowed(st.collision_shape())
+    // Offset blocks (bamboo / pointed dripstone) support at their per-column
+    // shifted shape; the Cow is borrowed for every non-offset state.
+    match st.collision_shape_at(pos.x, pos.z) {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+        std::borrow::Cow::Owned(v) => std::borrow::Cow::Owned(v),
+    }
 }
 
 /// `state.isFaceSturdy(level, pos, dir)` FULL support — `Block.isFaceFull`
@@ -2413,7 +2418,12 @@ pub fn update_shape_dyn(
     {
         waterlogged_retick(server, pos, state);
     }
-    let result = update_shape_route(*server, pos, state, dir_to_neighbor, neighbor_pos, neighbor_state);
+    // Keep the waterlogged tick first. Leaves have no named shape override.
+    let route = server.behaviors().shape_route(state.block());
+    if route == ShapeRoute::ByKind(Kind::Leaf) {
+        return leaves::leaf_shape(server, state, pos, neighbor_state);
+    }
+    let result = update_shape_route(*server, pos, state, dir_to_neighbor, neighbor_pos, neighbor_state, route);
     // `SeagrassBlock.updateShape` (`SeagrassBlock`): a seagrass that survives the
     // update schedules its water tick, `Fluids.WATER.getTickDelay(level)`.
     if state.block().name() == "minecraft:seagrass" && !result.is_air() {
@@ -2475,6 +2485,7 @@ fn update_shape_route(
     dir_to_neighbor: u8,
     neighbor_pos: BlockPos,
     neighbor_state: BlockState,
+    route: ShapeRoute,
 ) -> BlockState {
     let server = &mut server;
     // `RepeaterBlock.updateShape` (`RepeaterBlock`).
@@ -2535,7 +2546,7 @@ fn update_shape_route(
     if tripwire::is_string(state) {
         return tripwire::string_shape(state, dir_to_neighbor, neighbor_state);
     }
-    match server.behaviors().shape_route(state.block()) {
+    match route {
         // `DriedGhastBlock.updateShape` (`DriedGhastBlock`): a
         // waterlogged block reschedules its water tick; the shape is unchanged.
         ShapeRoute::DriedGhast => dried_ghast::update_shape(server, pos, state),
@@ -2865,7 +2876,7 @@ fn update_shape_route(
             Torch => attach::torch_shape(server, state, pos, dir_to_neighbor),
             Ladder => attach::ladder_shape(server, state, pos, dir_to_neighbor),
             Snow => attach::snow_shape(server, state, pos),
-            Leaf => leaves::leaf_shape(server, state, pos, neighbor_state),
+            Leaf => unreachable!("leaf shape dispatched before named overrides"),
             Soil => grow::soil_shape(server, state, pos, dir_to_neighbor),
             BelowSturdy => {
                 // `VegetationBlock.updateShape` (`VegetationBlock`) and
@@ -2970,6 +2981,13 @@ pub fn tick_scheduled(server: &mut impl LevelAccess, pos: BlockPos, state: Block
 #[inline(never)]
 pub fn tick_scheduled_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockState) {
     let server = &mut server;
+    // Large canopy updates need only the profile-filtered kind, not the
+    // name and tag checks for blocks with special scheduled behavior.
+    let kind = server.behaviors().kind(state.block());
+    if kind == Kind::Leaf {
+        leaves::leaf_tick(server, pos, state);
+        return;
+    }
     // `TripWireHookBlock.tick` (`TripWireHookBlock:tick`) and `TripWireBlock.tick` (`:tick`).
     if tripwire::is_hook(state) {
         tripwire::calculate_state_dyn(*server, pos, state, false, true, -1, None);
@@ -3169,7 +3187,6 @@ pub fn tick_scheduled_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state
         misc::coral_block_tick(server, pos, state);
         return;
     }
-    let kind = server.behaviors().kind(state.block());
     if matches!(
         kind,
         Torch | FaceAttached | Ladder | Snow | BelowSturdy | Cluster
@@ -3198,7 +3215,6 @@ pub fn tick_scheduled_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state
         // `SpeleothemBlock.tick` (`SpeleothemBlock`) — the
         // stalagmite pop or the scheduled vein fall.
         Speleothem => dripstone::speleothem_tick(server, pos, state),
-        Leaf => leaves::leaf_tick(server, pos, state),
         Soil => grow::soil_tick(server, pos, state),
         Scaffold => misc::scaffold_tick(server, pos, state),
         // `LightningRodBlock.tick` (`LightningRodBlock`): the

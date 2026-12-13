@@ -346,16 +346,24 @@ impl<'a> CachedWorld4x4<'a> {
         lc
     }
 
+    /// Hot-tier-only block read: `Some` when `pos` is inside build height
+    /// and its chunk is resident in the hot map, otherwise `None`
+    /// (outside build height, unloaded, or frozen in the cold tier).
+    /// Allocation-free; callers needing frozen chunks resolve `None`
+    /// through `World::block_state` themselves.
+    #[inline]
+    pub fn hot_block_state(&self, pos: BlockPos) -> Option<BlockState> {
+        if !self.world.range.contains_y(pos.y) {
+            return None;
+        }
+        self.chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4))
+            .map(|lc| lc.chunk.get_block(pos))
+    }
+
     /// Cached `Level.getBlockState` (`AIR` outside build height or unloaded chunks).
     #[inline]
     pub fn block_state(&self, pos: BlockPos) -> BlockState {
-        if !self.world.range.contains_y(pos.y) {
-            return BlockState::AIR;
-        }
-        match self.chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
-            Some(lc) => lc.chunk.get_block(pos),
-            None => BlockState::AIR,
-        }
+        self.hot_block_state(pos).unwrap_or(BlockState::AIR)
     }
 }
 

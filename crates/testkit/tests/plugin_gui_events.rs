@@ -77,6 +77,22 @@ fn probe(c: &mut FakeClient, srv: &mut TestServer, args: &str, expect: &str) -> 
         .unwrap_or_default()
 }
 
+#[test]
+fn damage_receipts_distinguish_absorption_suppressed_hits_and_nested_health_loss() {
+    let Some((mut srv, mut c)) = boot() else { return };
+    srv.cmd("gamerule natural_health_regeneration false");
+    let before = srv.health(N);
+    srv.player_mut(N).absorption = 2.0;
+    srv.cmd(&format!("damage {N} 2"));
+    srv.cmd(&format!("damage {N} 1"));
+    assert_eq!(srv.health(N), before);
+    probe(&mut c, &mut srv, "receipt", "receipts=1 hp=0 absorbed=2");
+    c.sync(&mut srv, 21);
+    probe(&mut c, &mut srv, "nestedhit", "nested hit issued");
+    assert_eq!(srv.health(N), before - 1.0);
+    probe(&mut c, &mut srv, "receipt", "receipts=2 hp=1 absorbed=2");
+}
+
 /// The open-menu wire slot of the player-inventory flat `flat` (9..44, the
 /// layout `addStandardInventorySlots` appends: main rows then hotbar).
 fn open_slot_of_flat(c: &FakeClient, flat: usize) -> i16 {

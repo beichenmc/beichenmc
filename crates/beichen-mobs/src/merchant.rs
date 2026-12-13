@@ -458,6 +458,7 @@ pub fn select_trade(server: &mut beichen_state::ServerState, player_id: i32, ind
         // move, i.e. a full inventory), then the slots refill for the newly
         // selected offer.
         let mut can_fill = true;
+        let mut payments_changed = false;
         for slot in [0usize, 1usize] {
             let mut stack = beichen_menu::slot_item(&menu.locals[slot]);
             if stack.is_empty() {
@@ -470,15 +471,27 @@ pub fn select_trade(server: &mut beichen_state::ServerState, player_id: i32, ind
             }
             // `tradeContainer.setItem(paymentSlot, oldCost)` — the leftover.
             menu.locals[slot] = beichen_menu::to_slot(stack);
+            payments_changed = true;
         }
-        let slots_empty = menu.locals[0].0.is_none() && menu.locals[1].0.is_none();
-        if can_fill && slots_empty {
+        // `moveFromInventoryToPaymentSlot` tops up the payment slot of the
+        // same item and skips an incompatible leftover, so no empty-slot
+        // guard: a partial move-back still refills the other cost slot.
+        let mut refilled = false;
+        if can_fill {
             if let Some(cost_a) = &cost_a {
-                move_from_inventory_to_payment_slot(&mut ctx, &mut menu, 0, cost_a);
+                refilled = move_from_inventory_to_payment_slot(&mut ctx, &mut menu, 0, cost_a) || refilled;
             }
             if let Some(cost_b) = &cost_b {
-                move_from_inventory_to_payment_slot(&mut ctx, &mut menu, 1, cost_b);
+                refilled = move_from_inventory_to_payment_slot(&mut ctx, &mut menu, 1, cost_b) || refilled;
             }
+        }
+        if payments_changed && !refilled {
+            // The move-back changed the payments but nothing refilled, so no
+            // `setItem`/`slotsChanged` recomputed the result since
+            // `setSelectionHint` ran against the pre-move payments: refresh
+            // once from the actual slots instead of leaving a stale result
+            // (or none) for the newly selected offer.
+            beichen_menu::menus::slots_changed(&mut ctx, &mut menu);
         }
         if ctx.equipment_dirty {
             p.equipment_dirty = true;

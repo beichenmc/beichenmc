@@ -1182,6 +1182,9 @@ pub(crate) fn item_stack_extent(text: &str) -> Result<usize, (&'static str, Vec<
     let mut seen: Vec<i32> = Vec::new();
     while at < text.len() && bytes[at] != b']' {
         at = skip_spaces(text, at);
+        if bytes.get(at) == Some(&b']') {
+            break;
+        }
         let removed = bytes.get(at) == Some(&b'!');
         if removed {
             at += 1;
@@ -1349,8 +1352,9 @@ pub fn item_display_name(stack: &ItemStack) -> Text {
 pub(crate) fn item_hover_name(stack: &ItemStack) -> Text {
     use mc_protocol::item::DataComponent;
     use mc_protocol::text::TextContent;
+    let is_empty_text = |t: &Text| matches!(&t.content, TextContent::Text(s) if s.is_empty()) && t.extra.is_empty();
     if let Some(DataComponent::Component(t)) = beichen_menu::patched_id(stack, mc_data::components::CUSTOM_NAME) {
-        if !matches!(&t.content, TextContent::Text(s) if s.is_empty()) {
+        if !is_empty_text(t) {
             return (**t).clone();
         }
     }
@@ -1360,7 +1364,7 @@ pub(crate) fn item_hover_name(stack: &ItemStack) -> Text {
         }
     }
     if let Some(DataComponent::Component(t)) = beichen_menu::patched_id(stack, mc_data::components::ITEM_NAME) {
-        if !matches!(&t.content, TextContent::Text(s) if s.is_empty()) {
+        if !is_empty_text(t) {
             return (**t).clone();
         }
     }
@@ -1431,5 +1435,25 @@ mod display_name_tests {
             matches!(&hover.content, TextContent::Translatable { key, .. } if key == "block.minecraft.stone"),
             "hover: {hover:?}"
         );
+    }
+
+    #[test]
+    fn empty_root_with_extra_is_preserved_as_hover_name() {
+        let item = mc_data::item::Item::from_name("minecraft:diamond_sword").expect("item");
+        let mut patch = DataComponentPatch::default();
+        let text = Text::literal("").then(Text::literal("Excalibur"));
+        assert!(patch.set_named("custom_name", DataComponent::Component(Box::new(text.clone()))));
+        let stack = ItemStack { item, count: 1, patch };
+        assert_eq!(bracketed_hover(&stack).to_plain(), "Excalibur");
+
+        let mut patch = DataComponentPatch::default();
+        assert!(patch.set_named("item_name", DataComponent::Component(Box::new(text))));
+        let stack = ItemStack { item, count: 1, patch };
+        assert_eq!(bracketed_hover(&stack).to_plain(), "Excalibur");
+    }
+
+    #[test]
+    fn item_stack_extent_allows_whitespace_only_brackets() {
+        assert_eq!(item_stack_extent("minecraft:stone[ ]").unwrap(), "minecraft:stone[ ]".len());
     }
 }

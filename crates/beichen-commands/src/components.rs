@@ -180,12 +180,29 @@ pub(crate) fn apply_prototype_defaults(
 /// removal form is matched before the `=` split.
 pub(crate) fn parse_component_patch(src: &str) -> Result<mc_protocol::item::DataComponentPatch, String> {
     let mut patch = mc_protocol::item::DataComponentPatch::default();
-    // Split top-level commas (SNBT may contain commas inside {}).
+    if src.trim().is_empty() {
+        return Ok(patch);
+    }
+    // Split top-level commas while respecting nested `{}` / `[]` and quoted SNBT strings.
     let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut parts = Vec::new();
     let mut cur = String::new();
     for ch in src.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            cur.push(ch);
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '{' | '[' => depth += 1,
             '}' | ']' => depth -= 1,
             ',' if depth == 0 => {
@@ -196,11 +213,12 @@ pub(crate) fn parse_component_patch(src: &str) -> Result<mc_protocol::item::Data
         }
         cur.push(ch);
     }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
+    parts.push(cur);
     for part in parts {
         let part = part.trim();
+        if part.is_empty() {
+            return Err("expected component".to_string());
+        }
         if let Some(key) = part.strip_prefix('!') {
             let name = normalize_component_name(key.trim());
             if !patch.remove_named(&name) {
@@ -415,11 +433,21 @@ pub(crate) fn snbt_stack_template(c: &mc_nbt::Compound) -> Result<mc_protocol::i
     let mut patch = mc_protocol::item::DataComponentPatch::default();
     if let Some(comps) = c.get_compound("components") {
         for (name, tag) in comps.iter() {
+            if let Some(key) = name.strip_prefix('!') {
+                let n = normalize_component_name(key.trim());
+                if !patch.remove_named(&n) {
+                    return Err(format!("unknown component {n}"));
+                }
+                continue;
+            }
             let n = normalize_component_name(name);
             let dc = tag_to_component(&n, tag)?;
-            patch.set_named(&n, dc);
+            if !patch.set_named(&n, dc) {
+                return Err(format!("unknown component {n}"));
+            }
         }
     }
+    apply_prototype_defaults(item, &mut patch);
     Ok(mc_protocol::item::ItemStackTemplate {
         item: item.0 as i32,
         count,

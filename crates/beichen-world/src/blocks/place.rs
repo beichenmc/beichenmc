@@ -338,7 +338,9 @@ pub fn plan_item_placement(server: &mut impl LevelAccess, click: &ItemClick) -> 
 /// `Level.isUnobstructed(state, pos, placementContext)` (`CollisionGetter`, `EntityGetter`) over the
 /// boxes of the entities that can obstruct a placement. An empty collision shape always fits.
 pub fn placement_fits(state: BlockState, pos: BlockPos, entity_boxes: &[mc_data::math::Aabb]) -> bool {
-    let boxes = state.collision_shape();
+    // A placed offset block (bamboo / pointed dripstone) obstructs at its
+    // per-column shifted shape, as vanilla `isUnobstructed` reads it.
+    let boxes = state.collision_shape_at(pos.x, pos.z);
     if boxes.is_empty() {
         return true;
     }

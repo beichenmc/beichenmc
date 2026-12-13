@@ -195,6 +195,15 @@ pub async fn connect_backend(
                 if !relayed {
                     bail!("timeout waiting for client CookieResponse during backend Login");
                 }
+            } else if let Some(b_resp_id) = id_cookie_resp {
+                // Pre-1.20.5 clients do not support cookies: reply immediately with an empty
+                // CookieResponse (`has_payload = false`) so 1.20.5+ backends never hang in Login.
+                let mut r = pkt.body.as_ref();
+                let key = mc_protocol::read_utf8(&mut r, 32767)?;
+                let mut resp = Vec::with_capacity(key.len() + 8);
+                mc_protocol::write_utf8(&mut resp, &key, 32767);
+                false.encode(&mut resp);
+                conn.write_packet(b_resp_id, &resp).await?;
             }
         } else if Some(pkt.id) == id_query {
             let mut r = pkt.body.as_ref();

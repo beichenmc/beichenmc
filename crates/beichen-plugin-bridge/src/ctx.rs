@@ -199,6 +199,10 @@ pub struct PluginState {
     pub env_allow: Vec<String>,
     /// Manifest defaults for permission nodes without an explicit verdict.
     pub perm_defaults: HashMap<String, super::api::player::PermDefault>,
+    /// This plugin's manifest permission-children tree: granted ancestors
+    /// satisfy child nodes in this plugin's own has-permission checks
+    /// unless the child is explicitly denied. Empty when undeclared.
+    pub perm_inheritance: beichen_state::permissions::PermissionInheritance,
     /// Environment variable names `server.env-var` already refused with a
     /// WARN — dedup so one bad guest call pattern cannot spam the log.
     pub env_warned: std::collections::HashSet<String>,
@@ -241,12 +245,15 @@ pub struct PluginState {
     pub store_refused: HashSet<PathBuf>,
     /// Refused paths whose booking waits for their queued writes to land (`reconcile_failed`).
     pub store_unbooked: Vec<PathBuf>,
+    /// Optional per-store publication policy, shared only with this store's writer jobs.
+    pub(crate) commit_fence: Option<std::sync::Arc<crate::api::storage::CommitFence>>,
     /// The most bytes the fs-writer queue may hold before this plugin's writes and appends run on the tick thread instead
     /// (`storage.rs` `storage_write`/`storage_append`). The server's bound; tests lower it for their own state.
     pub queue_limit: u64,
     /// The database connection the manifest grants (`[db] connection`, with `allow = true`).
     /// `None` refuses every `db.query`.
     pub db_connection: Option<String>,
+    pub db_write_connection: Option<String>,
     /// `[server] allow-permission-snapshots = true`: may publish permission snapshots through `perms.set-player-perms`.
     pub perms_writer: bool,
     /// The plugin's queries, created on its first `db.query`.
@@ -327,14 +334,17 @@ impl PluginState {
             store_failed: std::sync::Arc::default(),
             store_refused: HashSet::new(),
             store_unbooked: Vec::new(),
+            commit_fence: None,
             queue_limit: beichen_world::fswriter::MAX_QUEUED_BYTES,
             db_connection: None,
+            db_write_connection: None,
             perms_writer: false,
             db: None,
             perms_warned: false,
             world_nbt: false,
             world_nbt_warned: false,
             perm_defaults: HashMap::new(),
+            perm_inheritance: Default::default(),
             env_warned: std::collections::HashSet::new(),
         }
     }

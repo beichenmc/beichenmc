@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use beichen_proxy::config::{AuthMode, ForwardingMode, ProxyConfig};
 use beichen_proxy::framing::{McConn, PacketLimiter};
-use beichen_proxy::telemetry_bridge::decode_and_verify_tcp_info;
+use beichen_proxy::telemetry_bridge::{
+    decode_and_verify_client_meta, decode_and_verify_tcp_info, EdgeClientMeta, CLIENT_META_CHANNEL,
+    TRANSLATOR_KIND_BEICHEN_VIA,
+};
 use beichen_proxy::RunningProxy;
 use beichen_via::wire::{read_str, read_varint, write_str, write_varint};
 use beichen_via::{
@@ -135,6 +138,10 @@ async fn end_to_end_modern_forwarding_via_1_21_4_to_26_3_and_tcp_info_bridge() {
 
     let (got_tcp_info_tx, got_tcp_info_rx) = tokio::sync::oneshot::channel::<bool>();
     let (got_spoof_tx, got_spoof_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (got_client_meta_tx, got_client_meta_rx) =
+        tokio::sync::oneshot::channel::<Option<EdgeClientMeta>>();
+    let (got_client_meta_spoof_tx, got_client_meta_spoof_rx) =
+        tokio::sync::oneshot::channel::<bool>();
 
     let secret_owned = secret.to_owned();
     let backend_task = tokio::spawn(async move {
@@ -199,28 +206,42 @@ async fn end_to_end_modern_forwarding_via_1_21_4_to_26_3_and_tcp_info_bridge() {
             }
         }
 
-        // 7. Play: read clientbound packets, check `Attack` translated from 1.21.4 `Interact(ATTACK)` AND `beichen:tcp_info`!
+        // 7. Play: read clientbound packets, check `Attack` translated from 1.21.4 `Interact(ATTACK)`,
+        // `beichen:tcp_info`, AND `beichen:client_meta`!
         let cp_c2s = maps.play_c2s(bver, PlayServerbound::CustomPayload).unwrap();
         let attack_c2s = maps.play_c2s(bver, PlayServerbound::Attack).unwrap();
         let mut saw_tcp_info = false;
         let mut saw_spoof = false;
+        let mut saw_client_meta: Option<EdgeClientMeta> = None;
+        let mut saw_client_meta_spoof = false;
         let mut saw_attack = false;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline && !(saw_tcp_info && saw_attack) {
+        while tokio::time::Instant::now() < deadline
+            && !(saw_tcp_info && saw_attack && saw_client_meta.is_some())
+        {
             if let Ok(Ok(Some(p))) =
                 tokio::time::timeout(Duration::from_millis(500), conn.read_packet()).await
             {
                 if p.id == cp_c2s {
                     let mut pr = p.body.as_ref();
-                    if let Ok(ch) = read_str(&mut pr)
-                        && ch == "beichen:tcp_info" {
+                    if let Ok(ch) = read_str(&mut pr) {
+                        if ch == "beichen:tcp_info" {
                             if decode_and_verify_tcp_info(pr, secret_owned.as_bytes()).is_some() {
                                 saw_tcp_info = true;
                             } else {
                                 saw_spoof = true;
                             }
+                        } else if ch == CLIENT_META_CHANNEL {
+                            if let Some(meta) =
+                                decode_and_verify_client_meta(pr, secret_owned.as_bytes())
+                            {
+                                saw_client_meta = Some(meta);
+                            } else {
+                                saw_client_meta_spoof = true;
+                            }
                         }
+                    }
                 } else if p.id == attack_c2s {
                     let mut pr = p.body.as_ref();
                     if read_varint(&mut pr).unwrap_or(-1) == 555 {
@@ -232,6 +253,8 @@ async fn end_to_end_modern_forwarding_via_1_21_4_to_26_3_and_tcp_info_bridge() {
         assert!(saw_attack, "backend must receive translated 26.3 Attack(555) from 1.21.4 client");
         let _ = got_tcp_info_tx.send(saw_tcp_info);
         let _ = got_spoof_tx.send(saw_spoof);
+        let _ = got_client_meta_tx.send(saw_client_meta);
+        let _ = got_client_meta_spoof_tx.send(saw_client_meta_spoof);
     });
 
     // Start proxy pointing at mock 26.3 backend
@@ -302,12 +325,17 @@ async fn end_to_end_modern_forwarding_via_1_21_4_to_26_3_and_tcp_info_bridge() {
         }
     }
 
-    // In Play: attempt to spoof `beichen:tcp_info` (must be stripped by proxy!)
+    // In Play: attempt to spoof `beichen:tcp_info` AND `beichen:client_meta` (must be stripped by proxy!)
     let cp_c2s_769 = maps.play_c2s(cver, PlayServerbound::CustomPayload).unwrap();
     let mut spoof = Vec::new();
     write_str(&mut spoof, "beichen:tcp_info");
     spoof.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     client.write_packet(cp_c2s_769, &spoof).await.unwrap();
+
+    let mut spoof_meta = Vec::new();
+    write_str(&mut spoof_meta, CLIENT_META_CHANNEL);
+    spoof_meta.extend_from_slice(&[0xBA, 0xAD, 0xF0, 0x0D]);
+    client.write_packet(cp_c2s_769, &spoof_meta).await.unwrap();
 
     // Send 1.21.4 `Interact(entity=555, mode=ATTACK=1, sneaking=false)` -> must arrive at 26.3 backend as `Attack(555)`!
     let interact_769 = maps.play_c2s(cver, PlayServerbound::Interact).unwrap();
@@ -320,7 +348,22 @@ async fn end_to_end_modern_forwarding_via_1_21_4_to_26_3_and_tcp_info_bridge() {
     backend_task.await.unwrap();
     let saw_tcp_info = got_tcp_info_rx.await.unwrap();
     let saw_spoof = got_spoof_rx.await.unwrap();
+    let saw_client_meta = got_client_meta_rx.await.unwrap();
+    let saw_client_meta_spoof = got_client_meta_spoof_rx.await.unwrap();
     assert!(!saw_spoof, "client-spoofed beichen:tcp_info must NEVER reach backend");
+    assert!(
+        !saw_client_meta_spoof,
+        "client-spoofed beichen:client_meta must NEVER reach backend"
+    );
+    assert_eq!(
+        saw_client_meta,
+        Some(EdgeClientMeta {
+            protocol_version: 769,
+            is_bedrock: false,
+            translator_kind: TRANSLATOR_KIND_BEICHEN_VIA,
+        }),
+        "backend must receive HMAC-signed beichen:client_meta for 1.21.4 translated client"
+    );
     #[cfg(target_os = "linux")]
     assert!(saw_tcp_info, "real Linux kernel TCP_INFO must reach backend");
 
@@ -2121,6 +2164,12 @@ async fn points_1_to_3_skins_tab_complete_message_raw_and_via_text_nbt_e2e() {
             [lp_u.hyphenated().to_string()],
         )
         .unwrap();
+        // Membership is the group.vip parent row; primary_group alone grants nothing.
+        conn.execute(
+            "INSERT INTO luckperms_user_permissions (uuid, permission, value) VALUES (?1, 'group.vip', 1)",
+            [lp_u.hyphenated().to_string()],
+        )
+        .unwrap();
         conn.execute_batch(
             "INSERT INTO luckperms_groups VALUES ('default'), ('vip');
              INSERT INTO luckperms_group_permissions (name, permission, value) VALUES
@@ -2470,6 +2519,11 @@ async fn points_5_and_6_bot_verify_limbo_cidr_ban_evasion_notes_alts_and_plhide_
         .unwrap();
         conn.execute(
             "INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (?1, 'staffmod', 'mod')",
+            [staff_u.hyphenated().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO luckperms_user_permissions (uuid, permission, value) VALUES (?1, 'group.mod', 1)",
             [staff_u.hyphenated().to_string()],
         )
         .unwrap();
@@ -4064,6 +4118,11 @@ async fn security_bp_h4_restart_limbo_enforces_server_and_hub_permissions() {
             [user_u.hyphenated().to_string()],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO luckperms_user_permissions (uuid, permission, value) VALUES (?1, 'group.restricted', 1)",
+            [user_u.hyphenated().to_string()],
+        )
+        .unwrap();
         conn.execute_batch(
             "INSERT INTO luckperms_groups VALUES ('restricted');
              INSERT INTO luckperms_group_permissions (name, permission, value) VALUES
@@ -4591,4 +4650,266 @@ async fn security_bp_m3_antibot_rejects_static_tp1_and_bp_h5_bruteforce_isolatio
     );
 
     bproxy.shutdown().await;
+}
+
+// =============================================================================
+// Fleet-profile S2C frame-cache stats (`fleet-profile` builds only)
+// =============================================================================
+
+#[cfg(feature = "fleet-profile")]
+#[tokio::test]
+async fn fleet_cache_stats_respect_the_selected_limit() {
+    let mib = match std::env::var("BEICHEN_BENCH_CACHE_MIB").as_deref() {
+        Ok("16") => 16,
+        _ => 8,
+    };
+
+    let mut cfg = ProxyConfig {
+        bind: "127.0.0.1:0".into(),
+        online_mode: false,
+        player_info_forwarding_mode: ForwardingMode::None,
+        ..Default::default()
+    };
+    cfg.servers.backends.insert("main".into(), "127.0.0.1:1".into());
+    cfg.servers.try_order = vec!["main".into()];
+    cfg.antibot.enabled = false;
+
+    let proxy = RunningProxy::start(cfg, None).await.unwrap();
+    let stats = proxy.state.fleet_cache_stats();
+    let stat = |key: &str| {
+        stats
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| *value)
+            .unwrap_or_else(|| panic!("missing fleet cache stat {key}"))
+    };
+    assert_eq!(stat("s2c_cache_max_bytes"), mib * 1024 * 1024);
+    assert_eq!(stat("s2c_cache_max_entries"), 256);
+    assert_eq!(stat("s2c_cache_hits"), 0);
+    assert_eq!(stat("s2c_cache_misses"), 0);
+    assert_eq!(stat("s2c_cache_bypasses"), 0);
+    assert_eq!(stat("s2c_cache_evictions"), 0);
+    assert_eq!(stat("s2c_cache_entries"), 0);
+    assert_eq!(stat("s2c_cache_total_accounted_bytes"), 0);
+    assert_eq!(stat("s2c_cache_in_flight_bytes"), 0);
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn backend_login_26_4_pre_cookie_client_fallback_and_client_meta() {
+    let maps = require_via_mappings!();
+
+    let secret = "beichen-26-4-cookie-meta-secret";
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+
+    let (got_cookie_tx, got_cookie_rx) = tokio::sync::oneshot::channel::<(String, bool)>();
+    let (got_meta_tx, got_meta_rx) = tokio::sync::oneshot::channel::<Option<EdgeClientMeta>>();
+    let secret_owned = secret.to_owned();
+
+    // Mock 26.4 (proto 778) backend that sends SetupCompression + ApplyOptions + Login CookieRequest
+    // + LoginFinished, then verifies empty CookieResponse and HMAC-signed `beichen:client_meta`!
+    let backend_task = tokio::spawn(async move {
+        let (stream, _) = backend_listener.accept().await.unwrap();
+        let mut conn = McConn::new(stream, Duration::from_secs(10), PacketLimiter::unlimited());
+        let bver = ProtocolVersion::V26_4;
+
+        // 1. Handshake (26.4) + Login Hello
+        let hs = conn.read_packet().await.unwrap().unwrap();
+        assert_eq!(hs.id, 0);
+        let mut r = hs.body.as_ref();
+        assert_eq!(VarInt::decode(&mut r).unwrap().0, 778);
+        let _hello = conn.read_packet().await.unwrap().unwrap();
+
+        // 2. 26.4 SetupCompression(256) + ApplyOptions(FLAG_COMPRESSION) -> expect OptionsApplied
+        let setup_comp = maps
+            .login_s2c(bver, LoginClientbound::SetupCompression)
+            .unwrap();
+        let apply_opt = maps
+            .login_s2c(bver, LoginClientbound::ApplyOptions)
+            .unwrap();
+        let opt_applied = maps
+            .login_c2s(bver, LoginServerbound::OptionsApplied)
+            .unwrap();
+
+        let mut comp_body = Vec::new();
+        VarInt(256).encode(&mut comp_body);
+        conn.write_packet(setup_comp, &comp_body).await.unwrap();
+        conn.write_packet(
+            apply_opt,
+            &[mc_protocol::packets::login::connection_options::FLAG_COMPRESSION],
+        )
+        .await
+        .unwrap();
+
+        let ack = conn.read_packet().await.unwrap().unwrap();
+        assert_eq!(ack.id, opt_applied);
+        conn.set_compression(Some(256));
+
+        // 3. Login CookieRequest -> pre-1.20.5 client cannot handle cookies, so proxy MUST reply
+        // immediately with CookieResponse(key, has_payload = false) instead of hanging!
+        let cookie_req_id = maps
+            .login_s2c(bver, LoginClientbound::CookieRequest)
+            .unwrap();
+        let cookie_resp_id = maps
+            .login_c2s(bver, LoginServerbound::CookieResponse)
+            .unwrap();
+        let mut creq = Vec::new();
+        mc_protocol::write_utf8(&mut creq, "beichen:test_cookie", 32767);
+        conn.write_packet(cookie_req_id, &creq).await.unwrap();
+
+        let cresp = conn.read_packet().await.unwrap().unwrap();
+        assert_eq!(cresp.id, cookie_resp_id);
+        let mut cr = cresp.body.as_ref();
+        let key = mc_protocol::read_utf8(&mut cr, 32767).unwrap();
+        let has_payload = bool::decode(&mut cr).unwrap();
+        let _ = got_cookie_tx.send((key, has_payload));
+
+        // 4. Send 26.4 LoginFinished (with session_id + connection_options)
+        let mut fin = Vec::new();
+        Uuid::new_v4().encode(&mut fin);
+        mc_protocol::write_utf8(&mut fin, "Legacy1204", 16);
+        VarInt(0).encode(&mut fin);
+        Uuid::nil().encode(&mut fin);
+        0u8.encode(&mut fin);
+        conn.write_packet(
+            maps.login_s2c(bver, LoginClientbound::LoginFinished).unwrap(),
+            &fin,
+        )
+        .await
+        .unwrap();
+
+        // 5. Expect LoginAcknowledged
+        let lack = conn.read_packet().await.unwrap().unwrap();
+        assert_eq!(
+            lack.id,
+            maps.login_c2s(bver, LoginServerbound::LoginAcknowledged)
+                .unwrap()
+        );
+
+        // 6. Configuration -> FinishConfiguration
+        conn.write_packet(
+            maps.config_s2c(bver, ConfigClientbound::FinishConfiguration)
+                .unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let cfin_c2s = maps
+            .config_c2s(bver, ConfigServerbound::FinishConfiguration)
+            .unwrap();
+        loop {
+            let p = conn.read_packet().await.unwrap().unwrap();
+            if p.id == cfin_c2s {
+                break;
+            }
+        }
+
+        // 7. Play: expect HMAC-signed `beichen:client_meta` with proto 764 (1.20.2) & translator_kind 2!
+        let cp_c2s = maps.play_c2s(bver, PlayServerbound::CustomPayload).unwrap();
+        let mut saw_meta = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && saw_meta.is_none() {
+            if let Ok(Ok(Some(p))) =
+                tokio::time::timeout(Duration::from_millis(500), conn.read_packet()).await
+                && p.id == cp_c2s
+            {
+                let mut pr = p.body.as_ref();
+                if let Ok(ch) = read_str(&mut pr)
+                    && ch == CLIENT_META_CHANNEL
+                {
+                    saw_meta = decode_and_verify_client_meta(pr, secret_owned.as_bytes());
+                }
+            }
+        }
+        let _ = got_meta_tx.send(saw_meta);
+    });
+
+    let mut cfg = ProxyConfig {
+        bind: "127.0.0.1:0".into(),
+        ..Default::default()
+    };
+    cfg.forwarding_secret = Some(secret.into());
+    cfg.forwarding_secret_file = None;
+    cfg.player_info_forwarding_mode = ForwardingMode::None;
+    cfg.servers
+        .backends
+        .insert("main".into(), backend_addr.to_string());
+    cfg.servers.try_order = vec!["main".into()];
+    cfg.via.backend_protocols.insert("main".into(), 778);
+    cfg.auth.mode = AuthMode::Disabled;
+    cfg.skins.enabled = false;
+    cfg.antibot.enabled = false;
+    cfg.telemetry.tcp_info_enabled = false;
+
+    let proxy = RunningProxy::start(cfg, None).await.unwrap();
+    let cver = ProtocolVersion::V1_20_2;
+
+    // Connect as a 1.20.2 (proto 764, pre-cookie) client
+    let stream = TcpStream::connect(proxy.local_addr).await.unwrap();
+    let mut client = McConn::new(stream, Duration::from_secs(10), PacketLimiter::unlimited());
+
+    let mut hs = Vec::new();
+    VarInt(764).encode(&mut hs);
+    mc_protocol::write_utf8(&mut hs, "localhost", 255);
+    proxy.local_addr.port().encode(&mut hs);
+    VarInt(2).encode(&mut hs);
+    client.write_packet(0, &hs).await.unwrap();
+
+    let mut hello = Vec::new();
+    mc_protocol::write_utf8(&mut hello, "Legacy1202", 16);
+    Uuid::nil().encode(&mut hello);
+    client.write_packet(0, &hello).await.unwrap();
+
+    loop {
+        let p = client.read_packet().await.unwrap().unwrap();
+        if Some(p.id) == maps.login_s2c(cver, LoginClientbound::LoginCompression) {
+            let mut r = p.body.as_ref();
+            let t = VarInt::decode(&mut r).unwrap().0;
+            client.set_compression((t >= 0).then_some(t as usize));
+        } else if Some(p.id) == maps.login_s2c(cver, LoginClientbound::LoginFinished) {
+            break;
+        }
+    }
+    client
+        .write_packet(
+            maps.login_c2s(cver, LoginServerbound::LoginAcknowledged)
+                .unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let cfin_s2c = maps
+        .config_s2c(cver, ConfigClientbound::FinishConfiguration)
+        .unwrap();
+    let cfin_c2s = maps
+        .config_c2s(cver, ConfigServerbound::FinishConfiguration)
+        .unwrap();
+    loop {
+        let p = client.read_packet().await.unwrap().unwrap();
+        if p.id == cfin_s2c {
+            client.write_packet(cfin_c2s, &[]).await.unwrap();
+            break;
+        }
+    }
+
+    backend_task.await.unwrap();
+    assert_eq!(
+        got_cookie_rx.await.unwrap(),
+        ("beichen:test_cookie".to_owned(), false),
+        "proxy must reply empty CookieResponse for pre-1.20.5 clients"
+    );
+    assert_eq!(
+        got_meta_rx.await.unwrap(),
+        Some(EdgeClientMeta {
+            protocol_version: 764,
+            is_bedrock: false,
+            translator_kind: TRANSLATOR_KIND_BEICHEN_VIA,
+        }),
+        "26.4 backend must receive HMAC-signed beichen:client_meta even when tcp_info_enabled=false"
+    );
+
+    proxy.shutdown().await;
 }

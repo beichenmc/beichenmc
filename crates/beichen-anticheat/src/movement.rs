@@ -340,6 +340,8 @@ pub struct PlayerContext {
     pub gravity: f64,
     /// `minecraft:jump_strength` attribute (vanilla default `0.42`).
     pub jump_strength: f64,
+    /// True when the player is actively swimming (`SWIMMING` pose/flag) in water.
+    pub swimming: bool,
 }
 
 impl PlayerContext {
@@ -401,6 +403,7 @@ impl Default for PlayerContext {
             dimension_id: 0,
             gravity: BASE_GRAVITY,
             jump_strength: JUMP_Y,
+            swimming: false,
         }
     }
 }
@@ -464,6 +467,10 @@ pub struct MovementVerifier {
     /// Item-use transition tracking (prevents RTT NoSlow/Speed FPs when starting/releasing items).
     was_using_item: bool,
     use_item_grace_ticks: u8,
+    /// Consecutive ticks moving at unslowed speed while `effective_using_item` is true.
+    /// Requiring >= 3 consecutive ticks prevents 1-2 tick `MovePlayerPos`/`RELEASE_USE_ITEM`
+    /// ordering races from flagging NoSlow while still catching real cheats within 150ms.
+    noslow_streak: u8,
     /// Whether the player's AABB intersected a stuck-in block (e.g. cobweb) last tick (`MH-079`).
     was_in_stuck_block: bool,
     /// Alternate vanilla-legal vertical velocity from ending the prior tick inside a climbable
@@ -528,6 +535,7 @@ impl MovementVerifier {
             firework_grace_ticks: 0,
             was_using_item: false,
             use_item_grace_ticks: 0,
+            noslow_streak: 0,
             was_in_stuck_block: false,
             alt_climb_vel_y: None,
             last_kb_ratio: None,
@@ -717,6 +725,7 @@ impl MovementVerifier {
         self.boat_hover_streak = 0;
         self.boat_speed_streak = 0;
         self.air_hover_streak = 0;
+        self.noslow_streak = 0;
         self.buffer = 0.0;
         self.pending_velocities.clear();
         self.ticks_since_reset = 0;
@@ -1026,6 +1035,7 @@ impl MovementVerifier {
                 self.fluid_hover_streak = 0;
                 self.air_hover_streak = 0;
                 self.boat_hover_streak = 0;
+                self.noslow_streak = 0;
                 self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
                 self.last_input = (0, 0, false, false, false);
                 self.vel = Vec3::new(0.0, -0.0784, 0.0);
@@ -1066,8 +1076,11 @@ impl MovementVerifier {
             if clip_diff > cfg.phase_tolerance
                 && collides_with_anything_new_dyn(phase_old, phase_new, world, &ctx.extra_boxes, Some(ectx))
             {
-                // Bedrock bamboo / pointed_dripstone XZ sub-block offset differs from Java;
-                // mask only those blocks and re-verify so real solid walls still trigger Phase.
+                // Bedrock bamboo / pointed_dripstone XZ sub-block offset differs from Java
+                // (the server's own shapes are now per-column offset-correct via
+                // mc-physics, so Java clients need no exemption); mask only those
+                // blocks, only for Bedrock clients, and re-verify so real solid
+                // walls still trigger Phase.
                 let mut real_phase = true;
                 let mut final_clip_diff = clip_diff;
                 let mut final_clipped_len = v_len(clipped);
@@ -1370,6 +1383,9 @@ impl MovementVerifier {
         let h_tol = cfg.tolerance_h + extra_h + fluid_flow_h;
         let v_tol = cfg.tolerance_v;
         let effective_using_item = ctx.using_item && self.use_item_grace_ticks == 0;
+        if !effective_using_item {
+            self.noslow_streak = 0;
+        }
 
         // Gather velocity candidates: [None = no KB applied this tick, Some(idx) = consume KB #idx].
         let mut kb_slots = [None::<usize>; 4];
@@ -1559,8 +1575,25 @@ impl MovementVerifier {
         let mut pred_y_max = lev_cap;
         let mut pred_y_min = best.applied.y;
         let mut bedrock_sync_vel_y = false;
+        let mut java_bubble_sync_vel_y = false;
         let mut bedrock_honey_cling = false;
         let mut on_soul_sand = false;
+
+        if !is_bedrock && (in_water || new_in_water || self.was_in_fluid) {
+            // Flowing water / waterfalls push players downward (up to ~0.084 b/t); never upward.
+            if in_water || new_in_water {
+                pred_y_min -= 0.09;
+            }
+            let (in_bubble_up, in_bubble_down) = bubble_column_flags(old_box, new_box, world);
+            if in_bubble_up {
+                pred_y_max = pred_y_max.max(0.85);
+                java_bubble_sync_vel_y = true;
+            }
+            if in_bubble_down {
+                pred_y_min = pred_y_min.min(-0.65);
+                java_bubble_sync_vel_y = true;
+            }
+        }
 
         if is_bedrock {
             // Reset airborne pose eye-height budget once grounded or in fluid.
@@ -1661,6 +1694,7 @@ impl MovementVerifier {
             pred_y_min - actual_delta.y
         };
         let mut flagged_this_tick = false;
+        let mut noslow_carried_vel: Option<Vec3> = None;
 
         // Airborne flat hover check (catches slow/zero-dy Fly that hides inside step-to-step tol).
         if !real_on_ground && !in_fluid && !any_climbable && ctx.levitation_level == 0
@@ -1757,14 +1791,21 @@ impl MovementVerifier {
                         v_tol,
                     );
                     if unslowed.err_h <= h_tol {
-                        out.push(Finding {
-                            check: CheckKind::NoSlow,
-                            severity: (best.err_h / h_tol).min(10.0),
-                            expected: h_len(best.applied),
-                            actual: h_len(actual_delta),
-                            note: "moved at full speed while using an item",
-                        });
+                        noslow_carried_vel = Some(unslowed.next_vel);
+                        self.noslow_streak = self.noslow_streak.saturating_add(1);
+                        if self.noslow_streak >= 3 {
+                            out.push(Finding {
+                                check: CheckKind::NoSlow,
+                                severity: (best.err_h / h_tol).min(10.0),
+                                expected: h_len(best.applied),
+                                actual: h_len(actual_delta),
+                                note: "moved at full speed while using an item",
+                            });
+                        } else {
+                            flagged_this_tick = false;
+                        }
                     } else {
+                        self.noslow_streak = 0;
                         out.push(Finding {
                             check: CheckKind::Speed,
                             severity: (best.err_h / h_tol).min(10.0),
@@ -1851,6 +1892,7 @@ impl MovementVerifier {
             });
             flagged_this_tick = true;
         } else {
+            self.noslow_streak = 0;
             self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
         }
 
@@ -1867,7 +1909,7 @@ impl MovementVerifier {
             }
             None => best.input,
         };
-        let mut carried_vel = best.next_vel;
+        let mut carried_vel = noslow_carried_vel.unwrap_or(best.next_vel);
         if post_tp_fall {
             // `MH-077`: synchronize vertical fall speed right after a mid-fall teleport so the
             // remaining fall ticks match vanilla gravity instead of flagging Fly (glide).
@@ -1876,6 +1918,8 @@ impl MovementVerifier {
         } else if ctx.levitation_level > 0 && up_excess <= v_tol && actual_delta.y > 0.0 {
             let lev_target = 0.05 * f64::from(ctx.levitation_level);
             carried_vel.y = (actual_delta.y + (lev_target - actual_delta.y) * 0.2) * 0.98_f64;
+        } else if java_bubble_sync_vel_y && !flagged_this_tick {
+            carried_vel.y = actual_delta.y.clamp(-0.65, 0.85);
         } else if is_bedrock && bedrock_sync_vel_y && !flagged_this_tick {
             let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
             carried_vel.y = if real_on_ground {
@@ -2022,6 +2066,7 @@ fn simulate_best_input(
             is_scaffolding,
             stuck,
             client.y_rot,
+            client.x_rot,
             fwd,
             strf,
             sprint,
@@ -2094,6 +2139,12 @@ fn simulate_best_input(
             if eval_cand(toggle_jump) {
                 return best.unwrap();
             }
+            if actual_delta.y > 0.05 && (dfwd > 0 || !was_on_ground) && !dsneak && !using_item {
+                let toggle_sprint_jump = (dfwd, dstrf, !dsprint, !djump, dsneak);
+                if eval_cand(toggle_sprint_jump) {
+                    return best.unwrap();
+                }
+            }
         }
         let toggle_sneak = (dfwd, dstrf, false, djump, !dsneak);
         if eval_cand(toggle_sneak) {
@@ -2102,11 +2153,12 @@ fn simulate_best_input(
         if zero_cand != declared && zero_cand != last_input && eval_cand(zero_cand) {
             return best.unwrap();
         }
-        // Allow 1-tick WASD key-edge transitions when `MovePlayerPos` arrives
-        // ahead of `ServerboundPlayerInput` during PvP strafing, while keeping
-        // sprint/sneak locked to the declared/client flags so fake-input sprint
-        // and omni-sprint cheats still fail prediction.
+        // Allow 1-tick WASD (+ ground/fluid jump) key-edge transitions when `MovePlayerPos`
+        // arrives ahead of `ServerboundPlayerInput` during PvP strafing/sprint-jumping, while
+        // keeping sprint/sneak locked to the declared/client flags so fake-input sprint,
+        // omni-sprint, and mid-air Fly cheats still fail prediction.
         let allow_sprint = di.sprint || client.sprinting;
+        let try_jump_edge = can_jump && actual_delta.y > 0.05;
         for f in [-1i8, 0, 1] {
             for s in [-1i8, 0, 1] {
                 if (f, s) == (dfwd, dstrf) || (f, s) == (0, 0) {
@@ -2114,6 +2166,9 @@ fn simulate_best_input(
                 }
                 let sp = allow_sprint && !dsneak && !using_item && (f > 0 || !was_on_ground);
                 if eval_cand((f, s, sp, djump, dsneak)) {
+                    return best.unwrap();
+                }
+                if try_jump_edge && eval_cand((f, s, sp, !djump, dsneak)) {
                     return best.unwrap();
                 }
             }
@@ -2230,6 +2285,7 @@ fn step_player_tick(
         is_scaffolding,
         stuck,
         y_rot,
+        0.0,
         forward,
         strafe,
         sprint,
@@ -2259,6 +2315,7 @@ fn step_player_tick_precomputed(
     is_scaffolding: bool,
     stuck: Option<Vec3>,
     y_rot: f32,
+    x_rot: f32,
     forward: i8,
     strafe: i8,
     sprint: bool,
@@ -2321,6 +2378,23 @@ fn step_player_tick_precomputed(
     let eff_gravity = ctx.effective_gravity(vel.y <= 0.0);
 
     if in_water {
+        // Vanilla `Player.travel` swimming pitch acceleration: while actively swimming in water,
+        // `vel.y` accelerates toward `look.y` (`0.085` diving down, `0.06` swimming up).
+        if ctx.swimming {
+            let look_y = -f64::from(sin(f64::from(x_rot * 0.017_453_292_f32)));
+            let boost = if look_y < -0.2 { 0.085 } else { 0.06 };
+            let above_box = Aabb::new(
+                old_pos.x - 0.1,
+                old_pos.y + 0.85,
+                old_pos.z - 0.1,
+                old_pos.x + 0.1,
+                old_pos.y + 0.95,
+                old_pos.z + 0.1,
+            );
+            if look_y <= 0.0 || jump || is_in_water_dyn(above_box, world) {
+                vel.y += (look_y - vel.y) * boost;
+            }
+        }
         let mut ww = f32::from(ctx.depth_strider) / 3.0;
         if !was_on_ground {
             ww *= 0.5;
@@ -2781,7 +2855,10 @@ impl BlockGetter for OffsetBlockMaskWorld<'_> {
 fn is_bedrock_xz_offset_block(st: BlockState) -> bool {
     matches!(
         st.block().name(),
-        "minecraft:bamboo" | "minecraft:bamboo_sapling" | "minecraft:pointed_dripstone"
+        "minecraft:bamboo"
+            | "minecraft:bamboo_sapling"
+            | "minecraft:pointed_dripstone"
+            | "minecraft:sulfur_spike"
     )
 }
 
@@ -3922,6 +3999,295 @@ mod tests {
         }
         assert!(caught_late_noslow, "sustained NoSlow after RTT grace must still be detected");
     }
+
+    #[test]
+    fn declared_input_simultaneous_wasd_sprint_jump_edge_zero_fp_and_air_jump_fly_detected() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+
+        // 1. Legit side: standing/strafing player presses W + Space (sprint-jump) on a tick where
+        //    `MovePlayerPos` arrives 1 tick ahead of `ServerboundPlayerInput`, then completes the
+        //    full jump arc -> 0 Fly/Speed/Spider false positives.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut pos = Vec3::new(0.5, 64.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        let mut on_ground = true;
+        for t in 1..=16u64 {
+            let jump_tick = t == 2;
+            let sprinting = t >= 2;
+            let (fwd, strf) = if t == 1 { (0, 0) } else { (1, 0) };
+            // On tick 2 (jump takeoff), `declared_input` lags by 1 tick (still all-false/idle)
+            // while `client.sprinting` is already true from START_SPRINTING.
+            let di = if t <= 2 {
+                DeclaredInput::default()
+            } else {
+                DeclaredInput {
+                    forward: true,
+                    sprint: true,
+                    ..Default::default()
+                }
+            };
+            let ctx = PlayerContext {
+                declared_input: Some(di),
+                ..Default::default()
+            };
+            let (applied, next_vel) = step_player_tick(
+                &world,
+                player_aabb(pos, ctx.half_extents),
+                pos,
+                vel,
+                on_ground,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                fwd,
+                strf,
+                sprinting,
+                jump_tick,
+                false,
+                false,
+                &ctx,
+                EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, applied);
+            vel = next_vel;
+            on_ground = pos.y <= 64.0001;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground,
+                sprinting,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit simultaneous W+Space sprint-jump edge lagged PlayerInput flagged at tick {t}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side: mid-air jump (Fly) with `declared_input: Some(...)` must still flag Fly.
+        let mut v_cheat = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        let ctx_cheat = PlayerContext {
+            declared_input: Some(DeclaredInput {
+                forward: true,
+                jump: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut caught_fly = false;
+        for t in 1..=6u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 70.0 + t as f64 * 0.42, 0.5 + t as f64 * 0.2),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_cheat.verify_tick(&world, &cm, &ctx_cheat, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "mid-air jump with declared_input must still flag Fly");
+    }
+
+    #[test]
+    fn noslow_release_packet_race_zero_fp_and_sustained_noslow_detected() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+
+        // 1. Legit side: player eats/blocks for 8 ticks at 0.2x speed, then releases right-click
+        //    with `MovePlayerPos` arriving 2 ticks ahead of `RELEASE_USE_ITEM`, then walks normally
+        //    -> 0 NoSlow/Speed false positives.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut pos = Vec3::new(0.5, 64.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        let use_ctx = PlayerContext { using_item: true, rtt_ticks: 1, ..Default::default() };
+        let normal_ctx = PlayerContext { using_item: false, rtt_ticks: 1, ..Default::default() };
+        for t in 1..=16u64 {
+            // Client actually slows for ticks 1..=8, then releases item at tick 9.
+            let client_using = t <= 8;
+            // Server still sees `using_item = true` through tick 10 (2-tick release packet race).
+            let server_ctx = if t <= 10 { &use_ctx } else { &normal_ctx };
+            let (applied, next_vel) = step_player_tick(
+                &world,
+                player_aabb(pos, server_ctx.half_extents),
+                pos,
+                vel,
+                true,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                1,
+                0,
+                false,
+                false,
+                false,
+                client_using,
+                server_ctx,
+                EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, applied);
+            vel = next_vel;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, server_ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit 2-tick MovePlayerPos/RELEASE_USE_ITEM race flagged at tick {t}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side: sustained unslowed walking while `using_item == true` must flag NoSlow.
+        let mut v_cheat = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut cpos = Vec3::new(0.5, 64.0, 0.5);
+        let mut cvel = Vec3::ZERO;
+        let mut caught_noslow = false;
+        for t in 1..=12u64 {
+            let (applied, next_vel) = step_player_tick(
+                &world,
+                player_aabb(cpos, use_ctx.half_extents),
+                cpos,
+                cvel,
+                true,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                1,
+                0,
+                false,
+                false,
+                false,
+                false,
+                &use_ctx,
+                EntityCtx::moving(cpos.y, false),
+            );
+            cpos = v_add(cpos, applied);
+            cvel = next_vel;
+            let cm = ClientMove {
+                pos: cpos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_cheat.verify_tick(&world, &cm, &use_ctx, &cfg).contains(CheckKind::NoSlow) {
+                caught_noslow = true;
+            }
+        }
+        assert!(caught_noslow, "sustained unslowed walking while using_item must flag NoSlow");
+    }
+
+    #[test]
+    fn swimming_pitch_and_water_flow_zero_fp_and_underwater_fly_detected() {
+        let mut pool = FlatWorld::stone();
+        for y in 64..=74 {
+            for z in -1..=14 {
+                for x in -1..=1 {
+                    pool = pool.with(x, y, z, "minecraft:water");
+                }
+            }
+        }
+        let cfg = MovementConfig::default();
+        let swim_ctx = PlayerContext {
+            swimming: true,
+            half_extents: Vec3::new(0.3, 0.3, 0.3),
+            ..Default::default()
+        };
+
+        // 1. Legit side: actively swimming player dives down (x_rot = +65) then swims up
+        //    (x_rot = -65) underwater -> 0 Fly/Speed false positives.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 70.0, 0.5), false);
+        let mut pos = Vec3::new(0.5, 70.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        for t in 1..=24u64 {
+            let x_rot = if t <= 12 { 65.0_f32 } else { -65.0_f32 };
+            let (applied, next_vel, _) = step_player_tick_precomputed(
+                &pool,
+                player_aabb(pos, swim_ctx.half_extents),
+                pos,
+                vel,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                x_rot,
+                1,
+                0,
+                true,
+                false,
+                false,
+                false,
+                &swim_ctx,
+                swim_ctx.step_height,
+                EntityCtx::moving(pos.y, false),
+                1.0,
+                1.0,
+            );
+            pos = v_add(pos, applied);
+            vel = next_vel;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot,
+                on_ground: false,
+                sprinting: true,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&pool, &cm, &swim_ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit underwater swimming pitch dive/ascent flagged at tick {t} (x_rot={x_rot}): {f:?}"
+            );
+        }
+
+        // 2. Cheat side: underwater Fly ascending at +0.55 b/t (far above vanilla swim look_y
+        //    ceiling of ~0.24 b/t and with no bubble column) -> reliably flags Fly.
+        let mut v_cheat = MovementVerifier::new(Vec3::new(0.5, 65.0, 0.5), false);
+        let mut caught_fly = false;
+        for t in 1..=8u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 65.0 + t as f64 * 0.55, 0.5),
+                y_rot: 0.0,
+                x_rot: -80.0,
+                on_ground: false,
+                sprinting: true,
+                sneaking: false,
+                tick: t,
+            };
+            if v_cheat.verify_tick(&pool, &cm, &swim_ctx, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "underwater Fly (+0.55 b/t) without bubble column must flag Fly");
+    }
 }
 
 #[cfg(test)]
@@ -4254,10 +4620,13 @@ mod bedrock_tests {
             assert!(f.is_empty(), "Bedrock honey side-cling slow-fall flagged at tick {t}: {f:?}");
         }
 
-        // 6. Bamboo & pointed dripstone XZ sub-block offset exemption in Phase check -> 0 FPs.
+        // 6. Bamboo, pointed dripstone & sulfur spike XZ sub-block offset exemption
+        // in Phase check (Bedrock only) -> 0 FPs.
         let offset_world = CustomWorld::stone()
             .with(0, 64, 1, "minecraft:bamboo", &[])
             .with(0, 65, 1, "minecraft:bamboo", &[])
+            .with(0, 64, 2, "minecraft:sulfur_spike", &[])
+            .with(0, 65, 2, "minecraft:sulfur_spike", &[])
             .with(0, 64, 3, "minecraft:pointed_dripstone", &[])
             .with(0, 65, 3, "minecraft:pointed_dripstone", &[]);
         let mut v_off = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);

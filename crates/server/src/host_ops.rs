@@ -168,6 +168,11 @@ impl HostOps for Server {
     }
 
     #[inline]
+    fn set_native_portal_handler_version(&mut self, version: u64) {
+        Server::set_native_portal_handler_version(self, version);
+    }
+
+    #[inline]
     fn set_game_hooks(&mut self, game: Box<dyn GameHooks>) {
         Server::set_game_hooks(self, game);
     }
@@ -261,6 +266,7 @@ impl HostOps for Server {
                 nodes: rule.nodes,
                 parent: rule.parent,
                 op: rule.op,
+                inheritance: rule.inheritance,
             },
             cache,
         )
@@ -670,6 +676,9 @@ impl HostOps for Server {
         Server::add_level_typed(self, key, dimension_type, generate)
     }
 
+    /// `Bukkit.unloadWorld`: queued cross-level moves out of the level are
+    /// applied first (see `Server::remove_level`); refuses while a player
+    /// remains inside, leaving the level intact.
     fn remove_level(&mut self, id: LevelId) -> bool {
         Server::remove_level(self, id)
     }

@@ -807,6 +807,86 @@ async fn enter_limbo_play(
     Ok(via)
 }
 
+fn encode_system_chat_packet(
+    state: &ProxyState,
+    client_ver: ProtocolVersion,
+    text: &str,
+) -> Option<(i32, Vec<u8>)> {
+    let maps = ViaMappings::global();
+    let id = maps.play_s2c(client_ver, PlayClientbound::SystemChat)?;
+    let branded = state.brand_text(text);
+    let mut body = Vec::with_capacity(branded.len() + 16);
+    write_plain_text_ver(&mut body, &branded, client_ver);
+    false.encode(&mut body); // overlay = false
+    Some((id, body))
+}
+
+fn encode_formatted_system_chat_packet(
+    client_ver: ProtocolVersion,
+    formatted_text: &str,
+) -> Option<(i32, Vec<u8>)> {
+    let maps = ViaMappings::global();
+    let id = maps.play_s2c(client_ver, PlayClientbound::SystemChat)?;
+    let tag = crate::status::formatted_text_to_nbt(formatted_text);
+    let mut body = Vec::with_capacity(formatted_text.len() + 32);
+    write_normalized_text_ver(&mut body, &tag, client_ver);
+    false.encode(&mut body); // overlay = false
+    Some((id, body))
+}
+
+fn encode_raw_json_system_chat_packet(
+    client_ver: ProtocolVersion,
+    raw_json: &str,
+) -> Option<(i32, Vec<u8>)> {
+    let maps = ViaMappings::global();
+    let id = maps.play_s2c(client_ver, PlayClientbound::SystemChat)?;
+    let tag = match serde_json::from_str::<serde_json::Value>(raw_json) {
+        Ok(val) => mc_nbt::json_to_nbt(&val),
+        Err(_) => Tag::String(raw_json.to_owned()),
+    };
+    let mut body = Vec::with_capacity(raw_json.len() + 32);
+    write_normalized_text_ver(&mut body, &tag, client_ver);
+    false.encode(&mut body); // overlay = false
+    Some((id, body))
+}
+
+/// Queue a plain-text SystemChat message non-blockingly into `client.write_buf`
+/// (rewriting brand prefix automatically). Wire bytes match [`send_system_chat`].
+pub fn enqueue_system_chat(
+    state: &ProxyState,
+    client: &mut McConn,
+    client_ver: ProtocolVersion,
+    text: &str,
+) {
+    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, text) {
+        client.enqueue_packet(id, &body);
+    }
+}
+
+/// Queue a formatted (legacy `&`/`§` and/or MiniMessage) SystemChat message
+/// non-blockingly into `client.write_buf`. Wire bytes match [`send_formatted_system_chat`].
+pub fn enqueue_formatted_system_chat(
+    client: &mut McConn,
+    client_ver: ProtocolVersion,
+    formatted_text: &str,
+) {
+    if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, formatted_text) {
+        client.enqueue_packet(id, &body);
+    }
+}
+
+/// Queue a raw Minecraft JSON text component as a `SystemChat` packet
+/// non-blockingly into `client.write_buf`. Wire bytes match [`send_raw_json_system_chat`].
+pub fn enqueue_raw_json_system_chat(
+    client: &mut McConn,
+    client_ver: ProtocolVersion,
+    raw_json: &str,
+) {
+    if let Some((id, body)) = encode_raw_json_system_chat_packet(client_ver, raw_json) {
+        client.enqueue_packet(id, &body);
+    }
+}
+
 /// Send a plain-text SystemChat message in `client_ver` (rewriting brand prefix automatically).
 pub async fn send_system_chat(
     state: &ProxyState,
@@ -814,12 +894,7 @@ pub async fn send_system_chat(
     client_ver: ProtocolVersion,
     text: &str,
 ) -> Result<()> {
-    let maps = ViaMappings::global();
-    if let Some(id) = maps.play_s2c(client_ver, PlayClientbound::SystemChat) {
-        let branded = state.brand_text(text);
-        let mut body = Vec::with_capacity(branded.len() + 16);
-        write_plain_text_ver(&mut body, &branded, client_ver);
-        false.encode(&mut body); // overlay = false
+    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, text) {
         client.write_packet(id, &body).await?;
     }
     Ok(())
@@ -832,12 +907,7 @@ pub async fn send_formatted_system_chat(
     client_ver: ProtocolVersion,
     formatted_text: &str,
 ) -> Result<()> {
-    let maps = ViaMappings::global();
-    if let Some(id) = maps.play_s2c(client_ver, PlayClientbound::SystemChat) {
-        let tag = crate::status::formatted_text_to_nbt(formatted_text);
-        let mut body = Vec::with_capacity(formatted_text.len() + 32);
-        write_normalized_text_ver(&mut body, &tag, client_ver);
-        false.encode(&mut body); // overlay = false
+    if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, formatted_text) {
         client.write_packet(id, &body).await?;
     }
     Ok(())
@@ -850,15 +920,7 @@ pub async fn send_raw_json_system_chat(
     client_ver: ProtocolVersion,
     raw_json: &str,
 ) -> Result<()> {
-    let maps = ViaMappings::global();
-    if let Some(id) = maps.play_s2c(client_ver, PlayClientbound::SystemChat) {
-        let tag = match serde_json::from_str::<serde_json::Value>(raw_json) {
-            Ok(val) => mc_nbt::json_to_nbt(&val),
-            Err(_) => Tag::String(raw_json.to_owned()),
-        };
-        let mut body = Vec::with_capacity(raw_json.len() + 32);
-        write_normalized_text_ver(&mut body, &tag, client_ver);
-        false.encode(&mut body); // overlay = false
+    if let Some((id, body)) = encode_raw_json_system_chat_packet(client_ver, raw_json) {
         client.write_packet(id, &body).await?;
     }
     Ok(())

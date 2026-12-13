@@ -758,6 +758,27 @@ pub(crate) fn players_targets(ctx: &mut CommandCtx, raw: &str) -> Result<Vec<i32
     Ok(out)
 }
 
+/// Unicode case-insensitive equality with a zero-allocation ASCII fast path.
+#[inline]
+pub fn eq_ignore_case_unicode(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+/// Unicode case-insensitive prefix check with a zero-allocation ASCII fast path.
+#[inline]
+pub fn starts_with_ignore_case_unicode(haystack: &str, prefix: &str) -> bool {
+    if haystack.is_ascii() && prefix.is_ascii() {
+        haystack.len() >= prefix.len()
+            && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    } else {
+        haystack.to_lowercase().starts_with(&prefix.to_lowercase())
+    }
+}
+
 impl Dispatcher {
     pub fn new() -> Self {
         let mut d = Self {
@@ -1170,17 +1191,23 @@ impl Dispatcher {
         (depth > 0).then_some(cur)
     }
 
-    /// Find an existing literal command root (case-insensitive) — used by
+    /// Find an existing literal command root (Unicode case-insensitive) — used by
     /// the plugin subsystem to detect builtin shadowing.
     pub fn root_of(&self, name: &str) -> Option<usize> {
         self.roots.iter().copied().find(|&i| {
-            matches!(&self.nodes[i].kind, NodeKind::Literal(n) if n.eq_ignore_ascii_case(name))
+            matches!(&self.nodes[i].kind, NodeKind::Literal(n) if eq_ignore_case_unicode(n, name))
         })
     }
 
     fn literal_child(&self, node: usize, word: &str) -> Option<usize> {
         self.nodes[node].children.iter().copied().find(|&c| {
             matches!(&self.nodes[c].kind, NodeKind::Literal(name) if name == word)
+        })
+    }
+
+    fn literal_child_ignore_case(&self, node: usize, word: &str) -> Option<usize> {
+        self.nodes[node].children.iter().copied().find(|&c| {
+            matches!(&self.nodes[c].kind, NodeKind::Literal(name) if eq_ignore_case_unicode(name, word))
         })
     }
 
@@ -1212,8 +1239,22 @@ impl Dispatcher {
                 .or_else(|| beichen_state::permissions::permission_hint(cache, uuid?, name))
         };
         rule.nodes.iter().any(|(name, default)| {
-            let explicit = verdict(name.as_str()).or_else(|| rule.parent.as_deref().and_then(verdict));
-            beichen_state::permissions::permission_verdict(explicit, None, op >= rule.op, *default, true)
+            // Exact verdict first (the rule's `parent` node counts as the
+            // exact node's fallback grant, as before); ancestors from the
+            // declaring plugin's children tree grant only past an exact
+            // `None` — an explicit denial outranks inheritance. This one
+            // predicate backs execution, typed-argument reachability, and
+            // the visible tree, so all three agree.
+            let exact = verdict(name.as_str()).or_else(|| rule.parent.as_deref().and_then(verdict));
+            beichen_state::permissions::permission_verdict_inherited(
+                name,
+                exact,
+                &verdict,
+                &rule.inheritance,
+                op >= rule.op,
+                *default,
+                true,
+            )
         })
     }
 
@@ -1223,9 +1264,20 @@ impl Dispatcher {
 
     /// Whether a literal prefix names a guest command the player is allowed to discover.
     pub fn plugin_path_visible(&self, line: &str, viewer: &beichen_player::Player) -> bool {
+        self.plugin_completion_visible(line, "", viewer)
+    }
+
+    /// Check a completed literal path without allocating a line for every candidate.
+    pub fn plugin_completion_visible(&self, prefix: &str, replacement: &str, viewer: &beichen_player::Player) -> bool {
         let mut at = 0;
-        for word in line.split_whitespace() {
-            let Some(node) = self.literal_child(at, word) else { break };
+        for (depth, word) in prefix.split_whitespace().chain(replacement.split_whitespace()).enumerate() {
+            let Some(node) = (if depth == 0 {
+                self.literal_child_ignore_case(at, word)
+            } else {
+                self.literal_child(at, word)
+            }) else {
+                break;
+            };
             if !self.plugin_node_visible(node, viewer) {
                 return false;
             }
@@ -2436,5 +2488,64 @@ mod ft7_parser_tests {
             matches!(&n.stub, CommandNodeStub::Literal { name } if name == "ft7_chain_leaf")
         });
         assert!(has_leaf_op4, "chain must survive when leaf is accessible for op 4");
+    }
+
+    /// A plugin command gated on `example.host` with the declaring
+    /// plugin's staff → host children: the one predicate behind execution,
+    /// typed-argument reachability, and visible trees grants a staff-only
+    /// snapshot, refuses an explicit host denial under it, and refuses an
+    /// empty snapshot.
+    #[test]
+    fn plugin_permission_inheritance_reaches_execution_and_visibility() {
+        use beichen_state::permissions::{PermissionCache, PermissionInheritance};
+
+        let mut d = Dispatcher::new();
+        let root = d.child(0, NodeKind::Literal("ft7_perm".into()), 0);
+        let mut children: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        children.insert("example.staff".into(), vec!["example.host".into(), "example.vip".into()]);
+        children.insert("example.host".into(), vec!["example.vip".into()]);
+        assert!(d.set_plugin_permission(
+            &["ft7_perm".to_string()],
+            PluginCommandPermission {
+                nodes: vec![("example.host".into(), None)],
+                parent: None,
+                op: 1,
+                inheritance: PermissionInheritance::from_children(&children),
+            },
+            PermissionCache::default(),
+        ));
+        let uuid = uuid::Uuid::from_u128(7);
+        let allows = |nodes: &[(&str, bool)]| {
+            let snapshot = beichen_player::PermSnapshot::from_nodes(nodes.iter().copied());
+            d.plugin_permission_allows(root, 0, Some(&snapshot), Some(uuid))
+        };
+        assert!(allows(&[("example.staff", true)]), "staff-only reaches the host-gated node");
+        assert!(allows(&[("example.host", true)]), "direct grant still works");
+        assert!(!allows(&[("example.staff", true), ("example.host", false)]), "explicit deny outranks inheritance");
+        assert!(!allows(&[]), "no grant, no entry");
+        assert!(!allows(&[("example.vip", true)]), "inheritance never flows upward to host");
+    }
+
+    #[test]
+    fn unicode_case_insensitive_root_lookup_and_prefix_matching() {
+        let mut d = Dispatcher::new();
+        let mec = d.literal("mecánicas");
+        let exito = d.literal("éxito");
+        let cmd = d.literal("cmd");
+
+        assert_eq!(d.root_of("mecánicas"), Some(mec));
+        assert_eq!(d.root_of("MECÁNICAS"), Some(mec));
+        assert_eq!(d.root_of("ÉXITO"), Some(exito));
+        assert_eq!(d.root_of("CMD"), Some(cmd));
+
+        assert!(starts_with_ignore_case_unicode("mecánicas", "MECÁ"));
+        assert!(starts_with_ignore_case_unicode("éxito", "Éx"));
+        assert!(starts_with_ignore_case_unicode("cmd", "CM"));
+        assert!(!starts_with_ignore_case_unicode("mecánicas", "MECA"));
+        assert!(!starts_with_ignore_case_unicode("éxito", "Ex"));
+
+        assert_eq!(d.literal_child_ignore_case(0, "MECÁNICAS"), Some(mec));
+        assert_eq!(d.literal_child_ignore_case(0, "CMD"), Some(cmd));
     }
 }

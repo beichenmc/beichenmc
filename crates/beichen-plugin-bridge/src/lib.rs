@@ -55,6 +55,7 @@ use beichen_state::hooks::{
     EventKind as HookKind, EventMask, GameSlot, HostOps, LootInfo, PluginAdminOp, PluginArgKind,
     PluginCommandPermRule, PluginCommandSpec, PluginManifestArg, PluginManifestSub,
 };
+use beichen_state::permissions::PermissionInheritance;
 use beichen_state::profile::{PluginWindow, Profile};
 use ctx::ServerCtx;
 
@@ -212,6 +213,8 @@ pub struct Plugins {
     dir: PathBuf,
     manifests: BTreeMap<String, StoredPluginManifest>,
     declared: HashMap<String, String>,
+    // Never replace the dispatcher or close a menu from inside its own callback.
+    retired: Vec<String>,
     listen_base: EventMask,
     cached_listen_mask: EventMask,
     cached_supports_block_physics: bool,
@@ -221,12 +224,18 @@ pub struct Plugins {
     cached_proxy: Option<GameSlot>,
     proxy_listen_version: Option<u64>,
     published_listen: Option<(EventMask, u64)>,
+    published_portal_version: Option<u64>,
 }
 
 const MAX_NESTED_DEPTH: u8 = 4;
 const NESTED_EVENT_BUDGET: usize = 4096;
 
-type CapturedEvent = (u8, Event, Option<beichen_plugin_host::GuiOwner>);
+enum Notification {
+    Event(Event),
+    Damage(beichen_plugin_host::DamageReceipt),
+}
+
+type CapturedEvent = (u8, Notification, Option<beichen_plugin_host::GuiOwner>);
 
 thread_local! {
     static PENDING: std::cell::RefCell<std::collections::VecDeque<CapturedEvent>> =
@@ -238,6 +247,10 @@ thread_local! {
 }
 
 fn capture(event: Event, owner: Option<beichen_plugin_host::GuiOwner>) {
+    capture_notification(Notification::Event(event), owner);
+}
+
+fn capture_notification(event: Notification, owner: Option<beichen_plugin_host::GuiOwner>) {
     let depth = DELIVERY_DEPTH.get() + 1;
     if depth > MAX_NESTED_DEPTH {
         if !DEPTH_WARNED.replace(true) {
@@ -262,7 +275,7 @@ fn start_window() {
     BUDGET_WARNED.set(false);
 }
 
-fn deliver_pending(mut deliver: impl FnMut(Event, Option<beichen_plugin_host::GuiOwner>)) {
+fn deliver_pending(mut deliver: impl FnMut(Notification, Option<beichen_plugin_host::GuiOwner>)) {
     while let Some((depth, event, owner)) = PENDING.with_borrow_mut(std::collections::VecDeque::pop_front) {
         DELIVERY_DEPTH.set(depth);
         deliver(event, owner);
@@ -319,6 +332,9 @@ pub fn spawn_prewarm(
 fn listen_of(base: EventMask, host: Option<&PluginHost<ServerCtx>>) -> EventMask {
     let mut mask = base.with(HookKind::Tick).with(HookKind::Command);
     if let Some(host) = host {
+        if host.any_supports_damage_receipts() {
+            mask = mask.with(HookKind::DamageCommitted);
+        }
         for kind in host.listened_kinds() {
             for k in bridge::wit_kind_mask(*kind) {
                 mask = mask.with(*k);
@@ -359,6 +375,7 @@ impl Plugins {
                 rng_seed,
                 dir: dir.to_path_buf(),
                 manifests: BTreeMap::new(),
+                retired: Vec::new(),
                 declared: HashMap::new(),
                 listen_base: EventMask::EMPTY,
                 cached_listen_mask: listen_of(EventMask::EMPTY, None),
@@ -369,6 +386,7 @@ impl Plugins {
                 cached_proxy: None,
                 proxy_listen_version: None,
                 published_listen: None,
+                published_portal_version: None,
             });
         }
         let host_limits = Limits {
@@ -445,6 +463,7 @@ impl Plugins {
                 env_allow,
                 subs,
                 perm_defaults,
+                perm_inheritance,
                 command_permissions,
                 caps,
             },
@@ -470,15 +489,11 @@ impl Plugins {
                     ctx.state.recipe_ids = recipe_ids.clone();
                     ctx.state.env_allow = env_allow;
                     ctx.state.perm_defaults = perm_defaults;
+                    ctx.state.perm_inheritance = perm_inheritance;
                     if has_cmd_perms {
                         permission_cache = Some(ctx.state.perm_cache.clone());
                     }
-                    ctx.state.egress_allow = caps.egress_allow;
-                    ctx.state.udp_allow = caps.udp_allow;
-                    ctx.state.console_commands = caps.console_commands;
-                    ctx.state.db_connection = caps.db_connection;
-                    ctx.state.perms_writer = caps.perms_writer;
-                    ctx.state.world_nbt = caps.world_nbt;
+                    caps.apply(&mut ctx.state);
                 };
                 match prepared {
                     Some(prep) => host.load_prepared_with_limits(&file, prep, limits, prepare_ctx),
@@ -521,12 +536,14 @@ impl Plugins {
         beichen_state::trim_allocator();
         let cached_listen_mask = listen_of(EventMask::EMPTY, Some(&host));
         let cached_supports_block_physics = host.any_supports_block_physics();
+        let initial_portal_version = host.portal_handler_version();
         Some(Self {
             host: Some(host),
             is_capture: false,
             rng_seed,
             dir: dir.to_path_buf(),
             manifests: stored_manifests,
+            retired: Vec::new(),
             declared,
             listen_base: EventMask::EMPTY,
             cached_listen_mask,
@@ -537,6 +554,7 @@ impl Plugins {
             cached_proxy: None,
             proxy_listen_version: None,
             published_listen: None,
+            published_portal_version: Some(initial_portal_version),
         })
     }
 
@@ -580,6 +598,7 @@ impl Plugins {
             rng_seed: None,
             dir: PathBuf::new(),
             manifests: BTreeMap::new(),
+            retired: Vec::new(),
             declared: HashMap::new(),
             listen_base: EventMask::EMPTY,
             cached_listen_mask: listen_of(EventMask::EMPTY, None),
@@ -590,6 +609,7 @@ impl Plugins {
             cached_proxy: None,
             proxy_listen_version: None,
             published_listen: None,
+            published_portal_version: None,
         }
     }
 
@@ -615,20 +635,28 @@ impl Plugins {
         self.declared.keys().cloned().collect()
     }
 
-    pub fn owner_of(&self, label: &str) -> Option<&str> {
-        if label.bytes().all(|b| !b.is_ascii_uppercase()) {
-            self.declared.get(label).map(|s| s.as_str())
-        } else {
+    /// Declared owner for `label`: exact match first (the common,
+    /// already-lowercase form — no allocation), then a Unicode-lowercase
+    /// retry. The retry matters for accented roots in any case
+    /// (`CAFÉ`, and roots made only of accented uppercase letters
+    /// such as `ÁÉÍ`, whose bytes are never ASCII-uppercase).
+    fn declared_owner(&self, label: &str) -> Option<&str> {
+        if let Some(owner) = self.declared.get(label) {
+            return Some(owner.as_str());
+        }
+        if label.chars().any(|c| c.is_uppercase()) {
             self.declared.get(&label.to_lowercase()).map(|s| s.as_str())
+        } else {
+            None
         }
     }
 
+    pub fn owner_of(&self, label: &str) -> Option<&str> {
+        self.declared_owner(label)
+    }
+
     pub fn is_plugin_command(&self, name: &str) -> bool {
-        if name.bytes().all(|b| !b.is_ascii_uppercase()) {
-            self.declared.contains_key(name)
-        } else {
-            self.declared.contains_key(&name.to_lowercase())
-        }
+        self.declared_owner(name).is_some()
     }
 
     pub fn any_enabled(&self) -> bool {
@@ -825,6 +853,7 @@ impl Plugins {
         let cached_proxy_slot = &mut self.cached_proxy;
         let proxy_listen_version = &mut self.proxy_listen_version;
         let published_listen = &mut self.published_listen;
+        let published_portal_version = &mut self.published_portal_version;
         let host = self
             .host
             .as_mut()
@@ -881,6 +910,7 @@ impl Plugins {
         let trapped = guard.host.take_disabled_plugins();
         if !trapped.is_empty() {
             Self::cleanup_trapped_plugins(guard.host, &trapped);
+            self.retired.extend(trapped);
             *cached_supports_block_physics = guard.host.any_supports_block_physics();
         }
         let key = (base, guard.host.listen_version());
@@ -888,9 +918,15 @@ impl Plugins {
             let mask = listen_of(base, Some(&*guard.host));
             *cached_listen_mask = mask;
             *cached_supports_block_physics = guard.host.any_supports_block_physics();
+            let portal_ver = guard.host.portal_handler_version();
             if let Some(mut ptr) = server {
                 // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
-                unsafe { ptr.as_mut().set_listen_mask(mask) };
+                let srv = unsafe { ptr.as_mut() };
+                srv.set_listen_mask(mask);
+                if *published_portal_version != Some(portal_ver) {
+                    srv.players_mut().portal_trusted.clear();
+                    *published_portal_version = Some(portal_ver);
+                }
                 *published_listen = Some(key);
             }
         }
@@ -905,10 +941,23 @@ impl Plugins {
             return;
         }
         deliver_pending(|event, owner| {
-            let _ = self.window_once(server, |host| {
-                host.dispatch_with_gui(event, owner.as_ref(), |_| {})
+            self.window_once(server, |host| match event {
+                Notification::Event(ev) => {
+                    host.dispatch_with_gui(ev, owner.as_ref(), |_| {});
+                }
+                Notification::Damage(hit) => host.dispatch_damage_committed(&hit),
             });
         });
+    }
+
+    fn damage_committed(&mut self, server: HostPtr, hit: beichen_plugin_host::DamageReceipt) {
+        if self.is_capture() {
+            capture_notification(Notification::Damage(hit), None);
+        } else if self.host.is_some() {
+            let win = PluginWindow::new();
+            self.windowed(server, |host| host.dispatch_damage_committed(&hit));
+            unsafe { win.close(profile_ptr(server)) };
+        }
     }
 
     fn cleanup_trapped_plugins(host: &mut PluginHost<ServerCtx>, trapped: &[String]) {
@@ -918,6 +967,34 @@ impl Plugins {
                 crate::api::recipes::cleanup_plugin_recipes(&c.plugin, &c.state.recipe_ids);
             }
         });
+    }
+
+    fn retire_disabled(&mut self, server: &mut dyn HostOps) {
+        // Physics hooks can also trap outside a guest window.
+        if let Some(host) = self.host.as_mut() {
+            let trapped = host.take_disabled_plugins();
+            if !trapped.is_empty() {
+                Self::cleanup_trapped_plugins(host, &trapped);
+                self.retired.extend(trapped);
+            }
+        }
+        if self.retired.is_empty() {
+            return;
+        }
+        let mut commands_changed = false;
+        for name in self.retired.drain(..) {
+            if self.host.as_ref().is_some_and(|host| host.is_enabled(&name)) {
+                continue;
+            }
+            close_plugin_menus(server, &name);
+            if let Some(manifest) = self.manifests.get(&name) {
+                commands_changed |= !manifest.commands.is_empty();
+            }
+        }
+        if commands_changed {
+            self.rebuild_all_commands(server);
+        }
+        self.sync_listen_mask(server);
     }
 
     fn ctxs(&mut self, f: impl FnMut(&mut ServerCtx)) {
@@ -1083,7 +1160,7 @@ impl Plugins {
         let Some(host) = self.host.as_mut() else {
             return;
         };
-        let due = host.take_due_tasks();
+        let due = host.take_due_after(beichen_state::profile::elapsed_guest_wall());
         if due.is_empty() {
             host.run_tasks(due);
             let key = (base, host.listen_version());
@@ -1091,9 +1168,15 @@ impl Plugins {
                 let mask = listen_of(base, Some(host));
                 self.cached_listen_mask = mask;
                 self.cached_supports_block_physics = host.any_supports_block_physics();
+                let portal_ver = host.portal_handler_version();
                 if let Some(mut ptr) = server {
                     // SAFETY: `ptr` is the live `&mut dyn HostOps` of the hook that opened this window.
-                    unsafe { ptr.as_mut().set_listen_mask(mask) };
+                    let srv = unsafe { ptr.as_mut() };
+                    srv.set_listen_mask(mask);
+                    if self.published_portal_version != Some(portal_ver) {
+                        srv.players_mut().portal_trusted.clear();
+                        self.published_portal_version = Some(portal_ver);
+                    }
                     self.published_listen = Some(key);
                 }
             }
@@ -1225,6 +1308,7 @@ impl Plugins {
             env_allow,
             subs,
             perm_defaults,
+            perm_inheritance,
             command_permissions,
             caps,
         } = load_manifest_full(&file);
@@ -1240,15 +1324,11 @@ impl Plugins {
                 ctx.state.recipe_ids = recipe_ids.clone();
                 ctx.state.env_allow = env_allow;
                 ctx.state.perm_defaults = perm_defaults;
+                ctx.state.perm_inheritance = perm_inheritance;
                 if has_cmd_perms {
                     permission_cache = Some(ctx.state.perm_cache.clone());
                 }
-                ctx.state.egress_allow = caps.egress_allow;
-                ctx.state.udp_allow = caps.udp_allow;
-                ctx.state.console_commands = caps.console_commands;
-                ctx.state.db_connection = caps.db_connection;
-                ctx.state.perms_writer = caps.perms_writer;
-                ctx.state.world_nbt = caps.world_nbt;
+                caps.apply(&mut ctx.state);
             })
         };
         // SAFETY: guest call window closed; no guest context holds `sp`.
@@ -1309,6 +1389,7 @@ impl Plugins {
             env_allow,
             subs,
             perm_defaults,
+            perm_inheritance,
             command_permissions,
             caps,
         } = load_manifest_full(&file);
@@ -1330,15 +1411,11 @@ impl Plugins {
                     ctx.state.recipe_ids = recipe_ids.clone();
                     ctx.state.env_allow = env_allow;
                     ctx.state.perm_defaults = perm_defaults;
+                    ctx.state.perm_inheritance = perm_inheritance;
                     if has_cmd_perms {
                         permission_cache = Some(ctx.state.perm_cache.clone());
                     }
-                    ctx.state.egress_allow = caps.egress_allow;
-                    ctx.state.udp_allow = caps.udp_allow;
-                    ctx.state.console_commands = caps.console_commands;
-                    ctx.state.db_connection = caps.db_connection;
-                    ctx.state.perms_writer = caps.perms_writer;
-                    ctx.state.world_nbt = caps.world_nbt;
+                    caps.apply(&mut ctx.state);
                 },
             )
         };
@@ -1356,6 +1433,7 @@ impl Plugins {
                     command_permissions,
                     permission_cache,
                 };
+                close_plugin_menus(server, &canonical);
                 self.manifests.insert(canonical.clone(), stored);
                 self.rebuild_all_commands(server);
                 self.sync_listen_mask(server);
@@ -1407,6 +1485,7 @@ impl Plugins {
         // SAFETY: guest call window closed; no guest context holds `sp`.
         let server = unsafe { sp.unwrap().as_mut() };
         res.map_err(|e| format!("Failed to unload plugin '{canonical}': {e:#}"))?;
+        close_plugin_menus(server, &canonical);
         self.manifests.remove(&canonical);
         self.rebuild_all_commands(server);
         self.sync_listen_mask(server);
@@ -1418,7 +1497,9 @@ impl Plugins {
         server.reset_plugin_commands();
         self.declared.clear();
         for (name, stored) in &self.manifests {
-            register_manifest_commands(server, name, stored, &mut self.declared);
+            if self.guest_enabled(name) {
+                register_manifest_commands(server, name, stored, &mut self.declared);
+            }
         }
         server.set_plugin_commands(self.declared_commands());
         server.broadcast_command_trees();
@@ -1426,11 +1507,27 @@ impl Plugins {
 
     fn sync_listen_mask(&mut self, server: &mut dyn HostOps) {
         self.refresh_caches();
+        server.players_mut().portal_trusted.clear();
         let Some(host) = self.host.as_ref() else {
             return;
         };
         server.set_listen_mask(self.cached_listen_mask);
         self.published_listen = Some((self.listen_base, host.listen_version()));
+        self.published_portal_version = Some(host.portal_handler_version());
+    }
+}
+
+fn close_plugin_menus(server: &mut dyn HostOps, plugin: &str) {
+    let owned: Vec<_> = server.plugin_guis().open_guis.iter()
+        .filter(|(_, gui)| gui.plugin.as_ref() == plugin)
+        .map(|(&eid, gui)| (eid, gui.container, gui.instance))
+        .collect();
+    for (eid, container, instance) in owned {
+        if server.plugin_guis().get(eid, container).is_some_and(|gui| gui.instance == instance)
+            && server.players().players.get(&eid).and_then(|p| p.open_menu.as_ref()).is_some_and(|m| m.id == container)
+        {
+            server.menu_sync(eid, beichen_state::hooks::MenuSyncOp::CloseOpenMenuForReplace);
+        }
     }
 }
 
@@ -1582,11 +1679,12 @@ fn collect_subs(
             continue;
         };
         let path: Vec<String> = path.split_whitespace().map(str::to_string).collect();
+        // Accented letters are valid words; separators (`/`, `\`, spaces) are not.
         if path.is_empty()
             || path.iter().any(|word| {
                 !word
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
             })
         {
             tracing::warn!(
@@ -1752,6 +1850,9 @@ struct Manifest {
     env_allow: Vec<String>,
     subs: HashMap<String, Vec<ManifestSub>>,
     perm_defaults: HashMap<String, PermDefault>,
+    /// Reverse-indexed `[permissions]` children of this plugin — its own
+    /// inheritance tree only (other plugins' verdicts never read it).
+    perm_inheritance: PermissionInheritance,
     command_permissions: Vec<(Vec<String>, PluginCommandPermRule)>,
     caps: ManifestCaps,
 }
@@ -1782,6 +1883,7 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
         std::collections::HashMap::new();
     let mut subs: HashMap<String, Vec<ManifestSub>> = HashMap::new();
     let mut perm_defaults: HashMap<String, PermDefault> = HashMap::new();
+    let mut perm_children: HashMap<String, Vec<String>> = HashMap::new();
     let mut names: Vec<(String, u8)> = Vec::new();
     // Roots declared with `replaces-builtin = true` (R92): the plugin's
     // executable form is merged into the builtin root instead of skipped.
@@ -1845,11 +1947,13 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
     let mut push = |s: &str, op: u8| {
         let s = s.trim().to_lowercase();
         // A leading `/` is part of the name (`/set`, WorldEdit's `//set`); the body must be a plain name.
+        // Letters are Unicode (`café`, `niño`); separators and a second
+        // leading `/` stay rejected, as does an empty body.
         let body = s.strip_prefix('/').unwrap_or(&s);
         if !body.is_empty()
             && body
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
         {
             names.push((s, op));
         } else {
@@ -1928,6 +2032,10 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
                 .and_then(|v| v.as_integer())
                 .map(|v| v as u64),
         );
+        limits.defer_periodic_after = t.get("defer_periodic_after_ms")
+            .and_then(|v| v.as_integer())
+            .filter(|&ms| ms > 0)
+            .map(|ms| std::time::Duration::from_millis(ms as u64));
     }
     // `[env] allow = ["NAME", …]` — the environment variable names
     // `server.env-var` answers for this plugin (absent → none allowed).
@@ -1960,38 +2068,116 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
     }
     // `[permissions]` — node → default (`"true"` | `"false"` | `"op"`), the
     // verdict `has-permission` applies when LuckPerms and the cache give
-    // none. An unknown string warns and is treated as absent.
+    // none. An unknown string warns and is treated as absent. The value may
+    // instead be a table `{ default = "...", children = [...] }` (Bukkit
+    // `Permission` children): granted parents then satisfy child nodes in
+    // this plugin's own checks unless the child is explicitly denied.
     if let Some(t) = doc.get("permissions").and_then(|v| v.as_table()) {
-        for (node, raw) in t {
-            let Some(s) = raw.as_str() else {
-                tracing::warn!(
-                    "plugin manifest {}: [permissions] {node:?} must be a string, got {}",
-                    manifest.display(),
-                    raw.type_str()
-                );
-                continue;
-            };
-            let default = match s.trim() {
-                "true" => PermDefault::True,
-                "false" => PermDefault::False,
-                "op" => PermDefault::Op,
+        fn perm_node(value: &toml::Value) -> Option<String> {
+            let name = value.as_str()?.trim();
+            (!name.is_empty() && !name.contains(char::is_whitespace))
+                .then(|| name.to_ascii_lowercase())
+        }
+        fn perm_default(
+            manifest: &std::path::Path,
+            node: &str,
+            s: &str,
+        ) -> Option<PermDefault> {
+            match s.trim() {
+                "true" => Some(PermDefault::True),
+                "false" => Some(PermDefault::False),
+                "op" => Some(PermDefault::Op),
                 other => {
                     tracing::warn!(
                         "plugin manifest {}: [permissions] {node:?} unknown default \
                          {other:?} (expected \"true\" | \"false\" | \"op\")",
                         manifest.display()
                     );
-                    continue;
+                    None
                 }
-            };
-            perm_defaults.insert(node.trim().to_lowercase(), default);
+            }
+        }
+        for (node, raw) in t {
+            let node_name = node.trim().to_ascii_lowercase();
+            match raw {
+                toml::Value::String(s) => {
+                    if let Some(default) = perm_default(&manifest, node, s) {
+                        perm_defaults.insert(node_name, default);
+                    }
+                }
+                toml::Value::Table(entry) => {
+                    // An invalid `default` rejects the whole entry (its
+                    // children with it), mirroring the string form.
+                    let mut rejected = false;
+                    if let Some(d) = entry.get("default") {
+                        match d.as_str() {
+                            Some(s) => match perm_default(&manifest, node, s) {
+                                Some(default) => {
+                                    perm_defaults.insert(node_name.clone(), default);
+                                }
+                                None => rejected = true,
+                            },
+                            None => {
+                                tracing::warn!(
+                                    "plugin manifest {}: [permissions] {node:?} default must \
+                                     be a string, got {}",
+                                    manifest.display(),
+                                    d.type_str()
+                                );
+                                rejected = true;
+                            }
+                        }
+                    }
+                    if rejected {
+                        continue;
+                    }
+                    if let Some(kids) = entry.get("children") {
+                        let Some(arr) = kids.as_array() else {
+                            tracing::warn!(
+                                "plugin manifest {}: [permissions] {node:?} children must be an array",
+                                manifest.display()
+                            );
+                            continue;
+                        };
+                        let mut list: Vec<String> = Vec::new();
+                        for kid in arr {
+                            match perm_node(kid) {
+                                Some(k) if k != node_name && !list.contains(&k) => list.push(k),
+                                _ => tracing::warn!(
+                                    "plugin manifest {}: [permissions] {node:?} invalid or \
+                                     duplicate child {kid:?} skipped",
+                                    manifest.display()
+                                ),
+                            }
+                        }
+                        if !list.is_empty() {
+                            perm_children.insert(node_name, list);
+                        }
+                    }
+                }
+                other => {
+                    tracing::warn!(
+                        "plugin manifest {}: [permissions] {node:?} must be a string or \
+                         table, got {}",
+                        manifest.display(),
+                        other.type_str()
+                    );
+                }
+            }
         }
     }
+    let perm_inheritance = PermissionInheritance::from_children(&perm_children);
     // `[egress] allow-hosts = ["10.0.0.4", "192.168.1.0/24", "host.example"]`:
     // destinations the private-address egress check re-admits for this plugin
     // (S13). Entries are validated where the worker parses them; a non-string
     // entry warns and is skipped.
     let mut caps = ManifestCaps::default();
+    if let Some(value) = doc.get("storage").and_then(|v| v.get("commit-file")) {
+        match value.as_str().filter(|s| crate::api::storage::valid_commit_file_path(s)) {
+            Some(name) => caps.commit_file = Some(name.to_string()),
+            None => tracing::warn!("plugin manifest {}: invalid [storage] commit-file", manifest.display()),
+        }
+    }
     if let Some(arr) = doc
         .get("egress")
         .and_then(|v| v.as_table())
@@ -2061,7 +2247,15 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
     if let Some(db) = doc.get("db").and_then(|v| v.as_table()) {
         match db.get("allow") {
             Some(toml::Value::Boolean(true)) => match db.get("connection").and_then(|v| v.as_str()) {
-                Some(name) if !name.trim().is_empty() => caps.db_connection = Some(name.trim().to_string()),
+                Some(name) if !name.trim().is_empty() => {
+                    let name = name.trim();
+                    caps.db_connection = Some(name.to_string());
+                    caps.db_write_connection = db.get("write-connection")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|writer| !writer.is_empty() && *writer != name)
+                        .map(str::to_owned);
+                }
                 _ => tracing::warn!(
                     "plugin manifest {}: [db] allow = true needs connection = \"<name>\"",
                     manifest.display()
@@ -2086,7 +2280,8 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
         ),
         None => {}
     }
-    let command_permissions = parse_command_permissions(&doc, &manifest, &perm_defaults);
+    let command_permissions =
+        parse_command_permissions(&doc, &manifest, &perm_defaults, &perm_inheritance);
     let version = doc
         .get("version")
         .and_then(|v| v.as_str())
@@ -2103,6 +2298,7 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
         env_allow,
         subs,
         perm_defaults,
+        perm_inheritance,
         caps,
         command_permissions,
     }
@@ -2113,6 +2309,7 @@ fn parse_command_permissions(
     doc: &toml::Table,
     manifest: &std::path::Path,
     defaults: &HashMap<String, PermDefault>,
+    inheritance: &PermissionInheritance,
 ) -> Vec<(Vec<String>, PluginCommandPermRule)> {
     fn node(value: &toml::Value) -> Option<String> {
         let name = value.as_str()?.trim();
@@ -2135,7 +2332,7 @@ fn parse_command_permissions(
         },
     };
     table.iter().filter_map(|(path, value)| {
-        let words: Vec<_> = path.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let words: Vec<_> = path.split_whitespace().map(str::to_lowercase).collect();
         let rule = match value {
             toml::Value::Array(values) => values.iter().map(node).collect::<Option<Vec<_>>>().map(|nodes| (nodes, None)),
             toml::Value::Table(entry) => entry.get("node").and_then(node).zip(entry.get("parent").and_then(node))
@@ -2153,19 +2350,36 @@ fn parse_command_permissions(
             let default = defaults.get(&node).copied();
             (node, default)
         }).collect();
-        Some((words, PluginCommandPermRule { nodes, parent, op }))
+        Some((words, PluginCommandPermRule { nodes, parent, op, inheritance: inheritance.clone() }))
     }).collect()
 }
 
 /// What a manifest grants beyond commands and limits (S13/S15).
 #[derive(Default)]
 struct ManifestCaps {
+    commit_file: Option<String>,
     egress_allow: Vec<String>,
     udp_allow: Vec<String>,
     console_commands: bool,
     db_connection: Option<String>,
+    db_write_connection: Option<String>,
     perms_writer: bool,
     world_nbt: bool,
+}
+
+impl ManifestCaps {
+    /// Startup, live load and reload must all install the same storage
+    /// ordering and permissions before the guest's first callback.
+    fn apply(self, state: &mut ctx::PluginState) {
+        state.set_commit_file(self.commit_file);
+        state.egress_allow = self.egress_allow;
+        state.udp_allow = self.udp_allow;
+        state.console_commands = self.console_commands;
+        state.db_connection = self.db_connection;
+        state.db_write_connection = self.db_write_connection;
+        state.perms_writer = self.perms_writer;
+        state.world_nbt = self.world_nbt;
+    }
 }
 
 /// The `op` key of one command entry: 0..=4, clamped with a warning.
@@ -2299,6 +2513,144 @@ mod manifest_tests {
         assert!(subs("").is_empty());
     }
 
+    /// `[permissions]` table form: `default` + `children` parse into the
+    /// defaults map and this plugin's inheritance tree; string forms stay
+    /// put, an invalid default rejects the entry (children included), and
+    /// invalid/duplicate/self children are skipped.
+    #[test]
+    fn permissions_tables_parse_defaults_and_children() {
+        let dir = std::env::temp_dir().join(format!("beichen-perm-children-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("probe.wasm"), b"").unwrap();
+        std::fs::write(
+            dir.join("probe.toml"),
+            r#"
+            [permissions]
+            "example.join" = "true"
+            "example.staff" = { default = "op", children = ["example.host", "example.vip"] }
+            "example.host" = { default = "op", children = ["example.vip"] }
+            "example.bad" = { default = "bogus", children = ["example.host"] }
+            "example.weird" = { children = ["example.host", 42, "example.host", "example.weird"] }
+            "#,
+        )
+        .unwrap();
+        let manifest = load_manifest_full(&dir.join("probe.wasm"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(manifest.perm_defaults.get("example.join"), Some(&PermDefault::True));
+        assert_eq!(manifest.perm_defaults.get("example.staff"), Some(&PermDefault::Op));
+        assert!(!manifest.perm_defaults.contains_key("example.bad"), "invalid default rejects the entry");
+        assert!(!manifest.perm_defaults.contains_key("example.weird"), "no default declared, none recorded");
+
+        let inh = &manifest.perm_inheritance;
+        let check = |grants: &[(&str, bool)], node: &str| {
+            let explicit = |n: &str| grants.iter().find(|(g, _)| *g == n).map(|(_, v)| *v);
+            beichen_state::permissions::permission_verdict_inherited(
+                node,
+                explicit(node),
+                &explicit,
+                inh,
+                false,
+                manifest.perm_defaults.get(node).copied(),
+                false,
+            )
+        };
+        assert!(check(&[("example.staff", true)], "example.host"), "staff grant reaches host");
+        assert!(check(&[("example.staff", true)], "example.vip"), "staff reaches vip");
+        assert!(!check(&[("example.staff", true), ("example.host", false)], "example.host"), "explicit deny outranks inheritance");
+        assert!(!check(&[("example.bad", true)], "example.host"), "rejected entry declares no children");
+        assert!(check(&[("example.weird", true)], "example.host"), "valid children survive invalid siblings");
+        assert!(!check(&[], "example.host"), "no grant, no inheritance");
+    }
+
+    /// Accented roots survive manifest parsing in both declaration forms
+    /// (`commands = [...]` array and `[[command]]`), lowercased and deduped,
+    /// while separators, whitespace and a second leading `/` stay rejected.
+    /// An accented `[command-permissions]` path lowercases the same way, so
+    /// it still matches the declared root it gates.
+    #[test]
+    fn accented_command_roots_parse_in_all_manifest_forms() {
+        let dir = std::env::temp_dir().join(format!("beichen-accented-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("probe.wasm"), b"").unwrap();
+        std::fs::write(
+            dir.join("probe.toml"),
+            r#"
+            commands = [
+                "mecánicas", "MECÁNICAS", "/créditos", "reglas", "rules",
+                "a:b", "a.b_c-d", "ñandú",
+                "bad/name", "bad name", "//double", "/", 'bad\name', "bad\tname",
+            ]
+            [[command]]
+            name = "Éxito"
+            op = 2
+            [permissions]
+            "example.see" = "op"
+            [command-permissions]
+            "MECÁNICAS" = "example.see"
+            "#,
+        )
+        .unwrap();
+        let manifest = load_manifest_full(&dir.join("probe.wasm"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            manifest.commands,
+            vec![
+                ("/créditos".to_string(), 0),
+                ("a.b_c-d".to_string(), 0),
+                ("a:b".to_string(), 0),
+                ("mecánicas".to_string(), 0),
+                ("reglas".to_string(), 0),
+                ("rules".to_string(), 0),
+                ("éxito".to_string(), 2),
+                ("ñandú".to_string(), 0),
+            ]
+        );
+        assert_eq!(manifest.command_permissions.len(), 1);
+        assert_eq!(manifest.command_permissions[0].0, vec!["mecánicas".to_string()]);
+        assert_eq!(
+            manifest.command_permissions[0].1.nodes,
+            vec![("example.see".to_string(), Some(PermDefault::Op))]
+        );
+    }
+
+    /// Declared-root lookup resolves accented roots in any case — including
+    /// a root made only of accented uppercase letters, which an
+    /// ASCII-uppercase byte check alone would miss.
+    #[test]
+    fn declared_lookup_resolves_accented_roots_in_any_case() {
+        let mut plugins = Plugins::capture(std::sync::Arc::from(Vec::<EventKind>::new().into_boxed_slice()));
+        plugins.declared.insert("mecánicas".to_string(), "guest-a".to_string());
+        plugins.declared.insert("áéí".to_string(), "guest-b".to_string());
+
+        assert_eq!(plugins.owner_of("mecánicas"), Some("guest-a"));
+        assert_eq!(plugins.owner_of("MECÁNICAS"), Some("guest-a"));
+        assert_eq!(plugins.owner_of("Mecánicas"), Some("guest-a"));
+        assert_eq!(plugins.owner_of("ÁÉÍ"), Some("guest-b"));
+        assert_eq!(plugins.owner_of("mecánica"), None);
+        assert!(plugins.is_plugin_command("MECÁNICAS"));
+        assert!(plugins.is_plugin_command("ÁÉÍ"));
+        assert!(!plugins.is_plugin_command("reglas"));
+    }
+
+    /// Accented subcommand path words are kept; separator-bearing words are not.
+    #[test]
+    fn accented_sub_paths_are_kept_separators_rejected() {
+        let entries = subs(
+            r#"
+            sub = [
+                { path = "señal norte" },
+                { path = "ruta/ñ" },
+            ]
+        "#,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, ["señal", "norte"]);
+    }
+
     #[test]
     fn discover_plugin_files_prefers_cwasm_over_wasm_by_stem() {
         let dir = std::env::temp_dir().join(format!("beichen-discover-{}", std::process::id()));
@@ -2412,7 +2764,7 @@ mod capture_tests {
         assert_eq!(got.len(), 1000);
         for (i, (depth, event, _)) in got.iter().enumerate() {
             assert_eq!(*depth, 1);
-            assert!(matches!(event, Event::ClientTickEnd(e) if e.player == format!("p{i}")));
+            assert!(matches!(event, Notification::Event(Event::ClientTickEnd(e)) if e.player == format!("p{i}")));
         }
     }
 
@@ -2439,7 +2791,7 @@ mod capture_tests {
         deliver_pending(|event, _| seen.push(event));
         assert_eq!(seen.len(), 50);
         for (i, event) in seen.iter().enumerate() {
-            assert!(matches!(event, Event::ClientTickEnd(e) if e.player == format!("p{i}")));
+            assert!(matches!(event, Notification::Event(Event::ClientTickEnd(e)) if e.player == format!("p{i}")));
         }
         assert!(!BUDGET_WARNED.get(), "a burst below the budget logs no limit");
     }

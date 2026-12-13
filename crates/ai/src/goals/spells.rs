@@ -411,13 +411,13 @@ fn create_spell_entity(
         let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
         if is_face_sturdy_up(&*ctx, below) {
             if !ctx.world.is_air(pos) {
-                let shape = ctx.world.collision_shape(pos);
-                if !shape.is_empty() {
-                    top_offset = shape
-                        .iter()
-                        .map(|b| b.max_y)
-                        .fold(f64::MIN, f64::max);
-                }
+                top_offset = ctx.world.block_state(pos).with_collision_shape_at(pos.x, pos.z, |shape| {
+                    if shape.is_empty() {
+                        0.0
+                    } else {
+                        shape.iter().map(|b| b.max_y).fold(f64::MIN, f64::max)
+                    }
+                });
             }
             success = true;
             break;
@@ -445,10 +445,7 @@ fn is_face_sturdy_up(ctx: &GoalCtx<'_>, pos: BlockPos) -> bool {
     if state.is_air() || !state.physics().blocks_motion {
         return false;
     }
-    ctx.world
-        .collision_shape(pos)
-        .iter()
-        .any(|b| b.max_y > 0.0)
+    ctx.world.block_state(pos).with_collision_shape_at(pos.x, pos.z, |shape| shape.iter().any(|b| b.max_y > 0.0))
 }
 
 /// `Evoker.EvokerSummonSpellGoal.performSpellCasting` (`Evoker`).

@@ -1476,6 +1476,16 @@ pub mod tick_batch {
     });
 }
 
+/// Optional observer for player hits that actually changed health or absorption.
+pub mod damage {
+    wasmtime::component::bindgen!({
+        world: "damage-extension",
+        path: "wit-damage",
+    });
+}
+
+pub use damage::exports::beichenmc::damage::damage::Receipt as DamageReceipt;
+
 /// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
 /// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
 /// `on-block-spread`). Zero overhead and zero ABI breakage for legacy guests.
@@ -1484,6 +1494,15 @@ pub mod block_physics {
         world: "block-physics-extension",
         path: "wit-block-physics",
         additional_derives: [PartialEq],
+    });
+}
+
+/// Optional, operator-owned prepared statements on a separate pool.
+pub mod db_write {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-db-write",
+        imports: { default: trappable },
     });
 }
 
@@ -1544,6 +1563,7 @@ use arena::beichenmc::arena::arena as arena_wit;
 use bedrock::beichenmc::bedrock::host as bedrock_wit;
 use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
 use bot_ext::beichenmc::bot::bot as bot_wit;
+use db_write::beichenmc::db_write::db_write as db_write_wit;
 use fast_batch::beichenmc::fast_batch::fast_host as fast_host_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
@@ -1719,6 +1739,7 @@ pub trait PluginCtx:
     + bedrock_types_wit::Host
     + bot_wit::Host
     + item_meta_wit::Host
+    + db_write_wit::Host
     + runtime_tuning_wit::Host
     + team_nametag_wit::Host
     + udp_wit::Host
@@ -1757,6 +1778,7 @@ impl<T> PluginCtx for T where
         + bedrock_types_wit::Host
         + bot_wit::Host
         + item_meta_wit::Host
+        + db_write_wit::Host
         + runtime_tuning_wit::Host
         + team_nametag_wit::Host
         + udp_wit::Host
@@ -1806,6 +1828,9 @@ pub struct Limits {
     /// Guest compute is bounded by this CPU budget alone unless `fuel_per_call` is
     /// set (see there).
     pub call_budget: Duration,
+    /// Optional aggregate tick pressure threshold for deferrable periodic jobs.
+    /// No effect on per-tick timers, one-shots, event handlers or trap budgets.
+    pub defer_periodic_after: Option<Duration>,
     /// Guest CPU budget for instantiation and for `on-enable` (each gets its
     /// own window — [`PluginHost::load_file_with_limits`] re-arms between
     /// them). Compilation is not guest work and is not covered by it: guests
@@ -1829,6 +1854,7 @@ impl Default for Limits {
         Self {
             epoch_tick: Duration::from_millis(5),
             call_budget: Duration::from_millis(25),
+            defer_periodic_after: None,
             // Guest CPU, not wall time: instantiation's component start plus a
             // `on-enable` that fills tables and registers handlers can burn real
             // CPU on a cold boot, but never "waited" time (descheduling accrues
@@ -1947,6 +1973,10 @@ impl Scheduler {
 
     /// Advance `tick` by 1 and take all due tasks in `(id, plugin)` order as `(plugin, id)`.
     fn take_due(&mut self) -> Vec<(usize, u32)> {
+        self.take_due_if_busy(|_| false)
+    }
+
+    fn take_due_if_busy(&mut self, busy: impl Fn(usize) -> bool) -> Vec<(usize, u32)> {
         self.tick += 1;
         let tick = self.tick;
         if tick < self.next_due_tick {
@@ -1958,9 +1988,17 @@ impl Scheduler {
         while i < self.tasks.len() {
             if self.tasks[i].due <= tick {
                 let t = &mut self.tasks[i];
+                // Leave the original deadline intact. Overdue work always
+                // runs next tick, even under sustained pressure, and then
+                // resumes its original phase instead of drifting.
+                if t.due == tick && t.period.is_some_and(|p| p > 1) && busy(t.plugin) {
+                    next_due = next_due.min(t.due);
+                    i += 1;
+                    continue;
+                }
                 due.push((t.plugin, t.id));
                 if let Some(period) = t.period {
-                    t.due = tick + period as u64;
+                    t.due = (t.due + period as u64).max(tick + 1);
                     next_due = next_due.min(t.due);
                     i += 1;
                 } else {
@@ -2215,7 +2253,7 @@ impl<C: Send + 'static> wit::scheduler::Host for StoreData<C> {
         } else {
             0
         };
-        let due = sched.tick + delay_ticks as u64 + stagger;
+        let due = sched.tick + u64::from(delay_ticks.max(1)) + stagger;
         sched.tasks.push(Task {
             plugin: self.plugin_idx,
             id,
@@ -2269,10 +2307,14 @@ struct LoadedPlugin<C: 'static> {
     tick_batch: Option<tick_batch::Extension>,
     /// Optional `beichenmc:block-physics@0.1.0` guest export (`None` for legacy guests).
     block_physics: Option<block_physics::BlockPhysicsExtension>,
+    damage: Option<damage::DamageExtension>,
     /// Whether `store.call_hook(...)` has been installed (lazy: only when profiling is enabled).
     call_hook_installed: bool,
     name: String,
     file: PathBuf,
+    /// Monotonic load generation assigned on each install/reload so replacing a plugin
+    /// in the same slot with the same handler IDs still invalidates portal trust.
+    load_gen: u64,
     enabled: bool,
     calls: u64,
     traps: u64,
@@ -2316,7 +2358,16 @@ pub struct PluginHost<C: 'static> {
     has_tick_batch: bool,
     /// Cached `any_supports_block_physics` flag (updated in `rebuild_enabled_kinds`).
     has_block_physics: bool,
-    /// Monotonic counter bumped whenever `enabled_kinds` changes (so `Plugins::publish_listen` skips no-ops).
+    /// Cached `any_supports_damage_receipts` flag (updated in `rebuild_enabled_kinds`).
+    has_damage_receipts: bool,
+    /// Monotonic generation assigned to each loaded plugin instance.
+    next_load_gen: u64,
+    /// Enabled, unmuted `PlayerPortal` handlers as `(plugin_idx, load_gen, handler_id)`.
+    portal_handlers: Vec<(usize, u64, u32)>,
+    /// Monotonic counter bumped whenever the enabled `PlayerPortal` handler set changes.
+    portal_handler_version: u64,
+    /// Monotonic counter bumped whenever `enabled_kinds` or listener capabilities change
+    /// (so `Plugins::publish_listen` skips no-ops).
     listen_version: u64,
     /// The [`EventKind`]s with at least one handler on an *enabled* plugin
     /// (rebuilt by [`Self::refresh_handlers`] and [`Self::disable`]) — the
@@ -2409,6 +2460,7 @@ impl<C: PluginCtx> PluginHost<C> {
         bedrock_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         bot_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         item_meta_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        db_write_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         runtime_tuning_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -2472,6 +2524,10 @@ impl<C: PluginCtx> PluginHost<C> {
             unbatched_kind_mask: 0,
             has_tick_batch: false,
             has_block_physics: false,
+            has_damage_receipts: false,
+            next_load_gen: 1,
+            portal_handlers: Vec::new(),
+            portal_handler_version: 1,
             listen_version: 1,
             enabled_kinds: Arc::from(Vec::new()),
             muted: Vec::new(),
@@ -3116,6 +3172,14 @@ impl<C: PluginCtx> PluginHost<C> {
                 )));
             }
         };
+        // Never silently load a guest relying on committed damage with a broken
+        // receipt signature; legacy components have no such export.
+        const DAMAGE_IFACE: &str = "beichenmc:damage/damage@0.1.0";
+        let damage = if instance.get_export_index(&mut store, None, DAMAGE_IFACE).is_some() {
+            Some(damage::DamageExtension::new(&mut store, &instance)?)
+        } else {
+            None
+        };
         let tick_batch = probe_tick_batch_extension(&mut store, &instance, &name);
         let block_physics = probe_block_physics_extension(&mut store, &instance, &name);
         store.data_mut().drain_stdio();
@@ -3158,14 +3222,18 @@ impl<C: PluginCtx> PluginHost<C> {
             block_physics = block_physics.is_some(),
             "wasm plugin loaded"
         );
+        let load_gen = self.next_load_gen;
+        self.next_load_gen = self.next_load_gen.wrapping_add(1);
         let loaded = LoadedPlugin {
             store,
             bindings,
             tick_batch,
             block_physics,
+            damage,
             call_hook_installed,
             name,
             file: file.to_path_buf(),
+            load_gen,
             enabled: true,
             calls: 0,
             traps: 0,
@@ -3226,56 +3294,36 @@ impl<C: PluginCtx> PluginHost<C> {
     /// loop so in-flight slice indices remain valid (`!enabled` skips trapped
     /// plugins inline).
     fn rebuild_enabled_kinds(&mut self, rebuild_index: bool) {
-        let mut kinds: Vec<EventKind> = Vec::new();
-        let mut mask: u128 = 0;
-        let mut unbatched_mask: u128 = 0;
         let has_muted = !self.muted.is_empty();
-        let mut counts = [[0usize; 3]; events::NUM_KINDS];
-
-        self.has_tick_batch = self
-            .plugins
-            .iter()
-            .flatten()
-            .any(|p| p.enabled && p.tick_batch.is_some());
-        self.has_block_physics = self
-            .plugins
-            .iter()
-            .flatten()
-            .any(|p| p.enabled && p.block_physics.is_some());
-
-        for h in &self.handlers {
-            if !h.listening {
-                continue;
-            }
-            let Some(p) = self.plugins.get(h.plugin).and_then(Option::as_ref) else {
-                continue;
-            };
-            if !p.enabled {
-                continue;
-            }
-            if has_muted && self.muted.contains(&(h.plugin, h.kind)) {
-                continue;
-            }
-            let ki = events::kind_index(h.kind);
-            let bit = 1u128 << ki;
-            if mask & bit == 0 {
-                mask |= bit;
-                kinds.push(h.kind);
-            }
-            if p.tick_batch.is_none() {
-                unbatched_mask |= bit;
-            }
-            if rebuild_index {
-                counts[ki][events::band_index(h.priority)] += 1;
-            }
-        }
-
-        self.unbatched_kind_mask = unbatched_mask;
-        if self.enabled_kinds.as_ref() != kinds.as_slice() {
-            self.enabled_kinds = Arc::from(kinds);
-            self.enabled_kind_mask = mask;
-            self.listen_version = self.listen_version.wrapping_add(1);
-        }
+        let mut snap = ListenSnapshot {
+            enabled_kinds: &mut self.enabled_kinds,
+            enabled_kind_mask: &mut self.enabled_kind_mask,
+            unbatched_kind_mask: &mut self.unbatched_kind_mask,
+            has_tick_batch: &mut self.has_tick_batch,
+            has_block_physics: &mut self.has_block_physics,
+            has_damage_receipts: &mut self.has_damage_receipts,
+            portal_handlers: &mut self.portal_handlers,
+            portal_handler_version: &mut self.portal_handler_version,
+            listen_version: &mut self.listen_version,
+        };
+        let counts = recompute_listen_snapshot(
+            &mut snap,
+            &self.handlers,
+            &self.muted,
+            self.plugins.len(),
+            |idx| {
+                self.plugins.get(idx).and_then(Option::as_ref).map(|p| {
+                    PluginListenMeta {
+                        enabled: p.enabled,
+                        load_gen: p.load_gen,
+                        has_tick_batch: p.tick_batch.is_some(),
+                        has_block_physics: p.block_physics.is_some(),
+                        has_damage_receipts: p.damage.is_some(),
+                    }
+                })
+            },
+            rebuild_index,
+        );
 
         if rebuild_index {
             let mut offset = 0usize;
@@ -3321,10 +3369,16 @@ impl<C: PluginCtx> PluginHost<C> {
         (self.enabled_kind_mask & (1u128 << events::kind_index(kind))) != 0
     }
 
-    /// Monotonic version bumped whenever `listened_kinds()` changes.
+    /// Monotonic version bumped whenever `listened_kinds()` or listener capabilities change.
     #[inline]
     pub fn listen_version(&self) -> u64 {
         self.listen_version
+    }
+
+    /// Monotonic version bumped whenever the set of enabled `PlayerPortal` handlers changes.
+    #[inline]
+    pub fn portal_handler_version(&self) -> u64 {
+        self.portal_handler_version
     }
 
     /// The kinds an enabled, unmuted handler listens to, as of the last sync (`refresh_handlers`, `run_tasks`). This is
@@ -3716,6 +3770,37 @@ impl<C: PluginCtx> PluginHost<C> {
         }
     }
 
+    /// Consulted on listener-mask rebuild, never on a per-hit scan of all loaded guests (O(1) cached).
+    #[inline]
+    pub fn any_supports_damage_receipts(&self) -> bool {
+        self.has_damage_receipts
+    }
+
+    pub fn dispatch_damage_committed(&mut self, hit: &DamageReceipt) {
+        let metered = self.limits.fuel_per_call.is_some();
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins[i].as_mut().filter(|p| p.enabled) else {
+                continue;
+            };
+            let Some(ext) = &p.damage else { continue };
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let result = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                ext.beichenmc_damage_damage().call_on_committed(&mut p.store, hit)
+            };
+            match result {
+                Ok(()) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "damage:committed".into(), &mut p.store);
+                    }
+                    p.store.data_mut().drain_stdio();
+                }
+                Err(e) => self.disable(i, format!("on-committed trapped: {e:#}")),
+            }
+        }
+    }
+
     /// True when at least one enabled plugin exports `beichenmc:block-physics@0.1.0` (O(1) cached).
     #[inline]
     pub fn any_supports_block_physics(&self) -> bool {
@@ -3971,6 +4056,16 @@ impl<C: PluginCtx> PluginHost<C> {
     /// one-shot tasks leave the table here; no guest runs. [`Self::run_tasks`] calls them.
     pub fn take_due_tasks(&mut self) -> Vec<(usize, u32)> {
         self.scheduler.lock().take_due()
+    }
+
+    /// Admit upkeep using the aggregate guest wall time already spent in the
+    /// tick. Guests must explicitly opt in; the normal scheduler stays exact.
+    pub fn take_due_after(&mut self, elapsed: Duration) -> Vec<(usize, u32)> {
+        self.scheduler.lock().take_due_if_busy(|index| {
+            self.plugins.get(index).and_then(Option::as_ref)
+                .and_then(|p| p.limits.defer_periodic_after)
+                .is_some_and(|budget| elapsed >= budget)
+        })
     }
 
     /// Run the tasks [`Self::take_due_tasks`] returned (`on-task`), then re-sync the mirrored mutes. An empty list calls
@@ -4238,6 +4333,111 @@ fn collect_plugin_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
     }
     Ok(by_stem.into_values().collect())
+}
+
+#[derive(Clone, Copy)]
+struct PluginListenMeta {
+    enabled: bool,
+    load_gen: u64,
+    has_tick_batch: bool,
+    has_block_physics: bool,
+    has_damage_receipts: bool,
+}
+
+struct ListenSnapshot<'a> {
+    enabled_kinds: &'a mut Arc<[EventKind]>,
+    enabled_kind_mask: &'a mut u128,
+    unbatched_kind_mask: &'a mut u128,
+    has_tick_batch: &'a mut bool,
+    has_block_physics: &'a mut bool,
+    has_damage_receipts: &'a mut bool,
+    portal_handlers: &'a mut Vec<(usize, u64, u32)>,
+    portal_handler_version: &'a mut u64,
+    listen_version: &'a mut u64,
+}
+
+fn recompute_listen_snapshot(
+    snap: &mut ListenSnapshot<'_>,
+    handlers: &[Handler],
+    muted: &[(usize, EventKind)],
+    plugin_slots: usize,
+    meta_of: impl Fn(usize) -> Option<PluginListenMeta>,
+    rebuild_index: bool,
+) -> [[usize; 3]; events::NUM_KINDS] {
+    let mut kinds: Vec<EventKind> = Vec::new();
+    let mut portal_handlers: Vec<(usize, u64, u32)> = Vec::new();
+    let mut mask: u128 = 0;
+    let mut unbatched_mask: u128 = 0;
+    let has_muted = !muted.is_empty();
+    let mut counts = [[0usize; 3]; events::NUM_KINDS];
+
+    let prev_block_physics = *snap.has_block_physics;
+    let prev_damage_receipts = *snap.has_damage_receipts;
+    let mut any_tick_batch = false;
+    let mut any_block_physics = false;
+    let mut any_damage_receipts = false;
+    for idx in 0..plugin_slots {
+        if let Some(p) = meta_of(idx)
+            && p.enabled
+        {
+            any_tick_batch |= p.has_tick_batch;
+            any_block_physics |= p.has_block_physics;
+            any_damage_receipts |= p.has_damage_receipts;
+        }
+    }
+    *snap.has_tick_batch = any_tick_batch;
+    *snap.has_block_physics = any_block_physics;
+    *snap.has_damage_receipts = any_damage_receipts;
+
+    for h in handlers {
+        if !h.listening {
+            continue;
+        }
+        let Some(p) = meta_of(h.plugin) else {
+            continue;
+        };
+        if !p.enabled {
+            continue;
+        }
+        if has_muted && muted.contains(&(h.plugin, h.kind)) {
+            continue;
+        }
+        if h.kind == EventKind::PlayerPortal {
+            portal_handlers.push((h.plugin, p.load_gen, h.id));
+        }
+        let ki = events::kind_index(h.kind);
+        let bit = 1u128 << ki;
+        if mask & bit == 0 {
+            mask |= bit;
+            kinds.push(h.kind);
+        }
+        if !p.has_tick_batch {
+            unbatched_mask |= bit;
+        }
+        if rebuild_index {
+            counts[ki][events::band_index(h.priority)] += 1;
+        }
+    }
+
+    *snap.unbatched_kind_mask = unbatched_mask;
+    let kinds_changed = snap.enabled_kinds.as_ref() != kinds.as_slice();
+    if kinds_changed {
+        *snap.enabled_kinds = Arc::from(kinds);
+        *snap.enabled_kind_mask = mask;
+    }
+    let portal_changed = *snap.portal_handlers != portal_handlers;
+    if portal_changed {
+        *snap.portal_handlers = portal_handlers;
+        *snap.portal_handler_version = snap.portal_handler_version.wrapping_add(1);
+    }
+    if kinds_changed
+        || portal_changed
+        || *snap.has_damage_receipts != prev_damage_receipts
+        || *snap.has_block_physics != prev_block_physics
+    {
+        *snap.listen_version = snap.listen_version.wrapping_add(1);
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -4543,6 +4743,20 @@ mod tests {
     }
 
     #[test]
+    fn busy_tick_delays_only_opted_in_upkeep_once_and_keeps_cadence() {
+        let mut s = Scheduler::default();
+        for (plugin, id, period) in [(0, 0, Some(3)), (0, 1, None), (0, 2, Some(1)), (1, 0, Some(3))] {
+            s.tasks.push(Task { plugin, id, due: 1, period });
+        }
+        s.recompute_next_due();
+        let busy = |plugin| plugin == 0;
+        assert_eq!(s.take_due_if_busy(busy), vec![(1, 0), (0, 1), (0, 2)]);
+        assert_eq!(s.take_due_if_busy(busy), vec![(0, 0), (0, 2)]);
+        assert_eq!(s.take_due(), vec![(0, 2)]);
+        assert_eq!(s.take_due(), vec![(0, 0), (1, 0), (0, 2)]);
+    }
+
+    #[test]
     fn guest_guard_toggles_in_guest_flag() {
         let flag = AtomicBool::new(false);
         {
@@ -4820,5 +5034,141 @@ mod tests {
         // Existing components that do not import `beichenmc:bot@0.1.0` still instantiate cleanly.
         let _instance = linker.instantiate(&mut store, &component).unwrap();
         assert_eq!(compat_key(&engine), key_before);
+    }
+
+    #[test]
+    fn portal_handler_and_damage_receipt_version_tracking() {
+        struct State {
+            enabled_kinds: Arc<[EventKind]>,
+            enabled_kind_mask: u128,
+            unbatched_kind_mask: u128,
+            has_tick_batch: bool,
+            has_block_physics: bool,
+            has_damage_receipts: bool,
+            portal_handlers: Vec<(usize, u64, u32)>,
+            portal_handler_version: u64,
+            listen_version: u64,
+        }
+        impl State {
+            fn recompute(
+                &mut self,
+                handlers: &[Handler],
+                muted: &[(usize, EventKind)],
+                metas: &[Option<PluginListenMeta>],
+            ) {
+                let mut snap = ListenSnapshot {
+                    enabled_kinds: &mut self.enabled_kinds,
+                    enabled_kind_mask: &mut self.enabled_kind_mask,
+                    unbatched_kind_mask: &mut self.unbatched_kind_mask,
+                    has_tick_batch: &mut self.has_tick_batch,
+                    has_block_physics: &mut self.has_block_physics,
+                    has_damage_receipts: &mut self.has_damage_receipts,
+                    portal_handlers: &mut self.portal_handlers,
+                    portal_handler_version: &mut self.portal_handler_version,
+                    listen_version: &mut self.listen_version,
+                };
+                recompute_listen_snapshot(
+                    &mut snap,
+                    handlers,
+                    muted,
+                    metas.len(),
+                    |i| metas.get(i).copied().flatten(),
+                    false,
+                );
+            }
+        }
+
+        let mut st = State {
+            enabled_kinds: Arc::from(Vec::new()),
+            enabled_kind_mask: 0,
+            unbatched_kind_mask: 0,
+            has_tick_batch: false,
+            has_block_physics: false,
+            has_damage_receipts: false,
+            portal_handlers: Vec::new(),
+            portal_handler_version: 1,
+            listen_version: 1,
+        };
+
+        let h_p0 = Handler {
+            plugin: 0,
+            kind: EventKind::PlayerPortal,
+            priority: Priority::Normal,
+            ignore_cancelled: false,
+            id: 0,
+            listening: true,
+        };
+        let mut metas = vec![
+            Some(PluginListenMeta {
+                enabled: true,
+                load_gen: 1,
+                has_tick_batch: false,
+                has_block_physics: false,
+                has_damage_receipts: false,
+            }),
+            None,
+        ];
+
+        // 1. First PlayerPortal plugin enabled: bumps both portal_handler_version and listen_version.
+        st.recompute(&[h_p0], &[], &metas);
+        assert_eq!(st.enabled_kinds.as_ref(), &[EventKind::PlayerPortal]);
+        assert_eq!(st.portal_handler_version, 2);
+        assert_eq!(st.listen_version, 2);
+
+        // No-op recompute must NOT bump versions.
+        st.recompute(&[h_p0], &[], &metas);
+        assert_eq!(st.portal_handler_version, 2);
+        assert_eq!(st.listen_version, 2);
+
+        // 2. Adding a SECOND PlayerPortal plugin while EventKind::PlayerPortal stays enabled
+        //    MUST bump both portal_handler_version and listen_version!
+        let h_p1 = Handler {
+            plugin: 1,
+            kind: EventKind::PlayerPortal,
+            priority: Priority::Normal,
+            ignore_cancelled: false,
+            id: 0,
+            listening: true,
+        };
+        metas[1] = Some(PluginListenMeta {
+            enabled: true,
+            load_gen: 2,
+            has_tick_batch: false,
+            has_block_physics: false,
+            has_damage_receipts: false,
+        });
+        st.recompute(&[h_p0, h_p1], &[], &metas);
+        assert_eq!(st.enabled_kinds.as_ref(), &[EventKind::PlayerPortal]);
+        assert_eq!(st.portal_handler_version, 3, "second PlayerPortal plugin must bump portal version");
+        assert_eq!(st.listen_version, 3, "second PlayerPortal plugin must bump listen version");
+
+        // 3. Dynamically muting plugin 1's PlayerPortal handler while plugin 0 still listens
+        //    MUST bump both versions even though EventKind::PlayerPortal stays in enabled_kinds.
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert_eq!(st.enabled_kinds.as_ref(), &[EventKind::PlayerPortal]);
+        assert_eq!(st.portal_handler_version, 4);
+        assert_eq!(st.listen_version, 4);
+
+        // 4. Reloading plugin 0 in-place (same slot 0, same handler id 0, incremented load_gen)
+        //    MUST bump both versions.
+        metas[0].as_mut().unwrap().load_gen = 3;
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert_eq!(st.portal_handler_version, 5, "in-place reload must bump portal version");
+        assert_eq!(st.listen_version, 5, "in-place reload must bump listen version");
+
+        // 5. Enabling damage_receipts without changing enabled_kinds MUST bump listen_version
+        //    (so DamageCommitted is published immediately) without bumping portal_handler_version.
+        metas[0].as_mut().unwrap().has_damage_receipts = true;
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert!(st.has_damage_receipts);
+        assert_eq!(st.portal_handler_version, 5);
+        assert_eq!(st.listen_version, 6, "damage_receipts change must bump listen_version");
+
+        // 6. Disabling block_physics / damage_receipts plugin bumps listen_version.
+        metas[0].as_mut().unwrap().has_damage_receipts = false;
+        metas[0].as_mut().unwrap().has_block_physics = true;
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert!(!st.has_damage_receipts && st.has_block_physics);
+        assert_eq!(st.listen_version, 7);
     }
 }

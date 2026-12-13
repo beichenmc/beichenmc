@@ -171,6 +171,66 @@ impl TestServer {
         Self::with_profile("vanilla")
     }
 
+    /// Fleet-benchmark bootstrap: boot `vanilla` (`vanilla-generate` when
+    /// `generate`) from caller-staged `root/{profiles,world,plugins}`, with
+    /// admission raised for `players` (`1..=200`) loopback clients. Never
+    /// boots in `root`: the world is a `copy_world` copy of `root/world`
+    /// (or a fresh empty `TempWorld` when generating), deleted on drop,
+    /// and guests are copied into its `plugins/` (staged empty when
+    /// `wasm` is false).
+    ///
+    /// Only the two precompiled benchmark guests and their checksum manifest
+    /// are staged; never compile plugins on the benchmark host.
+    #[cfg(feature = "fleet-bench")]
+    pub fn bench_fleet(
+        root: &Path,
+        players: usize,
+        generate: bool,
+        wasm: bool,
+        backend_threshold: i32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=200).contains(&players),
+            "bench_fleet accepts 1..=200 players, got {players}"
+        );
+        let profile = if generate {
+            "vanilla-generate"
+        } else {
+            "vanilla"
+        };
+        let profiles_dir = root.join("profiles");
+        anyhow::ensure!(
+            profiles_dir.join(format!("{profile}.toml")).is_file(),
+            "bench_fleet root {} has no {profile}.toml profile",
+            profiles_dir.display()
+        );
+        let dir = if generate {
+            TempWorld::empty()?
+        } else {
+            copy_world(&root.join("world"))?
+        };
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir)?;
+        if wasm {
+            let src = root.join("plugins");
+            for file in ["bench_move_legacy.cwasm", "bench_tick_batch.cwasm", "manifest.txt"] {
+                std::fs::copy(src.join(file), plugins_dir.join(file))?;
+            }
+        }
+        Self::boot_inner(
+            profile,
+            profiles_dir,
+            dir.path().to_path_buf(),
+            Some(dir),
+            TEST_RNG_SEED,
+            false,
+            Some(plugins_dir),
+            ResourcePackConfig::default(),
+            backend_threshold,
+            players,
+        )
+    }
+
     /// Boot with the named profile from the repo's `profiles/` dir.
     pub fn with_profile(profile: &str) -> anyhow::Result<Self> {
         Self::boot(profile, repo_profiles_dir())
@@ -216,6 +276,8 @@ impl TestServer {
             false,
             Some(plugins_dir.into()),
             ResourcePackConfig::default(),
+            256,
+            0,
         )
     }
 
@@ -255,6 +317,8 @@ impl TestServer {
             false,
             Some(plugins_dir.into()),
             ResourcePackConfig::default(),
+            256,
+            0,
         )
     }
 
@@ -278,7 +342,15 @@ impl TestServer {
         dir: impl Into<PathBuf>,
     ) -> anyhow::Result<Self> {
         let world = TempWorld::empty()?;
-        Self::boot_in(profile, dir.into(), world.path().to_path_buf(), Some(world), TEST_RNG_SEED)
+        Self::boot_in(
+            profile,
+            dir.into(),
+            world.path().to_path_buf(),
+            Some(world),
+            TEST_RNG_SEED,
+            256,
+            0,
+        )
     }
 
     /// Boot `profile` over a fresh copy of the world at `source` (its
@@ -289,7 +361,15 @@ impl TestServer {
         source: impl AsRef<Path>,
     ) -> anyhow::Result<Self> {
         let dir = copy_world(source.as_ref())?;
-        Self::boot_in(profile, repo_profiles_dir(), dir.path().to_path_buf(), Some(dir), TEST_RNG_SEED)
+        Self::boot_in(
+            profile,
+            repo_profiles_dir(),
+            dir.path().to_path_buf(),
+            Some(dir),
+            TEST_RNG_SEED,
+            256,
+            0,
+        )
     }
 
     fn boot(profile: &str, profiles_dir: PathBuf) -> anyhow::Result<Self> {
@@ -298,7 +378,15 @@ impl TestServer {
 
     fn boot_seeded(profile: &str, profiles_dir: PathBuf, seed: u64) -> anyhow::Result<Self> {
         let dir = stage_world()?;
-        Self::boot_in(profile, profiles_dir, dir.path().to_path_buf(), Some(dir), seed)
+        Self::boot_in(
+            profile,
+            profiles_dir,
+            dir.path().to_path_buf(),
+            Some(dir),
+            seed,
+            256,
+            0,
+        )
     }
 
     fn boot_seeded_no_plugins(
@@ -316,6 +404,8 @@ impl TestServer {
             false,
             None,
             ResourcePackConfig::default(),
+            256,
+            0,
         )
     }
 
@@ -325,15 +415,42 @@ impl TestServer {
         addr_path: PathBuf,
         dir: Option<TempWorld>,
         rng_seed: u64,
+        compression_threshold: i32,
+        bench_admission: usize,
     ) -> anyhow::Result<Self> {
-        Self::boot_inner(profile, profiles_dir, addr_path, dir, rng_seed, true, None, ResourcePackConfig::default())
+        Self::boot_inner(
+            profile,
+            profiles_dir,
+            addr_path,
+            dir,
+            rng_seed,
+            true,
+            None,
+            ResourcePackConfig::default(),
+            compression_threshold,
+            bench_admission,
+        )
     }
 
     /// Boot the named profile with a `server.properties` resource-pack config
     /// (`ServerResourcePackConfigurationTask` / the play-phase decline check read it at boot).
-    pub fn with_profile_resource_pack(profile: &str, pack: ResourcePackConfig) -> anyhow::Result<Self> {
+    pub fn with_profile_resource_pack(
+        profile: &str,
+        pack: ResourcePackConfig,
+    ) -> anyhow::Result<Self> {
         let dir = stage_world()?;
-        Self::boot_inner(profile, repo_profiles_dir(), dir.path().to_path_buf(), Some(dir), TEST_RNG_SEED, true, None, pack)
+        Self::boot_inner(
+            profile,
+            repo_profiles_dir(),
+            dir.path().to_path_buf(),
+            Some(dir),
+            TEST_RNG_SEED,
+            true,
+            None,
+            pack,
+            256,
+            0,
+        )
     }
 
     fn boot_inner(
@@ -345,6 +462,8 @@ impl TestServer {
         stage_guests: bool,
         explicit_plugins_dir: Option<PathBuf>,
         resource_pack: ResourcePackConfig,
+        compression_threshold: i32,
+        bench_admission: usize,
     ) -> anyhow::Result<Self> {
         // A reboot over a world dir must see every write the previous session queued on the fs-writer
         // (a test that ended in plain `save-all` or a crash-style drop never drained it).
@@ -377,7 +496,42 @@ impl TestServer {
         config.difficulty = "normal".into();
         config.view_distance = 2;
         config.simulation_distance = 2;
-        config.compression_threshold = 256;
+        config.compression_threshold = compression_threshold;
+        if bench_admission > 0 {
+            // Benchmark boots only (`bench_vanilla` = 50, `bench_fleet` =
+            // `players`): that many simultaneous loopback bots, direct or on
+            // the proxy-to-backend leg. `Config::default().max_players` is 20
+            // and the join gate (`server.rs`) kicks the join past the cap
+            // with `multiplayer.disconnect.server_full`; the finite
+            // connection and pre-play caps in `beichen_net::serve` must
+            // likewise admit the whole fleet. The pre-play totals matter
+            // while logins overlap play joins (a proxied bot's backend leg
+            // is still pre-play while earlier bots are already in play), so
+            // every finite cap is floored at the fleet size, not just
+            // `max_players`. A 0 cap disables that bound in `serve`, so
+            // only raise finite caps. Non-bench boots pass
+            // `bench_admission = 0` and keep every default, whatever
+            // features this crate is built with. The vanilla profile seed
+            // carries no `max-players` / `network-compression-threshold`
+            // key, so neither value is overwritten when `Server::new`
+            // applies that seed, and the threshold above reaches both the
+            // server and the listener config cloned from this one.
+            config.max_players = config.max_players.max(bench_admission as i32);
+            for cap in [
+                &mut config.max_connections,
+                &mut config.max_connections_per_ip,
+                &mut config.max_pre_play_connections,
+                &mut config.max_pre_play_per_ip,
+            ] {
+                if *cap != 0 && *cap < bench_admission {
+                    *cap = bench_admission;
+                }
+            }
+            // Same-IP login throttle (4 s default): loopback/proxied logins
+            // are already exempt in `serve`, but disabling it here keeps 50
+            // simultaneous local logins from depending on that exemption.
+            config.connection_throttle_ms = 0;
+        }
         // Spam limiters off for tests (`ServerGamePacketListenerImpl`
         // `TickThrottler(20, 20 * thresholdSeconds)`; `threshold <= 0` disables
         // the limiter — `detect_rate_spam`, `play.rs`): a non-op test client
@@ -443,8 +597,19 @@ impl TestServer {
     /// staged and nothing is deleted on drop, so a restart test can boot a
     /// second server over the same files for a `[world] source = "generate"`
     /// profile (`over_world` pins the region-backed `vanilla` profile).
-    pub fn with_profile_over_world(profile: &str, world: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        Self::boot_in(profile, repo_profiles_dir(), world.into(), None, TEST_RNG_SEED)
+    pub fn with_profile_over_world(
+        profile: &str,
+        world: impl Into<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::boot_in(
+            profile,
+            repo_profiles_dir(),
+            world.into(),
+            None,
+            TEST_RNG_SEED,
+            256,
+            0,
+        )
     }
 
     /// Like [`Self::with_profile_over_world`], but resolve the profile from a fixture directory.
@@ -453,7 +618,15 @@ impl TestServer {
         dir: impl Into<PathBuf>,
         world: impl Into<PathBuf>,
     ) -> anyhow::Result<Self> {
-        Self::boot_in(profile, dir.into(), world.into(), None, TEST_RNG_SEED)
+        Self::boot_in(
+            profile,
+            dir.into(),
+            world.into(),
+            None,
+            TEST_RNG_SEED,
+            256,
+            0,
+        )
     }
 
     /// Boot over a world directory the caller owns: nothing is staged and
@@ -462,7 +635,15 @@ impl TestServer {
     /// The dir must not exist or must already be a world (a missing
     /// `level.dat` falls back to the built-in defaults).
     pub fn over_world(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        Self::boot_in("vanilla", repo_profiles_dir(), path.into(), None, TEST_RNG_SEED)
+        Self::boot_in(
+            "vanilla",
+            repo_profiles_dir(),
+            path.into(),
+            None,
+            TEST_RNG_SEED,
+            256,
+            0,
+        )
     }
 
     /// The loopback port clients connect to.
@@ -522,6 +703,25 @@ impl TestServer {
         self.await_links(ClientLink::inbound_settled, "client packets queued on the server");
         tick::tick_once(&mut self.server);
         self.await_links(ClientLink::outbound_settled, "server frames read by their clients");
+    }
+
+    /// [`Self::tick`] with the `tick_once` body timed in isolation: the
+    /// KeepAlive answers and the socket-settle waits run untimed, so the
+    /// returned duration is exactly the tick body's wall time.
+    pub fn tick_once_timed(&mut self) -> Duration {
+        self.answer_client_keepalives();
+        self.await_links(
+            ClientLink::inbound_settled,
+            "client packets queued on the server",
+        );
+        let started = Instant::now();
+        tick::tick_once(&mut self.server);
+        let elapsed = started.elapsed();
+        self.await_links(
+            ClientLink::outbound_settled,
+            "server frames read by their clients",
+        );
+        elapsed
     }
 
     /// Wait (wall clock, no tick) until every registered client link satisfies `settled`. A link whose client has been

@@ -60,10 +60,16 @@ impl SlidingRateLimiter {
     /// Returns `true` if allowed, `false` if the player exceeded `limit_per_sec` in the last 1s.
     #[inline]
     pub fn allow(&mut self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    /// [`allow`](Self::allow) evaluated at an explicit instant (deterministic tests).
+    /// A denied attempt is NOT recorded, so recovery happens exactly one window
+    /// after the last *allowed* event, never extended by continued typing.
+    pub fn allow_at(&mut self, now: Instant) -> bool {
         if self.limit_per_sec == 0 {
             return true;
         }
-        let now = Instant::now();
         let cutoff = now - Duration::from_secs(1);
         while self.events.front().is_some_and(|&t| t < cutoff) {
             self.events.pop_front();
@@ -369,5 +375,38 @@ mod tests {
         drop(p1);
         drop(p2);
         assert_eq!(fw.try_accept(ip).err(), Some(RejectReason::RateLimited));
+    }
+
+    #[test]
+    fn sliding_limiter_denies_at_limit_and_recovers_after_window() {
+        let t0 = Instant::now();
+        let mut lim = SlidingRateLimiter::new(2);
+        assert!(lim.allow_at(t0));
+        assert!(lim.allow_at(t0 + Duration::from_millis(100)));
+        // At the limit inside the window: denied.
+        assert!(!lim.allow_at(t0 + Duration::from_millis(200)));
+        assert!(!lim.allow_at(t0 + Duration::from_millis(999)));
+        // The oldest event expires just after the 1s mark: allowed again.
+        assert!(lim.allow_at(t0 + Duration::from_millis(1001)));
+    }
+
+    #[test]
+    fn sliding_limiter_denied_attempts_do_not_extend_the_window() {
+        let t0 = Instant::now();
+        let mut lim = SlidingRateLimiter::new(1);
+        assert!(lim.allow_at(t0));
+        // Repeatedly hitting the limit must not push recovery out.
+        assert!(!lim.allow_at(t0 + Duration::from_millis(500)));
+        assert!(!lim.allow_at(t0 + Duration::from_millis(900)));
+        assert!(lim.allow_at(t0 + Duration::from_millis(1001)));
+    }
+
+    #[test]
+    fn sliding_limiter_zero_limit_is_unlimited() {
+        let t0 = Instant::now();
+        let mut lim = SlidingRateLimiter::new(0);
+        for i in 0..100u64 {
+            assert!(lim.allow_at(t0 + Duration::from_millis(i)));
+        }
     }
 }

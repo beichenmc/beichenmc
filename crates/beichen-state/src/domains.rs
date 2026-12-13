@@ -274,6 +274,9 @@ pub struct RuntimeServices {
     pub listen_mask: EventMask,
     pub base_listen_mask: EventMask,
     pub native_listen_mask: EventMask,
+    /// Last native portal-handler identity version seen (see
+    /// `HostOps::set_native_portal_handler_version`); 0 = none published yet.
+    pub native_portal_handler_version: u64,
     pub plugin_commands: Vec<String>,
     /// Bukkit/Paper `commands.yml` aliases: lowercase alias name → target templates.
     pub command_aliases: std::collections::BTreeMap<String, Vec<String>>,

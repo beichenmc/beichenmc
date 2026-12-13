@@ -24,6 +24,9 @@ pub const PROXY_COMMANDS: &[&str] = &[
     "hub",
     "lobby",
     "glist",
+    "viaver",
+    "viaversion",
+    "vvbukkit",
     "find",
     "send",
     "alert",
@@ -91,20 +94,193 @@ pub fn hub_switch_target(state: &ProxyState, current_server: &str) -> Option<Str
     Some(first)
 }
 
-/// Proxy commands to announce in the client's Brigadier command tree for a
-/// player connected to `current_server`. Omits `"hub"` and `"lobby"` whenever
-/// [`hub_switch_target`] returns `None` so backend `/hub`/`/lobby` definitions
-/// (and their tab-completions) are not shadowed.
-pub fn announced_proxy_commands(state: &ProxyState, current_server: &str) -> Vec<&'static str> {
-    if hub_switch_target(state, current_server).is_some() {
-        PROXY_COMMANDS.to_vec()
-    } else {
-        PROXY_COMMANDS
-            .iter()
-            .copied()
-            .filter(|c| !matches!(*c, "hub" | "lobby"))
-            .collect()
+/// Permission nodes accepted for the staff-only client-version listing
+/// (`/viaver list`). The `velocity.`/`viaversion.` spellings cover grants
+/// carried over from a ViaVersion-style setup; the `beichen.` node is ours.
+pub const VIAVER_PERMS: &[&str] = &[
+    "beichen.proxy.viaver",
+    "velocity.command.viaversion",
+    "viaversion.admin",
+    "beichen.proxy.admin",
+];
+
+/// Permission nodes for one AdvancedBan-style moderation root. Single source
+/// of truth shared by execution-adjacent visibility (command announcement)
+/// and tab-completion so the three lists cannot drift apart (C06); the
+/// execution arms in [`execute_command_inner`] gate on these same nodes.
+pub fn ban_command_perms(root: &str) -> &'static [&'static str] {
+    match root {
+        "ban" => &[
+            "ab.ban.perma", "ab.ban.*", "ab.all",
+            "libertybans.ban.do.target.uuid", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
+            "beichen.bans.ban", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "tempban" => &[
+            "ab.ban.temp", "ab.ban.*", "ab.all",
+            "libertybans.ban.do.target.uuid", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
+            "beichen.bans.tempban", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "ipban" | "banip" => &[
+            "ab.ipban.perma", "ab.ipban.*", "ab.ban.*", "ab.all",
+            "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
+            "beichen.bans.ipban", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "tempipban" => &[
+            "ab.ipban.temp", "ab.ipban.*", "ab.ban.*", "ab.all",
+            "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
+            "beichen.bans.tempipban", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "mute" => &[
+            "ab.mute.perma", "ab.mute.*", "ab.all",
+            "libertybans.mute.do.target.uuid", "libertybans.mute.do.*", "libertybans.mute.*", "libertybans.*",
+            "beichen.bans.mute", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "tempmute" => &[
+            "ab.mute.temp", "ab.mute.*", "ab.all",
+            "libertybans.mute.do.target.uuid", "libertybans.mute.do.*", "libertybans.mute.*", "libertybans.*",
+            "beichen.bans.tempmute", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "warn" => &[
+            "ab.warn.perma", "ab.warn.*", "ab.all",
+            "libertybans.warn.do.*", "libertybans.warn.*", "libertybans.*",
+            "beichen.bans.warn", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "tempwarn" => &[
+            "ab.warn.temp", "ab.warn.*", "ab.all",
+            "libertybans.warn.do.*", "libertybans.warn.*", "libertybans.*",
+            "beichen.bans.tempwarn", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "kick" => &[
+            "ab.kick.use", "ab.kick.*", "ab.all",
+            "libertybans.kick.do.*", "libertybans.kick.*", "libertybans.*",
+            "beichen.bans.kick", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "unban" | "unipban" => &[
+            "ab.ban.undo", "ab.ipban.undo", "ab.undo.*", "ab.all",
+            "libertybans.unban.*", "libertybans.ban.undo.*", "libertybans.ban.*", "libertybans.*",
+            "beichen.bans.unban", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "unmute" => &[
+            "ab.mute.undo", "ab.undo.*", "ab.all",
+            "libertybans.unmute.*", "libertybans.mute.*", "libertybans.*",
+            "beichen.bans.unmute", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "unwarn" => &[
+            "ab.warn.undo", "ab.undo.*", "ab.all",
+            "libertybans.unwarn.*", "libertybans.warn.*", "libertybans.*",
+            "beichen.bans.unwarn", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "check" | "baninfo" => &[
+            "ab.check", "ab.all",
+            "libertybans.list.*", "libertybans.alts.*", "libertybans.*",
+            "beichen.bans.check", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "history" => &[
+            "ab.history", "ab.all",
+            "libertybans.list.*", "libertybans.*",
+            "beichen.bans.history", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "warns" => &[
+            "ab.warns.own", "ab.warns.other", "ab.all",
+            "libertybans.list.*", "libertybans.*",
+            "beichen.bans.warns", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "banlist" => &[
+            "ab.banlist", "ab.all",
+            "libertybans.list.*", "libertybans.*",
+            "beichen.bans.banlist", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "change-reason" | "changereason" => &[
+            "ab.changeReason", "ab.all",
+            "libertybans.ban.*", "libertybans.mute.*", "libertybans.*",
+            "beichen.bans.changereason", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "note" => &[
+            "ab.note.use", "ab.all",
+            "libertybans.note", "libertybans.*",
+            "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "notes" => &[
+            "ab.note.view", "ab.check", "ab.all",
+            "libertybans.note", "libertybans.*",
+            "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "delnote" => &[
+            "ab.note.delete", "ab.all",
+            "libertybans.note", "libertybans.*",
+            "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin",
+        ],
+        "alts" => &[
+            "beichen.auth.accounts", "authme.admin.accounts", "authme.admin",
+            "libertybans.alts.view", "libertybans.*",
+            "ab.check", "ab.all", "beichen.proxy.admin",
+        ],
+        _ => &[],
     }
+}
+
+/// Whether `root` may be announced to (and would be accepted from) this
+/// viewer. Mirrors the execution gates in [`execute_command_inner`]: staff
+/// roots need their permission, feature roots need the feature enabled, and
+/// self-service roots (`/skin`, auth account commands) stay announced for
+/// every player because execution applies its own per-subcommand checks.
+fn proxy_command_visible(state: &ProxyState, sender: &CommandSender<'_>, root: &str) -> bool {
+    let auth_active = state.auth.mode() != AuthMode::Disabled;
+    let bans_active = state.bans.enabled();
+    match root {
+        "server" => has_any_perm(state, sender, &["velocity.command.server", "beichen.proxy.server"]),
+        "hub" | "lobby" => has_any_perm(state, sender, &["beichen.proxy.hub"]),
+        "glist" => has_any_perm(state, sender, &["velocity.command.glist", "beichen.proxy.glist"]),
+        "viaver" | "viaversion" | "vvbukkit" => has_any_perm(state, sender, VIAVER_PERMS),
+        "find" => has_any_perm(state, sender, &["beichen.proxy.find", "velocity.command.find"]),
+        "send" => has_any_perm(state, sender, &["velocity.command.send", "beichen.proxy.send"]),
+        "alert" => has_any_perm(state, sender, &["beichen.proxy.alert"]),
+        "proxy" => has_any_perm(
+            state,
+            sender,
+            &["velocity.command.plugins", "velocity.command.reload", "beichen.proxy.admin"],
+        ),
+        "skin" => true,
+        "changepassword" | "logout" | "unregister" | "premium" | "cracked" | "2fa" | "totp"
+        | "email" => auth_active,
+        "beichenauth" | "authme" | "limboauth" | "fastlogin" => {
+            auth_active
+                && has_any_perm(
+                    state,
+                    sender,
+                    &["beichen.auth.admin", "authme.admin", "limboauth.admin", "beichen.proxy.admin"],
+                )
+        }
+        "alts" => has_any_perm(state, sender, ban_command_perms("alts")),
+        _ if ban_command_perms(root).is_empty() => false,
+        _ => bans_active && has_any_perm(state, sender, ban_command_perms(root)),
+    }
+}
+
+/// Proxy commands to announce in the client's Brigadier command tree for the
+/// viewer `(uuid, username)` connected to `current_server`. Viewer-aware
+/// (C06): a root is announced only when [`proxy_command_visible`] accepts it
+/// for this viewer, so staff tools (`/alert`, `/viaver`, moderation, …) are
+/// never advertised to players who cannot run them. `"hub"`/`"lobby"` are
+/// additionally omitted whenever [`hub_switch_target`] returns `None` so
+/// backend `/hub`/`/lobby` definitions (and their tab-completions) are not
+/// shadowed.
+pub fn announced_proxy_commands(
+    state: &ProxyState,
+    current_server: &str,
+    uuid: Uuid,
+    username: &str,
+) -> Vec<&'static str> {
+    let sender = CommandSender::player(uuid, username, IpAddr::V4(Ipv4Addr::LOCALHOST), current_server);
+    let hub_switchable = hub_switch_target(state, current_server).is_some();
+    PROXY_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| {
+            (!matches!(*c, "hub" | "lobby") || hub_switchable)
+                && proxy_command_visible(state, &sender, c)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,15 +341,36 @@ fn has_any_perm(state: &ProxyState, sender: &CommandSender<'_>, perms: &[&str]) 
         return false;
     };
     // Respect explicit negations (e.g. `-velocity.command.server`) over fallback defaults!
-    let mut granted = false;
-    for p in perms {
-        match state.perms.check_permission(uuid, sender.name, p) {
-            Some(false) => return false,
-            Some(true) => granted = true,
-            None => {}
-        }
+    // Delegated so every alias in one gate is evaluated against a
+    // single coherent permission snapshot (see `PermissionSnapshot`).
+    state.perms.has_any_permission(uuid, sender.name, perms)
+}
+
+/// Permission nodes that let a viewer see vanished players in proxy
+/// listings. Exactly the backend vanish plugin's (`beichen-vanish`)
+/// `sv.see` — no additional bypass nodes, so the same LuckPerms grants
+/// drive both sides.
+const VANISH_SEE_PERMS: &[&str] = &["sv.see"];
+
+/// Whether `sender` may see roster entries for `target` even when the
+/// target is currently vanished on its backend (`PermissionService`
+/// hidden set, fed by the `beichen:vanish` channel). Console and the
+/// player themself always may; everyone else needs vanish-see.
+pub(crate) fn can_see_hidden(state: &ProxyState, sender: &CommandSender<'_>, target: Uuid) -> bool {
+    if sender.is_console || sender.uuid == Some(target) {
+        return true;
     }
-    granted
+    has_any_perm(state, sender, VANISH_SEE_PERMS)
+}
+
+/// Drop vanished players `sender` may not see from a roster listing.
+/// Counts derived from the filtered list never leak hidden players.
+fn retain_visible(
+    state: &ProxyState,
+    sender: &CommandSender<'_>,
+    players: &mut Vec<crate::state::ConnectedPlayerInfo>,
+) {
+    players.retain(|p| !state.perms.is_hidden(p.uuid) || can_see_hidden(state, sender, p.uuid));
 }
 
 /// Resolve a target player's `(canonical_name, uuid, last_known_ip)` across online sessions,
@@ -459,9 +656,36 @@ async fn execute_command_inner(
                 .keys()
                 .cloned()
                 .collect();
-            let mut lines = vec![format!("[北辰] Jugadores en línea: {}", all.len())];
+            // Optional server scope (`/glist [servidor]`), matching tab-completion.
+            let scope: Option<String> = match parts.get(1) {
+                Some(raw) if !raw.eq_ignore_ascii_case("all") => {
+                    match servers.iter().find(|s| s.eq_ignore_ascii_case(raw)) {
+                        Some(found) => Some(found.clone()),
+                        None => {
+                            return CommandOutcome::Handled(vec![format!(
+                                "[北辰] El servidor `{raw}` no existe."
+                            )]);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let mut shown: Vec<_> = match &scope {
+                Some(s) => all
+                    .iter()
+                    .filter(|p| p.current_server.eq_ignore_ascii_case(s))
+                    .collect(),
+                None => all.iter().collect(),
+            };
+            // Vanished players are invisible here (names and counts)
+            // unless the viewer holds vanish-see.
+            shown.retain(|p| !state.perms.is_hidden(p.uuid) || can_see_hidden(state, &sender, p.uuid));
+            let mut lines = vec![format!("[北辰] Jugadores en línea: {}", shown.len())];
             for s in servers {
-                let names: Vec<String> = all
+                if scope.as_ref().is_some_and(|sc| !sc.eq_ignore_ascii_case(&s)) {
+                    continue;
+                }
+                let names: Vec<String> = shown
                     .iter()
                     .filter(|p| p.current_server.eq_ignore_ascii_case(&s))
                     .map(|p| format!("{}({})", p.username, p.protocol.name()))
@@ -471,14 +695,115 @@ async fn execute_command_inner(
             CommandOutcome::Handled(lines)
         }
 
+        // Staff-only client-version listing. Versions come from each player's
+        // edge handshake (`ConnectedPlayerInfo::protocol`, the protocol the
+        // client actually connected with) — never from the backend handshake,
+        // which is a common proxy->backend protocol for every player (C04).
+        // No addresses or connection details are ever shown here.
+        "viaver" | "viaversion" | "vvbukkit" => {
+            if !has_any_perm(state, &sender, VIAVER_PERMS) {
+                return CommandOutcome::Handled(vec!["[北辰] No tienes permiso para /viaver.".into()]);
+            }
+            let usage = || {
+                vec![
+                    "[北辰] Uso: /viaver list [servidor]".to_owned(),
+                    "[北辰] Muestra los jugadores en línea agrupados por su versión real de cliente.".to_owned(),
+                ]
+            };
+            let Some(&sub) = parts.get(1) else {
+                let mut lines = usage();
+                if !sender.is_console
+                    && let Some(me) = state.find_player(sender.name)
+                {
+                    lines.push(format!(
+                        "[北辰] Tu versión de cliente: {} (protocolo {}).",
+                        me.protocol.name(),
+                        me.protocol.protocol()
+                    ));
+                }
+                return CommandOutcome::Handled(lines);
+            };
+            if !sub.eq_ignore_ascii_case("list") {
+                return CommandOutcome::Handled(usage());
+            }
+            let scope: Option<String> = match parts.get(2) {
+                Some(raw) if !raw.eq_ignore_ascii_case("all") => {
+                    let found = state
+                        .config
+                        .read()
+                        .servers
+                        .backends
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(raw))
+                        .cloned();
+                    match found {
+                        Some(found) => Some(found),
+                        None => {
+                            return CommandOutcome::Handled(vec![format!(
+                                "[北辰] El servidor `{raw}` no existe."
+                            )]);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let mut players = match &scope {
+                Some(s) => state.players_on_server(s),
+                None => state.all_players(),
+            };
+            retain_visible(state, &sender, &mut players);
+            if players.is_empty() {
+                let where_msg = match &scope {
+                    Some(s) => format!("[北辰] No hay jugadores conectados en `{s}`."),
+                    None => "[北辰] No hay jugadores conectados.".to_owned(),
+                };
+                return CommandOutcome::Handled(vec![where_msg]);
+            }
+            // Group by real client protocol, newest first; names sorted inside
+            // each group so output is stable regardless of join order.
+            let mut groups: Vec<(beichen_via::ProtocolVersion, Vec<String>)> = Vec::new();
+            for p in &players {
+                match groups.iter_mut().find(|(v, _)| *v == p.protocol) {
+                    Some((_, names)) => names.push(p.username.clone()),
+                    None => groups.push((p.protocol, vec![p.username.clone()])),
+                }
+            }
+            groups.sort_by(|a, b| b.0.protocol().cmp(&a.0.protocol()));
+            let mut lines = vec![match &scope {
+                Some(s) => format!(
+                    "[北辰] Versiones de cliente en `{s}` ({} jugador(es)):",
+                    players.len()
+                ),
+                None => format!(
+                    "[北辰] Versiones de cliente en toda la red ({} jugador(es)):",
+                    players.len()
+                ),
+            }];
+            for (ver, mut names) in groups {
+                names.sort_by_key(|n| n.to_ascii_lowercase());
+                lines.push(format!(
+                    "  {} (protocolo {}): {}",
+                    ver.name(),
+                    ver.protocol(),
+                    names.join(", ")
+                ));
+            }
+            CommandOutcome::Handled(lines)
+        }
+
         "find" => {
-            if !has_any_perm(state, &sender, &["beichen.proxy.find"]) {
+            if !has_any_perm(state, &sender, &["beichen.proxy.find", "velocity.command.find"]) {
                 return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /find.".into()]);
             }
             let Some(&who) = parts.get(1) else {
                 return CommandOutcome::Handled(vec!["[北辰] Uso: /find <jugador>".into()]);
             };
             match state.find_player(who) {
+                // A vanished player reads as offline to a viewer
+                // without vanish-see — never leak server or IP.
+                Some(p) if state.perms.is_hidden(p.uuid) && !can_see_hidden(state, &sender, p.uuid) => {
+                    CommandOutcome::Handled(vec![format!("[北辰] `{who}` no está conectado.")])
+                }
                 Some(p) => CommandOutcome::Handled(vec![format!(
                     "[北辰] {} está en `{}` (MC {}, proto {}, IP {}).",
                     p.username,
@@ -880,6 +1205,9 @@ async fn execute_command_inner(
         }
 
         // ==================== 3-in-1 beichen-auth Admin Commands ====================
+        // The proxy's own administrative root is reserved even when auth
+        // is off: never pass credentials or its completion queries upstream.
+        "beichenauth" if !auth_active => CommandOutcome::Handled(Vec::new()),
         "beichenauth" | "authme" | "limboauth" | "fastlogin" if auth_active => {
             if !has_any_perm(
                 state,
@@ -1923,10 +2251,17 @@ async fn execute_command_inner(
 /// Compute live argument tab-completions (`(start_utf16, length_utf16, suggestions)`) for any
 /// proxy, auth, ban, or skin command in response to `ServerboundCommandSuggestionPacket` (`<TAB>`).
 /// Returns `None` if the root command is NOT handled by the proxy (so backend commands still tab-complete!).
+/// For a proxy-owned root the result is always `Some` — possibly with zero
+/// candidates — so a denied/over-limit viewer never leaks the request to the
+/// backend (C06). Ownership mirrors execution: `/hub`/`/lobby` only when the
+/// proxy would switch servers, auth aliases only when auth is enabled
+/// (the proxy's own administrative root is reserved), and moderation
+/// roots only when bans are enabled.
 pub fn complete_proxy_command(
     state: &ProxyState,
     uuid: Uuid,
     username: &str,
+    current_server: &str,
     raw_input: &str,
 ) -> Option<(i32, i32, Vec<String>)> {
     let trimmed_start = raw_input.strip_prefix('/').unwrap_or(raw_input);
@@ -1944,47 +2279,19 @@ pub fn complete_proxy_command(
         .map(|(_, r)| r)
         .unwrap_or(first)
         .to_ascii_lowercase();
-    let is_proxy_root = matches!(
-        root.as_str(),
-        "server"
-            | "send"
-            | "glist"
-            | "find"
-            | "skin"
-            | "2fa"
-            | "totp"
-            | "email"
-            | "beichenauth"
-            | "authme"
-            | "limboauth"
-            | "fastlogin"
-            | "proxy"
-            | "ban"
-            | "tempban"
-            | "ipban"
-            | "banip"
-            | "tempipban"
-            | "mute"
-            | "tempmute"
-            | "warn"
-            | "tempwarn"
-            | "kick"
-            | "unban"
-            | "unipban"
-            | "unmute"
-            | "unwarn"
-            | "check"
-            | "baninfo"
-            | "history"
-            | "warns"
-            | "banlist"
-            | "alts"
-            | "note"
-            | "notes"
-            | "delnote"
-            | "change-reason"
-            | "changereason"
-    );
+    let auth_active = state.auth.mode() != AuthMode::Disabled;
+    let bans_active = state.bans.enabled();
+    let is_proxy_root = match root.as_str() {
+        "server" | "send" | "glist" | "viaver" | "viaversion" | "vvbukkit" | "find" | "alert"
+        | "skin" | "proxy" => true,
+        // /hub and /lobby belong to the backend unless the proxy would switch.
+        "hub" | "lobby" => hub_switch_target(state, current_server).is_some(),
+        "alts" => true,
+        "beichenauth" => true,
+        "changepassword" | "cpw" | "cp" | "logout" | "unregister" | "premium" | "cracked" | "2fa" | "totp"
+        | "email" | "authme" | "limboauth" | "fastlogin" => auth_active,
+        _ => bans_active && !ban_command_perms(&root).is_empty(),
+    };
     if !is_proxy_root {
         return None;
     }
@@ -2008,10 +2315,13 @@ pub fn complete_proxy_command(
     let backend_servers = || -> Vec<String> {
         state.config.read().servers.backends.keys().cloned().collect()
     };
+    // Completion names never expose vanished players to a viewer
+    // without vanish-see (find/send/skin targets alike).
     let online_players = || -> Vec<String> {
         state
             .all_players()
             .into_iter()
+            .filter(|p| !state.perms.is_hidden(p.uuid) || can_see_hidden(state, &sender, p.uuid))
             .map(|p| p.username)
             .collect()
     };
@@ -2039,6 +2349,18 @@ pub fn complete_proxy_command(
             if has_any_perm(state, &sender, &["velocity.command.glist", "beichen.proxy.glist"]) {
                 candidates.push("all".into());
                 candidates.extend(backend_servers());
+            }
+        }
+        "viaver" | "viaversion" | "vvbukkit" => {
+            if has_any_perm(state, &sender, VIAVER_PERMS) {
+                if arg_index == 1 {
+                    candidates.push("list".into());
+                } else if arg_index == 2
+                    && words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("list"))
+                {
+                    candidates.push("all".into());
+                    candidates.extend(backend_servers());
+                }
             }
         }
         "send" => {
@@ -2098,7 +2420,7 @@ pub fn complete_proxy_command(
         "email" if arg_index == 1 => {
             candidates = vec!["show".into(), "add".into()];
         }
-        "beichenauth" | "authme" | "limboauth" | "fastlogin" => {
+        "beichenauth" | "authme" | "limboauth" | "fastlogin" if auth_active => {
             if has_any_perm(
                 state,
                 &sender,
@@ -2126,13 +2448,7 @@ pub fn complete_proxy_command(
             }
         }
         "tempban" | "tempipban" | "tempmute" | "tempwarn" => {
-            let perms: &[&str] = match root.as_str() {
-                "tempban" => &["ab.ban.temp", "ab.ban.*", "ab.all", "libertybans.ban.do.target.uuid", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*", "beichen.bans.tempban", "beichen.bans.*", "beichen.proxy.admin"],
-                "tempipban" => &["ab.ipban.temp", "ab.ipban.*", "ab.ban.*", "ab.all", "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*", "beichen.bans.tempipban", "beichen.bans.*", "beichen.proxy.admin"],
-                "tempmute" => &["ab.mute.temp", "ab.mute.*", "ab.all", "libertybans.mute.do.target.uuid", "libertybans.mute.do.*", "libertybans.mute.*", "libertybans.*", "beichen.bans.tempmute", "beichen.bans.*", "beichen.proxy.admin"],
-                _ => &["ab.warn.temp", "ab.warn.*", "ab.all", "libertybans.warn.do.*", "libertybans.warn.*", "libertybans.*", "beichen.bans.tempwarn", "beichen.bans.*", "beichen.proxy.admin"],
-            };
-            if has_any_perm(state, &sender, perms) {
+            if has_any_perm(state, &sender, ban_command_perms(&root)) {
                 let has_silent = words.get(1).is_some_and(|w| *w == "-s");
                 let player_idx = if has_silent { 2 } else { 1 };
                 let dur_idx = player_idx + 1;
@@ -2147,14 +2463,7 @@ pub fn complete_proxy_command(
             }
         }
         "ban" | "ipban" | "banip" | "mute" | "warn" | "kick" => {
-            let perms: &[&str] = match root.as_str() {
-                "ban" => &["ab.ban.perma", "ab.ban.*", "ab.all", "libertybans.ban.do.target.uuid", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*", "beichen.bans.ban", "beichen.bans.*", "beichen.proxy.admin"],
-                "ipban" | "banip" => &["ab.ipban.perma", "ab.ipban.*", "ab.ban.*", "ab.all", "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*", "beichen.bans.ipban", "beichen.bans.*", "beichen.proxy.admin"],
-                "mute" => &["ab.mute.perma", "ab.mute.*", "ab.all", "libertybans.mute.do.target.uuid", "libertybans.mute.do.*", "libertybans.mute.*", "libertybans.*", "beichen.bans.mute", "beichen.bans.*", "beichen.proxy.admin"],
-                "warn" => &["ab.warn.perma", "ab.warn.*", "ab.all", "libertybans.warn.do.*", "libertybans.warn.*", "libertybans.*", "beichen.bans.warn", "beichen.bans.*", "beichen.proxy.admin"],
-                _ => &["ab.kick.use", "ab.kick.*", "ab.all", "libertybans.kick.do.*", "libertybans.kick.*", "libertybans.*", "beichen.bans.kick", "beichen.bans.*", "beichen.proxy.admin"],
-            };
-            if has_any_perm(state, &sender, perms) {
+            if has_any_perm(state, &sender, ban_command_perms(&root)) {
                 let has_silent = words.get(1).is_some_and(|w| *w == "-s");
                 if arg_index == 1 {
                     candidates.push("-s".into());
@@ -2168,17 +2477,7 @@ pub fn complete_proxy_command(
         | "alts" | "note" | "notes"
             if arg_index == 1 =>
         {
-            let perms: &[&str] = match root.as_str() {
-                "unban" | "unipban" => &["ab.ban.undo", "ab.ban.*", "ab.all", "libertybans.unban.*", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "unmute" => &["ab.mute.undo", "ab.mute.*", "ab.all", "libertybans.unmute.*", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "unwarn" => &["ab.warn.undo", "ab.warn.*", "ab.all", "libertybans.unwarn.*", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "check" | "baninfo" => &["ab.check", "ab.all", "libertybans.history", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "history" => &["ab.history", "ab.all", "libertybans.history", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "warns" => &["ab.warns.other", "ab.all", "libertybans.*", "beichen.bans.*", "beichen.proxy.admin"],
-                "alts" => &["ab.check", "ab.all", "libertybans.alts.view", "libertybans.*", "beichen.auth.accounts", "beichen.bans.*", "beichen.proxy.admin"],
-                _ => &["ab.note.add", "ab.note.view", "ab.note.*", "ab.all", "beichen.bans.*", "beichen.proxy.admin"],
-            };
-            if has_any_perm(state, &sender, perms) {
+            if has_any_perm(state, &sender, ban_command_perms(&root)) {
                 candidates = online_players();
             }
         }
@@ -2200,6 +2499,7 @@ pub fn complete_proxy_command(
 mod hub_passthrough_tests {
     use super::*;
     use crate::config::ProxyConfig;
+    use crate::state::ConnectedPlayerInfo;
     use std::net::{IpAddr, Ipv4Addr};
 
     fn test_state(backends: &[(&str, &str)], try_order: &[&str]) -> Arc<ProxyState> {
@@ -2227,7 +2527,7 @@ mod hub_passthrough_tests {
             try_handle_proxy_command(&state, id, "Player1", ip, "meetups", "lobby").await,
             CommandOutcome::PassToBackend
         ));
-        let announced = announced_proxy_commands(&state, "meetups");
+        let announced = announced_proxy_commands(&state, "meetups", id, "Player1");
         assert!(!announced.contains(&"hub"));
         assert!(!announced.contains(&"lobby"));
     }
@@ -2244,12 +2544,413 @@ mod hub_passthrough_tests {
             try_handle_proxy_command(&state, id, "Player1", ip, "lobby", "hub").await,
             CommandOutcome::PassToBackend
         ));
-        assert!(!announced_proxy_commands(&state, "lobby").contains(&"hub"));
+        assert!(!announced_proxy_commands(&state, "lobby", id, "Player1").contains(&"hub"));
 
         assert!(matches!(
             try_handle_proxy_command(&state, id, "Player1", ip, "uhc", "hub").await,
             CommandOutcome::SwitchServer { target, .. } if target == "lobby"
         ));
-        assert!(announced_proxy_commands(&state, "uhc").contains(&"hub"));
+        assert!(announced_proxy_commands(&state, "uhc", id, "Player1").contains(&"hub"));
+    }
+
+    fn staff_state(backends: &[(&str, &str)], try_order: &[&str]) -> Arc<ProxyState> {
+        let mut cfg = ProxyConfig::default();
+        cfg.forwarding_secret = Some("test-forwarding-secret".to_owned());
+        cfg.forwarding_secret_file = None;
+        cfg.servers.backends.clear();
+        for (k, v) in backends {
+            cfg.servers.backends.insert((*k).to_owned(), (*v).to_owned());
+        }
+        cfg.servers.try_order = try_order.iter().map(|s| (*s).to_owned()).collect();
+        cfg.luckperms.users.insert(
+            "Staff".to_owned(),
+            vec!["beichen.proxy.viaver".to_owned(), "beichen.proxy.alert".to_owned()],
+        );
+        ProxyState::new(cfg, None).expect("state")
+    }
+
+    fn register_fake(
+        state: &ProxyState,
+        name: &str,
+        protocol: beichen_via::ProtocolVersion,
+        server: &str,
+    ) -> Uuid {
+        let uuid = Uuid::new_v4();
+        let (control_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.register_player(ConnectedPlayerInfo {
+            session_id: 1,
+            uuid,
+            username: name.to_owned(),
+            protocol,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            current_server: server.to_owned(),
+            control_tx,
+        });
+        uuid
+    }
+
+    fn handled_lines(outcome: CommandOutcome) -> Vec<String> {
+        match outcome {
+            CommandOutcome::Handled(lines) => lines,
+            other => panic!("expected Handled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn announcement_is_viewer_aware() {
+        let state = staff_state(
+            &[("lobby", "127.0.0.1:25600"), ("uhc", "127.0.0.1:25610")],
+            &["lobby", "uhc"],
+        );
+        // Default-group viewer: server/glist/skin (granted by default group),
+        // never staff roots.
+        let plain = announced_proxy_commands(&state, "uhc", Uuid::new_v4(), "Player1");
+        assert!(plain.contains(&"server"));
+        assert!(plain.contains(&"glist"));
+        for staff_root in ["alert", "viaver", "viaversion", "vvbukkit", "ban", "send", "proxy"] {
+            assert!(!plain.contains(&staff_root), "{staff_root} leaked to plain viewer");
+        }
+        // Staff viewer sees viaver roots + alert.
+        let staff = announced_proxy_commands(&state, "uhc", Uuid::new_v4(), "Staff");
+        for root in ["viaver", "viaversion", "vvbukkit", "alert"] {
+            assert!(staff.contains(&root), "{root} missing for staff viewer");
+        }
+    }
+
+    #[tokio::test]
+    async fn viaver_list_groups_by_real_client_protocol_and_scopes_by_server() {
+        use beichen_via::ProtocolVersion;
+        let state = staff_state(
+            &[("lobby", "127.0.0.1:25600"), ("uhc", "127.0.0.1:25610")],
+            &["lobby", "uhc"],
+        );
+        register_fake(&state, "Native", ProtocolVersion::V26_4, "lobby");
+        register_fake(&state, "Old", ProtocolVersion::V1_21_4, "uhc");
+        register_fake(&state, "Mid", ProtocolVersion::V1_21_11, "uhc");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let staff = Uuid::new_v4();
+
+        // Unscoped: everyone, grouped by real edge protocol (769/774/778).
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "viaver list").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("1.21.4 (protocolo 769): Old"), "{joined}");
+        assert!(joined.contains("1.21.11 (protocolo 774): Mid"), "{joined}");
+        assert!(joined.contains("26.4 (protocolo 778): Native"), "{joined}");
+        assert!(!joined.contains("127.0.0.1"), "address leaked: {joined}");
+
+        // Server scope: only that backend's players; alias root works too.
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "vvbukkit list uhc").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("`uhc`"), "{joined}");
+        assert!(joined.contains("Old") && joined.contains("Mid"), "{joined}");
+        assert!(!joined.contains("Native"), "{joined}");
+
+        // Unknown scope is an explicit error, not a silent empty list.
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "viaver list nope").await,
+        );
+        assert!(lines.join("\n").contains("no existe"), "{lines:?}");
+
+        // Bare root shows usage (and completes immediately for staff).
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "viaversion").await,
+        );
+        assert!(lines.join("\n").contains("/viaver list"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn viaver_list_denies_non_staff() {
+        let state = staff_state(&[("lobby", "127.0.0.1:25600")], &["lobby"]);
+        register_fake(&state, "Old", beichen_via::ProtocolVersion::V1_21_4, "lobby");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Player1", ip, "lobby", "viaver list").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("No tienes permiso"), "{joined}");
+        assert!(!joined.contains("Old"), "roster leaked to non-staff: {joined}");
+    }
+
+    #[tokio::test]
+    async fn glist_scope_filters_and_rejects_unknown_server() {
+        use beichen_via::ProtocolVersion;
+        let state = test_state(
+            &[("lobby", "127.0.0.1:25600"), ("uhc", "127.0.0.1:25610")],
+            &["lobby", "uhc"],
+        );
+        register_fake(&state, "LobbyPlayer", ProtocolVersion::V26_4, "lobby");
+        register_fake(&state, "UhcPlayer", ProtocolVersion::V26_4, "uhc");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let id = Uuid::new_v4();
+
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, id, "Player1", ip, "lobby", "glist uhc").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("UhcPlayer"), "{joined}");
+        assert!(!joined.contains("LobbyPlayer"), "{joined}");
+
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, id, "Player1", ip, "lobby", "glist nope").await,
+        );
+        assert!(lines.join("\n").contains("no existe"), "{lines:?}");
+    }
+
+    #[test]
+    fn completion_is_proxy_owned_for_staff_roots_and_empty_for_denied() {
+        let state = staff_state(
+            &[("lobby", "127.0.0.1:25600"), ("uhc", "127.0.0.1:25610")],
+            &["lobby", "uhc"],
+        );
+        let staff = Uuid::new_v4();
+        let plain = Uuid::new_v4();
+
+        // Staff: /viaver completes `list`, then server scope.
+        let (_, _, sugg) = complete_proxy_command(&state, staff, "Staff", "lobby", "/viaver ")
+            .expect("proxy-owned");
+        assert_eq!(sugg, vec!["list".to_owned()]);
+        let (_, _, sugg) =
+            complete_proxy_command(&state, staff, "Staff", "lobby", "/viaver list u")
+                .expect("proxy-owned");
+        assert_eq!(sugg, vec!["uhc".to_owned()]);
+
+        // Denied viewers still get an (empty) proxy answer, never a backend
+        // forward that would probe backend commands (C06).
+        let (_, _, sugg) = complete_proxy_command(&state, plain, "Player1", "lobby", "/viaver ")
+            .expect("proxy-owned empty");
+        assert!(sugg.is_empty());
+        let (_, _, sugg) =
+            complete_proxy_command(&state, plain, "Player1", "lobby", "/alert hola ")
+                .expect("proxy-owned empty");
+        assert!(sugg.is_empty());
+
+        // /hub completion stays backend-owned on the hub backend itself, and
+        // proxy-owned (empty: no arguments) from a game server.
+        assert!(complete_proxy_command(&state, plain, "Player1", "lobby", "/hub ").is_none());
+        let (_, _, sugg) =
+            complete_proxy_command(&state, plain, "Player1", "uhc", "/hub ")
+                .expect("proxy-owned empty");
+        assert!(sugg.is_empty());
+    }
+
+    /// State with per-user static grants: Staff (viaver, no vanish-see),
+    /// Seer (viaver + sv.see), Finder (find only).
+    fn visibility_state() -> Arc<ProxyState> {
+        let mut cfg = ProxyConfig::default();
+        cfg.forwarding_secret = Some("test-forwarding-secret".to_owned());
+        cfg.forwarding_secret_file = None;
+        cfg.servers.backends.clear();
+        cfg.servers.backends.insert("lobby".to_owned(), "127.0.0.1:25600".to_owned());
+        cfg.servers.backends.insert("uhc".to_owned(), "127.0.0.1:25610".to_owned());
+        cfg.servers.try_order = vec!["lobby".to_owned(), "uhc".to_owned()];
+        cfg.luckperms.users.insert(
+            "Staff".to_owned(),
+            vec!["beichen.proxy.viaver".to_owned()],
+        );
+        cfg.luckperms.users.insert(
+            "Seer".to_owned(),
+            vec!["beichen.proxy.viaver".to_owned(), "sv.see".to_owned()],
+        );
+        cfg.luckperms.users.insert(
+            "Finder".to_owned(),
+            vec!["beichen.proxy.find".to_owned()],
+        );
+        ProxyState::new(cfg, None).expect("state")
+    }
+
+    #[tokio::test]
+    async fn listings_hide_vanished_from_non_seers_in_names_and_counts() {
+        use beichen_via::ProtocolVersion;
+        let state = visibility_state();
+        register_fake(&state, "Visible", ProtocolVersion::V26_4, "lobby");
+        let ghost = register_fake(&state, "Ghost", ProtocolVersion::V26_4, "uhc");
+        state.perms.set_hidden(ghost, 1);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // /glist as a plain default-group player: no name, no count leak.
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Player1", ip, "lobby", "glist").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("Jugadores en línea: 1"), "{joined}");
+        assert!(joined.contains("Visible"), "{joined}");
+        assert!(!joined.contains("Ghost"), "{joined}");
+
+        // /viaver list as staff without sv.see: same filtering.
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Staff", ip, "lobby", "viaver list").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("(1 jugador(es))"), "{joined}");
+        assert!(joined.contains("Visible"), "{joined}");
+        assert!(!joined.contains("Ghost"), "{joined}");
+
+        // /find on the hidden player reads as offline (no server/IP leak).
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Finder", ip, "lobby", "find Ghost").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("no está conectado"), "{joined}");
+        assert!(!joined.contains("127.0.0.1"), "{joined}");
+        // ...while a visible player still resolves fully.
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Finder", ip, "lobby", "find Visible").await,
+        );
+        assert!(lines.join("\n").contains("Visible"), "{lines:?}");
+
+        // Tab-completion names likewise exclude the hidden player.
+        let (_, _, sugg) =
+            complete_proxy_command(&state, Uuid::new_v4(), "Finder", "lobby", "/find ")
+                .expect("proxy-owned");
+        assert!(sugg.iter().any(|s| s == "Visible"), "{sugg:?}");
+        assert!(!sugg.iter().any(|s| s == "Ghost"), "{sugg:?}");
+    }
+
+    #[tokio::test]
+    async fn listings_show_vanished_to_sv_see() {
+        use beichen_via::ProtocolVersion;
+        let state = visibility_state();
+        register_fake(&state, "Visible", ProtocolVersion::V26_4, "lobby");
+        let ghost = register_fake(&state, "Ghost", ProtocolVersion::V26_4, "uhc");
+        state.perms.set_hidden(ghost, 1);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Seer", ip, "lobby", "viaver list").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("Ghost"), "{joined}");
+
+        let lines = handled_lines(
+            try_handle_proxy_command(&state, Uuid::new_v4(), "Seer", ip, "lobby", "glist").await,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("Jugadores en línea: 2"), "{joined}");
+        assert!(joined.contains("Ghost"), "{joined}");
+    }
+
+    #[test]
+    fn hidden_owner_guard_and_generation_counter() {
+        let state = visibility_state();
+        let ghost = Uuid::new_v4();
+        assert!(!state.perms.is_hidden(ghost));
+        state.perms.set_hidden(ghost, 1);
+        assert!(state.perms.is_hidden(ghost));
+        // A replaced session's late cleanup cannot clear the new owner.
+        state.perms.set_visible(ghost, 2);
+        assert!(state.perms.is_hidden(ghost), "non-owner unvanish ignored");
+        state.perms.clear_hidden(ghost, 2);
+        assert!(state.perms.is_hidden(ghost), "non-owner clear ignored");
+        state.perms.clear_hidden(ghost, 1);
+        assert!(!state.perms.is_hidden(ghost), "owner clear applies");
+
+        // Cache replacement bumps the generation sessions watch.
+        let before = state.perms.generation();
+        state.perms.reload_config(state.config.read().luckperms.clone());
+        assert_eq!(state.perms.generation(), before + 1);
+
+        // can_see_hidden branches: console and self always, sv.see holder
+        // yes, plain player no.
+        let target = Uuid::new_v4();
+        let console = CommandSender::console();
+        assert!(can_see_hidden(&state, &console, target));
+        let plain = CommandSender::player(Uuid::new_v4(), "Player1", IpAddr::V4(Ipv4Addr::LOCALHOST), "lobby");
+        assert!(!can_see_hidden(&state, &plain, target));
+        let self_sender = CommandSender::player(target, "Ghost", IpAddr::V4(Ipv4Addr::LOCALHOST), "uhc");
+        assert!(can_see_hidden(&state, &self_sender, target));
+        let seer = CommandSender::player(Uuid::new_v4(), "Seer", IpAddr::V4(Ipv4Addr::LOCALHOST), "lobby");
+        assert!(can_see_hidden(&state, &seer, target));
+    }
+
+    /// Every `/viaver` alias (`viaversion`, `vvbukkit`) and every
+    /// accepted permission spelling must behave identically across
+    /// announcement, execution and tab-completion — and an explicit
+    /// deny must hide/deny/silence all of them without leaking the
+    /// roster to the backend via suggestions.
+    #[tokio::test]
+    async fn viaver_aliases_consistent_across_announcement_execution_suggestions() {
+        let mut cfg = ProxyConfig::default();
+        cfg.forwarding_secret = Some("test-forwarding-secret".to_owned());
+        cfg.forwarding_secret_file = None;
+        cfg.servers.backends.clear();
+        cfg.servers.backends.insert("lobby".to_owned(), "127.0.0.1:25600".to_owned());
+        cfg.servers.backends.insert("uhc".to_owned(), "127.0.0.1:25610".to_owned());
+        cfg.servers.try_order = vec!["lobby".to_owned(), "uhc".to_owned()];
+        let staff_users = [
+            ("NativeViaver", "beichen.proxy.viaver"),
+            ("LegacyVelocity", "velocity.command.viaversion"),
+            ("LegacyVia", "viaversion.admin"),
+            ("ProxyAdmin", "beichen.proxy.admin"),
+        ];
+        for (user, node) in &staff_users {
+            cfg.luckperms
+                .users
+                .insert((*user).to_owned(), vec![(*node).to_owned()]);
+        }
+        cfg.luckperms
+            .users
+            .insert("DeniedViaver".to_owned(), vec!["-beichen.proxy.viaver".to_owned()]);
+        let state = ProxyState::new(cfg, None).expect("state");
+        register_fake(&state, "OldClient", beichen_via::ProtocolVersion::V1_21_4, "lobby");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let aliases = ["viaver", "viaversion", "vvbukkit"];
+
+        for &(staff, _) in &staff_users {
+            for alias in aliases {
+                let announced = announced_proxy_commands(&state, "lobby", Uuid::new_v4(), staff);
+                assert!(announced.contains(&alias), "{alias} not announced for {staff}");
+
+                let lines = handled_lines(
+                    try_handle_proxy_command(&state, Uuid::new_v4(), staff, ip, "lobby", &format!("{alias} list"))
+                        .await,
+                );
+                let joined = lines.join("\n");
+                assert!(joined.contains("OldClient"), "{alias} list for {staff}: {joined}");
+                assert!(!joined.contains("127.0.0.1"), "address leaked via {alias}: {joined}");
+
+                let (_, _, sugg) =
+                    complete_proxy_command(&state, Uuid::new_v4(), staff, "lobby", &format!("/{alias} "))
+                        .expect("proxy-owned");
+                assert_eq!(sugg, vec!["list".to_owned()], "{alias} subcommand for {staff}");
+                let (_, _, sugg) = complete_proxy_command(
+                    &state,
+                    Uuid::new_v4(),
+                    staff,
+                    "lobby",
+                    &format!("/{alias} list "),
+                )
+                .expect("proxy-owned");
+                assert!(sugg.contains(&"all".to_owned()) && sugg.contains(&"lobby".to_owned()), "{alias} scope for {staff}: {sugg:?}");
+            }
+            // Root casing is normalised the same way for every alias.
+            let lines = handled_lines(
+                try_handle_proxy_command(&state, Uuid::new_v4(), staff, ip, "lobby", "ViAvErSiOn list").await,
+            );
+            assert!(lines.join("\n").contains("OldClient"), "mixed-case alias for {staff}: {lines:?}");
+        }
+
+        // Plain player and explicit-deny player: no announcement, denied
+        // execution with no roster leak, empty (but proxy-owned) completion.
+        for viewer in ["Player1", "DeniedViaver"] {
+            let announced = announced_proxy_commands(&state, "lobby", Uuid::new_v4(), viewer);
+            for alias in aliases {
+                assert!(!announced.contains(&alias), "{alias} announced to {viewer}");
+                let lines = handled_lines(
+                    try_handle_proxy_command(&state, Uuid::new_v4(), viewer, ip, "lobby", &format!("{alias} list"))
+                        .await,
+                );
+                let joined = lines.join("\n");
+                assert!(joined.contains("No tienes permiso"), "{alias} for {viewer}: {joined}");
+                assert!(!joined.contains("OldClient"), "roster leaked to {viewer} via {alias}: {joined}");
+                let (_, _, sugg) =
+                    complete_proxy_command(&state, Uuid::new_v4(), viewer, "lobby", &format!("/{alias} "))
+                        .expect("proxy-owned empty");
+                assert!(sugg.is_empty(), "{alias} suggestions leaked to {viewer}: {sugg:?}");
+            }
+        }
     }
 }

@@ -343,6 +343,19 @@ impl Drop for Landing {
 /// is the one left on disk. The bytes stay in memory for [`pending`] until the write lands. `done` gets `true` once the disk holds the
 /// bytes and `false` when the write failed (the writer logs the error). The write's entry leaves [`pending`] before `done` runs.
 pub fn write_queued_then(path: PathBuf, bytes: Vec<u8>, what: &'static str, done: impl FnOnce(bool) + Send + 'static) {
+    write_queued_if_then(path, bytes, what, || true, done);
+}
+
+/// As `write_queued_then`, but test the dependencies on the writer, after the
+/// preceding jobs have reported their outcomes. A declined write is a failed
+/// landing, including for the pending-read view and the outcome callback.
+pub fn write_queued_if_then(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    what: &'static str,
+    ready: impl FnOnce() -> bool + Send + 'static,
+    done: impl FnOnce(bool) + Send + 'static,
+) {
     let len = bytes.len() as u64;
     let bytes = Arc::new(bytes);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -354,7 +367,7 @@ pub fn write_queued_then(path: PathBuf, bytes: Vec<u8>, what: &'static str, done
     QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
     let landing = Landing { path, second: None, seq, bytes: len, landed: false, done: Some(Box::new(done)) };
     submit(move || {
-        let landed = write_atomic_now(&landing.path, &bytes, what);
+        let landed = ready() && write_atomic_now(&landing.path, &bytes, what);
         landing.finish(landed);
     });
 }
@@ -369,6 +382,18 @@ pub fn write_queued(path: PathBuf, bytes: Vec<u8>, what: &'static str) {
 /// [`pending`]); otherwise it waits for the path's queued writes. `done` gets `true` once the append landed. A failed append is logged by
 /// the writer, and its bytes leave the read path.
 pub fn append_queued_then(path: PathBuf, bytes: Vec<u8>, what: &'static str, done: impl FnOnce(bool) + Send + 'static) {
+    append_queued_with_sync(path, bytes, what, false, done);
+}
+
+/// A journal replacing an older generation must persist even the appended
+/// tail and the new directory entry before allowing recovery data to retire.
+pub fn append_queued_with_sync(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    what: &'static str,
+    durable: bool,
+    done: impl FnOnce(bool) + Send + 'static,
+) {
     let len = bytes.len() as u64;
     let bytes = Arc::new(bytes);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,7 +422,7 @@ pub fn append_queued_then(path: PathBuf, bytes: Vec<u8>, what: &'static str, don
     QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
     let landing = Landing { path, second: None, seq, bytes: len, landed: false, done: Some(Box::new(done)) };
     submit(move || {
-        let landed = match append_file(&landing.path, &bytes) {
+        let landed = match append_with_sync(&landing.path, &bytes, durable) {
             Ok(()) => true,
             Err(e) => {
                 tracing::error!("{what}: append to {} failed: {e}", landing.path.display());
@@ -411,11 +436,20 @@ pub fn append_queued_then(path: PathBuf, bytes: Vec<u8>, what: &'static str, don
 /// Append `bytes` to `path`, creating the file and any missing parent directories. The queued append and the back-pressure fallback
 /// (the plugin's append on the caller, when [`queue_full`]) both use it.
 pub fn append_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    append_with_sync(path, bytes, false)
+}
+
+fn append_with_sync(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    std::io::Write::write_all(&mut file, bytes)
+    std::io::Write::write_all(&mut file, bytes)?;
+    if durable {
+        file.sync_data()?;
+        sync_dir(dir_of(path))?;
+    }
+    Ok(())
 }
 
 /// Remove `path` durably, for a caller that has settled the path's queued jobs ([`settle_queued`]): the unlink and the directory flush

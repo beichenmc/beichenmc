@@ -1581,3 +1581,483 @@ fn v2259_managed_chat_and_protocol_delta_translation() {
     let slash_only = encode_chat_v2259("k1", "s1", "m4", "/", "/", "Bedrock12670", "sig");
     assert!(tr.on_bedrock_packet(&slash_only).to_java.is_empty());
 }
+
+#[test]
+fn item_stack_request_uses_protocol_versioned_container_enums_for_944_and_2259() {
+    use beichen_geyser::proto::codec::{PROTOCOL_2259, PROTOCOL_944};
+    use beichen_geyser::proto::inventory::{
+        encode_item_stack_request, ItemStackRequestAction, ItemStackRequestEntry,
+        StackRequestSlotInfo,
+    };
+    use beichen_geyser::proto::spec::{CanonicalContainerEnum, ProtocolSpec};
+    use beichen_geyser::translator::SessionTranslator;
+
+    let make_translator = |proto: i32| {
+        let ident = beichen_geyser::auth::BedrockIdentity {
+            bedrock_name: format!("Player{proto}"),
+            java_username: format!("B_Player{proto}"),
+            java_uuid: floodgate_uuid_from_xuid("2535400000009999").unwrap(),
+            xuid: "2535400000009999".to_string(),
+            device_os: 7,
+            current_input_mode: 1,
+            language_code: "en_US".to_string(),
+            game_version: ProtocolSpec::for_protocol(proto)
+                .unwrap()
+                .default_game_version
+                .to_string(),
+            skin_id: "Standard_Steve".to_string(),
+            skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+            client_public_key_b64: String::new(),
+            authenticated_via_oidc: false,
+        };
+        SessionTranslator::with_protocol(ident, &GeyserConfig::default(), proto)
+    };
+
+    for proto in [PROTOCOL_944, PROTOCOL_2259] {
+        let spec = ProtocolSpec::for_protocol(proto).unwrap();
+        let cursor = spec
+            .container_enums
+            .to_wire(CanonicalContainerEnum::Cursor)
+            .unwrap();
+        let hotbar = spec
+            .container_enums
+            .to_wire(CanonicalContainerEnum::Hotbar)
+            .unwrap();
+        let inv = spec
+            .container_enums
+            .to_wire(CanonicalContainerEnum::Inventory)
+            .unwrap();
+        let offhand = spec
+            .container_enums
+            .to_wire(CanonicalContainerEnum::Offhand)
+            .unwrap();
+
+        let mut tr = make_translator(proto);
+        // 1. Take from hotbar slot 2 -> cursor, drop 1 from cursor, swap inventory slot 10 with hotbar slot 1, move offhand -> cursor.
+        let reqs = vec![
+            ItemStackRequestEntry {
+                request_id: 1,
+                actions: vec![
+                    ItemStackRequestAction::Take {
+                        count: 16,
+                        source: StackRequestSlotInfo {
+                            container_id: hotbar,
+                            dynamic_id: None,
+                            slot: 2,
+                            stack_network_id: 1,
+                        },
+                        destination: StackRequestSlotInfo {
+                            container_id: cursor,
+                            dynamic_id: None,
+                            slot: 0,
+                            stack_network_id: 0,
+                        },
+                    },
+                    ItemStackRequestAction::Drop {
+                        count: 1,
+                        source: StackRequestSlotInfo {
+                            container_id: cursor,
+                            dynamic_id: None,
+                            slot: 0,
+                            stack_network_id: 1,
+                        },
+                        randomly: false,
+                    },
+                    ItemStackRequestAction::Swap {
+                        source: StackRequestSlotInfo {
+                            container_id: inv,
+                            dynamic_id: None,
+                            slot: 10,
+                            stack_network_id: 2,
+                        },
+                        destination: StackRequestSlotInfo {
+                            container_id: hotbar,
+                            dynamic_id: None,
+                            slot: 1,
+                            stack_network_id: 3,
+                        },
+                    },
+                    ItemStackRequestAction::Take {
+                        count: 1,
+                        source: StackRequestSlotInfo {
+                            container_id: offhand,
+                            dynamic_id: None,
+                            slot: 0,
+                            stack_network_id: 4,
+                        },
+                        destination: StackRequestSlotInfo {
+                            container_id: cursor,
+                            dynamic_id: None,
+                            slot: 0,
+                            stack_network_id: 0,
+                        },
+                    },
+                ],
+                filter_strings: Vec::new(),
+                filter_cause: 0,
+            },
+        ];
+        let pkt = encode_item_stack_request(&reqs);
+        let out = tr.on_bedrock_packet(&pkt);
+        assert_eq!(
+            out.to_java.len(),
+            4,
+            "proto {proto} must translate all 4 ItemStackRequest actions"
+        );
+
+        let clicks: Vec<jsb::ContainerClick> = out
+            .to_java
+            .iter()
+            .map(|j| {
+                assert_eq!(j.id, play::serverbound::CONTAINER_CLICK);
+                let mut r = j.body.as_slice();
+                jsb::ContainerClick::decode(&mut r).expect("decode ContainerClick")
+            })
+            .collect();
+
+        // Take hotbar slot 2 -> Java slot 38 (36 + 2), PICKUP (0)
+        assert_eq!((clicks[0].container_id, clicks[0].slot_num, clicks[0].container_input), (0, 38, 0));
+        // Drop 1 from cursor -> Java slot -999, button 1, PICKUP (0)
+        assert_eq!((clicks[1].container_id, clicks[1].slot_num, clicks[1].button_num, clicks[1].container_input), (0, -999, 1, 0));
+        // Swap inv slot 10 with hotbar slot 1 -> Java slot 10, button 1, SWAP (2)
+        assert_eq!((clicks[2].container_id, clicks[2].slot_num, clicks[2].button_num, clicks[2].container_input), (0, 10, 1, 2));
+        // Take offhand -> Java slot 45, PICKUP (0)
+        assert_eq!((clicks[3].container_id, clicks[3].slot_num, clicks[3].container_input), (0, 45, 0));
+    }
+}
+
+#[test]
+fn translator_handles_embedded_block_actions_item_interaction_input_glide_punch_dim_ack_and_lodestone()
+{
+    use beichen_geyser::proto::batch::RawBedrockPacket;
+    use beichen_geyser::proto::codec::PROTOCOL_944;
+    use beichen_geyser::proto::io::{BedrockBlockPos, BedrockWriter};
+    use beichen_geyser::proto::packets::{
+        encode_animate, BedrockItemStack, PlayerAuthItemInteraction, PlayerBlockAction,
+        PKT_CONTAINER_OPEN, PKT_MOVE_PLAYER, PKT_PLAYER_ACTION, PKT_PLAY_STATUS,
+        PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, PKT_POSITION_TRACKING_DB_SERVER_BROADCAST,
+    };
+    use beichen_geyser::translator::SessionTranslator;
+
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "GameplayTester".to_string(),
+        java_username: "B_GameplayTester".to_string(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000004321").unwrap(),
+        xuid: "2535400000004321".to_string(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".to_string(),
+        game_version: "26.10".to_string(),
+        skin_id: "Standard_Steve".to_string(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut tr = SessionTranslator::with_protocol(ident, &GeyserConfig::default(), PROTOCOL_944);
+
+    // 1. PlayerAuthInput with HORIZONTAL_COLLISION, SNEAKING, START_GLIDING, embedded item_interaction, and block_actions.
+    let auth_pkt = encode_player_auth_input(&PlayerAuthInputData {
+        pitch: 10.0,
+        yaw: 45.0,
+        position: Vec3f::new(10.5, 64.0 + PLAYER_EYE_HEIGHT, 20.5),
+        move_vec: Vec2f { x: 0.0, y: 1.0 },
+        head_yaw: 45.0,
+        input_flags: input_flags::HORIZONTAL_COLLISION
+            | input_flags::VERTICAL_COLLISION
+            | input_flags::START_SNEAKING
+            | input_flags::SNEAKING
+            | input_flags::START_GLIDING
+            | input_flags::PERFORM_ITEM_INTERACTION
+            | input_flags::PERFORM_BLOCK_ACTIONS,
+        tick: 42,
+        delta: Vec3f::ZERO,
+        item_interaction: Some(PlayerAuthItemInteraction {
+            action_type: 0,
+            block_pos: BedrockBlockPos::new(11, 64, 21),
+            face: 1,
+            hotbar_slot: 0,
+            held_item: BedrockItemStack::air(),
+            player_pos: Vec3f::new(10.5, 64.0 + PLAYER_EYE_HEIGHT, 20.5),
+            click_pos: Vec3f::new(0.5, 1.0, 0.5),
+            block_runtime_id: 0,
+        }),
+        block_actions: vec![
+            PlayerBlockAction {
+                action_type: 0, // StartBreak
+                pos: Some(BedrockBlockPos::new(12, 64, 22)),
+                face: 2,
+            },
+            PlayerBlockAction {
+                action_type: 2, // StopBreak
+                pos: Some(BedrockBlockPos::new(12, 64, 22)),
+                face: 2,
+            },
+        ],
+        ..Default::default()
+    });
+    let out = tr.on_bedrock_packet(&auth_pkt);
+    let ids: Vec<i32> = out.to_java.iter().map(|p| p.id).collect();
+    assert!(ids.contains(&play::serverbound::MOVE_PLAYER_POS_ROT));
+    assert!(ids.contains(&play::serverbound::PLAYER_INPUT));
+    assert!(ids.contains(&play::serverbound::PLAYER_COMMAND));
+    assert!(ids.contains(&play::serverbound::USE_ITEM_ON));
+    assert!(ids.contains(&play::serverbound::PLAYER_ACTION));
+    assert!(ids.contains(&play::serverbound::CLIENT_TICK_END));
+
+    // Verify MovePlayerPosRot.horizontal_collision == true
+    let mv_pkt = out
+        .to_java
+        .iter()
+        .find(|p| p.id == play::serverbound::MOVE_PLAYER_POS_ROT)
+        .unwrap();
+    let mut r = mv_pkt.body.as_slice();
+    let mv = jsb::MovePlayerPosRot::decode(&mut r).unwrap();
+    assert!(mv.horizontal_collision);
+    assert!(mv.on_ground);
+
+    // Verify PlayerInput carries forward=true & shift=true
+    let pi_pkt = out
+        .to_java
+        .iter()
+        .find(|p| p.id == play::serverbound::PLAYER_INPUT)
+        .unwrap();
+    let mut r = pi_pkt.body.as_slice();
+    let pi = jsb::PlayerInput::decode(&mut r).unwrap();
+    assert!(pi.forward && pi.shift);
+
+    // Verify START_GLIDING -> PlayerCommand(START_FALL_FLYING = 6)
+    let pc_pkt = out
+        .to_java
+        .iter()
+        .find(|p| p.id == play::serverbound::PLAYER_COMMAND)
+        .unwrap();
+    let mut r = pc_pkt.body.as_slice();
+    let pc = jsb::PlayerCommand::decode(&mut r).unwrap();
+    assert_eq!(pc.action, 6);
+
+    // Verify embedded block_actions emitted StartBreak(0) and StopBreak(3)
+    let block_acts: Vec<jsb::PlayerAction> = out
+        .to_java
+        .iter()
+        .filter(|p| p.id == play::serverbound::PLAYER_ACTION)
+        .map(|p| {
+            let mut r = p.body.as_slice();
+            jsb::PlayerAction::decode(&mut r).unwrap()
+        })
+        .collect();
+    assert_eq!(block_acts.len(), 2);
+    assert_eq!(block_acts[0].action, 0);
+    assert_eq!(block_acts[1].action, 3);
+
+    // Verify set_last_interacted_block(11, 64, 21) was recorded by opening a Java chest screen
+    let mut open_body = Vec::new();
+    jw::OpenScreen {
+        container_id: 2,
+        menu_type: 2, // generic_9x3 chest
+        title: Text::literal("Chest"),
+    }
+    .encode(&mut open_body);
+    let open_out = tr.on_java_packet(play::clientbound::OPEN_SCREEN, &open_body);
+    let co_pkt = open_out
+        .to_bedrock
+        .iter()
+        .find(|p| p.id == PKT_CONTAINER_OPEN)
+        .expect("ContainerOpen emitted");
+    // ContainerOpen v944 layout: u8 window_id | u8 type | u_block_pos
+    let mut cr = beichen_geyser::proto::io::BedrockReader::new(&co_pkt.body);
+    let _wid = cr.read_u8().unwrap();
+    let _cty = cr.read_u8().unwrap();
+    let cpos = cr.read_u_block_pos().unwrap();
+    assert_eq!(cpos, BedrockBlockPos::new(11, 64, 21));
+
+    // 2. PKT_ANIMATE (action 1 = SwingArm) -> Java js::PUNCH
+    let swing = encode_animate(1, 1);
+    let swing_out = tr.on_bedrock_packet(&swing);
+    assert_eq!(swing_out.to_java.len(), 1);
+    assert_eq!(swing_out.to_java[0].id, play::serverbound::PUNCH);
+
+    // 3. PKT_POSITION_TRACKING_DB_CLIENT_REQUEST -> PKT_POSITION_TRACKING_DB_SERVER_BROADCAST
+    let mut tw = BedrockWriter::with_capacity(16);
+    tw.write_u8(0);
+    tw.write_var_i32(77);
+    let track_req = RawBedrockPacket::new(PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, tw.into_bytes());
+    let track_out = tr.on_bedrock_packet(&track_req);
+    assert_eq!(track_out.to_bedrock.len(), 1);
+    assert_eq!(
+        track_out.to_bedrock[0].id,
+        PKT_POSITION_TRACKING_DB_SERVER_BROADCAST
+    );
+
+    // 4. Cross-dimension Respawn + PlayerPosition -> held until PKT_PLAYER_ACTION(DimensionChangeAck=14)
+    let mut respawn_body = Vec::new();
+    jw::Respawn {
+        common: jw::CommonPlayerSpawnInfo {
+            dimension_type: 1,
+            dimension: Identifier::new("minecraft", "the_nether"),
+            game_type: jw::GameType(0),
+            previous_game_type: None,
+            is_flat: false,
+            last_death_location: None,
+            portal_cooldown: 0,
+            sea_level: 32,
+        },
+        data_to_keep: 0x03,
+    }
+    .encode(&mut respawn_body);
+    let _ = tr.on_java_packet(play::clientbound::RESPAWN, &respawn_body);
+    let mut pos_body = Vec::new();
+    jw::PlayerPosition {
+        teleport_id: 9,
+        change: jw::PositionMoveRotation {
+            pos: Vec3::new(5.0, 70.0, -5.0),
+            delta: Vec3::ZERO,
+            y_rot: 0.0,
+            x_rot: 0.0,
+        },
+        relatives: jw::Relatives(0),
+    }
+    .encode(&mut pos_body);
+    let _ = tr.on_java_packet(play::clientbound::PLAYER_POSITION, &pos_body);
+
+    let mut paw = BedrockWriter::with_capacity(32);
+    paw.write_var_u64(1);
+    paw.write_var_i32(14); // DimensionChangeAck
+    paw.write_u_block_pos(BedrockBlockPos::new(0, 0, 0));
+    paw.write_u_block_pos(BedrockBlockPos::new(0, 0, 0));
+    paw.write_var_i32(0);
+    let dim_ack_pkt = RawBedrockPacket::new(PKT_PLAYER_ACTION, paw.into_bytes());
+    let dim_ack_out = tr.on_bedrock_packet(&dim_ack_pkt);
+    assert!(
+        dim_ack_out.to_bedrock.iter().any(|p| p.id == PKT_PLAY_STATUS),
+        "DimensionChangeAck(14) must emit PlayStatus::PlayerSpawn"
+    );
+    assert!(
+        dim_ack_out.to_bedrock.iter().any(|p| p.id == PKT_MOVE_PLAYER),
+        "DimensionChangeAck(14) must emit MovePlayer(Teleport)"
+    );
+}
+
+#[tokio::test]
+async fn v2259_raknet_handshake_negotiates_sctp_profile_and_1_26_70_game_version() {
+    use beichen_geyser::proto::codec::PROTOCOL_2259;
+    use beichen_geyser::proto::packets::{
+        encode_client_to_server_handshake, encode_resource_pack_client_response_v2225,
+        PKT_SERVER_TO_CLIENT_HANDSHAKE,
+    };
+
+    // Start RunningGeyser with default config (pinned at 2225 / "1.26.66") and connect a 2259 ("1.26.70") client!
+    let (login_pkt, test_root_key, client_sk) =
+        beichen_geyser::auth::build_signed_test_login_packet_with_key(
+            PROTOCOL_2259,
+            "Client12670",
+            "2535400000002259",
+            Uuid::new_v4(),
+        );
+    let geyser_cfg = GeyserConfig {
+        enabled: true,
+        bind: "127.0.0.1:0".to_string(),
+        transport: TransportMode::RakNet,
+        java_backend: "127.0.0.1:1".to_string(), // Handshake stops before Java connect
+        forwarding_mode: JavaForwardingMode::None,
+        auth_type: BedrockAuthType::Floodgate,
+        compression: CompressionAlgo::Zlib,
+        compression_threshold: 64,
+        test_root_key_b64: Some(test_root_key),
+        ..GeyserConfig::default()
+    };
+    let running = RunningGeyser::start(geyser_cfg).await.unwrap();
+    let mut client = RakNetTestClient::connect(running.raknet_addr.unwrap())
+        .await
+        .unwrap();
+
+    // 1. RequestNetworkSettings(2259) -> NetworkSettings must carry trailing SCTP recovery profile byte `1`.
+    let rns = encode_batch(
+        &[encode_request_network_settings(PROTOCOL_2259)],
+        false,
+        CompressionAlgo::None,
+        0,
+    )
+    .unwrap();
+    client.send_reliable(rns).await.unwrap();
+    let ns_raw = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let ns_pkts = decode_batch(&ns_raw, false).unwrap();
+    assert_eq!(ns_pkts[0].id, PKT_NETWORK_SETTINGS);
+    assert_eq!(
+        ns_pkts[0].body.last().copied(),
+        Some(1),
+        "protocol 2259 NetworkSettings must include trailing SCTPRecoveryProfileFast (1)"
+    );
+
+    // 2. Login(2259) -> ECDH handshake -> ResourcePacksInfo -> HaveAllPacks -> ResourcePackStack("1.26.70")
+    let login_batch = encode_batch(&[login_pkt], true, CompressionAlgo::Zlib, 64).unwrap();
+    client.send_reliable(login_batch).await.unwrap();
+
+    let hs_raw = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let hs_pkts = decode_batch(&hs_raw, true).unwrap();
+    let hs_pkt = hs_pkts
+        .iter()
+        .find(|p| p.id == PKT_SERVER_TO_CLIENT_HANDSHAKE)
+        .expect("ServerToClientHandshake");
+    let mut hr = beichen_geyser::proto::io::BedrockReader::new(&hs_pkt.body);
+    let hs_jwt = hr.read_string(8192).unwrap();
+    let mut client_cipher =
+        beichen_geyser::crypto::client_complete_handshake(&client_sk, &hs_jwt).unwrap();
+
+    let c2s_hs = beichen_geyser::proto::batch::encode_batch_with_cipher(
+        &[encode_client_to_server_handshake()],
+        true,
+        CompressionAlgo::Zlib,
+        64,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    client.send_reliable(c2s_hs).await.unwrap();
+
+    let mut saw_rp_info = false;
+    for _ in 0..4 {
+        let raw = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+        let pkts = beichen_geyser::proto::batch::decode_batch_with_cipher(
+            &raw,
+            true,
+            Some(&mut client_cipher),
+        )
+        .unwrap();
+        if pkts.iter().any(|p| p.id == PKT_RESOURCE_PACKS_INFO) {
+            saw_rp_info = true;
+            break;
+        }
+    }
+    assert!(saw_rp_info);
+
+    let have_all = beichen_geyser::proto::batch::encode_batch_with_cipher(
+        &[encode_resource_pack_client_response_v2225(
+            ResourcePackResponseStatus::HaveAllPacks,
+        )],
+        true,
+        CompressionAlgo::Zlib,
+        64,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    client.send_reliable(have_all).await.unwrap();
+
+    let stack_raw = client.recv_payload(Duration::from_secs(2)).await.unwrap();
+    let stack_pkts = beichen_geyser::proto::batch::decode_batch_with_cipher(
+        &stack_raw,
+        true,
+        Some(&mut client_cipher),
+    )
+    .unwrap();
+    let stack_pkt = stack_pkts
+        .iter()
+        .find(|p| p.id == PKT_RESOURCE_PACK_STACK)
+        .expect("ResourcePackStack");
+    let stack_str = String::from_utf8_lossy(&stack_pkt.body);
+    assert!(
+        stack_str.contains("1.26.70"),
+        "protocol 2259 ResourcePackStack must advertise negotiated game version 1.26.70, got {stack_str:?}"
+    );
+
+    client.disconnect().await;
+    running.shutdown().await;
+}

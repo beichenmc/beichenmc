@@ -57,7 +57,9 @@ fn tick_panic_saves_then_exits_nonzero() {
         Some(1),
         "a tick panic fail-stops with exit 1 (not a signal, not a clean stop); output:\n{output}"
     );
-    assert!(output.contains("tick thread panicked in phase"), "the fault is logged:\n{output}");
+    let diagnostic = output.lines().find(|line| line.contains("tick thread panicked in phase"))
+        .expect("the fault is logged");
+    assert!(diagnostic.contains("tick.rs:"), "missing source location: {diagnostic}");
     assert!(output.contains("best-effort save finished"), "the bounded save ran:\n{output}");
     assert!(dir.join("world").join("level.dat").is_file(), "the fault save wrote the world");
     std::fs::remove_dir_all(&dir).ok();

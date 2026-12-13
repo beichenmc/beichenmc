@@ -1,7 +1,7 @@
 //! `db` interface: `db.query` and `db.take-results` over the operator's
 //! `[db.<name>]` connections (`plugins/db.rs` holds the bounds and the workers).
-//! The manifest's `[db] connection` names the one connection a plugin may use;
-//! any other name is refused.
+//! Only the query connection accepts guest SQL. The separate optional writer
+//! accepts operator-defined names and bound text values, never SQL from guests.
 
 use super::super::ctx::ServerCtx;
 use super::super::db::{DbClient, DbResult, DbValue, validate};
@@ -35,6 +35,21 @@ impl Api<'_> {
     /// `db.take-results`: this plugin's finished queries, each exactly once.
     pub fn db_take_results(&mut self) -> Vec<DbResult> {
         self.shared.db.as_mut().map(DbClient::take).unwrap_or_default()
+    }
+}
+
+impl beichen_plugin_host::db_write::beichenmc::db_write::db_write::Host for ServerCtx {
+    fn execute(&mut self, statement: String, params: Vec<String>) -> R<Result<u64, String>> {
+        beichen_plugin_host::stats::name_host_call("db_write.execute");
+        let api = self.api()?;
+        let Some(name) = api.shared.db_write_connection.as_deref() else {
+            return Ok(Err("no named-statement connection granted".into()));
+        };
+        let Some(svc) = api.server.db_slot().get::<crate::db::DbService>() else {
+            return Ok(Err("database not configured".into()));
+        };
+        let client = api.shared.db.get_or_insert_with(DbClient::default);
+        Ok(svc.execute_named(client, api.plugin, name, &statement, params))
     }
 }
 

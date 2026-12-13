@@ -555,13 +555,15 @@ fn merchant_update_sell_item(menu: &mut Menu, notify: bool) {
     }
     let hint = state.selection_hint;
     let mut idx = merchant_recipe_for(&state.offers, &buy_a, &buy_b, hint);
-    let mut out_of_stock = idx.map(|i| state.offers.get(i).map(|o| o.is_out_of_stock()).unwrap_or(true));
-    if idx.is_none() || out_of_stock == Some(true) {
-        // The `activeOffer` is kept even when exhausted (the client shows it
-        // as out of stock), then the reversed payment order is tried.
+    if idx.is_none() {
+        // Vanilla retries the reversed payment order only when the forward
+        // recipe lookup found nothing (`MerchantContainer.updateSellItem`):
+        // a satisfied-but-exhausted hint offer stays active (shown out of
+        // stock) instead of being substituted by a different offer that
+        // merely matches the payments in reverse.
         idx = merchant_recipe_for(&state.offers, &buy_b, &buy_a, hint);
-        out_of_stock = idx.map(|i| state.offers.get(i).map(|o| o.is_out_of_stock()).unwrap_or(true));
     }
+    let out_of_stock = idx.map(|i| state.offers.get(i).map(|o| o.is_out_of_stock()).unwrap_or(true));
     match idx {
         Some(i) if out_of_stock != Some(true) => {
             let result = state.offers.get(i).map(|o| o.assemble()).unwrap_or_else(empty_stack);

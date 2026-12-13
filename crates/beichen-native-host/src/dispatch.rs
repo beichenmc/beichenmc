@@ -473,7 +473,7 @@ pub(crate) fn player_to_dto(server: &dyn HostOps, p: &Player) -> PlayerDto {
         ping_ms: p.keepalive.latency.max(0),
         brand: p.brand.clone(),
         locale: Some(p.locale.clone()),
-        protocol_version: p.handshake.protocol_version,
+        protocol_version: p.effective_client_protocol_version(),
         remote_ip: Some(p.identity.address.ip().to_string()),
         remote_port: p.identity.address.port(),
         hostname: p
