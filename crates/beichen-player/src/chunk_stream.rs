@@ -71,6 +71,7 @@ pub enum Probe {
 }
 
 /// `ChunkTrackingView.isWithinDistance` (ChunkTrackingView).
+#[inline]
 pub fn is_within_distance(
     center_x: i32,
     center_z: i32,
@@ -105,9 +106,11 @@ pub struct TrackingView {
 }
 
 impl TrackingView {
+    #[inline]
     pub fn contains(&self, x: i32, z: i32) -> bool {
         is_within_distance(self.center.x, self.center.z, self.view_distance, x, z, true)
     }
+    #[inline]
     pub fn contains_inner(&self, x: i32, z: i32) -> bool {
         is_within_distance(self.center.x, self.center.z, self.view_distance, x, z, false)
     }
@@ -460,6 +463,78 @@ impl ChunkSender {
     #[inline]
     pub fn set_level(&mut self, level: u8) {
         self.level = level;
+    }
+
+    /// Pending chunk coordinates queued for send (captured for hot-restart handoff).
+    pub fn pending_positions(&self) -> Vec<(i32, i32)> {
+        self.pending
+            .iter()
+            .map(|&p| {
+                let cp = unpack(p);
+                (cp.x, cp.z)
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub fn desired_chunks_per_tick(&self) -> f32 {
+        self.desired_chunks_per_tick
+    }
+
+    #[inline]
+    pub fn batch_quota(&self) -> f32 {
+        self.batch_quota
+    }
+
+    #[inline]
+    pub fn unacknowledged_batches(&self) -> i32 {
+        self.unacknowledged_batches
+    }
+
+    #[inline]
+    pub fn max_unacknowledged_batches(&self) -> i32 {
+        self.max_unacknowledged_batches
+    }
+
+    /// Restore exact client chunk-tracking and batch-pacing state during hot-restart adoption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_handoff_state(
+        &mut self,
+        level: u8,
+        view: Option<TrackingView>,
+        seen: impl IntoIterator<Item = ChunkPos>,
+        pending: impl IntoIterator<Item = ChunkPos>,
+        desired_chunks_per_tick: f32,
+        batch_quota: f32,
+        unacknowledged_batches: i32,
+        max_unacknowledged_batches: i32,
+    ) {
+        self.level = level;
+        self.view = view;
+        self.seen.clear();
+        for pos in seen {
+            self.seen.insert(pos);
+        }
+        self.pending.clear();
+        for pos in pending {
+            self.pending.insert(pack(pos));
+        }
+        // The cached nearest-first order was built from the pre-restore
+        // pending set at the old player position: drop it exactly like
+        // `clear_for_dimension_change` does, or restored chunks absent from
+        // the cache would never be sent while the cursor walks stale entries.
+        self.candidates.clear();
+        self.candidates_pos = None;
+        self.candidates_cursor = 0;
+        self.candidates_dirty = true;
+        self.desired_chunks_per_tick = if desired_chunks_per_tick.is_nan() {
+            MIN_CHUNKS_PER_TICK
+        } else {
+            desired_chunks_per_tick.clamp(MIN_CHUNKS_PER_TICK, MAX_CHUNKS_PER_TICK)
+        };
+        self.batch_quota = if batch_quota.is_nan() { 0.0 } else { batch_quota.max(0.0) };
+        self.unacknowledged_batches = unacknowledged_batches.max(0);
+        self.max_unacknowledged_batches = max_unacknowledged_batches.clamp(1, MAX_UNACKNOWLEDGED_BATCHES);
     }
 
     /// Clear every pending/seen chunk and reset batch pacing BEFORE sending
@@ -1079,6 +1154,59 @@ mod tests {
         assert!(sender.is_pending(pos), "the failed chunk stays pending");
         assert!(conn.terminal.load(std::sync::atomic::Ordering::Relaxed));
         assert!(matches!(rx.try_recv(), Ok(OutMsg::Disconnect { .. })));
+    }
+
+    /// Restoring handoff state replaces the pending set wholesale, so the
+    /// cached nearest-first candidate order (built from the pre-restore set
+    /// at the same player position) must be rebuilt: restored chunks would
+    /// otherwise never be reached by the cursor walk.
+    #[test]
+    fn restore_handoff_state_rebuilds_the_cached_candidate_order() {
+        let mut sender = ChunkSender::default();
+        sender.batch_quota = 9.0;
+        for x in 0..4 {
+            sender.mark_pending(ChunkPos::new(x, 0));
+        }
+        // Prime the cached order + cursor at this player position.
+        let sent = sender.collect_next(ChunkPos::new(0, 0), &mut |_| Probe::Wait);
+        assert!(sent.is_empty());
+        assert!(!sender.candidates_dirty && sender.candidates_pos == Some(ChunkPos::new(0, 0)));
+
+        sender.restore_handoff_state(
+            3,
+            Some(TrackingView { center: ChunkPos::new(0, 0), view_distance: 4 }),
+            [ChunkPos::new(9, 0)],
+            [ChunkPos::new(7, 0), ChunkPos::new(8, 0)],
+            2.0,
+            9.0,
+            1,
+            2,
+        );
+        assert_eq!(sender.level_id(), 3);
+        assert!(sender.seen.contains(&ChunkPos::new(9, 0)));
+        assert_eq!(sender.unacknowledged_batches(), 1);
+        assert_eq!(sender.max_unacknowledged_batches(), 2);
+        let sent = sender.collect_next(ChunkPos::new(0, 0), &mut |_| Probe::Send(bytes::Bytes::new()));
+        assert_eq!(
+            sent.iter().map(|(p, _)| p.x).collect::<Vec<_>>(),
+            vec![7, 8],
+            "restored pending chunks send nearest-first instead of walking the stale cache"
+        );
+        assert!(sender.pending.is_empty());
+        assert!(sender.pending_positions().is_empty());
+    }
+
+    /// A poisoned snapshot cannot wedge pacing: NaN desired rate falls back
+    /// to the floor (as in `on_batch_received`), a negative quota clamps to
+    /// zero, and the batch counters clamp into their valid ranges.
+    #[test]
+    fn restore_handoff_state_sanitizes_poisoned_pacing_values() {
+        let mut sender = ChunkSender::default();
+        sender.restore_handoff_state(0, None, [], [], f32::NAN, -3.0, -2, 0);
+        assert_eq!(sender.desired_chunks_per_tick(), MIN_CHUNKS_PER_TICK);
+        assert_eq!(sender.batch_quota(), 0.0);
+        assert_eq!(sender.unacknowledged_batches(), 0);
+        assert_eq!(sender.max_unacknowledged_batches(), 1);
     }
 
     /// An in-flight `Probe::Wait` chunk stays pending (and its frame job runs in

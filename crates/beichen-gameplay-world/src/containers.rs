@@ -233,6 +233,9 @@ fn counter_kind(name: &str) -> Option<CounterKind> {
 /// counter maps, so it records the positions (`World::take_replaced_block_entities`) and the host
 /// drains them at the next `level_ctx` or container operation.
 pub fn forget_replaced_container_counters(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId) {
+    if !server.level(level).world.has_replaced_block_entities() {
+        return;
+    }
     let replaced = server.level_mut(level).world.take_replaced_block_entities();
     for pos in replaced {
         forget_container_counter(server, (level, pos));

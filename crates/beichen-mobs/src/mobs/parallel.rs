@@ -156,6 +156,124 @@ static LAST_FUSED: AtomicUsize = AtomicUsize::new(0);
 static LAST_DEFERRED: AtomicUsize = AtomicUsize::new(0);
 static LAST_RESIDUAL: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "fleet-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchSlowest {
+    pub batch_idx: usize,
+    pub entities: usize,
+    pub wall_ns: u64,
+    pub cpu_ns: u64,
+}
+
+#[cfg(feature = "fleet-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EntitySlowest {
+    pub eid: i32,
+    pub type_id: u16,
+    pub wall_ns: u64,
+    pub cpu_ns: u64,
+}
+
+/// Per-tick entity-phase breakdown for opt-in `fleet-profile` stall attribution.
+#[cfg(feature = "fleet-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EntityTickProfile {
+    pub pre_parallel_wall_ns: u64,
+    pub pre_parallel_cpu_ns: u64,
+    pub stage0_wall_ns: u64,
+    pub stage0_cpu_ns: u64,
+    pub pass1_wall_ns: u64,
+    pub pass1_cpu_ns: u64,
+    pub join_flush_wall_ns: u64,
+    pub join_flush_cpu_ns: u64,
+    pub join_deferred_wall_ns: u64,
+    pub join_deferred_cpu_ns: u64,
+    pub join_residual_wall_ns: u64,
+    pub join_residual_cpu_ns: u64,
+    pub dead_sweep_wall_ns: u64,
+    pub dead_sweep_cpu_ns: u64,
+    pub num_batches: usize,
+    pub stats: Tier2EntityStats,
+    pub slowest_batch: BatchSlowest,
+    pub slowest_entity: EntitySlowest,
+    pub fork_join: beichen_world::fork_join::LastDispatchStats,
+}
+
+#[cfg(feature = "fleet-profile")]
+static LAST_ENTITY_PROFILE: Mutex<EntityTickProfile> = Mutex::new(EntityTickProfile {
+    pre_parallel_wall_ns: 0,
+    pre_parallel_cpu_ns: 0,
+    stage0_wall_ns: 0,
+    stage0_cpu_ns: 0,
+    pass1_wall_ns: 0,
+    pass1_cpu_ns: 0,
+    join_flush_wall_ns: 0,
+    join_flush_cpu_ns: 0,
+    join_deferred_wall_ns: 0,
+    join_deferred_cpu_ns: 0,
+    join_residual_wall_ns: 0,
+    join_residual_cpu_ns: 0,
+    dead_sweep_wall_ns: 0,
+    dead_sweep_cpu_ns: 0,
+    num_batches: 0,
+    stats: Tier2EntityStats {
+        total: 0,
+        parallel_fused: 0,
+        parallel_deferred_travel: 0,
+        serial_residual: 0,
+    },
+    slowest_batch: BatchSlowest {
+        batch_idx: 0,
+        entities: 0,
+        wall_ns: 0,
+        cpu_ns: 0,
+    },
+    slowest_entity: EntitySlowest {
+        eid: 0,
+        type_id: 0,
+        wall_ns: 0,
+        cpu_ns: 0,
+    },
+    fork_join: beichen_world::fork_join::LastDispatchStats {
+        num_threads: 0,
+        total_items: 0,
+        dispatch_wall_ns: 0,
+        join_wait_wall_ns: 0,
+        join_wait_cpu_ns: 0,
+        notified_sleepers: false,
+        workers: [beichen_world::fork_join::WorkerDispatchStats {
+            wake_delay_ns: 0,
+            exec_wall_ns: 0,
+            exec_cpu_ns: 0,
+            items_claimed: 0,
+        }; beichen_world::fork_join::MAX_PROFILED_WORKERS],
+    },
+});
+
+#[cfg(feature = "fleet-profile")]
+pub fn reset_last_entity_profile() {
+    *LAST_ENTITY_PROFILE.lock() = EntityTickProfile::default();
+}
+
+#[cfg(feature = "fleet-profile")]
+pub fn last_entity_profile() -> EntityTickProfile {
+    *LAST_ENTITY_PROFILE.lock()
+}
+
+#[cfg(feature = "fleet-profile")]
+pub(crate) fn record_entity_outer_profile(
+    pre_wall: u64,
+    pre_cpu: u64,
+    dead_wall: u64,
+    dead_cpu: u64,
+) {
+    let mut g = LAST_ENTITY_PROFILE.lock();
+    g.pre_parallel_wall_ns += pre_wall;
+    g.pre_parallel_cpu_ns += pre_cpu;
+    g.dead_sweep_wall_ns += dead_wall;
+    g.dead_sweep_cpu_ns += dead_cpu;
+}
+
 /// Read the [`Tier2EntityStats`] recorded by the most recent parallel entity pass
 /// globally across any server instance.
 pub fn last_tier2_entity_stats() -> Tier2EntityStats {
@@ -407,6 +525,14 @@ pub struct BatchOutput {
     pub serial_residual: Vec<(usize, i32)>,
     pub moved_slots: Vec<(usize, i32)>,
     pub stats: Tier2EntityStats,
+    #[cfg(feature = "fleet-profile")]
+    pub batch_wall_ns: u64,
+    #[cfg(feature = "fleet-profile")]
+    pub batch_cpu_ns: u64,
+    #[cfg(feature = "fleet-profile")]
+    pub batch_entities: usize,
+    #[cfg(feature = "fleet-profile")]
+    pub slowest_entity: EntitySlowest,
     actions_hwm: usize,
     deferred_hwm: usize,
     residual_hwm: usize,
@@ -422,6 +548,13 @@ impl BatchOutput {
         self.serial_residual.clear();
         self.moved_slots.clear();
         self.stats = Tier2EntityStats::default();
+        #[cfg(feature = "fleet-profile")]
+        {
+            self.batch_wall_ns = 0;
+            self.batch_cpu_ns = 0;
+            self.batch_entities = 0;
+            self.slowest_entity = EntitySlowest::default();
+        }
     }
 
     #[inline]
@@ -1577,6 +1710,11 @@ pub fn tick_level_entities_parallel(
     // -----------------------------------------------------------------------
     // Stage 0: Build immutable per-level snapshots once on the tick thread
     // -----------------------------------------------------------------------
+    #[cfg(feature = "fleet-profile")]
+    let (stage0_t0, stage0_c0) = (
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
     let mut snapshots = std::mem::take(&mut server.mob_ai_mut().parallel_snapshots);
     snapshots.clear_maps();
     {
@@ -1829,6 +1967,13 @@ pub fn tick_level_entities_parallel(
     // Pass 1 (+ Fused Pass 2): Parallel execution over tile-aligned disjoint
     // slices with persistent `MobWorkerScratchPool` + persistent `BatchOutput`s
     // -----------------------------------------------------------------------
+    #[cfg(feature = "fleet-profile")]
+    let (stage0_wall_ns, stage0_cpu_ns, pass1_t0, pass1_c0) = (
+        stage0_t0.elapsed().as_nanos() as u64,
+        beichen_world::fork_join::thread_cpu_ns().saturating_sub(stage0_c0),
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
     let mut batches = std::mem::take(&mut server.mob_ai_mut().parallel_batches);
     let mut outputs = std::mem::take(&mut server.mob_ai_mut().parallel_outputs);
     server.worlds().levels[li]
@@ -1917,15 +2062,57 @@ pub fn tick_level_entities_parallel(
             |_wid| shared.scratch_pool.checkout(),
             |ws, _ci, slot| {
                 let (base_slot, slice, out) = &mut slot[0];
+                #[cfg(feature = "fleet-profile")]
+                let (b_t0, b_c0) = (
+                    std::time::Instant::now(),
+                    beichen_world::fork_join::thread_cpu_ns(),
+                );
                 let cached = CachedWorld4x4::new(shared.world);
                 for (local_i, e) in slice.iter_mut().enumerate() {
                     let slot_idx = *base_slot + local_i;
+                    #[cfg(feature = "fleet-profile")]
+                    let (e_t0, e_c0, e_eid, e_tid) = (
+                        std::time::Instant::now(),
+                        beichen_world::fork_join::thread_cpu_ns(),
+                        e.eid,
+                        match &e.data {
+                            EntData::Mob(m) => m.type_id(),
+                            _ => u16::MAX,
+                        },
+                    );
                     process_entity_parallel(slot_idx, e, &cached, &shared, ws, out);
+                    #[cfg(feature = "fleet-profile")]
+                    {
+                        let ew = e_t0.elapsed().as_nanos() as u64;
+                        if ew > out.slowest_entity.wall_ns {
+                            out.slowest_entity = EntitySlowest {
+                                eid: e_eid,
+                                type_id: e_tid,
+                                wall_ns: ew,
+                                cpu_ns: beichen_world::fork_join::thread_cpu_ns()
+                                    .saturating_sub(e_c0),
+                            };
+                        }
+                    }
+                }
+                #[cfg(feature = "fleet-profile")]
+                {
+                    out.batch_wall_ns = b_t0.elapsed().as_nanos() as u64;
+                    out.batch_cpu_ns =
+                        beichen_world::fork_join::thread_cpu_ns().saturating_sub(b_c0);
+                    out.batch_entities = slice.len();
                 }
                 out.record_hwm();
             },
         );
     }
+
+    #[cfg(feature = "fleet-profile")]
+    let (pass1_wall_ns, pass1_cpu_ns, fj_stats) = (
+        pass1_t0.elapsed().as_nanos() as u64,
+        beichen_world::fork_join::thread_cpu_ns().saturating_sub(pass1_c0),
+        pool.last_dispatch_stats(),
+    );
 
     // -----------------------------------------------------------------------
     // Deterministic Join (strict ascending `slot` order, zero sorting)
@@ -1962,7 +2149,19 @@ pub fn tick_level_entities_parallel(
     // Flush merged Pass 1 effects (damage, heals, sounds, particles, status
     // effects, equipment syncs, landings, step sounds, post-travel hooks,
     // removals, tracker dirty marks) in deterministic ascending `slot` order.
+    #[cfg(feature = "fleet-profile")]
+    let (jf_t0, jf_c0) = (
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
     server.flush_entity_effects();
+    #[cfg(feature = "fleet-profile")]
+    let (join_flush_wall_ns, join_flush_cpu_ns, jd_t0, jd_c0) = (
+        jf_t0.elapsed().as_nanos() as u64,
+        beichen_world::fork_join::thread_cpu_ns().saturating_sub(jf_c0),
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
 
     // Process deferred entities (~5%) in strict ascending `slot` order.
     for out in &outputs[..num_batches] {
@@ -1973,6 +2172,13 @@ pub fn tick_level_entities_parallel(
             resume_deferred_entity(server, lid, item, &out.actions);
         }
     }
+    #[cfg(feature = "fleet-profile")]
+    let (join_deferred_wall_ns, join_deferred_cpu_ns, jr_t0, jr_c0) = (
+        jd_t0.elapsed().as_nanos() as u64,
+        beichen_world::fork_join::thread_cpu_ns().saturating_sub(jd_c0),
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
 
     // Process genuine serial residuals (<1–2%) in strict ascending `slot` order.
     for out in &outputs[..num_batches] {
@@ -1981,6 +2187,49 @@ pub fn tick_level_entities_parallel(
                 continue;
             }
             crate::entities::tick_entity(server, eid, lid);
+        }
+    }
+    #[cfg(feature = "fleet-profile")]
+    {
+        let join_residual_wall_ns = jr_t0.elapsed().as_nanos() as u64;
+        let join_residual_cpu_ns =
+            beichen_world::fork_join::thread_cpu_ns().saturating_sub(jr_c0);
+        let mut slowest_batch = BatchSlowest::default();
+        let mut slowest_entity = EntitySlowest::default();
+        for (bi, out) in outputs[..num_batches].iter().enumerate() {
+            if out.batch_wall_ns > slowest_batch.wall_ns {
+                slowest_batch = BatchSlowest {
+                    batch_idx: bi,
+                    entities: out.batch_entities,
+                    wall_ns: out.batch_wall_ns,
+                    cpu_ns: out.batch_cpu_ns,
+                };
+            }
+            if out.slowest_entity.wall_ns > slowest_entity.wall_ns {
+                slowest_entity = out.slowest_entity;
+            }
+        }
+        let mut g = LAST_ENTITY_PROFILE.lock();
+        g.stage0_wall_ns += stage0_wall_ns;
+        g.stage0_cpu_ns += stage0_cpu_ns;
+        g.pass1_wall_ns += pass1_wall_ns;
+        g.pass1_cpu_ns += pass1_cpu_ns;
+        g.join_flush_wall_ns += join_flush_wall_ns;
+        g.join_flush_cpu_ns += join_flush_cpu_ns;
+        g.join_deferred_wall_ns += join_deferred_wall_ns;
+        g.join_deferred_cpu_ns += join_deferred_cpu_ns;
+        g.join_residual_wall_ns += join_residual_wall_ns;
+        g.join_residual_cpu_ns += join_residual_cpu_ns;
+        g.num_batches += num_batches;
+        g.stats.add_assign(total_stats);
+        if slowest_batch.wall_ns > g.slowest_batch.wall_ns {
+            g.slowest_batch = slowest_batch;
+        }
+        if slowest_entity.wall_ns > g.slowest_entity.wall_ns {
+            g.slowest_entity = slowest_entity;
+        }
+        if fj_stats.dispatch_wall_ns >= g.fork_join.dispatch_wall_ns {
+            g.fork_join = fj_stats;
         }
     }
 

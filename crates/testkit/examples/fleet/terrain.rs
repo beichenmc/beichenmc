@@ -93,6 +93,70 @@ fn spread_pos(i: usize) -> (f64, f64, f64) {
     )
 }
 
+/// First measured tick when every spread destination reached each stage.
+/// `tracked` means the server sent the center chunk, not a client ACK.
+#[cfg(feature = "fleet-profile")]
+pub(super) struct SpreadProgress {
+    pending: Vec<(i32, mc_data::math::ChunkPos)>,
+    resident: Option<u32>,
+    ticking: Option<u32>,
+    tracked: Option<u32>,
+}
+
+#[cfg(feature = "fleet-profile")]
+impl SpreadProgress {
+    pub(super) fn new(s: &TestServer, n: usize) -> anyhow::Result<Self> {
+        let mut pending = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = s.server.find_player(&player_name(i))
+                .ok_or_else(|| anyhow::anyhow!("spread player {i} missing"))?;
+            let (x, _, z) = spread_pos(i);
+            pending.push((
+                id,
+                mc_data::math::ChunkPos::new((x.floor() as i32) >> 4, (z.floor() as i32) >> 4),
+            ));
+        }
+        Ok(Self { pending, resident: None, ticking: None, tracked: None })
+    }
+
+    pub(super) fn observe(&mut self, s: &TestServer, tick: u32) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let world = &s.server.overworld().world;
+        let mut resident = true;
+        let mut ticking = true;
+        self.pending.retain(|&(id, cp)| {
+            if !world.is_loaded(cp) {
+                resident = false;
+                ticking = false;
+                return true;
+            }
+            if !world.is_ticking(cp) {
+                ticking = false;
+                return true;
+            }
+            !s.server.players.players.get(&id).is_some_and(|p| p.is_chunk_tracked(cp))
+        });
+        if resident {
+            self.resident.get_or_insert(tick);
+        }
+        if ticking {
+            self.ticking.get_or_insert(tick);
+        }
+        if self.pending.is_empty() {
+            self.tracked = Some(tick);
+        }
+    }
+
+    pub(super) fn report(&self) -> serde_json::Value {
+        serde_json::json!({
+            "resident_tick": self.resident, "ticking_tick": self.ticking,
+            "tracked_tick": self.tracked, "pending_centers": self.pending.len(),
+        })
+    }
+}
+
 /// (`waves`) Clustered-scatter destination of player `i` in wave `wave`:
 /// the `slot_pos` 5×5-in-cluster layout, but cluster rows continue past
 /// the wave-0 band (`rows_per_wave` rows per wave) instead of wrapping,

@@ -66,6 +66,8 @@ mod resource_pack;
 mod respawn_data_to_keep;
 #[path = "../respawn_packet.rs"]
 mod respawn_packet;
+#[path = "../skin_mask.rs"]
+mod skin_mask;
 #[path = "../skin_pairing_join_order.rs"]
 mod skin_pairing_join_order;
 #[path = "../skin_update_channel.rs"]

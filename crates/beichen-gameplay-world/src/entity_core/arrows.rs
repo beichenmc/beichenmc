@@ -70,6 +70,7 @@ pub fn tick_arrow(
             Some(hit.location),
             is_trident,
         ) {
+            crate::fluid_push::projectile(server, eid, true, pre_pos);
             return;
         }
         if hit.world_border {
@@ -81,7 +82,7 @@ pub fn tick_arrow(
             // projectile `170 + nextFloat() * 20` degrees and flags `needsSync`.
             let rotation = server
                 .entity_random(eid)
-                .map(|r| 170.0 + r.next_f32() * 20.0)
+                .map(|r| mc_rules::projectile::arrow_deflect_turn(r))
                 .unwrap_or(170.0);
             if let Some(e) = server.entity_of_mut(eid) {
                 e.vel = Vec3::new(e.vel.x * -0.1, e.vel.y * -0.1, e.vel.z * -0.1);
@@ -93,6 +94,7 @@ pub fn tick_arrow(
             // `AbstractArrow.tick`'s tail still applies drag and gravity to
             // the surviving arrow (`AbstractArrow`).
             arrow_post_hit_motion(server, eid);
+            crate::fluid_push::projectile(server, eid, true, pre_pos);
             return;
         }
         arrow_hit_block(
@@ -103,6 +105,9 @@ pub fn tick_arrow(
             Some(hit.face),
             pre_vel,
         );
+        // A fresh embed still samples the fluid after its impact pitch.
+        // The stuck arrow cannot be pushed, but may have entered water.
+        crate::fluid_push::projectile(server, eid, false, pre_pos);
         return;
     }
     // Already-stuck continuation (`AbstractArrow.tick`):
@@ -277,14 +282,12 @@ pub fn tick_arrow(
         };
         (e.x_rot, e.y_rot) = mc_rules::projectile::facing(e.x_rot, e.y_rot, pre_vel);
     }
-    // `super.tick()` (AbstractArrow) runs `updateFluidInteraction` after the move: the currents apply unless
-    // the tick hit a block (the arrow is then stuck: `isPushedByFluid` is `!isInGround()`).
-    crate::fluid_push::projectile(server, eid, result.block_hit.is_none() && !result.stuck_in_ground);
 
-    // Entity leg of `stepMoveAndHit` over the whole move (`AbstractArrow`):
-    // `[tick-start position, tick-start position + movement]`, with the margin
-    // clip and nearest-first ordering of `ProjectileUtil.getManyEntityHitResult`.
-    if arrow_entity_leg(server, eid, pre_pos, pre_vel, None, is_trident) {
+    // Resolve the entity leg before sampling fluid: it can shorten the
+    // move, discard the arrow or consume its impact/deflection draws.
+    let hit_entity = arrow_entity_leg(server, eid, pre_pos, pre_vel, None, is_trident);
+    crate::fluid_push::projectile(server, eid, true, pre_pos);
+    if hit_entity {
         return;
     }
     if let Some(cart) = arrow_minecart_hit(server, eid) {
@@ -1226,7 +1229,7 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
     if !silent {
         let pitch = server
             .entity_random(eid)
-            .map(|rng| 1.2f32 / (rng.next_f32() * 0.2f32 + 0.9f32))
+            .map(|rng| mc_rules::projectile::arrow_hit_ground_pitch(rng))
             .unwrap_or(1.2);
         let feet = server
             .entity_of(eid)
@@ -1256,7 +1259,7 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
 pub fn deflect_reverse(server: &mut beichen_state::ServerState, eid: i32, factor: (f64, f64, f64)) -> bool {
     let turn = server
         .entity_random(eid)
-        .map(|rng| 170.0f32 + rng.next_f32() * 20.0)
+        .map(|rng| mc_rules::projectile::arrow_deflect_turn(rng))
         .unwrap_or(180.0);
     let Some(e) = server.entity_of_mut(eid) else {
         return false;
@@ -1696,9 +1699,15 @@ pub(super) fn arrow_hit_block(
         // sim at the stuck point instead of sinking into the block.
         tr.needs_sync = true;
     }
-    // `playSound(getHitGroundSoundEvent(), 1.0F, …)` (`AbstractArrow`): `getSoundSource()` is NEUTRAL (6).
+    // `playSound(getHitGroundSoundEvent(), 1.0F, 1.2F / (random.nextFloat() * 0.2F + 0.9F))`
+    // (`AbstractArrow`): `getSoundSource()` is NEUTRAL (6), and the pitch roll
+    // is the arrow's own `Entity.random` draw, taken even when no sound is sent.
+    let pitch = server
+        .entity_random(eid)
+        .map(|rng| mc_rules::projectile::arrow_hit_ground_pitch(rng))
+        .unwrap_or(1.0);
     if let Some(level) = server.tracked_entity_level(eid) {
-        broadcast_sound(server, level, "minecraft:entity.arrow.hit", pos, SoundSource::Neutral, 1.0, 1.0);
+        broadcast_sound(server, level, "minecraft:entity.arrow.hit", pos, SoundSource::Neutral, 1.0, pitch);
     }
 }
 

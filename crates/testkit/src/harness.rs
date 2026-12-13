@@ -334,6 +334,115 @@ impl TestServer {
         // `Drop` then cancels the network runtime cleanly.
     }
 
+    /// Perform a full zero-drop live hot restart in place using the production
+    /// `StandbyBoot` -> `prepare_for_handoff_quiesce` -> `quiesce_for_handoff`
+    /// -> LZ4/CRC32 `HandoffSnapshotV1` roundtrip -> `flush_worlds_for_handoff`
+    /// -> `Server::from_standby` -> `adopt_hot_players` -> `serve_with_handoff`
+    /// pipeline while keeping every connected [`crate::FakeClient`] TCP socket live.
+    ///
+    /// Returns the measured freeze window duration in milliseconds.
+    pub fn hot_restart(&mut self, generation: u64) -> anyhow::Result<u64> {
+        let cfg = self.server.core.config.clone();
+
+        // Phase 1: World-independent Standby Boot (0 ms player freeze).
+        let standby = beichen_server::hot_restart::StandbyBoot::prepare(
+            cfg.clone(),
+            beichen_server::boot_plugins::default_db_slot(),
+            None,
+        )?;
+
+        // Phase 2: Freeze window starts — send action bar, close open menus, run plugin
+        // stop hooks, quiesce accept loop & Play sockets without sending TCP FIN.
+        let t0 = Instant::now();
+        let freeze_unix_ms = beichen_server::hot_restart::unix_now_ms();
+        beichen_server::hot_restart::prepare_for_handoff_quiesce(&mut self.server);
+
+        let rt = self.rt.as_ref().expect("runtime live");
+        let mut quiesced = rt.block_on(self.shared.quiesce_for_handoff(Duration::from_secs(5)));
+        beichen_server::hot_restart::drain_inbound_into_quiesced(
+            &mut self.server,
+            &mut quiesced.conns,
+        );
+
+        let snapshot = beichen_server::hot_restart::capture_snapshot(
+            &self.server,
+            &quiesced.conns,
+            generation,
+            freeze_unix_ms,
+        );
+        // Exercise the exact production LZ4 + CRC32 snapshot codec round-trip.
+        let encoded = beichen_hot_restart::encode_snapshot(&snapshot)?;
+        let decoded = beichen_hot_restart::decode_snapshot(
+            &encoded.bytes,
+            encoded.crc32,
+            mc_data::PROTOCOL_VERSION,
+        )?;
+
+        // Release ChunkIo worker pools exclusively BEFORE constructing the replacement
+        // Server over the same world directory (Tier 2 skips synchronous .mca writes).
+        beichen_server::hot_restart::flush_worlds_in_place(
+            &mut self.server,
+            decoded.tier2_world_overlay.is_some(),
+        );
+
+        // Phase 3: Build fresh NetShared + Server from StandbyBoot and adopt live sockets.
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let new_shared = NetShared::new(inbound_tx).with_receiver(inbound_rx);
+        new_shared.set_read_timeout(HANG_GUARD);
+        new_shared.set_next_conn_id(decoded.core.next_conn_id);
+
+        let streams: std::collections::HashMap<u64, std::net::TcpStream> = quiesced
+            .conns
+            .into_iter()
+            .map(|c| (c.id, c.stream))
+            .collect();
+        let adopted_conns = beichen_server::hot_restart::build_adopted_conns(&decoded, streams);
+        let (prepared_conns, conn_handles) = new_shared.prepare_adopted_conns(adopted_conns);
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let handoff_armed = Arc::new(AtomicBool::new(false));
+        let mut new_server =
+            Server::from_standby(standby, new_shared.clone(), stopping, handoff_armed)?;
+        beichen_server::boot_plugins::install(&mut new_server);
+        new_server.load_command_aliases();
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        beichen_server::hot_restart::adopt_hot_players(
+            &mut new_server,
+            &decoded,
+            conn_handles,
+            elapsed_ms,
+        )?;
+
+        let std_listener = quiesced
+            .game_listener
+            .ok_or_else(|| anyhow::anyhow!("hot_restart did not capture live TcpListener"))?;
+        std_listener.set_nonblocking(true)?;
+        let shared_spawn = new_shared.clone();
+        let cfg_spawn = Arc::new(cfg);
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener)?;
+            tokio::spawn(async move {
+                if let Err(e) = beichen_net::serve_with_handoff(
+                    listener,
+                    prepared_conns,
+                    None,
+                    cfg_spawn,
+                    shared_spawn,
+                )
+                .await
+                {
+                    eprintln!("testkit adopted listener failed: {e:#}");
+                }
+            });
+            anyhow::Ok(())
+        })?;
+
+        self.server = new_server;
+        self.shared = new_shared;
+        Ok(elapsed_ms)
+    }
+
     /// Boot with `profile` over an **empty** world directory (no region
     /// data): `[world] source = "generate"` profiles generate their terrain
     /// on demand (the W9 acceptance path).

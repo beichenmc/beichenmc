@@ -485,11 +485,19 @@ impl BedrockConfig {
 /// `[anticheat]` section of `server.toml`.
 /// Defaults to `enabled = true`, `mode = "shadow"` so existing servers never false-kick on upgrade;
 /// operators can switch live via `/anticheat mode <off|shadow|alert|mitigate>` or set `mode` here.
+///
+/// Per-check rollout lives under `[anticheat.checks]` ([`Self::checks`]): a check
+/// pinned there overrides the global `mode`/`enabled` for that check only, which
+/// is how a new check is staged `shadow` → `alert` → `mitigate` without touching
+/// the rest. Invalid modes, unknown check names, unknown per-check keys and
+/// out-of-range numbers are rejected by [`Config::validate`] (called from
+/// [`Config::load`]) — a typo can never silently fall back to another mode.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AnticheatServerConfig {
     pub enabled: bool,
-    /// `"off"` | `"shadow"` | `"alert"` | `"mitigate"`.
+    /// `"off"` | `"shadow"` | `"alert"` | `"mitigate"` (aliases `disabled`, `silent`,
+    /// `alerts`, `enforce`/`strict`/`on` are accepted for existing files).
     pub mode: String,
     /// Enable native LOS + acoustic Anti-ESP player culling and metadata redaction.
     pub antiesp_enabled: bool,
@@ -500,6 +508,12 @@ pub struct AnticheatServerConfig {
     /// Optional shared HMAC-SHA256 secret for `beichen:tcp_info` snapshots from the edge proxy.
     /// Falls back to `forwarding`'s Velocity secret when omitted.
     pub tcp_info_secret: Option<String>,
+    /// Per-check overrides keyed by check name (`fly`, `speed`, `reach`, … —
+    /// see `beichen_anticheat::CheckKind::name`). Each entry is either a bare
+    /// mode string (`fly = "shadow"`) or a settings table
+    /// (`[anticheat.checks.fly]` with `mode`/`enabled`/`weight`/`alert_vl`/
+    /// `mitigate_vl`/`decay_per_sec`).
+    pub checks: BTreeMap<String, AnticheatCheckEntry>,
 }
 
 impl Default for AnticheatServerConfig {
@@ -511,7 +525,204 @@ impl Default for AnticheatServerConfig {
             antixray_enabled: false,
             obfuscate_biome_seed: false,
             tcp_info_secret: None,
+            checks: BTreeMap::new(),
         }
+    }
+}
+
+/// `[anticheat.checks.<name>]` settings table in `server.toml`: a per-check
+/// override mirroring `beichen_anticheat::config::CheckSettings`. Every field
+/// is optional; omitted fields keep the engine's per-check defaults (for
+/// `mode`/`enabled`, that means inheriting the global setting). Unknown keys
+/// are a parse error (`deny_unknown_fields`), never silently ignored.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnticheatCheckServerConfig {
+    /// `"off"` | `"shadow"` | `"alert"` | `"mitigate"` (aliases as for `[anticheat] mode`).
+    pub mode: Option<String>,
+    /// `false` disables this check entirely (equivalent to `mode = "off"`).
+    pub enabled: Option<bool>,
+    /// VL added per finding = `weight * severity`. Must be finite and `> 0`.
+    pub weight: Option<f64>,
+    /// VL at which staff alerts start. Must be finite and `>= 0`.
+    pub alert_vl: Option<f64>,
+    /// VL at which mitigation starts. Must be finite, `>= 0`, and not below
+    /// the effective `alert_vl`.
+    pub mitigate_vl: Option<f64>,
+    /// Linear VL decay in VL per second. Must be finite and `>= 0`.
+    pub decay_per_sec: Option<f64>,
+}
+
+/// One `[anticheat.checks]` entry: a bare mode string (`fly = "shadow"`) or
+/// a settings table (`[anticheat.checks.fly]`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnticheatCheckEntry {
+    Mode(String),
+    Settings(AnticheatCheckServerConfig),
+}
+
+impl<'de> Deserialize<'de> for AnticheatCheckEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(mode) => Ok(Self::Mode(mode)),
+            other => other
+                .try_into::<AnticheatCheckServerConfig>()
+                .map(Self::Settings)
+                .map_err(|e| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "invalid [anticheat.checks.*] entry: {e}"
+                    ))
+                }),
+        }
+    }
+}
+
+/// `[anticheat]` mode spelling → engine mode (canonical four plus the
+/// long-standing aliases). Re-exported by `beichen-state` at its prior
+/// `beichen_state::anticheat::parse_mode` location.
+pub fn parse_mode(s: &str) -> Option<beichen_anticheat::config::Mode> {
+    use beichen_anticheat::config::Mode;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" => Some(Mode::Off),
+        "shadow" | "silent" => Some(Mode::Shadow),
+        "alert" | "alerts" => Some(Mode::Alert),
+        "mitigate" | "enforce" | "strict" | "on" => Some(Mode::Mitigate),
+        _ => None,
+    }
+}
+
+/// Canonical check-name spelling for `[anticheat.checks]` keys: trimmed,
+/// lower-cased, `-` → `_` (so `No-Fall` and `no_fall` name the same check).
+fn normalize_anticheat_check_name(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+impl AnticheatServerConfig {
+    /// Convert this section into the engine's
+    /// `beichen_anticheat::config::AnticheatConfig`: the global
+    /// `enabled`/`mode` become the defaults every check inherits, and each
+    /// `[anticheat.checks]` entry becomes a per-check override layered over
+    /// the engine's own per-check defaults (`ac.settings(check)`, so
+    /// check-specific defaults such as Fly/Speed decay survive a mode-only
+    /// override). A global `enabled = false` or `mode = "off"` (disabled)
+    /// wins over every per-check pin.
+    ///
+    /// Strict: an unknown global/per-check mode, an unknown check name, a
+    /// check named twice under different spellings, or a non-finite/
+    /// out-of-range VL number is an `Err` naming the offending key — never a
+    /// silent fallback. Backward compatible: a file with only the global
+    /// `enabled`/`mode` (the pre-per-check shape) converts exactly as before.
+    pub fn to_engine_config(
+        &self,
+    ) -> Result<beichen_anticheat::config::AnticheatConfig, String> {
+        use beichen_anticheat::config::{AnticheatConfig, Mode};
+
+        let mut ac = AnticheatConfig::default();
+        ac.enabled = self.enabled;
+        ac.mode = parse_mode(&self.mode).ok_or_else(|| {
+            format!(
+                "invalid [anticheat].mode {:?}: expected \"off\", \"shadow\", \"alert\", or \"mitigate\"",
+                self.mode
+            )
+        })?;
+        if ac.mode == Mode::Off {
+            ac.enabled = false;
+        }
+        ac.antiesp.enabled = self.antiesp_enabled;
+        ac.xray.obfuscate = self.antixray_enabled;
+
+        let valid_names = beichen_anticheat::CheckKind::ALL
+            .iter()
+            .map(|check| check.name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut seen: std::collections::BTreeSet<beichen_anticheat::CheckKind> =
+            std::collections::BTreeSet::new();
+        for (raw_name, entry) in &self.checks {
+            let name = normalize_anticheat_check_name(raw_name);
+            let check = beichen_anticheat::CheckKind::ALL
+                .iter()
+                .copied()
+                .find(|kind| kind.name() == name)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid [anticheat.checks] key {raw_name:?}: not a check name (expected one of: {valid_names})"
+                    )
+                })?;
+            if !seen.insert(check) {
+                return Err(format!(
+                    "duplicate [anticheat.checks] entry for check `{name}` (key {raw_name:?}): \
+                     spellings that normalise to the same check must appear only once"
+                ));
+            }
+            let (mode, enabled, weight, alert_vl, mitigate_vl, decay_per_sec) = match entry {
+                AnticheatCheckEntry::Mode(mode) => (Some(mode), None, None, None, None, None),
+                AnticheatCheckEntry::Settings(s) => {
+                    (s.mode.as_ref(), s.enabled, s.weight, s.alert_vl, s.mitigate_vl, s.decay_per_sec)
+                }
+            };
+            let mut settings = ac.settings(check);
+            if let Some(mode) = mode {
+                settings.mode = Some(parse_mode(mode).ok_or_else(|| {
+                    format!(
+                        "invalid [anticheat.checks.{name}].mode {mode:?}: expected \"off\", \"shadow\", \"alert\", or \"mitigate\""
+                    )
+                })?);
+            }
+            if let Some(enabled) = enabled {
+                settings.enabled = enabled;
+            }
+            if let Some(weight) = weight {
+                if !(weight.is_finite() && weight > 0.0) {
+                    return Err(format!(
+                        "invalid [anticheat.checks.{name}].weight {weight}: must be finite and > 0"
+                    ));
+                }
+                settings.weight = weight;
+            }
+            if let Some(alert_vl) = alert_vl {
+                if !(alert_vl.is_finite() && alert_vl >= 0.0) {
+                    return Err(format!(
+                        "invalid [anticheat.checks.{name}].alert_vl {alert_vl}: must be finite and >= 0"
+                    ));
+                }
+                settings.alert_vl = alert_vl;
+            }
+            if let Some(mitigate_vl) = mitigate_vl {
+                if !(mitigate_vl.is_finite() && mitigate_vl >= 0.0) {
+                    return Err(format!(
+                        "invalid [anticheat.checks.{name}].mitigate_vl {mitigate_vl}: must be finite and >= 0"
+                    ));
+                }
+                settings.mitigate_vl = mitigate_vl;
+            }
+            if settings.mitigate_vl < settings.alert_vl {
+                return Err(format!(
+                    "invalid [anticheat.checks.{name}]: mitigate_vl {} must not be below alert_vl {}",
+                    settings.mitigate_vl, settings.alert_vl
+                ));
+            }
+            if let Some(decay_per_sec) = decay_per_sec {
+                if !(decay_per_sec.is_finite() && decay_per_sec >= 0.0) {
+                    return Err(format!(
+                        "invalid [anticheat.checks.{name}].decay_per_sec {decay_per_sec}: must be finite and >= 0"
+                    ));
+                }
+                settings.decay_per_sec = decay_per_sec;
+            }
+            ac.checks.insert(check, settings);
+        }
+        Ok(ac)
+    }
+
+    /// Strict validation of the `[anticheat]` section, run by
+    /// [`Config::validate`] at load — exactly [`Self::to_engine_config`]'s
+    /// rules, so a typo can never silently fall back to another mode.
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        self.to_engine_config().map(|_| ()).map_err(|e| anyhow::anyhow!(e))
     }
 }
 
@@ -1099,6 +1310,7 @@ impl Config {
             );
         }
         self.bedrock.validate()?;
+        self.anticheat.validate()?;
         Ok(())
     }
 
@@ -2317,5 +2529,146 @@ level = 2
         .unwrap();
         assert!(explicit.bedrock.disable_aim_assist);
         assert!(!explicit.bedrock.emote_offhand_swap);
+    }
+
+    #[test]
+    fn anticheat_global_forms_stay_backward_compatible() {
+        // Absent section: defaults (enabled, shadow, no per-check pins).
+        let cfg: Config = toml::from_str("").unwrap();
+        cfg.anticheat.validate().unwrap();
+        assert!(cfg.anticheat.enabled);
+        assert_eq!(cfg.anticheat.mode, "shadow");
+        assert!(cfg.anticheat.checks.is_empty());
+
+        // Pre-per-check files with only the global keys.
+        for text in [
+            "[anticheat]\nenabled = false\n",
+            "[anticheat]\nmode = \"off\"\n",
+            "[anticheat]\nmode = \"alert\"\n",
+            "[anticheat]\nmode = \"on\"\n", // existing alias spelling
+            "[anticheat]\nenabled = true\nmode = \"MitiGate\"\n",
+        ] {
+            let cfg: Config = toml::from_str(text).unwrap();
+            cfg.validate().unwrap_or_else(|e| panic!("{text:?} must validate: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn anticheat_per_check_forms_parse() {
+        let text = "\
+[anticheat]\nmode = \"shadow\"\n\
+[anticheat.checks]\nfly = \"shadow\"\nspeed = \"alert\"\n\
+[anticheat.checks.reach]\nmode = \"mitigate\"\nweight = 2\nalert_vl = 3.0\n\
+[anticheat.checks.timer]\nenabled = false\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.anticheat.validate().unwrap();
+        assert_eq!(cfg.anticheat.checks["fly"], AnticheatCheckEntry::Mode("shadow".into()));
+        assert_eq!(cfg.anticheat.checks["speed"], AnticheatCheckEntry::Mode("alert".into()));
+        let AnticheatCheckEntry::Settings(reach) = &cfg.anticheat.checks["reach"] else {
+            panic!("reach must parse as a settings table");
+        };
+        assert_eq!(reach.mode.as_deref(), Some("mitigate"));
+        assert_eq!(reach.weight, Some(2.0)); // integer TOML number accepted as f64
+        assert_eq!(reach.alert_vl, Some(3.0));
+        let AnticheatCheckEntry::Settings(timer) = &cfg.anticheat.checks["timer"] else {
+            panic!("timer must parse as a settings table");
+        };
+        assert_eq!(timer.enabled, Some(false));
+        assert!(timer.mode.is_none());
+    }
+
+    #[test]
+    fn anticheat_to_engine_config_applies_per_check_modes() {
+        use beichen_anticheat::config::Mode;
+        let text = "\
+[anticheat]\nmode = \"shadow\"\n\
+[anticheat.checks]\nfly = \"alert\"\n\
+[anticheat.checks.reach]\nmode = \"mitigate\"\nweight = 2\nalert_vl = 3.0\n\
+[anticheat.checks.timer]\nenabled = false\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        let ac = cfg.anticheat.to_engine_config().unwrap();
+        assert_eq!(ac.effective_mode(beichen_anticheat::CheckKind::Fly), Mode::Alert);
+        assert_eq!(ac.effective_mode(beichen_anticheat::CheckKind::Reach), Mode::Mitigate);
+        assert_eq!(ac.effective_mode(beichen_anticheat::CheckKind::Timer), Mode::Off);
+        assert_eq!(ac.effective_mode(beichen_anticheat::CheckKind::Phase), Mode::Shadow);
+        let reach = ac.settings(beichen_anticheat::CheckKind::Reach);
+        assert_eq!(reach.weight, 2.0);
+        assert_eq!(reach.alert_vl, 3.0);
+
+        // Global disabled wins over every per-check pin.
+        let mut disabled = cfg.anticheat.clone();
+        disabled.enabled = false;
+        let ac = disabled.to_engine_config().unwrap();
+        assert_eq!(ac.effective_mode(beichen_anticheat::CheckKind::Reach), Mode::Off);
+    }
+
+    #[test]
+    fn anticheat_validate_rejects_bad_modes_names_and_numbers() {
+        let bad_validate = |text: &str| -> String {
+            let cfg: Config = toml::from_str(text).unwrap();
+            format!("{:#}", cfg.anticheat.validate().unwrap_err())
+        };
+        let err = bad_validate("[anticheat]\nmode = \"banana\"\n");
+        assert!(err.contains("[anticheat].mode"), "{err}");
+
+        let err = bad_validate("[anticheat.checks]\nflyy = \"shadow\"\n");
+        assert!(err.contains("flyy"), "{err}");
+
+        let err = bad_validate("[anticheat.checks]\nfly = \"bogus\"\n");
+        assert!(err.contains("checks.fly"), "{err}");
+
+        let err = bad_validate("[anticheat.checks]\nFly = \"alert\"\nfly = \"shadow\"\n");
+        assert!(err.contains("duplicate"), "{err}");
+
+        for text in [
+            "[anticheat.checks.reach]\nweight = 0.0\n",
+            "[anticheat.checks.reach]\nweight = -1.0\n",
+            "[anticheat.checks.reach]\nweight = nan\n",
+            "[anticheat.checks.reach]\ndecay_per_sec = -0.5\n",
+            "[anticheat.checks.reach]\nalert_vl = 8.0\nmitigate_vl = 3.0\n",
+            "[anticheat.checks.reach]\nmitigate_vl = inf\n",
+        ] {
+            let cfg: Config = toml::from_str(text).unwrap();
+            assert!(cfg.anticheat.validate().is_err(), "{text:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn anticheat_unknown_per_check_key_is_a_parse_error() {
+        // A typo'd settings key must fail loudly, not be ignored.
+        let text = "[anticheat.checks.fly]\nmode = \"shadow\"\nalert_vll = 3.0\n";
+        let err = toml::from_str::<Config>(text).unwrap_err();
+        assert!(format!("{err}").contains("alert_vll"), "{err}");
+    }
+
+    #[test]
+    fn anticheat_validate_accepts_every_check_name() {
+        for check in beichen_anticheat::CheckKind::ALL {
+            let mut ac = AnticheatServerConfig::default();
+            ac.checks.insert(check.name().into(), AnticheatCheckEntry::Mode("alert".into()));
+            ac.validate().unwrap_or_else(|e| panic!("{} must validate: {e:#}", check.name()));
+        }
+    }
+
+    #[test]
+    fn load_rejects_invalid_anticheat_mode() {
+        let dir = temp_dir("bad-anticheat-mode");
+        std::fs::write(dir.join("server.toml"), "[anticheat]\nmode = \"banana\"\n").unwrap();
+        let err = Config::load(&dir.join("server.toml")).unwrap_err();
+        assert!(format!("{err:#}").contains("[anticheat].mode"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_per_check_anticheat_rollout() {
+        let dir = temp_dir("anticheat-rollout");
+        std::fs::write(
+            dir.join("server.toml"),
+            "[anticheat]\nmode = \"shadow\"\n[anticheat.checks]\nfly = \"alert\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("server.toml")).unwrap();
+        assert_eq!(cfg.anticheat.checks["fly"], AnticheatCheckEntry::Mode("alert".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

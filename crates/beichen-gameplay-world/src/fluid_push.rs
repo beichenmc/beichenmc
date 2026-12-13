@@ -21,7 +21,7 @@
 //! pushing; the loaded-chunk pre-check of `hasFluidAndLoaded` is not modelled.
 
 use mc_physics::fluid::entity_current_push;
-use mc_data::math::{Aabb, BlockPos};
+use mc_data::math::{Aabb, BlockPos, Vec3};
 
 use beichen_player::entity::store::EntData;
 
@@ -77,13 +77,86 @@ fn push(server: &mut beichen_state::ServerState, eid: i32, aabb: Aabb, pushed: b
 /// `Entity.updateFluidInteraction` for a projectile that ran its tick and is still flying: an arrow or trident is
 /// pushed unless it is stuck (`tick_arrow` passes `pushed = false` for a stuck tick or a block hit), a throwable
 /// always. Called after the projectile's facing, since `Projectile.updateRotation` reads the velocity before this
-/// (`ThrowableProjectile`).
-pub fn projectile(server: &mut beichen_state::ServerState, eid: i32, pushed: bool) {
-    let Some((kind, pos)) = server.entity_of(eid).map(|e| (e.kind, e.pos)) else { return };
+/// (`ThrowableProjectile`). `pre_pos` is the tick-start position: the water
+/// entry edge (`wasTouchingWater` → touching) is read off it, since the
+/// store keeps no per-entity water flag.
+pub fn projectile(server: &mut beichen_state::ServerState, eid: i32, pushed: bool, pre_pos: Vec3) {
+    let Some(e) = server.entity_of(eid).filter(|e| !e.removed) else { return };
+    let (kind, pos) = (e.kind, e.pos);
     let aabb = crate::vehicle::entity_aabb_of(kind, pos);
     push(server, eid, aabb, pushed);
+    water_entry_splash(server, eid, kind, pre_pos, pos, aabb);
 }
 
+/// `Entity.doWaterSplashEffect` (`Entity`): on the tick the fluid interaction
+/// first finds the projectile in water, the splash sound and bubble particles
+/// draw off the projectile's own `Entity.random`
+/// (`mc_rules::projectile::water_entry_splash`) — unconditionally, traced or
+/// not. The entry edge is the tick-start box out of water and the end box in
+/// it; a stuck arrow does not move, so no edge fires. The first tick is
+/// silent (the initial fluid sample), as in vanilla's spawn tick.
+fn water_entry_splash(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    kind: beichen_player::entity::store::EntityKind,
+    pre_pos: Vec3,
+    pos: Vec3,
+    aabb: Aabb,
+) {
+    let Some((level, tick_count, silent, vel)) =
+        server.entity_of(eid).map(|e| (e.level, e.tick_count, e.silent, e.vel))
+    else {
+        return;
+    };
+    if tick_count <= 1 {
+        return;
+    }
+    let entered_water = {
+        let getter = beichen_player::entity::store::PhysicsWorld {
+            world: &server.level(level).world,
+        };
+        mc_physics::is_in_water(aabb, &getter)
+            && !mc_physics::is_in_water(crate::vehicle::entity_aabb_of(kind, pre_pos), &getter)
+    };
+    if !entered_water {
+        return;
+    }
+    // Derive width at the origin; cancellation near the border must not
+    // round a particle count up and advance the random stream by five draws.
+    let half_width = crate::vehicle::entity_aabb_of(kind, Vec3::ZERO).max_x;
+    let Some((pitch, particles, bubbles, splash)) = server
+        .entity_random(eid)
+        .map(|rng| mc_rules::projectile::water_entry_splash(rng, half_width))
+    else {
+        return;
+    };
+    if !silent {
+        let speed = (vel.x * vel.x + vel.y * vel.y + vel.z * vel.z).sqrt() as f32;
+        let volume = (speed * 0.2).min(1.0);
+        crate::entity_core::broadcast_sound(
+            server,
+            level,
+            "minecraft:entity.generic.splash",
+            Vec3::new(pos.x, aabb.min_y, pos.z),
+            beichen_state::misc_state::SoundSource::Neutral,
+            volume,
+            pitch,
+        );
+    }
+    for (name, spread) in [("minecraft:bubble", bubbles), ("minecraft:splash", splash)] {
+        crate::entity_core::send_particles_at(
+            server,
+            level,
+            pos,
+            mc_protocol::metadata::ParticleOptions::named(name, mc_protocol::metadata::ParticleData::None),
+            particles as i32,
+            spread,
+            0.0,
+            false,
+            None,
+        );
+    }
+}
 
 /// `Entity.updateFluidInteraction` for a non-player store entity (item, experience
 /// orb, arrow, …) over its entity box. Called ahead of the entity's move, as

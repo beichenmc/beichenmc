@@ -19,7 +19,7 @@
 //! invulnerability window absorbs. Staggering by pair index spreads the
 //! swings evenly across ticks instead of spiking every 12th tick.
 //!
-//! `step` runs no server ticks and sends no packets of its own: before a
+//! `step_with_profile` runs no server ticks and sends no packets of its own: before a
 //! pair's swing it re-pins both players to their prepare spots (undoing any
 //! knockback drift from the tick the dispatcher ran in between), zeroes
 //! their velocity, grounds them, faces them at each other, and tops their
@@ -27,6 +27,16 @@
 //! each victim's health around `handle_attack` and returns the number of
 //! swings that dealt positive damage — evidence from the server's own
 //! health values, never a count of swings issued.
+//!
+//! It also holds one `beichen_net::defer_flushes()` scope for the whole
+//! step (never one per pair) and drops it before returning: in
+//! production `Server::tick` defers flushes for the whole tick and
+//! flushes once at tick end, but this step runs before `s.tick()`, so
+//! without the scope every attack/punch frame would wake its writer
+//! immediately, per event. The scope batches this pre-tick traffic the
+//! same way and flushes it once, before `s.tick()` opens its own tick
+//! scope. The flush lands in the step's total (its residual, see
+//! [`StepProfile`]), not in the sustain/handler brackets.
 //!
 //! Requirements: `prepare` runs after every player has entered play and
 //! finished client loading (the dispatcher guarantees this), so the
@@ -37,6 +47,7 @@
 use anyhow::{Result, ensure};
 use beichen_server::gameplay::combat;
 use mc_data::math::Vec3;
+use std::time::Instant;
 
 /// Feet height on `setup_platform`'s stone layer (y = 200).
 const FEET_Y: f64 = 201.0;
@@ -134,11 +145,82 @@ pub fn prepare(s: &mut beichen_testkit::TestServer, n: usize) -> Result<()> {
     Ok(())
 }
 
-/// One swing exchange for `pair` if this tick is its turn: re-pin, sustain,
+/// Per-call `step_with_profile` bracket timings (opt-in; all zero when profiling is off).
+/// Wall is monotonic time; CPU is the calling thread's on-CPU time
+/// (`beichen_profiler::thread_cpu_ns`, `CLOCK_THREAD_CPUTIME_ID`), so
+/// wall minus CPU inside a segment is time that thread spent off-CPU
+/// (blocked or descheduled), not running either segment. The residual is
+/// whatever the bracketed sustain/repin and handler segments do not cover:
+/// skipped-pair iteration, name/`pair_spots` lookups, the entry/exit
+/// checks, and the once-per-step deferred flush dropped after the last
+/// handler bracket (see the module docs). Segments are disjoint
+/// sub-intervals of the total on one thread,
+/// so each residual saturates at zero rather than wrapping if a clock read
+/// ever disagreed.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepProfile {
+    pub sustain_wall_ns: u64,
+    pub handler_wall_ns: u64,
+    pub total_wall_ns: u64,
+    pub sustain_cpu_ns: u64,
+    pub handler_cpu_ns: u64,
+    pub total_cpu_ns: u64,
+}
+
+impl StepProfile {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn residual_wall_ns(&self) -> u64 {
+        self.total_wall_ns
+            .saturating_sub(self.sustain_wall_ns.saturating_add(self.handler_wall_ns))
+    }
+
+    pub fn residual_cpu_ns(&self) -> u64 {
+        self.total_cpu_ns
+            .saturating_sub(self.sustain_cpu_ns.saturating_add(self.handler_cpu_ns))
+    }
+}
+
+/// Segment clock marks: no clock is read at all when profiling is off.
+fn segment_start(profiling: bool) -> (Option<Instant>, u64) {
+    if profiling {
+        (Some(Instant::now()), beichen_profiler::thread_cpu_ns())
+    } else {
+        (None, 0)
+    }
+}
+
+/// One swing exchange per pair whose turn this tick is: re-pin, sustain,
 /// then each partner attacks the other through the real packet handlers.
-/// Returns how many of the (up to) two swings dealt positive damage,
-/// measured as the victim's health drop across `handle_attack`.
-pub fn step(s: &mut beichen_testkit::TestServer, n: usize, t: u32) -> Result<usize> {
+/// Returns how many swings dealt positive damage, measured as each
+/// victim's health drop across `handle_attack`.
+///
+/// Opt-in bracket timings go into a caller-owned (reusable, never
+/// allocated per call) [`StepProfile`]; with `None` no clock is read.
+///
+/// One deferred-flush scope spans the whole step and is dropped
+/// (flushing once) before the total is taken, so the flush cost is in
+/// the reported wall/CPU totals. On an early `?` exit the scope's
+/// `Drop` flushes instead, so no deferred frames leak past this call.
+pub fn step_with_profile(
+    s: &mut beichen_testkit::TestServer,
+    n: usize,
+    t: u32,
+    profile: Option<&mut StepProfile>,
+) -> Result<usize> {
+    // One scope for the whole step (see module docs), not one per pair:
+    // every pair's attack/punch frames batch into one writer wake per
+    // connection, flushed by the drop before the total below — or by
+    // RAII on an early `?` exit, never leaked into the next `s.tick()`.
+    let flush_scope = beichen_net::defer_flushes();
+    let profiling = profile.is_some();
+    let mut prof = profile;
+    if let Some(p) = prof.as_deref_mut() {
+        p.clear();
+    }
+    let step_start = segment_start(profiling);
     ensure!(n >= 2, "pvp needs at least 2 players, got {n}");
     let pairs = n / 2;
     let mut damaging_hits = 0usize;
@@ -154,6 +236,7 @@ pub fn step(s: &mut beichen_testkit::TestServer, n: usize, t: u32) -> Result<usi
         // Sustain first (a death here means something else is hurting the
         // fixtures — fail loudly instead of counting a corpse's swings),
         // then re-pin both partners to their grounded prepare spots.
+        let seg_start = segment_start(profiling);
         for (side, name) in names.iter().enumerate() {
             let health = s.health(name);
             ensure!(
@@ -175,7 +258,14 @@ pub fn step(s: &mut beichen_testkit::TestServer, n: usize, t: u32) -> Result<usi
             p.x_rot = 0.0;
             p.y_rot = yaw_facing(side == 1);
         }
+        if let Some(p) = prof.as_deref_mut() {
+            if let Some(t0) = seg_start.0 {
+                p.sustain_wall_ns += t0.elapsed().as_nanos() as u64;
+            }
+            p.sustain_cpu_ns += beichen_profiler::thread_cpu_ns().saturating_sub(seg_start.1);
+        }
 
+        let seg_start = segment_start(profiling);
         let eids = [s.eid(&names[0]), s.eid(&names[1])];
         for dir in 0..2 {
             let (attacker, victim) = (eids[dir], eids[1 - dir]);
@@ -191,6 +281,62 @@ pub fn step(s: &mut beichen_testkit::TestServer, n: usize, t: u32) -> Result<usi
                 damaging_hits += 1;
             }
         }
+        if let Some(p) = prof.as_deref_mut() {
+            if let Some(t0) = seg_start.0 {
+                p.handler_wall_ns += t0.elapsed().as_nanos() as u64;
+            }
+            p.handler_cpu_ns += beichen_profiler::thread_cpu_ns().saturating_sub(seg_start.1);
+        }
+    }
+    // Drop before totalling so the flush cost is inside
+    // total_wall/total_cpu (hence the residual), not after return.
+    drop(flush_scope);
+    if let Some(p) = prof.as_deref_mut() {
+        if let Some(t0) = step_start.0 {
+            p.total_wall_ns = t0.elapsed().as_nanos() as u64;
+        }
+        p.total_cpu_ns = beichen_profiler::thread_cpu_ns().saturating_sub(step_start.1);
     }
     Ok(damaging_hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StepProfile;
+
+    #[test]
+    fn residual_is_total_minus_bracketed_segments() {
+        let p = StepProfile {
+            sustain_wall_ns: 30,
+            handler_wall_ns: 50,
+            total_wall_ns: 100,
+            sustain_cpu_ns: 20,
+            handler_cpu_ns: 40,
+            total_cpu_ns: 90,
+        };
+        assert_eq!(p.residual_wall_ns(), 20);
+        assert_eq!(p.residual_cpu_ns(), 30);
+    }
+
+    #[test]
+    fn residual_saturates_when_segments_cover_total() {
+        let exact = StepProfile {
+            sustain_wall_ns: 40,
+            handler_wall_ns: 60,
+            total_wall_ns: 100,
+            ..StepProfile::default()
+        };
+        assert_eq!(exact.residual_wall_ns(), 0);
+        let over = StepProfile {
+            sustain_wall_ns: 80,
+            handler_wall_ns: 80,
+            total_wall_ns: 100,
+            sustain_cpu_ns: u64::MAX,
+            handler_cpu_ns: 1,
+            total_cpu_ns: 10,
+        };
+        assert_eq!(over.residual_wall_ns(), 0);
+        assert_eq!(over.residual_cpu_ns(), 0);
+        assert_eq!(StepProfile::default().residual_wall_ns(), 0);
+    }
 }

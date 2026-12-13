@@ -237,6 +237,10 @@ const BASE_GRAVITY: f64 = 0.08;
 const SLOW_FALL_GRAVITY: f64 = 0.01;
 const SPRINT_MULTIPLIER: f64 = 1.3;
 const JUMP_Y: f64 = 0.42;
+/// Max extra downward velocity (blocks/tick) the one-shot ballistic fall correction may
+/// adopt after a prediction mismatch (see `verify_tick_dyn`). Downward-only: no upward,
+/// horizontal, or impulse-derived velocity is ever adopted on mismatch.
+const RECOVERY_MAX_FALL_V_SHIFT: f64 = 0.35;
 
 /// One inbound client movement packet.
 #[derive(Clone, Copy, Debug)]
@@ -446,8 +450,29 @@ pub struct MovementVerifier {
     boat_speed_streak: u32,
     /// Consecutive ticks hovering flat in mid-air.
     air_hover_streak: u32,
-    /// Smooth failure buffer (reduces 1-tick micro-jitter false positives).
-    buffer: f64,
+    /// Smooth horizontal failure buffer (reduces 1-tick micro-jitter false positives).
+    /// Separate from `buffer_v` so a vertical-only edge cannot poison horizontal evidence
+    /// (and vice versa); each decays independently by `cfg.buffer_decay` per clean tick.
+    buffer_h: f64,
+    /// Smooth vertical failure buffer (see `buffer_h`).
+    buffer_v: f64,
+    /// `best.applied` displacement of the most recent grid-verified tick, if any.
+    /// `None` on fast-path returns and after `reset`.
+    last_prediction: Option<Vec3>,
+    /// Server velocity (additive vector or replacement) actually consumed by the winning
+    /// prediction on the most recent tick; only set on an accepted (in-tolerance) match.
+    matched_impulse: Option<Vec3>,
+    /// `(horizontal, vertical)` collision flags of the winning prediction on the most
+    /// recent grid-verified tick; `(false, false)` when unavailable / fast path.
+    prediction_collision: (bool, bool),
+    /// Whether the one-shot ballistic fall correction has been used in the current
+    /// continuous mismatch episode. Latched on use; cleared only by a clean tick, a
+    /// verified exact-support landing, or `reset` — never re-armed mid-episode.
+    fall_recovery_used: bool,
+    /// Combined jump+sprint+axes edge input already granted once and not yet observed in
+    /// `declared_input` (packet-ordering catch-up). Blocks re-granting the same combined
+    /// edge every tick so it stays a one-shot transition allowance, not an always-on input.
+    pending_combined_edge: Option<(i8, i8, bool, bool, bool)>,
     /// Queue of server-sent teleports awaiting client ack.
     pending_teleports: VecDeque<Vec3>,
     /// Queue of server-sent knockback/explosion velocities awaiting client execution.
@@ -522,7 +547,13 @@ impl MovementVerifier {
             boat_hover_streak: 0,
             boat_speed_streak: 0,
             air_hover_streak: 0,
-            buffer: 0.0,
+            buffer_h: 0.0,
+            buffer_v: 0.0,
+            last_prediction: None,
+            matched_impulse: None,
+            prediction_collision: (false, false),
+            fall_recovery_used: false,
+            pending_combined_edge: None,
             pending_teleports: VecDeque::with_capacity(8),
             pending_velocities: VecDeque::with_capacity(8),
             ticks_since_reset: 0,
@@ -566,6 +597,27 @@ impl MovementVerifier {
     /// Take and clear the latest realized-vs-expected horizontal knockback ratio (if any).
     pub fn take_last_kb_ratio(&mut self) -> Option<f32> {
         self.last_kb_ratio.take()
+    }
+
+    /// Winning prediction displacement (`best.applied`) of the most recent grid-verified
+    /// `verify_tick_dyn` call; `None` when that call took a fast path (teleport ack,
+    /// spectator, vehicle/fly/elytra early return, stationary fast path, ...) or after `reset`.
+    pub fn last_prediction(&self) -> Option<Vec3> {
+        self.last_prediction
+    }
+
+    /// Server velocity (additive vector or replacement) consumed by the winning prediction
+    /// on the most recent tick; `None` unless that tick was an accepted in-tolerance match
+    /// that used a pending server impulse. Cleared at the start of every `verify_tick_dyn`
+    /// call and on `reset`.
+    pub(crate) fn matched_impulse(&self) -> Option<Vec3> {
+        self.matched_impulse
+    }
+
+    /// `(horizontal, vertical)` collision flags of the winning prediction on the most
+    /// recent grid-verified tick; `(false, false)` on fast paths / when unavailable.
+    pub(crate) fn prediction_collision(&self) -> (bool, bool) {
+        self.prediction_collision
     }
 
     /// Confirm a monotonic `ClientboundPing` transaction upon receiving `ServerboundPlay::Pong(tx_id)`.
@@ -726,7 +778,13 @@ impl MovementVerifier {
         self.boat_speed_streak = 0;
         self.air_hover_streak = 0;
         self.noslow_streak = 0;
-        self.buffer = 0.0;
+        self.buffer_h = 0.0;
+        self.buffer_v = 0.0;
+        self.last_prediction = None;
+        self.matched_impulse = None;
+        self.prediction_collision = (false, false);
+        self.fall_recovery_used = false;
+        self.pending_combined_edge = None;
         self.pending_velocities.clear();
         self.ticks_since_reset = 0;
         self.alt_climb_vel_y = None;
@@ -763,6 +821,13 @@ impl MovementVerifier {
     ) -> Findings {
         let mut out = Findings::new();
         let is_bedrock = cfg.is_bedrock();
+        // Per-tick diagnostics reset: fast-path returns below leave these cleared.
+        self.last_prediction = None;
+        self.matched_impulse = None;
+        self.prediction_collision = (false, false);
+        // Snapshot before any consumption this tick: the fall correction below is
+        // only eligible when no server impulse was queued at tick start.
+        let kb_queued_at_start = !self.pending_velocities.is_empty();
 
         // 0. Guard non-finite position or rotation before any state update so `self.vel` can never poison to NaN.
         // `MH-080` / `MH-055`: grant a short RTT transition window whenever Speed/Slowness/Levitation
@@ -987,7 +1052,9 @@ impl MovementVerifier {
                 self.fluid_hover_streak = 0;
                 self.air_hover_streak = 0;
                 self.boat_hover_streak = 0;
-                self.buffer = 0.0;
+                self.buffer_h = 0.0;
+                self.buffer_v = 0.0;
+                self.fall_recovery_used = false;
                 self.bedrock_drift_y = 0.0;
                 let clamp_len = v_len(actual_delta);
                 self.vel = if clamp_len > 4.0 {
@@ -1036,7 +1103,9 @@ impl MovementVerifier {
                 self.air_hover_streak = 0;
                 self.boat_hover_streak = 0;
                 self.noslow_streak = 0;
-                self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+                self.buffer_h = (self.buffer_h - cfg.buffer_decay).max(0.0);
+                self.buffer_v = (self.buffer_v - cfg.buffer_decay).max(0.0);
+                self.fall_recovery_used = false;
                 self.last_input = (0, 0, false, false, false);
                 self.vel = Vec3::new(0.0, -0.0784, 0.0);
                 self.alt_climb_vel_y = None;
@@ -1334,7 +1403,9 @@ impl MovementVerifier {
                     self.air_hover_streak = 0;
                     self.fluid_hover_streak = 0;
                     self.bedrock_drift_y = 0.0;
-                    self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+                    self.buffer_h = (self.buffer_h - cfg.buffer_decay).max(0.0);
+                    self.buffer_v = (self.buffer_v - cfg.buffer_decay).max(0.0);
+                    self.fall_recovery_used = false;
                     self.last_half_extents = half;
                     self.was_sneaking = client.sneaking;
                     self.alt_climb_vel_y = None;
@@ -1355,7 +1426,9 @@ impl MovementVerifier {
                 );
                 self.air_hover_streak = 0;
                 self.bedrock_drift_y = 0.0;
-                self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+                self.buffer_h = (self.buffer_h - cfg.buffer_decay).max(0.0);
+                self.buffer_v = (self.buffer_v - cfg.buffer_decay).max(0.0);
+                self.fall_recovery_used = false;
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
                 self.alt_climb_vel_y = None;
@@ -1398,7 +1471,10 @@ impl MovementVerifier {
         }
 
         let mut best: Option<SimResult> = None;
-        let mut exact_hit = false;
+        // Best prediction that used no pending impulse slot. If the overall winner's
+        // impulse match is rejected, carried velocity comes from here instead of being
+        // contaminated by a server velocity the client demonstrably did not apply.
+        let mut best_no_impulse: Option<SimResult> = None;
 
         // `MH-079`: scan the entire player AABB for stuck-in blocks (cobweb/berry/powder snow)
         // like vanilla `Entity.checkInsideBlocks`. On entry/exit boundary ticks, vanilla sets
@@ -1414,6 +1490,39 @@ impl MovementVerifier {
             stuck_now.is_some() != self.was_in_stuck_block || stuck_new.is_some() != stuck_now.is_some();
         let stuck_candidates: [Option<Vec3>; 2] = [stuck_now, None];
         let stuck_count = if stuck_boundary && stuck_now.is_some() { 2 } else { 1 };
+
+        // Grounded takeoff edge: the verifier's carried `on_ground` can lag the client's
+        // physical support by one tick at a ledge (e.g. the previous packet claimed
+        // airborne while standing exactly on the block top). When the old box is in exact
+        // contact with support (a -1e-4 probe neither moves nor penetrates) and the client
+        // rose this tick, also simulate as-grounded so a vanilla jump from that contact is
+        // a legal candidate. Mid-air double jumps fail the exact-contact probe.
+        let grounded_opts: [bool; 2] = if !self.on_ground
+            && self.vel.y <= 0.05
+            && actual_delta.y > 0.05
+            && !in_water
+            && !in_lava
+            && !on_climbable
+            && !new_on_climbable
+        {
+            let (probe_mv, probe_flags) = collide_dyn(
+                old_box,
+                Vec3::new(0.0, -0.0001, 0.0),
+                0.0,
+                false,
+                world,
+                &ctx.extra_boxes,
+                Some(EntityCtx { entity_bottom: self.pos.y, ..ectx }),
+            );
+            if probe_flags.on_ground && probe_mv.y.abs() <= 1.0e-7 {
+                [false, true]
+            } else {
+                [false, false]
+            }
+        } else {
+            [false, false]
+        };
+        let grounded_count = if grounded_opts[1] { 2 } else { 1 };
 
         'outer: for &kb_slot in &kb_slots[..kb_len] {
             let (vel_cands, vel_count) = match kb_slot {
@@ -1452,42 +1561,54 @@ impl MovementVerifier {
             };
 
             for &base_vel in &vel_cands[..vel_count] {
-                for &stuck_opt in &stuck_candidates[..stuck_count] {
-                    let sim = simulate_best_input(
-                        world,
-                        old_box,
-                        self.pos,
-                        base_vel,
-                        self.on_ground,
-                        in_water,
-                        in_lava,
-                        on_climbable,
-                        new_on_climbable,
-                        is_scaffolding,
-                        stuck_opt,
-                        actual_delta,
-                        client,
-                        ctx,
-                        eff_step_height,
-                        self.last_input,
-                        effective_using_item,
-                        ectx,
-                        h_tol,
-                        v_tol,
-                    );
+                for &grounded_override in &grounded_opts[..grounded_count] {
+                    let sim_grounded = self.on_ground || grounded_override;
+                    for &stuck_opt in &stuck_candidates[..stuck_count] {
+                        let sim = simulate_best_input(
+                            world,
+                            old_box,
+                            self.pos,
+                            base_vel,
+                            sim_grounded,
+                            in_water,
+                            in_lava,
+                            on_climbable,
+                            new_on_climbable,
+                            is_scaffolding,
+                            stuck_opt,
+                            actual_delta,
+                            client,
+                            ctx,
+                            eff_step_height,
+                            self.last_input,
+                            effective_using_item,
+                            ectx,
+                            h_tol,
+                            v_tol,
+                            self.pending_combined_edge.is_some(),
+                        );
 
-                    let better = match &best {
-                        None => true,
-                        Some(prev) => sim.score < prev.score,
-                    };
-                    if better {
-                        best = Some(SimResult { kb_slot, ..sim });
-                    }
-                    let fast_h = (h_tol * 0.35).max(5.0e-4);
-                    let fast_v = (v_tol * 0.35).max(5.0e-4);
-                    if sim.err_h <= fast_h && sim.err_v <= fast_v {
-                        exact_hit = true;
-                        break 'outer;
+                        if kb_slot.is_none() {
+                            let better_no = match &best_no_impulse {
+                                None => true,
+                                Some(prev) => sim.score < prev.score,
+                            };
+                            if better_no {
+                                best_no_impulse = Some(sim);
+                            }
+                        }
+                        let better = match &best {
+                            None => true,
+                            Some(prev) => sim.score < prev.score,
+                        };
+                        if better {
+                            best = Some(SimResult { kb_slot, ..sim });
+                        }
+                        let fast_h = (h_tol * 0.35).max(5.0e-4);
+                        let fast_v = (v_tol * 0.35).max(5.0e-4);
+                        if sim.err_h <= fast_h && sim.err_v <= fast_v {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -1495,21 +1616,65 @@ impl MovementVerifier {
         self.was_in_stuck_block = stuck_now.is_some() || stuck_new.is_some();
 
         let best = best.expect("input grid always evaluates at least zero input");
-
-        // Mark consumed knockback if the winning prediction used it.
-        // A non-additive `SetEntityMotion` replaces any earlier queued velocity, so supersede
-        // older pending entries when a later replacement velocity is applied.
-        if let Some(idx) = best.kb_slot {
-            let exp_h = h_len(self.pending_velocities[idx].vec);
-            if exp_h >= 0.08 {
-                let ratio = (h_len(actual_delta) / exp_h).clamp(0.0, 1.5) as f32;
-                self.last_kb_ratio = Some(ratio);
+        self.last_prediction = Some(best.applied);
+        self.prediction_collision = (best.coll_h, best.coll_v);
+        // Combined-edge catch-up: once `declared_input` is observed carrying the granted
+        // combination's axes/sprint/jump bits, the one-shot allowance is spent and cleared.
+        // Until then, *any* combined-edge candidate is blocked in the grid above, so
+        // alternating axes cannot re-grant a fresh one-shot every tick.
+        if let Some(di) = ctx.declared_input
+            && let Some(p) = self.pending_combined_edge
+        {
+            let (dga, dgs) = di.axes();
+            if (dga, dgs) == (p.0, p.1)
+                && (di.sprint || client.sprinting) == p.2
+                && di.jump == p.3
+            {
+                self.pending_combined_edge = None;
             }
-            self.pending_velocities[idx].consumed = true;
-            if !self.pending_velocities[idx].additive {
-                for j in 0..idx {
-                    self.pending_velocities[j].consumed = true;
+        }
+
+        // Consume a pending server velocity only on an accepted (in-tolerance) match.
+        // A bad match that merely picks the impulse slot as closest must not consume it:
+        // the impulse stays queued for a later correct application or the AntiKB deadline
+        // below. On Bedrock, vertical grace envelopes (wind-charge impulse, bubbles, pose)
+        // count as accepted vertical matches; horizontal error is tier-exempt there.
+        let up0 = actual_delta.y - best.applied.y;
+        let down0 = best.applied.y - actual_delta.y;
+        let bedrock_v_grace = is_bedrock
+            && (self.impulse_grace_ticks > 0
+                || self.bubble_up_grace_ticks > 0
+                || self.bubble_down_grace_ticks > 0
+                || self.pose_grace_ticks > 0
+                || self.riptide_grace_ticks > 0);
+        let consumption_good = (is_bedrock || best.err_h <= h_tol)
+            && ((up0 <= v_tol && down0 <= v_tol * 2.0) || bedrock_v_grace);
+        // Winner used an impulse slot but the match was rejected: carried velocity must
+        // come from `best_no_impulse`, never from the unapplied impulse simulation.
+        let impulse_match_failed = best.kb_slot.is_some() && !consumption_good;
+        if consumption_good {
+            // Snapshot by value via `get`: never index the deque by a slot captured
+            // earlier in the tick (expiration pops would shift indices).
+            if let Some(idx) = best.kb_slot
+                && let Some(pv) = self.pending_velocities.get(idx).copied()
+            {
+                let exp_h = h_len(pv.vec);
+                if exp_h >= 0.08 {
+                    let ratio = (h_len(actual_delta) / exp_h).clamp(0.0, 1.5) as f32;
+                    self.last_kb_ratio = Some(ratio);
                 }
+                self.matched_impulse = Some(pv.vec);
+                if let Some(slot) = self.pending_velocities.get_mut(idx) {
+                    slot.consumed = true;
+                }
+                if !pv.additive {
+                    for slot in self.pending_velocities.iter_mut().take(idx) {
+                        slot.consumed = true;
+                    }
+                }
+            }
+            if best.via_combined_edge {
+                self.pending_combined_edge = Some(best.input);
             }
         }
 
@@ -1709,7 +1874,10 @@ impl MovementVerifier {
         }
 
         // On Bedrock, horizontal speed kinematics are exempted and transient vertical/position
-        // rewind drift up to `bds_pos_epsilon` (0.5 blocks) is absorbed without poisoning `buffer`.
+        // rewind drift up to `bds_pos_epsilon` (0.5 blocks) is absorbed without poisoning the
+        // vertical buffer.
+        let h_bad = !is_bedrock && best.err_h > h_tol;
+        let v_bad_tick = up_excess > v_tol || down_excess > v_tol * 2.0;
         let trigger_check = if is_bedrock {
             let vert_err = if up_excess > v_tol {
                 up_excess
@@ -1730,29 +1898,46 @@ impl MovementVerifier {
                 false
             }
         } else {
-            best.err_h > h_tol || up_excess > v_tol || down_excess > v_tol * 2.0
+            h_bad || v_bad_tick
         };
+        let v_bad = if is_bedrock { trigger_check } else { v_bad_tick };
 
-        if trigger_check {
+        // Separate horizontal/vertical buffers: each axis accumulates only its own excess
+        // and decays by at most `cfg.buffer_decay` on a tick clean for that axis. Accumulation
+        // is capped at threshold + 4 so a long cheat burst cannot poison many clean ticks.
+        let buf_cap = cfg.buffer_threshold + 4.0;
+        if h_bad {
+            self.buffer_h = (self.buffer_h + (best.err_h / h_tol).min(4.0)).min(buf_cap);
+        } else {
+            self.noslow_streak = 0;
+            self.buffer_h = (self.buffer_h - cfg.buffer_decay).max(0.0);
+        }
+        if v_bad {
+            // Impossible single-tick vertical launch on Bedrock (> 1.5 blocks above predicted
+            // with no Wind Charge / Riptide / Bubble / Elytra grace) fills the buffer immediately.
+            let v_add = if is_bedrock && up_excess > 1.5 {
+                cfg.buffer_threshold
+            } else {
+                (up_excess.max(0.0) / v_tol)
+                    .max(down_excess.max(0.0) / (v_tol * 2.0))
+                    .min(4.0)
+            };
+            self.buffer_v = (self.buffer_v + v_add).min(buf_cap);
+        } else {
+            self.buffer_v = (self.buffer_v - cfg.buffer_decay).max(0.0);
+        }
+        let flagged_h = h_bad && self.buffer_h >= cfg.buffer_threshold;
+        let flagged_v = v_bad && self.buffer_v >= cfg.buffer_threshold;
+
+        if flagged_h || flagged_v {
             let excess_ratio = if is_bedrock {
-                let eff_up = up_excess.max(0.0);
-                let eff_down = down_excess.max(0.0);
-                (eff_up / v_tol).max(eff_down / (v_tol * 2.0))
+                (up_excess.max(0.0) / v_tol).max(down_excess.max(0.0) / (v_tol * 2.0))
             } else {
                 (best.err_h / h_tol)
                     .max(up_excess.max(0.0) / v_tol)
                     .max(down_excess.max(0.0) / (v_tol * 2.0))
             };
-            // Impossible single-tick vertical launch on Bedrock (> 1.5 blocks above predicted
-            // with no Wind Charge / Riptide / Bubble / Elytra grace) fills buffer immediately.
-            let buf_add = if is_bedrock && up_excess > 1.5 {
-                cfg.buffer_threshold
-            } else {
-                excess_ratio.min(4.0)
-            };
-            self.buffer += buf_add;
-
-            if self.buffer >= cfg.buffer_threshold {
+            {
                 flagged_this_tick = true;
 
                 // Disambiguate which movement check fired.
@@ -1766,7 +1951,7 @@ impl MovementVerifier {
                         actual: h_len(actual_delta),
                         note: "fluid surface walk or unsupported fluid hover",
                     });
-                } else if !is_bedrock && effective_using_item && best.err_h > h_tol && up_excess <= v_tol {
+                } else if flagged_h && !is_bedrock && effective_using_item && best.err_h > h_tol && up_excess <= v_tol {
                     // Check if unslowed input explains the move -> NoSlow.
                     let unslowed = simulate_best_input(
                         world,
@@ -1789,6 +1974,7 @@ impl MovementVerifier {
                         ectx,
                         h_tol,
                         v_tol,
+                        false,
                     );
                     if unslowed.err_h <= h_tol {
                         noslow_carried_vel = Some(unslowed.next_vel);
@@ -1814,7 +2000,7 @@ impl MovementVerifier {
                             note: "horizontal speed exceeds vanilla input-grid prediction",
                         });
                     }
-                } else if up_excess > v_tol {
+                } else if flagged_v && up_excess > v_tol {
                     // Distinguish Step vs Spider vs Fly.
                     if self.on_ground && actual_delta.y > f64::from(eff_step_height) + cfg.step_slack
                         && best.applied.y <= f64::from(eff_step_height) + 1.0e-4
@@ -1851,7 +2037,7 @@ impl MovementVerifier {
                             note: "upward movement unsupported by jump, fluid, or knockback",
                         });
                     }
-                } else if !is_bedrock && best.err_h > h_tol {
+                } else if flagged_h && !is_bedrock && best.err_h > h_tol {
                     if self.effect_grace_ticks == 0 {
                         out.push(Finding {
                             check: CheckKind::Speed,
@@ -1861,7 +2047,7 @@ impl MovementVerifier {
                             note: "horizontal movement exceeds vanilla input-grid prediction",
                         });
                     } else {
-                        self.buffer = (self.buffer - 1.0).max(0.0);
+                        self.buffer_h = (self.buffer_h - 1.0).max(0.0);
                     }
                 } else {
                     out.push(Finding {
@@ -1891,9 +2077,69 @@ impl MovementVerifier {
                 note: "sustained mid-air hover without gravity",
             });
             flagged_this_tick = true;
+        }
+        // Per-axis buffer decay for clean axes already ran above (bounded by cfg.buffer_decay).
+
+        // One-shot ballistic fall correction after a prediction mismatch — the only
+        // velocity ever adopted on mismatch, and only in this narrow shape:
+        // the client fell *faster downward* than predicted (never upward, never a
+        // horizontal acceleration, never an impulse-derived velocity), no server
+        // impulse was queued at tick start, the winning prediction collided with
+        // nothing, and neither position is in fluid/climbable/stuck/levitation.
+        // The correction is the vanilla gravity step of the observed delta,
+        // `(actual_y - g) * 0.98`, bounded to RECOVERY_MAX_FALL_V_SHIFT faster than
+        // predicted and to the terminal bound, validated by a pure-vertical collision
+        // probe, and latched by `fall_recovery_used` to at most once per continuous
+        // mismatch episode (cleared only on a clean tick or exact-support landing).
+        // Triggered findings above are preserved; this only stops a one-tick fall
+        // modelling edge from cascading through the rest of the arc.
+        let mut fall_correction_vel_y: Option<f64> = None;
+        if trigger_check {
+            let down_mismatch = best.applied.y - actual_delta.y;
+            let eligible = !is_bedrock
+                && !kb_queued_at_start
+                && best.kb_slot.is_none()
+                && !impulse_match_failed
+                && actual_delta.y < 0.0
+                && best.applied.y < 0.0
+                && down_mismatch > v_tol
+                && down_mismatch <= RECOVERY_MAX_FALL_V_SHIFT
+                && !best.coll_h
+                && !best.coll_v
+                && !real_on_ground
+                && !in_fluid
+                && !new_in_fluid
+                && !any_climbable
+                && stuck_now.is_none()
+                && best.stuck.is_none()
+                && ctx.levitation_level == 0
+                && !self.fall_recovery_used;
+            if eligible {
+                // Latch first: one attempt per continuous mismatch episode, win or lose.
+                self.fall_recovery_used = true;
+                let (vm, vf) = collide_dyn(
+                    old_box,
+                    Vec3::new(0.0, actual_delta.y, 0.0),
+                    0.0,
+                    false,
+                    world,
+                    &ctx.extra_boxes,
+                    Some(EntityCtx { entity_bottom: self.pos.y, ..ectx }),
+                );
+                if !vf.vertical && !vf.on_ground && (vm.y - actual_delta.y).abs() <= 1.0e-7 {
+                    let eff_g = ctx.effective_gravity(actual_delta.y <= 0.0);
+                    let cand_y = (actual_delta.y - eff_g) * 0.98_f64;
+                    let fall_term = ctx.effective_gravity(false) * 49.0
+                        + ctx.effective_jump_strength()
+                        + f64::from(ctx.jump_boost_level) * 0.1
+                        + 0.5;
+                    if cand_y >= -fall_term && cand_y < best.next_vel.y {
+                        fall_correction_vel_y = Some(cand_y);
+                    }
+                }
+            }
         } else {
-            self.noslow_streak = 0;
-            self.buffer = (self.buffer - cfg.buffer_decay).max(0.0);
+            self.fall_recovery_used = false;
         }
 
         // Update state for the next tick.
@@ -1907,9 +2153,28 @@ impl MovementVerifier {
                     (di.sprint || client.sprinting) && !dsneak && !effective_using_item && dfwd > 0;
                 (dfwd, dstrf, dsprint, di.jump, dsneak)
             }
-            None => best.input,
+            None => {
+                if impulse_match_failed {
+                    best_no_impulse.as_ref().map_or(best.input, |n| n.input)
+                } else {
+                    best.input
+                }
+            }
         };
-        let mut carried_vel = noslow_carried_vel.unwrap_or(best.next_vel);
+        // A rejected impulse match must not contaminate carried velocity with the
+        // unapplied server velocity: fall back to the best no-impulse prediction.
+        let mut carried_vel = if let Some(nv) = noslow_carried_vel {
+            nv
+        } else if impulse_match_failed {
+            best_no_impulse.as_ref().map_or(best.next_vel, |n| n.next_vel)
+        } else {
+            best.next_vel
+        };
+        let carried_alt = if impulse_match_failed {
+            best_no_impulse.as_ref().map_or(best.alt_climb_vel_y, |n| n.alt_climb_vel_y)
+        } else {
+            best.alt_climb_vel_y
+        };
         if post_tp_fall {
             // `MH-077`: synchronize vertical fall speed right after a mid-fall teleport so the
             // remaining fall ticks match vanilla gravity instead of flagging Fly (glide).
@@ -1935,15 +2200,17 @@ impl MovementVerifier {
             self.was_sneaking = client.sneaking;
             self.was_on_soul_sand = on_soul_sand;
         }
-        self.alt_climb_vel_y = best.alt_climb_vel_y;
-        if exact_hit || !flagged_this_tick {
-            self.vel = carried_vel;
-            self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
-        } else {
-            // Do not let a cheated displacement poison the predicted velocity.
-            self.vel = carried_vel;
-            self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
+        self.alt_climb_vel_y = carried_alt;
+        if let Some(cy) = fall_correction_vel_y {
+            carried_vel.y = cy;
         }
+        // Verified exact-support landing resyncs vertical state and re-arms the
+        // one-shot fall correction for the next episode.
+        if touching_ground && real_on_ground {
+            self.fall_recovery_used = false;
+        }
+        self.vel = carried_vel;
+        self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
 
         out
     }
@@ -1978,6 +2245,13 @@ struct SimResult {
     score: f64,
     input: (i8, i8, bool, bool, bool),
     kb_slot: Option<usize>,
+    /// Stuck-in-block modifier used by this simulation (fall correction eligibility).
+    stuck: Option<Vec3>,
+    /// True only for the one-shot combined jump+sprint+axes transition candidate.
+    via_combined_edge: bool,
+    /// `(horizontal, vertical)` collision flags of this simulation's move.
+    coll_h: bool,
+    coll_v: bool,
 }
 
 /// Analytically infer the most likely `(forward, strafe)` key combination from the observed
@@ -2033,6 +2307,7 @@ fn simulate_best_input(
     ectx: EntityCtx,
     h_tol: f64,
     v_tol: f64,
+    combined_edge_blocked: bool,
 ) -> SimResult {
     // Pre-compute invariant ground properties ONCE instead of up to 72x inside `step_player_tick`.
     let pre_block_fric = if was_on_ground {
@@ -2052,9 +2327,12 @@ fn simulate_best_input(
     let fast_v = (v_tol * 0.35).max(5.0e-4);
 
     let mut best: Option<SimResult> = None;
+    // Set only around combined-edge candidate evaluations so the winning `SimResult`
+    // can be marked `via_combined_edge` (one-shot grant bookkeeping lives in the verifier).
+    let eval_via_combined_edge = core::cell::Cell::new(false);
     let mut eval_cand = |cand: (i8, i8, bool, bool, bool)| -> bool {
         let (fwd, strf, sprint, jump, sneak) = cand;
-        let (applied, next_vel, alt_climb_vel_y) = step_player_tick_precomputed(
+        let (applied, next_vel, alt_climb_vel_y, (coll_h, coll_v)) = step_player_tick_precomputed(
             world,
             old_box,
             old_pos,
@@ -2099,6 +2377,10 @@ fn simulate_best_input(
                 score,
                 input: cand,
                 kb_slot: None,
+                stuck,
+                via_combined_edge: eval_via_combined_edge.get(),
+                coll_h,
+                coll_v,
             });
         }
         err_h <= fast_h && err_v <= fast_v
@@ -2139,9 +2421,17 @@ fn simulate_best_input(
             if eval_cand(toggle_jump) {
                 return best.unwrap();
             }
-            if actual_delta.y > 0.05 && (dfwd > 0 || !was_on_ground) && !dsneak && !using_item {
+            if !combined_edge_blocked
+                && actual_delta.y > 0.05
+                && (dfwd > 0 || !was_on_ground)
+                && !dsneak
+                && !using_item
+            {
+                eval_via_combined_edge.set(true);
                 let toggle_sprint_jump = (dfwd, dstrf, !dsprint, !djump, dsneak);
-                if eval_cand(toggle_sprint_jump) {
+                let hit = eval_cand(toggle_sprint_jump);
+                eval_via_combined_edge.set(false);
+                if hit {
                     return best.unwrap();
                 }
             }
@@ -2150,15 +2440,63 @@ fn simulate_best_input(
         if eval_cand(toggle_sneak) {
             return best.unwrap();
         }
+        // Simultaneous jump+sprint+axes onset (e.g. sprint-jump from idle whose
+        // `PlayerInput` arrives after this tick's move packet): the single-bit toggles
+        // and the WASD loop below (sprint/jump locked to declared) cannot express this.
+        // Offer at most three combined candidates built from the inferred axes, and only
+        // when at least two components (axes / sprint / jump) differ from the declared
+        // tuple. While a previously granted combined edge is still awaiting
+        // `declared_input` catch-up, *all* combined candidates are blocked (not just
+        // the identical tuple), so alternating axes cannot re-grant one every tick.
+        if !combined_edge_blocked {
+            let (ef, es) = infer_input_axes(actual_delta, base_vel, client.y_rot);
+            let edge_cands = [
+                (ef, es, true, true, dsneak),
+                (ef, es, dsprint, true, dsneak),
+                (ef, es, true, djump, dsneak),
+            ];
+            eval_via_combined_edge.set(true);
+            for cand in edge_cands {
+                if cand == declared || cand == last_input {
+                    continue;
+                }
+                let mut diffs = 0u32;
+                if (cand.0, cand.1) != (dfwd, dstrf) {
+                    diffs += 1;
+                }
+                if cand.2 != dsprint {
+                    diffs += 1;
+                }
+                if cand.3 != djump {
+                    diffs += 1;
+                }
+                if diffs < 2 {
+                    continue;
+                }
+                if cand.3 && !can_jump {
+                    continue;
+                }
+                if cand.2 && (cand.4 || using_item) {
+                    continue;
+                }
+                if cand.2 && cand.0 <= 0 && was_on_ground {
+                    continue;
+                }
+                if eval_cand(cand) {
+                    return best.unwrap();
+                }
+            }
+            eval_via_combined_edge.set(false);
+        }
         if zero_cand != declared && zero_cand != last_input && eval_cand(zero_cand) {
             return best.unwrap();
         }
-        // Allow 1-tick WASD (+ ground/fluid jump) key-edge transitions when `MovePlayerPos`
-        // arrives ahead of `ServerboundPlayerInput` during PvP strafing/sprint-jumping, while
-        // keeping sprint/sneak locked to the declared/client flags so fake-input sprint,
-        // omni-sprint, and mid-air Fly cheats still fail prediction.
+        // Allow 1-tick WASD key-edge transitions when `MovePlayerPos` arrives
+        // ahead of `ServerboundPlayerInput` during PvP strafing, while keeping
+        // sprint/jump/sneak locked to the declared/client flags (simultaneous
+        // jump+sprint+axes onsets are handled by the one-shot combined edge above)
+        // so fake-input sprint, omni-sprint, and mid-air Fly cheats still fail prediction.
         let allow_sprint = di.sprint || client.sprinting;
-        let try_jump_edge = can_jump && actual_delta.y > 0.05;
         for f in [-1i8, 0, 1] {
             for s in [-1i8, 0, 1] {
                 if (f, s) == (dfwd, dstrf) || (f, s) == (0, 0) {
@@ -2166,9 +2504,6 @@ fn simulate_best_input(
                 }
                 let sp = allow_sprint && !dsneak && !using_item && (f > 0 || !was_on_ground);
                 if eval_cand((f, s, sp, djump, dsneak)) {
-                    return best.unwrap();
-                }
-                if try_jump_edge && eval_cand((f, s, sp, !djump, dsneak)) {
                     return best.unwrap();
                 }
             }
@@ -2273,7 +2608,7 @@ fn step_player_tick(
     } else {
         1.0
     };
-    let (applied, next_vel, _) = step_player_tick_precomputed(
+    let (applied, next_vel, _, _) = step_player_tick_precomputed(
         world,
         old_box,
         old_pos,
@@ -2327,7 +2662,7 @@ fn step_player_tick_precomputed(
     ectx: EntityCtx,
     pre_block_fric: f32,
     pre_jump_factor: f64,
-) -> (Vec3, Vec3, Option<f64>) {
+) -> (Vec3, Vec3, Option<f64>, (bool, bool)) {
     // 1. LivingEntity.aiStep small-velocity clamp.
     if vel.x.abs() < 0.003 { vel.x = 0.0; }
     if vel.y.abs() < 0.003 { vel.y = 0.0; }
@@ -2437,7 +2772,7 @@ fn step_player_tick_precomputed(
                 next_vel.y = 0.300_000_011_920_928_96;
             }
         }
-        return (applied, next_vel, None);
+        return (applied, next_vel, None, (flags.horizontal, flags.vertical));
     }
 
     if in_lava {
@@ -2468,7 +2803,7 @@ fn step_player_tick_precomputed(
                 next_vel.y = 0.300_000_011_920_928_96;
             }
         }
-        return (applied, next_vel, None);
+        return (applied, next_vel, None, (flags.horizontal, flags.vertical));
     }
 
     // 6. Standard air / ground travel (`LivingEntity.travelInAir`).
@@ -2624,7 +2959,7 @@ fn step_player_tick_precomputed(
         None
     };
 
-    (applied, next_vel, alt_climb_vel_y)
+    (applied, next_vel, alt_climb_vel_y, (flags.horizontal, flags.vertical))
 }
 
 #[inline]
@@ -4225,7 +4560,7 @@ mod tests {
         let mut vel = Vec3::ZERO;
         for t in 1..=24u64 {
             let x_rot = if t <= 12 { 65.0_f32 } else { -65.0_f32 };
-            let (applied, next_vel, _) = step_player_tick_precomputed(
+            let (applied, next_vel, _, _) = step_player_tick_precomputed(
                 &pool,
                 player_aabb(pos, swim_ctx.half_extents),
                 pos,
@@ -4287,6 +4622,382 @@ mod tests {
             }
         }
         assert!(caught_fly, "underwater Fly (+0.55 b/t) without bubble column must flag Fly");
+    }
+
+    #[test]
+    fn combined_jump_sprint_axes_edge_one_shot_then_declared_idle_repeat_flags() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let step_ctx = PlayerContext::default();
+        let idle_decl = PlayerContext {
+            declared_input: Some(DeclaredInput::default()),
+            ..Default::default()
+        };
+
+        // Legit: sprint-jump onset from idle; the move packet is evaluated against the
+        // stale all-false declared input (PlayerInput arriving after the move).
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let (a1, nv1) = step_player_tick(
+            &world, player_aabb(v.pos, step_ctx.half_extents), v.pos, Vec3::ZERO, true,
+            false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+            &step_ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let pos1 = v_add(v.pos, a1);
+        let cm1 = ClientMove { pos: pos1, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        let f1 = v.verify_tick(&world, &cm1, &idle_decl, &cfg);
+        assert!(f1.is_empty(), "legit combined jump+sprint+axes edge flagged: {f1:?}");
+        let lp = v.last_prediction().expect("grid tick must expose last_prediction");
+        assert!(v_len(v_sub(lp, a1)) < 1.0e-6, "last_prediction {lp:?} != applied {a1:?}");
+
+        // Declared input catches up next tick and the airborne arc stays clean.
+        let catch_decl = PlayerContext {
+            declared_input: Some(DeclaredInput { forward: true, sprint: true, jump: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut pos = pos1;
+        let mut vel = nv1;
+        for t in 2..=4u64 {
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, step_ctx.half_extents), pos, vel, false,
+                false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+                &step_ctx, EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: t };
+            let f = v.verify_tick(&world, &cm, &catch_decl, &cfg);
+            assert!(f.is_empty(), "post-catchup airborne tick {t} flagged: {f:?}");
+        }
+
+        // Malicious repeat: identical combined onset is granted once, but with declared
+        // input never catching up (always idle) the same edge must not stay always-on:
+        // subsequent sprint-jump cycles flag Fly.
+        let mut v_bad = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let cm1 = ClientMove { pos: pos1, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_bad.verify_tick(&world, &cm1, &idle_decl, &cfg).is_empty(), "first one-shot edge should be granted");
+        let findings = simulate_legit_walk(&world, &mut v_bad, &idle_decl, &cfg, 40, 1, true, Some(12), 0.0);
+        assert!(
+            findings.iter().any(|f| matches!(f.check, CheckKind::Fly | CheckKind::Speed)),
+            "repeated declared-idle sprint-jumps must flag Fly/Speed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn grounded_takeoff_edge_jump_clean_but_midair_double_jump_flags() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // Verifier carried on_ground=false (one-tick lag) while the player stands exactly
+        // on the block top and jumps: the exact-contact takeoff edge must verify clean.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), false);
+        let (a1, nv1) = step_player_tick(
+            &world, player_aabb(v.pos, ctx.half_extents), v.pos, Vec3::ZERO, true,
+            false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+            &ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let mut pos = v_add(v.pos, a1);
+        let mut vel = nv1;
+        let cm1 = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: 1 };
+        let f1 = v.verify_tick(&world, &cm1, &ctx, &cfg);
+        assert!(f1.is_empty(), "grounded takeoff edge jump flagged: {f1:?}");
+        assert!(v.last_prediction().is_some());
+        for t in 2..=5u64 {
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, ctx.half_extents), pos, vel, false,
+                false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+                &ctx, EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: t };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "takeoff-edge arc tick {t} flagged: {f:?}");
+        }
+
+        // Malicious countercase: mid-air double jump (no exact support at the old box,
+        // so no takeoff edge) rising 0.42/tick flags Fly and never Speed (separate buffers).
+        let mut v_bad = MovementVerifier::new(Vec3::new(0.5, 66.0, 0.5), false);
+        let mut caught_fly = false;
+        let mut caught_speed = false;
+        for t in 1..=6u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 66.0 + t as f64 * 0.42, 0.5),
+                y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t,
+            };
+            let f = v_bad.verify_tick(&world, &cm, &ctx, &cfg);
+            caught_fly |= f.contains(CheckKind::Fly);
+            caught_speed |= f.contains(CheckKind::Speed);
+        }
+        assert!(caught_fly, "mid-air double jump must flag Fly");
+        assert!(!caught_speed, "vertical-only cheat must not flag Speed (separate buffers)");
+    }
+
+    #[test]
+    fn fall_velocity_recovery_recovers_arc_and_landing_without_cascade() {
+        let world = FlatWorld::stone();
+        // Raised threshold so the single mismatch tick itself is not a finding; without
+        // recovery the following ticks would accumulate past any threshold and flag Fly.
+        let cfg = MovementConfig { buffer_threshold: 5.0, ..Default::default() };
+        let ctx = PlayerContext::default();
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 67.0, 0.5), false);
+        v.ticks_since_reset = 10; // Ordinary fall, outside post-teleport synchronization.
+        v.vel = Vec3::new(0.0, -0.50, 0.0);
+        // Client actually falls at -0.55 (one missed gravity tick in the predecessor).
+        let mut pos = v.pos;
+        let mut true_vel = Vec3::new(0.0, -0.55, 0.0);
+        let mut on_ground = false;
+        let mut landed = false;
+        for t in 1..=25u64 {
+            let ectx = EntityCtx::moving(pos.y, false);
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, ctx.half_extents), pos, true_vel, on_ground,
+                false, false, false, false, None, 0.0, 0, 0, false, false, false, false,
+                &ctx, ectx,
+            );
+            pos = v_add(pos, a);
+            true_vel = nv;
+            let (_, df) = collide_dyn(player_aabb(pos, ctx.half_extents), Vec3::new(0.0, -0.05, 0.0), 0.0, false, &world, &[], Some(ectx));
+            on_ground = df.on_ground;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground, sprinting: false, sneaking: false, tick: t };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(f.is_empty(), "recovered fall/landing tick {t} flagged: {f:?}");
+            if on_ground && t > 2 {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "fall arc must land within the loop");
+        assert!(!v.fall_recovery_used, "exact-support landing must re-arm the fall correction latch");
+    }
+
+    #[test]
+    fn fall_correction_once_per_episode_and_unbounded_fall_never_adopted() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // First mismatch tick: bounded faster-down adoption (finding still emitted).
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 67.0, 0.5), false);
+        v.ticks_since_reset = 10; // Ordinary fall, outside post-teleport synchronization.
+        v.vel = Vec3::new(0.0, -0.50, 0.0);
+        let (a1, nv1) = step_player_tick(
+            &world, player_aabb(v.pos, ctx.half_extents), v.pos, Vec3::new(0.0, -0.55, 0.0), false,
+            false, false, false, false, None, 0.0, 0, 0, false, false, false, false,
+            &ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let pos1 = v_add(v.pos, a1);
+        let cm1 = ClientMove { pos: pos1, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        let _ = v.verify_tick(&world, &cm1, &ctx, &cfg);
+        assert!((v.vel.y - nv1.y).abs() < 1.0e-6, "bounded fall correction must adopt gravity-stepped vel: {} vs {}", v.vel.y, nv1.y);
+        assert!(v.fall_recovery_used);
+
+        // Second consecutive mismatch tick (another extra -0.06): latch must block re-adoption.
+        let true2 = Vec3::new(0.0, nv1.y - 0.06, 0.0);
+        let (a2, nv2) = step_player_tick(
+            &world, player_aabb(pos1, ctx.half_extents), pos1, true2, false,
+            false, false, false, false, None, 0.0, 0, 0, false, false, false, false,
+            &ctx, EntityCtx::moving(pos1.y, false),
+        );
+        let pos2 = v_add(pos1, a2);
+        let cm2 = ClientMove { pos: pos2, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 2 };
+        let _ = v.verify_tick(&world, &cm2, &ctx, &cfg);
+        let expected_pred = (nv1.y - BASE_GRAVITY) * 0.98;
+        assert!((v.vel.y - expected_pred).abs() < 1.0e-6, "second mismatch must carry predicted vel, got {}", v.vel.y);
+        assert!((v.vel.y - nv2.y).abs() > 0.03, "second mismatch must not adopt the extra fall speed");
+
+        // Unbounded downward cheat: never adopted, still flags Fly (downward branch).
+        let mut v_bad = MovementVerifier::new(Vec3::new(0.5, 80.0, 0.5), false);
+        v_bad.ticks_since_reset = 10;
+        let cm_bad = ClientMove { pos: Vec3::new(0.5, 79.1, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        let f_bad = v_bad.verify_tick(&world, &cm_bad, &ctx, &cfg);
+        assert!(f_bad.contains(CheckKind::Fly), "unbounded fall must flag Fly: {f_bad:?}");
+        assert!(v_bad.vel.y > -0.5, "unbounded fall velocity must never be adopted: {}", v_bad.vel.y);
+        assert!(!v_bad.fall_recovery_used, "out-of-bound mismatch must not consume or set the latch");
+    }
+
+    #[test]
+    fn impulse_consumption_only_on_good_match_pad_explosion_and_diagnostics() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+        let kb = Vec3::new(0.4, 0.4, 0.0);
+
+        // Good match: replacement knockback applied exactly -> consumed, diagnostics set.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v.push_velocity(kb, 1);
+        let (a_kb, _) = step_player_tick(
+            &world, player_aabb(v.pos, ctx.half_extents), v.pos, kb, true,
+            false, false, false, false, None, 0.0, 0, 0, false, false, false, false,
+            &ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let cm = ClientMove { pos: v_add(v.pos, a_kb), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v.verify_tick(&world, &cm, &ctx, &cfg).is_empty());
+        assert_eq!(v.matched_impulse(), Some(kb));
+        assert_eq!(v.prediction_collision(), (false, false));
+
+        // Bad match: knockback slot is closest but an extra +0.3 vertical cheat rides on
+        // top -> the velocity must NOT be consumed and AntiKB must still fire at deadline.
+        let mut v_bad = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v_bad.push_velocity(kb, 1);
+        let bad_pos = v_add(v_add(v_bad.pos, a_kb), Vec3::new(0.0, 0.3, 0.0));
+        let cm_bad = ClientMove { pos: bad_pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        let _ = v_bad.verify_tick(&world, &cm_bad, &ctx, &cfg);
+        assert_eq!(v_bad.matched_impulse(), None, "bad match must not report a matched impulse");
+        assert!(!v_bad.pending_velocities[0].consumed, "bad match must not consume the pending velocity");
+        // Carried velocity must come from the best no-impulse prediction (grounded
+        // accel from rest, next x well under the KB slot's ~0.218), not the failed KB sim.
+        assert!(v_bad.vel.x < 0.18, "failed impulse match contaminated carried vel: {:?}", v_bad.vel);
+        let mut caught_antikb = false;
+        for t in 2..=30u64 {
+            let cm = ClientMove { pos: bad_pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            if v_bad.verify_tick(&world, &cm, &ctx, &cfg).contains(CheckKind::AntiKb) {
+                caught_antikb = true;
+            }
+        }
+        assert!(caught_antikb, "unconsumed knockback after a bad match must still AntiKB at deadline");
+
+        // Pad launch (server replacement velocity, near-vertical) applied cleanly.
+        let mut v_pad = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let pad = Vec3::new(0.0, 1.05, 0.0);
+        v_pad.push_velocity(pad, 1);
+        let (a_pad, nv_pad) = step_player_tick(
+            &world, player_aabb(v_pad.pos, ctx.half_extents), v_pad.pos, pad, true,
+            false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+            &ctx, EntityCtx::moving(v_pad.pos.y, false),
+        );
+        let cm_pad = ClientMove { pos: v_add(v_pad.pos, a_pad), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: 1 };
+        assert!(v_pad.verify_tick(&world, &cm_pad, &ctx, &cfg).is_empty(), "pad launch flagged");
+        assert_eq!(v_pad.matched_impulse(), Some(pad));
+        let mut ppos = cm_pad.pos;
+        let mut pvel = nv_pad;
+        for t in 2..=3u64 {
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(ppos, ctx.half_extents), ppos, pvel, false,
+                false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+                &ctx, EntityCtx::moving(ppos.y, false),
+            );
+            ppos = v_add(ppos, a);
+            pvel = nv;
+            let cm = ClientMove { pos: ppos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: t };
+            assert!(v_pad.verify_tick(&world, &cm, &ctx, &cfg).is_empty(), "pad arc tick {t} flagged");
+        }
+
+        // Explosion (additive impulse) applied cleanly.
+        let mut v_ex = MovementVerifier::new(Vec3::new(0.5, 66.0, 0.5), false);
+        let ex = Vec3::new(0.25, 0.55, 0.1);
+        v_ex.push_explosion_velocity(ex, 1);
+        let (a_ex, _) = step_player_tick(
+            &world, player_aabb(v_ex.pos, ctx.half_extents), v_ex.pos, ex, false,
+            false, false, false, false, None, 0.0, 0, 0, false, false, false, false,
+            &ctx, EntityCtx::moving(v_ex.pos.y, false),
+        );
+        let cm_ex = ClientMove { pos: v_add(v_ex.pos, a_ex), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v_ex.verify_tick(&world, &cm_ex, &ctx, &cfg).is_empty(), "explosion impulse flagged");
+        assert_eq!(v_ex.matched_impulse(), Some(ex));
+    }
+
+    #[test]
+    fn combined_edge_alternating_axes_cannot_regrant() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let step_ctx = PlayerContext::default();
+        let idle_decl = PlayerContext {
+            declared_input: Some(DeclaredInput::default()),
+            ..Default::default()
+        };
+
+        // Grant the first combined sprint-jump edge (forward axes) with stale declared input.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let (a1, nv1) = step_player_tick(
+            &world, player_aabb(v.pos, step_ctx.half_extents), v.pos, Vec3::ZERO, true,
+            false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+            &step_ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let mut pos = v_add(v.pos, a1);
+        let mut vel = nv1;
+        let cm1 = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v.verify_tick(&world, &cm1, &idle_decl, &cfg).is_empty(), "first combined edge granted");
+        assert!(v.pending_combined_edge.is_some());
+
+        // Fly the arc with declared input still idle (never catches up) until landing.
+        let mut tick = 1u64;
+        while pos.y > 64.001 && tick < 30 {
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, step_ctx.half_extents), pos, vel, false,
+                false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+                &step_ctx, EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            tick += 1;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: pos.y <= 64.001, sprinting: false, sneaking: false, tick };
+            let _ = v.verify_tick(&world, &cm, &idle_decl, &cfg);
+        }
+        assert!(pos.y <= 64.001, "arc must land, y={}", pos.y);
+        assert!(v.pending_combined_edge.is_some(), "declared never caught up, edge must stay spent");
+
+        // Alternating-axes abuse: a diagonal sprint-jump onset while the first edge is
+        // still uncaught must not be re-granted via a different tuple.
+        let (a_diag, _) = step_player_tick(
+            &world, player_aabb(pos, step_ctx.half_extents), pos, vel, true,
+            false, false, false, false, None, 0.0, 1, 1, true, true, false, false,
+            &step_ctx, EntityCtx::moving(pos.y, false),
+        );
+        let cm_diag = ClientMove { pos: v_add(pos, a_diag), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: tick + 1 };
+        let f_diag = v.verify_tick(&world, &cm_diag, &idle_decl, &cfg);
+        assert!(
+            f_diag.contains(CheckKind::Fly) || f_diag.contains(CheckKind::Speed),
+            "alternating-axes combined edge must not re-grant: {f_diag:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_fast_path_none_reset_clears_and_speed_only_flags_speed() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // Stationary fast path: prediction diagnostics are None.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        for t in 1..=3u64 {
+            let cm = ClientMove { pos: v.pos, y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: t };
+            assert!(v.verify_tick(&world, &cm, &ctx, &cfg).is_empty());
+        }
+        assert_eq!(v.last_prediction(), None, "fast path must leave last_prediction None");
+        assert_eq!(v.matched_impulse(), None);
+        assert_eq!(v.prediction_collision(), (false, false));
+
+        // Grid tick exposes a prediction; reset clears it (and the separated buffers).
+        let (a, _) = step_player_tick(
+            &world, player_aabb(v.pos, ctx.half_extents), v.pos, v.vel, true,
+            false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+            &ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let cm = ClientMove { pos: v_add(v.pos, a), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: true, sneaking: false, tick: 4 };
+        assert!(v.verify_tick(&world, &cm, &ctx, &cfg).is_empty());
+        assert!(v.last_prediction().is_some());
+        v.reset(v.pos, true);
+        assert_eq!(v.last_prediction(), None);
+        assert_eq!(v.matched_impulse(), None);
+        assert_eq!(v.prediction_collision(), (false, false));
+        assert_eq!((v.buffer_h, v.buffer_v), (0.0, 0.0));
+
+        // Horizontal-only cheat flags Speed, never Fly (separate buffers).
+        let mut v_sp = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut caught_speed = false;
+        let mut caught_fly = false;
+        for t in 1..=3u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5 + t as f64 * 0.5, 64.0, 0.5),
+                y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: true, sneaking: false, tick: t,
+            };
+            let f = v_sp.verify_tick(&world, &cm, &ctx, &cfg);
+            caught_speed |= f.contains(CheckKind::Speed);
+            caught_fly |= f.contains(CheckKind::Fly);
+        }
+        assert!(caught_speed, "horizontal overspeed must flag Speed");
+        assert!(!caught_fly, "horizontal-only cheat must not flag Fly (separate buffers)");
     }
 }
 

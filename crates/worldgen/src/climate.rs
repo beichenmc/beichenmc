@@ -436,6 +436,65 @@ impl Sampler {
             self.weirdness.compute(ctx) as f32,
         )
     }
+
+    /// Batched [`Self::sample`] over exactly 16 `(quart_x, quart_z)` probes
+    /// sharing one `quart_y` (one quart row segment of
+    /// `find_biome_horizontal`): every field first tries the existing
+    /// 16-wide `try_eval_batch16` (the `PaletteSampler` fast path), and if
+    /// the batch evaluator declines any field graph the whole segment
+    /// falls back to direct scalar [`Self::sample`] per probe — the exact
+    /// arithmetic the scalar path uses, with no cached/alternative
+    /// evaluator state. Callers route short segments through the scalar
+    /// path instead of padding lanes.
+    pub(crate) fn sample_segment(
+        &self,
+        quart_y: i32,
+        probes: &[(i32, i32)],
+        out: &mut [TargetPoint],
+    ) {
+        debug_assert_eq!(out.len(), probes.len());
+        if probes.len() != 16 {
+            for (lane, &(quart_x, quart_z)) in probes.iter().enumerate() {
+                out[lane] = self.sample(quart_x, quart_y, quart_z);
+            }
+            return;
+        }
+        let block_y = quart_y << 2;
+        let mut xs = [0i32; 16];
+        let mut zs = [0i32; 16];
+        for (lane, &(quart_x, quart_z)) in probes.iter().enumerate() {
+            xs[lane] = quart_x << 2;
+            zs[lane] = quart_z << 2;
+        }
+        let fields = [
+            &self.temperature,
+            &self.humidity,
+            &self.continentalness,
+            &self.erosion,
+            &self.depth,
+            &self.weirdness,
+        ];
+        let mut columns = [[0.0f32; 16]; 6];
+        let batched = fields.iter().enumerate().all(|(field, function)| {
+            function.try_eval_batch16(&xs, block_y, &zs, &mut columns[field])
+        });
+        if !batched {
+            for (lane, &(quart_x, quart_z)) in probes.iter().enumerate() {
+                out[lane] = self.sample(quart_x, quart_y, quart_z);
+            }
+            return;
+        }
+        for (lane, target) in out.iter_mut().enumerate() {
+            *target = TargetPoint::target(
+                columns[0][lane],
+                columns[1][lane],
+                columns[2][lane],
+                columns[3][lane],
+                columns[4][lane],
+                columns[5][lane],
+            );
+        }
+    }
 }
 
 /// The six bounded quart-density buffers of `MultiNoiseBiomeSource.createResolverForChunk`
@@ -1935,6 +1994,60 @@ mod tests {
             let ref_ns = t.elapsed().as_nanos() as f64 / targets.len() as f64;
             println!(
                 "RTree n={n}: flat {flat_ns:.1} ns/search, build tree {tree_ns:.1} ns/search, recursion it replaced {ref_ns:.1} ns/search; sink {sink}"
+            );
+        }
+    }
+
+    /// Full 16-probe `Sampler::sample_segment`s (negative quart coords,
+    /// non-zero `quart_y`, repeated passes) match scalar `Sampler::sample`
+    /// exactly on the overworld and nether climate fields, and on a sampler
+    /// whose temperature graph the batch evaluator declines (`final_density`
+    /// reaches `Interpolated`/`Beardifier` nodes), where the segment must
+    /// fall back to direct scalar `sample` per probe.
+    #[test]
+    fn sampler_segment_matches_scalar_sample() {
+        let zero = TargetPoint {
+            temperature: 0,
+            humidity: 0,
+            continentalness: 0,
+            erosion: 0,
+            depth: 0,
+            weirdness: 0,
+        };
+        for preset in ["minecraft:overworld", "minecraft:nether"] {
+            let rs = crate::random_state::RandomState::create(preset, 332303982);
+            let sampler = Sampler::from_router(rs.router());
+            for _pass in 0..2 {
+                for quart_y in [-16, 0, 16] {
+                    for start_x in [-100, -7, 0, 12_345] {
+                        let probes: Vec<(i32, i32)> =
+                            (0..16).map(|i| (start_x + i, -999)).collect();
+                        let mut out = [zero; 16];
+                        sampler.sample_segment(quart_y, &probes, &mut out);
+                        for (lane, &(qx, qz)) in probes.iter().enumerate() {
+                            assert_eq!(
+                                out[lane],
+                                sampler.sample(qx, quart_y, qz),
+                                "{preset} pass {_pass} quart_y {quart_y} probe ({qx},{qz})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Unsupported graph: `final_density` is declined by `try_eval_batch16`,
+        // so every segment takes the direct scalar fallback.
+        let rs = crate::random_state::RandomState::create("minecraft:overworld", 332303982);
+        let mut sampler = Sampler::from_router(rs.router());
+        sampler.temperature = rs.router().fields["final_density"].clone();
+        let probes: Vec<(i32, i32)> = (0..16).map(|i| (-100 + i, 999)).collect();
+        let mut out = [zero; 16];
+        sampler.sample_segment(0, &probes, &mut out);
+        for (lane, &(qx, qz)) in probes.iter().enumerate() {
+            assert_eq!(
+                out[lane],
+                sampler.sample(qx, 0, qz),
+                "unsupported probe ({qx},{qz})"
             );
         }
     }

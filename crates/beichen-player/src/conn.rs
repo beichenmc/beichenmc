@@ -90,6 +90,20 @@ impl KeepAliveState {
     /// Maximum time a keepalive challenge may remain unanswered before disconnect (30 s).
     pub const TIMEOUT_MS: i64 = 30_000;
 
+    /// FIFO order matters: a reply to the oldest challenge can already be
+    /// in flight when the new worker adopts the connection.
+    pub fn pending_challenges(&self) -> [Option<(i64, i64)>; 4] {
+        let mut entries = [None; 4];
+        if self.pending_len == 0 && self.pending {
+            entries[0] = Some((self.pending_id, self.sent_ms));
+        } else {
+            for (dst, &pair) in entries.iter_mut().zip(&self.pending_ids[..self.pending_len as usize]) {
+                *dst = Some(pair);
+            }
+        }
+        entries
+    }
+
     /// Record a newly sent keepalive challenge `(id, now_ms)`.
     pub fn record_sent(&mut self, id: i64, now_ms: i64) {
         let len = self.pending_len as usize;

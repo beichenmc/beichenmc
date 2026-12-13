@@ -1,6 +1,6 @@
 //! Tick fault path (`tick::run_loop`, `tick::run_bounded`): a panic inside a
 //! tick section ends the loop with `Err(TickPanic)` and hands the `Server`
-//! back for the bounded fault save, and a wedged save is abandoned at its
+//! back for a bounded drain of committed work, and a wedged drain is abandoned at its
 //! budget. The process-level exit (non-zero, watchdog halt) cannot be asserted
 //! in-process; it is checked with `BEICHEN_DEBUG_TICK_FAULT`.
 
@@ -55,7 +55,7 @@ fn panic_in_tick_hook_ends_run_loop_with_error() {
     );
     // The stop flag is raised so the watchdog thread winds down.
     assert!(h.server.core.stopping.load(Ordering::Relaxed));
-    // The caller still owns the `Server` (the fault save runs on it).
+    // The caller still owns the `Server`; production drains only committed work.
     assert_eq!(h.server.core.tick_count, 4);
 }
 
@@ -88,8 +88,7 @@ fn run_bounded_reports_done_panic_and_timeout() {
 /// `Server::game_hook_tick`) and records its `on_shutdown`.
 struct TickPanicMode;
 
-/// `on_shutdown` invocations. The fault save must run the mode's shutdown exactly
-/// once: twice would let a mode flush a save file twice, and zero is the BMC-42 bug.
+/// Count explicit shutdown invocations by an embedding host.
 static MODE_SHUTDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl beichen_server::gameplay::GameMode for TickPanicMode {
@@ -107,7 +106,7 @@ impl beichen_server::gameplay::GameMode for TickPanicMode {
 }
 
 /// A panic inside a hook site that has the game taken out must leave the mode in
-/// `Server::game`, so the fault save's `run_stop_hooks` still reaches
+/// `Server::game`, so an embedding host's explicit `run_stop_hooks` still reaches
 /// `game.on_shutdown`. Before the slot restored itself, `server.game` stayed
 /// `None` and the mode's shutdown never ran.
 #[test]
@@ -122,10 +121,11 @@ fn a_recoverable_tick_panic_keeps_the_game_for_on_shutdown() {
     assert_eq!(err.message, "forced mode tick panic");
     assert!(h.server.services.game.is_some(), "the taken game must be back in the slot after the panic");
 
+    assert_eq!(MODE_SHUTDOWNS.load(Ordering::Relaxed), 0, "fault recovery must not run guest hooks");
     tick::save_on_stop(&mut h.server);
     assert_eq!(
         MODE_SHUTDOWNS.load(Ordering::Relaxed),
         1,
-        "the fault save must run the mode's on_shutdown exactly once"
+        "an explicit stop must run the mode's on_shutdown exactly once"
     );
 }

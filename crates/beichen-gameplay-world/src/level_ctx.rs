@@ -27,9 +27,11 @@ use beichen_state::ServerState;
 /// `Server` fields so the level can be `&mut` while the rest stays shared.
 pub struct LevelCtx<'a> {
     pub level: &'a mut Level,
-    /// Players in this level, snapshotted at ctx construction
-    /// (`DistanceManager`-style residency/sim-range probes).
-    pub probes: &'a [PlayerProbe],
+    /// Optional explicit player probes for synthetic/world-only callers (such as
+    /// `level_parallel` tests). When `None` (all live [`level_ctx`] calls),
+    /// probe-reading `LevelAccess` methods query `self.players` live on demand
+    /// so constructing a `LevelCtx` is O(1) and never snapshots stale state.
+    pub probes: Option<&'a [PlayerProbe]>,
     /// Read-only per-tick simulation constants (`TickContext`).
     pub sim: beichen_state::player_view::TickContext<'a>,
     /// The server's player records — `WardenSpawnTracker.tryWarn`
@@ -333,7 +335,14 @@ impl LevelAccess for LevelCtx<'_> {
     }
 
     fn any_player(&self, f: &mut dyn FnMut(&PlayerProbe) -> bool) -> bool {
-        self.probes.iter().any(f)
+        if let Some(probes) = self.probes {
+            return probes.iter().any(f);
+        }
+        let level_id = self.level.id;
+        self.players
+            .values()
+            .filter(|p| p.level == level_id)
+            .any(|p| f(&player_to_probe(p)))
     }
 
     /// `ChestBlockEntity.getOpenCount` (`ChestBlockEntity`) reads the opener count of
@@ -343,7 +352,25 @@ impl LevelAccess for LevelCtx<'_> {
     /// was clicked (`ChestBlock`'s `DoubleBlockCombiner`, `ChestBlock`) — hence both
     /// cells. `TrappedChestBlock.ownSignal` (`TrappedChestBlock`) is the only reader.
     fn chest_open_count(&self, pos: BlockPos) -> i32 {
-        self.probes.iter().filter(|p| p.open_chest.is_some_and(|(a, b)| a == pos || b == pos)).count() as i32
+        if let Some(probes) = self.probes {
+            return probes
+                .iter()
+                .filter(|p| p.open_chest.is_some_and(|(a, b)| a == pos || b == pos))
+                .count() as i32;
+        }
+        let level_id = self.level.id;
+        self.players
+            .values()
+            .filter(|p| {
+                p.level == level_id
+                    && p.open_menu.as_ref().is_some_and(|m| match m.kind {
+                        beichen_menu::MenuKind::Chest { pos: a, pos2, .. } => {
+                            a == pos || pos2.unwrap_or(a) == pos
+                        }
+                        _ => false,
+                    })
+            })
+            .count() as i32
     }
 
     fn cat_sitting_on_chest(&self, pos: BlockPos) -> bool {
@@ -518,6 +545,7 @@ impl LevelAccess for LevelCtx<'_> {
         (crate::host::upcalls().warden_try_warn)(
             self.players,
             &self.level.entities,
+            self.level.id,
             self.probes,
             pos,
             trigger,
@@ -525,8 +553,19 @@ impl LevelAccess for LevelCtx<'_> {
     }
     fn for_each_player_chunk(&self, f: &mut dyn FnMut(ChunkPos)) {
         let spectators_load = spectators_load_chunks(self.sim.gamerules, self.sim.knobs);
-        for cp in ticket_player_chunks(self.probes, spectators_load) {
-            f(cp);
+        if let Some(probes) = self.probes {
+            for cp in ticket_player_chunks(probes, spectators_load) {
+                f(cp);
+            }
+            return;
+        }
+        let level_id = self.level.id;
+        for p in self.players.values() {
+            if p.level == level_id
+                && (spectators_load || p.gamemode != beichen_player::GAMEMODE_SPECTATOR)
+            {
+                f(p.chunk_pos());
+            }
         }
     }
 
@@ -540,7 +579,17 @@ impl LevelAccess for LevelCtx<'_> {
         let sim = self.sim.simulation_distance;
         let spectators_load = spectators_load_chunks(self.sim.gamerules, self.sim.knobs);
         let world = &mut self.level.world;
-        world.refresh_tickets(ticket_player_chunks(self.probes, spectators_load), sim);
+        if let Some(probes) = self.probes {
+            world.refresh_tickets(ticket_player_chunks(probes, spectators_load), sim);
+            return;
+        }
+        let level_id = self.level.id;
+        let chunks = self.players.values().filter_map(move |p| {
+            (p.level == level_id
+                && (spectators_load || p.gamemode != beichen_player::GAMEMODE_SPECTATOR))
+                .then(|| p.chunk_pos())
+        });
+        world.refresh_tickets(chunks, sim);
     }
     /// `LootModifierListener.onBlockDropItem` — the mode rewrites the drop
     /// list in place. No killer/tool context exists on this path (vanilla's
@@ -1224,30 +1273,36 @@ impl<'a> LevelCtx<'a> {
     }
 }
 
+/// Convert a live [`beichen_player::Player`] into a [`PlayerProbe`] on demand.
+#[inline]
+fn player_to_probe(p: &beichen_player::Player) -> PlayerProbe {
+    PlayerProbe {
+        eid: p.eid,
+        pos: p.pos,
+        chunk: p.chunk_pos(),
+        spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
+        creative: p.gamemode == beichen_player::GAMEMODE_CREATIVE,
+        alive: !p.dead,
+        sneaking: p.input_shift,
+        open_chest: p.open_menu.as_ref().and_then(|m| match m.kind {
+            beichen_menu::MenuKind::Chest { pos, pos2, .. } => {
+                Some((pos, pos2.unwrap_or(pos)))
+            }
+            _ => None,
+        }),
+    }
+}
+
 /// Build a [`LevelCtx`] over level `id` by split-borrowing [`ServerState`].
+///
+/// Constructing a `LevelCtx` is O(1): it drains replaced container counters
+/// only when `world.has_replaced_block_entities()` is true, and never builds a
+/// per-call `PlayerProbe` snapshot. Probe-reading `LevelAccess` methods query
+/// `self.players` live on demand.
 pub fn level_ctx(state: &mut ServerState, id: LevelId) -> LevelCtx<'_> {
-    crate::containers::forget_replaced_container_counters(state, id);
-    state.worlds.probe_scratch.clear();
-    state
-        .worlds
-        .probe_scratch
-        .extend(state.players.players.values().filter_map(|p| {
-            (p.level == id).then(|| PlayerProbe {
-                eid: p.eid,
-                pos: p.pos,
-                chunk: p.chunk_pos(),
-                spectator: p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
-                creative: p.gamemode == beichen_player::GAMEMODE_CREATIVE,
-                alive: !p.dead,
-                sneaking: p.input_shift,
-                open_chest: p.open_menu.as_ref().and_then(|m| match m.kind {
-                    beichen_menu::MenuKind::Chest { pos, pos2, .. } => {
-                        Some((pos, pos2.unwrap_or(pos)))
-                    }
-                    _ => None,
-                }),
-            })
-        }));
+    if state.level(id).world.has_replaced_block_entities() {
+        crate::containers::forget_replaced_container_counters(state, id);
+    }
     let li = id.0 as usize;
     let (core, worlds, players, services, effects) = state.split_mut();
     let level = &mut worlds.levels[li];
@@ -1270,7 +1325,7 @@ pub fn level_ctx(state: &mut ServerState, id: LevelId) -> LevelCtx<'_> {
     };
     LevelCtx {
         level,
-        probes: &worlds.probe_scratch,
+        probes: None,
         sim,
         players: &mut players.players,
         next_eid: &mut core.next_eid,

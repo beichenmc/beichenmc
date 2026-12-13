@@ -75,6 +75,13 @@ pub fn add_loaded_entity(
 /// `entityTickList` — drain `spawn_requests`, tick every non-player entity
 /// (spawn order = insertion order), discard the dead.
 pub fn tick(server: &mut beichen_state::ServerState) {
+    #[cfg(feature = "fleet-profile")]
+    crate::mobs::parallel::reset_last_entity_profile();
+    #[cfg(feature = "fleet-profile")]
+    let (pre_t0, pre_c0) = (
+        std::time::Instant::now(),
+        beichen_world::fork_join::thread_cpu_ns(),
+    );
     // LevelCtx moves players during piston ticks without access to the mob index.
     server.mob_ai_players_changed();
     crate::mobs::villagers::drain_job_site_notifications(server);
@@ -83,6 +90,8 @@ pub fn tick(server: &mut beichen_state::ServerState) {
     server.drain_spawn_requests();
     for li in 0..server.worlds().levels.len() {
         let lid = server.worlds().levels[li].id;
+        #[cfg(feature = "fleet-profile")]
+        let mut pre_recorded = (0u64, 0u64);
         if server.worlds().levels[li].entities_tick() && !server.worlds().levels[li].entities.is_empty()
         {
             let tick_count = server.core().tick_count;
@@ -114,6 +123,13 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             let use_parallel = server.tier2().is_active()
                 && ent_count >= crate::mobs::parallel::PARALLEL_ENTITY_THRESHOLD
                 && server.core().tickrate.runs_normally();
+            #[cfg(feature = "fleet-profile")]
+            if li == 0 {
+                pre_recorded = (
+                    pre_t0.elapsed().as_nanos() as u64,
+                    beichen_world::fork_join::thread_cpu_ns().saturating_sub(pre_c0),
+                );
+            }
             if use_parallel {
                 crate::mobs::parallel::tick_level_entities_parallel(server, li, lid);
             } else {
@@ -153,6 +169,11 @@ pub fn tick(server: &mut beichen_state::ServerState) {
                 }
             }
         }
+        #[cfg(feature = "fleet-profile")]
+        let (dead_t0, dead_c0) = (
+            std::time::Instant::now(),
+            beichen_world::fork_join::thread_cpu_ns(),
+        );
         server.flush_entity_effects();
         let dead: Vec<i32> = server
             .level(lid)
@@ -165,6 +186,13 @@ pub fn tick(server: &mut beichen_state::ServerState) {
         for eid in dead {
             remove_entity(server, eid);
         }
+        #[cfg(feature = "fleet-profile")]
+        crate::mobs::parallel::record_entity_outer_profile(
+            pre_recorded.0,
+            pre_recorded.1,
+            dead_t0.elapsed().as_nanos() as u64,
+            beichen_world::fork_join::thread_cpu_ns().saturating_sub(dead_c0),
+        );
     }
     beichen_state::tick_phase::clear_work();
 }

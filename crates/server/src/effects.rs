@@ -351,27 +351,32 @@ impl crate::server::Server {
                             Some(beichen_player::entity::store::EntData::Mob(m)) => (
                                 matches!(m.variant, beichen_player::entity::living::MobVariant::Warden { .. }),
                                 matches!(m.type_name(), "minecraft:turtle" | "minecraft:bat")
-                                    && state.block().name() == "minecraft:turtle_egg",
+                                    && beichen_world::blocks::step_on::classify(state)
+                                        == beichen_world::blocks::step_on::StepOnKind::TurtleEgg,
                             ),
                             _ => (false, false),
                         };
                         let effect = if egg_immune {
                             beichen_world::blocks::step_on::StepOnEffect::Nothing
                         } else {
-                            beichen_world::blocks::step_on::step_on(
-                                &mut self.level_ctx(level),
-                                on_pos,
-                                state,
-                                beichen_world::blocks::step_on::Stepper {
-                                    stepping_carefully: false,
-                                    living: true,
-                                    player: false,
-                                    warden,
-                                    delta,
-                                    position: pos,
-                                    entity: eid,
-                                },
-                            )
+                            let stepper = beichen_world::blocks::step_on::Stepper {
+                                stepping_carefully: false,
+                                living: true,
+                                player: false,
+                                warden,
+                                delta,
+                                position: pos,
+                                entity: eid,
+                            };
+                            match beichen_world::blocks::step_on::try_step_on_pure(state, stepper) {
+                                Some(effect) => effect,
+                                None => beichen_world::blocks::step_on::step_on(
+                                    &mut self.level_ctx(level),
+                                    on_pos,
+                                    state,
+                                    stepper,
+                                ),
+                            }
                         };
                         beichen_combat::health::apply_step_on_effect(self, eid, pos, effect);
                     }

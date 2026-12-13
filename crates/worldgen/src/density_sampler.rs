@@ -3,7 +3,297 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::density::{Axis, DensityFunction, FunctionContext, Node, TilingMode};
+use crate::density::{
+    Axis, BinaryKind, DensityFunction, FunctionContext, Node, TilingMode, UnaryKind,
+};
+
+/// Direction of a node's value as Y varies at fixed `(x, z)`, classified
+/// structurally from `depends_on_axis` (mirrors the `NoiseChunk` bulk
+/// plan): used to derive exact positive-Y bands for monotone inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SamplerYDir {
+    None,
+    Inc,
+    Dec,
+    Const,
+    Any,
+}
+
+fn sampler_ydir_flip(d: SamplerYDir) -> SamplerYDir {
+    match d {
+        SamplerYDir::Inc => SamplerYDir::Dec,
+        SamplerYDir::Dec => SamplerYDir::Inc,
+        other => other,
+    }
+}
+
+fn sampler_ydir_combine(a: SamplerYDir, b: SamplerYDir) -> SamplerYDir {
+    match (a, b) {
+        (SamplerYDir::Const, other) | (other, SamplerYDir::Const) => other,
+        (SamplerYDir::Inc, SamplerYDir::Inc) => SamplerYDir::Inc,
+        (SamplerYDir::Dec, SamplerYDir::Dec) => SamplerYDir::Dec,
+        _ => SamplerYDir::None,
+    }
+}
+
+/// Children of `node` in `out` (at most 4); `IntervalSelect` functions and
+/// spline coordinates are handled by callers directly. `usize::MAX` marks
+/// those two shapes.
+fn sampler_small_children(node: &Node, out: &mut [u32; 4]) -> usize {
+    match node {
+        Node::Unary(_, a)
+        | Node::BinaryConst(_, a, _, _)
+        | Node::Clamp { input: a, .. }
+        | Node::Slice { input: a, .. }
+        | Node::BlendDensity(a)
+        | Node::Cache(a)
+        | Node::Interpolated { input: a, .. } => {
+            out[0] = *a;
+            1
+        }
+        Node::Binary(_, a, b) | Node::Pow { base: a, exponent: b } => {
+            out[0] = *a;
+            out[1] = *b;
+            2
+        }
+        Node::Round { input: a, multiple: b, .. } => {
+            out[0] = *a;
+            out[1] = *b;
+            2
+        }
+        Node::Lerp { alpha, first, second } => {
+            out[0] = *alpha;
+            out[1] = *first;
+            out[2] = *second;
+            3
+        }
+        Node::RangeChoice {
+            input,
+            when_in_range,
+            when_out_of_range,
+            ..
+        } => {
+            out[0] = *input;
+            out[1] = *when_in_range;
+            out[2] = *when_out_of_range;
+            3
+        }
+        Node::FindTopSurface {
+            density, upper_bound, ..
+        } => {
+            out[0] = *density;
+            out[1] = *upper_bound;
+            2
+        }
+        Node::Noise { shift_x, shift_z, .. } => {
+            let mut n = 0;
+            if let Some(s) = shift_x {
+                out[n] = *s;
+                n += 1;
+            }
+            if let Some(s) = shift_z {
+                out[n] = *s;
+                n += 1;
+            }
+            n
+        }
+        Node::IntervalSelect { .. } | Node::Spline(_) => usize::MAX,
+        Node::Constant(_)
+        | Node::Gradient { .. }
+        | Node::Shift { .. }
+        | Node::BlendAlpha
+        | Node::BlendOffset
+        | Node::Beardifier
+        | Node::OldBlendedNoise(_)
+        | Node::EndIsland(_)
+        | Node::DistanceToPoint { .. } => 0,
+    }
+}
+
+fn sampler_y_dirs(function: &DensityFunction) -> Vec<SamplerYDir> {
+    let n = function.node_count();
+    let mut dir = vec![SamplerYDir::None; n];
+    let mut mono_finite = vec![false; n];
+    for i in 0..n {
+        let idx = i as u32;
+        let node = function.node(idx);
+        // Provably-finite guard (mirrors the `NoiseChunk` bulk plan):
+        // finite compiler bounds, never NaN, hereditary over every child,
+        // finite `BinaryConst` constants, and a bounded `Lerp` alpha.
+        // `Min`/`Max` mask a NaN operand at the band's i32 extremes, so
+        // finite extreme probes alone cannot license a binary search over
+        // an interior that switches operands (e.g. `min(0 * (100 * big
+        // ramp), 10)` is `10, 0, 10`). Finite subtrees keep their claims.
+        let mut finite = function.min_value(idx).is_finite()
+            && function.max_value(idx).is_finite()
+            && !function.may_be_nan(idx);
+        if let Node::BinaryConst(_, _, c, _) = node {
+            if !c.is_finite() {
+                finite = false;
+            }
+        }
+        if let Node::Lerp { alpha, .. } = node {
+            if !function.min_value(*alpha).is_finite()
+                || !function.max_value(*alpha).is_finite()
+            {
+                finite = false;
+            }
+        }
+        if finite {
+            finite = match node {
+                Node::IntervalSelect { input, functions, .. } => {
+                    mono_finite[*input as usize]
+                        && functions.iter().all(|&f| mono_finite[f as usize])
+                }
+                Node::Spline(sp) => sp
+                    .headers
+                    .iter()
+                    .all(|h| mono_finite[h.coordinate as usize]),
+                _ => {
+                    let mut kk = [0u32; 4];
+                    let c = sampler_small_children(node, &mut kk);
+                    kk[..c].iter().all(|&ch| mono_finite[ch as usize])
+                }
+            };
+        }
+        mono_finite[i] = finite;
+        dir[i] = if !function.depends_on_axis(idx, Axis::Y) {
+            SamplerYDir::Const
+        } else {
+            match node {
+                Node::Constant(_) => SamplerYDir::Const,
+                Node::Gradient {
+                    axis,
+                    tiling,
+                    from_coordinate,
+                    to_coordinate,
+                    from_value,
+                    to_value,
+                } => {
+                    if *axis != Axis::Y {
+                        SamplerYDir::Const
+                    } else if *tiling == TilingMode::ClampToEdge
+                        && *from_coordinate < *to_coordinate
+                        && from_value.is_finite()
+                        && to_value.is_finite()
+                        && (to_value - from_value).is_finite()
+                    {
+                        if from_value < to_value {
+                            SamplerYDir::Inc
+                        } else if from_value > to_value {
+                            SamplerYDir::Dec
+                        } else {
+                            SamplerYDir::Const
+                        }
+                    } else {
+                        SamplerYDir::None
+                    }
+                }
+                Node::Slice { axis, input, .. } => {
+                    if *axis == Axis::Y {
+                        SamplerYDir::Const
+                    } else {
+                        dir[*input as usize]
+                    }
+                }
+                Node::Cache(input) => dir[*input as usize],
+                Node::Unary(UnaryKind::Negate, a) => sampler_ydir_flip(dir[*a as usize]),
+                Node::BinaryConst(kind, other, c, value_is_left) => {
+                    let d = dir[*other as usize];
+                    if !c.is_finite() {
+                        SamplerYDir::None
+                    } else {
+                        match (kind, *value_is_left) {
+                            (BinaryKind::Add, _) => d,
+                            (BinaryKind::Sub, false) => d,
+                            (BinaryKind::Sub, true) => sampler_ydir_flip(d),
+                            (BinaryKind::Mul, _) => {
+                                if *c == 0.0 {
+                                    // `0 * x` is constant only for finite
+                                    // `x`; `0 * inf`/`NaN` is NaN, and a
+                                    // non-monotone `x` can be finite at both
+                                    // extremes yet non-finite between them
+                                    // (mirrors the `NoiseChunk` bulk plan).
+                                    if d == SamplerYDir::None {
+                                        SamplerYDir::None
+                                    } else {
+                                        SamplerYDir::Const
+                                    }
+                                } else if *c > 0.0 {
+                                    d
+                                } else {
+                                    sampler_ydir_flip(d)
+                                }
+                            }
+                            (BinaryKind::Div, false) => {
+                                if *c == 0.0 {
+                                    SamplerYDir::None
+                                } else if *c > 0.0 {
+                                    d
+                                } else {
+                                    sampler_ydir_flip(d)
+                                }
+                            }
+                            (BinaryKind::Div, true) => SamplerYDir::None,
+                            (BinaryKind::Min | BinaryKind::Max, _) => d,
+                        }
+                    }
+                }
+                Node::Binary(kind, a, b) => {
+                    let (da, db) = (dir[*a as usize], dir[*b as usize]);
+                    match kind {
+                        BinaryKind::Add => sampler_ydir_combine(da, db),
+                        BinaryKind::Sub => sampler_ydir_combine(da, sampler_ydir_flip(db)),
+                        BinaryKind::Mul => {
+                            // `Const * None` is not monotone (the old arm
+                            // claimed `Any`): a non-monotone factor stays
+                            // non-monotone under a non-zero constant scale,
+                            // and zero maps non-finite interiors to NaN.
+                            // Mirrors the `NoiseChunk` bulk plan.
+                            match (da, db) {
+                                (SamplerYDir::Const, SamplerYDir::Const) => {
+                                    SamplerYDir::Const
+                                }
+                                (SamplerYDir::Const, SamplerYDir::Inc | SamplerYDir::Dec | SamplerYDir::Any)
+                                | (SamplerYDir::Inc | SamplerYDir::Dec | SamplerYDir::Any, SamplerYDir::Const) => {
+                                    SamplerYDir::Any
+                                }
+                                _ => SamplerYDir::None,
+                            }
+                        }
+                        BinaryKind::Div => {
+                            // `None / Const` is not monotone either; only a
+                            // monotone numerator over a Y-constant
+                            // denominator qualifies (`Any`).
+                            match (da, db) {
+                                (SamplerYDir::Const, SamplerYDir::Const) => {
+                                    SamplerYDir::Const
+                                }
+                                (SamplerYDir::Inc | SamplerYDir::Dec | SamplerYDir::Any, SamplerYDir::Const) => {
+                                    SamplerYDir::Any
+                                }
+                                _ => SamplerYDir::None,
+                            }
+                        }
+                        BinaryKind::Min | BinaryKind::Max => sampler_ydir_combine(da, db),
+                    }
+                }
+                Node::Clamp { input, min, max } => {
+                    if min.is_finite() && max.is_finite() && min <= max {
+                        dir[*input as usize]
+                    } else {
+                        SamplerYDir::None
+                    }
+                }
+                _ => SamplerYDir::None,
+            }
+        };
+        if !mono_finite[i] {
+            dir[i] = SamplerYDir::None;
+        }
+    }
+    dir
+}
 
 type Position = (i32, i32, i32);
 type LerpMemo = (Position, [f32; 4], f32, f32);
@@ -740,6 +1030,56 @@ impl PointDensitySampler {
                 }
             }
         }
+        // Selective axis-aware reuse: slotless expensive pure subtrees that
+        // never depend on Y get the existing `UniformY` memo (the point
+        // sampler normalizes such a node to `y = 0`, reusing one column
+        // value down the whole Y scan). Subtrees containing an interpolated
+        // or blend-density node are excluded so their stateful/corner
+        // semantics are untouched, as are nodes that already own a slot.
+        {
+            let n = function.node_count();
+            let mut bad = vec![false; n];
+            let mut expensive = vec![false; n];
+            let mut kids = [0u32; 4];
+            for i in 0..n {
+                let idx = i as u32;
+                let node = function.node(idx);
+                let mut child_flag = |flags: &[bool]| -> bool {
+                    match node {
+                        Node::IntervalSelect { input, functions, .. } => {
+                            flags[*input as usize]
+                                || functions.iter().any(|&f| flags[f as usize])
+                        }
+                        Node::Spline(sp) => {
+                            sp.headers.iter().any(|h| flags[h.coordinate as usize])
+                        }
+                        _ => {
+                            let c = sampler_small_children(node, &mut kids);
+                            kids[..c].iter().any(|&ch| flags[ch as usize])
+                        }
+                    }
+                };
+                bad[i] = matches!(node, Node::Interpolated { .. } | Node::BlendDensity(_))
+                    || child_flag(&bad);
+                expensive[i] = matches!(
+                    node,
+                    Node::Noise { .. }
+                        | Node::Shift { .. }
+                        | Node::Spline(_)
+                        | Node::OldBlendedNoise(_)
+                        | Node::FindTopSurface { .. }
+                        | Node::EndIsland(_)
+                ) || child_flag(&expensive);
+                if slots[i].is_none()
+                    && !bad[i]
+                    && expensive[i]
+                    && !function.depends_on_axis(idx, Axis::Y)
+                {
+                    slots[i] = Some(caches.len());
+                    caches.push(SampleCache::UniformY(None));
+                }
+            }
+        }
         Self {
             function,
             slots,
@@ -799,29 +1139,132 @@ impl PointDensitySampler {
     /// A direct range choice on an exact clamped Y ramp, with nonpositive
     /// output on the other branch. Unknown datapack expressions keep the
     /// ordinary evaluator rather than assuming the built-in vein windows.
+    ///
+    /// Cache wrappers around the choice/branches are peeled. Beyond the
+    /// exact scale-1 ramp, any X/Z-independent Y-monotone input qualifies:
+    /// its band edges are located by binary search over exact point values
+    /// and verified at both edges before being returned.
     pub(crate) fn positive_y_band(&self) -> Option<std::ops::Range<i32>> {
         let df = &self.function;
-        let Node::RangeChoice { input, min_inclusive, max_exclusive, when_out_of_range, .. } =
-            *df.node(df.root())
-        else { return None };
-        if !matches!(df.node(when_out_of_range), Node::Constant(v) if *v <= 0.0) {
+        fn peel(df: &DensityFunction, mut idx: u32) -> u32 {
+            while let Node::Cache(inner) = *df.node(idx) {
+                idx = inner;
+            }
+            idx
+        }
+        let Node::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_out_of_range,
+            ..
+        } = *df.node(peel(df, df.root()))
+        else {
+            return None;
+        };
+        if !matches!(*df.node(peel(df, when_out_of_range)), Node::Constant(v) if v <= 0.0) {
             return None;
         }
-        let Node::Gradient {
-            axis: Axis::Y, tiling: TilingMode::ClampToEdge,
-            from_coordinate, to_coordinate, from_value, to_value,
-        } = *df.node(input) else { return None };
-        // Keep both endpoints and the subtraction/sampled relative Y exact
-        // as f32 integers and the gradient's scale exactly 1.0.
-        const LIMIT: i32 = 1 << 23;
-        if -LIMIT <= from_coordinate && from_coordinate < to_coordinate && to_coordinate <= LIMIT
-            && from_value == from_coordinate as f32 && to_value == to_coordinate as f32
-            && from_value < min_inclusive && min_inclusive < max_exclusive && max_exclusive <= to_value
+        let input = peel(df, input);
+        // Exact scale-1 ramp fast path.
+        if let Node::Gradient {
+            axis: Axis::Y,
+            tiling: TilingMode::ClampToEdge,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } = *df.node(input)
         {
-            Some(min_inclusive.ceil() as i32..max_exclusive.ceil() as i32)
-        } else {
-            None
+            // Keep both endpoints and the subtraction/sampled relative Y exact
+            // as f32 integers and the gradient's scale exactly 1.0.
+            const LIMIT: i32 = 1 << 23;
+            if -LIMIT <= from_coordinate
+                && from_coordinate < to_coordinate
+                && to_coordinate <= LIMIT
+                && from_value == from_coordinate as f32
+                && to_value == to_coordinate as f32
+                && from_value < min_inclusive
+                && min_inclusive < max_exclusive
+                && max_exclusive <= to_value
+            {
+                return Some(min_inclusive.ceil() as i32..max_exclusive.ceil() as i32);
+            }
         }
+        // Generalized monotone-input band. The input must not observe X or
+        // Z at all (the band is used without a column), must be Y-monotone,
+        // and its clamped-ramp values at the i32 extremes stay finite.
+        if df.depends_on_axis(input, Axis::X) || df.depends_on_axis(input, Axis::Z) {
+            return None;
+        }
+        let dir = sampler_y_dirs(df)[input as usize];
+        if dir == SamplerYDir::None || dir == SamplerYDir::Const {
+            return None;
+        }
+        let v_at = |y: i32| eval_plain(df, input, FunctionContext::new(0, y, 0));
+        let (v_min, v_max) = (v_at(i32::MIN), v_at(i32::MAX));
+        if !v_min.is_finite() || !v_max.is_finite() {
+            return None;
+        }
+        let inc = match dir {
+            SamplerYDir::Inc => true,
+            SamplerYDir::Dec => false,
+            SamplerYDir::Any => v_min <= v_max,
+            _ => return None,
+        };
+        // First index in `[i32::MIN, i32::MAX + 1)` satisfying the (monotone)
+        // predicate; the sentinel end is never evaluated.
+        let lower_bound = |pred: &dyn Fn(f32) -> bool| -> i64 {
+            let (mut lo, mut hi) = (i32::MIN as i64, i32::MAX as i64 + 1);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pred(v_at(mid as i32)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        };
+        let (a, b) = if inc {
+            (
+                lower_bound(&|v| v >= min_inclusive),
+                lower_bound(&|v| v >= max_exclusive),
+            )
+        } else {
+            (
+                lower_bound(&|v| v < max_exclusive),
+                lower_bound(&|v| v < min_inclusive),
+            )
+        };
+        if a > b {
+            return None;
+        }
+        // Verify both edges against exact point evaluations. Interior
+        // values are in-band by the structural monotonicity proof; the
+        // edge checks also reject any non-monotone surprise at the seams.
+        let in_band = |v: f32| v >= min_inclusive && v < max_exclusive;
+        let mut ok = true;
+        if a > i32::MIN as i64 {
+            ok &= !in_band(v_at((a - 1) as i32));
+        }
+        if a < b {
+            ok &= in_band(v_at(a as i32)) && in_band(v_at((b - 1) as i32));
+        }
+        if b <= i32::MAX as i64 {
+            ok &= !in_band(v_at(b as i32));
+        }
+        if !ok {
+            return None;
+        }
+        if a == b {
+            let x = a.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            return Some(x..x);
+        }
+        if b > i32::MAX as i64 {
+            return None;
+        }
+        Some(a as i32..b as i32)
     }
 
     /// `DfRewriteRule.SliceUniformAxes` (`DfRewriteRule`)
@@ -898,6 +1341,12 @@ pub(crate) fn y_invariant(function: &DensityFunction, idx: u32) -> bool {
     function.is_y_invariant_node(idx)
 }
 
+
+/// Uncached point evaluation of one subtree (exact `eval_node` semantics),
+/// used for band edge probes where no sampler state may be consulted.
+fn eval_plain(function: &DensityFunction, idx: u32, ctx: FunctionContext) -> f32 {
+    function.eval_node(idx, ctx, &mut |child, point| eval_plain(function, child, point))
+}
 
 /// `SamplerContext.sampleValueCached`
 /// (`SamplerContext`).
@@ -1214,6 +1663,289 @@ mod tests {
                     assert_eq!(sampler.sample(ctx).to_bits(), function.compute(ctx).to_bits());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn uniform_y_expensive_subtrees_reuse_column_values_bit_exact() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let mut params = FxHashMap::default();
+        params.insert(
+            "minecraft:test".to_string(),
+            crate::synth263::NormalNoise::parity_parameters(-3, &[1.0, 0.5]),
+        );
+        let named = FxHashMap::default();
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        let doc = serde_json::json!({"type": "minecraft:add",
+            "left": {"type": "minecraft:noise", "noise": "minecraft:test",
+                "xz_scale": 0.25, "y_scale": 0.0},
+            "right": {"type": "minecraft:mul", "left": grad_x, "right": 3.0}});
+        let mut compiler = crate::density::Compiler::new(&named, &params, 7, false, rs.positional);
+        let root = compiler.compile_value(&doc);
+        let function = compiler.finish(root);
+        let mut sampler = PointDensitySampler::new(function.clone());
+        assert!(
+            sampler.caches.iter().any(|c| matches!(c, SampleCache::UniformY(_))),
+            "expected a selective UniformY slot for the Y-invariant noise subtree"
+        );
+        for (x, z) in [(8, -12), (-20, 4)] {
+            for y in (-64..320).step_by(7) {
+                let ctx = FunctionContext::new(x, y, z);
+                assert_eq!(sampler.sample(ctx).to_bits(), function.compute(ctx).to_bits());
+            }
+            for y in (-64..320).step_by(11).rev() {
+                let ctx = FunctionContext::new(x, y, z);
+                assert_eq!(sampler.sample(ctx).to_bits(), function.compute(ctx).to_bits());
+            }
+        }
+        // Real spline-over-2D-noise field down whole columns.
+        let erosion = rs.router_field("erosion").clone();
+        let mut sampler = PointDensitySampler::new(erosion.clone());
+        for (x, z) in [(8, -12), (-20, 4), (0, 0)] {
+            for y in (-64..320).step_by(16) {
+                let ctx = FunctionContext::new(x, y, z);
+                assert_eq!(sampler.sample(ctx).to_bits(), erosion.compute(ctx).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn positive_y_band_generalizes_monotone_inputs() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let params = FxHashMap::default();
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        let rc = |input: serde_json::Value, min: f64, max: f64| {
+            serde_json::json!({"type": "minecraft:range_choice", "input": input,
+                "min_inclusive": min, "max_exclusive": max,
+                "when_in_range": 1.0, "when_out_of_range": -1.0})
+        };
+        let scaled = serde_json::json!({"type": "minecraft:mul", "left": grad_y.clone(), "right": 2.0});
+        let shifted = serde_json::json!({"type": "minecraft:add", "left": grad_y.clone(), "right": 100.0});
+        let decreasing = serde_json::json!({"type": "minecraft:sub", "left": 100.0, "right": grad_y.clone()});
+        let cases: Vec<(serde_json::Value, Option<std::ops::Range<i32>>)> = vec![
+            (rc(grad_y.clone(), -10.0, 40.0), Some(-10..40)),
+            (rc(scaled.clone(), -10.0, 40.0), Some(-5..20)),
+            (rc(shifted, 0.0, 50.0), Some(i32::MIN..-50)),
+            (rc(decreasing, 0.0, 50.0), Some(51..101)),
+            (
+                serde_json::json!({"type": "minecraft:cache", "input": rc(scaled, -10.0, 40.0)}),
+                Some(-5..20),
+            ),
+            (
+                rc(serde_json::json!({"type": "minecraft:abs", "input": grad_y.clone()}), -10.0, 40.0),
+                None,
+            ),
+            (
+                rc(serde_json::json!({"type": "minecraft:add", "left": grad_y.clone(), "right": grad_x}), -10.0, 40.0),
+                None,
+            ),
+        ];
+        for (doc, expected) in cases {
+            let mut compiler = crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(&doc);
+            let function = compiler.finish(root);
+            let sampler = PointDensitySampler::new(function.clone());
+            let band = sampler.positive_y_band();
+            assert_eq!(band, expected, "band for {doc}");
+            if let Some(band) = &band {
+                for y in -80..340 {
+                    let in_band = band.contains(&y);
+                    let positive = function.compute(FunctionContext::new(3, y, -7)) > 0.0;
+                    assert_eq!(in_band, positive, "y={y} band={band:?} doc={doc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positive_y_band_rejects_nonmonotone_mul_div_and_zero_inputs() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let params = FxHashMap::default();
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        // Y-constant, X/Z-independent (the slice fixes x=0) but not a
+        // compile-time constant, so parents stay `Binary`: value 4/3.
+        let slice_x = serde_json::json!({"type": "minecraft:slice", "axis": "x",
+            "coordinate": 0, "input": grad_x});
+        let const_dir = serde_json::json!({"type": "minecraft:add",
+            "left": slice_x.clone(), "right": 2.0});
+        let neg_const_dir = serde_json::json!({"type": "minecraft:add",
+            "left": slice_x, "right": -2.0});
+        let abs_y = serde_json::json!({"type": "minecraft:abs", "input": grad_y.clone()});
+        let rc = |input: serde_json::Value, min: f64, max: f64| {
+            serde_json::json!({"type": "minecraft:range_choice", "input": input,
+                "min_inclusive": min, "max_exclusive": max,
+                "when_in_range": 1.0, "when_out_of_range": -1.0})
+        };
+        let mul = |l: serde_json::Value, r: serde_json::Value| {
+            serde_json::json!({"type": "minecraft:mul", "left": l, "right": r})
+        };
+        let div = |l: serde_json::Value, r: serde_json::Value| {
+            serde_json::json!({"type": "minecraft:div", "left": l, "right": r})
+        };
+        let cases: Vec<(serde_json::Value, Option<std::ops::Range<i32>>)> = vec![
+            // Mul(Const, None) and Div(None, Const): the old `Any` claim
+            // located a single band by binary search over a V-shaped
+            // interior. The true positive set here happens to be one
+            // interval around y=0, but the band must be declined, not
+            // guessed from endpoints.
+            (rc(mul(const_dir.clone(), abs_y.clone()), -10.0, 41.0), None),
+            (rc(div(abs_y.clone(), const_dir.clone()), -10.0, 41.0), None),
+            // Zero times a non-monotone operand (`0 * inf` interiors).
+            (rc(mul(abs_y.clone(), serde_json::json!(0.0)), -10.0, 41.0), None),
+            // Monotone operands through Binary Mul/Div keep working and
+            // agree with scalar evaluation at every Y.
+            (rc(mul(const_dir.clone(), grad_y.clone()), -10.0, 41.0), Some(-7..31)),
+            (rc(div(grad_y.clone(), const_dir.clone()), -10.0, 41.0), Some(-13..55)),
+            (rc(mul(neg_const_dir, grad_y.clone()), -10.0, 41.0), Some(-15..4)),
+        ];
+        for (doc, expected) in cases {
+            let mut compiler = crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(&doc);
+            let function = compiler.finish(root);
+            let sampler = PointDensitySampler::new(function.clone());
+            let band = sampler.positive_y_band();
+            assert_eq!(band, expected, "band for {doc}");
+            if let Some(band) = &band {
+                for y in -80..340 {
+                    let in_band = band.contains(&y);
+                    let positive = function.compute(FunctionContext::new(3, y, -7)) > 0.0;
+                    assert_eq!(in_band, positive, "y={y} band={band:?} doc={doc}");
+                }
+            } else {
+                // Ground truth for the declined bands: positive on both
+                // sides of y=0 near the apex and negative far out (a
+                // monotone binary search cannot represent this shape);
+                // the zero-product case is instead positive everywhere
+                // because every finite product is exactly 0.
+                let at = |y: i32| function.compute(FunctionContext::new(0, y, 0)) > 0.0;
+                if at(200) {
+                    assert!(at(0) && at(-200) && at(200), "zero-product shape for {doc}");
+                } else {
+                    assert!(at(0) && at(-20) && at(20) && !at(-200) && !at(200), "scalar shape for {doc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positive_y_band_rejects_minmax_masked_nonfinite_inputs() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let params = FxHashMap::default();
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_big = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320,
+            "from_value": -1.0e37, "to_value": 1.0e37});
+        let mul = |l: serde_json::Value, r: serde_json::Value| {
+            serde_json::json!({"type": "minecraft:mul", "left": l, "right": r})
+        };
+        let rc = |input: serde_json::Value, min: f64, max: f64| {
+            serde_json::json!({"type": "minecraft:range_choice", "input": input,
+                "min_inclusive": min, "max_exclusive": max,
+                "when_in_range": 1.0, "when_out_of_range": -1.0})
+        };
+        let overflow = mul(grad_big.clone(), serde_json::json!(100.0));
+        let zero_overflow = mul(overflow.clone(), serde_json::json!(0.0));
+        let min_masked = serde_json::json!({"type": "minecraft:min",
+            "left": zero_overflow.clone(), "right": 10.0});
+        let dip = serde_json::json!({"type": "minecraft:add",
+            "left": min_masked.clone(), "right": grad_y.clone()});
+        let cases: Vec<(serde_json::Value, Option<std::ops::Range<i32>>)> = vec![
+            // `min(0 * overflow, 10)` / `max(0 * overflow, -10)` are
+            // `10, 0, 10` / `-10, 0, -10` over Y: `Min`/`Max` mask the
+            // NaN ends, so finite i32-extreme probes must not license a
+            // band (or a monotone binary search) over the interior.
+            (rc(min_masked.clone(), 0.0, 10.0), None),
+            (
+                rc(
+                    serde_json::json!({"type": "minecraft:max",
+                        "left": zero_overflow.clone(), "right": -10.0}),
+                    -1.0,
+                    5.0,
+                ),
+                None,
+            ),
+            // Adding the ramp to the masked constant was claimed `Inc`:
+            // the input dips from 70 at y=60 back to 65 at y=65 when the
+            // masked operand switches, so the true in-band set for
+            // `[0, 66)` is two intervals, not one band.
+            (rc(dip.clone(), 0.0, 66.0), None),
+            // Finite `Min`/`Max` counterparts keep their exact bands.
+            (
+                rc(
+                    serde_json::json!({"type": "minecraft:min",
+                        "left": mul(grad_y.clone(), serde_json::json!(2.0)),
+                        "right": 30.0}),
+                    -10.0,
+                    25.0,
+                ),
+                Some(-5..13),
+            ),
+            (
+                rc(
+                    serde_json::json!({"type": "minecraft:max",
+                        "left": mul(grad_y.clone(), serde_json::json!(2.0)),
+                        "right": -30.0}),
+                    -10.0,
+                    25.0,
+                ),
+                Some(-5..13),
+            ),
+        ];
+        for (doc, expected) in cases {
+            let mut compiler = crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(&doc);
+            let function = compiler.finish(root);
+            let sampler = PointDensitySampler::new(function.clone());
+            let band = sampler.positive_y_band();
+            assert_eq!(band, expected, "band for {doc}");
+            if let Some(band) = &band {
+                for y in -80..340 {
+                    let in_band = band.contains(&y);
+                    let positive = function.compute(FunctionContext::new(3, y, -7)) > 0.0;
+                    assert_eq!(in_band, positive, "y={y} band={band:?} doc={doc}");
+                }
+            }
+        }
+        // Scalar ground truth for the declined dip band: in range at
+        // y=0 and again at y=65, out of range between (y=60) and beyond.
+        let mut compiler = crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+        let root = compiler.compile_value(&rc(dip, 0.0, 66.0));
+        let function = compiler.finish(root);
+        let positive = |y: i32| function.compute(FunctionContext::new(0, y, 0)) > 0.0;
+        assert!(positive(0) && !positive(60) && positive(65) && !positive(200), "dip shape");
+        // A `Lerp` with an unbounded alpha taints its subtree even under
+        // a Y slice (which otherwise manufactures constness); a bounded
+        // alpha keeps it.
+        let slice_lerp = |alpha: serde_json::Value| {
+            serde_json::json!({"type": "minecraft:slice", "axis": "y",
+                "coordinate": 3,
+                "input": {"type": "minecraft:lerp", "alpha": alpha,
+                    "first": grad_y.clone(), "second": grad_y.clone()}})
+        };
+        for (alpha, expected) in [
+            (overflow, SamplerYDir::None),
+            (grad_y.clone(), SamplerYDir::Const),
+        ] {
+            let mut compiler =
+                crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(&slice_lerp(alpha));
+            let function = compiler.finish(root);
+            assert_eq!(
+                sampler_y_dirs(&function)[function.root() as usize],
+                expected,
+                "slice_y lerp root dir"
+            );
         }
     }
 }

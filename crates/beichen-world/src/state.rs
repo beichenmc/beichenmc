@@ -18,7 +18,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::chunk_map::ChunkMap;
 pub use crate::chunk_map::CachedWorld4x4;
 use crate::chunkio::{ChunkIo, IoResp};
+pub use mc_world::anvil::TerrainFailureCategory;
+use mc_world::anvil::TerrainFailure;
 use crate::ticks::{PendingTickKeys, WorldTicks};
+
+#[cfg(feature = "fleet-profile")]
+static FRAMES_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static FRAME_INVALIDATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lookup table indexed by `Block(u16)` for blocks whose same-block property
 /// transitions (leaf `distance`/`persistent`, fire/crop/plant `age`, farmland
@@ -169,7 +176,14 @@ pub enum ChunkStatus {
     /// Installed and decorated, but its post-processing replay has not run:
     /// not ticking, not sent to clients.
     Decorated,
-    /// Promoted: the replay has run (or had nothing to replay). Ticking, sendable.
+    /// Replay finished (or not needed) and queued in `World::promoted_pending`,
+    /// waiting for `World::on_promoted` to unpack saved ticks, register block
+    /// entities, hand over held entities and start framing: not ticking and
+    /// not sent to clients yet.
+    Promoting,
+    /// Promoted: the replay has run (or had nothing to replay) and the ticking
+    /// half (`on_promoted` / `promote_subject`) has committed. Ticking (unless
+    /// `in_halo`), sendable.
     Full,
 }
 
@@ -450,6 +464,38 @@ pub struct PregenCoverage {
     pub complete: bool,
 }
 
+/// Diagnostic recovery record for a terrain chunk whose stored entry is
+/// unreadable (permanent failure): enough to locate and repair the entry
+/// in place — dimension, coordinates, failure category, detection time
+/// and the region file. While a record exists the position is
+/// quarantined: no generation, no save (terrain or entities), no POI
+/// rebuild, no pregen claim. Query via [`World::terrain_quarantined`],
+/// [`World::terrain_quarantine_record`] and
+/// [`World::terrain_quarantined_positions`]; clear after an in-place
+/// repair with [`World::clear_terrain_quarantine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainQuarantineRecord {
+    pub dimension: String,
+    pub pos: ChunkPos,
+    pub category: TerrainFailureCategory,
+    pub detail: String,
+    pub file: PathBuf,
+    pub detected_unix_seconds: u64,
+}
+
+impl TerrainQuarantineRecord {
+    pub fn new(dimension: String, failure: TerrainFailure) -> Self {
+        Self {
+            dimension,
+            pos: failure.pos,
+            category: failure.category,
+            detail: failure.detail,
+            file: failure.file,
+            detected_unix_seconds: failure.detected_unix_seconds,
+        }
+    }
+}
+
 pub struct World {
     pub dir: PathBuf,
     pub chunks: ChunkMap<LoadedChunk>,
@@ -459,6 +505,9 @@ pub struct World {
     pending_tick_keys: FxHashMap<ChunkPos, PendingTickKeys>,
     /// Chunks requested from the pool, not yet back.
     pub loading: FxHashSet<ChunkPos>,
+    /// Loads originally requested only by a view. Any explicit request
+    /// upgrades the claim; only still-queued view jobs are cancellable.
+    view_loads: FxHashSet<ChunkPos>,
     pub io: ChunkIo,
     /// Cached region header presence index for zero-roundtrip fresh-world
     /// `/pregen` probes and generator-backed chunk loads.
@@ -560,8 +609,11 @@ pub struct World {
     /// rebuilds the engine without touching this (its own `has_sky` is the
     /// replay's rule). Read by `light_glue` to keep sky bits off the wire.
     has_skylight: bool,
-    /// Server-wide play compression threshold used to prebuild chunk frames
-    /// on load (`Config.compression_threshold`; conns carry the same value).
+    /// Server-wide play compression threshold recorded for callers
+    /// (`Config.compression_threshold`; conns carry the same value). Chunk
+    /// framing is driven lazily by `framed_probe_with_priority` using the
+    /// caller's threshold.
+    #[allow(dead_code)]
     frame_threshold: Option<usize>,
     /// In-flight/lazy off-thread frame jobs, one slot per `(chunk,
     /// threshold)`. Owned strictly by this World: every `World` (level)
@@ -640,7 +692,7 @@ pub struct World {
     /// Chunks promoted by [`World::take_post_process_ready`] whose ticking
     /// half (packet body, frame, block-entity registration, held entity
     /// payload) has not been handed to the host yet. Drained by
-    /// [`World::take_promoted_ready_budgeted`] once the replay has run (`VecDeque`
+    /// [`World::finish_promotions`] once the replay has run (`VecDeque`
     /// for O(1) front pop during join storms and `/pregen`).
     promoted_pending: VecDeque<ChunkPos>,
     /// Last active player chunk positions + simulation distance observed by
@@ -846,6 +898,22 @@ pub struct World {
     /// Positions whose stored entity entry failed every read in this session. `save_entities` writes nothing for them, so the
     /// unreadable region entry survives; a successful read clears the mark.
     entity_quarantine: FxHashSet<ChunkPos>,
+    /// Positions whose stored terrain entry failed its region read
+    /// permanently this session (corrupt/unsupported — see
+    /// [`TerrainQuarantineRecord`]). Quarantine blocks generation and
+    /// every save path (autosave, explicit save, unload, pregen) so the
+    /// unreadable bytes survive for repair; the chunk may still be
+    /// resident as a never-written stand-in.
+    terrain_quarantine: FxHashMap<ChunkPos, TerrainQuarantineRecord>,
+    /// Chunk saves this world queued (`queue_save`, the unload sweep)
+    /// whose `IoResp::Saved` has not landed yet, per position. The dirty
+    /// flag clears at queue time, so while a save is in flight neither
+    /// eviction nor cold-freeze may drop the chunk: a failed save must
+    /// still find its chunk resident to re-dirty (see `on_io_resp`).
+    saves_in_flight: FxHashMap<ChunkPos, u32>,
+    /// This level's dimension key (`dimensions/<ns>/<path>` folder key or
+    /// `minecraft:overworld`), stamped on quarantine records.
+    dimension_key: String,
     /// Count of in-flight pre-purge `IoResp::EntitiesLoaded` responses to drop per chunk
     /// (incremented by [`World::purge_entity_chunk`] when a read is already `Pending`).
     entity_drop_pending_loads: FxHashMap<ChunkPos, u32>,
@@ -892,11 +960,19 @@ pub struct World {
     /// (`MinecraftServer.saveAllChunks` writes the level data after the chunks, `MinecraftServer`).
     pub level_dat_due: bool,
     /// Region-read completions (`IoResp`) drained from the IO pool but not yet
-    /// applied: only `Loaded` ones wait here, behind the per-tick install
-    /// budget of [`World::drain_io`].
+    /// applied: non-`Loaded` responses (entity loads, saves, flushes) and
+    /// direct-pushed test responses wait here behind [`World::next_io_resp`].
     io_backlog: VecDeque<IoResp>,
     /// Responses that may pass a blocked install (see [`World::next_io_resp`]), handed out before `io_backlog`.
     io_pass: VecDeque<IoResp>,
+    /// Desired load priority for each in-flight or backlogged chunk position.
+    load_priority: FxHashMap<ChunkPos, crate::chunkio::LoadPriority>,
+    /// Completed `IoResp::Loaded` payloads drained from the IO pool, indexed by
+    /// chunk position alongside their active priority tier so `boost_load_priority`
+    /// promotes backlogged outer-ring chunks in O(1) without queue scans or duplicates.
+    io_loaded_payloads: FxHashMap<ChunkPos, (IoResp, crate::chunkio::LoadPriority)>,
+    /// Priority-tiered FIFO queues (`[High, Mid, Low]`) indexing into `io_loaded_payloads`.
+    io_loaded_queues: [VecDeque<ChunkPos>; 3],
     /// Whether this level owns a `level.dat` (overworld only). Sub-dimensions
     /// (`dimensions/<ns>/<path>/`) carry no `level.dat` in the 26.1 layout —
     /// `save_level_dat` is a no-op for them and `open_at` starts from
@@ -1278,13 +1354,15 @@ impl World {
         let generator = generate.map(crate::chunkgen::ChunkGenerator::spawn);
         // `Level.canHaveWeather` before the world opens (the field is set here and never
         // changes): the folder's dimension key, `dimensions/<ns>/<path>` or the world root.
-        let can_have_weather = Self::can_have_weather_of(&Self::dimension_key_of(&dir));
-        let ambient_light = crate::dimension::DimensionSpec::for_dimension(&Self::dimension_key_of(&dir)).ambient_light;
+        let dimension_key = Self::dimension_key_of(&dir);
+        let can_have_weather = Self::can_have_weather_of(&dimension_key);
+        let ambient_light = crate::dimension::DimensionSpec::for_dimension(&dimension_key).ambient_light;
         Ok(Self {
             dir,
             chunks: ChunkMap::default(),
             pending_tick_keys: FxHashMap::default(),
             loading: FxHashSet::default(),
+            view_loads: FxHashSet::default(),
             io,
             region_presence,
             level_dat,
@@ -1396,6 +1474,9 @@ impl World {
             entity_empty: FxHashSet::default(),
             entity_read_attempts: FxHashMap::default(),
             entity_quarantine: FxHashSet::default(),
+            terrain_quarantine: FxHashMap::default(),
+            saves_in_flight: FxHashMap::default(),
+            dimension_key: dimension_key.clone(),
             entity_drop_pending_loads: FxHashMap::default(),
             autosave_due: false,
             no_save: false,
@@ -1410,6 +1491,9 @@ impl World {
             level_dat_due: false,
             io_backlog: VecDeque::new(),
             io_pass: VecDeque::new(),
+            load_priority: FxHashMap::default(),
+            io_loaded_payloads: FxHashMap::default(),
+            io_loaded_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             persist_level_dat: load_level_dat,
             generator,
             generated_fresh: FxHashSet::default(),
@@ -1427,6 +1511,7 @@ impl World {
     /// Inert tombstoned world with zero background I/O threads and `no_save = true`,
     /// used when unloading a runtime level so dynamic world cycling leaks no OS threads.
     pub fn tombstone(dir: PathBuf, range: mc_world::chunk::HeightRange, has_skylight: bool) -> Self {
+        let dimension_key = Self::dimension_key_of(&dir);
         let io = ChunkIo::noop(dir.clone());
         let region_presence = crate::chunkio::RegionPresenceIndex::new(io.region_dir.clone());
         Self {
@@ -1434,6 +1519,7 @@ impl World {
             chunks: ChunkMap::default(),
             pending_tick_keys: FxHashMap::default(),
             loading: FxHashSet::default(),
+            view_loads: FxHashSet::default(),
             io,
             region_presence,
             level_dat: LevelDat::default(),
@@ -1544,6 +1630,9 @@ impl World {
             entity_empty: FxHashSet::default(),
             entity_read_attempts: FxHashMap::default(),
             entity_quarantine: FxHashSet::default(),
+            terrain_quarantine: FxHashMap::default(),
+            saves_in_flight: FxHashMap::default(),
+            dimension_key: dimension_key.clone(),
             entity_drop_pending_loads: FxHashMap::default(),
             autosave_due: false,
             no_save: true,
@@ -1558,6 +1647,9 @@ impl World {
             level_dat_due: false,
             io_backlog: VecDeque::new(),
             io_pass: VecDeque::new(),
+            load_priority: FxHashMap::default(),
+            io_loaded_payloads: FxHashMap::default(),
+            io_loaded_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             persist_level_dat: false,
             generator: None,
             generated_fresh: FxHashSet::default(),
@@ -1853,6 +1945,51 @@ impl World {
     }
 
     pub fn request_load(&mut self, pos: ChunkPos) {
+        self.request_load_with_priority(pos, crate::chunkio::LoadPriority::High);
+    }
+
+    /// Explicit load request at a specific [`crate::chunkio::LoadPriority`] tier.
+    pub fn request_load_with_priority(&mut self, pos: ChunkPos, priority: crate::chunkio::LoadPriority) {
+        self.view_loads.remove(&pos);
+        self.request_visible_with_priority(pos, priority);
+    }
+
+    /// Unlike an explicit load, this claim expires with the last viewer.
+    pub fn request_view_load(&mut self, pos: ChunkPos) {
+        self.request_view_load_with_priority(pos, crate::chunkio::LoadPriority::High);
+    }
+
+    /// View-owned load request with explicit [`crate::chunkio::LoadPriority`].
+    pub fn request_view_load_with_priority(&mut self, pos: ChunkPos, priority: crate::chunkio::LoadPriority) {
+        let new_request = self.generator.is_some() && !self.loading.contains(&pos);
+        self.request_visible_with_priority(pos, priority);
+        if new_request && self.loading.contains(&pos) {
+            self.view_loads.insert(pos);
+        }
+    }
+
+    /// Promote an in-flight or backlogged chunk load to a higher priority tier in O(1).
+    /// Used when a fast-moving player or spectator moves within `r <= 2` of a chunk
+    /// that was originally queued at `r = vd` (`Low`).
+    pub fn boost_load_priority(&mut self, pos: ChunkPos, priority: crate::chunkio::LoadPriority) {
+        if self.load_priority.get(&pos).is_some_and(|&existing| existing <= priority) {
+            return;
+        }
+        if let Some((_, cur_prio)) = self.io_loaded_payloads.get_mut(&pos) {
+            if priority < *cur_prio {
+                *cur_prio = priority;
+                self.load_priority.insert(pos, priority);
+                self.io_loaded_queues[priority.as_index()].push_back(pos);
+            }
+            return;
+        }
+        if self.loading.contains(&pos) {
+            self.load_priority.insert(pos, priority);
+            self.io.boost_load(pos, priority);
+        }
+    }
+
+    fn request_visible_with_priority(&mut self, pos: ChunkPos, priority: crate::chunkio::LoadPriority) {
         // Upgrade an in-flight pregen probe to a real view load. Otherwise a
         // stored reply is consumed without installation, or newly generated
         // terrain becomes halo-only and the viewer gets no ready notification.
@@ -1860,19 +1997,27 @@ impl World {
         if !self.pregen_probes.is_empty() {
             self.pregen_probes.remove(&pos);
         }
+        // A view, ticket or spawn-area request makes the chunk ticking, not
+        // ring support (see [`World::halo`]).
         let was_halo = self.unmark_halo(pos);
         if self.cold_chunks.contains(pos) {
             self.thaw_cold_chunk(pos);
         }
         // A chunk installed as ring support at `Full` status never took the
         // ticking half (no packet body, no frame, block entities not
-        // registered, entity payload held back). Now that a view wants it, it
-        // does — in the next `take_promoted_ready_budgeted` drain. (A decorated halo
-        // chunk takes it when its replay promotes it.)
-        if was_halo && self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full) {
+        // registered, entity payload held back). Keep it non-ticking
+        // (`ChunkStatus::Promoting`) until `finish_promotions` commits its
+        // ticking half. (A decorated halo chunk takes it when its replay
+        // promotes it.)
+        if was_halo
+            && let Some(lc) = self.chunks.get_mut(&pos)
+            && lc.status == ChunkStatus::Full
+        {
+            lc.status = ChunkStatus::Promoting;
+            self.invalidate_ticking_chunks();
             self.promoted_pending.push_back(pos);
         }
-        self.load_chunk(pos);
+        self.load_chunk_with_priority(pos, priority);
     }
 
     /// `PoiManager.ensureLoadedAndValid`'s `reader.getChunk(x, z, ChunkStatus.EMPTY)` (`PoiManager`):
@@ -1881,6 +2026,11 @@ impl World {
     /// stored installs nothing. A chunk that is resident or already loading is left alone. The caller tells the
     /// outcomes apart with [`Self::chunk`] and [`Self::is_loading`].
     pub fn request_stored_load(&mut self, pos: ChunkPos) {
+        if self.terrain_quarantine.contains_key(&pos) {
+            // Quarantined terrain has no blocks to rebuild POI from, and a
+            // probe must not resurrect loading/POI side effects for it.
+            return;
+        }
         if self.cold_chunks.contains(pos) {
             self.thaw_cold_chunk(pos);
             return;
@@ -1891,7 +2041,8 @@ impl World {
         }
         self.poi_probes.insert(pos);
         self.mark_halo(pos);
-        self.io.load(pos);
+        self.load_priority.insert(pos, crate::chunkio::LoadPriority::Low);
+        self.io.load_with_priority(pos, self.has_sky_light(), crate::chunkio::LoadPriority::Low);
     }
 
     /// Whether a load or generation for `pos` is still in flight.
@@ -1911,18 +2062,55 @@ impl World {
 
     /// Queue the chunk load and its entity read without making the chunk
     /// ticking (the ring request of [`World::take_post_process_ready`]).
-    fn load_chunk(&mut self, pos: ChunkPos) {
-        // A real request (view, ticket, ring support) upgrades an in-flight POI-gate probe to a normal load,
-        // so a miss is generated instead of dropped.
+    fn load_chunk_with_priority(&mut self, pos: ChunkPos, priority: crate::chunkio::LoadPriority) {
+        // A real request (view, ticket, ring support) upgrades an in-flight
+        // POI-gate or `/pregen` probe to a normal load, so a stored chunk
+        // installs instead of being swallowed by `pregen_stored` and a miss
+        // generates without re-marking a viewer's chunk as halo.
         self.poi_probes.remove(&pos);
-        self.request_entities(pos);
-        if self.chunks.contains_key(&pos) || self.cold_chunks.contains(pos) || !self.loading.insert(pos) {
+        self.pregen_probes.remove(&pos);
+        if self.terrain_quarantine.contains_key(&pos) {
+            if self.chunks.contains_key(&pos)
+                || self.cold_chunks.contains(pos)
+                || self.loading.contains(&pos)
+            {
+                if self.loading.contains(&pos) {
+                    self.boost_load_priority(pos, priority);
+                }
+                // Fail closed while the stand-in is resident: never
+                // generate over the unreadable stored entry (repair +
+                // `clear_terrain_quarantine` first).
+                return;
+            }
+            // The stand-in was evicted: a revisit re-reads the stored
+            // entry instead of leaving the position void. The worker
+            // invalidates its cached region handle and re-opens the
+            // file, so an in-place repair is seen; a still-damaged entry
+            // answers with a typed failure that re-quarantines and
+            // re-installs the stand-in. Terrain first, entities after
+            // (the worker answers in channel order, so a repaired entry
+            // is unquarantined before its entity read is served).
+            self.forget_entities(pos);
+            self.loading.insert(pos);
+            self.load_priority.insert(pos, crate::chunkio::LoadPriority::High);
+            self.io.load_with_priority(pos, self.has_sky_light(), crate::chunkio::LoadPriority::High);
+            self.request_entities(pos);
             return;
         }
+        self.request_entities(pos);
+        if self.chunks.contains_key(&pos) || self.cold_chunks.contains(pos) {
+            return;
+        }
+        if !self.loading.insert(pos) {
+            self.boost_load_priority(pos, priority);
+            return;
+        }
+        self.load_priority.insert(pos, priority);
         if self.ephemeral_void {
             // Ephemeral CoW void worlds synthesize clean empty void chunks without touching
             // on-disk region files (ignoring any stale `.mca` chunks left over from earlier runs).
-            self.io_backlog.push_back(IoResp::Loaded {
+            self.enqueue_io_resp(IoResp::Loaded {
+                sky_top: None,
                 pos,
                 chunk: None,
                 error: None,
@@ -1940,7 +2128,7 @@ impl World {
             self.generated_fresh.insert(pos);
             return;
         }
-        self.io.load(pos);
+        self.io.load_with_priority(pos, self.has_sky_light(), priority);
     }
 
     /// Queue a `/pregen` pregeneration probe for `pos` (no entity read, no ticking, no ticket): a stored chunk is
@@ -1948,18 +2136,34 @@ impl World {
     /// any fresh chunk. `fast` (empty-server mode) queues that generation on the pregeneration dispatch. Returns
     /// `false` (nothing queued) when the chunk is resident or its load is already in flight.
     pub fn pregen_probe(&mut self, pos: ChunkPos, fast: bool) -> bool {
-        // A pregeneration request wants a real chunk, not ring support: clear the mark as `request_load` does, and
-        // queue a resident `Full` halo for its ticking half.
-        let was_halo = self.unmark_halo(pos);
-        if self.cold_chunks.contains(pos) {
-            self.thaw_cold_chunk(pos);
+        self.probe_for_batch(pos, fast, None)
+    }
+
+    /// Empty-server walks can enqueue all known misses with one lock and
+    /// wakeup. Disk probes and occupied-server requests keep FIFO priority.
+    pub fn pregen_batch(&mut self, positions: &[ChunkPos], fast: bool) {
+        let mut misses = Vec::new();
+        for &pos in positions {
+            self.probe_for_batch(pos, fast, Some(&mut misses));
         }
-        if was_halo && self.chunks.get(&pos).is_some_and(|lc| lc.status == ChunkStatus::Full) {
-            self.promoted_pending.push_back(pos);
+        if !misses.is_empty() && let Some(generator) = &self.generator {
+            generator.request_pregen_tile(&misses);
+        }
+    }
+
+    fn probe_for_batch(&mut self, pos: ChunkPos, fast: bool, misses: Option<&mut Vec<ChunkPos>>) -> bool {
+        self.view_loads.remove(&pos);
+        if self.terrain_quarantine.contains_key(&pos) {
+            // Quarantined: generation would overwrite the unreadable entry.
+            // Report nothing queued; the walk treats the position as
+            // settled/skipped via `terrain_quarantined`.
+            return false;
         }
         // The walk asked for this chunk: it is owed the post-processing
         // replay and its own 3×3 ring (see [`World::pregen_generated`]),
-        // whether it is resident already, loading or a fresh miss.
+        // whether it is resident already, loading or a fresh miss. Keep a
+        // resident halo chunk in ring support instead of promoting it to
+        // ticking/framing with zero viewers (`advance` saves once `Full`).
         self.pregen_keep(pos, fast);
         if self.chunks.contains_key(&pos) || !self.loading.insert(pos) {
             return false;
@@ -1969,14 +2173,19 @@ impl World {
             && self.region_presence.is_definitely_absent(pos)
         {
             if self.pregen_targets.contains(&pos) {
-                generator.request_pregen(pos);
+                if let Some(misses) = misses {
+                    misses.push(pos);
+                } else {
+                    generator.request_pregen(pos);
+                }
             } else {
                 generator.request(pos);
             }
             self.generated_fresh.insert(pos);
             return true;
         }
-        self.io.load(pos);
+        self.load_priority.insert(pos, crate::chunkio::LoadPriority::Low);
+        self.io.load_with_priority(pos, false, crate::chunkio::LoadPriority::Low);
         true
     }
 
@@ -2060,15 +2269,40 @@ impl World {
             + self.dragon_ticket.len()
     }
 
+    fn note_save_queued(&mut self, pos: ChunkPos) {
+        *self.saves_in_flight.entry(pos).or_default() += 1;
+    }
+
+    fn note_save_completed(&mut self, pos: ChunkPos) {
+        match self.saves_in_flight.get_mut(&pos) {
+            Some(1) | Some(0) => {
+                self.saves_in_flight.remove(&pos);
+            }
+            Some(n) => *n -= 1,
+            None => {}
+        }
+    }
+
+    /// Whether a save queued by this world for `pos` has not completed yet.
+    pub fn save_in_flight(&self, pos: ChunkPos) -> bool {
+        self.saves_in_flight.contains_key(&pos)
+    }
+
     /// Queue the save of resident chunk `pos`, clean or not, and mark it clean (`queue_save`). Pregeneration uses
     /// this to write every chunk it generated: a chunk that was never modified after generation is not dirty, so
     /// the unload sweep would not write it. Returns `false` when the chunk is not resident.
     pub fn save_chunk(&mut self, pos: ChunkPos, ticks: &WorldTicks) -> bool {
+        if self.terrain_quarantine.contains_key(&pos) {
+            tracing::warn!("chunk {pos:?} not saved: terrain entry is quarantined (unreadable)");
+            return false;
+        }
         if self.cold_chunks.contains(pos) {
             self.thaw_cold_chunk(pos);
         }
         let Some(lc) = self.chunks.get_mut(&pos) else { return false };
-        queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks);
+        if queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks) {
+            self.note_save_queued(pos);
+        }
         self.generated_fresh.remove(&pos);
         true
     }
@@ -2314,7 +2548,7 @@ impl World {
         if self.ephemeral_void {
             return;
         }
-        if self.entity_quarantine.contains(&pos) {
+        if self.entity_quarantine.contains(&pos) || self.terrain_quarantine.contains_key(&pos) {
             if tag.is_some() {
                 tracing::warn!("entity chunk {pos:?} not stored: its stored entries are unreadable (quarantined)");
             }
@@ -2340,6 +2574,158 @@ impl World {
     /// Whether `pos`'s stored entity entry failed every read this session (see `entity_quarantine`).
     pub fn entity_read_quarantined(&self, pos: ChunkPos) -> bool {
         self.entity_quarantine.contains(&pos)
+    }
+
+    /// Whether `pos`'s stored terrain entry is unreadable and quarantined
+    /// this session: generation and every save path (terrain and
+    /// entities) refuse the position until [`Self::clear_terrain_quarantine`].
+    /// This is the query pregen walks, snapshot restores and diagnostics
+    /// use to treat the chunk as settled-but-unavailable instead of
+    /// missing.
+    pub fn terrain_quarantined(&self, pos: ChunkPos) -> bool {
+        self.terrain_quarantine.contains_key(&pos)
+    }
+
+    /// The diagnostic record for a quarantined terrain chunk (dimension,
+    /// coordinates, category, detail, region file, detection time), or
+    /// `None` when the position is not quarantined.
+    pub fn terrain_quarantine_record(&self, pos: ChunkPos) -> Option<&TerrainQuarantineRecord> {
+        self.terrain_quarantine.get(&pos)
+    }
+
+    /// Every terrain-quarantined position this session, in position order.
+    pub fn terrain_quarantined_positions(&self) -> Vec<ChunkPos> {
+        let mut positions: Vec<ChunkPos> = self.terrain_quarantine.keys().copied().collect();
+        positions.sort_by_key(|p| (p.x, p.z));
+        positions
+    }
+
+    /// Revalidate a position after an in-place repair. A resident
+    /// quarantined stand-in is dropped (never promoted to saveable
+    /// terrain) so the repaired slot can load in its place; a resident
+    /// real chunk is left alone and the call fails. Read the repaired
+    /// slot before its entity payload on the same worker — the worker
+    /// invalidates its cached region handle for the re-read, so a
+    /// repair that rewrote the region layout is seen fresh.
+    pub fn clear_terrain_quarantine(&mut self, pos: ChunkPos) -> bool {
+        if !self.terrain_quarantine.contains_key(&pos) || self.loading.contains(&pos) {
+            return false;
+        }
+        if self.cold_chunks.contains(pos) {
+            self.thaw_cold_chunk(pos);
+        }
+        if let Some(lc) = self.chunks.get(&pos) {
+            if !lc.chunk.replaceable {
+                return false;
+            }
+            // Drop the never-written stand-in (mirrors the unload
+            // sweep's cleanup, minus the save: a stand-in is never
+            // saved) so the repaired entry loads instead of the void
+            // stand-in shadowing it for ever.
+            self.unload_block_entities_in_chunk(pos);
+            {
+                let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
+                let mut world = EngineWorld { chunks };
+                light.unload_chunk(&mut world, pos);
+            }
+            self.chunks.remove(&pos);
+            self.promoted_pending.retain(|p| *p != pos);
+            self.pending_tick_keys.remove(&pos);
+            self.generated_fresh.remove(&pos);
+            self.frame_jobs.retain(|(p, _), _| *p != pos);
+            self.framed_cache.remove(pos);
+            self.bedrock_frame_jobs.remove(&pos);
+            self.bedrock_framed_cache.remove(pos);
+            self.invalidate_ticking_chunks();
+        }
+        self.terrain_quarantine.remove(&pos);
+        self.forget_entities(pos);
+        self.loading.insert(pos);
+        self.load_priority.insert(pos, crate::chunkio::LoadPriority::High);
+        self.io.load_with_priority(pos, self.has_sky_light(), crate::chunkio::LoadPriority::High);
+        self.request_entities(pos);
+        true
+    }
+
+    /// Record a permanent terrain read failure: quarantine the position,
+    /// and with it its entity entry (`save_entities` refuses writes, the
+    /// entity payload is suppressed) and any fresh-generation claim.
+    fn quarantine_terrain(&mut self, failure: TerrainFailure) {
+        let pos = failure.pos;
+        self.terrain_quarantine
+            .insert(pos, TerrainQuarantineRecord::new(self.dimension_key.clone(), failure));
+        self.entity_quarantine.insert(pos);
+        self.generated_fresh.remove(&pos);
+        self.poi_probe_misses.remove(&pos);
+    }
+
+    /// Apply a typed terrain read failure (`IoResp::Loaded` with
+    /// `error: Some`): permanent failures quarantine the position and
+    /// never generate; transient I/O failures keep the historical
+    /// replaceable-stand-in behaviour. POI and pregen probes settle
+    /// exactly as an unreadable entry settled before typing — except a
+    /// permanent failure records no POI probe miss, so a repaired entry
+    /// can be probed again after `clear_terrain_quarantine`.
+    fn handle_terrain_load_failure(
+        &mut self,
+        pos: ChunkPos,
+        failure: TerrainFailure,
+        ready: &mut Vec<ReadyChunk>,
+    ) {
+        let permanent = failure.is_permanent();
+        if self.poi_probes.remove(&pos) {
+            tracing::warn!("POI gate probe {pos:?}: {failure}; nothing to rebuild from");
+            self.loading.remove(&pos);
+            self.load_priority.remove(&pos);
+            self.unmark_halo(pos);
+            if permanent {
+                self.quarantine_terrain(failure);
+            } else if self.poi_probe_misses.len() >= POI_PROBE_MISS_CAP {
+                self.poi_probe_misses.clear();
+                self.poi_probe_misses.insert(pos);
+            } else {
+                self.poi_probe_misses.insert(pos);
+            }
+            return;
+        }
+        if self.pregen_probes.contains(&pos) {
+            self.pregen_probes.remove(&pos);
+            self.pregen_targets.remove(&pos);
+            self.loading.remove(&pos);
+            self.load_priority.remove(&pos);
+            tracing::warn!("pregeneration probe {pos:?}: {failure}; left unchanged on disk");
+            if permanent {
+                self.quarantine_terrain(failure);
+            }
+            // The walk counts the position settled (unchanged on disk), so
+            // it never wedges waiting on a chunk it must not generate.
+            self.pregen_stored.push(pos);
+            return;
+        }
+        if self.chunks.contains_key(&pos) {
+            // Late read against a chunk already installed in place: the
+            // live chunk wins (existing guard) and is not quarantined.
+            self.loading.remove(&pos);
+            self.load_priority.remove(&pos);
+            self.pregen_targets.remove(&pos);
+            return;
+        }
+        if permanent {
+            tracing::error!("chunk load {pos:?}: {failure}; quarantined — refusing to generate or overwrite the stored entry");
+            self.entity_chunks.insert(pos, EntityChunkState::Loaded(Vec::new()));
+            self.quarantine_terrain(failure);
+        } else {
+            tracing::error!("chunk load {pos:?}: {failure}; refusing to overwrite existing disk chunk");
+        }
+        self.loading.remove(&pos);
+        self.load_priority.remove(&pos);
+        self.pregen_targets.remove(&pos);
+        // Stand-in that is never written (`Chunk::replaceable`, and the
+        // quarantine above blocks every save path for permanent
+        // failures): the damaged entry stays on disk for repair.
+        let mut chunk = Chunk::new(pos, self.range);
+        chunk.replaceable = true;
+        self.install_resident(pos, chunk, false, None, None, ready);
     }
 
     /// Record that `pos` has no stored entity entry (skips later reads and
@@ -2383,17 +2769,24 @@ impl World {
     pub fn on_io_resp(&mut self, resp: IoResp) -> Vec<ReadyChunk> {
         let mut ready = Vec::new();
         match resp {
-            IoResp::Loaded { pos, chunk, error } => {
+            IoResp::Loaded { pos, chunk, error, sky_top } => {
+                // A typed failure is a present-but-unreadable entry, never a
+                // miss: permanent failures quarantine the position (no
+                // generation, no save — see `handle_terrain_load_failure`),
+                // transient I/O keeps the replaceable stand-in. Either way
+                // the generator is never handed the position.
+                if let Some(failure) = error {
+                    self.handle_terrain_load_failure(pos, failure, &mut ready);
+                    return ready;
+                }
                 // A POI-gate probe ([`World::request_stored_load`]) is `getChunk(.., ChunkStatus.EMPTY)`: it
-                // loads a stored chunk and never generates one. A miss (or an unreadable entry) installs nothing:
+                // loads a stored chunk and never generates one. A miss installs nothing:
                 // the chunk does not exist, so there are no blocks to rebuild POI records from. A stored chunk
                 // falls through to a normal install as ring support (`halo`), which runs its POI consistency pass.
                 if self.poi_probes.remove(&pos) {
                     if chunk.is_none() {
-                        if let Some(e) = &error {
-                            tracing::warn!("POI gate probe {pos:?}: {e}; nothing to rebuild from");
-                        }
                         self.loading.remove(&pos);
+                        self.load_priority.remove(&pos);
                         self.unmark_halo(pos);
                         if self.poi_probe_misses.len() >= POI_PROBE_MISS_CAP {
                             self.poi_probe_misses.clear();
@@ -2404,16 +2797,13 @@ impl World {
                     self.request_entities(pos);
                 }
                 // A `/pregen` probe (`pregen_probe`) that finds the chunk stored is done: the stored chunk stays on
-                // disk and is not installed. An unreadable one is treated the same way, so the generator never
-                // overwrites data it could not read. A miss falls through to generation below — the probe mark
+                // disk and is not installed. A miss falls through to generation below — the probe mark
                 // stays so `on_gen_resp` can install that chunk as ring support (`halo`), never ticking.
-                if self.pregen_probes.contains(&pos) && (chunk.is_some() || error.is_some()) {
+                if self.pregen_probes.contains(&pos) && chunk.is_some() {
                     self.pregen_probes.remove(&pos);
                     self.pregen_targets.remove(&pos);
                     self.loading.remove(&pos);
-                    if let Some(e) = error {
-                        tracing::warn!("pregeneration probe {pos:?}: {e}; left unchanged on disk");
-                    }
+                    self.load_priority.remove(&pos);
                     self.pregen_stored.push(pos);
                     return ready;
                 }
@@ -2421,62 +2811,79 @@ impl World {
                 // installed in-place (e.g. via CoW `restore_snapshot`) while the read was in flight.
                 if self.chunks.contains_key(&pos) {
                     self.loading.remove(&pos);
+                    self.load_priority.remove(&pos);
                     self.pregen_targets.remove(&pos);
                     return ready;
                 }
-                let (chunk, error) = if self.ephemeral_void {
-                    (None, None)
-                } else {
-                    (chunk, error)
-                };
+                // A stored entry that just read successfully is repaired
+                // (or was re-read after the stand-in's eviction): lift
+                // the quarantine on both threads' books before the
+                // generation/install decision below, so the chunk
+                // installs as saveable terrain, not a stand-in. A clean
+                // miss keeps the quarantine (fail closed).
+                if chunk.is_some() {
+                    self.terrain_quarantine.remove(&pos);
+                    self.entity_quarantine.remove(&pos);
+                }
+                let chunk = if self.ephemeral_void { None } else { chunk };
                 // A clean miss on a `source = "generate"` world is fresh
                 // terrain: hand it to the generator pool instead of
                 // synthesizing an empty chunk. The position stays in
                 // `loading` (so `request_load` does not re-queue the region
-                // read) until the generator delivers it.
-                // Transient OS I/O errors (e.g., EMFILE/EIO/EACCES opening or reading a region file)
-                // must NEVER trigger regeneration, or autosave would overwrite existing builds on disk.
-                let transient_io_err = error
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("io-transient: "));
-                if chunk.is_none() && !transient_io_err {
-                    if let Some(generator) = &self.generator {
-                        if let Some(e) = &error {
-                            tracing::error!("chunk load {pos:?}: {e}; generating it in place of the unreadable chunk");
-                        }
-                        if self.pregen_targets.contains(&pos) {
-                            generator.request_pregen(pos);
-                        } else {
-                            generator.request(pos);
-                        }
-                        self.generated_fresh.insert(pos);
-                        return ready;
+                // read) until the generator delivers it. This is the ONLY
+                // path from a read outcome to generation — failures and
+                // quarantines above never reach it.
+                if chunk.is_none()
+                    && !self.terrain_quarantine.contains_key(&pos)
+                    && let Some(generator) = &self.generator
+                {
+                    if self.pregen_targets.contains(&pos) {
+                        generator.request_pregen(pos);
+                    } else {
+                        generator.request(pos);
                     }
+                    self.generated_fresh.insert(pos);
+                    return ready;
                 }
                 self.loading.remove(&pos);
+                self.load_priority.remove(&pos);
                 self.pregen_targets.remove(&pos);
-                // A chunk whose read FAILED, and that no generator can replace (the branch above returned), is installed as a stand-in
-                // that is never written (`Chunk::replaceable`): the damaged entry stays on disk for repair.
-                let failed = chunk.is_none() && error.is_some();
-                if let Some(e) = error {
-                    if transient_io_err {
-                        tracing::error!("chunk load {pos:?}: {e}; refusing to overwrite existing disk chunk");
-                    } else {
-                        tracing::error!("chunk load {pos:?}: {e}");
-                    }
-                }
                 // A missing region row means fresh (unlit) territory
                 // (`lighted == false` in vanilla `initializeLight`); stored
                 // light comes from the section NBT rows instead.
                 let had_stored = chunk.is_some();
                 let mut chunk = chunk.unwrap_or_else(|| Chunk::new(pos, self.range));
-                chunk.replaceable = failed;
+                // A stale clean-miss answer for a quarantined position
+                // installs a stand-in, never a saveable empty chunk.
+                chunk.replaceable = self.terrain_quarantine.contains_key(&pos);
                 let lit = had_stored && chunk.light_correct;
-                self.install_resident(pos, chunk, lit, None, &mut ready);
+                self.install_resident(pos, chunk, lit, sky_top, None, &mut ready);
             }
             IoResp::Saved { pos, error } => {
+                self.note_save_completed(pos);
                 if let Some(e) = error {
                     tracing::warn!("chunk save {pos:?}: {e}");
+                    // The dirty flag cleared when the save queued; a
+                    // failed save must not silently drop those edits.
+                    // Re-dirty the resident chunk so the next autosave
+                    // (or the unload sweep's save) retries it. An
+                    // intentional quarantine refusal (tick-thread mark,
+                    // worker mark, or a vetoed checkpoint batch whose
+                    // error names the quarantine) never re-dirties: the
+                    // entry stays unreadable until repair + clear, and
+                    // the resident chunk is a never-saved stand-in.
+                    if !self.terrain_quarantine.contains_key(&pos)
+                        && !e.contains("quarantined")
+                    {
+                        if self.cold_chunks.contains(pos) {
+                            self.thaw_cold_chunk(pos);
+                        }
+                        if let Some(lc) = self.chunks.get_mut(&pos)
+                            && !lc.chunk.replaceable
+                        {
+                            lc.chunk.set_dirty(true);
+                        }
+                    }
                 }
             }
             IoResp::Framed { pos, generation, threshold, framed } => {
@@ -2506,11 +2913,15 @@ impl World {
                     // ever firing — the probing viewer starved until the
                     // edits stopped (review finding F1).
                     Some(current) => {
+                        #[cfg(feature = "fleet-profile")]
+                        FRAME_INVALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if wanted {
                             if let Some(slot) = self.frame_jobs.get_mut(&key) {
                                 slot.job = Some(current);
                             }
                             let snap = Box::new(self.chunks.get(&pos).unwrap().chunk.packet_snapshot());
+                            #[cfg(feature = "fleet-profile")]
+                            FRAMES_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             self.io.frame(pos, current, snap, threshold, self.section_encoder.clone());
                         } else {
                             self.frame_jobs.remove(&key);
@@ -2578,6 +2989,18 @@ impl World {
                         self.entity_drop_pending_loads.remove(&pos);
                     }
                     self.entity_read_attempts.remove(&pos);
+                    return ready;
+                }
+                // Terrain-quarantined: the entity payload is suppressed
+                // (no instantiation against the stand-in, no retry — the
+                // worker answers every read for this position with the
+                // quarantine error) and the slot is parked LOADED-empty
+                // behind `entity_quarantine`, so no store can overwrite
+                // the stored entity entry either.
+                if self.terrain_quarantine.contains_key(&pos) {
+                    self.entity_read_attempts.remove(&pos);
+                    self.entity_quarantine.insert(pos);
+                    self.entity_chunks.insert(pos, EntityChunkState::Loaded(Vec::new()));
                     return ready;
                 }
                 if let Some(e) = &error {
@@ -2651,6 +3074,8 @@ impl World {
             }
             IoResp::EntitiesSaved { pos, error } => {
                 if let Some(e) = error {
+                    // A rejected tombstone did not remove the stored entry.
+                    self.entity_empty.remove(&pos);
                     tracing::warn!("entity chunk save {pos:?}: {e}");
                 }
             }
@@ -2683,6 +3108,43 @@ impl World {
     #[inline]
     pub fn loaded_count(&self) -> usize {
         self.chunks.len() + self.cold_chunks.len()
+    }
+
+    /// Queue depths & active-set counts for the opt-in fleet working-set trace.
+    #[cfg(feature = "fleet-profile")]
+    pub fn fleet_queues(&self) -> [usize; 14] {
+        let ticking_chunks = self.chunks.values().filter(|lc| lc.is_ticking()).count();
+        let non_halo_post_pending = self
+            .post_process_pending
+            .iter()
+            .filter(|pos| !self.halo.contains(pos))
+            .count();
+        [
+            self.loaded_count(),
+            self.loading.len(),
+            self.io_backlog.len(),
+            self.gen_backlog.len(),
+            self.post_process_pending.len(),
+            self.promoted_pending.len(),
+            self.frame_jobs.len(),
+            self.framed_cache.len(),
+            self.autosave_backlog.len(),
+            self.pending_chunk_saves(),
+            ticking_chunks,
+            non_halo_post_pending,
+            self.halo.len(),
+            self.io_pass.len(),
+        ]
+    }
+
+    /// Drain opt-in `fleet-profile` chunk frame build & invalidation counters:
+    /// `(frames_built, frame_invalidations)`.
+    #[cfg(feature = "fleet-profile")]
+    pub fn take_frame_stats() -> (u64, u64) {
+        (
+            FRAMES_BUILT.swap(0, std::sync::atomic::Ordering::Relaxed),
+            FRAME_INVALIDATIONS.swap(0, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// `LevelChunkTicks.hasScheduledTick` includes saved ticks before unpack
@@ -2735,7 +3197,7 @@ impl World {
             }
         }
         format!(
-            "{pos:?} {state} halo={} loading={} probe={} target={} generated={} post_pending={} promoted={} ring=[{}]",
+            "{pos:?} {state} halo={} loading={} probe={} target={} generated={} post_pending={} promoted={} terrain_quarantined={} ring=[{}]",
             self.halo.contains(&pos),
             self.loading.contains(&pos),
             self.pregen_probes.contains(&pos),
@@ -2743,22 +3205,28 @@ impl World {
             self.pregen_generated.contains(&pos),
             self.post_process_pending.contains(&pos),
             self.promoted_pending.contains(&pos),
+            self.terrain_quarantine.contains_key(&pos),
             ring.join(" "),
         )
     }
 
     /// Shared residency install (`ChunkMap`'s chunk load completion): insert
-    /// the chunk, run the light init, cache the packet body, prebuild the
-    /// frame, hand over the entity payload that is ready. `generated` is the
-    /// generator's `spawn_biome` (`Some` only for generated chunks).
+    /// the chunk, run the light init, hand over the entity payload that is
+    /// ready. Framing happens lazily when a viewer probes via
+    /// `framed_probe_with_priority`. `generated` is the generator's
+    /// `spawn_biome` (`Some` only for generated chunks).
     fn install_resident(
         &mut self,
         pos: ChunkPos,
         mut chunk: Chunk,
         lit: bool,
+        sky_top: Option<i32>,
         generated: Option<u16>,
         ready: &mut Vec<ReadyChunk>,
     ) {
+        #[cfg(feature = "fleet-profile")]
+        let _install = crate::tick_profile::Guard::new(crate::tick_profile::Phase::Install);
+        self.view_loads.remove(&pos);
         if chunk.range != self.range || chunk.sections.len() != self.range.section_count() {
             tracing::error!(
                 "refusing chunk {pos:?} with mismatched height range {:?} (sections {}) for world range {:?} (expected {} sections)",
@@ -2791,7 +3259,7 @@ impl World {
         // `runLightUpdates`: seed engine layers (creating `Empty` rows where
         // the update bumps reach), flood unlit chunks, then encode the packet
         // body from the settled state.
-        self.run_light_init(pos, lit);
+        self.run_light_init(pos, lit, sky_top);
         // `ThreadedLevelLightEngine.lightChunk` sets `isLightCorrect` once its light task has run
         // (ThreadedLevelLightEngine). The layers are settled here, so the chunk is light-correct:
         // saved as `isLightOn` (SerializableChunkData) and trusted on the next load.
@@ -2835,6 +3303,94 @@ impl World {
         ready.push(self.promote_subject(pos, generated));
     }
 
+    /// Install a live chunk transferred in-memory during a Tier 2 hot-restart handoff.
+    ///
+    /// Preserves `was_dirty` (so Worker B's post-resume async `queue_dirty` flushes it
+    /// to Anvil off the freeze path), restores ring/halo status, unpacks scheduled block
+    /// and fluid ticks directly into `ticks`, registers block entities & moving pistons,
+    /// and marks `entity_chunks` as already loaded so Worker B never re-reads stale
+    /// `entities/*.mca` on top of live handed-off entities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_handoff_chunk(
+        &mut self,
+        mut chunk: Chunk,
+        was_dirty: bool,
+        in_halo: bool,
+        unviewed_ticks: u32,
+        entities_loaded: bool,
+        entity_empty: bool,
+        ticks: &mut WorldTicks,
+    ) {
+        let pos = chunk.pos;
+        if chunk.range != self.range || chunk.sections.len() != self.range.section_count() {
+            tracing::warn!(
+                "skipping handoff chunk {pos:?} with mismatched height range {:?}",
+                chunk.range
+            );
+            return;
+        }
+        self.loading.remove(&pos);
+        self.load_priority.remove(&pos);
+        self.poi_probe_misses.remove(&pos);
+        chunk.set_dirty(was_dirty);
+        let status = if chunk.has_post_processing() {
+            self.post_process_pending.insert(pos);
+            ChunkStatus::Decorated
+        } else {
+            ChunkStatus::Full
+        };
+        if in_halo {
+            self.halo.insert(pos);
+        } else {
+            self.halo.remove(&pos);
+        }
+        let lit = chunk.light_correct;
+        let saved_blocks = if !in_halo && status == ChunkStatus::Full {
+            std::mem::take(&mut chunk.block_ticks)
+        } else {
+            Vec::new()
+        };
+        let saved_fluids = if !in_halo && status == ChunkStatus::Full {
+            std::mem::take(&mut chunk.fluid_ticks)
+        } else {
+            Vec::new()
+        };
+        if in_halo || status != ChunkStatus::Full {
+            self.index_pending_tick_keys(pos, &chunk);
+        } else {
+            chunk.compact();
+            self.pending_tick_keys.remove(&pos);
+        }
+        self.chunks.insert(
+            pos,
+            LoadedChunk {
+                chunk,
+                unviewed_ticks,
+                status,
+                in_halo,
+            },
+        );
+        self.register_moving_pistons_in_chunk(pos);
+        if !lit {
+            self.run_light_init(pos, false, None);
+        }
+        if !in_halo && status == ChunkStatus::Full {
+            if !saved_blocks.is_empty() || !saved_fluids.is_empty() {
+                ticks.install_saved_ticks(&saved_blocks, &saved_fluids);
+            }
+            self.register_block_entities_in_chunk(pos);
+        }
+        if entities_loaded {
+            self.entity_chunks
+                .insert(pos, EntityChunkState::Loaded(Vec::new()));
+            if entity_empty {
+                self.entity_empty.insert(pos);
+            } else {
+                self.entity_empty.remove(&pos);
+            }
+        }
+    }
+
     /// `ChunkMap.prepareTickingChunk`'s second half, run right after the
     /// post-processing replay: encode the packet body from the settled state,
     /// hand the zlib frame to the IO pool (never the tick thread), register
@@ -2845,13 +3401,22 @@ impl World {
         if self.cold_chunks.contains(pos) {
             self.thaw_cold_chunk(pos);
         }
-        self.chunks.get(&pos)?;
+        {
+            let lc = self.chunks.get_mut(&pos)?;
+            if lc.status != ChunkStatus::Full {
+                lc.status = ChunkStatus::Full;
+                self.invalidate_ticking_chunks();
+            }
+        }
         Some(self.promote_subject(pos, None))
     }
 
-    /// Shared second half of the residency into ticking: frame job + block
-    /// entities + entity hand-over. Vanilla restores saved block entities
-    /// (`SerializableChunkData`)
+    /// Shared second half of the residency into ticking: compact transient
+    /// generation tables + unpack saved ticks + block entities + entity
+    /// hand-over. Chunk packet framing is deferred to `framed_probe_with_priority`
+    /// so `PlayerChunkSender` drives off-thread framing lazily in nearest-first
+    /// order after the tick's scheduled ticks and light flush have settled.
+    /// Vanilla restores saved block entities (`SerializableChunkData`)
     /// before `ChunkStatusTasks.full` registers every one of their tickers
     /// (`ChunkStatusTasks`,
     /// `LevelChunk`).
@@ -2871,21 +3436,8 @@ impl World {
         }
         // The live `ChunkTicks::scheduled` set now owns these keys.
         self.pending_tick_keys.remove(&pos);
-        // Per `(pos, threshold)` slot: skip the prebuild when a job for this
-        // key is already in flight (a lazy viewer request, `wanted`
-        // preserved), otherwise start one. The job encodes the body on an IO
-        // worker from a snapshot of the settled state: no body encode and no
-        // deep `Chunk` clone on the tick thread.
-        let generation = chunk.cache_generation();
-        let th = self.frame_threshold;
-        let key = (pos, th);
-        if !self.frame_jobs.get(&key).is_some_and(|s| s.job.is_some()) {
-            let slot = self.frame_jobs.entry(key).or_default();
-            slot.job = Some(generation);
-            slot.misses = 0;
-            let snap = Box::new(chunk.packet_snapshot());
-            self.io.frame(pos, generation, snap, th, self.section_encoder.clone());
-        }
+        self.pregen_generated.remove(&pos);
+        self.pregen_targets.remove(&pos);
         // Entity payload that landed before the chunk: hand it over with the
         // residency event (the host instantiates both in the same tick,
         // `processPendingLoads` order included).
@@ -2933,37 +3485,130 @@ impl World {
     /// Persist and evict every live block entity store (plus per-section game
     /// event listeners) for chunk `pos`.
     pub fn unload_block_entities_in_chunk(&mut self, pos: ChunkPos) {
-        if !self.brewing_stands.is_empty() { self.unload_brewing_in_chunk(pos); }
-        if !self.furnaces.is_empty() { self.unload_furnaces_in_chunk(pos); }
-        if !self.campfires.is_empty() { self.unload_campfires_in_chunk(pos); }
-        if !self.shulker_boxes.is_empty() { self.unload_shulkers_in_chunk(pos); }
-        if !self.moving_pistons.is_empty() { self.unload_moving_pistons_in_chunk(pos); }
-        if !self.spawners.is_empty() { self.unload_spawners_in_chunk(pos); }
-        if !self.trial_spawners.is_empty() { self.unload_trial_spawners_in_chunk(pos); }
-        if !self.vaults.is_empty() { self.unload_vaults_in_chunk(pos); }
-        if !self.creaking_hearts.is_empty() { self.unload_creaking_hearts_in_chunk(pos); }
-        if !self.beehives.is_empty() { self.unload_beehives_in_chunk(pos); }
-        if !self.beacons.is_empty() { self.unload_beacons_in_chunk(pos); }
-        if !self.conduits.is_empty() { self.unload_conduits_in_chunk(pos); }
-        if !self.daylight_detectors.is_empty() { self.unload_daylight_detectors_in_chunk(pos); }
-        if !self.hoppers.is_empty() || !self.crafters.is_empty() {
-            self.unload_hoppers_and_crafters_in_chunk(pos);
-        }
-        if !self.command_blocks.is_empty() { self.unload_command_blocks_in_chunk(pos); }
-        if !self.end_gateways.is_empty() { self.unload_end_gateways_in_chunk(pos); }
-        if !self.jukeboxes.is_empty() { self.unload_jukeboxes_in_chunk(pos); }
-        if !self.lecterns.is_empty() { self.unload_lecterns_in_chunk(pos); }
-        if !self.chiseled_bookshelves.is_empty() { self.unload_chiseled_bookshelves_in_chunk(pos); }
-        if !self.brushables.is_empty() { self.unload_brushables_in_chunk(pos); }
-        if !self.decorated_pots.is_empty() { self.unload_decorated_pots_in_chunk(pos); }
-        if !self.shelves.is_empty() { self.unload_shelves_in_chunk(pos); }
-        if !self.potent_sulfurs.is_empty() { self.unload_potent_sulfurs_in_chunk(pos); }
-        if !self.sculk_sensors.is_empty() { self.unload_sculk_sensors_in_chunk(pos); }
-        if !self.sculk_shriekers.is_empty() { self.unload_sculk_shriekers_in_chunk(pos); }
-        if !self.sculk_catalysts.is_empty() { self.unload_sculk_catalysts_in_chunk(pos); }
+        self.unload_live_bes_in_chunk_masked(pos, u32::MAX);
         if !self.game_event_listeners.is_empty() {
             self.game_event_listeners.retain(|(cp, _), _| *cp != pos);
         }
+    }
+
+    /// Build a per-chunk bitmask of which live block-entity stores have at least one
+    /// entry inside `candidates`, in a single pass over only the non-empty stores.
+    /// Avoids `O(U * total_live_BEs)` scans during mass chunk eviction.
+    fn collect_be_unload_masks(&self, candidates: &FxHashSet<ChunkPos>) -> FxHashMap<ChunkPos, u32> {
+        let mut masks: FxHashMap<ChunkPos, u32> = FxHashMap::default();
+        if candidates.is_empty() {
+            return masks;
+        }
+        #[inline]
+        fn mark_pairs<T>(
+            list: &[(BlockPos, T)],
+            bit: u32,
+            candidates: &FxHashSet<ChunkPos>,
+            masks: &mut FxHashMap<ChunkPos, u32>,
+        ) {
+            for (p, _) in list {
+                let cp = ChunkPos::new(p.x >> 4, p.z >> 4);
+                if candidates.contains(&cp) {
+                    *masks.entry(cp).or_insert(0) |= bit;
+                }
+            }
+        }
+        #[inline]
+        fn mark_positions(
+            list: &[BlockPos],
+            bit: u32,
+            candidates: &FxHashSet<ChunkPos>,
+            masks: &mut FxHashMap<ChunkPos, u32>,
+        ) {
+            for p in list {
+                let cp = ChunkPos::new(p.x >> 4, p.z >> 4);
+                if candidates.contains(&cp) {
+                    *masks.entry(cp).or_insert(0) |= bit;
+                }
+            }
+        }
+        mark_pairs(&self.brewing_stands, 1 << 0, candidates, &mut masks);
+        mark_pairs(&self.furnaces, 1 << 1, candidates, &mut masks);
+        mark_pairs(&self.campfires, 1 << 2, candidates, &mut masks);
+        mark_pairs(&self.shulker_boxes, 1 << 3, candidates, &mut masks);
+        mark_pairs(&self.moving_pistons, 1 << 4, candidates, &mut masks);
+        mark_pairs(&self.spawners, 1 << 5, candidates, &mut masks);
+        mark_pairs(&self.trial_spawners, 1 << 6, candidates, &mut masks);
+        mark_pairs(&self.vaults, 1 << 7, candidates, &mut masks);
+        mark_pairs(&self.creaking_hearts, 1 << 8, candidates, &mut masks);
+        mark_pairs(&self.beehives, 1 << 9, candidates, &mut masks);
+        mark_pairs(&self.beacons, 1 << 10, candidates, &mut masks);
+        mark_pairs(&self.conduits, 1 << 11, candidates, &mut masks);
+        mark_positions(&self.daylight_detectors, 1 << 12, candidates, &mut masks);
+        mark_positions(&self.hoppers, 1 << 13, candidates, &mut masks);
+        mark_positions(&self.crafters, 1 << 13, candidates, &mut masks);
+        for p in &self.hopper_sleeping {
+            let cp = ChunkPos::new(p.x >> 4, p.z >> 4);
+            if candidates.contains(&cp) {
+                *masks.entry(cp).or_insert(0) |= 1 << 13;
+            }
+        }
+        for cp in self.hopper_sleeping_chunks.keys() {
+            if candidates.contains(cp) {
+                *masks.entry(*cp).or_insert(0) |= 1 << 13;
+            }
+        }
+        for p in self.hopper_ticked_time.keys() {
+            let cp = ChunkPos::new(p.x >> 4, p.z >> 4);
+            if candidates.contains(&cp) {
+                *masks.entry(cp).or_insert(0) |= 1 << 13;
+            }
+        }
+        mark_pairs(&self.command_blocks, 1 << 14, candidates, &mut masks);
+        mark_pairs(&self.end_gateways, 1 << 15, candidates, &mut masks);
+        mark_pairs(&self.jukeboxes, 1 << 16, candidates, &mut masks);
+        mark_pairs(&self.lecterns, 1 << 17, candidates, &mut masks);
+        mark_pairs(&self.chiseled_bookshelves, 1 << 18, candidates, &mut masks);
+        mark_pairs(&self.brushables, 1 << 19, candidates, &mut masks);
+        mark_pairs(&self.decorated_pots, 1 << 20, candidates, &mut masks);
+        mark_pairs(&self.shelves, 1 << 21, candidates, &mut masks);
+        mark_pairs(&self.potent_sulfurs, 1 << 22, candidates, &mut masks);
+        mark_pairs(&self.sculk_sensors, 1 << 23, candidates, &mut masks);
+        mark_pairs(&self.sculk_shriekers, 1 << 24, candidates, &mut masks);
+        mark_pairs(&self.sculk_catalysts, 1 << 25, candidates, &mut masks);
+        masks
+    }
+
+    fn unload_live_bes_in_chunk_masked(&mut self, pos: ChunkPos, mask: u32) {
+        if mask & (1 << 0) != 0 && !self.brewing_stands.is_empty() { self.unload_brewing_in_chunk(pos); }
+        if mask & (1 << 1) != 0 && !self.furnaces.is_empty() { self.unload_furnaces_in_chunk(pos); }
+        if mask & (1 << 2) != 0 && !self.campfires.is_empty() { self.unload_campfires_in_chunk(pos); }
+        if mask & (1 << 3) != 0 && !self.shulker_boxes.is_empty() { self.unload_shulkers_in_chunk(pos); }
+        if mask & (1 << 4) != 0 && !self.moving_pistons.is_empty() { self.unload_moving_pistons_in_chunk(pos); }
+        if mask & (1 << 5) != 0 && !self.spawners.is_empty() { self.unload_spawners_in_chunk(pos); }
+        if mask & (1 << 6) != 0 && !self.trial_spawners.is_empty() { self.unload_trial_spawners_in_chunk(pos); }
+        if mask & (1 << 7) != 0 && !self.vaults.is_empty() { self.unload_vaults_in_chunk(pos); }
+        if mask & (1 << 8) != 0 && !self.creaking_hearts.is_empty() { self.unload_creaking_hearts_in_chunk(pos); }
+        if mask & (1 << 9) != 0 && !self.beehives.is_empty() { self.unload_beehives_in_chunk(pos); }
+        if mask & (1 << 10) != 0 && !self.beacons.is_empty() { self.unload_beacons_in_chunk(pos); }
+        if mask & (1 << 11) != 0 && !self.conduits.is_empty() { self.unload_conduits_in_chunk(pos); }
+        if mask & (1 << 12) != 0 && !self.daylight_detectors.is_empty() { self.unload_daylight_detectors_in_chunk(pos); }
+        if mask & (1 << 13) != 0
+            && (!self.hoppers.is_empty()
+                || !self.crafters.is_empty()
+                || !self.hopper_sleeping.is_empty()
+                || !self.hopper_sleeping_chunks.is_empty()
+                || !self.hopper_ticked_time.is_empty())
+        {
+            self.unload_hoppers_and_crafters_in_chunk(pos);
+        }
+        if mask & (1 << 14) != 0 && !self.command_blocks.is_empty() { self.unload_command_blocks_in_chunk(pos); }
+        if mask & (1 << 15) != 0 && !self.end_gateways.is_empty() { self.unload_end_gateways_in_chunk(pos); }
+        if mask & (1 << 16) != 0 && !self.jukeboxes.is_empty() { self.unload_jukeboxes_in_chunk(pos); }
+        if mask & (1 << 17) != 0 && !self.lecterns.is_empty() { self.unload_lecterns_in_chunk(pos); }
+        if mask & (1 << 18) != 0 && !self.chiseled_bookshelves.is_empty() { self.unload_chiseled_bookshelves_in_chunk(pos); }
+        if mask & (1 << 19) != 0 && !self.brushables.is_empty() { self.unload_brushables_in_chunk(pos); }
+        if mask & (1 << 20) != 0 && !self.decorated_pots.is_empty() { self.unload_decorated_pots_in_chunk(pos); }
+        if mask & (1 << 21) != 0 && !self.shelves.is_empty() { self.unload_shelves_in_chunk(pos); }
+        if mask & (1 << 22) != 0 && !self.potent_sulfurs.is_empty() { self.unload_potent_sulfurs_in_chunk(pos); }
+        if mask & (1 << 23) != 0 && !self.sculk_sensors.is_empty() { self.unload_sculk_sensors_in_chunk(pos); }
+        if mask & (1 << 24) != 0 && !self.sculk_shriekers.is_empty() { self.unload_sculk_shriekers_in_chunk(pos); }
+        if mask & (1 << 25) != 0 && !self.sculk_catalysts.is_empty() { self.unload_sculk_catalysts_in_chunk(pos); }
     }
 
     /// Remove `pos` from ring-support (`halo`) tracking when promoting or
@@ -2984,7 +3629,7 @@ impl World {
     /// sections/light/heightmaps. Returns `true` if the chunk was frozen.
     pub fn freeze_cold_chunk(&mut self, pos: ChunkPos) -> bool {
         let can_freeze = self.chunks.get(&pos).is_some_and(|lc| {
-            !lc.chunk.is_dirty()
+            !lc.chunk.is_dirty() && !self.saves_in_flight.contains_key(&pos)
                 && lc.chunk.light_correct
                 && lc.status == ChunkStatus::Full
                 && !lc.chunk.has_post_processing()
@@ -3045,6 +3690,7 @@ impl World {
                 break;
             }
             if lc.chunk.is_dirty()
+                || self.saves_in_flight.contains_key(&pos)
                 || !lc.chunk.light_correct
                 || lc.status != ChunkStatus::Full
                 || lc.chunk.has_post_processing()
@@ -3057,6 +3703,7 @@ impl World {
                 || self.timed_tickets_cover(pos)
                 || self.pregen_generated.contains(&pos)
                 || self.pregen_targets.contains(&pos)
+                || self.terrain_quarantine.contains_key(&pos)
             {
                 continue;
             }
@@ -3164,7 +3811,20 @@ impl World {
         match resp {
             crate::chunkgen::GenResp::Generated { chunk, entities, spawn_biome } => {
                 let pos = chunk.pos;
+                if self.terrain_quarantine.contains_key(&pos) {
+                    // Generation raced a read that proved the stored entry
+                    // unreadable: drop the generated chunk (installing or
+                    // saving it would overwrite the entry under repair).
+                    tracing::error!("generated chunk {pos:?} dropped: terrain entry is quarantined (unreadable)");
+                    self.loading.remove(&pos);
+                    self.load_priority.remove(&pos);
+                    self.pregen_probes.remove(&pos);
+                    self.pregen_targets.remove(&pos);
+                    self.pregen_generated.remove(&pos);
+                    return ready;
+                }
                 self.loading.remove(&pos);
+                self.load_priority.remove(&pos);
                 if !self.pregen_generated.contains(&pos) {
                     self.pregen_targets.remove(&pos);
                 }
@@ -3180,17 +3840,26 @@ impl World {
                 // (`ChunkStatusTasks.postLoadProtoChunk`).
                 self.entity_chunks.insert(pos, EntityChunkState::Loaded(entities));
                 self.entity_empty.remove(&pos);
-                self.install_resident(pos, chunk, false, Some(spawn_biome), &mut ready);
+                self.install_resident(pos, chunk, false, None, Some(spawn_biome), &mut ready);
             }
             crate::chunkgen::GenResp::Failed { pos, error } => {
                 tracing::error!("chunk generation {pos:?} failed: {error}");
+                if self.terrain_quarantine.contains_key(&pos) {
+                    self.loading.remove(&pos);
+                    self.load_priority.remove(&pos);
+                    self.pregen_probes.remove(&pos);
+                    self.pregen_targets.remove(&pos);
+                    self.pregen_generated.remove(&pos);
+                    return ready;
+                }
                 self.loading.remove(&pos);
+                self.load_priority.remove(&pos);
                 self.pregen_probes.remove(&pos);
                 self.pregen_targets.remove(&pos);
                 // Degrade to the pre-W9 behavior (an empty chunk) so a
                 // joiner is never wedged on ungenerated terrain.
                 let chunk = Chunk::new(pos, self.range);
-                self.install_resident(pos, chunk, false, None, &mut ready);
+                self.install_resident(pos, chunk, false, None, None, &mut ready);
             }
         }
         ready
@@ -3248,18 +3917,24 @@ impl World {
     /// (`postprocess::post_process_generation`) before their ticking half
     /// runs; a caller that stops at the budget keeps the remainder queued.
     pub fn take_post_process_ready_up_to(&mut self, max: usize) -> Vec<ChunkPos> {
-        if self.post_process_pending.is_empty() || max == 0 {
-            return Vec::new();
-        }
-        // Sorted snapshot: the walk order is the set's order (position order),
-        // and the pass cannot spin because it visits each pending position at
-        // most once.
-        let pending: Vec<ChunkPos> = self.post_process_pending.iter().copied().collect();
-        let mut ready = Vec::new();
-        for pos in pending {
-            if ready.len() >= max {
-                break;
-            }
+        let mut cursor = None;
+        std::iter::from_fn(|| self.next_replay(&mut cursor)).take(max).collect()
+    }
+
+    /// Walk a sorted prefix once. Only installs add decorated positions, never
+    /// replay, so the cursor visits the same candidates as a sorted snapshot
+    /// without copying the entire backlog for each short slice.
+    fn next_replay(&mut self, cursor: &mut Option<ChunkPos>) -> Option<ChunkPos> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        loop {
+            let start = cursor.map_or(Unbounded, Excluded);
+            let pos = self.post_process_pending.range((start, Unbounded)).copied().find(|pos| {
+                // Skip ring support in one sequential scan. Evicted entries
+                // still need cleanup, and a pregen target replays even in halo.
+                !self.halo.contains(pos) || self.pregen_generated.contains(pos)
+                    || !self.chunks.contains_key(pos)
+            })?;
+            *cursor = Some(pos);
             if !self.chunks.contains_key(&pos) {
                 // Evicted before promotion: it can never promote. Its marks
                 // stay in the chunk and replay on the next load.
@@ -3267,17 +3942,6 @@ impl World {
                 self.unmark_halo(pos);
                 self.pregen_generated.remove(&pos);
                 self.pregen_targets.remove(&pos);
-                continue;
-            }
-            if self.halo.contains(&pos) && !self.pregen_generated.contains(&pos) {
-                // Ring support beyond the ticket radius: vanilla never reaches
-                // `prepareTickingChunk` for it (`ChunkMap`), so it
-                // stays decorated (its marks replay when a view asks for it,
-                // `World::request_load`). `request_missing_ring` can mark a
-                // position halo earlier in this same pass, so re-check here.
-                // A `/pregen` target is different: the walk claims it, so it
-                // replays like every other marked chunk and the saved file
-                // matches a visited one.
                 continue;
             }
             if !self.request_missing_ring(pos) {
@@ -3291,7 +3955,11 @@ impl World {
             self.pregen_targets.remove(&pos);
             let is_halo = self.halo.contains(&pos);
             if let Some(lc) = self.chunks.get_mut(&pos) {
-                lc.status = ChunkStatus::Full;
+                // A `/pregen`-generated chunk stays ring support (`Full` +
+                // `in_halo`): it gets the replay, never the ticking half. A
+                // non-halo chunk enters `Promoting` until `finish_promotions`
+                // commits its ticking half after the post-replay barrier.
+                lc.status = if is_halo { ChunkStatus::Full } else { ChunkStatus::Promoting };
                 lc.in_halo = is_halo;
             }
             self.invalidate_ticking_chunks();
@@ -3301,25 +3969,49 @@ impl World {
             if !is_halo {
                 self.promoted_pending.push_back(pos);
             }
-            ready.push(pos);
+            return Some(pos);
         }
-        ready
     }
 
-    /// Take ticking halves off `promoted_pending` while `budget` allows,
-    /// leaving the rest queued in the same order. `cost` is charged per chunk
-    /// (body encode + snapshot + frame dispatch).
-    pub fn take_promoted_ready_budgeted(
-        &mut self,
-        budget: &mut IoBudget,
-        cost: std::time::Duration,
+    /// Replay and finish a single, bounded FIFO prefix. Start with upgrades
+    /// of Full halo chunks, then reserve both halves of each new admission.
+    /// A slow mark may exhaust the clock, but cannot strand the chunk as
+    /// Full without its saved ticks, block entities, or frame. Keep the
+    /// snapshot/registration barrier after *all* replay in this pass.
+    pub fn promote_ready(
+        server: &mut impl crate::access::LevelAccess,
+        mut budget: IoBudget,
     ) -> Vec<ReadyChunk> {
-        let mut out = Vec::new();
-        while !self.promoted_pending.is_empty() && budget.allows(cost) {
-            budget.spend(cost);
-            let Some(pos) = self.promoted_pending.pop_front() else {
+        let cost = budget.install_cost;
+        let mut reserved = server.world().promoted_pending.len()
+            .min(budget.installs).min(budget.affordable(cost));
+        for _ in 0..reserved {
+            budget.spend_install(cost);
+        }
+        let mut cursor = None;
+        while budget.installs > 0 && budget.allows(cost + cost) {
+            // Never overtake an older upgrade, including requests made by replay.
+            if server.world().promoted_pending.len() != reserved {
                 break;
-            };
+            }
+            let Some(pos) = server.world_mut().next_replay(&mut cursor) else { break };
+            // A pregen-only halo replays without entering `promoted_pending`
+            // (no ticking half to finish), so charge only the replay half.
+            let new_len = server.world().promoted_pending.len();
+            let entered_fifo = new_len != reserved;
+            budget.spend_install(if entered_fifo { cost + cost } else { cost });
+            reserved = new_len;
+            crate::postprocess::post_process_generation(server, pos);
+        }
+        server.world_mut().finish_promotions(reserved)
+    }
+
+    /// Commit the reserved FIFO prefix after replay. Re-checking the clock
+    /// here strands Full chunks without their saved ticks, entities or frames.
+    fn finish_promotions(&mut self, count: usize) -> Vec<ReadyChunk> {
+        let mut out = Vec::with_capacity(count.min(self.promoted_pending.len()));
+        for _ in 0..count {
+            let Some(pos) = self.promoted_pending.pop_front() else { break };
             if let Some(rc) = self.on_promoted(pos) {
                 out.push(rc);
             }
@@ -3340,13 +4032,23 @@ impl World {
                 if self.chunks.contains_key(&n) {
                     continue;
                 }
+                if self.terrain_quarantined(n) {
+                    // A failed pregen probe did not install a stand-in. Its
+                    // neighbours must still be able to finish their ring.
+                    let mut stand_in = Chunk::new(n, self.range);
+                    stand_in.replaceable = true;
+                    self.mark_halo(n);
+                    self.insert_offline_chunk(stand_in);
+                    continue;
+                }
                 settled = false;
+                self.view_loads.remove(&n);
                 if !self.loading.contains(&n) {
                     self.mark_halo(n);
                     if self.pregen_targets.contains(&pos) {
                         self.pregen_targets.insert(n);
                     }
-                    self.load_chunk(n);
+                    self.load_chunk_with_priority(n, crate::chunkio::LoadPriority::Mid);
                 }
             }
         }
@@ -3389,7 +4091,7 @@ impl World {
         let mut keys: Vec<ChunkPos> = self.chunks.keys().copied().collect();
         keys.sort_unstable();
         for pos in keys {
-            self.run_light_init(pos, false);
+            self.run_light_init(pos, false, None);
         }
     }
 
@@ -4260,7 +4962,7 @@ impl World {
     /// the stored rows are byte-settled before the packet body is cached.
     /// Runs against `EngineWorld` (all loaded chunks) so cross-chunk bumps
     /// resolve like vanilla's global `DataLayerStorageMap`.
-    fn run_light_init(&mut self, pos: ChunkPos, lighted: bool) {
+    fn run_light_init(&mut self, pos: ChunkPos, lighted: bool, sky_top: Option<i32>) {
         #[cfg(feature = "fleet-profile")]
         let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::LightInit);
         // Proactive thaw barrier (EM3): ensure all 3×3 neighbors are hot so
@@ -4268,7 +4970,7 @@ impl World {
         self.thaw_cold_3x3(pos);
         let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
         let mut world = EngineWorld { chunks };
-        light.initialize_chunk(&mut world, pos, lighted);
+        light.initialize_chunk_with_sky_top(&mut world, pos, lighted, sky_top);
         light.run_updates(&mut world);
         // Light spilled into an already-framed neighbour by this chunk's
         // initialisation is a real change to that neighbour; this chunk's own
@@ -4284,6 +4986,8 @@ impl World {
     fn invalidate_changed_light(&mut self) {
         for cp in self.light.take_light_changed_chunks() {
             if let Some(lc) = self.chunks.get_mut(&cp) {
+                #[cfg(feature = "fleet-profile")]
+                FRAME_INVALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 lc.chunk.invalidate_cache();
             }
         }
@@ -4295,10 +4999,9 @@ impl World {
         EngineWorldBorrow { chunks: &mut self.chunks, light: &mut self.light }
     }
 
-    /// `ThreadedLevelLightEngine.runLightUpdates` + drain of
-    /// `sectionsAffectedByLightUpdates` (LightChunkGetter.onLightUpdate) —
-    /// run once per tick; `world::light_glue::flush_light_updates` turns
-    /// the sections into `light_update` packets for chunk viewers.
+    /// `ThreadedLevelLightEngine.runLightUpdates` + drain of actually changed
+    /// light sections — run once per tick; `world::light_glue::flush_light_updates`
+    /// turns these into `light_update` packets for chunk viewers.
     pub fn tick_light(&mut self) -> Vec<mc_world::light::DirtyLightSection> {
         #[cfg(feature = "fleet-profile")]
         let _scope = crate::tick_profile::Guard::new(crate::tick_profile::Phase::LightFlush);
@@ -4307,13 +5010,11 @@ impl World {
             let mut world = EngineWorld { chunks };
             light.run_updates(&mut world);
         }
-        let dirty = self.light.take_dirty_light_sections();
-        // `ServerChunkCache.onLightUpdate` → `ChunkHolder.sectionLightChanged`
-        // marks the section's chunk unsaved (`ChunkHolder`). The
-        // affected set also holds the 3x3x3 neighbourhood of every section
-        // the engine initialised, so it dirties chunks whose light bytes did
-        // not change; the cached packet is dropped separately, and only for
-        // data that really changed.
+        // Only broadcast and dirty chunks whose stored `LightData` actually
+        // changed (`changed_sections`), not `affected`'s 3×3×3 / 1-block
+        // client-mesh fan-out; clear `affected` so it never accumulates.
+        let dirty = self.light.take_changed_light_sections();
+        self.light.clear_dirty_light_sections();
         for d in &dirty {
             let cp = ChunkPos::new(
                 mc_world::light::engine::sec_x(d.node),
@@ -4450,6 +5151,8 @@ impl World {
             slot.job = Some(generation);
             slot.misses = 0;
             let snap = Box::new(lc.chunk.packet_snapshot());
+            #[cfg(feature = "fleet-profile")]
+            FRAMES_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.io.frame_priority(pos, generation, snap, threshold, self.section_encoder.clone(), high_priority);
             return FrameProbe::InFlight;
         }
@@ -4483,6 +5186,8 @@ impl World {
         } else {
             lc.chunk.framed_packet(threshold)
         };
+        #[cfg(feature = "fleet-profile")]
+        FRAMES_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.framed_cache.insert(pos, threshold, generation, framed.clone());
         FrameProbe::Ready(framed)
     }
@@ -4543,7 +5248,7 @@ impl World {
         let Some(lc) = self.chunks.get(&pos) else {
             return FrameProbe::Unsendable;
         };
-        if lc.status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+        if !lc.is_ticking() {
             return FrameProbe::Unsendable;
         }
         let generation = lc.chunk.cache_generation();
@@ -4633,7 +5338,7 @@ impl World {
                 mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND,
             );
         };
-        if lc.status == ChunkStatus::Decorated || self.halo.contains(&pos) {
+        if !lc.is_ticking() {
             return mc_world::BedrockSubChunkEntry::empty(
                 offset,
                 mc_world::SUB_CHUNK_RESULT_CHUNK_NOT_FOUND,
@@ -4667,6 +5372,13 @@ impl World {
         self.chunks
             .get(&ChunkPos::new(pos.x >> 4, pos.z >> 4))
             .and_then(|lc| lc.chunk.block_entity_id(pos))
+    }
+
+    /// Whether any direct write replaced a block entity since the last
+    /// [`Self::take_replaced_block_entities`] drain (O(1)).
+    #[inline]
+    pub fn has_replaced_block_entities(&self) -> bool {
+        !self.replaced_block_entities.is_empty()
     }
 
     /// Drain the positions whose block entity a direct write replaced (see
@@ -4871,10 +5583,17 @@ impl World {
 
     /// [`Self::wants_housekeeping`] with a custom unviewed unload grace threshold.
     pub fn wants_housekeeping_with_grace(&self, unload_grace_ticks: u32) -> bool {
-        if self.autosave_ticks <= 1 {
+        if self.autosave_ticks <= 1 || (!self.view_loads.is_empty() && self.autosave_ticks.is_multiple_of(10)) {
             return true;
         }
         let trigger = unload_grace_ticks.saturating_sub(1);
+        // O(1) fast-accept during active eviction waves: `max_unviewed_ticks` tracks
+        // unpinned chunk age (and stays at `unload_grace_ticks + 1` whenever expired
+        // chunks remain deferred across ticks), avoiding a full chunk-map scan before
+        // `tick_with_unload_budget` scans them again.
+        if self.max_unviewed_ticks.saturating_add(self.housekeeping_age_accum) >= trigger {
+            return true;
+        }
         let eff_trigger = trigger.saturating_sub(self.housekeeping_age_accum);
         let hot_due = self.chunks.iter().any(|(pos, lc)| {
             lc.unviewed_ticks >= eff_trigger
@@ -4976,8 +5695,39 @@ impl World {
         )
     }
 
+    fn cancel_obsolete_views(&mut self, viewed: &FxHashSet<ChunkPos>) {
+        let Some(generator) = &self.generator else { return };
+        if self.view_loads.is_empty() { return; }
+        self.view_loads.retain(|pos| self.loading.contains(pos));
+        if self.view_loads.is_empty() || self.generated_fresh.is_empty() { return; }
+        let mut obsolete = FxHashSet::default();
+        for &pos in &self.view_loads {
+            if !viewed.contains(&pos) && self.generated_fresh.contains(&pos)
+                && !self.tickets.holds(pos) && !self.timed_tickets_cover(pos)
+                && !self.force_loaded.contains(&pos) && !self.force_loaded_mode.contains(&pos)
+                && !self.spawn_hold.contains(&pos) && !self.dragon_ticket.contains(&pos)
+                && !self.halo.contains(&pos) && !self.pregen_generated.contains(&pos)
+                && !self.pregen_targets.contains(&pos) && !self.pregen_probes.contains(&pos)
+                && !self.chunks.contains_key(&pos) && !self.cold_chunks.contains(pos)
+            {
+                obsolete.insert(pos);
+            }
+        }
+        if obsolete.is_empty() { return; }
+        generator.cancel_queued_views(&mut obsolete);
+        for pos in obsolete {
+            self.view_loads.remove(&pos);
+            self.loading.remove(&pos);
+            self.generated_fresh.remove(&pos);
+            if matches!(self.entity_chunks.remove(&pos), Some(EntityChunkState::Pending)) {
+                *self.entity_drop_pending_loads.entry(pos).or_insert(0) += 1;
+            }
+        }
+    }
+
     /// [`Self::tick`] with explicit per-tick unload budgets (`dirty_limit`, `clean_limit`)
-    /// and unviewed grace threshold (`unload_grace_ticks`, normally 200 = 10 s).
+    /// and unviewed grace threshold (`unload_grace_ticks`, normally 200 = 10 s), without
+    /// a wall-clock cap.
     /// Empty-server `/pregen` fast mode installs up to 256 chunks/tick; passing matching
     /// unload budgets and a shorter halo grace here prevents pregen chunks from piling up
     /// behind the live-player cap or stalling on 10 s halo retention.
@@ -4989,6 +5739,38 @@ impl World {
         clean_limit: usize,
         unload_grace_ticks: u32,
     ) -> Vec<UnloadedChunk> {
+        self.tick_with_unload_budget(
+            viewed,
+            ticks,
+            dirty_limit,
+            clean_limit,
+            unload_grace_ticks,
+            None,
+        )
+    }
+
+    /// [`Self::tick_with_unload_limits`] with an optional per-tick wall-clock eviction
+    /// budget (`time_budget`).
+    ///
+    /// Prioritizes the oldest unviewed chunks (highest `unviewed_ticks`, breaking ties
+    /// toward uncompressed hot chunks before LZ4 cold chunks), eliminates per-chunk
+    /// quadratic retains over `promoted_pending` / `frame_jobs` / `game_event_listeners` /
+    /// live BE stores, and when `time_budget` is `Some(limit)` stops cleanly once the
+    /// elapsed eviction wall time reaches `limit` (always evicting at least one eligible
+    /// chunk to prevent livelock) while keeping `max_unviewed_ticks > unload_grace_ticks`
+    /// so housekeeping drains the remaining backlog on subsequent ticks.
+    pub fn tick_with_unload_budget(
+        &mut self,
+        viewed: &FxHashSet<ChunkPos>,
+        ticks: &WorldTicks,
+        dirty_limit: usize,
+        clean_limit: usize,
+        unload_grace_ticks: u32,
+        time_budget: Option<std::time::Duration>,
+    ) -> Vec<UnloadedChunk> {
+        if self.autosave_ticks.is_multiple_of(10) {
+            self.cancel_obsolete_views(viewed);
+        }
         self.autosave_ticks = self.autosave_ticks.saturating_sub(1);
         if self.autosave_ticks == 0 {
             self.autosave_ticks = autosave_period();
@@ -5022,8 +5804,56 @@ impl World {
             .collect();
         let age_step = std::mem::take(&mut self.housekeeping_age_accum).saturating_add(1);
         let mut max_age = 0u32;
-        let mut unload = Vec::new();
-        let mut cold_unload = Vec::new();
+        let mut any_deferred_expired = false;
+
+        // Bounded top-K oldest selectors: O(K) memory and O(1) fast-reject when
+        // thousands of chunks expire at the same `unviewed_ticks` (e.g. mass convergence),
+        // without allocating a 15k-element candidate Vec or re-probing `self.chunks`.
+        struct TopOldest {
+            cap: usize,
+            heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, bool, i32, i32)>>,
+            overflowed: bool,
+        }
+        impl TopOldest {
+            fn new(cap: usize) -> Self {
+                Self {
+                    cap,
+                    heap: std::collections::BinaryHeap::with_capacity(cap.min(512)),
+                    overflowed: false,
+                }
+            }
+            #[inline]
+            fn push(&mut self, age: u32, is_hot: bool, pos: ChunkPos) {
+                if self.cap == 0 {
+                    self.overflowed = true;
+                    return;
+                }
+                if self.heap.len() < self.cap {
+                    self.heap.push(std::cmp::Reverse((age, is_hot, pos.x, pos.z)));
+                } else {
+                    self.overflowed = true;
+                    if let Some(&std::cmp::Reverse((min_age, min_hot, _, _))) = self.heap.peek()
+                        && (age, is_hot) > (min_age, min_hot)
+                    {
+                        self.heap.pop();
+                        self.heap.push(std::cmp::Reverse((age, is_hot, pos.x, pos.z)));
+                    }
+                }
+            }
+            fn into_oldest_first(self) -> Vec<(u32, bool, ChunkPos)> {
+                let mut v: Vec<(u32, bool, ChunkPos)> = self
+                    .heap
+                    .into_iter()
+                    .map(|std::cmp::Reverse((age, is_hot, x, z))| (age, is_hot, ChunkPos::new(x, z)))
+                    .collect();
+                v.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                v
+            }
+        }
+
+        let mut dirty_candidates = TopOldest::new(dirty_limit);
+        let mut clean_candidates = TopOldest::new(clean_limit);
+
         for (pos, lc) in self.chunks.iter_mut() {
             if viewed.contains(pos)
                 || self.force_loaded.contains(pos)
@@ -5041,7 +5871,17 @@ impl World {
             } else {
                 lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(age_step);
                 if lc.unviewed_ticks > unload_grace_ticks {
-                    unload.push(*pos);
+                    // A save queued for this chunk has not landed: its dirty
+                    // flag already cleared, so evicting now would drop the
+                    // chunk before a failure could re-dirty it. Hold it
+                    // resident until the `Saved` answer arrives.
+                    if self.saves_in_flight.contains_key(pos) {
+                        any_deferred_expired = true;
+                    } else if lc.chunk.is_dirty() {
+                        dirty_candidates.push(lc.unviewed_ticks, true, *pos);
+                    } else {
+                        clean_candidates.push(lc.unviewed_ticks, true, *pos);
+                    }
                 } else if lc.unviewed_ticks > max_age {
                     max_age = lc.unviewed_ticks;
                 }
@@ -5063,146 +5903,187 @@ impl World {
             } else {
                 cold.unviewed_ticks = cold.unviewed_ticks.saturating_add(age_step);
                 if cold.unviewed_ticks > unload_grace_ticks {
-                    cold_unload.push(*pos);
+                    clean_candidates.push(cold.unviewed_ticks, false, *pos);
                 } else if cold.unviewed_ticks > max_age {
                     max_age = cold.unviewed_ticks;
                 }
             }
         }
-        let mut dirty_left = dirty_limit;
-        let mut clean_left = clean_limit;
-        let mut any_deferred_expired = false;
-        unload.retain(|pos| {
-            let dirty = self.chunks.get(pos).is_some_and(|lc| lc.chunk.is_dirty());
-            let left = if dirty { &mut dirty_left } else { &mut clean_left };
-            if *left == 0 {
-                any_deferred_expired = true;
-                return false;
+        if dirty_candidates.overflowed || clean_candidates.overflowed {
+            any_deferred_expired = true;
+        }
+
+        let dirty_ordered = dirty_candidates.into_oldest_first();
+        let clean_ordered = clean_candidates.into_oldest_first();
+        let planned_len = dirty_ordered.len() + clean_ordered.len();
+
+        // Pre-index live BE masks in a single pass across hot candidates when evicting > 1
+        // hot chunk, eliminating `O(U * total_BEs)` per-chunk linear scans.
+        let mut hot_candidate_set: FxHashSet<ChunkPos> = FxHashSet::default();
+        if planned_len > 1 {
+            hot_candidate_set.reserve(planned_len);
+            for &(_, _, pos) in &dirty_ordered {
+                hot_candidate_set.insert(pos);
             }
-            *left -= 1;
-            true
-        });
-        cold_unload.retain(|_| {
-            if clean_left == 0 {
-                any_deferred_expired = true;
-                return false;
+            for &(_, is_hot, pos) in &clean_ordered {
+                if is_hot {
+                    hot_candidate_set.insert(pos);
+                }
             }
-            clean_left -= 1;
-            true
-        });
+        }
+        let be_masks = if hot_candidate_set.len() > 1 {
+            Some(self.collect_be_unload_masks(&hot_candidate_set))
+        } else {
+            None
+        };
+
+        let mut out = Vec::with_capacity(planned_len);
+        let evict_start = time_budget.map(|_| std::time::Instant::now());
+        let mut budget_hit = false;
+
+        // Evict dirty (oldest-first, zero-clone owned move to async IO) followed by clean
+        // (oldest-first, hot before cold on equal age). Always evict at least 1 chunk before
+        // enforcing `time_budget` so slow hosts never livelock.
+        let planned_iter = dirty_ordered
+            .into_iter()
+            .map(|(_, _, pos)| (pos, true))
+            .chain(clean_ordered.into_iter().map(|(_, is_hot, pos)| (pos, is_hot)));
+
+        for (pos, is_hot) in planned_iter {
+            if !out.is_empty()
+                && let (Some(start), Some(limit)) = (evict_start, time_budget)
+                && start.elapsed() >= limit
+            {
+                budget_hit = true;
+                break;
+            }
+            if self.unload_journal.len() >= UNLOAD_JOURNAL_CAP {
+                self.unload_journal.pop_front();
+            }
+            self.unload_journal.push_back(pos);
+            if is_hot {
+                if let Some(ref masks) = be_masks {
+                    if let Some(&mask) = masks.get(&pos) {
+                        self.unload_live_bes_in_chunk_masked(pos, mask);
+                    }
+                } else {
+                    self.unload_live_bes_in_chunk_masked(pos, u32::MAX);
+                }
+            }
+            self.unmark_halo(pos);
+            self.pregen_generated.remove(&pos);
+            self.pregen_targets.remove(&pos);
+            if is_hot {
+                // Zero-clone owned chunk save on unload (ET5): clone only the O(1) CoW
+                // `Arc` light-layer slice before `light.unload_chunk` drains `chunk.light`
+                // into `deferred`, then move the owned `Chunk` straight into `io.save_owned`.
+                let saved_light = if !self.ephemeral_void
+                    && !self.terrain_quarantine.contains_key(&pos)
+                    && let Some(lc) = self.chunks.get(&pos)
+                    && lc.chunk.is_dirty()
+                    && !lc.chunk.replaceable
+                {
+                    Some(lc.chunk.light.clone())
+                } else {
+                    None
+                };
+                {
+                    let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
+                    let mut world = EngineWorld { chunks };
+                    light.unload_chunk(&mut world, pos);
+                }
+                if let Some(mut lc) = self.chunks.remove(&pos)
+                    && let Some(light_layers) = saved_light
+                {
+                    lc.chunk.light = light_layers;
+                    self.region_presence.mark_present(pos);
+                    lc.chunk.set_dirty(false);
+                    ticks.append_saved_ticks_into(
+                        pos,
+                        &mut lc.chunk.block_ticks,
+                        &mut lc.chunk.fluid_ticks,
+                    );
+                    self.note_save_queued(pos);
+                    self.io.save_owned(pos, Box::new(lc.chunk));
+                }
+            } else {
+                // Direct cold-chunk unload (EM3): drop clean expired LZ4 chunks without
+                // thawing while still clearing light engine status and caches.
+                self.cold_chunks.remove(pos);
+                {
+                    let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
+                    let mut world = EngineWorld { chunks };
+                    light.unload_chunk(&mut world, pos);
+                }
+            }
+            self.pending_tick_keys.remove(&pos);
+            self.generated_fresh.remove(&pos);
+            self.framed_cache.remove(pos);
+            if !self.bedrock_frame_jobs.is_empty() {
+                self.bedrock_frame_jobs.remove(&pos);
+            }
+            self.bedrock_framed_cache.remove(pos);
+            let entities = match self.entity_chunks.get(&pos) {
+                Some(EntityChunkState::Loaded(_)) => self.take_entities(pos),
+                _ => {
+                    self.forget_entities(pos);
+                    None
+                }
+            };
+            out.push(UnloadedChunk { pos, entities });
+        }
+
+        if !out.is_empty() {
+            self.invalidate_ticking_chunks();
+            // Single batch retain across all evicted chunks instead of O(U * P), O(U * F), O(U * G).
+            let need_batch_retain = !self.promoted_pending.is_empty()
+                || !self.frame_jobs.is_empty()
+                || !self.game_event_listeners.is_empty();
+            if need_batch_retain {
+                if out.len() == 1 {
+                    let pos = out[0].pos;
+                    if !self.promoted_pending.is_empty() {
+                        self.promoted_pending.retain(|p| *p != pos);
+                    }
+                    if !self.frame_jobs.is_empty() {
+                        self.frame_jobs.retain(|(p, _), _| *p != pos);
+                    }
+                    if !self.game_event_listeners.is_empty() {
+                        self.game_event_listeners.retain(|(cp, _), _| *cp != pos);
+                    }
+                } else {
+                    let unloaded_set: FxHashSet<ChunkPos> = out.iter().map(|u| u.pos).collect();
+                    if !self.promoted_pending.is_empty() {
+                        self.promoted_pending.retain(|p| !unloaded_set.contains(p));
+                    }
+                    if !self.frame_jobs.is_empty() {
+                        self.frame_jobs.retain(|(p, _), _| !unloaded_set.contains(p));
+                    }
+                    if !self.game_event_listeners.is_empty() {
+                        self.game_event_listeners.retain(|(cp, _), _| !unloaded_set.contains(cp));
+                    }
+                }
+            }
+        }
+
+        if budget_hit {
+            any_deferred_expired = true;
+        }
         self.max_unviewed_ticks = if any_deferred_expired {
             unload_grace_ticks.saturating_add(1)
         } else {
             max_age
         };
 
-        let mut out = Vec::with_capacity(unload.len() + cold_unload.len());
-        for pos in unload {
-            if self.unload_journal.len() >= UNLOAD_JOURNAL_CAP {
-                self.unload_journal.pop_front();
-            }
-            self.unload_journal.push_back(pos);
-            self.unload_block_entities_in_chunk(pos);
-            self.unmark_halo(pos);
-            self.pregen_generated.remove(&pos);
-            self.pregen_targets.remove(&pos);
-            if !self.promoted_pending.is_empty() {
-                self.promoted_pending.retain(|p| *p != pos);
-            }
-            // Zero-clone owned chunk save on unload (ET5): clone only the O(1) CoW
-            // `Arc` light-layer slice before `light.unload_chunk` drains `chunk.light`
-            // into `deferred`, then move the owned `Chunk` straight into `io.save_owned`.
-            let saved_light = if !self.ephemeral_void
-                && let Some(lc) = self.chunks.get(&pos)
-                && lc.chunk.is_dirty()
-                && !lc.chunk.replaceable
-            {
-                Some(lc.chunk.light.clone())
-            } else {
-                None
-            };
-            {
-                let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
-                let mut world = EngineWorld { chunks };
-                light.unload_chunk(&mut world, pos);
-            }
-            if let Some(mut lc) = self.chunks.remove(&pos)
-                && let Some(light_layers) = saved_light
-            {
-                lc.chunk.light = light_layers;
-                self.region_presence.mark_present(pos);
-                lc.chunk.set_dirty(false);
-                ticks.append_saved_ticks_into(
-                    pos,
-                    &mut lc.chunk.block_ticks,
-                    &mut lc.chunk.fluid_ticks,
-                );
-                self.io.save_owned(pos, Box::new(lc.chunk));
-            }
-            self.invalidate_ticking_chunks();
-            self.pending_tick_keys.remove(&pos);
-            self.generated_fresh.remove(&pos);
-            if !self.frame_jobs.is_empty() {
-                self.frame_jobs.retain(|(p, _), _| *p != pos);
-            }
-            self.framed_cache.remove(pos);
-            if !self.bedrock_frame_jobs.is_empty() {
-                self.bedrock_frame_jobs.remove(&pos);
-            }
-            self.bedrock_framed_cache.remove(pos);
-            let entities = match self.entity_chunks.get(&pos) {
-                Some(EntityChunkState::Loaded(_)) => self.take_entities(pos),
-                _ => {
-                    self.forget_entities(pos);
-                    None
-                }
-            };
-            out.push(UnloadedChunk { pos, entities });
-        }
-
-        // Direct cold-chunk unload (EM3): drop clean expired LZ4 chunks without
-        // thawing while still clearing light engine status and caches.
-        for pos in cold_unload {
-            if self.unload_journal.len() >= UNLOAD_JOURNAL_CAP {
-                self.unload_journal.pop_front();
-            }
-            self.unload_journal.push_back(pos);
-            self.unmark_halo(pos);
-            self.pregen_generated.remove(&pos);
-            self.pregen_targets.remove(&pos);
-            if !self.promoted_pending.is_empty() {
-                self.promoted_pending.retain(|p| *p != pos);
-            }
-            self.cold_chunks.remove(pos);
-            {
-                let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
-                let mut world = EngineWorld { chunks };
-                light.unload_chunk(&mut world, pos);
-            }
-            self.invalidate_ticking_chunks();
-            self.pending_tick_keys.remove(&pos);
-            self.generated_fresh.remove(&pos);
-            if !self.frame_jobs.is_empty() {
-                self.frame_jobs.retain(|(p, _), _| *p != pos);
-            }
-            self.framed_cache.remove(pos);
-            if !self.bedrock_frame_jobs.is_empty() {
-                self.bedrock_frame_jobs.remove(&pos);
-            }
-            self.bedrock_framed_cache.remove(pos);
-            let entities = match self.entity_chunks.get(&pos) {
-                Some(EntityChunkState::Loaded(_)) => self.take_entities(pos),
-                _ => {
-                    self.forget_entities(pos);
-                    None
-                }
-            };
-            out.push(UnloadedChunk { pos, entities });
-        }
-
         // Budgeted live cold-chunk freeze sweep (EM3, <= 16/tick): freeze clean,
         // settled, BE-free chunks strictly outside Chebyshev `sd + 3` of players.
-        if !self.cold_guard_players.is_empty() && self.chunks.len() > 256 {
+        // Skip during active eviction ticks so we never spend tick-thread CPU
+        // LZ4-compressing chunks while draining an unload backlog.
+        if out.is_empty()
+            && !any_deferred_expired
+            && !self.cold_guard_players.is_empty()
+            && self.chunks.len() > 256
+        {
             self.sweep_cold_chunks(16);
         }
         out
@@ -5656,7 +6537,7 @@ impl World {
         let dirty = self
             .chunks
             .iter()
-            .filter(|(_, c)| c.chunk.is_dirty())
+            .filter(|(p, c)| c.chunk.is_dirty() && !self.terrain_quarantine.contains_key(p))
             .map(|(p, _)| *p);
         self.autosave_backlog.extend(dirty);
         let took = t0.elapsed().as_nanos() as u64;
@@ -5697,11 +6578,16 @@ impl World {
         let max_chunks = self.max_auto_save_chunks_per_tick.max(1);
         while saved < max_chunks {
             let Some(pos) = self.autosave_backlog.pop_front() else { break };
+            if self.terrain_quarantine.contains_key(&pos) {
+                continue;
+            }
             let Some(lc) = self.chunks.get_mut(&pos) else { continue };
             if !lc.chunk.is_dirty() {
                 continue;
             }
-            queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks);
+            if queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks) {
+                self.note_save_queued(pos);
+            }
             // Saved: the stored entity entry is authoritative from here on
             // (see `generated_fresh`).
             self.generated_fresh.remove(&pos);
@@ -5735,12 +6621,14 @@ impl World {
         let dirty: Vec<ChunkPos> = self
             .chunks
             .iter()
-            .filter(|(_, c)| c.chunk.is_dirty())
+            .filter(|(p, c)| c.chunk.is_dirty() && !self.terrain_quarantine.contains_key(p))
             .map(|(p, _)| *p)
             .collect();
         for pos in dirty {
             if let Some(lc) = self.chunks.get_mut(&pos) {
-                queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks);
+                if queue_save(&self.io, &mut self.region_presence, &mut lc.chunk, ticks) {
+                    self.note_save_queued(pos);
+                }
             }
             // Saved: the stored entity entry is authoritative from here on
             // (see `generated_fresh`).
@@ -5756,7 +6644,9 @@ impl World {
         }
         self.queue_dirty(ticks);
         let kept = self.io.flush_and_wait();
-        self.io_backlog.extend(kept);
+        for resp in kept {
+            self.enqueue_io_resp(resp);
+        }
     }
 
     /// Persist `level.dat`'s owned keys (keeps `advance_time` coherent across
@@ -6265,13 +7155,17 @@ impl BePersist {
 /// budget a sweep that size lands ~0.5 ms on each of ~54 ticks (row 43).
 const AUTOSAVE_BES_PER_TICK: usize = 8;
 
-/// Dirty chunks serialized (`queue_save` → `chunk_to_nbt`, ~1-3 ms each) per tick
-/// by the unload sweep; same budget as the autosave.
-const UNLOAD_DIRTY_CHUNKS_PER_TICK: usize = AUTOSAVE_CHUNKS_PER_TICK;
+/// Dirty chunks moved to the async IO writer (`io.save_owned` — zero-clone, off-thread
+/// NBT/zlib) per tick by the live unload sweep.
+pub const UNLOAD_DIRTY_CHUNKS_PER_TICK: usize = 32;
 
-/// Clean chunks dropped per tick by the unload sweep (no serialization, but the
-/// host stores each one's entities and frees the sections).
-const UNLOAD_CLEAN_CHUNKS_PER_TICK: usize = 32;
+/// Clean chunks dropped per tick by the live unload sweep (no terrain serialization,
+/// bounded jointly with [`UNLOAD_WALL_CLOCK_BUDGET`] during live play).
+pub const UNLOAD_CLEAN_CHUNKS_PER_TICK: usize = 96;
+
+/// Wall-clock eviction budget per tick for live play (skipped in empty-server `/pregen`
+/// fast mode so pregen unloads stay at full `256/256` throughput).
+pub const UNLOAD_WALL_CLOCK_BUDGET: std::time::Duration = std::time::Duration::from_micros(2_500);
 
 /// Depth of [`World::unload_journal`]: the last evictions kept for
 /// testkit/debug assertions (a whole join view is 441 chunks at radius 10,
@@ -6294,18 +7188,75 @@ fn autosave_period() -> u32 {
 }
 impl World {
     /// Start this tick's IO drain: move the workers' finished responses into
-    /// `io_backlog` and open a new `io_epoch` (the frame fail-safe counts
-    /// waits per epoch). Call once per tick per level, before
+    /// the priority-tiered backlog and open a new `io_epoch` (the frame fail-safe
+    /// counts waits per epoch). Call once per tick per level, before
     /// [`Self::next_io_resp`].
     pub fn begin_io_tick(&mut self) {
         self.io_epoch += 1;
-        self.io_backlog.extend(self.io.drain());
+        for resp in self.io.drain() {
+            self.enqueue_io_resp(resp);
+        }
+        // Keep `load_priority` bounded even if generator views were cancelled externally.
+        if self.load_priority.len() > self.loading.len() + 256 {
+            self.load_priority
+                .retain(|pos, _| self.loading.contains(pos) || self.io_loaded_payloads.contains_key(pos));
+        }
+    }
+
+    fn enqueue_io_resp(&mut self, resp: IoResp) {
+        match resp {
+            IoResp::Loaded { pos, .. } => {
+                let prio = self
+                    .load_priority
+                    .get(&pos)
+                    .copied()
+                    .unwrap_or(crate::chunkio::LoadPriority::Low);
+                if !self.io_loaded_payloads.contains_key(&pos) {
+                    self.io_loaded_payloads.insert(pos, (resp, prio));
+                    self.io_loaded_queues[prio.as_index()].push_back(pos);
+                } else {
+                    self.io_backlog.push_back(resp);
+                }
+            }
+            IoResp::Framed { pos, .. } | IoResp::FramedBedrock { pos, .. } => {
+                // Dedicated framing workers run on already-resident chunks; route
+                // straight to `io_pass` in O(1) when no load/entity read is pending
+                // for `pos` so framed packets never scan behind thousands of `Loaded`s.
+                if !self.loading.contains(&pos)
+                    && !self.io_loaded_payloads.contains_key(&pos)
+                    && !matches!(self.entity_chunks.get(&pos), Some(EntityChunkState::Pending))
+                {
+                    self.io_pass.push_back(resp);
+                } else {
+                    self.io_backlog.push_back(resp);
+                }
+            }
+            other => self.io_backlog.push_back(other),
+        }
+    }
+
+    fn peek_loaded_pos(&self, priority: crate::chunkio::LoadPriority) -> Option<ChunkPos> {
+        let tier = priority.as_index();
+        self.io_loaded_queues[tier]
+            .iter()
+            .copied()
+            .find(|pos| self.io_loaded_payloads.contains_key(pos))
+    }
+
+    fn pop_loaded_tier(&mut self, priority: crate::chunkio::LoadPriority) -> Option<IoResp> {
+        let tier = priority.as_index();
+        while let Some(pos) = self.io_loaded_queues[tier].pop_front() {
+            if let Some((resp, _)) = self.io_loaded_payloads.remove(&pos) {
+                return Some(resp);
+            }
+        }
+        None
     }
 
     /// Next completion to apply, spending `budget` on the work each one costs on the tick thread. `IoResp::Loaded`
-    /// (one region read installed: light init, packet body, frame snapshot, POI scan) is only handed out in arrival
-    /// order, while the budget allows it and while the budget's install count (the hard `CHUNK_INSTALLS_PER_TICK`
-    /// cap) is unspent, so installs never reorder. Everything else is cheap and passes once it is at the front.
+    /// (one region read installed: light init, packet body, frame snapshot, POI scan) drains in priority-tier FIFO
+    /// order (`High` → `Mid` → `Low`), while the budget allows it and while the budget's install count is unspent.
+    /// Everything else is cheap and passes once it is at the front.
     ///
     /// A `Loaded` that does not fit is **left in the queue** (its position stays in `loading`, so `request_load`
     /// does not queue it twice). Responses behind it are not held back: the ones that may pass it are handed out
@@ -6321,6 +7272,32 @@ impl World {
     pub fn next_io_resp(&mut self, budget: &mut IoBudget) -> Option<IoResp> {
         if let Some(resp) = self.io_pass.pop_front() {
             return Some(resp);
+        }
+        for prio in [crate::chunkio::LoadPriority::High, crate::chunkio::LoadPriority::Mid] {
+            if self.peek_loaded_pos(prio).is_some() {
+                if budget.installs == 0 || !budget.allows(budget.install_cost) {
+                    self.pass_blocked_install();
+                    return self.io_pass.pop_front();
+                }
+                budget.spend_install(budget.install_cost);
+                return self.pop_loaded_tier(prio);
+            }
+        }
+        // Drain non-`Loaded` responses (entity loads, saves, flushes) ahead of `Low`
+        // outer-ring installs so high/mid chunks' entities are never starved behind
+        // thousands of outer-ring terrain reads.
+        if let Some(front) = self.io_backlog.front()
+            && !matches!(front, IoResp::Loaded { .. })
+        {
+            return self.io_backlog.pop_front();
+        }
+        if self.peek_loaded_pos(crate::chunkio::LoadPriority::Low).is_some() {
+            if budget.installs == 0 || !budget.allows(budget.install_cost) {
+                self.pass_blocked_install();
+                return self.io_pass.pop_front();
+            }
+            budget.spend_install(budget.install_cost);
+            return self.pop_loaded_tier(crate::chunkio::LoadPriority::Low);
         }
         let front = self.io_backlog.front()?;
         if matches!(front, IoResp::Loaded { .. }) {
@@ -6353,18 +7330,24 @@ impl World {
     /// on its neighbours' installs. Nothing is spent from the budget. Done in one sweep, so a tick with a blocked
     /// install costs O(queue) rather than a rescan of the blocked prefix per response.
     fn pass_blocked_install(&mut self) {
-        let mut held = FxHashSet::default();
-        if !self.io_backlog.iter().any(|resp| may_pass_blocked_install(&mut held, resp)) {
+        if self.io_backlog.is_empty()
+            || !self
+                .io_backlog
+                .iter()
+                .any(|resp| !matches!(resp, IoResp::Loaded { .. } | IoResp::EntitiesLoaded { .. }))
+        {
             return;
         }
         let mut held = FxHashSet::default();
-        for resp in std::mem::take(&mut self.io_backlog) {
-            if may_pass_blocked_install(&mut held, &resp) {
+        let mut keep = VecDeque::with_capacity(self.io_backlog.len());
+        for resp in self.io_backlog.drain(..) {
+            if may_pass_blocked_install(&mut held, &self.io_loaded_payloads, &resp) {
                 self.io_pass.push_back(resp);
             } else {
-                self.io_backlog.push_back(resp);
+                keep.push_back(resp);
             }
         }
+        self.io_backlog = keep;
     }
 
     /// Push an `IoResp` that was already taken off the queue back to the **front** of the queue it came from (the
@@ -6401,6 +7384,11 @@ impl World {
         self.gen_backlog.len()
     }
 
+    /// Chunks waiting in either the post-processing replay set or the ticking-promotion FIFO.
+    pub fn promote_backlog_len(&self) -> usize {
+        self.promoted_pending.len() + self.post_process_pending.len()
+    }
+
     /// Entity reads the tick path has taken off the IO channel but not yet applied: `EntitiesLoaded` in the backlog and
     /// the pass-through queue, in arrival order. Shutdown applies them with [`Self::on_io_resp`] (see
     /// `drain_entity_loads`), since the tick loop that consumes the backlog has stopped by then. Chunk installs stay
@@ -6423,22 +7411,45 @@ impl World {
 
     /// Completions still waiting for an install slot or a hand-out (the queued responses, all kinds).
     pub fn io_backlog_len(&self) -> usize {
-        self.io_backlog.len() + self.io_pass.len()
+        self.io_loaded_payloads.len() + self.io_backlog.len() + self.io_pass.len()
     }
 
-    /// Chunk positions of the `Loaded` completions waiting in the backlog, in arrival order. The host starts
-    /// their POI reads from these before they install.
+    /// Chunk positions of the `Loaded` completions waiting in the backlog, in priority-tier
+    /// drain order (`High` → `Mid` → `Low` → legacy backlog). The host starts their POI reads
+    /// from these before they install.
     pub fn backlog_loaded_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
-        self.io_backlog.iter().filter_map(|resp| match resp {
+        let tiered = (0..3usize).flat_map(move |tier| {
+            self.io_loaded_queues[tier].iter().copied().filter(move |pos| {
+                self.io_loaded_payloads
+                    .get(pos)
+                    .is_some_and(|(_, p)| p.as_index() == tier)
+                    && !self.pregen_probes.contains(pos)
+            })
+        });
+        let legacy = self.io_backlog.iter().filter_map(|resp| match resp {
             IoResp::Loaded { pos, .. } if !self.pregen_probes.contains(pos) => Some(*pos),
             _ => None,
-        })
+        });
+        tiered.chain(legacy)
     }
 
     /// The chunk of the front completion when it is a `Loaded` one. The host installs it only when its POI is resident.
     pub fn front_loaded_pos(&self) -> Option<ChunkPos> {
         if !self.io_pass.is_empty() {
             return None;
+        }
+        for prio in [crate::chunkio::LoadPriority::High, crate::chunkio::LoadPriority::Mid] {
+            if let Some(pos) = self.peek_loaded_pos(prio) {
+                return (!self.pregen_probes.contains(&pos)).then_some(pos);
+            }
+        }
+        if let Some(front) = self.io_backlog.front()
+            && !matches!(front, IoResp::Loaded { .. })
+        {
+            return None;
+        }
+        if let Some(pos) = self.peek_loaded_pos(crate::chunkio::LoadPriority::Low) {
+            return (!self.pregen_probes.contains(&pos)).then_some(pos);
         }
         match self.io_backlog.front()? {
             // A pregeneration probe never installs, so it needs no POI and must not hold the queue.
@@ -6464,8 +7475,12 @@ impl World {
 }
 
 /// Whether `resp` may pass a blocked install, given the `Loaded`/`EntitiesLoaded` responses queued ahead of it
-/// (`held`, the chunk positions of those). See [`World::next_io_resp`].
-fn may_pass_blocked_install(held: &mut FxHashSet<ChunkPos>, resp: &IoResp) -> bool {
+/// (`held`, plus the priority-tiered `loaded_payloads`). See [`World::next_io_resp`].
+fn may_pass_blocked_install(
+    held: &mut FxHashSet<ChunkPos>,
+    loaded_payloads: &FxHashMap<ChunkPos, (IoResp, crate::chunkio::LoadPriority)>,
+    resp: &IoResp,
+) -> bool {
     match resp {
         IoResp::Loaded { pos, .. } | IoResp::EntitiesLoaded { pos, .. } => {
             held.insert(*pos);
@@ -6476,7 +7491,7 @@ fn may_pass_blocked_install(held: &mut FxHashSet<ChunkPos>, resp: &IoResp) -> bo
         | IoResp::FramedBedrock { pos, .. }
         | IoResp::Saved { pos, .. }
         | IoResp::EntitiesSaved { pos, .. } => {
-            !held.contains(pos)
+            !loaded_payloads.contains_key(pos) && !held.contains(pos)
         }
     }
 }
@@ -6585,7 +7600,10 @@ impl IoBudget {
 /// arrive once per generated chunk, and the ~1-3 ms encode each serialized
 /// them on the tick thread. The snapshot is a clone, so edits queued after
 /// this call are never saved — exactly as encode-now behaved. The dirty flag
-/// is cleared on the live chunk at enqueue time, as before.
+/// is cleared on the live chunk at enqueue time, as before. Returns
+/// whether a save was actually queued (a replaceable stand-in queues
+/// nothing), so callers can track the in-flight save until its `Saved`
+/// answer lands.
 ///
 /// `LevelChunkTicks`: dormant ticks keep their original
 /// delays; append the live queue with delays relative to the game time of this save.
@@ -6594,9 +7612,9 @@ fn queue_save(
     region_presence: &mut crate::chunkio::RegionPresenceIndex,
     chunk: &mut Chunk,
     ticks: &WorldTicks,
-) {
+) -> bool {
     if chunk.replaceable {
-        return;
+        return false;
     }
     let pos = chunk.pos;
     region_presence.mark_present(pos);
@@ -6604,6 +7622,7 @@ fn queue_save(
     let mut snap = chunk.clone();
     ticks.append_saved_ticks_into(pos, &mut snap.block_ticks, &mut snap.fluid_ticks);
     io.save_owned(pos, Box::new(snap));
+    true
 }
 
 /// The empty scheduler the World tests save and tick with (no scheduled ticks in the level).
@@ -6642,7 +7661,7 @@ mod light_persistence {
             w.chunks.insert(cp, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
         }
         for cp in [source, neighbor] {
-            w.run_light_init(cp, false);
+            w.run_light_init(cp, false, None);
         }
         w.tick_light();
         for lc in w.chunks.values_mut() {
@@ -6716,30 +7735,39 @@ mod light_persistence {
 
     /// Vanilla builds a chunk packet per send, so initialising a section's
     /// 3x3x3 "affected" neighbourhood (`LayerLightSectionStorage`)
-    /// costs it nothing. Here the install prebuild is a frame job keyed on the
-    /// chunk's cache generation; the same tick's `tick_light` must not bump
-    /// that generation when no light value changed, or the prebuild comes
-    /// back Superseded and the first send waits for a second job.
+    /// costs it nothing. Framing is started lazily when a viewer probes; the
+    /// same tick's `tick_light` must not bump the chunk's cache generation
+    /// when no light value changed, or the in-flight frame job comes back
+    /// Superseded and the first send waits for a second job.
     #[test]
     fn installing_a_stored_lit_chunk_keeps_its_prebuilt_frame_job() {
         let (mut w, dir) = open_scratch("prebuild");
         let pos = ChunkPos::new(0, 0);
         let mut ready = Vec::new();
-        w.install_resident(pos, stored_lit_chunk(pos, 60), true, None, &mut ready);
+        let mut chunk = stored_lit_chunk(pos, 60);
+        chunk.set_dirty(false);
+        w.install_resident(pos, chunk, true, None, None, &mut ready);
         assert!(ready[0].promoted);
         let key = (pos, w.frame_threshold);
-        let job = w.frame_jobs.get(&key).and_then(|s| s.job).expect("install started a frame job");
+        assert!(
+            !w.frame_jobs.contains_key(&key),
+            "install_resident must not eagerly dispatch a pre-viewer frame job"
+        );
+        assert!(matches!(w.framed_probe(pos, w.frame_threshold), FrameProbe::InFlight));
+        let job = w.frame_jobs.get(&key).and_then(|s| s.job).expect("framed_probe started a frame job");
         let dirty = w.tick_light();
-        assert!(!dirty.is_empty(), "the affected marks still produce light_update sections");
-        assert_eq!(w.chunks[&pos].chunk.cache_generation(), job, "the install prebuild was superseded");
-        assert!(w.chunks[&pos].chunk.is_dirty(), "vanilla marks the chunk unsaved");
+        assert!(dirty.is_empty(), "unchanged stored-lit chunk emits no no-op light_update sections");
+        assert_eq!(w.chunks[&pos].chunk.cache_generation(), job, "the in-flight frame job was superseded");
+        assert!(!w.chunks[&pos].chunk.is_dirty(), "unchanged stored-lit chunk stays clean");
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Loading a chunk next to already-framed chunks marks their sections
-    /// affected (and so unsaved, per `ChunkHolder.sectionLightChanged`) but
-    /// changes none of their light bytes: their cached frames stay valid.
+    /// Loading a stored-lit chunk next to already-framed chunks whose light
+    /// layers do not change keeps both their cached frames valid and their
+    /// dirty flags clean, and emits zero no-op light_update sections; when
+    /// an install genuinely modifies a neighbor's light, that exact section
+    /// is emitted.
     #[test]
     fn loading_a_chunk_keeps_framed_neighbours_valid_but_dirty() {
         let (mut w, dir) = open_scratch("neighbours");
@@ -6749,7 +7777,7 @@ mod light_persistence {
             for dx in -1..=1 {
                 let p = ChunkPos::new(dx, dz);
                 if p != centre {
-                    w.install_resident(p, stored_lit_chunk(p, 60), true, None, &mut ready);
+                    w.install_resident(p, stored_lit_chunk(p, 60), true, None, None, &mut ready);
                     w.tick_light();
                 }
             }
@@ -6767,51 +7795,72 @@ mod light_persistence {
             w.framed_cache.insert(*p, th, cache_gen, body);
             before.push((*p, cache_gen));
         }
-        w.install_resident(centre, stored_lit_chunk(centre, 200), true, None, &mut ready);
-        w.tick_light();
+        w.install_resident(centre, stored_lit_chunk(centre, 200), true, None, None, &mut ready);
+        let dirty = w.tick_light();
+        assert!(dirty.is_empty(), "unchanged stored-lit install must emit 0 no-op light sections");
         for (p, generation) in before {
             assert!(w.has_framed_cached(p, th), "{p:?}: framed packet lost");
             let lc = &w.chunks[&p];
             assert_eq!(lc.chunk.cache_generation(), generation, "{p:?}: frame dropped without a light change");
-            assert!(lc.chunk.is_dirty(), "{p:?}: the affected mark must still dirty the chunk");
+            assert!(!lc.chunk.is_dirty(), "{p:?}: unchanged neighbour must not be dirtied");
         }
+
+        // Now install an unlit chunk with glowstone at its border beside (1, 0):
+        // real light spill into (1, 0) MUST emit (1, 0)'s changed block section.
+        let glowstone = mc_data::block::Block::from_name("minecraft:glowstone").unwrap().default_state();
+        let east = ChunkPos::new(2, 0);
+        let mut bright = Chunk::new(east, HeightRange::OVERWORLD);
+        bright.set_block(BlockPos::new(32, 65, 8), glowstone);
+        w.install_resident(east, bright, false, None, None, &mut ready);
+        let spill = w.tick_light();
+        assert!(
+            spill.iter().any(|d| {
+                d.layer == mc_world::light::LightLayer::Block
+                    && mc_world::light::engine::sec_x(d.node) == 1
+                    && mc_world::light::engine::sec_z(d.node) == 0
+                    && mc_world::light::engine::sec_y(d.node) == 4
+            }),
+            "real border light spill into (1, 0) must still emit its changed section: {spill:?}"
+        );
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// In-process count for a scripted 9x9 load (row-major, one `tick_light`
-    /// per install): cache-generation bumps (each one drops a cached frame and
-    /// supersedes an in-flight job) and install prebuilds that came back
-    /// stale. Neither may happen for chunks that carry correct stored light.
+    /// In-process count for a scripted 9x9 load (row-major, viewer probe +
+    /// `tick_light` per install): cache-generation bumps (each one drops a
+    /// cached frame and supersedes an in-flight job) and viewer frame jobs
+    /// that came back stale. Neither may happen for chunks that carry correct
+    /// stored light.
     #[test]
     fn nine_by_nine_load_supersedes_no_frame_job() {
         let (mut w, dir) = open_scratch("nine");
         let mut ready = Vec::new();
         let mut jobs = 0usize;
+        let th = w.frame_threshold;
         for z in -4..=4 {
             for x in -4..=4 {
                 let p = ChunkPos::new(x, z);
-                w.install_resident(p, stored_lit_chunk(p, 40 + 16 * ((x + z).rem_euclid(4))), true, None, &mut ready);
+                w.install_resident(p, stored_lit_chunk(p, 40 + 16 * ((x + z).rem_euclid(4))), true, None, None, &mut ready);
+                assert!(matches!(w.framed_probe(p, th), FrameProbe::InFlight));
                 w.tick_light();
                 jobs += 1;
             }
         }
-        let th = w.frame_threshold;
-        // Generation the install prebuild was keyed on vs the one now: each
+        // Generation the viewer frame job was keyed on vs the one now: each
         // step of difference is a drop of the cached frame.
         let bumps: u64 = w
             .chunks
             .iter()
-            .map(|(p, lc)| lc.chunk.cache_generation() - w.frame_jobs[&(*p, th)].job.expect("install prebuild"))
+            .map(|(p, lc)| lc.chunk.cache_generation() - w.frame_jobs[&(*p, th)].job.expect("viewer frame job"))
             .sum();
         let stale = w
             .chunks
             .iter()
             .filter(|(p, lc)| w.frame_jobs.get(&(**p, th)).and_then(|s| s.job) != Some(lc.chunk.cache_generation()))
             .count();
-        eprintln!("9x9 load: {jobs} installs, {bumps} generation bumps, {stale} stale install prebuilds");
+        eprintln!("9x9 load: {jobs} installs, {bumps} generation bumps, {stale} stale viewer frame jobs");
         assert_eq!(bumps, 0, "generation bumps");
-        assert_eq!(stale, 0, "install prebuilds superseded");
+        assert_eq!(stale, 0, "viewer frame jobs superseded");
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6874,7 +7923,7 @@ mod fill_bench {
             for cz in 0..chunks_z {
                 let pos = ChunkPos::new(cx, cz);
                 w.chunks.insert(pos, LoadedChunk { chunk: lake_chunk(pos), unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: false });
-                w.run_light_init(pos, false);
+                w.run_light_init(pos, false, None);
             }
         }
         w
@@ -7213,7 +8262,7 @@ mod spike_budgets {
     }
 
     fn loaded(x: i32) -> IoResp {
-        IoResp::Loaded { pos: ChunkPos::new(x, 0), chunk: None, error: None }
+        IoResp::Loaded { sky_top: None, pos: ChunkPos::new(x, 0), chunk: None, error: None }
     }
     fn saved(x: i32) -> IoResp {
         IoResp::Saved { pos: ChunkPos::new(x, 1), error: None }
@@ -7411,6 +8460,105 @@ mod spike_budgets {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Inner-ring (`High`) and mid-ring (`Mid`) chunks preempt thousands of outer-ring
+    /// (`Low`) completions in the install backlog, and `boost_load_priority` promotes
+    /// an already-backlogged `Low` chunk to `High` in O(1) without duplicating installs
+    /// (fast-moving spectator fairness).
+    #[test]
+    fn priority_backlog_preempts_outer_rings_and_boosts_spectator_chunks() {
+        use crate::chunkio::LoadPriority;
+        let (mut w, dir) = open("prio_backlog");
+        // Enqueue 200 outer-ring Low responses first.
+        for x in 0..200 {
+            let pos = ChunkPos::new(x, 0);
+            w.load_priority.insert(pos, LoadPriority::Low);
+            w.enqueue_io_resp(loaded(x));
+        }
+        // Enqueue one Mid and one High response after all 200 Low responses.
+        let mid_pos = ChunkPos::new(500, 0);
+        let hi_pos = ChunkPos::new(600, 0);
+        w.load_priority.insert(mid_pos, LoadPriority::Mid);
+        w.enqueue_io_resp(loaded(500));
+        w.load_priority.insert(hi_pos, LoadPriority::High);
+        w.enqueue_io_resp(loaded(600));
+
+        // Fast spectator flies close to chunk x=150 (already deep in Low backlog).
+        let spectator_pos = ChunkPos::new(150, 0);
+        w.boost_load_priority(spectator_pos, LoadPriority::High);
+
+        // POI prefetch order (`front_loaded_pos` & `backlog_loaded_positions`) must match drain order.
+        assert_eq!(w.front_loaded_pos(), Some(hi_pos));
+        let prefetch_head: Vec<ChunkPos> = w.backlog_loaded_positions().take(4).collect();
+        assert_eq!(prefetch_head, vec![hi_pos, spectator_pos, mid_pos, ChunkPos::new(0, 0)]);
+
+        // Drain 4 chunks: must get High (600, 150), Mid (500), then first Low (0).
+        let mut budget = IoBudget::unlimited(4);
+        let mut taken = Vec::new();
+        while let Some(r) = w.next_io_resp(&mut budget) {
+            taken.push(r);
+        }
+        assert_eq!(loaded_xs(&taken), vec![600, 150, 500, 0]);
+        assert_eq!(w.io_backlog_len(), 198);
+
+        // Drain the rest: boosted chunk x=150 must NOT appear a second time.
+        let mut budget = IoBudget::unlimited(usize::MAX);
+        let mut rest = Vec::new();
+        while let Some(r) = w.next_io_resp(&mut budget) {
+            rest.push(r);
+        }
+        let rest_xs = loaded_xs(&rest);
+        assert_eq!(rest_xs.len(), 198);
+        assert!(!rest_xs.contains(&150), "boosted chunk must not install twice");
+        assert_eq!(w.io_backlog_len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A blocked `Loaded` in a priority tier still holds back its own chunk's `Framed` / `Saved`
+    /// responses while letting unrelated chunks' responses pass.
+    #[test]
+    fn priority_blocked_install_holds_own_chunk_responses() {
+        use crate::chunkio::LoadPriority;
+        let (mut w, dir) = open("prio_blocked_pass");
+        let p1 = ChunkPos::new(1, 0);
+        let p2 = ChunkPos::new(2, 0);
+        w.load_priority.insert(p1, LoadPriority::High);
+        w.enqueue_io_resp(loaded(1));
+        w.io_backlog.push_back(IoResp::Saved { pos: p1, error: None });
+        w.io_backlog.push_back(IoResp::Saved { pos: p2, error: None });
+
+        let mut budget = IoBudget::unlimited(0);
+        let mut taken = Vec::new();
+        while let Some(r) = w.next_io_resp(&mut budget) {
+            taken.push(r);
+        }
+        assert_eq!(taken.len(), 1);
+        assert!(matches!(taken[0], IoResp::Saved { pos, .. } if pos == p2));
+        assert_eq!(w.io_backlog_len(), 2, "p1 Loaded and p1 Saved remain held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// High-backlog throughput with realistic fast-install cost (`20 us`) and burst share (`4 ms`)
+    /// drains well above the legacy 16/tick cap while staying strictly bounded by the cap.
+    #[test]
+    fn high_backlog_budget_scales_above_legacy_cap_while_bounded() {
+        let (mut w, dir) = open("high_backlog_scale");
+        for x in 0..300 {
+            w.enqueue_io_resp(loaded(x));
+        }
+        let mut budget = IoBudget::new(4.0, 128, std::time::Duration::from_micros(20));
+        let mut taken = Vec::new();
+        while let Some(r) = w.next_io_resp(&mut budget) {
+            taken.push(r);
+        }
+        assert!(
+            taken.len() > 16 && taken.len() <= 128,
+            "expected bounded burst throughput in (16..=128], got {}",
+            taken.len()
+        );
+        assert_eq!(w.io_backlog_len(), 300 - taken.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The budgeted promotion walk must promote a *prefix* of what the
     /// unbudgeted one would: same order, fewer per tick, no reordering and no
     /// dropped position.
@@ -7451,17 +8599,18 @@ mod spike_budgets {
             w.post_process_pending.insert(*pos);
             let _ = i;
         }
-        let mut budget = IoBudget::new(1000.0, usize::MAX, std::time::Duration::ZERO);
         let mut slices = Vec::new();
         while !w.post_process_pending.is_empty() {
             let slice = w.take_post_process_ready_up_to(3);
+            let count = slice.len();
             assert!(slice.len() <= 3, "a slice took {} positions", slice.len());
             if slice.is_empty() {
                 break;
             }
             slices.extend(slice);
             // Drain the ticking halves so the next walk sees a clean pending set.
-            let _ = w.take_promoted_ready_budgeted(&mut budget, std::time::Duration::ZERO);
+            assert_eq!(w.finish_promotions(count).len(), count);
+            assert!(w.promoted_pending.is_empty());
         }
         assert_eq!(slices, all, "the budgeted walk concatenates to the unbudgeted order");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7517,8 +8666,14 @@ mod spike_budgets {
         let ready = w.take_post_process_ready();
         assert_eq!(ready, vec![behind], "the marked chunk behind the ring-support one promoted");
         assert!(
-            w.chunks.get(&behind).is_some_and(|lc| lc.status == ChunkStatus::Full),
-            "the promoted chunk reached ChunkStatus::Full"
+            w.chunks.get(&behind).is_some_and(|lc| lc.status == ChunkStatus::Promoting),
+            "the replayed chunk waits in ChunkStatus::Promoting until finish_promotions"
+        );
+        assert!(!w.is_ticking(behind), "Promoting chunk is not ticking before finish_promotions");
+        assert_eq!(w.finish_promotions(1).len(), 1);
+        assert!(
+            w.chunks.get(&behind).is_some_and(|lc| lc.status == ChunkStatus::Full) && w.is_ticking(behind),
+            "the promoted chunk reached ChunkStatus::Full and ticking after finish_promotions"
         );
         assert_eq!(
             w.chunks.get(&halo).map(|lc| lc.status),
@@ -7542,7 +8697,7 @@ mod spike_budgets {
         let at = mc_data::math::BlockPos::new(49, -32, -31);
         let marker = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
         chunk.set_block(at, marker);
-        w.on_io_resp(crate::chunkio::IoResp::Loaded { pos, chunk: Some(chunk), error: None });
+        w.on_io_resp(crate::chunkio::IoResp::Loaded { pos, chunk: Some(chunk), error: None, sky_top: None });
         assert_eq!(w.block_state(at), marker);
         assert!(w.is_ticking(pos), "the view, not a halo-only claim, owns promotion");
         assert!(w.take_pregen_stored().is_empty());
@@ -8198,7 +9353,7 @@ mod structure_reference_tests {
             priority: 0,
         });
         let mut ready = Vec::new();
-        w.install_resident(pos, chunk, true, None, &mut ready);
+        w.install_resident(pos, chunk, true, None, None, &mut ready);
         assert!(!ready[0].promoted);
         assert!(w.take_installed_ticks().is_empty(), "saved ticks left a decorated chunk");
 
@@ -8206,14 +9361,27 @@ mod structure_reference_tests {
             for dx in -1..=1 {
                 if (dx, dz) != (0, 0) {
                     let neighbor = ChunkPos::new(pos.x + dx, pos.z + dz);
-                    w.install_resident(neighbor, Chunk::new(neighbor, HeightRange::OVERWORLD), true, None, &mut ready);
+                    w.install_resident(neighbor, Chunk::new(neighbor, HeightRange::OVERWORLD), true, None, None, &mut ready);
                 }
             }
         }
-        assert_eq!(w.take_post_process_ready(), vec![pos]);
-        assert!(w.take_installed_ticks().is_empty(), "saved ticks escaped before replay");
-        let mut budget = IoBudget::unlimited(1);
-        assert_eq!(w.take_promoted_ready_budgeted(&mut budget, std::time::Duration::ZERO).len(), 1);
+        let mut host = crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap();
+        // Force one unit left after an older Full halo upgrade: this cannot
+        // pay both halves of a new replay. No wall-clock sleeps needed.
+        let older = ChunkPos::new(pos.x - 1, pos.z);
+        w.promoted_pending.push_back(older);
+        std::mem::swap(&mut host.world, &mut w);
+        let budget = IoBudget::new(2000.0, 2, std::time::Duration::from_millis(900));
+        let first = World::promote_ready(&mut host, budget);
+        assert_eq!(first.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![older]);
+        assert!(!host.world.is_ticking(pos));
+        assert!(host.world.take_installed_ticks().is_empty());
+        let next = World::promote_ready(&mut host, IoBudget::unlimited(1));
+        assert_eq!(next.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![pos]);
+        std::mem::swap(&mut host.world, &mut w);
+        assert!(w.is_ticking(pos));
+        assert!(!w.chunks[&pos].chunk.has_post_processing());
+        assert!(w.promoted_pending.is_empty());
         let installed = w.take_installed_ticks();
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].0, pos);
@@ -8233,7 +9401,7 @@ mod structure_reference_tests {
         let pos = ChunkPos::new(5, 7);
         let mut ready = Vec::new();
         assert!(!mc_world::chunk_to_nbt(&Chunk::new(pos, HeightRange::OVERWORLD)).contains_key("isLightOn"));
-        w.install_resident(pos, Chunk::new(pos, HeightRange::OVERWORLD), false, None, &mut ready);
+        w.install_resident(pos, Chunk::new(pos, HeightRange::OVERWORLD), false, None, None, &mut ready);
         assert!(w.chunks[&pos].chunk.light_correct);
         let saved = mc_world::chunk_to_nbt(&w.chunks[&pos].chunk);
         assert!(matches!(saved.get("isLightOn"), Some(mc_nbt::Tag::Byte(1))));
@@ -8349,7 +9517,7 @@ mod structure_reference_tests {
             );
             chunk.set_dirty(true);
             let mut ready = Vec::new();
-            w.install_resident(pos, chunk, false, None, &mut ready);
+            w.install_resident(pos, chunk, false, None, None, &mut ready);
             w.save_dirty(&no_ticks());
         } // drop joins the IO workers after their queued saves
         {
@@ -8826,7 +9994,7 @@ mod halo_entity_handover {
         let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
         chunk.set_block(BlockPos::new(pos.x * 16, 80, pos.z * 16), stone());
         let mut ready = Vec::new();
-        w.install_resident(pos, chunk, false, None, &mut ready);
+        w.install_resident(pos, chunk, false, None, None, &mut ready);
 
         assert_eq!(ready.len(), 1, "one residency event");
         let rc = &ready[0];
@@ -8893,6 +10061,7 @@ mod halo_entity_handover {
             pos,
             Chunk::new(pos, HeightRange::OVERWORLD),
             false,
+            None,
             None,
             &mut ready,
         );
@@ -9055,9 +10224,15 @@ mod security_tests {
         let pos = ChunkPos::new(4, -3);
         w.loading.insert(pos);
         w.on_io_resp(crate::chunkio::IoResp::Loaded {
+            sky_top: None,
             pos,
             chunk: None,
-            error: Some("io-transient: EMFILE".into()),
+            error: Some(mc_world::anvil::TerrainFailure::new(
+                pos,
+                mc_world::anvil::TerrainFailureCategory::TransientIo,
+                "EMFILE",
+                w.dir.join("region").join("r.0.-1.mca"),
+            )),
         });
         let loaded = w.chunks.get(&pos).expect("placeholder chunk installed");
         assert!(
@@ -9067,6 +10242,10 @@ mod security_tests {
         assert!(
             !loaded.chunk.is_dirty(),
             "transient OS I/O error must not mark chunk dirty"
+        );
+        assert!(
+            !w.terrain_quarantined(pos),
+            "a transient I/O failure must not quarantine: the stored bytes may be fine"
         );
     }
 
@@ -9349,7 +10528,7 @@ mod security_tests {
 
         // 3) `run_light_init` on adjacent chunk thaws cold 3×3 neighbor `far_neighbor`.
         assert!(w.cold_chunks.contains(far_neighbor));
-        w.run_light_init(far, true);
+        w.run_light_init(far, true, None);
         assert!(
             !w.cold_chunks.contains(far_neighbor) && w.chunks.contains_key(&far_neighbor),
             "run_light_init must thaw 3x3 cold neighbors"
@@ -9450,6 +10629,703 @@ mod security_tests {
 
         drop(w_single);
         drop(w_batch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halo_upgrade_stays_non_ticking_until_promoted_and_skips_duplicate_frame() {
+        use mc_world::chunk::HeightRange;
+        let mut host = crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap();
+        host.world.set_frame_threshold(Some(256));
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let furnace_state = mc_data::block::Block::from_name("minecraft:furnace").unwrap().default_state();
+
+        // Install 18 Full halo chunks (> normal cap 16) with saved ticks, a furnace BE,
+        // and a held entity payload waiting on promotion.
+        let positions: Vec<ChunkPos> = (0..18).map(|i| ChunkPos::new(i, 0)).collect();
+        for &pos in &positions {
+            let at = BlockPos::new(pos.x * 16 + 2, 70, 2);
+            let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+            chunk.set_block(at, furnace_state);
+            let mut be = mc_nbt::Compound::new();
+            be.insert("id".to_string(), mc_nbt::Tag::String("minecraft:furnace".to_string()));
+            be.insert("x".to_string(), mc_nbt::Tag::Int(at.x));
+            be.insert("y".to_string(), mc_nbt::Tag::Int(at.y));
+            be.insert("z".to_string(), mc_nbt::Tag::Int(at.z));
+            chunk.block_entities.push((at, be));
+            chunk.block_ticks.push(mc_world::chunk::SavedTick {
+                name: "minecraft:stone".to_string(),
+                pos: BlockPos::new(pos.x * 16 + 3, 70, 3),
+                delay: 4,
+                priority: 0,
+            });
+            chunk.set_block(BlockPos::new(pos.x * 16 + 3, 70, 3), stone);
+            host.world.mark_halo(pos);
+            let mut ready = Vec::new();
+            host.world.install_resident(pos, chunk, true, None, None, &mut ready);
+            assert!(!ready[0].promoted);
+            // Simulate entity payload arriving after halo install (stashed while !is_ticking).
+            host.world.entity_chunks.insert(pos, EntityChunkState::Loaded(Vec::new()));
+            assert!(!host.world.is_ticking(pos));
+            assert!(host.world.furnaces.is_empty(), "halo BE must not register before promotion");
+        }
+
+        // Request load for all 18 Full halo chunks: every one enters `Promoting` and must
+        // stay non-ticking & unsendable until `promote_ready` commits it.
+        for &pos in &positions {
+            host.world.request_load(pos);
+            assert_eq!(host.world.chunk(pos).unwrap().status, ChunkStatus::Promoting);
+            assert!(!host.world.is_ticking(pos), "{pos:?} must not tick before on_promoted");
+            assert!(matches!(host.world.framed_probe(pos, Some(256)), FrameProbe::Unsendable));
+        }
+        assert_eq!(host.world.promoted_pending.len(), 18);
+        assert!(host.world.take_installed_ticks().is_empty());
+        assert!(host.world.furnaces.is_empty());
+
+        // Pre-populate framed_cache for positions[0] at its current generation to verify B1:
+        // `promote_subject` must NOT dispatch a redundant frame job when cache already hits.
+        let p0 = positions[0];
+        let gen0 = host.world.chunk(p0).unwrap().chunk.cache_generation();
+        host.world.framed_cache.insert(p0, Some(256), gen0, Bytes::from_static(b"cached"));
+
+        // First pass capped at 16: commits 0..16, leaves 16..18 strictly non-ticking.
+        // Framing is lazy (viewer-driven): `promote_subject` must NOT eagerly start
+        // frame jobs for either cached or uncached chunks.
+        let first = World::promote_ready(&mut host, IoBudget::unlimited(16));
+        assert_eq!(first.len(), 16);
+        assert!(
+            host.world.frame_jobs.is_empty(),
+            "promote_subject must not eagerly dispatch frame jobs before a viewer probes"
+        );
+        assert!(
+            matches!(host.world.framed_probe(p0, Some(256)), FrameProbe::Ready(ref b) if b.as_ref() == b"cached"),
+            "already-cached promoted chunk hits framed_cache without starting a frame job"
+        );
+        assert!(!host.world.frame_jobs.contains_key(&(p0, Some(256))));
+        assert!(
+            matches!(host.world.framed_probe(positions[1], Some(256)), FrameProbe::InFlight),
+            "uncached promoted chunk starts a lazy frame job on first viewer probe"
+        );
+        assert!(
+            host.world.frame_jobs.contains_key(&(positions[1], Some(256))),
+            "lazy viewer probe records exactly one frame job for the uncached promoted chunk"
+        );
+        for &pos in &positions[..16] {
+            assert!(host.world.is_ticking(pos), "{pos:?} must be ticking after commit");
+            assert!(host.world.chunk(pos).unwrap().chunk.block_ticks.is_empty());
+        }
+        for &pos in &positions[16..] {
+            assert_eq!(host.world.chunk(pos).unwrap().status, ChunkStatus::Promoting);
+            assert!(!host.world.is_ticking(pos), "uncommitted {pos:?} must stay non-ticking");
+            assert!(matches!(host.world.framed_probe(pos, Some(256)), FrameProbe::Unsendable));
+        }
+        assert_eq!(host.world.take_installed_ticks().len(), 16);
+        assert_eq!(host.world.furnaces.len(), 16);
+
+        // Second pass drains the remaining 2 chunks in FIFO order.
+        let second = World::promote_ready(&mut host, IoBudget::unlimited(16));
+        assert_eq!(
+            second.iter().map(|rc| rc.pos).collect::<Vec<_>>(),
+            vec![positions[16], positions[17]]
+        );
+        assert!(host.world.promoted_pending.is_empty());
+        assert_eq!(host.world.take_installed_ticks().len(), 2);
+        assert_eq!(host.world.furnaces.len(), 18);
+    }
+
+    #[test]
+    fn replay_induced_halo_upgrade_does_not_overtake_or_tick_before_commit() {
+        use crate::access::{LevelAccess, PlayerProbe};
+        use crate::game_event::SourceFlags;
+        use crate::spawn::EntitySpawnRequest;
+        use crate::update::EntityId;
+        use mc_protocol::item::ItemStack;
+        use mc_world::chunk::HeightRange;
+
+        struct HookLevel {
+            inner: crate::offline::OfflineLevel,
+            trigger_upgrade: Option<ChunkPos>,
+        }
+
+        impl LevelAccess for HookLevel {
+            fn world(&self) -> &World { self.inner.world() }
+            fn world_mut(&mut self) -> &mut World { self.inner.world_mut() }
+            fn behaviors(&self) -> &crate::blocks::BlockBehaviors { self.inner.behaviors() }
+            fn world_ticks(&self) -> &crate::ticks::WorldTicks { self.inner.world_ticks() }
+            fn world_ticks_mut(&mut self) -> &mut crate::ticks::WorldTicks { self.inner.world_ticks_mut() }
+            fn get_block(&self, pos: BlockPos) -> BlockState { self.inner.get_block(pos) }
+            fn dimension(&self) -> &mc_protocol::Identifier { self.inner.dimension() }
+            fn dimension_name(&self) -> &str { self.inner.dimension_name() }
+            fn min_y(&self) -> i32 { self.inner.min_y() }
+            fn max_y(&self) -> i32 { self.inner.max_y() }
+            fn neighbor_queue(&mut self) -> &mut crate::neighbor::NeighborQueue { self.inner.neighbor_queue() }
+            fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: u32) -> Option<BlockState> {
+                if let Some(target) = self.trigger_upgrade.take() {
+                    self.inner.world_mut().request_load(target);
+                }
+                self.inner.set_block(pos, state, flags)
+            }
+            fn destroy_block(&mut self, pos: BlockPos, drop: bool, breaker: Option<EntityId>) -> bool {
+                self.inner.destroy_block(pos, drop, breaker)
+            }
+            fn broadcast_level_event_at(&mut self, event: i32, pos: BlockPos, data: i32) {
+                self.inner.broadcast_level_event_at(event, pos, data);
+            }
+            fn broadcast_sound_at(&mut self, pos: BlockPos, sound: &'static str, volume: f32, pitch: f32) {
+                self.inner.broadcast_sound_at(pos, sound, volume, pitch);
+            }
+            fn broadcast_sound_vec(&mut self, pos: mc_data::math::Vec3, sound: &'static str, volume: f32, pitch: f32) {
+                self.inner.broadcast_sound_vec(pos, sound, volume, pitch);
+            }
+            fn spawn_item_entity_at(&mut self, pos: BlockPos, stack: ItemStack) {
+                self.inner.spawn_item_entity_at(pos, stack);
+            }
+            fn drop_item_stack_at(&mut self, pos: BlockPos, stack: ItemStack) {
+                self.inner.drop_item_stack_at(pos, stack);
+            }
+            fn push_spawn_request(&mut self, req: EntitySpawnRequest) {
+                self.inner.push_spawn_request(req);
+            }
+            fn gamerule_int(&self, rule: &str) -> i64 { self.inner.gamerule_int(rule) }
+            fn difficulty(&self) -> &str { self.inner.difficulty() }
+            fn simulation_distance(&self) -> i32 { self.inner.simulation_distance() }
+            fn any_player(&self, f: &mut dyn FnMut(&PlayerProbe) -> bool) -> bool {
+                self.inner.any_player(f)
+            }
+            fn for_each_player_chunk(&self, f: &mut dyn FnMut(ChunkPos)) {
+                self.inner.for_each_player_chunk(f);
+            }
+            fn game_event_source(&self, eid: EntityId) -> Option<SourceFlags> {
+                self.inner.game_event_source(eid)
+            }
+            fn entity_eid_by_uuid(&self, uuid: uuid::Uuid) -> Option<EntityId> {
+                self.inner.entity_eid_by_uuid(uuid)
+            }
+        }
+
+        let mut hook = HookLevel {
+            inner: crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap(),
+            trigger_upgrade: None,
+        };
+        let fence = mc_data::block::Block::from_name("minecraft:oak_fence").unwrap().default_state();
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+
+        let pos_a = ChunkPos::new(0, 0);
+        let pos_b = ChunkPos::new(1, 0);
+        let halo_h = ChunkPos::new(10, 10);
+
+        // Install 3x3 around pos_a and pos_b (so both are replay-ready), with pos_a and pos_b
+        // carrying a shape-changing mark (oak fence next to stone triggers set_block during replay).
+        let mut ready = Vec::new();
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                let cp = ChunkPos::new(cx, cz);
+                let mut c = Chunk::new(cp, HeightRange::OVERWORLD);
+                if cp == pos_a || cp == pos_b {
+                    let fpos = BlockPos::new(cp.x * 16 + 4, 70, 4);
+                    c.set_block(fpos, fence);
+                    c.set_block(BlockPos::new(fpos.x + 1, 70, 4), stone);
+                    c.mark_post_processing(fpos);
+                }
+                hook.inner.world.install_resident(cp, c, true, None, None, &mut ready);
+            }
+        }
+        // Install Full halo chunk H that replay of pos_a will upgrade via request_load.
+        hook.inner.world.mark_halo(halo_h);
+        hook.inner.world.install_resident(halo_h, Chunk::new(halo_h, HeightRange::OVERWORLD), true, None, None, &mut ready);
+        hook.trigger_upgrade = Some(halo_h);
+
+        // Pass 1: pos_a replays, triggers request_load(halo_h); promote_ready must break before pos_b,
+        // commit pos_a, and leave halo_h strictly non-ticking (`Promoting`) ahead of pos_b.
+        let p1 = World::promote_ready(&mut hook, IoBudget::unlimited(8));
+        assert_eq!(p1.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![pos_a]);
+        assert!(hook.inner.world.is_ticking(pos_a));
+        assert_eq!(hook.inner.world.chunk(halo_h).unwrap().status, ChunkStatus::Promoting);
+        assert!(!hook.inner.world.is_ticking(halo_h), "replay-queued upgrade must not tick before commit");
+        assert_eq!(hook.inner.world.chunk(pos_b).unwrap().status, ChunkStatus::Decorated);
+
+        // Pass 2: halo_h commits FIRST (FIFO), then pos_b replays and commits.
+        let p2 = World::promote_ready(&mut hook, IoBudget::unlimited(8));
+        assert_eq!(p2.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![halo_h, pos_b]);
+        assert!(hook.inner.world.is_ticking(halo_h));
+        assert!(hook.inner.world.is_ticking(pos_b));
+    }
+
+    #[test]
+    fn pregen_viewer_coalescing_and_single_cost_pregen_halo_budget() {
+        use mc_world::chunk::HeightRange;
+        let mut host = crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap();
+
+        // (a) Stored disk hit after viewer upgrades an in-flight pregen_probe must install non-halo.
+        let p_stored = ChunkPos::new(20, 0);
+        assert!(host.world.pregen_probe(p_stored, true));
+        assert!(host.world.pregen_probes.contains(&p_stored));
+        host.world.request_load(p_stored);
+        assert!(!host.world.pregen_probes.contains(&p_stored), "viewer load must clear pregen_probe");
+        let ready_stored = host.world.on_io_resp(IoResp::Loaded {
+            pos: p_stored,
+            chunk: Some(Chunk::new(p_stored, HeightRange::OVERWORLD)),
+            error: None,
+            sky_top: None,
+        });
+        assert_eq!(ready_stored.len(), 1);
+        assert!(ready_stored[0].promoted);
+        assert!(host.world.is_ticking(p_stored));
+        assert!(host.world.take_pregen_stored().is_empty());
+
+        // (b) Generated miss after viewer upgrades an in-flight pregen_probe must NOT re-mark halo.
+        let p_gen = ChunkPos::new(21, 0);
+        assert!(host.world.pregen_probe(p_gen, true));
+        host.world.request_load(p_gen);
+        let ready_gen = host.world.on_gen_resp(crate::chunkgen::GenResp::Generated {
+            chunk: Chunk::new(p_gen, HeightRange::OVERWORLD),
+            entities: Vec::new(),
+            spawn_biome: 0,
+        });
+        assert_eq!(ready_gen.len(), 1);
+        assert!(!host.world.is_halo(p_gen), "viewer-upgraded generated chunk must not be re-marked halo");
+        assert!(host.world.is_ticking(p_gen));
+
+        // (c) pregen_probe on an already-resident Full halo chunk must keep it halo (no framing/ticking).
+        let p_full_halo = ChunkPos::new(22, 0);
+        host.world.mark_halo(p_full_halo);
+        let mut r = Vec::new();
+        host.world.install_resident(p_full_halo, Chunk::new(p_full_halo, HeightRange::OVERWORLD), true, None, None, &mut r);
+        assert!(!host.world.pregen_probe(p_full_halo, true));
+        assert!(host.world.is_halo(p_full_halo), "pregen_probe must not unmark a resident Full halo");
+        assert!(!host.world.is_ticking(p_full_halo));
+        assert!(host.world.promoted_pending.is_empty());
+
+        // (d) B2: 2 pregen-only halo replays (1 cost each) + 1 normal replay (2 costs) = 4 costs total.
+        // Budget of 4100ms with cost=1000ms affords 4 units (would fail if pregen halos charged 2x).
+        let h1 = ChunkPos::new(30, 0);
+        let h2 = ChunkPos::new(31, 0);
+        let norm = ChunkPos::new(32, 0);
+        for cx in 29..=33 {
+            for cz in -1..=1 {
+                let cp = ChunkPos::new(cx, cz);
+                let mut c = Chunk::new(cp, HeightRange::OVERWORLD);
+                if cp == h1 || cp == h2 || cp == norm {
+                    c.mark_post_processing(BlockPos::new(cp.x * 16 + 1, 70, 1));
+                }
+                if cp == h1 || cp == h2 {
+                    host.world.mark_halo(cp);
+                    host.world.pregen_generated.insert(cp);
+                }
+                host.world.install_resident(cp, c, true, None, None, &mut r);
+            }
+        }
+        let budget = IoBudget::new(4100.0, 4, std::time::Duration::from_millis(1000));
+        let promoted = World::promote_ready(&mut host, budget);
+        assert_eq!(promoted.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![norm]);
+        assert_eq!(host.world.chunk(h1).unwrap().status, ChunkStatus::Full);
+        assert_eq!(host.world.chunk(h2).unwrap().status, ChunkStatus::Full);
+        assert!(host.world.is_halo(h1) && host.world.is_halo(h2));
+        assert!(host.world.is_ticking(norm));
+    }
+
+    #[test]
+    fn worker_sky_top_and_skyless_dimension_match_reference_light_init() {
+        use mc_world::chunk::HeightRange;
+        let dir = std::env::temp_dir().join(format!("beichen_sky_top_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let make_lit_chunk = |pos: ChunkPos, roof_y: i32| {
+            let mut c = Chunk::new(pos, HeightRange::OVERWORLD);
+            for x in 0..16 {
+                for z in 0..16 {
+                    c.set_block(BlockPos::new(pos.x * 16 + x, roof_y, pos.z * 16 + z), stone);
+                }
+            }
+            c.light_correct = true;
+            c
+        };
+
+        // Compare worker-provided sky_top vs None across a 3x3 neighborhood.
+        let mut w_hint = World::open_at(dir.join("hint"), true, None, 1, HeightRange::OVERWORLD, true).unwrap();
+        let mut w_ref = World::open_at(dir.join("ref"), true, None, 1, HeightRange::OVERWORLD, true).unwrap();
+        let mut r1 = Vec::new();
+        let mut r2 = Vec::new();
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let cp = ChunkPos::new(dx, dz);
+                let roof_y = 64 + (dx + dz + 2) * 16;
+                let c = make_lit_chunk(cp, roof_y);
+                let hint = mc_world::light::SkyLightSources::fill_from_new(&c).highest_lowest_source_y();
+                w_hint.install_resident(cp, c.clone(), true, Some(hint), None, &mut r1);
+                w_ref.install_resident(cp, c, true, None, None, &mut r2);
+            }
+        }
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let cp = ChunkPos::new(dx, dz);
+                let ch = &w_hint.chunk(cp).unwrap().chunk;
+                let cr = &w_ref.chunk(cp).unwrap().chunk;
+                assert_eq!(ch.light.len(), cr.light.len());
+                for i in 0..ch.light.len() {
+                    let mut bh = Vec::new();
+                    let mut br = Vec::new();
+                    ch.light[i].sky.write_bytes(&mut bh);
+                    cr.light[i].sky.write_bytes(&mut br);
+                    assert_eq!(bh, br, "sky layer {i} diverged at {cp:?}");
+                    assert_eq!(
+                        std::mem::discriminant(&ch.light[i].sky),
+                        std::mem::discriminant(&cr.light[i].sky),
+                        "sky variant {i} diverged at {cp:?}"
+                    );
+                }
+            }
+        }
+
+        // Skyless dimension (Nether): stale sky data is cleared and sky_top is ignored.
+        let nether_range = crate::dimension::DimensionSpec::for_dimension("minecraft:the_nether").height_range();
+        let mut w_nether = World::open_at(dir.join("nether"), true, None, 1, nether_range, false).unwrap();
+        let cp = ChunkPos::new(0, 0);
+        let mut nc = Chunk::new(cp, nether_range);
+        nc.light[2].sky = mc_world::light::LightData::Filled(15);
+        nc.light_correct = true;
+        w_nether.install_resident(cp, nc, true, None, None, &mut r1);
+        for (i, sec) in w_nether.chunk(cp).unwrap().chunk.light.iter().enumerate() {
+            assert!(
+                matches!(sec.sky, mc_world::light::LightData::Absent),
+                "nether sky section {i} must be Absent"
+            );
+        }
+        drop(w_hint);
+        drop(w_ref);
+        drop(w_nether);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_chunk_post_process_and_light_settle_match_across_budget_splits() {
+        use mc_world::chunk::HeightRange;
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let fence = mc_data::block::Block::from_name("minecraft:oak_fence").unwrap().default_state();
+        let water = mc_data::block::Block::from_name("minecraft:water").unwrap().default_state();
+        let leaves = mc_data::block::Block::from_name("minecraft:oak_leaves").unwrap().default_state();
+        let log = mc_data::block::Block::from_name("minecraft:oak_log").unwrap().default_state();
+
+        let build = || {
+            let mut host = crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap();
+            let mut ready = Vec::new();
+            for cx in -1..=2 {
+                for cz in -1..=1 {
+                    let cp = ChunkPos::new(cx, cz);
+                    let mut c = Chunk::new(cp, HeightRange::OVERWORLD);
+                    // Floor at y=69 so water spreads horizontally across the x=15|16 boundary.
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            c.set_block(BlockPos::new(cp.x * 16 + x, 69, cp.z * 16 + z), stone);
+                        }
+                    }
+                    if cp == ChunkPos::new(0, 0) {
+                        c.set_block(BlockPos::new(15, 70, 5), water);
+                        c.mark_post_processing(BlockPos::new(15, 70, 5));
+                        c.set_block(BlockPos::new(15, 72, 8), log);
+                        c.set_block(BlockPos::new(15, 70, 10), fence);
+                        c.mark_post_processing(BlockPos::new(15, 70, 10));
+                        c.block_ticks.push(mc_world::chunk::SavedTick {
+                            name: "minecraft:oak_leaves".to_string(),
+                            pos: BlockPos::new(14, 72, 8),
+                            delay: 3,
+                            priority: 0,
+                        });
+                    } else if cp == ChunkPos::new(1, 0) {
+                        c.set_block(BlockPos::new(16, 70, 10), stone);
+                        c.set_block(BlockPos::new(16, 72, 8), leaves);
+                        c.mark_post_processing(BlockPos::new(16, 72, 8));
+                    }
+                    host.world.install_resident(cp, c, false, None, None, &mut ready);
+                }
+            }
+            host
+        };
+
+        // Single-pass promotion vs 1-per-tick budgeted promotion.
+        let mut h_one = build();
+        let mut h_split = build();
+
+        let p_one = World::promote_ready(&mut h_one, IoBudget::unlimited(16));
+        let _ = h_one.world.tick_light();
+
+        let mut p_split = Vec::new();
+        while !h_split.world.post_process_pending.is_empty() || !h_split.world.promoted_pending.is_empty() {
+            p_split.extend(World::promote_ready(&mut h_split, IoBudget::unlimited(1)));
+            let _ = h_split.world.tick_light();
+        }
+
+        assert_eq!(
+            p_one.iter().map(|rc| rc.pos).collect::<Vec<_>>(),
+            p_split.iter().map(|rc| rc.pos).collect::<Vec<_>>(),
+            "promotion order must match across budget splits"
+        );
+        assert_eq!(h_one.world.take_installed_ticks().len(), h_split.world.take_installed_ticks().len());
+
+        for cp in [ChunkPos::new(0, 0), ChunkPos::new(1, 0)] {
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 69..=74 {
+                        let bp = BlockPos::new(cp.x * 16 + x, y, cp.z * 16 + z);
+                        assert_eq!(h_one.world.block_state(bp), h_split.world.block_state(bp), "block mismatch at {bp:?}");
+                    }
+                }
+            }
+            let c1 = &h_one.world.chunk(cp).unwrap().chunk;
+            let c2 = &h_split.world.chunk(cp).unwrap().chunk;
+            for i in 0..c1.light.len() {
+                let (mut s1, mut s2, mut b1, mut b2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                c1.light[i].sky.write_bytes(&mut s1);
+                c2.light[i].sky.write_bytes(&mut s2);
+                c1.light[i].block.write_bytes(&mut b1);
+                c2.light[i].block.write_bytes(&mut b2);
+                assert_eq!(s1, s2, "sky light mismatch sec {i} at {cp:?}");
+                assert_eq!(b1, b2, "block light mismatch sec {i} at {cp:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod save_failure_redirty {
+    use super::*;
+    use mc_world::chunk::HeightRange;
+
+    fn scratch(tag: &str) -> (World, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("beichen-savefail-{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let w = World::open_at(dir.clone(), false, None, 1, HeightRange::OVERWORLD, false).unwrap();
+        (w, dir)
+    }
+
+    fn insert_clean(w: &mut World, pos: ChunkPos) {
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+        chunk.set_block(BlockPos::new(pos.x * 16 + 1, 64, pos.z * 16 + 1), stone);
+        chunk.set_dirty(false);
+        w.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 10_000, status: ChunkStatus::Full, in_halo: false });
+    }
+
+    /// A failed save cleared its dirty flag at queue time: completion
+    /// must re-dirty the resident chunk so the edits are retried, while
+    /// an intentional quarantine refusal (a vetoed checkpoint batch)
+    /// must not.
+    #[test]
+    fn failed_save_redirties_resident_chunk_but_quarantine_refusal_does_not() {
+        let (mut w, dir) = scratch("redirty");
+        let pos = ChunkPos::new(3, 3);
+        insert_clean(&mut w, pos);
+        w.note_save_queued(pos);
+        assert!(w.save_in_flight(pos));
+        w.on_io_resp(IoResp::Saved { pos, error: Some("write batch: malformed region header".into()) });
+        assert!(!w.save_in_flight(pos), "completion clears the in-flight mark");
+        assert!(w.chunk(pos).unwrap().chunk.is_dirty(), "failed save re-dirties its edits");
+
+        w.chunk_mut(pos).unwrap().chunk.set_dirty(false);
+        w.note_save_queued(pos);
+        w.on_io_resp(IoResp::Saved {
+            pos,
+            error: Some(format!("checkpoint target {pos:?} is quarantined")),
+        });
+        assert!(!w.save_in_flight(pos));
+        assert!(!w.chunk(pos).unwrap().chunk.is_dirty(), "quarantine veto must not re-dirty a stand-in");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eviction must not drop a chunk whose queued save has not landed:
+    /// with the dirty flag already cleared it would otherwise leave as
+    /// "clean" and a later failure would find nothing to re-dirty.
+    #[test]
+    fn eviction_waits_for_in_flight_save() {
+        let (mut w, dir) = scratch("evict");
+        let pos = ChunkPos::new(4, 4);
+        insert_clean(&mut w, pos);
+        w.note_save_queued(pos);
+        let unloaded = w.tick(&FxHashSet::default(), &no_ticks());
+        assert!(w.chunk(pos).is_some(), "chunk with a save in flight stays resident");
+        assert!(!unloaded.iter().any(|u| u.pos == pos));
+
+        w.on_io_resp(IoResp::Saved { pos, error: None });
+        let unloaded = w.tick(&FxHashSet::default(), &no_ticks());
+        assert!(w.chunk(pos).is_none(), "chunk evicts once its save lands");
+        assert!(unloaded.iter().any(|u| u.pos == pos));
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod budgeted_eviction_tests {
+    use super::*;
+    use mc_world::chunk::HeightRange;
+    use std::time::Duration;
+
+    fn scratch(tag: &str) -> (World, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-evict-budget-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let w = World::open_at(dir.clone(), false, None, 1, HeightRange::OVERWORLD, false).unwrap();
+        (w, dir)
+    }
+
+    #[test]
+    fn mass_eviction_drains_2000_chunks_with_budget_and_clears_aux_structures() {
+        let (mut w, dir) = scratch("mass2000");
+        let total = 2_000usize;
+        let dirty_count = 400usize;
+        for i in 0..total {
+            let pos = ChunkPos::new((i % 50) as i32, (i / 50) as i32);
+            let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+            if i < dirty_count {
+                chunk.set_dirty(true);
+            }
+            // Staggered ages so oldest-first ordering is exercised alongside ties.
+            let age = 201 + (i % 17) as u32;
+            w.chunks.insert(
+                pos,
+                LoadedChunk {
+                    chunk,
+                    unviewed_ticks: age,
+                    status: ChunkStatus::Full,
+                    in_halo: false,
+                },
+            );
+            if i % 4 == 0 {
+                w.promoted_pending.push_back(pos);
+            }
+            if i % 5 == 0 {
+                w.frame_jobs.insert((pos, None), FrameSlot::default());
+            }
+            if i % 20 == 0 {
+                let bp = BlockPos::new(pos.x * 16 + 1, 64, pos.z * 16 + 1);
+                w.spawners.push((bp, crate::spawner::Spawner::default()));
+            }
+        }
+
+        let viewed = FxHashSet::default();
+        let mut evicted_total = 0usize;
+        let mut ticks_used = 0usize;
+        let max_per_tick = UNLOAD_DIRTY_CHUNKS_PER_TICK + UNLOAD_CLEAN_CHUNKS_PER_TICK;
+
+        while !w.chunks.is_empty() {
+            assert!(
+                w.wants_housekeeping_with_grace(200),
+                "wants_housekeeping_with_grace must stay true while expired chunks remain (tick {ticks_used}, left={})",
+                w.chunks.len()
+            );
+            let unloaded = w.tick_with_unload_budget(
+                &viewed,
+                &no_ticks(),
+                UNLOAD_DIRTY_CHUNKS_PER_TICK,
+                UNLOAD_CLEAN_CHUNKS_PER_TICK,
+                200,
+                Some(UNLOAD_WALL_CLOCK_BUDGET),
+            );
+            assert!(!unloaded.is_empty(), "eviction must always make forward progress");
+            assert!(
+                unloaded.len() <= max_per_tick,
+                "tick {ticks_used} exceeded count cap: {} > {max_per_tick}",
+                unloaded.len()
+            );
+            evicted_total += unloaded.len();
+            ticks_used += 1;
+            assert!(ticks_used <= total, "mass eviction must terminate cleanly");
+        }
+
+        assert_eq!(evicted_total, total);
+        assert!(w.chunks.is_empty());
+        assert!(w.promoted_pending.is_empty(), "promoted_pending must be cleaned up");
+        assert!(w.frame_jobs.is_empty(), "frame_jobs must be cleaned up");
+        assert!(w.spawners.is_empty(), "live spawners in unloaded chunks must be evicted");
+        assert!(
+            !w.wants_housekeeping_with_grace(200),
+            "wants_housekeeping_with_grace must return false once backlog drains"
+        );
+        let _ = w.io.flush_and_wait();
+        assert_eq!(
+            w.pending_chunk_saves(),
+            0,
+            "all dirty chunks must finish saving after flush"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_wall_clock_budget_evicts_one_per_tick_without_livelock_and_prioritizes_oldest() {
+        let (mut w, dir) = scratch("zero_budget");
+        let ages = [205u32, 240, 210, 300, 220];
+        for (idx, &age) in ages.iter().enumerate() {
+            let pos = ChunkPos::new(idx as i32, 0);
+            w.chunks.insert(
+                pos,
+                LoadedChunk {
+                    chunk: Chunk::new(pos, HeightRange::OVERWORLD),
+                    unviewed_ticks: age,
+                    status: ChunkStatus::Full,
+                    in_halo: false,
+                },
+            );
+        }
+        let viewed = FxHashSet::default();
+        let mut order = Vec::new();
+        for _ in 0..ages.len() {
+            assert!(w.wants_housekeeping_with_grace(200));
+            let batch = w.tick_with_unload_budget(
+                &viewed,
+                &no_ticks(),
+                UNLOAD_DIRTY_CHUNKS_PER_TICK,
+                UNLOAD_CLEAN_CHUNKS_PER_TICK,
+                200,
+                Some(Duration::ZERO),
+            );
+            assert_eq!(batch.len(), 1, "zero wall-clock budget must evict exactly 1 chunk/tick");
+            order.push(batch[0].pos.x);
+        }
+        assert!(w.chunks.is_empty());
+        // Oldest first: 300 (x=3), 240 (x=1), 220 (x=4), 210 (x=2), 205 (x=0).
+        assert_eq!(order, vec![3, 1, 4, 2, 0]);
+        assert!(!w.wants_housekeeping_with_grace(200));
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_level_pregen_keeps_256_dirty_and_256_clean_unlimited_throughput() {
+        let (mut w, dir) = scratch("fast_pregen_256");
+        for i in 0..512i32 {
+            let pos = ChunkPos::new(i, 0);
+            let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+            if i < 256 {
+                chunk.set_dirty(true);
+            }
+            w.chunks.insert(
+                pos,
+                LoadedChunk {
+                    chunk,
+                    unviewed_ticks: 41,
+                    status: ChunkStatus::Full,
+                    in_halo: false,
+                },
+            );
+        }
+        let dropped = w.tick_with_unload_limits(&FxHashSet::default(), &no_ticks(), 256, 256, 40);
+        assert_eq!(
+            dropped.len(),
+            512,
+            "fast_level empty-server pregen must unload full 256 dirty + 256 clean in one tick"
+        );
+        assert!(w.chunks.is_empty());
+        let _ = w.io.flush_and_wait();
+        assert_eq!(w.pending_chunk_saves(), 0);
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2852,6 +2852,16 @@ impl beichen_plugin_host::team_nametag::beichenmc::team_nametag::team_nametag::H
     }
 }
 
+impl beichen_plugin_host::skin_mask::beichenmc::skin_mask::skin_mask::Host for FakeCtx {
+    fn set_skin_hidden(&mut self, player: String, hidden: bool) -> R<()> {
+        self.state
+            .lock()
+            .calls
+            .push(format!("set-skin-hidden {player} {hidden}"));
+        Ok(())
+    }
+}
+
 impl beichen_plugin_host::bedrock::beichenmc::bedrock::types::Host for FakeCtx {}
 
 impl beichen_plugin_host::bedrock::beichenmc::bedrock::host::Host for FakeCtx {

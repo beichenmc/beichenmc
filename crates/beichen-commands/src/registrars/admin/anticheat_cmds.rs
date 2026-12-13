@@ -51,11 +51,18 @@ pub fn register(d: &mut Dispatcher) {
                 "Unknown anticheat mode '{raw}'. Expected: off | shadow | alert | mitigate"
             ));
         };
-        ctx.server.services_mut().anticheat.set_mode(parsed);
-        ctx.output.push(format!(
-            "Anticheat mode set to {}.",
-            ctx.server.services().anticheat.mode_name()
-        ));
+        let (_, _, players, _, services) = ctx.server.split_all_mut();
+        let ac = &mut services.anticheat;
+        let was_enabled = ac.engine.config.enabled;
+        ac.set_mode(parsed);
+        if ac.engine.config.enabled != was_enabled {
+            // Off intervals contain no observations: never score their displacement.
+            for (&eid, player) in &mut players.players {
+                player.ac_pending_move = None;
+                ac.engine.reset_player(PlayerId(eid as u64), player.pos, player.on_ground);
+            }
+        }
+        ctx.output.push(format!("Anticheat mode set to {}.", ac.mode_name()));
         Ok(())
     });
 
@@ -72,12 +79,11 @@ pub fn register(d: &mut Dispatcher) {
     d.suggests(player_arg, crate::suggest::Values::Players);
     d.on(player_arg, OP, |ctx| {
         let name = ctx.parsed.args.first().map(String::as_str).unwrap_or("");
-        let lower = name.to_ascii_lowercase();
         let eid = ctx
             .server
             .players().players
             .iter()
-            .find(|(_, p)| p.identity.name.to_ascii_lowercase() == lower)
+            .find(|(_, p)| p.identity.name.eq_ignore_ascii_case(name))
             .map(|(&eid, _)| eid);
         let Some(eid) = eid else {
             return Err(format!("Player '{name}' is not online."));
@@ -97,6 +103,24 @@ pub fn register(d: &mut Dispatcher) {
         } else {
             ctx.output
                 .push(format!("Anticheat VLs for {name}: {}", active.join(", ")));
+        }
+        if let Some(player) = ctx.server.services().anticheat.engine.player(pid) {
+            let history = player.movement_history();
+            // Show the lead-in to the latest burst, not just its final symptom.
+            let end = history.iter().rposition(|s| s.finding.is_some()).map_or(history.len(), |i| {
+                let first = history.range(..i).rposition(|s| s.finding.is_none()).map_or(0, |j| j + 1);
+                (first + 4).min(history.len())
+            });
+            if end != 0 {
+                let profile = player.version_profile;
+                ctx.output.push(format!(
+                    "Movement {:?}/{}: server/client tick, ms, keys, ground (prior/claimed/support), collisions (H/V), velocity, predicted, actual",
+                    profile.tier, profile.protocol_version,
+                ));
+                for sample in history.range(end.saturating_sub(8)..end) {
+                    ctx.output.push(format_sample(sample));
+                }
+            }
         }
         Ok(())
     });
@@ -137,6 +161,33 @@ pub fn register(d: &mut Dispatcher) {
         ctx.output.push(format!("Anticheat Anti-Xray set to {on}."));
         Ok(())
     });
+}
+
+fn format_sample(s: &beichen_anticheat::engine::MovementSample) -> String {
+    use std::fmt::Write;
+    let mut line = format!("{}/{} {}ms ", s.tick, s.client_tick, s.timestamp_us / 1000);
+    match s.keys {
+        Some(keys) => write!(line, "keys={keys:02x}"),
+        None => write!(line, "keys=?"),
+    }.unwrap();
+    write!(
+        line,
+        " g={}{}{} hit={}{} yaw={:.1} sprint={} sneak={} use={} speed={} slow={} jump={} rtt={}t",
+        s.was_grounded as u8, s.claimed_ground as u8, s.supported as u8,
+        s.collision.0 as u8, s.collision.1 as u8, s.yaw, s.sprinting as u8, s.sneaking as u8,
+        s.using_item as u8, s.speed_level, s.slowness_level, s.jump_boost_level, s.rtt_ticks,
+    ).unwrap();
+    for (label, value) in [
+        ("v", Some(s.velocity)), ("pred", s.predicted), ("act", Some(s.actual)), ("impulse", s.impulse),
+    ] {
+        if let Some(v) = value {
+            write!(line, " {label}=({:.4},{:.4},{:.4})", v.x, v.y, v.z).unwrap();
+        }
+    }
+    if let Some(check) = s.finding {
+        write!(line, " [{}]", check.name()).unwrap();
+    }
+    line
 }
 
 fn parse_toggle(raw: &str) -> Result<bool, String> {

@@ -1962,6 +1962,7 @@ mod tests {
 
         // Late async `IoResp::Loaded` for an already-stamped chunk must NOT overwrite it.
         w.on_io_resp(IoResp::Loaded {
+            sky_top: None,
             pos: ChunkPos::new(64, 48),
             chunk: None,
             error: None,

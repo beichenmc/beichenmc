@@ -1690,8 +1690,11 @@ impl wit::entity::Host for ServerCtx {
         let EntData::Mob(m) = &e.data else {
             return Ok(Vec::new());
         };
-        let MobVariant::Villager { offers, .. } = &m.variant else {
-            return Ok(Vec::new());
+        let offers = match &m.variant {
+            MobVariant::Villager { offers, .. } | MobVariant::WanderingTrader { offers, .. } => {
+                offers
+            }
+            _ => return Ok(Vec::new()),
         };
         Ok(offers.0.iter().map(offer_to_wit).collect())
     }
@@ -1716,11 +1719,22 @@ impl wit::entity::Host for ServerCtx {
         let EntData::Mob(m) = &mut e.data else {
             return Ok(false);
         };
-        let MobVariant::Villager { offers: live, offers_init, .. } = &mut m.variant else {
-            return Ok(false);
-        };
-        live.0 = offers;
-        *offers_init = true;
+        match &mut m.variant {
+            MobVariant::Villager {
+                offers: live,
+                offers_init,
+                ..
+            }
+            | MobVariant::WanderingTrader {
+                offers: live,
+                offers_init,
+                ..
+            } => {
+                live.0 = offers;
+                *offers_init = true;
+            }
+            _ => return Ok(false),
+        }
         Ok(true)
     }
 

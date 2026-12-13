@@ -65,8 +65,14 @@ pub enum MobDispenserOp<'a> {
 /// `beichen-commands`, and `beichen-server`, registered once at `Server::new`.
 pub struct WorldUpcalls {
     // LevelCtx upward mob hooks (2 total)
-    pub warden_try_warn:
-        fn(&mut FxHashMap<i32, Player>, &EntityStore, &[PlayerProbe], BlockPos, EntityId) -> Option<i32>,
+    pub warden_try_warn: fn(
+        &mut FxHashMap<i32, Player>,
+        &EntityStore,
+        LevelId,
+        Option<&[PlayerProbe]>,
+        BlockPos,
+        EntityId,
+    ) -> Option<i32>,
     pub creaking_heart_pre_remove: fn(&mut LevelCtx<'_>, BlockPos),
 
     // Server / lifecycle / teleport / clock / query verbs

@@ -461,6 +461,27 @@ pub struct Player {
     pub input_left: bool,
     pub input_right: bool,
     pub input_jump: bool,
+    /// Declared key state from the first real `ServerboundPlayerInput`
+    /// (`None` until one arrives). This is the anticheat's exact-input
+    /// source: sprint commands write `input_sprint`/the `SPRINTING`
+    /// flag (the actual sprinting state) and must never overwrite the
+    /// declared sprint key held here.
+    pub declared_input: Option<movement::PlayerDeclaredInput>,
+    /// Accepted movement packet buffered to the client-tick boundary
+    /// (`ClientTickEnd`) for modern Java clients; `None` for
+    /// legacy/Bedrock clients (evaluated immediately), after a flush,
+    /// and after a teleport ack invalidates it.
+    pub ac_pending_move: Option<movement::AcPendingMove>,
+    /// Spare buffer holding the last accepted move's solid entity
+    /// colliders (from the move physics sweep) until play.rs takes
+    /// them into that move's anticheat snapshot — no second entity
+    /// query at evaluation time.
+    pub ac_move_colliders: Vec<mc_data::math::Aabb>,
+    /// The client has sent at least one `ClientTickEnd` (modern Java,
+    /// protocol 768+): its movement packets arrive in per-tick
+    /// batches ending with that packet, so the anticheat feed
+    /// synchronizes to it. Latches for the session.
+    pub ac_seen_client_tick_end: bool,
     /// `ServerGamePacketListenerImpl.lastVehicle` — the root
     /// vehicle captured each `tickPlayer`; `handleMoveVehicle` only accepts
     /// a packet whose vehicle matches this.
@@ -543,6 +564,12 @@ pub struct Player {
     /// Subjects (entity ids) whose tab-list entry this viewer does not get: `Server::set_tab_hidden`.
     /// The subject's own entry is never hidden from itself.
     pub hidden_tab_entries: rustc_hash::FxHashSet<i32>,
+    /// Presentation-only skin mask (`skin-mask.set-skin-hidden`): while
+    /// set, this player's outgoing player-info entries carry NO
+    /// `textures` property, so viewers render the default skin. The
+    /// authoritative `identity.properties` are never touched, so
+    /// clearing the flag restores the real textures on the next entry.
+    pub skin_hidden: bool,
     /// `Server::set_hidden_by_default` for this player: a flagged player (a vanished staff member) is no enemy of any
     /// mob, so no mob acquires it as a target (`player_entity_ref`). Kept in step with the server's set.
     pub hidden_by_default: bool,
@@ -1173,6 +1200,21 @@ impl Player {
     /// (`ServerPlayer.isInvulnerableTo`, `ServerPlayer`).
     pub fn has_client_loaded(&self) -> bool {
         !self.waiting_for_respawn && self.client_load_timeout <= 0
+    }
+
+    /// Buffer an accepted move for the client-tick-boundary anticheat
+    /// flush, returning any superseded pending move (a withheld
+    /// `ClientTickEnd` flushes the stale move first, in order).
+    pub fn store_ac_pending_move(
+        &mut self,
+        mv: movement::AcPendingMove,
+    ) -> Option<movement::AcPendingMove> {
+        self.ac_pending_move.replace(mv)
+    }
+
+    /// Take the buffered anticheat move, if any (tick-end flush).
+    pub fn take_ac_pending_move(&mut self) -> Option<movement::AcPendingMove> {
+        self.ac_pending_move.take()
     }
 
     /// Mark the `ABSORPTION` entry for the next metadata flush (`health.rs` calls

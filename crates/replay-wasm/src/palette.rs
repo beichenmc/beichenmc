@@ -137,6 +137,13 @@ const T_RED_NETHER_BRICK: u8 = 117;
 const T_SPAWNER: u8 = 118;
 const T_TRIAL_SPAWNER_SIDE: u8 = 119;
 const T_TRIAL_SPAWNER_TOP: u8 = 120;
+const T_LEAF_LITTER: u8 = 121;
+const T_WILDFLOWERS: u8 = 122;
+const T_PINK_PETALS: u8 = 123;
+const T_PODZOL_TOP: u8 = 124;
+const T_DIRT_PATH_TOP: u8 = 125;
+const T_COARSE_DIRT: u8 = 126;
+const T_LILY_PAD: u8 = 127;
 
 #[inline]
 const fn pack(
@@ -293,12 +300,13 @@ fn classify(name: &str, phys: StatePhys, snowy: bool) -> u64 {
                 F_BIOME_GRASS,
             );
         }
-        "podzol" => return pack(CLASS_OPAQUE, T_DIRT, T_PODZOL_SIDE, T_DIRT, 185, 130, 82, 0),
+        "podzol" => return pack(CLASS_OPAQUE, T_PODZOL_TOP, T_PODZOL_SIDE, T_DIRT, 255, 255, 255, 0),
         "mycelium" => return pack(CLASS_OPAQUE, T_MYCELIUM_TOP, T_DIRT, T_DIRT, 255, 255, 255, 0),
-        "dirt" | "coarse_dirt" | "rooted_dirt" | "farmland" | "dirt_path" | "mud" => {
+        "coarse_dirt" => return pack(CLASS_OPAQUE, T_COARSE_DIRT, T_COARSE_DIRT, T_COARSE_DIRT, 255, 255, 255, 0),
+        "dirt_path" => return pack(CLASS_OPAQUE, T_DIRT_PATH_TOP, T_DIRT, T_DIRT, 255, 255, 255, 0),
+        "dirt" | "rooted_dirt" | "farmland" | "mud" => {
             let tint = match short {
                 "mud" => (90, 84, 92),
-                "dirt_path" => (210, 182, 115),
                 "farmland" => (142, 95, 58),
                 _ => (255, 255, 255),
             };
@@ -314,6 +322,57 @@ fn classify(name: &str, phys: StatePhys, snowy: bool) -> u64 {
             );
         }
         "moss_block" => return pack(CLASS_OPAQUE, T_MOSS, T_MOSS, T_MOSS, 255, 255, 255, 0),
+        "moss_carpet" => return pack(CLASS_OPAQUE, T_MOSS, T_MOSS, T_MOSS, 255, 255, 255, F_THIN_LAYER),
+        "pale_moss_carpet" => return pack(CLASS_OPAQUE, T_MOSS, T_MOSS, T_MOSS, 152, 158, 152, F_THIN_LAYER),
+        "leaf_litter" => {
+            return pack(
+                CLASS_CUTOUT,
+                T_LEAF_LITTER,
+                T_LEAF_LITTER,
+                T_LEAF_LITTER,
+                182,
+                132,
+                84,
+                F_THIN_LAYER,
+            );
+        }
+        "wildflowers" => {
+            return pack(
+                CLASS_CUTOUT,
+                T_WILDFLOWERS,
+                T_WILDFLOWERS,
+                T_WILDFLOWERS,
+                255,
+                255,
+                255,
+                F_THIN_LAYER,
+            );
+        }
+        "pink_petals" => {
+            return pack(
+                CLASS_CUTOUT,
+                T_PINK_PETALS,
+                T_PINK_PETALS,
+                T_PINK_PETALS,
+                255,
+                255,
+                255,
+                F_THIN_LAYER,
+            );
+        }
+        "lily_pad" => {
+            return pack(
+                CLASS_CUTOUT,
+                T_LILY_PAD,
+                T_LILY_PAD,
+                T_LILY_PAD,
+                255,
+                255,
+                255,
+                F_THIN_LAYER | F_BIOME_FOLIAGE,
+            );
+        }
+        "structure_void" | "barrier" | "light" => return 0,
         "stone" | "smooth_stone" | "infested_stone" => {
             return pack(CLASS_OPAQUE, T_STONE, T_STONE, T_STONE, 255, 255, 255, 0);
         }
@@ -799,14 +858,31 @@ fn classify(name: &str, phys: StatePhys, snowy: bool) -> u64 {
 
     if short == "short_grass"
         || short == "tall_grass"
+        || short == "short_dry_grass"
+        || short == "tall_dry_grass"
         || short == "fern"
         || short == "large_fern"
+        || short == "bush"
+        || short == "firefly_bush"
+        || short == "sweet_berry_bush"
+        || short == "rose_bush"
+        || short == "lilac"
+        || short == "peony"
+        || short == "sunflower"
+        || short == "pitcher_plant"
+        || short == "azalea"
+        || short == "flowering_azalea"
         || short == "sugar_cane"
         || short == "vine"
+        || short == "cave_vines"
+        || short == "cave_vines_plant"
+        || short == "pale_hanging_moss"
         || short.ends_with("_sapling")
         || short.contains("flower")
         || short == "poppy"
         || short == "dandelion"
+        || short == "golden_dandelion"
+        || short == "wither_rose"
         || short == "blue_orchid"
         || short == "allium"
         || short == "azure_bluet"
@@ -821,10 +897,17 @@ fn classify(name: &str, phys: StatePhys, snowy: bool) -> u64 {
         || short == "beetroots"
         || short.ends_with("torch")
     {
-        let grass_tint = if short.contains("grass")
+        let grass_tint = if short == "short_grass"
+            || short == "tall_grass"
             || short.contains("fern")
+            || short == "bush"
+            || short == "firefly_bush"
+            || short == "sweet_berry_bush"
+            || short == "azalea"
+            || short == "flowering_azalea"
             || short == "sugar_cane"
             || short == "vine"
+            || short.starts_with("cave_vines")
         {
             F_BIOME_GRASS
         } else {
@@ -834,6 +917,14 @@ fn classify(name: &str, phys: StatePhys, snowy: bool) -> u64 {
             (255, 255, 255)
         } else if short.ends_with("torch") {
             (255, 210, 95)
+        } else if short == "short_dry_grass" || short == "tall_dry_grass" {
+            (196, 174, 108)
+        } else if short == "rose_bush" || short == "poppy" {
+            (214, 56, 56)
+        } else if short == "lilac" || short == "peony" {
+            (218, 152, 212)
+        } else if short == "sunflower" || short == "dandelion" || short == "golden_dandelion" {
+            (242, 214, 62)
         } else {
             (fr, fg, fb)
         };
@@ -900,8 +991,15 @@ struct StateCols {
     fluid: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPropVal {
+    Idx(usize),
+    Str(String),
+}
+
 struct ParsedState {
-    first_prop: Option<usize>,
+    first_prop: Option<RawPropVal>,
     phys: StatePhys,
 }
 
@@ -954,10 +1052,10 @@ impl<'de> DeserializeSeed<'de> for StateRowSeed {
                 let mut idx = 0usize;
                 loop {
                     let next = if idx == c.props {
-                        let Some(props) = seq.next_element::<Vec<usize>>()? else {
+                        let Some(props) = seq.next_element::<Vec<RawPropVal>>()? else {
                             break;
                         };
-                        first_prop = props.first().copied();
+                        first_prop = props.into_iter().next();
                         true
                     } else if idx == c.light {
                         let Some(v) = seq.next_element::<u8>()? else {
@@ -1111,7 +1209,11 @@ pub fn load_blocks_json(bytes: &[u8]) -> Result<usize, String> {
             let Some(st) = states.get(sid) else {
                 continue;
             };
-            let snowy = snowy_true_idx.is_some_and(|want| st.first_prop == Some(want));
+            let snowy = snowy_true_idx.is_some_and(|want| match &st.first_prop {
+                Some(RawPropVal::Idx(i)) => *i == want,
+                Some(RawPropVal::Str(s)) => s == "true",
+                None => false,
+            });
             table[sid] = classify(&b.name, st.phys, snowy);
         }
     }

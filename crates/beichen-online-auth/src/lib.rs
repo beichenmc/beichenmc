@@ -14,7 +14,7 @@ use hmac::{Hmac, Mac};
 use mc_protocol::item::ProfileProperty;
 use rsa::pkcs8::EncodePublicKey;
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use thiserror::Error;
@@ -33,12 +33,34 @@ const MAX_HAS_JOINED_RESPONSE_BYTES: usize = 64 * 1024;
 /// Maximum profile properties accepted from a session server (matches protocol limit).
 const MAX_PROFILE_PROPERTIES: usize = 16;
 
+/// Serializable state of one half (encryptor or decryptor) of a live
+/// AES-128/CFB8 stream cipher, used to hand off live encrypted connections
+/// across a zero-drop hot restart without re-handshaking.
+///
+/// Works for both legacy single-key sessions (key = initial IV) and 26.4+
+/// X25519 split-key / split-IV sessions (`SessionKeys264`).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cfb8HalfState {
+    pub key: [u8; 16],
+    pub iv: [u8; 16],
+}
+
+impl std::fmt::Debug for Cfb8HalfState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cfb8HalfState")
+            .field("key", &"<redacted>")
+            .field("iv", &"<redacted>")
+            .finish()
+    }
+}
+
 /// AES-128/CFB8 encryptor used for serverbound (client) or clientbound (server) Minecraft streams.
 ///
 /// Built directly on `aes 0.9` (runtime `AT_HWCAP` ARMv8 AES + AES-NI/VAES dispatch).
 #[derive(Clone)]
 pub struct Aes128Cfb8Enc {
     cipher: aes::Aes128,
+    key: [u8; 16],
     iv: [u8; 16],
 }
 
@@ -52,8 +74,24 @@ impl Aes128Cfb8Enc {
     pub fn new_with_iv(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
             cipher: aes::Aes128::new(key.into()),
+            key: *key,
             iv: *iv,
         }
+    }
+
+    /// Snapshot the live key and 16-byte CFB8 feedback register for process handoff.
+    #[inline]
+    pub fn snapshot_state(&self) -> Cfb8HalfState {
+        Cfb8HalfState {
+            key: self.key,
+            iv: self.iv,
+        }
+    }
+
+    /// Reconstruct an encryptor at the exact stream position captured by [`Self::snapshot_state`].
+    #[inline]
+    pub fn from_state(state: Cfb8HalfState) -> Self {
+        Self::new_with_iv(&state.key, &state.iv)
     }
 
     #[inline]
@@ -96,6 +134,7 @@ impl Aes128Cfb8Enc {
 #[derive(Clone)]
 pub struct Aes128Cfb8Dec {
     cipher: aes::Aes128,
+    key: [u8; 16],
     iv: [u8; 16],
 }
 
@@ -109,8 +148,24 @@ impl Aes128Cfb8Dec {
     pub fn new_with_iv(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
             cipher: aes::Aes128::new(key.into()),
+            key: *key,
             iv: *iv,
         }
+    }
+
+    /// Snapshot the live key and 16-byte CFB8 feedback register for process handoff.
+    #[inline]
+    pub fn snapshot_state(&self) -> Cfb8HalfState {
+        Cfb8HalfState {
+            key: self.key,
+            iv: self.iv,
+        }
+    }
+
+    /// Reconstruct a decryptor at the exact stream position captured by [`Self::snapshot_state`].
+    #[inline]
+    pub fn from_state(state: Cfb8HalfState) -> Self {
+        Self::new_with_iv(&state.key, &state.iv)
     }
 
     #[inline]
@@ -1277,5 +1332,57 @@ mod tests {
         assert_ne!(buf_c2s, msg_c2s);
         decrypt_cfb8(&mut srv_dec, &mut buf_c2s);
         assert_eq!(buf_c2s, msg_c2s);
+    }
+
+    #[test]
+    fn cfb8_snapshot_and_restore_preserves_mid_stream_continuity() {
+        let key_s2c: [u8; 16] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
+        let iv_s2c: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10];
+        let key_c2s: [u8; 16] = [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x13, 0x37, 0xc0, 0xde, 0xde, 0xad, 0xbe, 0xef];
+        let iv_c2s: [u8; 16] = [0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x06, 0x17, 0x28, 0x39, 0x4a, 0x5b, 0x6c, 0x7d, 0x8e, 0x9f];
+
+        // Reference uninterrupted ciphers vs. ciphers snapshotted mid-stream at non-block-aligned offsets.
+        let mut ref_enc = new_encryptor_with_iv(&key_s2c, &iv_s2c);
+        let mut ref_dec = new_decryptor_with_iv(&key_c2s, &iv_c2s);
+
+        let mut split_enc = new_encryptor_with_iv(&key_s2c, &iv_s2c);
+        let mut split_dec = new_decryptor_with_iv(&key_c2s, &iv_c2s);
+
+        let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut ref_out = payload.clone();
+        ref_enc.encrypt_in_place(&mut ref_out);
+
+        // Encrypt across odd chunk boundaries with multiple hot-restart snapshot/restore cycles.
+        let cuts = [0usize, 1, 17, 33, 512, 1337, 2999, 4096];
+        let mut split_out = Vec::with_capacity(payload.len());
+        for w in cuts.windows(2) {
+            let mut chunk = payload[w[0]..w[1]].to_vec();
+            split_enc.encrypt_in_place(&mut chunk);
+            split_out.extend_from_slice(&chunk);
+            let json = serde_json::to_vec(&split_enc.snapshot_state()).unwrap();
+            let restored: Cfb8HalfState = serde_json::from_slice(&json).unwrap();
+            assert!(!format!("{restored:?}").contains("0x11"));
+            split_enc = Aes128Cfb8Enc::from_state(restored);
+        }
+        assert_eq!(split_out, ref_out);
+
+        // Same test on the batched 16-byte parallel decryptor across odd chunk boundaries.
+        let mut cli_enc = new_encryptor_with_iv(&key_c2s, &iv_c2s);
+        let mut ct = payload.clone();
+        cli_enc.encrypt_in_place(&mut ct);
+
+        let mut ref_plain = ct.clone();
+        ref_dec.decrypt_in_place(&mut ref_plain);
+        assert_eq!(ref_plain, payload);
+
+        let mut split_plain = Vec::with_capacity(ct.len());
+        for w in cuts.windows(2) {
+            let mut chunk = ct[w[0]..w[1]].to_vec();
+            split_dec.decrypt_in_place(&mut chunk);
+            split_plain.extend_from_slice(&chunk);
+            let restored = split_dec.snapshot_state();
+            split_dec = Aes128Cfb8Dec::from_state(restored);
+        }
+        assert_eq!(split_plain, payload);
     }
 }

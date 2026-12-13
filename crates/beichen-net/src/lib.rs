@@ -35,7 +35,7 @@ pub use bedrock::{
     BedrockStackRequest, BedrockStackResponse, BedrockStackResponseContainer,
     BedrockStackResponseSlot, BedrockStackResponseStatus, BedrockStackSlotInfo, ClientProtocol,
 };
-pub use beichen_online_auth::install_default_crypto_provider;
+pub use beichen_online_auth::{Cfb8HalfState, install_default_crypto_provider};
 pub use tcp_info::{
     CLIENT_META_CHANNEL, EdgeClientMeta, EdgeTcpTelemetry, TCP_INFO_CHANNEL,
     decode_and_verify_client_meta, decode_and_verify_tcp_info, encode_client_meta_payload,
@@ -353,6 +353,77 @@ pub enum OutMsg {
     Disconnect { packet_id: i32, reason: Text },
     /// Close the socket without a packet.
     Close,
+    /// Drain all prior queued frames cleanly without closing or sending TCP FIN,
+    /// returning the write half and active encryptor state for hot-restart handoff.
+    Quiesce,
+}
+
+/// Live TCP socket, crypto state, and unread framing tail extracted from a
+/// quiesced Play-state Java connection for zero-drop hot-restart handoff.
+pub struct QuiescedPlayConn {
+    pub id: ConnId,
+    pub addr: SocketAddr,
+    pub stream: std::net::TcpStream,
+    pub compression_threshold: i32,
+    pub enc_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    pub dec_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    pub unread_decrypted: Vec<u8>,
+    pub pending_frames: Vec<Vec<u8>>,
+    pub recv_play: u64,
+    pub sent_wire_bytes: u64,
+}
+
+/// Adopted live Play-state Java connection injected into a replacement worker,
+/// skipping Handshake / Login / Configuration and resuming straight into Play.
+pub struct AdoptedPlayConn {
+    pub id: ConnId,
+    pub addr: SocketAddr,
+    pub uuid: Uuid,
+    pub name: String,
+    pub stream: std::net::TcpStream,
+    pub compression_threshold: i32,
+    pub enc_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    pub dec_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    pub unread_decrypted: Vec<u8>,
+    pub pending_frames: Vec<Vec<u8>>,
+    pub recv_play: u64,
+    pub sent_wire_bytes: u64,
+}
+
+/// An adopted connection whose `ConnHandle` is already registered in `NetShared`
+/// (so `Server::adopt_hot_players` can queue packets immediately) and whose
+/// underlying `TcpStream` is ready to spawn into Tokio via [`serve_with_handoff`].
+pub struct PreparedAdoptedConn {
+    handle: Arc<ConnHandle>,
+    rx: mpsc::UnboundedReceiver<OutMsg>,
+    stream: std::net::TcpStream,
+    enc_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    dec_cipher: Option<beichen_online_auth::Cfb8HalfState>,
+    unread_decrypted: Vec<u8>,
+    pending_frames: Vec<Vec<u8>>,
+}
+
+/// Result collected after [`NetShared::quiesce_for_handoff`] pauses listeners
+/// and drains all Play-state Java connections without sending TCP FIN.
+pub struct HandoffQuiesceResult {
+    pub game_listener: Option<std::net::TcpListener>,
+    pub rcon_listener: Option<std::net::TcpListener>,
+    pub conns: Vec<QuiescedPlayConn>,
+}
+
+/// Pre-initialized `online-mode=true` runtime (RSA-1024 keypair + HTTP client)
+/// built during Standby Boot so takeover incurs zero keygen latency.
+#[derive(Clone)]
+pub struct PrewarmedOnlineAuth(Arc<online::OnlineAuthRuntime>);
+
+/// Initialize `online-mode=true` cryptography and Mojang HTTP client ahead of time
+/// during Standby Boot (`None` when `online_mode == false`).
+pub async fn prewarm_online_auth(cfg: &Config) -> anyhow::Result<Option<PrewarmedOnlineAuth>> {
+    if cfg.online_mode {
+        Ok(Some(PrewarmedOnlineAuth(online::OnlineAuthRuntime::init(cfg).await?)))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The framed bytes one connection has queued while flushing is deferred, plus
@@ -393,22 +464,194 @@ impl OutGate {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave benchmark counters (`fleet-profile` builds only)
+// ---------------------------------------------------------------------------
+
+/// [`wave_snapshot`] index: `queue_frame`/`queue_frame_slice`/`queue_msg` calls on a non-sink handle that were not
+/// rejected as empty frames (includes attempts whose channel push then failed; includes the `Disconnect`/`Close`
+/// pair an empty-frame rejection enqueues).
+pub const WAVE_ENQUEUE_COUNT: usize = 0;
+/// [`wave_snapshot`] index: cumulative wall-clock ns spent inside those enqueue entry points. For a frame deferred
+/// in a [`FlushScope`] this is the buffering/register cost only — the channel push at the flush point is excluded;
+/// for an immediate frame it includes flushing the prior batch and the channel push.
+pub const WAVE_ENQUEUE_NS: usize = 1;
+/// [`wave_snapshot`] index: frame batches `writer_task` attempted to write (one coalesced single/vectored write,
+/// encrypted or plain). Batches dropped before any write (kill-cancelled) and control/`Disconnect` writes are excluded.
+pub const WAVE_WRITER_BATCHES: usize = 2;
+/// [`wave_snapshot`] index: cumulative wall-clock ns around the encrypt (if any) + socket-write await of each batch
+/// counted in [`WAVE_WRITER_BATCHES`]. Channel draining/`try_recv` between frames is excluded.
+pub const WAVE_WRITER_FLUSH_NS: usize = 3;
+/// [`wave_snapshot`] index: frame bytes in batches whose write completed in full. A failed (possibly partial) write adds 0.
+pub const WAVE_WRITER_BYTES: usize = 4;
+/// [`wave_snapshot`] index: enqueues that never reached the writer channel — empty-frame rejections (once per
+/// rejected frame), backlog-overflow drops in `send_counted`, and closed-channel sends in `send_counted` (including
+/// `OutBatch::flush` pushes at a flush point, whose original defer was already counted in [`WAVE_ENQUEUE_COUNT`]).
+pub const WAVE_ENQUEUE_FAILURES: usize = 5;
+
+#[cfg(feature = "fleet-profile")]
+static WAVE_ENQUEUE_COUNT_CTR: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static WAVE_ENQUEUE_NS_CTR: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static WAVE_WRITER_BATCHES_CTR: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static WAVE_WRITER_FLUSH_NS_CTR: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static WAVE_WRITER_BYTES_CTR: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static WAVE_ENQUEUE_FAILURES_CTR: AtomicU64 = AtomicU64::new(0);
+/// Runtime opt-in for `fleet-profile` builds, parsed once from `BC_WAVE_PROFILE=1` at first use.
+#[cfg(feature = "fleet-profile")]
+static WAVE_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(
+        std::env::var_os("BC_WAVE_PROFILE")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("1")
+    )
+});
+#[cfg(all(test, feature = "fleet-profile"))]
+static WAVE_TEST_FORCE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "fleet-profile")]
+fn wave_enabled() -> bool {
+    #[cfg(test)]
+    if WAVE_TEST_FORCE.load(Ordering::Relaxed) {
+        return true;
+    }
+    *WAVE_ENABLED
+}
+
+#[cfg(all(test, feature = "fleet-profile"))]
+static WAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes the process-global counter tests and restores [`WAVE_TEST_FORCE`] on drop, so no
+/// test leaks the force-enabled flag (or races another counter test's restore) into the rest of
+/// the process. Other tests may still enqueue while a counter test runs, so counter assertions
+/// stay delta/`>=`-based rather than equality-based.
+#[cfg(all(test, feature = "fleet-profile"))]
+struct WaveTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: bool,
+}
+
+#[cfg(all(test, feature = "fleet-profile"))]
+impl WaveTestGuard {
+    fn new() -> Self {
+        let lock = WAVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = WAVE_TEST_FORCE.swap(true, Ordering::Relaxed);
+        Self { _lock: lock, prev }
+    }
+}
+
+#[cfg(all(test, feature = "fleet-profile"))]
+impl Drop for WaveTestGuard {
+    fn drop(&mut self) {
+        WAVE_TEST_FORCE.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "fleet-profile")]
+#[inline]
+fn wave_record_enqueue_failure() {
+    if wave_enabled() {
+        WAVE_ENQUEUE_FAILURES_CTR.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// RAII enqueue timer: records one [`WAVE_ENQUEUE_COUNT`] and the elapsed ns on drop (function exit, `return`, or
+/// unwind). [`Self::disarm`] suppresses the count for attempts already recorded as failures. When the runtime opt-in
+/// is off the guard carries no `Instant` and records nothing.
+#[cfg(feature = "fleet-profile")]
+struct WaveEnqueueGuard {
+    start: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "fleet-profile")]
+impl WaveEnqueueGuard {
+    fn start() -> Self {
+        Self {
+            start: wave_enabled().then(std::time::Instant::now),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.start = None;
+    }
+}
+
+#[cfg(feature = "fleet-profile")]
+impl Drop for WaveEnqueueGuard {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            WAVE_ENQUEUE_COUNT_CTR.fetch_add(1, Ordering::Relaxed);
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            WAVE_ENQUEUE_NS_CTR.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "fleet-profile")]
+fn wave_record_writer_batch(start: std::time::Instant, bytes: u64, complete: bool) {
+    WAVE_WRITER_BATCHES_CTR.fetch_add(1, Ordering::Relaxed);
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    WAVE_WRITER_FLUSH_NS_CTR.fetch_add(ns, Ordering::Relaxed);
+    if complete {
+        WAVE_WRITER_BYTES_CTR.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative wave-benchmark counters, indexed by the `WAVE_*` constants: `[enqueue_count, enqueue_ns,
+/// writer_batches, writer_flush_ns, writer_bytes, enqueue_failures]` (see each constant for exact semantics).
+///
+/// Always exported. With `fleet-profile` off — or on without `BC_WAVE_PROFILE=1` set before first use — every
+/// counter stays zero and nothing is timed (the call sites compile away with the feature off). Counters are
+/// cumulative for the life of the process and are never reset; each is loaded independently, so a snapshot taken
+/// while producers/writers run is not atomic across counters (each individual counter is monotonic).
+pub fn wave_snapshot() -> [u64; 6] {
+    #[cfg(feature = "fleet-profile")]
+    {
+        [
+            WAVE_ENQUEUE_COUNT_CTR.load(Ordering::Relaxed),
+            WAVE_ENQUEUE_NS_CTR.load(Ordering::Relaxed),
+            WAVE_WRITER_BATCHES_CTR.load(Ordering::Relaxed),
+            WAVE_WRITER_FLUSH_NS_CTR.load(Ordering::Relaxed),
+            WAVE_WRITER_BYTES_CTR.load(Ordering::Relaxed),
+            WAVE_ENQUEUE_FAILURES_CTR.load(Ordering::Relaxed),
+        ]
+    }
+    #[cfg(not(feature = "fleet-profile"))]
+    {
+        [0; 6]
+    }
+}
+
 /// Send one message to the writer, charging a frame's bytes to the connection's backlog. A frame that would take the
 /// backlog past [`MAX_OUT_BACKLOG_BYTES`] is dropped and the connection is cancelled; `run_connection` then tears it
 /// down. One atomic add per frame on the tick thread.
 fn send_counted(tx: &mpsc::UnboundedSender<OutMsg>, gate: &OutGate, msg: OutMsg) {
     let OutMsg::Frame(frame) = &msg else {
-        let _ = tx.send(msg);
+        let result = tx.send(msg);
+        #[cfg(feature = "fleet-profile")]
+        if result.is_err() {
+            wave_record_enqueue_failure();
+        }
+        let _ = result;
         return;
     };
     let bytes = frame.len();
     if gate.queued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_OUT_BACKLOG_BYTES {
         gate.queued.fetch_sub(bytes, Ordering::Relaxed);
         gate.kill.cancel();
+        #[cfg(feature = "fleet-profile")]
+        wave_record_enqueue_failure();
         return;
     }
     if tx.send(msg).is_err() {
         gate.queued.fetch_sub(bytes, Ordering::Relaxed);
+        #[cfg(feature = "fleet-profile")]
+        wave_record_enqueue_failure();
     } else {
         gate.sent.fetch_add(bytes as u64, Ordering::Release);
     }
@@ -558,7 +801,7 @@ thread_local! {
 
 /// Hand every batch this thread queued to its writer: one `OutMsg` (and thus
 /// one writer wake) per connection per flush point instead of one per packet.
-fn flush_deferred() {
+pub fn flush_deferred() {
     DEFERRED_BATCHES.with(|list| {
         let mut batches = list.borrow_mut();
         for b in batches.drain(..) {
@@ -722,7 +965,14 @@ impl ConnHandle {
         if self.sink {
             return;
         }
+        #[cfg(feature = "fleet-profile")]
+        let mut wave_guard = WaveEnqueueGuard::start();
         if frame.is_empty() {
+            #[cfg(feature = "fleet-profile")]
+            {
+                wave_guard.disarm();
+                wave_record_enqueue_failure();
+            }
             self.reject_oversized_frame();
             return;
         }
@@ -748,7 +998,14 @@ impl ConnHandle {
         if self.sink {
             return;
         }
+        #[cfg(feature = "fleet-profile")]
+        let mut wave_guard = WaveEnqueueGuard::start();
         if frame.is_empty() {
+            #[cfg(feature = "fleet-profile")]
+            {
+                wave_guard.disarm();
+                wave_record_enqueue_failure();
+            }
             self.reject_oversized_frame();
             return;
         }
@@ -766,7 +1023,14 @@ impl ConnHandle {
         if self.sink {
             return;
         }
+        #[cfg(feature = "fleet-profile")]
+        let mut wave_guard = WaveEnqueueGuard::start();
         if matches!(&msg, OutMsg::Frame(frame) if frame.is_empty()) {
+            #[cfg(feature = "fleet-profile")]
+            {
+                wave_guard.disarm();
+                wave_record_enqueue_failure();
+            }
             self.reject_oversized_frame();
             return;
         }
@@ -892,6 +1156,19 @@ pub struct NetShared {
     pub conns: Mutex<FxHashMap<ConnId, Arc<ConnHandle>>>,
     next_conn: std::sync::atomic::AtomicU64,
     pub cancel: CancellationToken,
+    /// Triggered during a zero-drop hot restart to pause accept loops (keeping
+    /// listening sockets open) and quiesce Play connections without sending FIN.
+    pub handoff_quiesce: CancellationToken,
+    /// Count of live Java connection tasks currently running under `serve*`.
+    active_java_conns: AtomicUsize,
+    /// Wakes `quiesce_for_handoff` when `active_java_conns` reaches 0.
+    quiesce_notify: tokio::sync::Notify,
+    /// Play connections collected during hot-restart quiesce.
+    quiesced_conns: Mutex<Vec<QuiescedPlayConn>>,
+    /// Live game TCP listener stashed by `serve*` on `handoff_quiesce`.
+    quiesced_game_listener: Mutex<Option<std::net::TcpListener>>,
+    /// Live RCON TCP listener stashed by `rcon::serve` on `handoff_quiesce`.
+    pub(crate) quiesced_rcon_listener: Mutex<Option<std::net::TcpListener>>,
     /// Live status info for the server list ping.
     pub status: Mutex<StatusSnapshot>,
     /// Ban and whitelist stores (`access`); replaced at startup by `set_access`.
@@ -943,6 +1220,12 @@ impl NetShared {
             conns: Mutex::new(FxHashMap::default()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
             cancel: CancellationToken::new(),
+            handoff_quiesce: CancellationToken::new(),
+            active_java_conns: AtomicUsize::new(0),
+            quiesce_notify: tokio::sync::Notify::new(),
+            quiesced_conns: Mutex::new(Vec::new()),
+            quiesced_game_listener: Mutex::new(None),
+            quiesced_rcon_listener: Mutex::new(None),
             status: Mutex::new(StatusSnapshot::default()),
             access: RwLock::new(Arc::new(access::AccessControl::in_memory())),
             worldgen: Mutex::new(None),
@@ -988,6 +1271,113 @@ impl NetShared {
     /// Block the tick thread until a command arrives or `deadline` passes.
     pub fn wait_command_until(&self, deadline: std::time::Instant) -> bool {
         self.command_wake.wait_until(deadline)
+    }
+
+    /// Current monotonic `ConnId` counter (captured for hot-restart handoff).
+    pub fn next_conn_id(&self) -> u64 {
+        self.next_conn.load(Ordering::Relaxed)
+    }
+
+    /// Advance the monotonic `ConnId` counter to at least `min_next` after handoff adoption.
+    pub fn set_next_conn_id(&self, min_next: u64) {
+        self.next_conn.fetch_max(min_next.max(1), Ordering::Relaxed);
+    }
+
+    /// Register adopted Play-state connections into `NetShared::conns` ahead of spawning
+    /// their Tokio tasks so `Server::adopt_hot_players` can construct `Player`s and queue
+    /// initial reconciliation packets immediately.
+    pub fn prepare_adopted_conns(
+        &self,
+        adopted: Vec<AdoptedPlayConn>,
+    ) -> (Vec<PreparedAdoptedConn>, FxHashMap<ConnId, Arc<ConnHandle>>) {
+        let mut prepared = Vec::with_capacity(adopted.len());
+        let mut handles = FxHashMap::default();
+        let mut max_id = 0u64;
+        {
+            let mut conns = self.conns.lock();
+            for c in adopted {
+                max_id = max_id.max(c.id);
+                let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
+                let handle = Arc::new(ConnHandle {
+                    id: c.id,
+                    tx: tx.clone(),
+                    addr: c.addr,
+                    compression: AtomicI32::new(c.compression_threshold),
+                    closed: AtomicBool::new(false),
+                    terminal: AtomicBool::new(false),
+                    recv_play: AtomicU64::new(c.recv_play),
+                    uuid: Mutex::new(Some(c.uuid)),
+                    name: Mutex::new(Some(c.name)),
+                    out: {
+                        let b = OutBatch::new(tx);
+                        b.0.gate.sent.store(c.sent_wire_bytes, Ordering::Release);
+                        b
+                    },
+                    protocol: ClientProtocol::Java777,
+                    sink: false,
+                });
+                conns.insert(c.id, handle.clone());
+                handles.insert(c.id, handle.clone());
+                prepared.push(PreparedAdoptedConn {
+                    handle,
+                    rx,
+                    stream: c.stream,
+                    enc_cipher: c.enc_cipher,
+                    dec_cipher: c.dec_cipher,
+                    unread_decrypted: c.unread_decrypted,
+                    pending_frames: c.pending_frames,
+                });
+            }
+        }
+        if max_id > 0 {
+            self.set_next_conn_id(max_id.saturating_add(1));
+        }
+        (prepared, handles)
+    }
+
+    /// Trigger `handoff_quiesce` and wait up to `timeout` for every active Java
+    /// connection task to drain and reunite its `TcpStream`.
+    ///
+    /// Pre-Play tasks (handshake/status/login/configuration) are cut promptly
+    /// by their connection driver the moment the token fires (see
+    /// `pre_play_handoff_cut`), so a silent or login-blocked peer cannot hold
+    /// every freeze open until this timeout; only Play reunites — and a
+    /// genuinely wedged Play writer — can consume it.
+    pub async fn wait_for_handoff_conns(&self, timeout: Duration) {
+        self.handoff_quiesce.cancel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.quiesce_notify.notified();
+            if self.active_java_conns.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    remaining_conns = self.active_java_conns.load(Ordering::Acquire),
+                    "quiesce_for_handoff timed out waiting for slow connections"
+                );
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    /// Trigger hot-restart quiesce on all accept loops and Play connections, wait up to
+    /// `timeout` for every Java connection task to drain and reunite its `TcpStream`, and
+    /// return the extracted listeners and connections.
+    pub async fn quiesce_for_handoff(&self, timeout: Duration) -> HandoffQuiesceResult {
+        self.wait_for_handoff_conns(timeout).await;
+        self.take_handoff_quiesce_result()
+    }
+
+    /// Take whatever listeners and quiesced connections have been stashed after `handoff_quiesce`.
+    pub fn take_handoff_quiesce_result(&self) -> HandoffQuiesceResult {
+        HandoffQuiesceResult {
+            game_listener: self.quiesced_game_listener.lock().take(),
+            rcon_listener: self.quiesced_rcon_listener.lock().take(),
+            conns: std::mem::take(&mut *self.quiesced_conns.lock()),
+        }
     }
 
     /// Wait for the game listener to bind: the boot banner blocks on it.
@@ -1522,6 +1912,8 @@ pub fn send_framed(conn: &ConnHandle, id: i32, fill: impl FnOnce(&mut Vec<u8>)) 
         });
         // Slice path: a deferred frame is copied straight into the
         // connection's batch — no per-packet `Bytes` allocation.
+        #[cfg(feature = "fleet-profile")]
+        fleet_packets::record(id, out.len() as u64);
         conn.queue_frame_slice(&out);
     });
 }
@@ -1586,7 +1978,75 @@ pub fn send_shared(conn: &ConnHandle, id: i32, body: Bytes) {
         *slot = Some(SharedFrame { id, threshold, body, frame: frame.clone() });
         frame
     });
+    #[cfg(feature = "fleet-profile")]
+    fleet_packets::record(id, frame.len() as u64);
     conn.queue_frame(&frame);
+}
+
+/// One packet fanned out to many viewers with the framed bytes built at most
+/// once per distinct Java compression threshold — the scope-local analogue of
+/// [`send_shared`] for the many-viewer combat loops (`for viewer { … }`).
+///
+/// Ownership moves, once: the caller hands its already-encoded `body` to
+/// [`PacketFanout::new`] and every Java recipient shares the single lazy
+/// frame, so there is no per-viewer body clone and no thread-local memo
+/// lookup or frame clone per recipient (the costs `send_shared`'s callers
+/// paid as `send_shared(conn, id, body.clone())`). The cache is one entry
+/// keyed by the actual `conn.threshold()`: recipients grouped by threshold
+/// frame once, and interleaving thresholds reframes on each switch — the
+/// queued bytes are exactly `send_shared`'s in every case.
+///
+/// Framing is lazy: [`Self::new`] never frames, and neither do sink or
+/// native-Bedrock recipients (Bedrock takes the unframed body as
+/// `OutMsg::JavaPacketForBedrock`, exactly as [`send_shared`] sends it), so
+/// zero Java recipients cost zero framing and zero extra allocations.
+/// Java frames go through `ConnHandle::queue_frame`, preserving the
+/// immediate and deferred-flush paths (and their ordering) unchanged.
+/// [`send_shared`] remains the general one-off API.
+pub struct PacketFanout {
+    id: i32,
+    body: Bytes,
+    /// The one cached frame: the threshold it was framed for and its bytes.
+    /// `None` until the first Java recipient needs it.
+    cached: Option<(Option<usize>, Bytes)>,
+}
+
+impl PacketFanout {
+    /// Hold `body` for fan-out under packet `id`. Frames nothing yet.
+    pub fn new(id: i32, body: Bytes) -> Self {
+        Self {
+            id,
+            body,
+            cached: None,
+        }
+    }
+
+    /// Queue this packet on `conn`, framing it first only if this
+    /// connection's threshold is not the cached one. Sink connections are
+    /// skipped before any framing; Bedrock connections receive the body
+    /// unframed.
+    pub fn send(&mut self, conn: &ConnHandle) {
+        if conn.sink {
+            return;
+        }
+        if conn.is_bedrock() {
+            conn.queue_msg(OutMsg::JavaPacketForBedrock {
+                id: self.id,
+                body: self.body.clone(),
+            });
+            return;
+        }
+        let threshold = conn.threshold();
+        if let Some((t, frame)) = &self.cached
+            && *t == threshold
+        {
+            conn.queue_frame(frame);
+            return;
+        }
+        let frame = frame_one(self.id, &self.body, threshold);
+        conn.queue_frame(&frame);
+        self.cached = Some((threshold, frame));
+    }
 }
 
 /// Build the payload with `fill` into tick-thread scratch, frame it once, and
@@ -1622,7 +2082,75 @@ pub fn send_frame(conn: &ConnHandle, frame: &Bytes) {
     if conn.sink {
         return;
     }
+    #[cfg(feature = "fleet-profile")]
+    if let Some(id) = codec::peek_frame_packet_id(frame, conn.threshold().is_some()) {
+        fleet_packets::record(id, frame.len() as u64);
+    } else {
+        fleet_packets::record(-1, frame.len() as u64);
+    }
     conn.queue_frame(frame);
+}
+
+/// Opt-in `fleet-profile` backend S2C packet-class counters: `(packets, wire_bytes)`
+/// bucketed into `[chunk, light, block, entity, other]`. Zero overhead when disabled.
+#[cfg(feature = "fleet-profile")]
+pub mod fleet_packets {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub const CHUNK: usize = 0;
+    pub const LIGHT: usize = 1;
+    pub const BLOCK: usize = 2;
+    pub const ENTITY: usize = 3;
+    pub const OTHER: usize = 4;
+    pub const COUNT: usize = 5;
+
+    pub const NAMES: [&str; COUNT] = ["chunk", "light", "block", "entity", "other"];
+
+    static PACKETS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+    static BYTES: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+    #[inline]
+    fn classify(id: i32) -> usize {
+        use mc_data::packets::play::clientbound as cb;
+        match id {
+            cb::LEVEL_CHUNK_WITH_LIGHT => CHUNK,
+            cb::LIGHT_UPDATE => LIGHT,
+            cb::BLOCK_UPDATE | cb::SECTION_BLOCKS_UPDATE => BLOCK,
+            cb::ADD_ENTITY
+            | cb::ADD_ENTITY_MOTION
+            | cb::ENTITY_POSITION_SYNC
+            | cb::MOVE_ENTITY_POS
+            | cb::MOVE_ENTITY_POS_ROT
+            | cb::MOVE_ENTITY_ROT
+            | cb::REMOVE_ENTITIES
+            | cb::ROTATE_HEAD
+            | cb::SET_ENTITY_DATA
+            | cb::SET_ENTITY_LINK
+            | cb::SET_ENTITY_MOTION
+            | cb::SET_EQUIPMENT
+            | cb::TELEPORT_ENTITY
+            | cb::UPDATE_ATTRIBUTES => ENTITY,
+            _ => OTHER,
+        }
+    }
+
+    #[inline]
+    pub fn record(id: i32, wire_bytes: u64) {
+        let idx = classify(id);
+        PACKETS[idx].fetch_add(1, Ordering::Relaxed);
+        BYTES[idx].fetch_add(wire_bytes, Ordering::Relaxed);
+    }
+
+    pub fn reset() {
+        for i in 0..COUNT {
+            PACKETS[i].store(0, Ordering::Relaxed);
+            BYTES[i].store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot() -> [(u64, u64); COUNT] {
+        std::array::from_fn(|i| (PACKETS[i].load(Ordering::Relaxed), BYTES[i].load(Ordering::Relaxed)))
+    }
 }
 
 /// Start the TCP accept loop on the configured bind address.
@@ -1651,9 +2179,45 @@ pub async fn serve(
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
 ) -> anyhow::Result<()> {
+    serve_with_handoff(listener, Vec::new(), None, cfg, shared).await
+}
+
+/// RAII tracker for live Java connection tasks so `quiesce_for_handoff` knows
+/// deterministically when every Play task has drained and reunited its socket.
+struct ActiveConnGuard(Arc<NetShared>);
+
+impl ActiveConnGuard {
+    fn enter(shared: &Arc<NetShared>) -> Self {
+        shared.active_java_conns.fetch_add(1, Ordering::AcqRel);
+        Self(shared.clone())
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.0.active_java_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.quiesce_notify.notify_waiters();
+        }
+    }
+}
+
+/// Accept loop supporting zero-drop hot-restart adoption: spawns any adopted
+/// live Play connections straight into Phase 4 (`run_play_loop`), reuses an
+/// optional [`PrewarmedOnlineAuth`], and preserves the live `TcpListener` on
+/// `shared.handoff_quiesce` so it can be handed off again on subsequent restarts.
+pub async fn serve_with_handoff(
+    listener: TcpListener,
+    adopted: Vec<PreparedAdoptedConn>,
+    prewarmed_online: Option<PrewarmedOnlineAuth>,
+    cfg: Arc<Config>,
+    shared: Arc<NetShared>,
+) -> anyhow::Result<()> {
     cfg.validate()?;
     let online = if cfg.online_mode {
-        let rt = online::OnlineAuthRuntime::init(&cfg).await?;
+        let rt = match prewarmed_online {
+            Some(p) => p.0,
+            None => online::OnlineAuthRuntime::init(&cfg).await?,
+        };
         tracing::info!(
             "online-mode=true: X25519 + HKDF-SHA256 ready (Mojang authentication + split AES-128/CFB8 encryption)"
         );
@@ -1666,8 +2230,6 @@ pub async fn serve(
         None
     };
 
-    tracing::info!("listening on {}", listener.local_addr()?);
-    shared.mark_listener_up();
     let slots = ConnSlots::new(cfg.max_connections, cfg.max_connections_per_ip);
     let pre_play_slots = online::PrePlaySlots::new(
         cfg.max_pre_play_connections,
@@ -1675,8 +2237,53 @@ pub async fn serve(
     );
     let throttle = online::ConnectionThrottle::new(cfg.connection_throttle_ms);
     let is_proxied = !matches!(cfg.forwarding, Forwarding::None);
+
+    // Spawn all adopted Play connections immediately before accepting newcomers.
+    for conn in adopted {
+        let id = conn.handle.id;
+        let addr = conn.handle.addr;
+        let slot = slots.admit_adopted(addr.ip());
+        let shared = shared.clone();
+        let active_guard = ActiveConnGuard::enter(&shared);
+        tokio::spawn(async move {
+            let _guard = active_guard;
+            let _slot = slot;
+            let outcome = match tokio::spawn(run_adopted_play_connection(conn, shared.clone())).await {
+                Ok(outcome) => outcome,
+                Err(e) => Err(anyhow::anyhow!("adopted connection task failed: {e}")),
+            };
+            match outcome {
+                Ok(ConnOutcome::Quiesced) => {
+                    shared.conns.lock().remove(&id);
+                }
+                Ok(ConnOutcome::Ended) => {
+                    shared.conns.lock().remove(&id);
+                    shared.clear_session_if_idle();
+                    let _ = shared.inbound.send(NetEvent::Disconnected(id));
+                }
+                Err(e) => {
+                    tracing::debug!("adopted conn {id} ({addr}) ended: {e:#}");
+                    shared.conns.lock().remove(&id);
+                    shared.clear_session_if_idle();
+                    let _ = shared.inbound.send(NetEvent::Disconnected(id));
+                }
+            }
+        });
+    }
+
+    tracing::info!("listening on {}", listener.local_addr()?);
+    shared.mark_listener_up();
+
     loop {
         tokio::select! {
+            biased;
+            _ = shared.handoff_quiesce.cancelled() => {
+                tracing::info!("listener paused for hot-restart handoff");
+                if let Ok(std_listener) = listener.into_std() {
+                    *shared.quiesced_game_listener.lock() = Some(std_listener);
+                }
+                return Ok(());
+            }
             _ = shared.cancel.cancelled() => {
                 tracing::info!("listener stopped");
                 return Ok(());
@@ -1714,7 +2321,9 @@ pub async fn serve(
                             throttle: Some(throttle.clone()),
                             pre_play: Some(pre_play_slot),
                         };
+                        let active_guard = ActiveConnGuard::enter(&shared);
                         tokio::spawn(async move {
+                            let _guard = active_guard;
                             let _slot = slot;
                             // Catch any panic inline inside this single task instead of spawning
                             // a second supervisor task per connection, so cleanup always runs.
@@ -1731,12 +2340,22 @@ pub async fn serve(
                                 Ok(outcome) => outcome,
                                 Err(_) => Err(anyhow::anyhow!("connection task panicked")),
                             };
-                            if let Err(e) = outcome {
-                                tracing::debug!("conn {id} ({addr}) ended: {e:#}");
+                            match outcome {
+                                Ok(ConnOutcome::Quiesced) => {
+                                    shared.conns.lock().remove(&id);
+                                }
+                                Ok(ConnOutcome::Ended) => {
+                                    shared.conns.lock().remove(&id);
+                                    shared.clear_session_if_idle();
+                                    let _ = shared.inbound.send(NetEvent::Disconnected(id));
+                                }
+                                Err(e) => {
+                                    tracing::debug!("conn {id} ({addr}) ended: {e:#}");
+                                    shared.conns.lock().remove(&id);
+                                    shared.clear_session_if_idle();
+                                    let _ = shared.inbound.send(NetEvent::Disconnected(id));
+                                }
                             }
-                            shared.conns.lock().remove(&id);
-                            shared.clear_session_if_idle();
-                            let _ = shared.inbound.send(NetEvent::Disconnected(id));
                         });
                     }
                     Err(e) => {
@@ -1791,6 +2410,15 @@ impl ConnSlots {
         *open.per_ip.entry(ip).or_insert(0) += 1;
         Some(ConnSlot { open: self.open.clone(), ip })
     }
+
+    /// Unconditionally account for an already-authenticated hot-restart adopted connection.
+    fn admit_adopted(&self, addr: IpAddr) -> ConnSlot {
+        let ip = addr.to_canonical();
+        let mut open = self.open.lock();
+        open.total += 1;
+        *open.per_ip.entry(ip).or_insert(0) += 1;
+        ConnSlot { open: self.open.clone(), ip }
+    }
 }
 
 impl Drop for ConnSlot {
@@ -1823,6 +2451,25 @@ pub fn offline_uuid(name: &str) -> Uuid {
 // Connection driver
 // ---------------------------------------------------------------------------
 
+enum ConnOutcome {
+    Ended,
+    Quiesced,
+}
+
+enum ReaderOutcome {
+    Ended,
+    Quiesced(Io),
+    /// Cut before reaching Play when a hot-restart quiesce began: the socket
+    /// closes promptly and is never handed off (there is no Play state,
+    /// profile-confirmed session or cipher stream to resume yet).
+    PrePlayCut,
+}
+
+#[derive(Debug)]
+enum PlayOutcome {
+    Quiesced,
+}
+
 #[cfg(test)]
 async fn run_connection(
     socket: TcpStream,
@@ -1831,7 +2478,74 @@ async fn run_connection(
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
 ) -> anyhow::Result<()> {
-    run_connection_with_edge(socket, addr, id, cfg, shared, EdgeState::default()).await
+    let _ = run_connection_with_edge(socket, addr, id, cfg, shared, EdgeState::default()).await?;
+    Ok(())
+}
+
+/// Complete handoff quiesce for a Play-state connection: flush deferred frames,
+/// drain the writer task without sending TCP FIN, reunite `(rd, wr)`, and stash
+/// the [`QuiescedPlayConn`] into `shared.quiesced_conns`.
+async fn finish_quiesce(
+    io: Io,
+    addr: SocketAddr,
+    handle: &Arc<ConnHandle>,
+    shared: &Arc<NetShared>,
+    writer: &mut tokio::task::JoinHandle<Option<(tokio::net::tcp::OwnedWriteHalf, Option<beichen_online_auth::Aes128Cfb8Enc>)>>,
+) -> anyhow::Result<ConnOutcome> {
+    handle.out.flush();
+    handle.queue_msg(OutMsg::Quiesce);
+    let wr_res = match tokio::time::timeout(Duration::from_secs(2), &mut *writer).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => anyhow::bail!("conn {} writer join failed: {e}", handle.id),
+        Err(_) => {
+            // A writer wedged on a non-reading peer must not outlive this
+            // connection task: its write half would pin the FD after the
+            // `ActiveConnGuard` drops and `quiesce_for_handoff` returns.
+            // Abort it — a partial frame already on the wire makes the cipher
+            // stream unrecoverable, so the connection ends instead of handing off.
+            writer.abort();
+            let _ = writer.await;
+            anyhow::bail!("conn {} writer quiesce timed out", handle.id);
+        }
+    };
+    let Some((wr, enc)) = wr_res else {
+        anyhow::bail!("conn {} writer closed before quiesce", handle.id);
+    };
+    let tcp = io
+        .rd
+        .reunite(wr)
+        .map_err(|e| anyhow::anyhow!("conn {} reunite TcpStream failed: {e}", handle.id))?;
+    let stream = tcp
+        .into_std()
+        .map_err(|e| anyhow::anyhow!("conn {} into_std failed: {e}", handle.id))?;
+    let quiesced = QuiescedPlayConn {
+        id: handle.id,
+        addr,
+        stream,
+        compression_threshold: handle.compression.load(Ordering::Relaxed),
+        enc_cipher: enc.as_ref().map(|c| c.snapshot_state()),
+        dec_cipher: io.decryptor.as_ref().map(|c| c.snapshot_state()),
+        unread_decrypted: io.buf.to_vec(),
+        pending_frames: io.pending.into_iter().map(|b| b.to_vec()).collect(),
+        recv_play: handle.recv_play.load(Ordering::Acquire),
+        sent_wire_bytes: handle.sent_wire_bytes(),
+    };
+    shared.quiesced_conns.lock().push(quiesced);
+    Ok(ConnOutcome::Quiesced)
+}
+
+/// Resolves once a hot-restart quiesce has begun AND this connection has not
+/// entered Play yet. A Play connection sets `play_entered` before its loop
+/// starts, which parks this future forever: `run_play_loop` observes the same
+/// token on its biased branch and returns the read half for reunification, so
+/// a Play handoff is never stolen by the cut branch below. There is no await
+/// point between a connection sending its Play `Join` and setting the flag, so
+/// the flag can never be observed unset for a socket that already joined.
+async fn pre_play_handoff_cut(shared: &Arc<NetShared>, play_entered: &Arc<AtomicBool>) {
+    shared.handoff_quiesce.cancelled().await;
+    if play_entered.load(Ordering::Acquire) {
+        std::future::pending::<()>().await
+    }
 }
 
 async fn run_connection_with_edge(
@@ -1841,7 +2555,7 @@ async fn run_connection_with_edge(
     cfg: Arc<Config>,
     shared: Arc<NetShared>,
     edge: EdgeState,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ConnOutcome> {
     let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
     let handle = Arc::new(ConnHandle {
         id,
@@ -1861,25 +2575,46 @@ async fn run_connection_with_edge(
     let _ = shared.inbound.send(NetEvent::Connected(id));
 
     let (rd, wr) = socket.into_split();
-    let mut writer = tokio::spawn(writer_task(wr, rx, handle.clone()));
+    let mut writer = tokio::spawn(writer_task_inner(wr, rx, handle.clone(), None));
+    let play_entered = Arc::new(AtomicBool::new(false));
     let r = tokio::select! {
-        r = reader_task_with_edge(rd, id, addr, cfg, shared, handle.clone(), edge) => r,
+        r = reader_task_with_edge(rd, id, addr, cfg, shared.clone(), handle.clone(), edge, play_entered.clone()) => r,
+        // Pre-Play sockets never observe the quiesce token themselves (their
+        // phases block on socket reads, keepalive sleeps or a spawn-prepare
+        // reply); cut them here so they cannot delay every freeze by the
+        // caller's full timeout. Play sockets disable this branch via
+        // `play_entered` and are reunited by `finish_quiesce` instead.
+        _ = pre_play_handoff_cut(&shared, &play_entered) => Ok(ReaderOutcome::PrePlayCut),
         // `ServerCommonPacketListenerImpl.disconnect` sends the terminal
         // packet and then closes the connection
         // (`ServerCommonPacketListenerImpl`). Once the writer
         // has flushed and shut down its half, `Connection.handleDisconnection`
         // (`Connection`) must not wait for a peer FIN. Selecting
         // the writer drops the reader future (and its read half), so a half-open socket cannot pin its FD/ConnSlot.
-        _ = &mut writer => Ok(()),
+        _ = &mut writer => Ok(ReaderOutcome::Ended),
         _ = handle.out.0.gate.kill.cancelled() => {
             if !handle.terminal.load(Ordering::Relaxed) {
                 tracing::warn!("conn {id} ({addr}): outbound backlog over {MAX_OUT_BACKLOG_BYTES} bytes, disconnecting");
                 Err(anyhow::anyhow!("outbound backlog over {MAX_OUT_BACKLOG_BYTES} bytes"))
             } else {
-                Ok(())
+                Ok(ReaderOutcome::Ended)
             }
         }
     };
+    if let Ok(ReaderOutcome::Quiesced(io)) = r {
+        return finish_quiesce(io, addr, &handle, &shared, &mut writer).await;
+    }
+    if matches!(r, Ok(ReaderOutcome::PrePlayCut)) {
+        // Cut before Play: nothing is handed off, and no terminal frame is
+        // drained into a possibly blocked socket. Aborting the writer ends
+        // this task (and drops its `ActiveConnGuard`) now instead of at a
+        // write-progress timeout.
+        tracing::debug!("conn {id} ({addr}): closed before Play for hot-restart handoff");
+        handle.closed.store(true, Ordering::Relaxed);
+        writer.abort();
+        let _ = writer.await;
+        return Ok(ConnOutcome::Ended);
+    }
     handle.closed.store(true, Ordering::Relaxed);
     // A terminal writer drains the current frame and then the Disconnect.
     // Its no-progress deadline supplies the bound, so a slow but progressing
@@ -1893,7 +2628,75 @@ async fn run_connection_with_edge(
             let _ = writer.await;
         }
     }
-    r
+    r.map(|_| ConnOutcome::Ended)
+}
+
+/// Drive an adopted Play-state Java connection directly in Phase 4 (`run_play_loop`),
+/// restoring live AES-128/CFB8 cipher halves, zlib threshold, and unread/pending buffers.
+async fn run_adopted_play_connection(
+    conn: PreparedAdoptedConn,
+    shared: Arc<NetShared>,
+) -> anyhow::Result<ConnOutcome> {
+    let PreparedAdoptedConn {
+        handle,
+        rx,
+        stream,
+        enc_cipher,
+        dec_cipher,
+        unread_decrypted,
+        pending_frames,
+    } = conn;
+    let id = handle.id;
+    let addr = handle.addr;
+    stream.set_nonblocking(true)?;
+    let socket = TcpStream::from_std(stream)?;
+    let _ = socket.set_nodelay(true);
+    let (rd, wr) = socket.into_split();
+
+    let initial_enc = enc_cipher.map(beichen_online_auth::Aes128Cfb8Enc::from_state);
+    let mut writer = tokio::spawn(writer_task_inner(wr, rx, handle.clone(), initial_enc));
+
+    let mut io = Io::new(rd, handle.clone()).with_read_timeout(shared.read_timeout());
+    if let Some(t) = handle.threshold() {
+        io.decoder.set_threshold(t);
+    }
+    io.decryptor = dec_cipher.map(beichen_online_auth::Aes128Cfb8Dec::from_state);
+    if !unread_decrypted.is_empty() {
+        io.buf.extend_from_slice(&unread_decrypted);
+    }
+    for frame in pending_frames {
+        io.pending.push_back(BytesMut::from(&frame[..]));
+    }
+
+    let r = tokio::select! {
+        r = async {
+            match run_play_loop(&mut io, id, &shared).await? {
+                PlayOutcome::Quiesced => Ok(ReaderOutcome::Quiesced(io)),
+            }
+        } => r,
+        _ = &mut writer => Ok(ReaderOutcome::Ended),
+        _ = handle.out.0.gate.kill.cancelled() => {
+            if !handle.terminal.load(Ordering::Relaxed) {
+                tracing::warn!("adopted conn {id} ({addr}): outbound backlog over {MAX_OUT_BACKLOG_BYTES} bytes, disconnecting");
+                Err(anyhow::anyhow!("outbound backlog over {MAX_OUT_BACKLOG_BYTES} bytes"))
+            } else {
+                Ok(ReaderOutcome::Ended)
+            }
+        }
+    };
+    if let Ok(ReaderOutcome::Quiesced(io)) = r {
+        return finish_quiesce(io, addr, &handle, &shared, &mut writer).await;
+    }
+    handle.closed.store(true, Ordering::Relaxed);
+    if !writer.is_finished() {
+        if handle.terminal.load(Ordering::Relaxed) {
+            let _ = writer.await;
+        } else {
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
+    r.map(|_| ConnOutcome::Ended)
 }
 
 /// Inline `catch_unwind` future adapter so each accepted connection uses one
@@ -2098,20 +2901,35 @@ fn return_enc_buf(mut buf: Vec<u8>) {
     });
 }
 
+#[cfg(test)]
 async fn writer_task<W>(
+    wr: W,
+    rx: mpsc::UnboundedReceiver<OutMsg>,
+    handle: Arc<ConnHandle>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let _ = writer_task_inner(wr, rx, handle, None).await;
+}
+
+async fn writer_task_inner<W>(
     mut wr: W,
     mut rx: mpsc::UnboundedReceiver<OutMsg>,
     handle: Arc<ConnHandle>,
-) where
+    initial_enc: Option<beichen_online_auth::Aes128Cfb8Enc>,
+) -> Option<(W, Option<beichen_online_auth::Aes128Cfb8Enc>)>
+where
     W: AsyncWrite + Unpin,
 {
     let gate = &handle.out.0.gate;
     // Coalescing scratch: only touched when a burst is waiting, so a connection that never has two messages
     // queued at once never allocates it.
     let mut burst: Vec<Bytes> = Vec::new();
-    // Optional AES-128/CFB8 encryptor; ciphertext scratch is checked out from
-    // `ENC_BUF_POOL` only during an active write (`0 B` idle per connection).
-    let mut enc: Option<beichen_online_auth::Aes128Cfb8Enc> = None;
+    // Optional AES-128/CFB8 encryptor, restored from `initial_enc` on adopted
+    // handoff connections (`None` for fresh connections); ciphertext scratch is
+    // checked out from the thread-local pool only during an active write
+    // (`0 B` idle per connection, shared broadcast `Bytes` never mutated).
+    let mut enc: Option<beichen_online_auth::Aes128Cfb8Enc> = initial_enc;
     let write_sleep = tokio::time::sleep(WRITE_TIMEOUT);
     tokio::pin!(write_sleep);
     loop {
@@ -2160,6 +2978,8 @@ async fn writer_task<W>(
                     burst.clear();
                     break;
                 }
+                #[cfg(feature = "fleet-profile")]
+                let wave_wstart = wave_enabled().then(std::time::Instant::now);
                 let complete = if let Some(cipher) = enc.as_mut() {
                     // Encrypt directly into pooled scratch (zero mutation of shared `Bytes`,
                     // single coalesced write syscall, zero idle per-connection retention).
@@ -2186,6 +3006,10 @@ async fn writer_task<W>(
                         None => write_vectored_with_no_progress_reusing(&mut wr, &burst, &mut write_sleep).await.is_ok(),
                     }
                 };
+                #[cfg(feature = "fleet-profile")]
+                if let Some(wave_start) = wave_wstart {
+                    wave_record_writer_batch(wave_start, queued_bytes as u64, complete);
+                }
                 gate.queued.fetch_sub(queued_bytes, Ordering::Relaxed);
                 burst.clear();
                 if !complete {
@@ -2219,12 +3043,55 @@ async fn writer_task<W>(
                 break;
             }
             Some(OutMsg::Close) => break,
+            Some(OutMsg::Quiesce) => {
+                // Drain frames already queued behind the marker (the tick
+                // thread's final flush can land just after `Quiesce` was
+                // queued): channel order puts them after every pre-quiesce
+                // frame, and dropping them would silently lose packets the
+                // tick thread already accounted as sent. Bounded like the
+                // coalescing drain; the writer then returns BEFORE
+                // `wr.shutdown()` so no TCP FIN is sent to the client.
+                let mut behind: Vec<Bytes> = Vec::new();
+                let mut behind_bytes = 0usize;
+                while behind_bytes < WRITER_COALESCE_BYTES {
+                    match rx.try_recv() {
+                        Ok(OutMsg::Frame(f)) => {
+                            behind_bytes += f.len();
+                            behind.push(f);
+                        }
+                        _ => break,
+                    }
+                }
+                if !behind.is_empty() {
+                    let ok = if let Some(cipher) = enc.as_mut() {
+                        let mut enc_buf = take_enc_buf(behind_bytes);
+                        let mut off = 0;
+                        for f in &behind {
+                            let end = off + f.len();
+                            beichen_online_auth::encrypt_cfb8_b2b(cipher, f, &mut enc_buf[off..end]);
+                            off = end;
+                        }
+                        let ok = write_with_no_progress_reusing(&mut wr, &enc_buf, &mut write_sleep).await.is_ok();
+                        return_enc_buf(enc_buf);
+                        ok
+                    } else {
+                        write_vectored_with_no_progress_reusing(&mut wr, &behind, &mut write_sleep).await.is_ok()
+                    };
+                    gate.queued.fetch_sub(behind_bytes, Ordering::Relaxed);
+                    if !ok {
+                        // Partial frame on the wire: the stream is unrecoverable.
+                        break;
+                    }
+                }
+                return Some((wr, enc));
+            }
             // `Frame` never reaches here: the drain only parks non-frame messages.
             // Bedrock messages are only sent to Bedrock encoder tasks, never Java TCP writers.
             Some(OutMsg::Frame(_) | OutMsg::JavaPacketForBedrock { .. } | OutMsg::BedrockNative(_)) => {}
         }
     }
     let _ = tokio::time::timeout(WRITE_TIMEOUT, wr.shutdown()).await;
+    None
 }
 
 /// Reader + connection state machine.
@@ -2237,7 +3104,18 @@ async fn reader_task(
     shared: Arc<NetShared>,
     handle: Arc<ConnHandle>,
 ) -> anyhow::Result<()> {
-    reader_task_with_edge(rd, id, addr, cfg, shared, handle, EdgeState::default()).await
+    let _ = reader_task_with_edge(
+        rd,
+        id,
+        addr,
+        cfg,
+        shared,
+        handle,
+        EdgeState::default(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn reader_task_with_edge(
@@ -2248,8 +3126,10 @@ async fn reader_task_with_edge(
     shared: Arc<NetShared>,
     handle: Arc<ConnHandle>,
     edge: EdgeState,
-) -> anyhow::Result<()> {
+    play_entered: Arc<AtomicBool>,
+) -> anyhow::Result<ReaderOutcome> {
     let mut io = Io::new(rd, handle.clone()).with_read_timeout(shared.read_timeout());
+    io.play_entered = play_entered;
     io.decoder.set_max_frame_length(MAX_PRE_PLAY_FRAME_LENGTH);
 
     // ---- handshake ----
@@ -2261,7 +3141,10 @@ async fn reader_task_with_edge(
         handshake::ServerboundHandshake::Intention(p) => p,
     };
     match intention.intention {
-        handshake::Intention::INTENT_STATUS => return Box::pin(run_status(&mut io, &cfg, &shared)).await,
+        handshake::Intention::INTENT_STATUS => {
+            Box::pin(run_status(&mut io, &cfg, &shared)).await?;
+            return Ok(ReaderOutcome::Ended);
+        }
         handshake::Intention::INTENT_TRANSFER => anyhow::bail!("transfers not supported"),
         handshake::Intention::INTENT_LOGIN => {}
         other => anyhow::bail!("unknown intent {other}"),
@@ -2332,7 +3215,9 @@ async fn reader_task_with_edge(
         port: intention.port,
         protocol_version: intention.protocol_version,
     };
-    run_configuration(&mut io, id, cfg, shared, profile, handshake).await
+    match run_configuration(&mut io, id, cfg, shared, profile, handshake).await? {
+        PlayOutcome::Quiesced => Ok(ReaderOutcome::Quiesced(io)),
+    }
 }
 
 /// Bundles the read half, frame decoder and pending-frame queue for a
@@ -2350,6 +3235,10 @@ struct Io {
     /// Lazily allocated reusable sleep for `read_buf_progress` (zero timer-wheel
     /// allocations when socket bytes are already ready).
     read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Set when this connection enters Play (`run_play_loop`). The outer
+    /// connection task shares this flag to tell a pre-Play socket (cut
+    /// promptly on handoff quiesce) from a Play socket (reunite its stream).
+    play_entered: Arc<AtomicBool>,
 }
 
 impl Io {
@@ -2364,6 +3253,7 @@ impl Io {
             last_read_progress: tokio::time::Instant::now(),
             read_timeout: PRE_PLAY_READ_TIMEOUT,
             read_sleep: None,
+            play_entered: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3134,10 +4024,12 @@ async fn run_configuration(
     shared: Arc<NetShared>,
     profile: Profile,
     handshake: Handshake,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PlayOutcome> {
     // Box::pin the cold configuration handshake state machine so all its local
     // buffers (`our_packs`, `client_info`, `profile`, `handshake`, timers) are
-    // freed as soon as the connection enters steady-state play.
+    // freed as soon as the connection enters steady-state play. The play loop
+    // keeps hot-restart handoff's `PlayOutcome` return so a quiesce mid-play
+    // reports through it instead of closing the socket.
     Box::pin(run_configuration_handshake(io, conn, &cfg, &shared, profile, handshake)).await?;
     run_play_loop(io, conn, &shared).await
 }
@@ -3379,16 +4271,27 @@ async fn run_configuration_handshake(
     Ok(())
 }
 
-/// Phase 4: steady-state play packet pump — kept in its own small async frame
-/// once [`run_configuration_handshake`] completes.
-async fn run_play_loop(io: &mut Io, conn: ConnId, shared: &Arc<NetShared>) -> anyhow::Result<()> {
-    // Outbound keepalive handling lives in the tick loop (server.rs).
+/// Phase 4 Play-state reader loop shared between freshly joined connections and
+/// hot-restart adopted connections. Exits cleanly with [`PlayOutcome::Quiesced`]
+/// when `shared.handoff_quiesce` triggers.
+async fn run_play_loop(
+    io: &mut Io,
+    conn: ConnId,
+    shared: &Arc<NetShared>,
+) -> anyhow::Result<PlayOutcome> {
+    // From here on this socket is handed off (not cut) on quiesce: the outer
+    // connection task's pre-Play cut branch parks itself on this flag.
+    io.play_entered.store(true, Ordering::Release);
     let mut rate = PacketRate::new(std::time::Instant::now());
     // Inbound backlog gate for this connection's queued `NetEvent::Packet`s. While the tick thread is behind, a
     // connection that floods past it is disconnected (logged) instead of growing the unbounded channel.
     let in_gate = InGate::new();
     loop {
-        let mut f = io.next().await?;
+        let mut f = tokio::select! {
+            biased;
+            _ = shared.handoff_quiesce.cancelled() => return Ok(PlayOutcome::Quiesced),
+            res = io.next() => res?,
+        };
         if !rate.admit(std::time::Instant::now()) {
             io.disconnect(
                 mc_data::packets::play::clientbound::DISCONNECT,
@@ -3424,7 +4327,9 @@ mod shared_frame_tests {
     }
 
     /// A connection whose writer channel is `rx` on the other end.
-    fn test_conn(threshold: Option<usize>) -> (ConnHandle, mpsc::UnboundedReceiver<OutMsg>) {
+    pub(crate) fn test_conn(
+        threshold: Option<usize>,
+    ) -> (ConnHandle, mpsc::UnboundedReceiver<OutMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = ConnHandle {
             id: 1,
@@ -3512,6 +4417,268 @@ mod shared_frame_tests {
         send_shared(&conn, 0, Bytes::new());
         assert_eq!(unframe(&recv_frame(&mut rx), Some(256)), (0, Vec::new()));
         assert_eq!(unframe(&recv_frame(&mut rx), Some(256)), (0, Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod packet_fanout_tests {
+    use super::shared_frame_tests::test_conn;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Queued messages reduced to their exact wire content for parity checks.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Seen {
+        Frame(Vec<u8>),
+        Bedrock(i32, Vec<u8>),
+        Close,
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<OutMsg>) -> Vec<Seen> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|msg| match msg {
+                OutMsg::Frame(f) => Seen::Frame(f.to_vec()),
+                OutMsg::JavaPacketForBedrock { id, body } => Seen::Bedrock(id, body.to_vec()),
+                OutMsg::Close => Seen::Close,
+                _ => panic!("unexpected queued message"),
+            })
+            .collect()
+    }
+
+    fn java_conns(ts: &[Option<usize>]) -> (Vec<ConnHandle>, Vec<mpsc::UnboundedReceiver<OutMsg>>) {
+        ts.iter().map(|&t| test_conn(t)).unzip()
+    }
+
+    /// Deterministic incompressible bytes (xorshift).
+    fn xz_bytes(n: usize, mut s: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u8
+            })
+            .collect()
+    }
+
+    fn fanout(conns: &[ConnHandle], id: i32, body: &Bytes) {
+        let mut f = PacketFanout::new(id, body.clone());
+        for conn in conns {
+            f.send(conn);
+        }
+    }
+
+    fn shared(conns: &[ConnHandle], id: i32, body: &Bytes) {
+        for conn in conns {
+            send_shared(conn, id, body.clone());
+        }
+    }
+
+    #[test]
+    fn mixed_thresholds_match_send_shared() {
+        let thresholds = [None, Some(256), Some(256), None, Some(64)];
+        let msgs: [(i32, Bytes); 3] = [
+            (0x2b, Bytes::from(vec![7u8; 4096])),
+            (5, Bytes::from(vec![3u8; 700])),
+            (6, Bytes::from_static(b"fanout")),
+        ];
+        let run = |use_fanout: bool| {
+            let (conns, mut rxs) = java_conns(&thresholds);
+            for (id, body) in &msgs {
+                if use_fanout {
+                    fanout(&conns, *id, body)
+                } else {
+                    shared(&conns, *id, body)
+                }
+            }
+            rxs.iter_mut().map(drain).collect::<Vec<_>>()
+        };
+        let via_fanout = run(true);
+        assert_eq!(via_fanout, run(false));
+        for (i, t) in thresholds.iter().enumerate() {
+            assert_eq!(
+                via_fanout[i][0],
+                Seen::Frame(frame_one(0x2b, &msgs[0].1, *t).to_vec()),
+                "conn {i}"
+            );
+            assert_eq!(via_fanout[i].len(), msgs.len(), "conn {i}");
+        }
+    }
+
+    /// Immediate send, then a nested deferred scope: small, large
+    /// (>= `IMMEDIATE_FRAME_BYTES` framed), small, `Close`, small, outer drop, immediate.
+    fn scenario(send: fn(&[ConnHandle], i32, &Bytes)) -> Vec<Vec<Seen>> {
+        let (conns, mut rxs) = java_conns(&[None, Some(256)]);
+        let small = |v: u8| Bytes::from(vec![v; 120]);
+        send(&conns, 0x10, &small(1));
+        let pre: Vec<Vec<Seen>> = rxs.iter_mut().map(drain).collect();
+        assert_eq!(
+            pre[0],
+            vec![Seen::Frame(frame_one(0x10, &small(1), None).to_vec())]
+        );
+        assert_eq!(
+            pre[1],
+            vec![Seen::Frame(frame_one(0x10, &small(1), Some(256)).to_vec())]
+        );
+
+        let outer = defer_flushes();
+        send(&conns, 0x11, &small(2));
+        {
+            let inner = defer_flushes();
+            send(&conns, 0x12, &small(3));
+            drop(inner);
+            assert!(
+                rxs.iter_mut().all(|rx| rx.try_recv().is_err()),
+                "nested scope must not flush"
+            );
+        }
+        send(
+            &conns,
+            0x13,
+            &Bytes::from(xz_bytes(9000, 0x1234_5678_9abc_def0)),
+        );
+        send(&conns, 0x14, &small(4));
+        for conn in &conns {
+            conn.queue_msg(OutMsg::Close);
+        }
+        send(&conns, 0x15, &small(5));
+        drop(outer);
+        send(&conns, 0x16, &small(6));
+        rxs.iter_mut().map(drain).collect()
+    }
+
+    #[test]
+    fn deferred_nested_small_large_close_match_send_shared() {
+        let via_fanout = scenario(fanout);
+        assert_eq!(via_fanout, scenario(shared));
+
+        // Threshold-None: coalesced small run, large frame, trailing small
+        // frame, Close, post-Close frame at outer drop, immediate frame.
+        let fr = |id: i32, body: &Bytes| Seen::Frame(frame_one(id, body, None).to_vec());
+        let mut bc = frame_one(0x11, &vec![2u8; 120], None).to_vec();
+        bc.extend(frame_one(0x12, &vec![3u8; 120], None));
+        assert_eq!(
+            via_fanout[0],
+            vec![
+                Seen::Frame(bc),
+                fr(0x13, &Bytes::from(xz_bytes(9000, 0x1234_5678_9abc_def0))),
+                fr(0x14, &Bytes::from(vec![4u8; 120])),
+                Seen::Close,
+                fr(0x15, &Bytes::from(vec![5u8; 120])),
+                fr(0x16, &Bytes::from(vec![6u8; 120])),
+            ]
+        );
+    }
+
+    #[test]
+    fn sink_and_bedrock_never_frame_until_java() {
+        let body = Bytes::from_static(b"combat!");
+        let want = vec![Seen::Bedrock(0x2b, body.to_vec())];
+        let mut fanout = PacketFanout::new(0x2b, body.clone());
+        assert!(fanout.cached.is_none(), "construction alone frames nothing");
+        fanout.send(&ConnHandle::sink(
+            77,
+            Uuid::from_u128(0x5eed),
+            "sink".into(),
+        ));
+        assert!(fanout.cached.is_none(), "a sink recipient must not frame");
+
+        let bedrock = |id: ConnId| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let meta = BedrockSessionMeta::default();
+            (
+                ConnHandle::new_bedrock(id, tx, "127.0.0.1:19132".parse().unwrap(), meta),
+                rx,
+            )
+        };
+        let (bed, mut rbed) = bedrock(42);
+        fanout.send(&bed);
+        assert!(fanout.cached.is_none(), "Bedrock takes the body unframed");
+        assert_eq!(drain(&mut rbed), want);
+
+        let (bed2, mut rbed2) = bedrock(43);
+        send_shared(&bed2, 0x2b, body.clone());
+        assert_eq!(drain(&mut rbed2), want, "send_shared parity for Bedrock");
+
+        let (java, mut rjava) = test_conn(Some(256));
+        fanout.send(&java);
+        assert_eq!(
+            drain(&mut rjava),
+            vec![Seen::Frame(frame_one(0x2b, &body, Some(256)).to_vec())]
+        );
+    }
+
+    /// One timed pass: timer covers sends + scope-drop flush; drain/digest untimed.
+    fn bench_run(
+        conns: &[ConnHandle],
+        rxs: &mut [mpsc::UnboundedReceiver<OutMsg>],
+        msgs: &[(i32, Bytes)],
+        rounds: usize,
+        use_fanout: bool,
+    ) -> (Duration, u64, u64) {
+        let (mut hash, mut bytes, mut elapsed) = (0xcbf2_9ce4_8422_2325u64, 0u64, Duration::ZERO);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            {
+                let _scope = defer_flushes();
+                for (id, body) in msgs {
+                    if use_fanout {
+                        fanout(conns, *id, body)
+                    } else {
+                        shared(conns, *id, body)
+                    }
+                }
+            }
+            elapsed += t0.elapsed();
+            for rx in rxs.iter_mut() {
+                while let Ok(OutMsg::Frame(f)) = rx.try_recv() {
+                    bytes += f.len() as u64;
+                    for &b in &f {
+                        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        (elapsed, hash, bytes)
+    }
+
+    /// Manual A/B microbenchmark (`cargo test --release -p beichen-net
+    /// wave2_bench_fanout -- --ignored --nocapture`): 200 handles, A/B/B/A, timer incl. flush.
+    #[test]
+    #[ignore = "wave2 bench: cargo test --release -p beichen-net wave2_bench_fanout -- --ignored --nocapture"]
+    fn wave2_bench_fanout() {
+        const CONNS: usize = 200;
+        const ROUNDS: usize = 100;
+        // Combat fan-out is dominated by small, uncompressed event and sound frames.
+        let msgs = [
+            (0x2b, Bytes::from(vec![7u8; 32])),
+            (5, Bytes::from(vec![1u8; 8])),
+            (6, Bytes::from(vec![3u8; 5])),
+            (7, Bytes::from(vec![9u8; 32])),
+        ];
+        let (conns, mut rxs) = java_conns(&vec![Some(256); CONNS]);
+        bench_run(&conns, &mut rxs, &msgs, 5, false);
+        bench_run(&conns, &mut rxs, &msgs, 5, true);
+        let runs: Vec<_> = [false, true, true, false]
+            .iter()
+            .map(|&u| bench_run(&conns, &mut rxs, &msgs, ROUNDS, u))
+            .collect();
+        assert!(
+            runs.iter().all(|r| r.1 == runs[0].1 && r.2 == runs[0].2),
+            "digest parity"
+        );
+        let sends = (CONNS * ROUNDS * msgs.len()) as f64;
+        let ns = |a: usize, b: usize| (runs[a].0 + runs[b].0).as_secs_f64() * 1e9 / (2.0 * sends);
+        println!(
+            "wave2_bench_fanout: {CONNS} conns x {} msgs x {ROUNDS} rounds (timer incl. flush)\n\
+            send_shared+clone: {:>8.1} ns/send  PacketFanout: {:>8.1} ns/send  \
+            bytes/pass: {}; digest {:#018x}",
+            msgs.len(),
+            ns(0, 3),
+            ns(1, 2),
+            runs[0].2,
+            runs[0].1
+        );
     }
 }
 
@@ -5331,6 +6498,7 @@ mod connection_limit_tests {
                 }
                 OutMsg::EnableEncryption { .. }
                 | OutMsg::Close
+                | OutMsg::Quiesce
                 | OutMsg::JavaPacketForBedrock { .. }
                 | OutMsg::BedrockNative(_) => {}
             }
@@ -5368,6 +6536,7 @@ mod connection_limit_tests {
                     panic!("configuration disconnected while awaiting packet {wanted}")
                 }
                 OutMsg::EnableEncryption { .. }
+                | OutMsg::Quiesce
                 | OutMsg::JavaPacketForBedrock { .. }
                 | OutMsg::BedrockNative(_) => {}
                 OutMsg::Close => panic!("configuration closed while awaiting packet {wanted}"),
@@ -5649,6 +6818,7 @@ mod connection_limit_tests {
             match out.try_recv() {
                 Ok(OutMsg::Frame(frame)) => frames.push(frame),
                 Ok(OutMsg::EnableEncryption { .. })
+                | Ok(OutMsg::Quiesce)
                 | Ok(OutMsg::JavaPacketForBedrock { .. })
                 | Ok(OutMsg::BedrockNative(_)) => {}
                 Ok(OutMsg::Close) => return frames,
@@ -6744,6 +7914,205 @@ mod writer_bench {
     }
 }
 
+/// Wave-counter semantics (`fleet-profile` builds only). [`WaveTestGuard`] serializes these tests
+/// and restores the process-global force flag on drop; other tests may still run in parallel and
+/// enqueue, so deltas are asserted with `>=`, never equality. The feature-off counterpart
+/// (`wave_snapshot_off_tests`) is cfg-exclusive with this module, so the two never run together.
+#[cfg(all(test, feature = "fleet-profile"))]
+mod wave_profile_tests {
+    use super::*;
+
+    fn wave_conn() -> (ConnHandle, mpsc::UnboundedReceiver<OutMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = ConnHandle {
+            id: 1,
+            tx: tx.clone(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
+            sink: false,
+        };
+        (handle, rx)
+    }
+
+    /// In-memory writer that accepts every byte, so `writer_task` runs without a socket.
+    #[derive(Clone)]
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl VecWriter {
+        fn output(&self) -> Vec<u8> {
+            self.0.lock().clone()
+        }
+    }
+
+    impl AsyncWrite for VecWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut out = self.0.lock();
+            let mut total = 0;
+            for buf in bufs {
+                out.extend_from_slice(buf);
+                total += buf.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn enqueue_counts_deferred_and_immediate() {
+        let _wave = WaveTestGuard::new();
+        let (conn, _rx) = wave_conn();
+        let before = wave_snapshot();
+        {
+            let scope = defer_flushes();
+            for _ in 0..3 {
+                conn.queue_frame(&Bytes::from(vec![1u8; 4]));
+            }
+            drop(scope);
+        }
+        conn.queue_frame(&Bytes::from(vec![2u8; 4]));
+        let after = wave_snapshot();
+        assert!(after[WAVE_ENQUEUE_COUNT] >= before[WAVE_ENQUEUE_COUNT] + 4);
+        assert!(after[WAVE_ENQUEUE_NS] >= before[WAVE_ENQUEUE_NS]);
+    }
+
+    #[test]
+    fn failed_enqueues_stay_unmeasured_without_opt_in() {
+        // The opt-in is read once and the counters are cumulative. Run in a fresh
+        // process so other tests can enable profiling without affecting this one.
+        const CHILD: &str = "BC_TEST_WAVE_DISABLED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("failed_enqueues_stay_unmeasured_without_opt_in")
+                .env_remove("BC_WAVE_PROFILE")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (closed, rx) = wave_conn();
+        drop(rx);
+        closed.queue_frame(&Bytes::from_static(b"frame"));
+
+        let (full, mut rx) = wave_conn();
+        let gate = &full.out.0.gate;
+        gate.queued.store(MAX_OUT_BACKLOG_BYTES, Ordering::Relaxed);
+        full.queue_frame(&Bytes::from_static(b"frame"));
+        assert!(gate.kill.is_cancelled());
+        assert!(rx.try_recv().is_err());
+
+        let (empty, _rx) = wave_conn();
+        empty.queue_frame(&Bytes::new());
+        assert_eq!(wave_snapshot(), [0; 6]);
+    }
+
+    #[test]
+    fn closed_channel_counts_enqueue_and_failure() {
+        let _wave = WaveTestGuard::new();
+        let (conn, rx) = wave_conn();
+        drop(rx);
+        let before = wave_snapshot();
+        conn.queue_frame(&Bytes::from(vec![3u8; 4]));
+        let after = wave_snapshot();
+        assert!(after[WAVE_ENQUEUE_COUNT] >= before[WAVE_ENQUEUE_COUNT] + 1);
+        assert!(after[WAVE_ENQUEUE_FAILURES] >= before[WAVE_ENQUEUE_FAILURES] + 1);
+    }
+
+    #[test]
+    fn empty_frame_counts_failure_without_enqueue() {
+        let _wave = WaveTestGuard::new();
+        let (conn, _rx) = wave_conn();
+        let before = wave_snapshot();
+        conn.queue_frame(&Bytes::new());
+        let after = wave_snapshot();
+        assert!(after[WAVE_ENQUEUE_FAILURES] >= before[WAVE_ENQUEUE_FAILURES] + 1);
+    }
+
+    #[tokio::test]
+    async fn writer_batch_records_completed_bytes() {
+        let _wave = WaveTestGuard::new();
+        let (conn, rx) = wave_conn();
+        let handle = Arc::new(conn);
+        let vw = VecWriter(Arc::new(Mutex::new(Vec::new())));
+        let before = wave_snapshot();
+        let task = tokio::spawn(writer_task(vw.clone(), rx, handle.clone()));
+        handle.queue_frame(&Bytes::from(vec![7u8; 5]));
+        handle.queue_frame(&Bytes::from(vec![9u8; 7]));
+        handle.queue_msg(OutMsg::Close);
+        task.await.unwrap();
+        assert_eq!(vw.output(), [7u8, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9]);
+        let after = wave_snapshot();
+        assert!(after[WAVE_WRITER_BATCHES] >= before[WAVE_WRITER_BATCHES] + 1);
+        assert!(after[WAVE_WRITER_BYTES] >= before[WAVE_WRITER_BYTES] + 12);
+        assert!(after[WAVE_WRITER_FLUSH_NS] >= before[WAVE_WRITER_FLUSH_NS]);
+    }
+}
+
+/// With `fleet-profile` off the instrumentation compiles away and the snapshot is all zeros. This
+/// module is cfg-exclusive with `wave_profile_tests`, so no counter test runs in the same binary.
+#[cfg(all(test, not(feature = "fleet-profile")))]
+mod wave_snapshot_off_tests {
+    use super::*;
+
+    #[test]
+    fn wave_snapshot_zero_without_feature() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = ConnHandle {
+            id: 1,
+            tx: tx.clone(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
+            sink: false,
+        };
+        conn.queue_frame(&Bytes::from(vec![1u8; 3]));
+        conn.queue_frame(&Bytes::from(vec![2u8; 3]));
+        assert_eq!(wave_snapshot(), [0; 6]);
+        assert!(matches!(rx.try_recv(), Ok(OutMsg::Frame(_))));
+        assert!(matches!(rx.try_recv(), Ok(OutMsg::Frame(_))));
+    }
+}
+
 #[cfg(test)]
 mod bedrock_dual_protocol_tests {
     use super::*;
@@ -6838,5 +8207,567 @@ mod bedrock_dual_protocol_tests {
             }
             _ => panic!("expected BedrockNative(ActionBar)"),
         }
+    }
+
+    #[tokio::test]
+    async fn play_conn_quiesce_and_adopt_preserves_encrypted_compressed_stream_across_three_handoffs() {
+        // Test 3 consecutive live Play-state quiesce -> adopt cycles with split-key/split-IV
+        // AES-128/CFB8 encryption + zlib compression active and pipelined bytes in flight.
+        let key_s2c: [u8; 16] = [0x10; 16];
+        let iv_s2c: [u8; 16] = [0x20; 16];
+        let key_c2s: [u8; 16] = [0x30; 16];
+        let iv_c2s: [u8; 16] = [0x40; 16];
+        let threshold: usize = 32;
+
+        let mut cli_enc = beichen_online_auth::new_encryptor_with_iv(&key_c2s, &iv_c2s);
+        let mut cli_dec = beichen_online_auth::new_decryptor_with_iv(&key_s2c, &iv_s2c);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (srv_stream, peer_addr) = listener.accept().await.unwrap();
+
+        let cfg = Arc::new(Config::default());
+        let mut current_listener = listener;
+        let mut current_adopted = AdoptedPlayConn {
+            id: 7,
+            addr: peer_addr,
+            uuid: Uuid::from_u128(0xdead_beef),
+            name: "Alice".into(),
+            stream: srv_stream.into_std().unwrap(),
+            compression_threshold: threshold as i32,
+            enc_cipher: Some(beichen_online_auth::Cfb8HalfState {
+                key: key_s2c,
+                iv: iv_s2c,
+            }),
+            dec_cipher: Some(beichen_online_auth::Cfb8HalfState {
+                key: key_c2s,
+                iv: iv_c2s,
+            }),
+            unread_decrypted: Vec::new(),
+            pending_frames: Vec::new(),
+            recv_play: 0,
+            sent_wire_bytes: 0,
+        };
+
+        let mut cli_rx_buf = BytesMut::new();
+        let mut cli_frame_dec = FrameDecoder::new();
+        cli_frame_dec.set_threshold(threshold);
+
+        for round in 0..3u8 {
+            let (in_tx, in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+            let shared = NetShared::new(in_tx);
+            let (prepared, handles) = shared.prepare_adopted_conns(vec![current_adopted]);
+            let handle = handles.get(&7).unwrap().clone();
+
+            let srv_task = tokio::spawn(serve_with_handoff(
+                current_listener,
+                prepared,
+                None,
+                cfg.clone(),
+                shared.clone(),
+            ));
+
+            // 1. Client sends an encrypted, compressed Play packet to this worker.
+            let c2s_payload = vec![0xA0 + round; 64]; // >= threshold so zlib compresses it
+            let mut c2s_wire = Vec::new();
+            codec::encode_frame(0x11 + round as i32, &c2s_payload, Some(threshold), &mut c2s_wire);
+            beichen_online_auth::encrypt_cfb8(&mut cli_enc, &mut c2s_wire);
+            client.write_all(&c2s_wire).await.unwrap();
+
+            // Verify worker decoded the exact Play packet.
+            let ev = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(ev) = in_rx.try_recv() {
+                        return ev;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("worker received c2s packet");
+            match ev {
+                NetEvent::Packet { conn, id, body, .. } => {
+                    assert_eq!(conn, 7);
+                    assert_eq!(id, 0x11 + round as i32);
+                    assert_eq!(&body[..], &c2s_payload[..]);
+                }
+                _ => panic!("expected NetEvent::Packet"),
+            }
+
+            // 2. Worker queues a final encrypted S2C packet (like "Restarting...") right before quiesce.
+            let s2c_payload = vec![0xB0 + round; 80];
+            send_framed(&handle, 0x22 + round as i32, |b| b.extend_from_slice(&s2c_payload));
+
+            // 3. Quiesce without disconnecting or sending FIN!
+            let mut res = shared.quiesce_for_handoff(Duration::from_secs(3)).await;
+            srv_task.await.unwrap().unwrap();
+            assert!(
+                in_rx.try_iter().all(|e| !matches!(e, NetEvent::Disconnected(_))),
+                "quiesce must not emit NetEvent::Disconnected"
+            );
+            assert_eq!(res.conns.len(), 1);
+            let q = res.conns.pop().unwrap();
+            assert_eq!(q.id, 7);
+            assert_eq!(q.compression_threshold, threshold as i32);
+            assert!(q.enc_cipher.is_some() && q.dec_cipher.is_some());
+
+            // 4. Client reads and decrypts the pre-quiesce S2C packet (no FIN, intact cipher!).
+            let decoded = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(frame) = cli_frame_dec.decode_one(&mut cli_rx_buf).unwrap() {
+                        return frame;
+                    }
+                    let before = cli_rx_buf.len();
+                    let n = client.read_buf(&mut cli_rx_buf).await.unwrap();
+                    assert!(n > 0, "unexpected EOF / TCP FIN from quiesced server");
+                    beichen_online_auth::decrypt_cfb8(&mut cli_dec, &mut cli_rx_buf[before..before + n]);
+                }
+            })
+            .await
+            .expect("client received s2c frame");
+            let mut r = &decoded[..];
+            assert_eq!(VarInt::decode(&mut r).unwrap().0, 0x22 + round as i32);
+            assert_eq!(r, &s2c_payload[..]);
+
+            // Hand off listener + quiesced Play socket to the next round's worker.
+            let std_listener = res.game_listener.expect("live listener preserved");
+            std_listener.set_nonblocking(true).unwrap();
+            current_listener = TcpListener::from_std(std_listener).unwrap();
+            current_adopted = AdoptedPlayConn {
+                id: q.id,
+                addr: q.addr,
+                uuid: Uuid::from_u128(0xdead_beef),
+                name: "Alice".into(),
+                stream: q.stream,
+                compression_threshold: q.compression_threshold,
+                enc_cipher: q.enc_cipher,
+                dec_cipher: q.dec_cipher,
+                unread_decrypted: q.unread_decrypted,
+                pending_frames: q.pending_frames,
+                recv_play: q.recv_play,
+                sent_wire_bytes: q.sent_wire_bytes,
+            };
+        }
+    }
+
+    fn quiesce_test_handle(tx: mpsc::UnboundedSender<OutMsg>) -> Arc<ConnHandle> {
+        Arc::new(ConnHandle {
+            id: 7,
+            tx: tx.clone(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            compression: AtomicI32::new(-1),
+            closed: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            recv_play: AtomicU64::new(0),
+            uuid: Mutex::new(None),
+            name: Mutex::new(None),
+            out: OutBatch::new(tx),
+            protocol: ClientProtocol::Java777,
+            sink: false,
+        })
+    }
+
+    fn encrypted_wire(
+        enc: &mut beichen_online_auth::Aes128Cfb8Enc,
+        id: i32,
+        payload: &[u8],
+        threshold: usize,
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        codec::encode_frame(id, payload, Some(threshold), &mut wire);
+        beichen_online_auth::encrypt_cfb8(enc, &mut wire);
+        wire
+    }
+
+    /// Frames queued behind the `Quiesce` marker (the tick thread's final
+    /// flush landing just after the marker) are written before the write
+    /// half is handed back — and the half is returned, not shut down.
+    #[tokio::test]
+    async fn writer_quiesce_returns_half_and_drains_frames_queued_behind_the_marker() {
+        let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
+        let handle = quiesce_test_handle(tx);
+        let frame_a = Bytes::from_static(b"frame-a");
+        let frame_b = Bytes::from_static(b"frame-b-behind-quiesce");
+        handle.queue_frame(&frame_a);
+        handle.queue_msg(OutMsg::Quiesce);
+        handle.queue_frame(&frame_b);
+        let (mut client, wr) = tokio::io::duplex(8192);
+        let (returned_wr, enc) = tokio::time::timeout(
+            Duration::from_secs(3),
+            writer_task_inner(wr, rx, handle.clone(), None),
+        )
+        .await
+        .expect("writer quiesces promptly")
+        .expect("quiesce returns the write half instead of shutting it down");
+        assert!(enc.is_none());
+        drop(returned_wr);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        let mut expected = frame_a.to_vec();
+        expected.extend_from_slice(&frame_b);
+        assert_eq!(wire, expected, "the frame behind Quiesce is written before the half is handed back");
+        assert_eq!(handle.out.0.gate.queued.load(Ordering::Relaxed), 0);
+    }
+
+    /// An adopted writer seeded from a mid-stream snapshot continues the
+    /// exact CFB8 stream (key + current feedback register), it does not
+    /// restart encryption from the initial IV.
+    #[tokio::test]
+    async fn writer_restored_from_snapshot_encrypts_at_the_handoff_stream_position() {
+        let key = [0x44u8; 16];
+        let iv = [0x55u8; 16];
+        let mut live_enc = beichen_online_auth::new_encryptor_with_iv(&key, &iv);
+        let mut client_dec = beichen_online_auth::new_decryptor_with_iv(&key, &iv);
+        let mut pre = b"pre-handoff plaintext".to_vec();
+        beichen_online_auth::encrypt_cfb8(&mut live_enc, &mut pre);
+        let mut pre_copy = pre.clone();
+        beichen_online_auth::decrypt_cfb8(&mut client_dec, &mut pre_copy);
+        assert_eq!(pre_copy, b"pre-handoff plaintext");
+
+        let restored = beichen_online_auth::Aes128Cfb8Enc::from_state(live_enc.snapshot_state());
+        let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
+        let handle = quiesce_test_handle(tx);
+        handle.queue_frame(&Bytes::from_static(b"post-handoff!"));
+        handle.queue_msg(OutMsg::Quiesce);
+        let (mut client, wr) = tokio::io::duplex(8192);
+        let (returned_wr, enc) = tokio::time::timeout(
+            Duration::from_secs(3),
+            writer_task_inner(wr, rx, handle.clone(), Some(restored)),
+        )
+        .await
+        .expect("writer quiesces promptly")
+        .expect("quiesce returns the write half");
+        drop(returned_wr);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_ne!(wire, b"post-handoff!", "the adopted writer must encrypt, not emit plaintext");
+        let mut dec = wire.clone();
+        beichen_online_auth::decrypt_cfb8(&mut client_dec, &mut dec);
+        assert_eq!(dec, b"post-handoff!", "adopted writer continues the CFB8 stream at the snapshot position");
+        assert!(enc.is_some(), "the live encryptor is handed back for the next quiesce");
+    }
+
+    struct QuiesceFailWriter;
+
+    impl AsyncWrite for QuiesceFailWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone")))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Failure edge: a dead socket mid-frame ends the writer (no hang, no
+    /// half handed back for a stream that can no longer be resumed).
+    #[tokio::test]
+    async fn writer_write_failure_before_quiesce_ends_the_writer_without_hanging() {
+        let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
+        let handle = quiesce_test_handle(tx);
+        handle.queue_frame(&Bytes::from_static(b"never lands"));
+        handle.queue_msg(OutMsg::Quiesce);
+        let returned = tokio::time::timeout(
+            Duration::from_secs(3),
+            writer_task_inner(QuiesceFailWriter, rx, handle.clone(), None),
+        )
+        .await
+        .expect("writer ends promptly on write failure");
+        assert!(returned.is_none(), "a partial frame on a dead socket cannot hand off");
+        assert_eq!(handle.out.0.gate.queued.load(Ordering::Relaxed), 0);
+    }
+
+    /// Nonempty-buffer handoff: a second pipelined packet and the first half
+    /// of a third frame are in flight (read buffer / decoded-pending /
+    /// kernel) when quiesce hits, plus one outbound frame still deferred in
+    /// the `OutBatch` buffer. After adoption the remaining wire bytes
+    /// complete packet 3, packet 4 follows, and every packet arrives
+    /// exactly once, in order, with the cipher streams intact.
+    #[tokio::test]
+    async fn encrypted_compressed_handoff_with_pipelined_partial_and_deferred_frames() {
+        let key_s2c: [u8; 16] = [0x10; 16];
+        let iv_s2c: [u8; 16] = [0x20; 16];
+        let key_c2s: [u8; 16] = [0x30; 16];
+        let iv_c2s: [u8; 16] = [0x40; 16];
+        let threshold: usize = 32;
+
+        let mut cli_enc = beichen_online_auth::new_encryptor_with_iv(&key_c2s, &iv_c2s);
+        let mut cli_dec = beichen_online_auth::new_decryptor_with_iv(&key_s2c, &iv_s2c);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (srv_stream, peer_addr) = listener.accept().await.unwrap();
+
+        let cfg = Arc::new(Config::default());
+        let mut current_listener = listener;
+        let mut current_adopted = AdoptedPlayConn {
+            id: 7,
+            addr: peer_addr,
+            uuid: Uuid::from_u128(0xdead_beef),
+            name: "Alice".into(),
+            stream: srv_stream.into_std().unwrap(),
+            compression_threshold: threshold as i32,
+            enc_cipher: Some(beichen_online_auth::Cfb8HalfState { key: key_s2c, iv: iv_s2c }),
+            dec_cipher: Some(beichen_online_auth::Cfb8HalfState { key: key_c2s, iv: iv_c2s }),
+            unread_decrypted: Vec::new(),
+            pending_frames: Vec::new(),
+            recv_play: 0,
+            sent_wire_bytes: 0,
+        };
+
+        let p1 = vec![0xA1u8; 64];
+        let p2 = vec![0xA2u8; 96];
+        let p3 = vec![0xA3u8; 80];
+        let p4 = vec![0xA4u8; 48];
+        let mut received: Vec<(i32, Vec<u8>)> = Vec::new();
+
+        // Round 1: adopted worker.
+        let (in_tx, in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(in_tx);
+        let (prepared, handles) = shared.prepare_adopted_conns(vec![current_adopted]);
+        let handle = handles.get(&7).unwrap().clone();
+        let srv_task = tokio::spawn(serve_with_handoff(
+            current_listener,
+            prepared,
+            None,
+            cfg.clone(),
+            shared.clone(),
+        ));
+
+        // Two complete packets pipelined in one write.
+        let mut pipelined = encrypted_wire(&mut cli_enc, 0x11, &p1, threshold);
+        pipelined.extend_from_slice(&encrypted_wire(&mut cli_enc, 0x12, &p2, threshold));
+        client.write_all(&pipelined).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(ev) = in_rx.try_recv() {
+                    return ev;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("packet 1 received");
+        match first {
+            NetEvent::Packet { id, body, .. } => received.push((id, body.to_vec())),
+            _ => panic!("expected packet 1"),
+        }
+        assert_eq!(received, vec![(0x11, p1.clone())]);
+
+        // Packet 3: only the first half of its encrypted wire frame goes out now.
+        let p3_wire = encrypted_wire(&mut cli_enc, 0x13, &p3, threshold);
+        let split = p3_wire.len() / 2;
+        client.write_all(&p3_wire[..split]).await.unwrap();
+        // Let the worker pull the partial frame toward its read buffer.
+        // (Either the kernel buffer or `unread_decrypted` may hold it at
+        // quiesce; the exact-once sequence below is the real assertion.)
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Outbound: one immediate frame, one still deferred in the batch buffer.
+        let s2c_a = vec![0xB1u8; 80];
+        let s2c_b = vec![0xB2u8; 72];
+        send_framed(&handle, 0x21, |b| b.extend_from_slice(&s2c_a));
+        let mut deferred = Vec::new();
+        codec::encode_frame(0x22, &s2c_b, Some(threshold), &mut deferred);
+        handle.out.defer(&deferred);
+
+        let mut res = shared.quiesce_for_handoff(Duration::from_secs(3)).await;
+        srv_task.await.unwrap().unwrap();
+        for ev in in_rx.try_iter() {
+            match ev {
+                NetEvent::Packet { id, body, .. } => received.push((id, body.to_vec())),
+                NetEvent::Disconnected(_) => panic!("quiesce must not emit NetEvent::Disconnected"),
+                _ => {}
+            }
+        }
+        assert_eq!(res.conns.len(), 1);
+        let q = res.conns.pop().unwrap();
+        assert!(
+            received.iter().any(|(id, _)| *id == 0x12)
+                || !q.pending_frames.is_empty()
+                || !q.unread_decrypted.is_empty(),
+            "pipelined/partial inbound bytes must be carried across the handoff: received={received:?} pending={} unread={}",
+            q.pending_frames.len(),
+            q.unread_decrypted.len()
+        );
+
+        // Round 2: adopt with whatever buffers the quiesce captured.
+        let std_listener = res.game_listener.expect("live listener preserved");
+        std_listener.set_nonblocking(true).unwrap();
+        current_listener = TcpListener::from_std(std_listener).unwrap();
+        current_adopted = AdoptedPlayConn {
+            id: q.id,
+            addr: q.addr,
+            uuid: Uuid::from_u128(0xdead_beef),
+            name: "Alice".into(),
+            stream: q.stream,
+            compression_threshold: q.compression_threshold,
+            enc_cipher: q.enc_cipher,
+            dec_cipher: q.dec_cipher,
+            unread_decrypted: q.unread_decrypted,
+            pending_frames: q.pending_frames,
+            recv_play: q.recv_play,
+            sent_wire_bytes: q.sent_wire_bytes,
+        };
+        let (in_tx2, in_rx2) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared2 = NetShared::new(in_tx2);
+        let (prepared2, _handles2) = shared2.prepare_adopted_conns(vec![current_adopted]);
+        let srv_task2 = tokio::spawn(serve_with_handoff(
+            current_listener,
+            prepared2,
+            None,
+            cfg.clone(),
+            shared2.clone(),
+        ));
+
+        client.write_all(&p3_wire[split..]).await.unwrap();
+        client.write_all(&encrypted_wire(&mut cli_enc, 0x14, &p4, threshold)).await.unwrap();
+
+        let wanted: Vec<(i32, Vec<u8>)> =
+            vec![(0x11, p1), (0x12, p2), (0x13, p3), (0x14, p4)];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.len() < wanted.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "packets stalled across the handoff: {received:?}"
+            );
+            match in_rx2.try_recv() {
+                Ok(NetEvent::Packet { id, body, .. }) => received.push((id, body.to_vec())),
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert_eq!(received, wanted, "every packet arrives exactly once, in order, across the handoff");
+
+        // Both outbound frames decrypt in order after adoption.
+        let mut cli_rx_buf = BytesMut::new();
+        let mut cli_frame_dec = FrameDecoder::new();
+        cli_frame_dec.set_threshold(threshold);
+        let s2c = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut frames = Vec::new();
+            while frames.len() < 2 {
+                if let Some(frame) = cli_frame_dec.decode_one(&mut cli_rx_buf).unwrap() {
+                    let mut r = &frame[..];
+                    let id = VarInt::decode(&mut r).unwrap().0;
+                    frames.push((id, r.to_vec()));
+                    continue;
+                }
+                let before = cli_rx_buf.len();
+                let n = client.read_buf(&mut cli_rx_buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF / TCP FIN from quiesced server");
+                beichen_online_auth::decrypt_cfb8(&mut cli_dec, &mut cli_rx_buf[before..before + n]);
+            }
+            frames
+        })
+        .await
+        .expect("both s2c frames arrive");
+        assert_eq!(s2c, vec![(0x21, s2c_a), (0x22, s2c_b)]);
+
+        // A second quiesce still hands the connection off cleanly.
+        let res2 = shared2.quiesce_for_handoff(Duration::from_secs(3)).await;
+        srv_task2.await.unwrap().unwrap();
+        assert_eq!(res2.conns.len(), 1, "second quiesce also hands the connection off");
+        assert!(in_rx2.try_iter().all(|e| !matches!(e, NetEvent::Disconnected(_))));
+        drop(client);
+        drop(res2);
+    }
+
+    /// A freeze must not wait out its full timeout for sockets that never
+    /// reached Play: a peer silent in the handshake and a peer blocked in
+    /// login are cut at once, while a Play connection present at the same
+    /// quiesce is reunited and handed off with its stream intact (no FIN).
+    #[tokio::test]
+    async fn handoff_quiesce_cuts_pre_play_sockets_without_delaying_play_handoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // One Play-state connection, adopted the way a previous worker's
+        // quiesce would hand it in (plaintext, no compression threshold).
+        let mut play_client = TcpStream::connect(addr).await.unwrap();
+        let (srv_stream, peer_addr) = listener.accept().await.unwrap();
+        let adopted = AdoptedPlayConn {
+            id: 7,
+            addr: peer_addr,
+            uuid: Uuid::from_u128(0xdead_beef),
+            name: "Alice".into(),
+            stream: srv_stream.into_std().unwrap(),
+            compression_threshold: -1,
+            enc_cipher: None,
+            dec_cipher: None,
+            unread_decrypted: Vec::new(),
+            pending_frames: Vec::new(),
+            recv_play: 0,
+            sent_wire_bytes: 0,
+        };
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(in_tx);
+        let (prepared, _handles) = shared.prepare_adopted_conns(vec![adopted]);
+        let cfg = Arc::new(Config::default());
+        let srv_task = tokio::spawn(serve_with_handoff(listener, prepared, None, cfg, shared.clone()));
+
+        // Pre-Play peer 1: connects and stays silent inside the handshake.
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        // Pre-Play peer 2: valid LOGIN handshake, then never sends its Hello,
+        // leaving the login phase blocked on a socket read.
+        let mut login_blocked = TcpStream::connect(addr).await.unwrap();
+        let mut hs_body = Vec::new();
+        handshake::Intention {
+            protocol_version: mc_data::PROTOCOL_VERSION,
+            host_name: "localhost".into(),
+            port: 25565,
+            intention: handshake::Intention::INTENT_LOGIN,
+        }
+        .encode(&mut hs_body);
+        let mut hs = Vec::new();
+        codec::encode_frame(handshake::Intention::ID, &hs_body, None, &mut hs);
+        login_blocked.write_all(&hs).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = tokio::time::Instant::now();
+        let res = shared.quiesce_for_handoff(Duration::from_secs(3)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pre-Play sockets delayed the freeze for {elapsed:?} of a 3s budget"
+        );
+        assert_eq!(res.conns.len(), 1, "only the Play connection is handed off");
+        assert_eq!(res.conns[0].id, 7);
+        assert!(res.game_listener.is_some(), "live listener preserved");
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("accept loop ends on quiesce")
+            .unwrap()
+            .unwrap();
+
+        // Both pre-Play sockets were closed promptly (EOF), not left hanging
+        // on their handshake/login deadlines.
+        for client in [&mut silent, &mut login_blocked] {
+            let mut byte = [0u8; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match client.read(&mut byte).await {
+                        Ok(0) => return,
+                        Ok(_) => continue,
+                        Err(e) => panic!("pre-Play socket read failed: {e}"),
+                    }
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "pre-Play socket must be cut promptly at quiesce");
+        }
+
+        // The Play socket got no FIN: its stream was reunited, not closed,
+        // so a read stays pending instead of returning EOF.
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(300), play_client.read(&mut byte)).await;
+        assert!(read.is_err(), "quiesced Play stream must stay open for handoff, got {read:?}");
+        drop(res);
     }
 }

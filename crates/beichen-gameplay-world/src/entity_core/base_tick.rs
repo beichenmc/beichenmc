@@ -1263,7 +1263,7 @@ pub(super) fn mob_fire_extinguished_sound(server: &mut beichen_state::ServerStat
     let pos = e.feet_pos();
     let source = entity_sound_source(server, eid);
     let pitch = match server.entity_random(eid) {
-        Some(rng) => 1.6 + (rng.next_f32() - rng.next_f32()) * 0.4,
+        Some(rng) => mc_rules::projectile::extinguish_pitch(rng),
         None => 1.6,
     };
     // The pitch draw above runs first, so a skipped sound still advances the entity's stream as vanilla does.

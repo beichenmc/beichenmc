@@ -34,6 +34,14 @@ worlds:
 
 ## Operations & gameplay knobs
 
+### Crash recovery and damaged regions
+
+`BEICHEN_CHECKPOINT_TICKS=20` requests an incremental save every 20 simulation ticks. The default (`0` or unset) keeps the ordinary autosave cadence without a redo file. Each pass covers a bounded portion of the world; the interval is not a guarantee that every player and chunk has been saved. A busy writer defers the next periodic pass rather than accumulating snapshots. Use a standard world directory with `region/` or `dimensions/<namespace>/<path>/region/`, not a directory of loose `.mca` files.
+
+A tick panic discards unpublished player, terrain and entity snapshots. An explicit synchronous flush is a separate publication boundary. With checkpointing enabled, a quarantine veto rejects an unpublished periodic batch without taking the server down. At clean shutdown, the server journals player data, entities and dirty terrain across dimensions together, skipping and reporting only quarantined targets. Startup replays a complete `.beichen-checkpoint` even if checkpointing has since been disabled. A damaged journal, disk failure or oversized batch (512 MiB maximum) stops progress rather than discarding recovery data. Preserve the world and journal together before investigating. The recovery point is the last durable batch, not the last simulated tick. This is not a transaction across plugin files, statistics, advancements or world metadata, and does not replace backups.
+
+A permanently unreadable or newer terrain entry is quarantined instead of regenerated. Check the server log for dimension, region, position and cause. Stop the server, back up the region, repair it from a known-good copy, and restart to revalidate. `/pregen` skips quarantined positions.
+
 ### Console output
 
 Stdout prints short local time, a colored level, and a short source tag (`[net]`, `[world]`, `[server]`, or a plugin's `[<plugin>]`), e.g. `[14:23:05] INFO  [server] tick thread started`. Chat and command output are tagged `[chat]` and `[cmd]`. `logs/latest.log` records full UTC microsecond timestamps, level, and module paths without ANSI escapes.
@@ -140,6 +148,46 @@ beichen:
 ```
 
 `worker-threads` budgets four outstanding chunk probes per worker, capped by `world.gen_threads`, reusing the shared worldgen pool. Task state persists atomically under `<world>/pregen/tasks/`.
+
+### Built-in anticheat (`[anticheat]` in `server.toml`)
+
+The engine-native anticheat (`beichen-anticheat`) verifies movement, combat, packet timing, blocks and Anti-Xray against the authoritative simulation. It has four modes, from passive to enforcing:
+
+| Mode | Behaviour |
+|---|---|
+| `off` | Check disabled (not run / not evaluated). |
+| `shadow` | Run and record violations (logs, replay markers, metrics) but never alert or punish. Burn a new check in here first. |
+| `alert` | Staff alerts once a player's violation level (VL) for the check reaches `alert_vl`. |
+| `mitigate` | Alert, and at `mitigate_vl` undo the action (setback for movement, cancel the hit/block for combat/world checks). |
+
+The global `[anticheat]` section is the default every check inherits (`enabled = true`, `mode = "shadow"` when absent, so an upgraded server never false-kicks on first boot). `enabled = false` or `mode = "off"` disables the whole anticheat; per-check pins cannot re-enable it. Aliases from older files (`disabled`, `silent`, `alerts`, `enforce`/`strict`/`on`, any case) are still accepted. `/anticheat mode <off|shadow|alert|mitigate>` switches the global mode live, but per-check pins below still win for their check.
+
+**Per-check rollout.** Pin one check at a time under `[anticheat.checks]` while the rest stay at the global mode — that is the staged rollout: a check starts `shadow`, earns `alert` after burn-in on real traffic, and only then `mitigate`:
+
+```toml
+[anticheat]
+enabled = true
+mode = "shadow"               # everything not pinned below: log-only
+
+[anticheat.checks]
+fly   = "shadow"              # movement prediction: corroborate before enforcing (below)
+speed = "alert"               # already burned in
+reach = "mitigate"            # long-stable check: cancel hits at mitigate_vl
+```
+
+Each entry is either that bare mode string or a settings table with any of `mode`, `enabled`, `weight`, `alert_vl`, `mitigate_vl`, `decay_per_sec`. Omitted fields keep the engine's per-check defaults — when you only set `mode`, the check's own defaults survive (e.g. Fly/Speed decay `1.0` VL/s, vs the generic defaults `weight = 1.0`, `alert_vl = 5.0`, `mitigate_vl = 10.0`, `decay_per_sec = 0.1`). `enabled = false` disables just that check. Example staging for a fresh movement check: day 1 everything `shadow`; once shadow logs are reviewed, pin it `alert`; pin `mitigate` only after alerts match real cheaters and not ordinary Java clients.
+
+Check names: `fly`, `speed`, `step`, `jesus`, `no_slow`, `anti_kb`, `no_fall`, `phase`, `elytra`, `spider`, `boat_fly`, `reach`, `hitbox`, `wall_hit`, `backtrack`, `aim_assist`, `auto_clicker`, `kill_aura`, `timer`, `blink`, `ping_spoof`, `xray_tunnel`, `scaffold`, `nuker`, `fast_break` (case-insensitive; `-` may be used for `_`).
+
+**Strict config.** An unknown global or per-check mode, an unknown check name, an unknown per-check key, the same check pinned twice under different spellings, or a non-finite/out-of-range VL number (`weight` must be `> 0`, `alert_vl`/`mitigate_vl`/`decay_per_sec` finite and `>= 0`, `mitigate_vl` not below the effective `alert_vl`) aborts startup naming the offending key — there is no silent fallback to another mode.
+
+**Fly/Speed confidence gating.** Fly and Speed are prediction checks, and an ordinary Java jump/sprint can miss a single prediction without cheating. Their confidence therefore requires corroboration: the same check firing on **3 distinct server ticks within a short window** before mitigation applies — there is no mitigation before corroboration, so a lone low-confidence finding only logs (in `shadow`) or alerts (in `alert`/`mitigate`). Hard-invalid or extreme displacement still acts immediately, as before. Alert lines carry the evidence for judging a flag:
+
+```text
+[AC] Steve failed fly (Alert) vl=12.5 sev=2.0 exp=0.4200 act=0.9100 conf=0.87 [vertical velocity above prediction]
+```
+
+`exp` is the predicted/allowed value, `act` the observed value, `conf` the detector confidence (`0..=1`). `/anticheat status`, `/anticheat log` and `/anticheat player <target>` inspect this live; `player` prints the recent trace when available (input mask, observed/predicted values, collisions, motion, ticks).
 
 ## Companion edge proxy (`beichenmc-proxy`)
 

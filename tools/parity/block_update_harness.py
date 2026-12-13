@@ -117,6 +117,8 @@ def argument_parser(description):
     parser.add_argument('--build', help='work directory (default: .local/parity/<harness>)')
     parser.add_argument('--ignore', default='', help='comma separated line prefixes to ignore when comparing (e.g. S,G)')
     parser.add_argument('--chunk', type=int, default=1000, help='cases per oracle/probe round')
+    parser.add_argument('--trace-rng', action='store_true',
+                        help='also write and verify the per-stream RNG draw traces (round-*/{oracle,probe}-rng.trace)')
     return parser
 
 
@@ -143,6 +145,7 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
     cases = list(cases)
     ignore = tuple(prefix + ' ' for prefix in args.ignore.split(',') if prefix)
     groups, missing, oracle_errors = {}, {}, {}
+    trace_divergences = []
     matched = 0
     for start in range(0, len(cases), args.chunk):
         round_cases = cases[start:start + args.chunk]
@@ -150,10 +153,16 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
         round_dir.mkdir(parents=True, exist_ok=True)
         cases_path = round_dir / 'cases.jsonl'
         cases_path.write_text(''.join(json.dumps(case) + '\n' for case in round_cases))
+        trace = getattr(args, 'trace_rng', False)
         try:
-            oracle.differential(name, args.oracle, args.probe, round_dir, cases_path)
+            oracle.differential(name, args.oracle, args.probe, round_dir, cases_path, trace=trace)
         except AssertionError:
-            pass
+            pass  # per-case diff below; a trace divergence is reported after it
+        if trace:
+            try:
+                oracle.verify_draw_traces(round_dir / 'oracle-rng.trace', round_dir / 'probe-rng.trace')
+            except (AssertionError, OSError) as error:
+                trace_divergences.append(f'{round_dir}: {error}')
         left = oracle.split_cases((round_dir / 'oracle.txt').read_text(encoding='utf-8', errors='replace'))
         right = oracle.split_cases((round_dir / 'probe.txt').read_text(encoding='utf-8', errors='replace'))
         if len(left) != len(right):
@@ -185,6 +194,8 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
             print('  case ' + describe_case(case, facts))
             print('   oracle ' + ' | '.join(a))
             print('   probe  ' + ' | '.join(b))
+    for divergence in trace_divergences:
+        print(f'rng trace: {divergence}')
     skipped = sum(len(v) for v in oracle_errors.values()) + sum(len(v) for v in missing.values())
     compared = len(cases) - skipped
     print(f'\n{matched}/{compared} compared cases match'
@@ -197,8 +208,9 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
         'oracle_errors': sum(len(v) for v in oracle_errors.values()),
         'missing_states': sum(len(v) for v in missing.values()),
         'blocks': {block: [[case, a, b] for case, a, b in entries[:int(os.environ.get('BLOCK_DIFF_CAP', '5'))]] for block, entries in groups.items()},
+        'rng_trace_divergences': trace_divergences,
     }))
-    return total
+    return total + (1 if trace_divergences and not total else 0)
 
 
 def split_cases(text, ignore):

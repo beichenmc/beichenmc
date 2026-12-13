@@ -37,6 +37,10 @@ use crate::timing::{TcpTelemetry, TimingVerifier};
 use crate::xray::{OreTable, SectionNeighbors, TunnelScorer, write_obfuscated_section_network};
 use crate::{Category, CheckKind, EntityId, Finding, PlayerId};
 
+mod history;
+pub use history::MovementSample;
+use history::MotionHistory;
+
 mod vec3_serde {
     use mc_data::math::Vec3;
     use serde::Serializer;
@@ -89,6 +93,8 @@ pub struct ViolationEvent {
     pub action: Action,
     pub vl: f64,
     pub severity: f64,
+    /// Corroboration of this finding, not a probability of cheating.
+    pub confidence: f64,
     pub tick: u64,
     pub timestamp_us: u64,
     pub evidence: Evidence,
@@ -172,6 +178,7 @@ pub struct PlayerState {
     pub xray: TunnelScorer,
     pub policy: PlayerPolicyOverride,
     pub version_profile: ClientVersionProfile,
+    history: MotionHistory,
     vls: [CheckVl; CheckKind::COUNT],
 }
 
@@ -185,8 +192,14 @@ impl PlayerState {
             xray: TunnelScorer::new(),
             policy: PlayerPolicyOverride::default(),
             version_profile: ClientVersionProfile::default(),
+            history: MotionHistory::new(),
             vls: core::array::from_fn(|_| CheckVl::default()),
         }
+    }
+
+    /// Oldest to newest. Resets retain the evidence leading up to a correction.
+    pub fn movement_history(&self) -> &std::collections::VecDeque<MovementSample> {
+        &self.history.samples
     }
 }
 
@@ -230,9 +243,35 @@ impl AnticheatEngine {
         self.players.get(&id).map_or_default(|p| p.policy)
     }
 
+    /// Setback-capable checks must run before committing movement side effects.
+    /// The usual unpinned path only needs the global/player mode.
+    pub fn may_setback(&self, id: PlayerId) -> bool {
+        if !self.config.enabled || self.config.mode == Mode::Off {
+            return false;
+        }
+        let policy = self.player_policy(id).mode;
+        if let Some(mode) = policy {
+            return mode == Mode::Mitigate;
+        }
+        self.config.mode == Mode::Mitigate || self.config.checks.iter().any(|(&kind, settings)| {
+            settings.enabled && settings.mode == Some(Mode::Mitigate)
+                && (kind.category() == Category::Movement || matches!(kind, CheckKind::Timer | CheckKind::Blink))
+        })
+    }
+
     pub fn set_player_version(&mut self, id: PlayerId, profile: ClientVersionProfile) {
         if let Some(p) = self.players.get_mut(&id) {
+            if p.version_profile != profile {
+                p.history.reset_confidence();
+            }
             p.version_profile = profile;
+        }
+    }
+
+    /// Diagnostic clock only: untrusted client boundaries cannot accelerate VL.
+    pub fn note_client_tick_end(&mut self, id: PlayerId) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.history.client_tick = p.history.client_tick.wrapping_add(1);
         }
     }
 
@@ -349,6 +388,7 @@ impl AnticheatEngine {
     pub fn ack_teleport(&mut self, id: PlayerId, pos: Vec3, on_ground: bool) {
         if let Some(p) = self.players.get_mut(&id) {
             p.movement.ack_teleport(pos, on_ground);
+            p.history.reset_confidence();
             p.combat.reset_rotation();
         }
     }
@@ -385,6 +425,7 @@ impl AnticheatEngine {
     pub fn notify_dimension_change(&mut self, id: PlayerId, spawn_pos: Vec3, on_ground: bool) {
         if let Some(p) = self.players.get_mut(&id) {
             p.movement.notify_dimension_change(spawn_pos, on_ground);
+            p.history.reset_confidence();
             p.combat.reset_rotation();
         }
     }
@@ -393,6 +434,7 @@ impl AnticheatEngine {
     pub fn notify_gamemode_change(&mut self, id: PlayerId) {
         if let Some(p) = self.players.get_mut(&id) {
             p.movement.notify_gamemode_change();
+            p.history.reset_confidence();
         }
     }
 
@@ -400,6 +442,7 @@ impl AnticheatEngine {
     pub fn notify_mount_change(&mut self, id: PlayerId) {
         if let Some(p) = self.players.get_mut(&id) {
             p.movement.notify_mount_change();
+            p.history.reset_confidence();
         }
     }
 
@@ -448,6 +491,7 @@ impl AnticheatEngine {
     pub fn reset_player(&mut self, id: PlayerId, pos: Vec3, on_ground: bool) {
         if let Some(p) = self.players.get_mut(&id) {
             p.movement.reset(pos, on_ground);
+            p.history.reset_confidence();
         }
     }
 
@@ -495,6 +539,7 @@ impl AnticheatEngine {
 
         let last_valid_pos = p.movement.pos;
         let last_valid_ground = p.movement.on_ground;
+        let incoming_velocity = p.movement.vel;
         let version = p.version_profile;
 
         // Zero-copy fast path for Native Java players; compute tier-adjusted configs only for
@@ -521,17 +566,15 @@ impl AnticheatEngine {
         };
 
         let mut should_setback = false;
-        let policy = p.policy;
         for f in timing_findings
             .iter()
             .chain(move_findings.iter())
             .filter(|f| !version.is_check_exempt(f.check))
         {
-            if let Some(ev) = record_finding_with_policy(
+            if let Some(ev) = record_finding(
                 &self.config,
-                policy,
                 id,
-                &mut p.vls,
+                p,
                 f,
                 client.tick,
                 ts_us,
@@ -545,7 +588,14 @@ impl AnticheatEngine {
             }
         }
 
+        p.history.record(
+            client, ctx, version, ts_us,
+            (last_valid_pos, incoming_velocity, last_valid_ground),
+            &p.movement,
+            events.iter().find(|e| e.category == Category::Movement).map(|e| e.check),
+        );
         if should_setback {
+            p.history.reset_confidence();
             p.movement.reset(last_valid_pos, last_valid_ground);
         }
         events
@@ -621,11 +671,10 @@ impl AnticheatEngine {
             && metrics.min_dist > f64::from(policy.silent_reach_clamp);
 
         for f in findings.iter() {
-            if let Some(ev) = record_finding_with_policy(
+            if let Some(ev) = record_finding(
                 &self.config,
-                policy,
                 id,
-                &mut p.vls,
+                p,
                 f,
                 attack.tick,
                 ts_us,
@@ -662,7 +711,7 @@ impl AnticheatEngine {
         }
         let pos = p.movement.pos;
         let f = p.combat.record_rotation(y_rot, x_rot, &self.config.combat)?;
-        record_finding(&self.config, id, &mut p.vls, &f, tick, ts_us, pos, pos)
+        record_finding(&self.config, id, p, &f, tick, ts_us, pos, pos)
     }
 
     pub fn on_click(&mut self, id: PlayerId, tick: u64, ts_us: u64) -> Option<ViolationEvent> {
@@ -672,7 +721,7 @@ impl AnticheatEngine {
         let p = self.players.get_mut(&id)?;
         let pos = p.movement.pos;
         let f = p.combat.record_click(ts_us, &self.config.combat)?;
-        record_finding(&self.config, id, &mut p.vls, &f, tick, ts_us, pos, pos)
+        record_finding(&self.config, id, p, &f, tick, ts_us, pos, pos)
     }
 
     pub fn on_pong(
@@ -689,7 +738,7 @@ impl AnticheatEngine {
         let p = self.players.get_mut(&id)?;
         let pos = p.movement.pos;
         let f = p.timing.record_pong(pong_rtt_us, tcp, &self.config.timing)?;
-        record_finding(&self.config, id, &mut p.vls, &f, tick, ts_us, pos, pos)
+        record_finding(&self.config, id, p, &f, tick, ts_us, pos, pos)
     }
 
     pub fn on_block_break(
@@ -709,7 +758,7 @@ impl AnticheatEngine {
         let f = p
             .xray
             .record_break(pos, state, was_exposed, &self.ore_table, &self.config.xray)?;
-        record_finding(&self.config, id, &mut p.vls, &f, tick, ts_us, ppos, ppos)
+        record_finding(&self.config, id, p, &f, tick, ts_us, ppos, ppos)
     }
 
     /// Verify a `ServerboundMoveVehicle` packet (`MH-062`: BoatFly / BoatSpeed).
@@ -748,13 +797,11 @@ impl AnticheatEngine {
             let move_cfg = version.effective_movement_config(&self.config.movement);
             p.movement.verify_vehicle_dyn(world, input, &move_cfg)
         };
-        let policy = p.policy;
         for f in findings.iter().filter(|f| !version.is_check_exempt(f.check)) {
-            if let Some(ev) = record_finding_with_policy(
+            if let Some(ev) = record_finding(
                 &self.config,
-                policy,
                 id,
-                &mut p.vls,
+                p,
                 f,
                 input.tick,
                 ts_us,
@@ -800,7 +847,7 @@ impl AnticheatEngine {
             if let Some(ev) = record_finding(
                 &self.config,
                 id,
-                &mut p.vls,
+                p,
                 f,
                 input.tick,
                 ts_us,
@@ -846,7 +893,7 @@ impl AnticheatEngine {
             if let Some(ev) = record_finding(
                 &self.config,
                 id,
-                &mut p.vls,
+                p,
                 f,
                 input.tick,
                 ts_us,
@@ -903,53 +950,52 @@ fn decay_vl(entry: &mut CheckVl, now_us: u64, decay_per_sec: f64) -> f64 {
 fn record_finding(
     cfg: &AnticheatConfig,
     player: PlayerId,
-    vls: &mut [CheckVl; CheckKind::COUNT],
+    state: &mut PlayerState,
     f: &Finding,
     tick: u64,
     ts_us: u64,
     pos: Vec3,
     setback_pos: Vec3,
 ) -> Option<ViolationEvent> {
-    record_finding_with_policy(
-        cfg,
-        PlayerPolicyOverride::default(),
-        player,
-        vls,
-        f,
-        tick,
-        ts_us,
-        pos,
-        setback_pos,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_finding_with_policy(
-    cfg: &AnticheatConfig,
-    policy: PlayerPolicyOverride,
-    player: PlayerId,
-    vls: &mut [CheckVl; CheckKind::COUNT],
-    f: &Finding,
-    tick: u64,
-    ts_us: u64,
-    pos: Vec3,
-    setback_pos: Vec3,
-) -> Option<ViolationEvent> {
-    if policy.is_exempt(f.check.category(), tick) {
+    if state.policy.is_exempt(f.check.category(), tick) {
         return None;
     }
-    let mode = policy.mode.unwrap_or_else(|| cfg.effective_mode(f.check));
-    if mode == Mode::Off {
-        return None;
-    }
-
+    // An explicit rollout is an upper bound, even for guest policy overrides.
+    let configured = cfg.effective_mode(f.check);
     let settings = cfg.settings(f.check);
-    let entry = &mut vls[f.check.index()];
+    let mode = match state.policy.mode {
+        Some(m) if settings.mode.is_some() => m.min(configured),
+        Some(m) => m,
+        None => configured,
+    };
+    if configured == Mode::Off || mode == Mode::Off {
+        return None;
+    }
+
+    let entry = &mut state.vls[f.check.index()];
     decay_vl(entry, ts_us, settings.decay_per_sec);
-    entry.vl += settings.weight * f.severity.clamp(0.5, 10.0);
+    // Non-finite and teleport-scale moves fail before simulation. Keep these
+    // hard constraints immediate; a prediction residual needs corroboration.
+    let prediction = f.check == CheckKind::Fly
+        || (f.check == CheckKind::Speed && state.movement.last_prediction().is_some());
+    let (confidence, credit) = if prediction {
+        state.history.observe(f.check, tick)
+    } else {
+        (1.0, true)
+    };
+    if credit {
+        if prediction {
+            let increment = settings.weight * f.severity.clamp(0.5, 2.0) * confidence;
+            let limit = settings.alert_vl.max(settings.mitigate_vl) + 5.0;
+            entry.vl = (entry.vl + increment).min(limit);
+        } else {
+            entry.vl += settings.weight * f.severity.clamp(0.5, 10.0);
+        }
+    }
     let vl = entry.vl;
 
     let action = match mode {
+        _ if !credit || confidence < 1.0 => Action::LogOnly,
         Mode::Off => return None,
         Mode::Shadow => Action::LogOnly,
         Mode::Alert => {
@@ -995,6 +1041,7 @@ fn record_finding_with_policy(
         action,
         vl,
         severity: f.severity,
+        confidence,
         tick,
         timestamp_us: ts_us,
         evidence: Evidence {
@@ -1038,6 +1085,99 @@ mod tests {
         fn on_replay_marker(&mut self, _: &ViolationEvent) { self.markers += 1; }
         fn on_mitigate(&mut self, _: &ViolationEvent) { self.mitigations += 1; }
         fn on_wasm_hook(&mut self, _: &ViolationEvent) { self.wasm += 1; }
+    }
+
+    #[test]
+    fn movement_rollout_includes_explicit_setbacks_but_not_combat_pins() {
+        let mut engine = AnticheatEngine::new(AnticheatConfig::shadow());
+        let pid = PlayerId(9);
+        engine.add_player(pid, Vec3::ZERO, true);
+        let pin = CheckSettings { mode: Some(Mode::Mitigate), ..Default::default() };
+        engine.config.checks.insert(CheckKind::Reach, pin.clone());
+        assert!(!engine.may_setback(pid));
+        engine.config.checks.insert(CheckKind::Fly, pin);
+        assert!(engine.may_setback(pid));
+        engine.set_player_policy(pid, PlayerPolicyOverride { mode: Some(Mode::Alert), ..Default::default() });
+        assert!(!engine.may_setback(pid));
+        engine.config.mode = Mode::Off;
+        assert_eq!(engine.config.effective_mode(CheckKind::Fly), Mode::Off);
+    }
+
+    #[test]
+    fn movement_confidence_is_axis_local_tick_bounded_and_reset_on_correction() {
+        let mut cfg = AnticheatConfig { mode: Mode::Mitigate, ..Default::default() };
+        for check in [CheckKind::Fly, CheckKind::Speed] {
+            cfg.checks.insert(check, CheckSettings {
+                alert_vl: 0.1, mitigate_vl: 0.2, ..cfg.settings(check)
+            });
+        }
+        let mut engine = AnticheatEngine::new(cfg);
+        let pid = PlayerId(9);
+        let start = Vec3::new(0.5, 70.0, 0.5);
+        engine.add_player(pid, start, false);
+        let ctx = PlayerContext::default();
+        let mut y = start.y;
+        let mut step = |engine: &mut AnticheatEngine, tick| {
+            y += 0.4;
+            let cm = ClientMove {
+                pos: Vec3::new(start.x, y, start.z), y_rot: 0.0, x_rot: 0.0,
+                on_ground: false, sprinting: false, sneaking: false, tick,
+            };
+            engine.note_client_tick_end(pid);
+            engine.on_move(pid, &FlatStone, &cm, &ctx, tick * 50_000, None)
+                .into_iter().find(|e| e.check == CheckKind::Fly).unwrap()
+        };
+        let first = step(&mut engine, 1);
+        assert_eq!(first.action, Action::LogOnly);
+        for _ in 0..4 {
+            let duplicate = step(&mut engine, 1);
+            assert_eq!(duplicate.vl, first.vl);
+            assert_eq!(duplicate.confidence, first.confidence);
+            assert_eq!(duplicate.action, Action::LogOnly);
+        }
+        assert_eq!(step(&mut engine, 2).action, Action::LogOnly);
+        assert!(matches!(step(&mut engine, 3).action, Action::Setback(_)));
+        assert_eq!(step(&mut engine, 4).action, Action::LogOnly);
+        assert_eq!(step(&mut engine, 20).confidence, first.confidence);
+        let p = engine.player(pid).unwrap();
+        let last = p.movement_history().back().unwrap();
+        assert_eq!((last.tick, last.client_tick), (20, 9));
+        assert_eq!(last.finding, Some(CheckKind::Fly));
+        assert!(last.predicted.unwrap().y < last.actual.y);
+    }
+
+    #[test]
+    fn sustained_motion_is_bounded_and_guest_cannot_escalate_a_shadow_check() {
+        let mut cfg = AnticheatConfig::default();
+        cfg.checks.insert(CheckKind::Speed, CheckSettings {
+            mode: Some(Mode::Shadow), ..cfg.settings(CheckKind::Speed)
+        });
+        let mut engine = AnticheatEngine::new(cfg);
+        let pid = PlayerId(4);
+        engine.add_player(pid, Vec3::new(0.5, 64.0, 0.5), true);
+        engine.set_player_policy(pid, PlayerPolicyOverride {
+            mode: Some(Mode::Mitigate), ..Default::default()
+        });
+        for tick in 1..=60 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 64.0, 0.5 + tick as f64), y_rot: 0.0, x_rot: 0.0,
+                on_ground: true, sprinting: false, sneaking: false, tick,
+            };
+            let events = engine.on_move(pid, &FlatStone, &cm, &PlayerContext::default(), tick * 50_000, None);
+            let speed = events.iter().find(|e| e.check == CheckKind::Speed).unwrap();
+            assert_eq!(speed.action, Action::LogOnly);
+            assert!(speed.vl <= 15.0);
+            if tick == 60 {
+                assert!(speed.vl >= 10.0 && speed.confidence == 1.0);
+            }
+        }
+        let history = engine.player(pid).unwrap().movement_history();
+        assert_eq!(history.front().unwrap().tick, 21);
+        assert_eq!(history.back().unwrap().tick, 60);
+        assert_eq!(engine.vl_of(pid, CheckKind::Speed, 19_000_000), 0.0);
+        engine.remove_player(pid);
+        engine.add_player(pid, Vec3::ZERO, false);
+        assert!(engine.player(pid).unwrap().movement_history().is_empty());
     }
 
     #[test]
@@ -1092,7 +1232,8 @@ mod tests {
         // After 10 seconds of idle, VL decays significantly; after 300 seconds, VL decays back to 0.
         let before = engine.vl_of(pid, CheckKind::Fly, ts);
         let after_10s = engine.vl_of(pid, CheckKind::Fly, ts + 10_000_000);
-        assert!((before - after_10s - 10.0).abs() < 1e-6);
+        assert!(before >= 5.0);
+        assert_eq!(after_10s, (before - 10.0).max(0.0));
         let after_300s = engine.vl_of(pid, CheckKind::Fly, ts + 300_000_000);
         assert_eq!(after_300s, 0.0);
 
@@ -1105,6 +1246,7 @@ mod tests {
             action: Action::Alert,
             vl: 5.0,
             severity: 2.0,
+            confidence: 1.0,
             tick: 10,
             timestamp_us: ts,
             evidence: Evidence {

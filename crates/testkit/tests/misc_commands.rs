@@ -23,6 +23,22 @@ fn as_player(srv: &mut TestServer, line: &str) -> String {
 }
 
 #[test]
+fn anticheat_player_shows_motion_only_to_staff() {
+    let (mut srv, mut client) = boot();
+    srv.cmd("anticheat mode off");
+    client.move_to(&mut srv, 0.6, 201.0, 0.5, true);
+    srv.cmd("anticheat mode shadow");
+    client.move_to(&mut srv, 0.6, 201.42, 0.5, false);
+    client.sync(&mut srv, 3);
+    let query = "anticheat player miscalex";
+    let output = srv.cmd(query);
+    assert!(output.contains("act=(0.0000,0.4200,0.0000)"), "{output}");
+    let eid = srv.eid(ALEX);
+    let denied = srv.server.run_command(Some(eid), ALEX, query, 0);
+    assert!(!denied.contains("act="), "{denied}");
+}
+
+#[test]
 fn version_prints_the_release_metadata() {
     let (mut srv, _c) = boot();
     let out = srv.cmd("version");

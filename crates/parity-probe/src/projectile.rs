@@ -151,6 +151,11 @@ fn int_of(cell: &[Value], i: usize) -> Result<i64, String> {
 /// along the tick-start movement, throwables along the movement after the step); a throwable stops at its first block
 /// hit, where vanilla discards it.
 fn flight(case: &Value) -> Result<String, String> {
+    flight_full(case).map(|(out, _)| out)
+}
+
+/// Return the final stream so tests can compare its position after capture stops.
+fn flight_full(case: &Value) -> Result<(String, LegacyRandomSource), String> {
     let kind = case.get("kind").and_then(Value::as_str).ok_or("no kind")?;
     let mut cells: HashMap<BlockPos, BlockState> = HashMap::new();
     for cell in case.get("cells").and_then(Value::as_array).ok_or("no cells")? {
@@ -195,7 +200,9 @@ fn flight(case: &Value) -> Result<String, String> {
     let mut fall_rng = LegacyRandomSource::new(number(case, "seed")? as i64);
     // `Entity.wasTouchingWater` starts false: the fluid interaction has not run yet (`Entity`).
     let mut touching_water = false;
+    let mut burning = false;
     for t in 0..ticks {
+        let start = k.pos;
         let movement = k.vel;
         let was_in_ground = k.in_ground;
         // `AbstractArrow.tick`'s in-ground branch (`AbstractArrow`): a stuck arrow whose feet point is free
@@ -215,6 +222,19 @@ fn flight(case: &Value) -> Result<String, String> {
         } else {
             mc_physics::step_raycast(&mut k, &getter)
         };
+        // `Entity.random` draws vanilla's on-hit effects take inside this tick. An arrow or trident
+        // embeds in `AbstractArrow.onHitBlock`, whose hit-ground sound pitch is `1.2F / (nextFloat * 0.2F
+        // + 0.9F)` — one `nextFloat` on the arrow's stream; a border hit deflects instead
+        // (`ProjectileDeflection.REVERSE` turns `170F + nextFloat * 20F`), also one draw.
+        if arrow_like {
+            if let Some(hit) = &result.block_hit {
+                if hit.world_border {
+                    proj::arrow_deflect_turn(&mut fall_rng);
+                } else {
+                    proj::arrow_hit_ground_pitch(&mut fall_rng);
+                }
+            }
+        }
         // Arrows face along the tick-start movement, in the flight branch only: not stuck at the tick's start and not
         // embedded on its own check. Throwables face along the movement after the step.
         if !arrow_like {
@@ -235,7 +255,22 @@ fn flight(case: &Value) -> Result<String, String> {
         // check sets `inGround` before the branch (AbstractArrow). A block hit on this move embeds in
         // the flight branch, which does run `super.tick()`.
         if !(arrow_like && result.stuck_in_ground && result.block_hit.is_none()) {
-            touching_water = mc_physics::fluid::is_in_water(k.aabb(), &getter);
+            let water = mc_physics::fluid::is_in_water(k.aabb(), &getter);
+            // Extinguish sound is conditional on fire carried into this
+            // move, not simultaneous contact with both fluids. Both effects
+            // below are game logic on the entity stream
+            // (`Entity.playEntityOnFireExtinguishedSound`,
+            // `Entity.doWaterSplashEffect`), drawn traced or not.
+            if water && burning {
+                proj::extinguish_pitch(&mut fall_rng);
+            }
+            burning = !water && (burning || mc_physics::fluid::lava_contact_moving(&getter, k.aabb(), start, k.pos));
+            // The initial fluid sample is silent. Subsequent entries
+            // draw sound pitch, then bubble and splash positions.
+            if t != 0 && water && !touching_water {
+                proj::water_entry_splash(&mut fall_rng, half.x);
+            }
+            touching_water = water;
         }
         let water = touching_water;
         lines.push(format!(
@@ -249,10 +284,23 @@ fn flight(case: &Value) -> Result<String, String> {
             u8::from(water)
         ));
         if !arrow_like && result.block_hit.is_some() {
+            // Unlike an arrow, a throwable handles impact after its fluid
+            // update. A splash can change the outcome of the hatch roll.
+            // Both rolls are game logic (`ThrownEgg.onHit`,
+            // `ThrownEnderpearl.onHit`), drawn traced or not.
+            match kind {
+                "egg" => {
+                    proj::egg_hatch_count(&mut fall_rng);
+                }
+                "pearl" => {
+                    proj::pearl_portal_particle_draws(&mut fall_rng);
+                }
+                _ => {}
+            }
             break;
         }
     }
-    Ok(lines.join("\n"))
+    Ok((lines.join("\n"), fall_rng))
 }
 
 pub fn main(args: &[String]) {
@@ -272,17 +320,264 @@ pub fn main(args: &[String]) {
         if line.trim().is_empty() {
             continue;
         }
+        mc_random::draw_trace::case(index);
         out.push_str(&format!("case {index}\n"));
         match serde_json::from_str::<Value>(line) {
-            Ok(case) => match run_case(&case) {
-                Ok(value) => out.push_str(&format!("{value}\n")),
-                Err(error) => out.push_str(&format!("error {error}\n")),
-            },
+            Ok(case) => {
+                // Per-stream trace context (mirrored by
+                // `VanillaProjectileOracle.traceContext`): the entity
+                // random is stream `entity`. Skipping the `format!` and
+                // the context entirely keeps a non-traced run free of
+                // per-case allocations (`enter` itself would also
+                // short-circuit, but after the `entity:` string built).
+                let _trace_ctx = mc_random::draw_trace::trace_active().then(|| {
+                    mc_random::draw_trace::enter(
+                        case.get("time").and_then(Value::as_i64).unwrap_or(-1),
+                        case.get("dimension")
+                            .and_then(Value::as_str)
+                            .unwrap_or("minecraft:overworld"),
+                        case.get("op").and_then(Value::as_str).unwrap_or("projectile"),
+                        format!(
+                            "entity:{}",
+                            case.get("kind").and_then(Value::as_str).unwrap_or("projectile")
+                        ),
+                        "entity",
+                    )
+                });
+                match run_case(&case) {
+                    Ok(value) => out.push_str(&format!("{value}\n")),
+                    Err(error) => out.push_str(&format!("error {error}\n")),
+                }
+            }
             Err(error) => out.push_str(&format!("error json {error}\n")),
         }
     }
     if let Err(error) = std::fs::write(&args[4], out) {
         eprintln!("parity-probe: {}: {error}", args[4]);
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stone_id() -> i64 {
+        mc_data::block::Block::from_name("minecraft:stone")
+            .expect("stone in the data tables")
+            .default_state()
+            .0 as i64
+    }
+
+    fn bits16(value: f64) -> String {
+        format!("{:016x}", value.to_bits())
+    }
+
+    fn flight_json(kind: &str, seed: i64, delta: [f64; 3]) -> Value {
+        serde_json::json!({
+            "op": "flight",
+            "kind": kind,
+            "cells": [[1, 1, 0, stone_id()]],
+            "seed": seed,
+            "ticks": 1,
+            // Feet at (0.5, 1.5, 0.5), flying at the stone cell (1, 1, 0).
+            "pos": [bits16(0.5), bits16(1.5), bits16(0.5)],
+            "delta": [bits16(delta[0]), bits16(delta[1]), bits16(delta[2])],
+            "x_rot": 0.0,
+            "y_rot": 0.0,
+            "on_ground": false,
+            "in_ground": false,
+        })
+    }
+
+    fn drawn(case: &Value) -> Vec<(String, String)> {
+        mc_random::draw_trace::capture_start();
+        let _ = flight(case).expect("flight runs");
+        mc_random::draw_trace::capture_stop()
+            .iter()
+            .map(|r| (r.kind.clone(), r.val.clone()))
+            .collect()
+    }
+
+    /// An arrow embedding in a block takes the hit-ground sound pitch
+    /// draw (`AbstractArrow.onHitBlock`) on its entity stream.
+    #[test]
+    fn flight_arrow_block_hit_draws_sound_pitch_float() {
+        let seed = 7;
+        let case = flight_json("arrow", seed, [1.0, 0.0, 0.0]);
+        let out = flight(&case).expect("arrow flight");
+        assert!(out.contains("stuck=1"), "arrow sticks in the stone: {out}");
+        let mut expected = LegacyRandomSource::new(seed);
+        assert_eq!(
+            drawn(&case),
+            vec![("float".to_string(), expected.next_float().to_bits().to_string())]
+        );
+    }
+
+    /// An egg breaking on a block takes the hatch roll (`ThrownEgg.onHit`):
+    /// `nextInt(8)`, and the `nextInt(32)` sub-roll only on a hatch.
+    #[test]
+    fn flight_egg_block_hit_draws_hatch_roll() {
+        let seed = 7;
+        let case = flight_json("egg", seed, [1.0, 0.0, 0.0]);
+        let mut expected = LegacyRandomSource::new(seed);
+        let hatch = expected.next_int_bound(8);
+        let mut want = vec![("intb".to_string(), format!("8:{hatch}"))];
+        if hatch == 0 {
+            let four = expected.next_int_bound(32);
+            want.push(("intb".to_string(), format!("32:{four}")));
+        }
+        assert_eq!(drawn(&case), want);
+    }
+
+    #[test]
+    fn pearl_impact_traces_portal_particles() {
+        let records = drawn(&flight_json("pearl", 7, [1.0, 0.0, 0.0]));
+        assert_eq!(records.len(), 32 * 3);
+        for particle in records.chunks_exact(3) {
+            assert_eq!(particle[0].0, "double");
+            assert_eq!(particle[1].0, "gauss");
+            assert_eq!(particle[2].0, "gauss");
+        }
+    }
+
+    /// A projectile still in free flight draws nothing from its entity
+    /// stream on that tick.
+    #[test]
+    fn flight_free_tick_draws_nothing() {
+        let case = flight_json("arrow", 7, [0.0, 0.0, 0.0]);
+        assert!(drawn(&case).is_empty());
+    }
+
+    /// Run a flight with the draw trace capturing; returns the output, the
+    /// records, and the entity stream's next double afterwards.
+    fn traced_flight(case: &Value) -> (String, Vec<(String, String)>, f64) {
+        mc_random::draw_trace::capture_start();
+        let (out, mut rng) = flight_full(case).expect("flight runs");
+        let records = mc_random::draw_trace::capture_stop()
+            .iter()
+            .map(|r| (r.kind.clone(), r.val.clone()))
+            .collect();
+        (out, records, rng.next_double())
+    }
+
+    /// Run a flight with no trace active (the capture above is stopped):
+    /// returns the output and the entity stream's next double afterwards.
+    fn untraced_flight(case: &Value) -> (String, f64) {
+        let (out, mut rng) = flight_full(case).expect("flight runs");
+        (out, rng.next_double())
+    }
+
+    fn fluid_id(name: &str) -> i64 {
+        mc_data::block::Block::from_name(name)
+            .expect("fluid block in the data tables")
+            .default_state()
+            .0 as i64
+    }
+
+    /// An arrow crossing lava (burning), then water (extinguish + splash
+    /// entry), then stone (stick): two ticks, hand-built cells.
+    fn splash_run_case(kind: &str, ticks: u64, extra_stone: bool) -> Value {
+        let mut cells = vec![
+            serde_json::json!([1, 1, 0, fluid_id("minecraft:lava")]),
+            serde_json::json!([2, 1, 0, fluid_id("minecraft:water")]),
+        ];
+        if extra_stone {
+            cells.push(serde_json::json!([3, 1, 0, stone_id()]));
+        }
+        serde_json::json!({
+            "op": "flight",
+            "kind": kind,
+            "cells": cells,
+            "seed": 7,
+            "ticks": ticks,
+            "pos": [bits16(0.5), bits16(1.5), bits16(0.5)],
+            "delta": [bits16(1.0), bits16(0.0), bits16(0.0)],
+            "x_rot": 0.0,
+            "y_rot": 0.0,
+            "on_ground": false,
+            "in_ground": false,
+        })
+    }
+
+    /// Trace on/off must not change a flight: the output lines and the
+    /// entity stream's next draw are identical after the egg hatch roll and
+    /// the pearl's portal particles, traced or not.
+    #[test]
+    fn flight_terminal_effects_match_traced_or_untraced() {
+        for kind in ["egg", "pearl"] {
+            let case = flight_json(kind, 7, [1.0, 0.0, 0.0]);
+            let (traced_out, _records, traced_next) = traced_flight(&case);
+            let (untraced_out, untraced_next) = untraced_flight(&case);
+            assert_eq!(traced_out, untraced_out, "{kind} output");
+            assert_eq!(traced_next.to_bits(), untraced_next.to_bits(), "{kind} next rng");
+        }
+    }
+
+    /// After a lava crossing sets the arrow burning, the water entry takes
+    /// the extinguish pitch (two floats) then the splash pitch (two floats)
+    /// and five doubles per bubble particle — traced or not, and the stream
+    /// afterwards is exactly the manual replay of those shared draws.
+    #[test]
+    fn flight_splash_and_extinguish_match_traced_or_untraced() {
+        let half = Kinematics::default_half_extents("minecraft:arrow");
+        let case = splash_run_case("arrow", 2, false);
+        let (traced_out, records, traced_next) = traced_flight(&case);
+        let (untraced_out, untraced_next) = untraced_flight(&case);
+        assert_eq!(traced_out, untraced_out);
+        assert_eq!(traced_next.to_bits(), untraced_next.to_bits());
+        assert!(traced_out.lines().nth(1).is_some_and(|l| l.contains("water=1")), "water entry on tick 1: {traced_out}");
+        let particles = (1.0 + half.x * 40.0).ceil() as usize;
+        let kinds: Vec<&str> = records.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds.len(), 4 + particles * 5, "extinguish+splash records: {kinds:?}");
+        assert!(kinds[..4].iter().all(|k| *k == "float"), "two extinguish floats, two splash floats: {kinds:?}");
+        assert!(kinds[4..].iter().all(|k| *k == "double"), "bubble doubles: {kinds:?}");
+        let mut want = LegacyRandomSource::new(7);
+        proj::extinguish_pitch(&mut want);
+        proj::water_entry_splash(&mut want, half.x);
+        assert_eq!(traced_next.to_bits(), want.next_double().to_bits());
+    }
+
+    /// Downstream of the splash/extinguish tick the arrow sticks in the
+    /// stone (one hit-ground float), and the whole flight — output and next
+    /// stream draw — is trace-independent and matches the manual replay of
+    /// the shared draws in order.
+    #[test]
+    fn flight_after_splash_extinguish_stick_matches_traced_or_untraced() {
+        let half = Kinematics::default_half_extents("minecraft:arrow");
+        let case = splash_run_case("arrow", 10, true);
+        let (traced_out, records, traced_next) = traced_flight(&case);
+        let (untraced_out, untraced_next) = untraced_flight(&case);
+        assert_eq!(traced_out, untraced_out);
+        assert_eq!(traced_next.to_bits(), untraced_next.to_bits());
+        assert!(traced_out.contains("stuck=1"), "arrow sticks in the stone: {traced_out}");
+        let particles = (1.0 + half.x * 40.0).ceil() as usize;
+        let floats_after_bubbles = records[4 + particles * 5..].iter().filter(|(k, _)| k == "float").count();
+        assert!(floats_after_bubbles >= 1, "hit-ground float after the splash doubles: {records:?}");
+        let mut want = LegacyRandomSource::new(7);
+        proj::extinguish_pitch(&mut want);
+        proj::water_entry_splash(&mut want, half.x);
+        proj::arrow_hit_ground_pitch(&mut want);
+        assert_eq!(traced_next.to_bits(), want.next_double().to_bits());
+    }
+
+    /// A stuck arrow whose feet point is free starts falling: three
+    /// `nextFloat` velocity scales (`AbstractArrow.startFalling`), traced or
+    /// not — the falling tick's velocity and the next stream draw match the
+    /// manual replay.
+    #[test]
+    fn flight_start_falling_matches_traced_or_untraced() {
+        let mut case = flight_json("arrow", 7, [1.0, 0.0, 0.0]);
+        case["in_ground"] = serde_json::Value::Bool(true);
+        case["ticks"] = serde_json::json!(3);
+        let (traced_out, _records, traced_next) = traced_flight(&case);
+        let (untraced_out, untraced_next) = untraced_flight(&case);
+        assert_eq!(traced_out, untraced_out);
+        assert_eq!(traced_next.to_bits(), untraced_next.to_bits());
+        let mut want = LegacyRandomSource::new(7);
+        for _ in 0..3 {
+            want.next_float();
+        }
+        assert_eq!(traced_next.to_bits(), want.next_double().to_bits());
     }
 }

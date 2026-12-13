@@ -53,11 +53,17 @@ process.env.BEICHEN_BOT_PROTOCOL = process.env.BEICHEN_BOT_PROTOCOL || '26.2';
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const H = require('../bots/lib/harness.js');
+// Loaded lazily: harness.js pulls in the mineflayer stack, which `--selftest`
+// (and `--help`-style misuse) must not need. Live runs load it on first use.
+let _harness = null;
+function harness() {
+  if (!_harness) _harness = require('../bots/lib/harness.js');
+  return _harness;
+}
 
 const ROOT = path.join(__dirname, '..', '..');
 const SCENARIO_DIR = path.join(__dirname, 'scenarios');
-const OUT_DIR = path.join(ROOT, 'run', 'lockstep');
+let OUT_DIR = path.join(ROOT, 'run', 'lockstep');
 const STEP_TIMEOUT_MS = 5000;
 const POLL_MS = 10;
 const DATA_PREFIX = ' has the following entity data: ';
@@ -65,7 +71,8 @@ const FULL = process.env.LOCKSTEP_FULL === '1';
 
 function usage(msg) {
   if (msg) console.error(msg);
-  console.error('usage: node tools/lockstep/lockstep.js --ours host:rconPort:pass --oracle host:rconPort:pass <scenario>|all');
+  console.error('usage: node tools/lockstep/lockstep.js --ours host:rconPort:pass --oracle host:rconPort:pass [--seed N] [--ticks N] [--out-dir DIR] [--scenario-dir DIR] <scenario>|all');
+  console.error('       node tools/lockstep/lockstep.js --selftest   (offline: endpoint/seed/ticks logic, no servers)');
   process.exit(2);
 }
 
@@ -89,12 +96,25 @@ function parseEndpoint(spec, label) {
 }
 
 function parseArgs(argv) {
-  const opts = { ours: null, oracle: process.env.LOCKSTEP_ORACLE || null, scenarios: [], keepalive: true };
+  const opts = {
+    ours: null, oracle: process.env.LOCKSTEP_ORACLE || null, scenarios: [], keepalive: true,
+    seed: null, ticks: null, outDir: null, scenarioDir: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--ours') opts.ours = argv[++i];
     else if (a === '--oracle') opts.oracle = argv[++i];
     else if (a === '--no-keepalive') opts.keepalive = false;
+    else if (a === '--seed') {
+      opts.seed = argv[++i];
+      if (!/^\d+$/.test(opts.seed || '')) usage(`--seed needs a non-negative integer, got '${opts.seed}'`);
+      opts.seed = Number(opts.seed);
+    } else if (a === '--ticks') {
+      opts.ticks = argv[++i];
+      if (!/^\d+$/.test(opts.ticks || '') || Number(opts.ticks) < 1) usage(`--ticks needs a positive integer, got '${opts.ticks}'`);
+      opts.ticks = Number(opts.ticks);
+    } else if (a === '--out-dir') opts.outDir = argv[++i];
+    else if (a === '--scenario-dir') opts.scenarioDir = argv[++i];
     else if (a.startsWith('--')) usage(`unknown flag ${a}`);
     else opts.scenarios.push(a);
   }
@@ -107,14 +127,38 @@ function listScenarios() {
   return fs.readdirSync(SCENARIO_DIR).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).sort();
 }
 
+// Substitute the run seed into setup commands (`{seed}` / `{SEED}`), so a
+// scenario can draw its world/entity seed from `--seed` (the unified
+// runner's per-job derived seed) instead of a baked-in constant. A scenario
+// may also carry its own numeric `seed`, used when no `--seed` is given.
+function applySeed(setup, seed) {
+  if (seed === null || seed === undefined) {
+    if (setup.some((c) => /\{(seed|SEED)\}/.test(c))) {
+      throw new Error('setup uses {seed} but no --seed was given (and the scenario carries no numeric seed)');
+    }
+    return setup;
+  }
+  return setup.map((c) => c.replace(/\{(seed|SEED)\}/g, String(seed)));
+}
+
 // Known gaps live in `known_gaps/`: `all` skips them (listScenarios reads only the top level), but a named run finds them.
-function loadScenario(name) {
-  const top = path.join(SCENARIO_DIR, `${name}.json`);
-  const file = fs.existsSync(top) ? top : path.join(SCENARIO_DIR, 'known_gaps', `${name}.json`);
+function loadScenario(name, scenarioDir = SCENARIO_DIR, seed = null, ticksOverride = null) {
+  const top = path.join(scenarioDir, `${name}.json`);
+  const file = fs.existsSync(top) ? top : path.join(scenarioDir, 'known_gaps', `${name}.json`);
   if (!fs.existsSync(file)) throw new Error(`no scenario ${name} (${file})`);
   const s = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (!Array.isArray(s.setup) || typeof s.tag !== 'string' || !Number.isInteger(s.ticks) || !Array.isArray(s.fields)) {
     throw new Error(`${name}.json needs {setup[], tag, ticks, fields[]}`);
+  }
+  const effectiveSeed = seed !== null && seed !== undefined ? seed
+    : (Number.isInteger(s.seed) ? s.seed : null);
+  s.seed = effectiveSeed;
+  s.setup = applySeed(s.setup, effectiveSeed);
+  // `--ticks` is the minimizer's knob: rerun exactly to the first divergent
+  // tick instead of the scenario's full length.
+  if (ticksOverride !== null && ticksOverride !== undefined) {
+    if (!Number.isInteger(ticksOverride) || ticksOverride < 1) throw new Error(`--ticks needs a positive integer, got ${ticksOverride}`);
+    s.ticks = ticksOverride;
   }
   return s;
 }
@@ -156,13 +200,13 @@ async function stepAndWait(ep) {
 }
 
 async function connectEndpoint(ep, keepalive) {
-  ep.rc = H.rconClient(ep.host, ep.rconPort, ep.pass);
+  ep.rc = harness().rconClient(ep.host, ep.rconPort, ep.pass);
   const q = await ep.rc.cmd('tick query');
   if (!/The game is/.test(q)) throw new Error(`${ep.label}: 'tick query' gave ${JSON.stringify(q)}`);
   if (keepalive) {
     // A player keeps the oracle from pausing. Spectator mode: no collisions.
     const name = `LsKeep${ep.label.replace(/\W/g, '').slice(0, 6)}`;
-    ep.bot = await H.spawnBot({ host: ep.host, port: ep.gamePort, username: name });
+    ep.bot = await harness().spawnBot({ host: ep.host, port: ep.gamePort, username: name });
     await ep.rc.cmd(`gamemode spectator ${name}`);
     await ep.rc.cmd(`tp ${name} 0.5 230 0.5`);
     ep.botName = name;
@@ -205,16 +249,25 @@ async function readField(ep, tag, field) {
   return { text, ...splitReply(text) };
 }
 
-// Run one scenario. Returns the result object (also written to run/lockstep).
-async function runScenario(name, ours, oracle) {
-  const scn = loadScenario(name);
+// Run one scenario. Returns the result object (also written to OUT_DIR).
+async function runScenario(name, ours, oracle, opts = {}) {
+  const scn = loadScenario(name, opts.scenarioDir || SCENARIO_DIR, opts.seed, opts.ticks);
+  const endpoint = (ep) => `${ep.host}:${ep.rconPort}:${ep.pass}@${ep.gamePort}`;
   const result = {
     scenario: name,
     ticks: scn.ticks,
+    ticksConfigured: opts.ticks || null,
+    seed: scn.seed,
     fields: scn.fields,
     started: new Date().toISOString(),
     ours: `${ours.host}:${ours.gamePort}`,
     oracle: `${oracle.host}:${oracle.gamePort}`,
+    frozenTicks: true,
+    reproduce: ['node', 'tools/lockstep/lockstep.js', '--ours', endpoint(ours), '--oracle', endpoint(oracle),
+      ...(scn.seed !== null && scn.seed !== undefined ? ['--seed', String(scn.seed)] : []),
+      ...(opts.ticks ? ['--ticks', String(opts.ticks)] : []),
+      ...(opts.outDir ? ['--out-dir', opts.outDir] : []),
+      ...(opts.scenarioDir ? ['--scenario-dir', opts.scenarioDir] : []), name].join(' '),
     divergence: null,
     ticksCompared: 0,
     nameNotes: [],
@@ -285,21 +338,92 @@ function finish(result) {
 const ORACLE_LOCK = '/tmp/beichen-lockstep-oracle.lock';
 
 function serializeOnOracleLock() {
-  if (process.env.LOCKSTEP_LOCKED === '1') return;
-  const r = spawnSync('flock', [ORACLE_LOCK, process.execPath, __filename, ...process.argv.slice(2)], {
+  if (process.env.LOCKSTEP_LOCKED === '1') return false;
+  const flockProbe = spawnSync('flock', ['--version'], { encoding: 'utf8' });
+  if (!flockProbe.error) {
+    const r = spawnSync('flock', [ORACLE_LOCK, process.execPath, __filename, ...process.argv.slice(2)], {
+      stdio: 'inherit',
+      env: { ...process.env, LOCKSTEP_LOCKED: '1' },
+    });
+    process.exit(r.status === null ? 1 : r.status);
+  }
+  // Windows / no-flock fallback: an atomic mkdir lock dir (mkdir is atomic on
+  // every supported filesystem), spun on with a stale-steal timeout so a
+  // crashed holder cannot wedge the suite. The child re-exec keeps argv.
+  const os = require('os');
+  const lockDir = path.join(os.tmpdir(), 'beichen-lockstep-oracle.lockd');
+  const timeoutMs = Number(process.env.LOCKSTEP_LOCK_TIMEOUT_MS || 600000);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      fs.mkdirSync(lockDir);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') {
+        console.error(`lockstep: cannot take ${lockDir} (mkdir): ${e.message}`);
+        process.exit(1);
+      }
+      let stale = false;
+      try { stale = Date.now() - fs.statSync(lockDir).mtimeMs > timeoutMs; } catch (_) { stale = true; }
+      if (stale) {
+        try { fs.rmdirSync(lockDir); } catch (_) { /* another waiter stole it first */ }
+        continue;
+      }
+      if (Date.now() > deadline) {
+        console.error(`lockstep: timed out after ${timeoutMs}ms waiting for the oracle lock ${lockDir}`);
+        process.exit(1);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  process.on('exit', () => { try { fs.rmdirSync(lockDir); } catch (_) { /* best effort */ } });
+  const r = spawnSync(process.execPath, [__filename, ...process.argv.slice(2)], {
     stdio: 'inherit',
     env: { ...process.env, LOCKSTEP_LOCKED: '1' },
   });
-  if (r.error) {
-    console.error(`lockstep: cannot take ${ORACLE_LOCK} (flock): ${r.error.message}`);
-    process.exit(1);
+  try { fs.rmdirSync(lockDir); } catch (_) { /* best effort */ }
+  process.exit(r.error ? 1 : (r.status === null ? 1 : r.status));
+}
+
+// Offline checks for the runner-facing logic: endpoint derivation, `{seed}`
+// substitution, `--ticks` override validation. No server is contacted.
+function selftest() {
+  const assert = require('assert');
+  const os = require('os');
+  // Endpoint derivation (the game port is never probed here).
+  process.env.LOCKSTEP_ALLOW_SHARED_ORACLE = '1';
+  const oracle = parseEndpoint('127.0.0.1:25591:oracle', 'oracle');
+  assert.strictEqual(oracle.gamePort, 25590);
+  const slot = parseEndpoint('127.0.0.1:25760:smoke', 'ours');
+  assert.strictEqual(slot.gamePort, 25660);
+  assert.deepStrictEqual(splitReply('Zombie has the following entity data: [0.5, 1.0, 0.5]'),
+    { value: '[0.5, 1.0, 0.5]', name: 'Zombie' });
+  // Seed substitution + ticks override on a scratch scenario.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lockstep-selftest-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'seeded.json'), JSON.stringify({
+      setup: ['summon minecraft:tnt 0 200 0 {Tags:["ls"],CustomSeed:{seed}}', 'say {SEED}'],
+      tag: 'ls', ticks: 40, fields: ['Pos'],
+    }));
+    const seeded = loadScenario('seeded', dir, 424242, 7);
+    assert.strictEqual(seeded.seed, 424242);
+    assert.strictEqual(seeded.ticks, 7);
+    assert.ok(seeded.setup[0].includes('CustomSeed:424242'), seeded.setup[0]);
+    assert.ok(seeded.setup[1] === 'say 424242', seeded.setup[1]);
+    assert.throws(() => loadScenario('seeded', dir, null, null), /\{seed\}/);
+    assert.throws(() => loadScenario('seeded', dir, 1, 0), /--ticks/);
+    const unseeded = loadScenario('seeded', dir, 5, null);
+    assert.strictEqual(unseeded.ticks, 40);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  process.exit(r.status === null ? 1 : r.status);
+  console.log('PASS lockstep selftest (endpoints, seed substitution, ticks override)');
 }
 
 async function main() {
   serializeOnOracleLock();
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.outDir) OUT_DIR = path.isAbsolute(opts.outDir) ? opts.outDir : path.join(ROOT, opts.outDir);
   const names = opts.scenarios.includes('all') ? listScenarios() : opts.scenarios;
   const ours = parseEndpoint(opts.ours, 'ours');
   const oracle = parseEndpoint(opts.oracle, 'oracle');
@@ -312,7 +436,7 @@ async function main() {
   try {
     for (const name of names) {
       try {
-        const r = await runScenario(name, ours, oracle);
+        const r = await runScenario(name, ours, oracle, opts);
         if (r.divergence) diverged++;
       } catch (e) {
         errored++;
@@ -331,7 +455,17 @@ async function main() {
   process.exit(diverged || errored ? 1 : 0);
 }
 
-main().catch((e) => {
-  console.error(`lockstep: ${e.stack || e.message}`);
-  process.exit(1);
-});
+if (process.argv.includes('--selftest')) {
+  try {
+    selftest();
+  } catch (e) {
+    console.error(`lockstep selftest: ${e.stack || e.message}`);
+    process.exit(1);
+  }
+} else {
+  main().catch((e) => {
+    console.error(`lockstep: ${e.stack || e.message}`);
+    process.exit(1);
+  });
+}
+module.exports = { parseEndpoint, parseArgs, splitReply, applySeed, loadScenario, listScenarios, selftest };

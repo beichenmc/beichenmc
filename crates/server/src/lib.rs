@@ -38,6 +38,7 @@ pub mod console;
 pub mod dimension;
 pub mod domains;
 pub mod effects;
+pub mod hot_restart;
 mod host_ops;
 mod mob_host;
 pub mod pd_slots;
@@ -84,6 +85,21 @@ pub fn trim_allocator() {
         // SAFETY: `malloc_trim(0)` only returns unused glibc arena pages.
         unsafe {
             let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Incremental allocator collection for busy gameplay ticks: under `mimalloc`
+/// performs a non-forced `mi_collect(false)` (avoiding synchronous full-heap
+/// `madvise` TLB-shootdown stalls), while under glibc defers `malloc_trim(0)`
+/// until a quiet post-eviction tick or explicit GC.
+pub fn trim_allocator_soft() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    {
+        let _ = mimalloc::MiMalloc;
+        // SAFETY: `mi_collect(false)` performs a non-forced pass on the calling thread's heap.
+        unsafe {
+            libmimalloc_sys::mi_collect(false);
         }
     }
 }

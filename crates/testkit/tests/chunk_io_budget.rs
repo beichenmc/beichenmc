@@ -60,7 +60,7 @@ fn a_large_batch_of_ready_reads_is_deferred_then_drained() {
     {
         let world = &mut srv.server.overworld_mut().world;
         for pos in &batch {
-            world.defer_io_resp(IoResp::Loaded { pos: *pos, chunk: None, error: None });
+            world.defer_io_resp(IoResp::Loaded { sky_top: None, pos: *pos, chunk: None, error: None });
         }
         assert_eq!(world.io_backlog_len(), batch.len(), "every injected response is queued");
     }
@@ -201,7 +201,7 @@ fn promotion_progresses_while_the_install_queue_is_saturated() {
         srv.server
             .overworld_mut()
             .world
-            .defer_io_resp(IoResp::Loaded { pos, chunk: None, error: None });
+            .defer_io_resp(IoResp::Loaded { sky_top: None, pos, chunk: None, error: None });
     }
     let queued = srv.server.overworld().world.io_backlog_len();
     assert!(queued > 16, "the queue must be past one tick's cap ({queued})");

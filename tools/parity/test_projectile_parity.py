@@ -194,6 +194,8 @@ def main():
     parser.add_argument('--count', type=int, default=2000, help='cases to generate')
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--build', help='work directory (default: .local/parity/projectile-parity-<seed>)')
+    parser.add_argument('--trace-rng', action='store_true',
+                        help='also write and verify the per-stream RNG draw traces ({oracle,probe}-rng.trace)')
     args = parser.parse_args()
     generated = cases(args.count, args.seed)
     build = Path(args.build) if args.build else oracle.CACHE / f'projectile-parity-{args.seed}'
@@ -202,9 +204,16 @@ def main():
     cases_path.write_text(''.join(json.dumps(c) + '\n' for c in generated), encoding='utf-8')
     release = pin.target()
     try:
-        oracle.differential('projectile-parity', 'VanillaProjectileOracle', 'projectile', build, cases_path)
+        oracle.differential('projectile-parity', 'VanillaProjectileOracle', 'projectile', build, cases_path,
+                            trace=args.trace_rng)
     except AssertionError:
         pass
+    trace_divergences = []
+    if args.trace_rng:
+        try:
+            oracle.verify_draw_traces(build / 'oracle-rng.trace', build / 'probe-rng.trace')
+        except (AssertionError, OSError) as error:
+            trace_divergences.append(str(error))
     oracle_text = (build / 'oracle.txt').read_text(encoding='utf-8', errors='replace')
     probe_text = (build / 'probe.txt').read_text(encoding='utf-8', errors='replace')
     left, right = oracle.split_cases(oracle_text), oracle.split_cases(probe_text)
@@ -222,10 +231,12 @@ def main():
         per_op[op_of(case)] = (total + 1, bad + (i in differing))
     for name, (total, bad) in sorted(per_op.items()):
         print(f'  {name}: {total - bad}/{total}')
+    for divergence in trace_divergences:
+        print(f'rng trace: {divergence}')
     total = len(generated)
     print(f'{release}: {total - len(differing)}/{total} compared cases match ({len(differing)} behaviour mismatches; '
           f'{len(tolerated)} flight cases match only within the feet bound {FEET_TOLERANCE:g})')
-    raise SystemExit(1 if differing else 0)
+    raise SystemExit(1 if differing or trace_divergences else 0)
 
 
 if __name__ == '__main__':

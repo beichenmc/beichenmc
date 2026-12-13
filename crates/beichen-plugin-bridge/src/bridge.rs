@@ -25,13 +25,14 @@ use beichen_plugin_host::{Event, EventKind as WitKind, GuiClickResult};
 use beichen_player::PortalKind;
 use wit::events as ev;
 
+use super::{HostPtr, host_ptr};
+use beichen_menu::{FurnaceKind, MenuKind};
 use beichen_state::hooks::{
-    AcquireTradeInfo, DamageInfo, DeathInfo, DeathOutcome, EnchantOffer, EventKind, EventMask,
-    GameHooks, GuiClick, HostOps, PluginProfileStats, PotionEffectAction, RespawnChoice,
+    AcquireTradeInfo, DamageInfo, DeathInfo, DeathOutcome, EnchantOffer, EnchantPreviewOffer,
+    EventKind, EventMask, GameHooks, GuiClick, HostOps, PluginProfileStats, PotionEffectAction,
+    RespawnChoice,
 };
 use beichen_state::level::LevelId;
-use beichen_menu::{FurnaceKind, MenuKind};
-use super::{HostPtr, host_ptr};
 
 use super::Plugins;
 use super::ctx::{block_state_string, stack_from_bytes, stack_to_bytes};
@@ -2313,6 +2314,53 @@ impl GameHooks for PluginGame {
         }
     }
 
+    fn on_hot_save(&mut self, host: &mut dyn HostOps) -> Vec<(String, Vec<u8>)> {
+        let sp: HostPtr = host_ptr(host);
+        let mut out = match beichen_fault::recoverable(|| self.plugins.save_hot_restart_states(sp))
+        {
+            Ok(states) => states,
+            Err(msg) => {
+                tracing::error!("plugin on_hot_save panicked: {msg}");
+                Vec::new()
+            }
+        };
+        if let Some(g) = self.inner.as_mut() {
+            match beichen_fault::recoverable(|| g.on_hot_save(host)) {
+                Ok(inner_states) => out.extend(inner_states),
+                Err(msg) => tracing::error!("inner mode on_hot_save panicked: {msg}"),
+            }
+        }
+        // One sanitized, order-preserving list for both sources: WASM guest
+        // entries (already capped by PluginHost) come first, then native
+        // inner-mode entries; duplicate ids keep the first entry, oversized
+        // / excess blobs are dropped. Bounds a native inner mode that
+        // returns unbounded state exactly like a misbehaving guest.
+        beichen_plugin_host::sanitize_plugin_hot_states(out)
+    }
+
+    fn on_hot_restore(&mut self, host: &mut dyn HostOps, states: &[(String, Vec<u8>)]) {
+        if states.is_empty() {
+            return;
+        }
+        // Sanitize once so the WASM host and the native inner mode see the
+        // same bounded, deduplicated pairs (first entry per plugin wins).
+        let states = beichen_plugin_host::sanitize_plugin_hot_states(states.to_vec());
+        if states.is_empty() {
+            return;
+        }
+        let sp: HostPtr = host_ptr(host);
+        if let Err(msg) = beichen_fault::recoverable(|| {
+            self.plugins.restore_hot_restart_states(sp, &states)
+        }) {
+            tracing::error!("plugin on_hot_restore panicked: {msg}");
+        }
+        if let Some(g) = self.inner.as_mut()
+            && let Err(msg) = beichen_fault::recoverable(|| g.on_hot_restore(host, &states))
+        {
+            tracing::error!("inner mode on_hot_restore panicked: {msg}");
+        }
+    }
+
     // ---- pure forwarders (the wrapped mode must keep its behavior) ----
 
     fn on_gamemode_change(&mut self, host: &mut dyn HostOps, player: i32, mode: i32) {
@@ -2679,6 +2727,34 @@ impl GameHooks for PluginGame {
             return !r.cancelled;
         }
         true
+    }
+
+    fn on_enchant_offers(
+        &mut self,
+        host: &mut dyn HostOps,
+        offers: &[EnchantPreviewOffer],
+    ) -> Vec<bool> {
+        let mut verdicts = self
+            .inner
+            .as_mut()
+            .map(|g| g.on_enchant_offers(host, offers))
+            .unwrap_or_else(|| vec![true; offers.len()]);
+        let wit_offers: Vec<beichen_plugin_host::EnchantPreviewOffer> = offers
+            .iter()
+            .map(|o| beichen_plugin_host::EnchantPreviewOffer {
+                shelves: o.shelves,
+                hint: o.hint.clone(),
+            })
+            .collect();
+        let guest = self
+            .plugins
+            .enchant_offers_allowed(host_ptr(host), &wit_offers);
+        for (slot, verdict) in verdicts.iter_mut().zip(guest.iter()) {
+            if !*verdict {
+                *slot = false;
+            }
+        }
+        verdicts
     }
 
     fn on_prepare_anvil(

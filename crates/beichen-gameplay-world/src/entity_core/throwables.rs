@@ -38,7 +38,7 @@ pub(super) fn tick_llama_spit(server: &mut beichen_state::ServerState, eid: i32,
     // `LlamaSpit.tick` runs `super.tick()` first (`LlamaSpit`): `checkLeftOwner` on the tick-start box.
     check_left_owner(server, eid, pre_pos, pre_vel);
     // `super.tick()` (`LlamaSpit`) runs `updateFluidInteraction` before `updateRotation`: the currents apply first.
-    crate::fluid_push::projectile(server, eid, true);
+    crate::fluid_push::projectile(server, eid, true, pre_pos);
     {
         let Some(e) = server.entity_of_mut(eid) else {
             return;
@@ -200,7 +200,7 @@ pub(super) fn tick_throwable(server: &mut beichen_state::ServerState, eid: i32, 
         (e.x_rot, e.y_rot) = mc_rules::projectile::facing(e.x_rot, e.y_rot, e.vel);
     }
     // `super.tick()` (ThrowableProjectile) runs `updateFluidInteraction` after `updateRotation`.
-    crate::fluid_push::projectile(server, eid, true);
+    crate::fluid_push::projectile(server, eid, true, pre_pos);
     // Entity hit wins over block hit at equal distance (vanilla resolves
     // nearest of the two; entity scan first is the common case).
     let entity = throwable_entity_hit(server, eid);
@@ -702,15 +702,14 @@ pub(super) fn egg_hatch(server: &mut beichen_state::ServerState, eid: i32) {
         _ => return,
     };
     // `ThrownEgg.onHit` (`ThrownEgg`): `random.nextInt(8) == 0` hatches; only then does
-    // `random.nextInt(32) == 0` make it four. The second draw happens only after a hatch, as in vanilla.
-    let Some(hatch) = server.entity_random(eid).map(|r| r.next_int(8)) else {
+    // `random.nextInt(32) == 0` make it four. The second draw happens only after a hatch, as in vanilla
+    // (`mc_rules::projectile::egg_hatch_count` runs both rolls on the egg's own stream).
+    let Some(count) = server.entity_random(eid).map(|r| mc_rules::projectile::egg_hatch_count(r)) else {
         return;
     };
-    if hatch != 0 {
+    if count == 0 {
         return;
     }
-    let four = server.entity_random(eid).map(|r| r.next_int(32)).unwrap_or(1);
-    let count = if four == 0 { 4 } else { 1 };
     let variant = hatch_chicken_variant(&stack);
     // `chicken.snapTo(this.getX(), this.getY(), this.getZ(), this.getYRot(),
     // 0.0F)` (`ThrownEgg`) then
@@ -938,6 +937,45 @@ fn resolve_owner_uuid(server: &beichen_state::ServerState, owner_uuid: Option<uu
         })
 }
 
+/// `ThrownEnderpearl.onHit`'s portal particles (`ThrownEnderpearl`): 32
+/// particles, each drawing a `nextDouble` y-offset roll and two
+/// `nextGaussian` velocity rolls on the pearl's own `Entity.random` stream
+/// (`mc_rules::projectile::pearl_portal_particle_draws`). The draws run
+/// unconditionally — vanilla sends the burst whether or not the owner
+/// travels — and after the endermite roll on the player-owner arm, as in
+/// vanilla's `onHit` order.
+fn pearl_portal_particles(server: &mut beichen_state::ServerState, eid: i32) {
+    let Some((pos, level)) = server.entity_of(eid).map(|e| (e.pos, e.level)) else {
+        return;
+    };
+    let Some(draws) = server
+        .entity_random(eid)
+        .map(|rng| mc_rules::projectile::pearl_portal_particle_draws(rng))
+    else {
+        return;
+    };
+    // Send a single burst, not a player scan and packet per sample.
+    let count = draws.len();
+    let n = count as f64;
+    let (mut y, mut xx, mut zz) = (0.0, 0.0, 0.0);
+    for (height, vx, vz) in draws {
+        y += height;
+        xx += vx * vx;
+        zz += vz * vz;
+    }
+    send_particles_at(
+        server,
+        level,
+        Vec3::new(pos.x, pos.y + 2.0 * y / n, pos.z),
+        ParticleOptions::named("minecraft:portal", ParticleData::None),
+        count as i32,
+        Vec3::new((xx / n).sqrt() * 0.02, 1.0 / 3.0_f64.sqrt(), (zz / n).sqrt() * 0.02),
+        0.0,
+        false,
+        None,
+    );
+}
+
 /// `ThrownEnderpearl.onHit`'s teleport half for the pearl `eid` landing at `dest` (also the testkit seam).
 pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: Vec3) {
     let owner = server
@@ -946,7 +984,10 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
     if let Some(e) = server.entity_of_mut(eid) {
         e.removed = true;
     }
-    let Some(owner) = owner else { return };
+    let Some(owner) = owner else {
+        pearl_portal_particles(server, eid);
+        return;
+    };
     let pearl_level = server.entity_level(eid);
     if server.players().players.contains_key(&owner) {
         // `isAllowedToTeleportOwner` (`ThrownEnderpearl`):
@@ -959,6 +1000,7 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
             p.dead || p.disconnected || (server.player_level(owner) == pearl_level && p.sleeping_pos.is_some())
         });
         if refused {
+            pearl_portal_particles(server, eid);
             return;
         }
     } else if server.entity_of(owner).is_some() {
@@ -970,6 +1012,7 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
         // `canUsePortal(true)` (a dead, removed, dragon or wither owner
         // refuses; passengers are allowed because of `ignorePassenger`).
         if !pearl_owner_can_travel(server, owner, pearl_level) {
+            pearl_portal_particles(server, eid);
             return;
         }
         // `if (this.isOnPortalCooldown()) owner.setPortalCooldown()` (`ThrownEnderpearl`):
@@ -1058,8 +1101,10 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
             1.0,
             1.0,
         );
+        pearl_portal_particles(server, eid);
         return;
     } else {
+        pearl_portal_particles(server, eid);
         return;
     }
     // `ThrownEnderpearl.onHit`'s endermite roll
@@ -1230,6 +1275,7 @@ pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: V
             actor: owner,
         });
     }
+    pearl_portal_particles(server, eid);
 }
 
 /// `ThrownExperienceBottle.onHit` (`ThrownExperienceBottle`): the

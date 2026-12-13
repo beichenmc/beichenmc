@@ -1,5 +1,6 @@
 //! `NoiseChunk` cell interpolation (`NoiseChunk`).
 
+#[cfg(test)]
 use rustc_hash::FxHashMap;
 
 use mc_data::block::BlockState;
@@ -9,7 +10,481 @@ use crate::aquifer::{
     SampleVolume,
 };
 use crate::blender::{BlendOutput, Blender, CarvingFilter};
-use crate::density::{BinaryKind, BlendSamples, DensityFunction, FunctionContext, Node, UnaryKind};
+use crate::density::{
+    Axis, BinaryKind, BlendSamples, DensityFunction, FunctionContext, Node, UnaryKind,
+};
+
+/// Direction of a node's value as the block Y coordinate varies at fixed
+/// `(x, z)` (bulk column fills), classified structurally at wrap time.
+/// `Any` means monotone with a direction fixed only by runtime signs of
+/// Y-constant factors; endpoint ranges are valid for every non-`None` arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YDir {
+    None,
+    Inc,
+    Dec,
+    Const,
+    Any,
+}
+
+fn ydir_flip(d: YDir) -> YDir {
+    match d {
+        YDir::Inc => YDir::Dec,
+        YDir::Dec => YDir::Inc,
+        other => other,
+    }
+}
+
+/// Pointwise sum / min / max combination of two Y-monotone directions.
+fn ydir_combine(a: YDir, b: YDir) -> YDir {
+    match (a, b) {
+        (YDir::Const, other) | (other, YDir::Const) => other,
+        (YDir::Inc, YDir::Inc) => YDir::Inc,
+        (YDir::Dec, YDir::Dec) => YDir::Dec,
+        _ => YDir::None,
+    }
+}
+
+/// Per-`DensityFunction` bulk-column plan, built once in [`wrap_df`] from the
+/// compiler's `depends_on_axis` table plus the wrap assignment. Looked up by
+/// `(df.min_v allocation, wraps allocation)` because fills receive only
+/// `(&DensityFunction, &[WrapKind])`.
+struct BulkPlan {
+    /// A Y-independent subtree using only identity and UniformY wraps may be
+    /// evaluated once per column and replicated over Y, bit-exact.
+    const_y: Vec<bool>,
+    /// Structural Y-monotonicity at fixed `(x, z)`; endpoint values bound the
+    /// value over any Y interval when this is not `None`.
+    y_mono: Vec<YDir>,
+    /// Subtree may be point-evaluated (endpoint probes) during a slice fill:
+    /// every wrap is `Identity`/`UniformY`/`CacheOnce` and no blend,
+    /// beardifier or interpolated node occurs.
+    point_safe: Vec<bool>,
+}
+
+type BulkPlanKey = (usize, usize);
+
+fn bulk_plan_key(df: &DensityFunction, wraps: &[WrapKind]) -> BulkPlanKey {
+    (
+        df.min_v.as_ptr() as usize,
+        wraps.as_ptr() as usize,
+    )
+}
+
+/// Stable identity of a compiled graph for [`BulkPlanCache`]: the `min_v`
+/// allocation address. A cache entry holds an `Arc` clone of just that
+/// allocation, so it stays alive (and cannot be recycled by a different
+/// graph) for exactly as long as the entry exists; dropping the entry drops
+/// the clone. Retaining only the `min_v` Arc — not a whole
+/// `DensityFunction` clone — keeps the pointer key sound without also
+/// pinning the graph's beardifier and side tables in the cache.
+fn bulk_graph_key(df: &DensityFunction) -> usize {
+    df.min_v.as_ptr() as usize
+}
+
+/// Wrap-layout category of one node. [`build_bulk_plan`] depends only on
+/// these categories, never on the per-chunk slot ids inside the variants,
+/// so a plan built for one chunk's wraps is reusable by another chunk whose
+/// wraps differ only in ids.
+fn wrap_category(wrap: &WrapKind) -> u8 {
+    match wrap {
+        WrapKind::Identity => 0,
+        WrapKind::Interpolator(_) => 1,
+        WrapKind::CacheOnce(_) => 2,
+        WrapKind::UniformY(_) => 3,
+    }
+}
+
+fn bulk_signature_matches(signature: &[u8], wraps: &[WrapKind]) -> bool {
+    signature.len() == wraps.len()
+        && signature
+            .iter()
+            .zip(wraps)
+            .all(|(&cat, wrap)| cat == wrap_category(wrap))
+}
+
+struct BulkPlanEntry {
+    /// Held so the graph key (its `min_v` allocation) cannot be recycled
+    /// while this entry is cached. Never read back — that is the point.
+    #[allow(dead_code)]
+    min_v: std::sync::Arc<[f32]>,
+    signature: Vec<u8>,
+    plan: std::sync::Arc<BulkPlan>,
+}
+
+#[derive(Default)]
+struct BulkPlanCacheInner {
+    by_graph: rustc_hash::FxHashMap<usize, Vec<BulkPlanEntry>>,
+}
+
+/// Cross-chunk bulk-plan reuse, owned by `RandomState` (one per world/seed):
+/// the first `NoiseChunk` built against a graph pays the
+/// [`build_bulk_plan`] allocation, later chunks clone the `Arc` instead of
+/// rebuilding three per-node vectors per wrapped function.
+pub(crate) struct BulkPlanCache {
+    inner: std::sync::Mutex<BulkPlanCacheInner>,
+}
+
+impl BulkPlanCache {
+    /// Cap on cached graphs; beyond it the cache is cleared wholesale
+    /// (entries `Arc`s already handed to live chunks stay valid). Bounds the
+    /// graph clones a long-lived `RandomState` accumulates over custom
+    /// datapack compiles.
+    const MAX_GRAPHS: usize = 256;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(BulkPlanCacheInner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BulkPlanCacheInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get_or_build(
+        &self,
+        df: &DensityFunction,
+        wraps: &[WrapKind],
+    ) -> std::sync::Arc<BulkPlan> {
+        let key = bulk_graph_key(df);
+        {
+            let inner = self.lock();
+            if let Some(entries) = inner.by_graph.get(&key) {
+                for entry in entries {
+                    if bulk_signature_matches(&entry.signature, wraps) {
+                        return entry.plan.clone();
+                    }
+                }
+            }
+        }
+        // Build outside the lock; a racing thread may win the insert, in
+        // which case its plan is returned and this build is dropped.
+        let plan = std::sync::Arc::new(build_bulk_plan(df, wraps));
+        let signature: Vec<u8> = wraps.iter().map(wrap_category).collect();
+        let mut inner = self.lock();
+        if let Some(entries) = inner.by_graph.get(&key) {
+            for entry in entries {
+                if bulk_signature_matches(&entry.signature, wraps) {
+                    return entry.plan.clone();
+                }
+            }
+        }
+        if !inner.by_graph.contains_key(&key) && inner.by_graph.len() >= Self::MAX_GRAPHS {
+            inner.by_graph.clear();
+        }
+        inner.by_graph.entry(key).or_default().push(BulkPlanEntry {
+            min_v: df.min_v.clone(),
+            signature,
+            plan: plan.clone(),
+        });
+        plan
+    }
+}
+
+impl Default for BulkPlanCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Children of `node` written into `out` (at most 4); `IntervalSelect`
+/// functions and spline coordinates are handled by callers directly.
+fn small_children(node: &Node, out: &mut [u32; 4]) -> usize {
+    match node {
+        Node::Unary(_, a)
+        | Node::BinaryConst(_, a, _, _)
+        | Node::Clamp { input: a, .. }
+        | Node::Slice { input: a, .. }
+        | Node::BlendDensity(a)
+        | Node::Cache(a)
+        | Node::Interpolated { input: a, .. } => {
+            out[0] = *a;
+            1
+        }
+        Node::Binary(_, a, b) | Node::Pow { base: a, exponent: b } => {
+            out[0] = *a;
+            out[1] = *b;
+            2
+        }
+        Node::Round { input: a, multiple: b, .. } => {
+            out[0] = *a;
+            out[1] = *b;
+            2
+        }
+        Node::Lerp { alpha, first, second } => {
+            out[0] = *alpha;
+            out[1] = *first;
+            out[2] = *second;
+            3
+        }
+        Node::RangeChoice {
+            input,
+            when_in_range,
+            when_out_of_range,
+            ..
+        } => {
+            out[0] = *input;
+            out[1] = *when_in_range;
+            out[2] = *when_out_of_range;
+            3
+        }
+        Node::FindTopSurface {
+            density, upper_bound, ..
+        } => {
+            out[0] = *density;
+            out[1] = *upper_bound;
+            2
+        }
+        Node::Noise { shift_x, shift_z, .. } => {
+            let mut n = 0;
+            if let Some(s) = shift_x {
+                out[n] = *s;
+                n += 1;
+            }
+            if let Some(s) = shift_z {
+                out[n] = *s;
+                n += 1;
+            }
+            n
+        }
+        Node::IntervalSelect { .. } | Node::Spline(_) => usize::MAX,
+        Node::Constant(_)
+        | Node::Gradient { .. }
+        | Node::Shift { .. }
+        | Node::BlendAlpha
+        | Node::BlendOffset
+        | Node::Beardifier
+        | Node::OldBlendedNoise(_)
+        | Node::EndIsland(_)
+        | Node::DistanceToPoint { .. } => 0,
+    }
+}
+
+fn build_bulk_plan(df: &DensityFunction, wraps: &[WrapKind]) -> BulkPlan {
+    use crate::density::TilingMode;
+    let n = df.node_count();
+    let mut safe = vec![false; n];
+    let mut point_safe = vec![false; n];
+    let mut const_y = vec![false; n];
+    let mut mono_finite = vec![false; n];
+    let mut y_mono = vec![YDir::None; n];
+    let mut kids = [0u32; 4];
+    for i in 0..n {
+        let idx = i as u32;
+        let node = df.node(idx);
+        // Categories whose point value can depend on chunk blend state or
+        // position-scanning state beyond the node graph itself; excluded
+        // from both safety classes regardless of `depends_on_axis`.
+        let blendy = matches!(
+            node,
+            Node::BlendAlpha
+                | Node::BlendOffset
+                | Node::BlendDensity(_)
+                | Node::Beardifier
+                | Node::Interpolated { .. }
+        );
+        let mut child_ok = |flags: &[bool]| -> bool {
+            match node {
+                Node::IntervalSelect { input, functions, .. } => {
+                    flags[*input as usize] && functions.iter().all(|&f| flags[f as usize])
+                }
+                Node::Spline(sp) => sp
+                    .headers
+                    .iter()
+                    .all(|h| flags[h.coordinate as usize]),
+                _ => {
+                    let c = small_children(node, &mut kids);
+                    kids[..c].iter().all(|&ch| flags[ch as usize])
+                }
+            }
+        };
+        // UniformY has a point value keyed by (x,z), so an invariant
+        // parent can reuse it without disturbing a CacheOnce array.
+        safe[i] = matches!(wraps[i], WrapKind::Identity | WrapKind::UniformY(_))
+            && !blendy && child_ok(&safe);
+        point_safe[i] = matches!(
+            wraps[i],
+            WrapKind::Identity | WrapKind::UniformY(_) | WrapKind::CacheOnce(_)
+        ) && !blendy
+            && child_ok(&point_safe);
+        const_y[i] = safe[i] && !df.depends_on_axis(idx, Axis::Y);
+        // Provably-finite guard for endpoint pruning, hereditary over every
+        // child: the node's own compiler bounds must be finite and it must
+        // never produce NaN, no descendant may break finiteness either, a
+        // `BinaryConst` constant must be finite, and a `Lerp` alpha must be
+        // bounded. Heredity matters through `Min`/`Max`, which mask a NaN
+        // operand (`min(NaN, 10) == 10`): `min(0 * (100 * big_ramp), 10)` is
+        // `10, 0, 10` over Y although both masked endpoints are finite, so
+        // finite endpoints alone do not bound the interior. Finite subtrees
+        // keep their direction claims below.
+        let mut finite = df.min_value(idx).is_finite()
+            && df.max_value(idx).is_finite()
+            && !df.may_be_nan(idx);
+        if let Node::BinaryConst(_, _, c, _) = node {
+            if !c.is_finite() {
+                finite = false;
+            }
+        }
+        if let Node::Lerp { alpha, .. } = node {
+            if !df.min_value(*alpha).is_finite() || !df.max_value(*alpha).is_finite() {
+                finite = false;
+            }
+        }
+        mono_finite[i] = finite && child_ok(&mono_finite);
+        y_mono[i] = if const_y[i] {
+            YDir::Const
+        } else if matches!(wraps[i], WrapKind::UniformY(_))
+            && point_safe[i] && !df.depends_on_axis(idx, Axis::Y)
+        {
+            // A CacheOnce descendant prevents bulk replication, but
+            // UniformY's point value still has no Y dependency.
+            YDir::Const
+        } else {
+            match node {
+                Node::Constant(_) => YDir::Const,
+                Node::Gradient {
+                    axis,
+                    tiling,
+                    from_coordinate,
+                    to_coordinate,
+                    from_value,
+                    to_value,
+                } => {
+                    if *axis != Axis::Y {
+                        YDir::Const
+                    } else if *tiling == TilingMode::ClampToEdge
+                        && *from_coordinate < *to_coordinate
+                        && from_value.is_finite()
+                        && to_value.is_finite()
+                        && (to_value - from_value).is_finite()
+                    {
+                        if from_value < to_value {
+                            YDir::Inc
+                        } else if from_value > to_value {
+                            YDir::Dec
+                        } else {
+                            YDir::Const
+                        }
+                    } else {
+                        YDir::None
+                    }
+                }
+                Node::Slice { axis, input, .. } => {
+                    if *axis == Axis::Y {
+                        YDir::Const
+                    } else {
+                        y_mono[*input as usize]
+                    }
+                }
+                Node::Cache(input) => y_mono[*input as usize],
+                Node::Unary(UnaryKind::Negate, a) => ydir_flip(y_mono[*a as usize]),
+                Node::BinaryConst(kind, other, c, value_is_left) => {
+                    let d = y_mono[*other as usize];
+                    if !c.is_finite() {
+                        YDir::None
+                    } else {
+                        match (kind, *value_is_left) {
+                            (BinaryKind::Add, _) => d,
+                            (BinaryKind::Sub, false) => d,
+                            (BinaryKind::Sub, true) => ydir_flip(d),
+                            (BinaryKind::Mul, _) => {
+                                if *c == 0.0 {
+                                    // `0 * x` is a constant `0` only for
+                                    // finite `x`: `0 * inf` / `0 * NaN` is
+                                    // NaN, and a non-monotone `x` can be
+                                    // finite at both endpoints yet non-finite
+                                    // in between (e.g. division by a ramp
+                                    // crossing zero). Claiming `Const` for a
+                                    // `None` operand would prune on endpoints
+                                    // that do not bound the interior. For a
+                                    // monotone operand the finite-endpoint
+                                    // checks at every consumer keep this
+                                    // sound (finite endpoints of a monotone
+                                    // node bound its interior).
+                                    if d == YDir::None {
+                                        YDir::None
+                                    } else {
+                                        YDir::Const
+                                    }
+                                } else if *c > 0.0 {
+                                    d
+                                } else {
+                                    ydir_flip(d)
+                                }
+                            }
+                            (BinaryKind::Div, false) => {
+                                if *c == 0.0 {
+                                    YDir::None
+                                } else if *c > 0.0 {
+                                    d
+                                } else {
+                                    ydir_flip(d)
+                                }
+                            }
+                            (BinaryKind::Div, true) => YDir::None,
+                            (BinaryKind::Min | BinaryKind::Max, _) => d,
+                        }
+                    }
+                }
+                Node::Binary(kind, a, b) => {
+                    let (da, db) = (y_mono[*a as usize], y_mono[*b as usize]);
+                    match kind {
+                        BinaryKind::Add => ydir_combine(da, db),
+                        BinaryKind::Sub => ydir_combine(da, ydir_flip(db)),
+                        BinaryKind::Mul => {
+                            // `Const * monotone` is monotone with a sign
+                            // fixed only per column (`Any`); `Const * None`
+                            // is NOT monotone — a non-monotone factor stays
+                            // non-monotone under a non-zero constant scale,
+                            // and a zero-valued constant factor still maps
+                            // non-finite interior values to NaN. The old
+                            // `Const || _ => Any` arm claimed endpoint
+                            // bounding for exactly those interiors.
+                            match (da, db) {
+                                (YDir::Const, YDir::Const) => YDir::Const,
+                                (YDir::Const, YDir::Inc | YDir::Dec | YDir::Any)
+                                | (YDir::Inc | YDir::Dec | YDir::Any, YDir::Const) => {
+                                    YDir::Any
+                                }
+                                _ => YDir::None,
+                            }
+                        }
+                        BinaryKind::Div => {
+                            // Symmetric to `Mul`: only a monotone numerator
+                            // over a Y-constant denominator is monotone
+                            // (`Any`, the denominator's sign being fixed per
+                            // column). `None / Const` was previously claimed
+                            // `Any`, which is unsound for the same reason.
+                            match (da, db) {
+                                (YDir::Const, YDir::Const) => YDir::Const,
+                                (YDir::Inc | YDir::Dec | YDir::Any, YDir::Const) => {
+                                    YDir::Any
+                                }
+                                _ => YDir::None,
+                            }
+                        }
+                        BinaryKind::Min | BinaryKind::Max => ydir_combine(da, db),
+                    }
+                }
+                Node::Clamp { input, min, max } => {
+                    if min.is_finite() && max.is_finite() && min <= max {
+                        y_mono[*input as usize]
+                    } else {
+                        YDir::None
+                    }
+                }
+                _ => YDir::None,
+            }
+        };
+        if !mono_finite[i] {
+            y_mono[i] = YDir::None;
+        }
+    }
+    BulkPlan { const_y, y_mono, point_safe }
+}
 use crate::mth;
 use crate::random_state::{PrelimCache, RandomState};
 
@@ -328,8 +803,19 @@ struct NoiseInterp {
     cell_noise_min_y: i32,
     first_cell_x: i32,
     first_cell_z: i32,
-    /// Chunk-local front of `prelim_cache`; hits here take no lock.
-    prelim_local: FxHashMap<i64, i32>,
+    /// Chunk-local front of `prelim_cache`: a coordinate-tagged
+    /// direct-mapped compact spatial window (hits here take no lock).
+    prelim_window: PrelimWindow,
+    /// Bulk-column plans registered by [`wrap_df`], keyed by
+    /// [`bulk_plan_key`]; fills look them up through `bulk_plan_memo`.
+    /// Plans are `Arc`s shared with the `RandomState`-owned
+    /// [`BulkPlanCache`], so registering a wrap clones an `Arc`, not the
+    /// per-node plan vectors.
+    bulk_plans: Vec<(BulkPlanKey, std::sync::Arc<BulkPlan>)>,
+    bulk_plan_memo: Option<(BulkPlanKey, usize)>,
+    /// Cross-chunk plan cache shared with every chunk of the same
+    /// `RandomState` (see [`BulkPlanCache`]).
+    bulk_plan_cache: std::sync::Arc<BulkPlanCache>,
     /// The in-cell offsets of a cell's points in `select_cell_yz`'s order ([`cell_point_order`]).
     cell_points: std::borrow::Cow<'static, [[i32; 3]]>,
     /// Per-column hoisted 3D `NoiseStackColumn` & `BlendedNoiseColumn` caches for runtime
@@ -383,7 +869,63 @@ fn column_as_long(x: i32, z: i32) -> i64 {
     (x as u32 as i64) | ((z as u32 as i64) << 32)
 }
 
+/// One direct-mapped slot of [`PrelimWindow`]; `key` is the full
+/// `column_as_long(qx, qz)` tag, so a hash collision can never alias a
+/// different column (negative coordinates tag identically).
+#[derive(Clone, Copy)]
+struct PrelimSlot {
+    key: i64,
+    value: i32,
+    valid: bool,
+}
+
+const PRELIM_EMPTY_SLOT: PrelimSlot = PrelimSlot { key: 0, value: 0, valid: false };
+
+/// Chunk-local front cache for `prelim_cache` (H1 locality experiment):
+/// 64 coordinate-tagged direct-mapped slots sized for the quart columns a
+/// chunk (plus aquifer neighbours) actually revisits. A collision simply
+/// evicts and falls through to the shared cache, which is re-consulted on
+/// every miss, so values are identical to the former hash-map front.
+struct PrelimWindow {
+    slots: [PrelimSlot; 64],
+}
+
+fn prelim_slot_index(key: i64) -> usize {
+    let mut h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 29;
+    (h & 63) as usize
+}
+
+impl PrelimWindow {
+    fn get(&self, key: i64) -> Option<i32> {
+        let slot = &self.slots[prelim_slot_index(key)];
+        (slot.valid && slot.key == key).then_some(slot.value)
+    }
+
+    fn insert(&mut self, key: i64, value: i32) {
+        self.slots[prelim_slot_index(key)] = PrelimSlot { key, value, valid: true };
+    }
+}
+
 impl NoiseInterp {
+    fn bulk_plan(
+        &mut self,
+        df: &DensityFunction,
+        wraps: &[WrapKind],
+    ) -> Option<&BulkPlan> {
+        let key = bulk_plan_key(df, wraps);
+        if let Some((memo_key, index)) = self.bulk_plan_memo && memo_key == key {
+            return Some(self.bulk_plans[index].1.as_ref());
+        }
+        // Reverse scan: if a dropped `WrappedFn`'s allocations were recycled
+        // for a newer wrap, its stale entry must not shadow the live one.
+        // (Within a chunk every registered wrap outlives the chunk, so keys
+        // are unique there.)
+        let index = self.bulk_plans.iter().rposition(|(k, _)| *k == key)?;
+        self.bulk_plan_memo = Some((key, index));
+        Some(self.bulk_plans[index].1.as_ref())
+    }
+
     fn ctx(&self) -> FunctionContext {
         FunctionContext {
             x: self.cell_start_block_x + self.in_cell_x,
@@ -563,6 +1105,51 @@ fn blend_fill(parts: &mut NoiseInterp, df: &DensityFunction, wraps: &[WrapKind],
     }
 }
 
+/// Point-evaluate `input` at column Y-index `y_idx` (the `slice_for_index`
+/// state-setting point evals already used by the fallbacks).
+fn eval_at_y_index(
+    parts: &mut NoiseInterp,
+    df: &DensityFunction,
+    wraps: &[WrapKind],
+    input: u32,
+    y_idx: i32,
+) -> f32 {
+    let ctx = slice_for_index(parts, y_idx);
+    eval_wrapped(parts, df, wraps, input, ctx)
+}
+
+/// Endpoint values `(v_lo, v_hi)` of a structurally Y-monotone input over
+/// the sorted masked Y-indices `active`, or `None` when pruning is not
+/// eligible (blended chunk, non-monotone or non-point-safe input, or a
+/// non-finite endpoint). Monotonicity makes the endpoints bound every
+/// intermediate active value, so branch selection from the range is exact.
+/// Callers on the straddling path reuse these values instead of
+/// re-evaluating the endpoints inside a column fill.
+fn masked_y_endpoint_range(
+    parts: &mut NoiseInterp,
+    df: &DensityFunction,
+    wraps: &[WrapKind],
+    input: u32,
+    active: &[u8],
+) -> Option<(f32, f32)> {
+    if parts.blend.is_some() || active.is_empty() {
+        return None;
+    }
+    let plan = parts.bulk_plan(df, wraps)?;
+    if plan.y_mono[input as usize] == YDir::None || !plan.point_safe[input as usize] {
+        return None;
+    }
+    let lo = active[0];
+    let hi = *active.last().unwrap();
+    let v_lo = eval_at_y_index(parts, df, wraps, input, lo as i32);
+    let v_hi = if hi == lo {
+        v_lo
+    } else {
+        eval_at_y_index(parts, df, wraps, input, hi as i32)
+    };
+    (v_lo.is_finite() && v_hi.is_finite()).then_some((v_lo, v_hi))
+}
+
 fn slice_for_index(parts: &mut NoiseInterp, cell_y_index: i32) -> FunctionContext {
     parts.cell_start_block_y = (cell_y_index + parts.cell_noise_min_y) * parts.cell_height;
     parts.interpolation_counter += 1;
@@ -727,6 +1314,21 @@ fn fill_identity_masked(
     active: &[u8],
     out: &mut [f32],
 ) {
+    // Axis-aware specialization: a Y-invariant, identity-wrapped subtree
+    // (no blend/beardifier/interpolated nodes by plan construction) has one
+    // value for the whole column; evaluate it once at the first active Y.
+    if active.len() >= 2 {
+        if let Some(plan) = parts.bulk_plan(df, wraps) {
+            if plan.const_y[idx as usize] {
+                let ctx = slice_for_index(parts, active[0] as i32);
+                let v = eval_wrapped(parts, df, wraps, idx, ctx);
+                for &y in active {
+                    out[y as usize] = v;
+                }
+                return;
+            }
+        }
+    }
     if parts.blend.is_some() {
         match df.node(idx) {
             Node::BlendAlpha | Node::BlendOffset => {
@@ -1101,8 +1703,48 @@ fn fill_identity_masked(
                 *when_in_range,
                 *when_out_of_range,
             );
+            // Generalized height-range pruning: a Y-monotone input whose
+            // endpoint range over the active Ys lies wholly inside (or
+            // wholly outside) the choice interval selects one branch for
+            // the entire masked column.
+            let endpoints = masked_y_endpoint_range(parts, df, wraps, input, active);
+            if let Some((v_lo, v_hi)) = endpoints {
+                let (r_lo, r_hi) = (v_lo.min(v_hi), v_lo.max(v_hi));
+                if r_lo >= min && r_hi < max {
+                    fill_wrapped_masked(parts, df, wraps, in_range, active, out);
+                    return;
+                }
+                if r_hi < min || r_lo >= max {
+                    fill_wrapped_masked(parts, df, wraps, out_range, active, out);
+                    return;
+                }
+            }
             let mut sel = [0.0f32; 64];
-            fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+            match endpoints {
+                // Straddling thresholds: the endpoints were already
+                // point-evaluated above, so fill only the interior active
+                // lanes and place the endpoint values directly instead of
+                // paying for them again inside the column fill. Endpoint
+                // Y positions still go through branch selection below with
+                // exactly those values.
+                Some((v_lo, v_hi)) => {
+                    sel[active[0] as usize] = v_lo;
+                    sel[*active.last().unwrap() as usize] = v_hi;
+                    if active.len() > 2 {
+                        fill_wrapped_masked(
+                            parts,
+                            df,
+                            wraps,
+                            input,
+                            &active[1..active.len() - 1],
+                            &mut sel[..out.len()],
+                        );
+                    }
+                }
+                None => {
+                    fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+                }
+            }
             let mut in_act = [0u8; 64];
             let mut in_len = 0usize;
             let mut out_act = [0u8; 64];
@@ -1130,8 +1772,46 @@ fn fill_identity_masked(
             functions,
         } => {
             let input = *input;
+            // Height-range pruning: with a Y-monotone input and sorted
+            // thresholds, equal endpoint branches bound every active value
+            // to the same segment (segments are intervals).
+            let mut endpoints = None;
+            if parts.blend.is_none() && thresholds.windows(2).all(|w| w[0] <= w[1]) {
+                endpoints = masked_y_endpoint_range(parts, df, wraps, input, active);
+                if let Some((v_lo, v_hi)) = endpoints {
+                    let branch = |v: f32| {
+                        thresholds.iter().position(|t| v < *t).unwrap_or(thresholds.len())
+                    };
+                    let b_lo = branch(v_lo.min(v_hi));
+                    if b_lo == branch(v_lo.max(v_hi)) {
+                        fill_wrapped_masked(parts, df, wraps, functions[b_lo], active, out);
+                        return;
+                    }
+                }
+            }
             let mut sel = [0.0f32; 64];
-            fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+            match endpoints {
+                // Straddling thresholds: reuse the already-evaluated
+                // endpoint values and fill only the interior lanes (see
+                // the `RangeChoice` masked arm).
+                Some((v_lo, v_hi)) => {
+                    sel[active[0] as usize] = v_lo;
+                    sel[*active.last().unwrap() as usize] = v_hi;
+                    if active.len() > 2 {
+                        fill_wrapped_masked(
+                            parts,
+                            df,
+                            wraps,
+                            input,
+                            &active[1..active.len() - 1],
+                            &mut sel[..out.len()],
+                        );
+                    }
+                }
+                None => {
+                    fill_wrapped_masked(parts, df, wraps, input, active, &mut sel[..out.len()]);
+                }
+            }
             let n_fn = functions.len();
             if n_fn <= 16 {
                 let mut branch_ids = [0u8; 64];
@@ -1233,6 +1913,56 @@ fn fill_identity_masked(
                 out[active[k] as usize] = tmp[k];
             }
         }
+        Node::Shift { kind, noise } => {
+            // `Shift` varies with Y: batch it like `Noise` (`4.0 * get(x*.25,
+            // y*.25, z*.25)`, the `eval_node` form). `ShiftA`/`ShiftB` are
+            // Y-constant and normally taken by the entry shortcut; the arms
+            // below keep the specialization when no plan is registered.
+            let (kind, noise) = (*kind, *noise);
+            let bx = parts.cell_start_block_x + parts.in_cell_x;
+            let bz = parts.cell_start_block_z + parts.in_cell_z;
+            let (min_y, ch) = (parts.cell_noise_min_y, parts.cell_height);
+            let stack = df.noise_stack(noise);
+            match kind {
+                crate::density::ShiftKind::Shift => {
+                    let len = active.len();
+                    if len >= 4 {
+                        let mut ys = [0.0f64; 64];
+                        let mut tmp = [0.0f32; 64];
+                        for k in 0..len {
+                            ys[k] = ((active[k] as i32 + min_y) * ch) as f64 * 0.25;
+                        }
+                        stack.get_column_ys(
+                            bx as f64 * 0.25,
+                            bz as f64 * 0.25,
+                            &ys[..len],
+                            &mut tmp[..len],
+                        );
+                        for k in 0..len {
+                            out[active[k] as usize] = 4.0 * tmp[k];
+                        }
+                    } else {
+                        let col = stack.column(bx as f64 * 0.25, bz as f64 * 0.25);
+                        for &y in active {
+                            let yf = ((y as i32 + min_y) * ch) as f64 * 0.25;
+                            out[y as usize] = 4.0 * stack.get_in_column(&col, yf);
+                        }
+                    }
+                }
+                crate::density::ShiftKind::ShiftA => {
+                    let v = 4.0 * stack.get(bx as f64 * 0.25, 0.0, bz as f64 * 0.25);
+                    for &y in active {
+                        out[y as usize] = v;
+                    }
+                }
+                crate::density::ShiftKind::ShiftB => {
+                    let v = 4.0 * stack.get(bz as f64 * 0.25, bx as f64 * 0.25, 0.0);
+                    for &y in active {
+                        out[y as usize] = v;
+                    }
+                }
+            }
+        }
         _ => {
             for &y in active {
                 let ctx = slice_for_index(parts, y as i32);
@@ -1249,6 +1979,18 @@ fn fill_identity(
     idx: u32,
     out: &mut [f32],
 ) {
+    // Axis-aware specialization (unmasked form of the masked shortcut):
+    // a Y-invariant, identity-wrapped subtree is evaluated once per column.
+    if out.len() >= 2 {
+        if let Some(plan) = parts.bulk_plan(df, wraps) {
+            if plan.const_y[idx as usize] {
+                let ctx = slice_for_index(parts, 0);
+                let v = eval_wrapped(parts, df, wraps, idx, ctx);
+                out.fill(v);
+                return;
+            }
+        }
+    }
     if parts.blend.is_some() && blend_fill(parts, df, wraps, idx, out) {
         return;
     }
@@ -1436,6 +2178,82 @@ fn fill_identity(
                 }
                 return;
             }
+            // Generalized height-range pruning (unmasked): a Y-monotone
+            // input whose endpoint range lies wholly inside/outside the
+            // choice interval fills one branch for the whole column; a
+            // partial band is one contiguous run, filled from full-length
+            // branch evaluations copied over their segments (bits are the
+            // per-position fill values, exactly as a whole-column fill).
+            if parts.blend.is_none() && !out.is_empty() {
+                if let Some(plan) = parts.bulk_plan(df, wraps) {
+                    if plan.y_mono[input as usize] != YDir::None
+                        && plan.point_safe[input as usize]
+                    {
+                        let last = out.len() - 1;
+                        let v_lo = eval_at_y_index(parts, df, wraps, input, 0);
+                        let v_hi = if last == 0 {
+                            v_lo
+                        } else {
+                            eval_at_y_index(parts, df, wraps, input, last as i32)
+                        };
+                        if v_lo.is_finite() && v_hi.is_finite() {
+                            let (r_lo, r_hi) = (v_lo.min(v_hi), v_lo.max(v_hi));
+                            if r_lo >= min && r_hi < max {
+                                fill_wrapped(parts, df, wraps, in_range, out);
+                                return;
+                            }
+                            if r_hi < min || r_lo >= max {
+                                fill_wrapped(parts, df, wraps, out_range, out);
+                                return;
+                            }
+                            fill_wrapped(parts, df, wraps, input, out);
+                            let (mut lo, mut hi, mut runs) = (usize::MAX, 0usize, 0usize);
+                            let mut in_run = false;
+                            for i in 0..out.len() {
+                                let v = out[i];
+                                let inside = v >= min && v < max;
+                                if inside && !in_run {
+                                    runs += 1;
+                                    lo = i;
+                                    in_run = true;
+                                } else if !inside {
+                                    in_run = false;
+                                }
+                                if inside {
+                                    hi = i + 1;
+                                }
+                            }
+                            if runs == 0 {
+                                fill_wrapped(parts, df, wraps, out_range, out);
+                                return;
+                            }
+                            if runs == 1 {
+                                let mut tmp = take_scratch(parts, out.len());
+                                fill_wrapped(parts, df, wraps, in_range, &mut tmp);
+                                out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+                                fill_wrapped(parts, df, wraps, out_range, &mut tmp);
+                                out[..lo].copy_from_slice(&tmp[..lo]);
+                                out[hi..].copy_from_slice(&tmp[hi..]);
+                                give_back(parts, tmp);
+                                return;
+                            }
+                            // Multiple runs cannot occur for a monotone
+                            // input; keep the per-point selection (with
+                            // `out` already holding the input values).
+                            for i in 0..out.len() {
+                                let v = out[i];
+                                let ctx = slice_for_index(parts, i as i32);
+                                out[i] = if v >= min && v < max {
+                                    eval_wrapped(parts, df, wraps, in_range, ctx)
+                                } else {
+                                    eval_wrapped(parts, df, wraps, out_range, ctx)
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             fill_wrapped(parts, df, wraps, input, out);
             for i in 0..out.len() {
                 let v = out[i];
@@ -1455,6 +2273,39 @@ fn fill_identity(
             // `IntervalSelect.fillArray` (`DensityFunctions`): fill the input, then pick
             // each point's branch from its own value and evaluate that branch at the point.
             let input = *input;
+            // Height-range pruning (unmasked): equal endpoint branches for
+            // a Y-monotone input bound the whole column to one segment.
+            if parts.blend.is_none()
+                && !out.is_empty()
+                && thresholds.windows(2).all(|w| w[0] <= w[1])
+            {
+                if let Some(plan) = parts.bulk_plan(df, wraps) {
+                    if plan.y_mono[input as usize] != YDir::None
+                        && plan.point_safe[input as usize]
+                    {
+                        let last = out.len() - 1;
+                        let v_lo = eval_at_y_index(parts, df, wraps, input, 0);
+                        let v_hi = if last == 0 {
+                            v_lo
+                        } else {
+                            eval_at_y_index(parts, df, wraps, input, last as i32)
+                        };
+                        if v_lo.is_finite() && v_hi.is_finite() {
+                            let branch = |v: f32| {
+                                thresholds
+                                    .iter()
+                                    .position(|t| v < *t)
+                                    .unwrap_or(thresholds.len())
+                            };
+                            let b_lo = branch(v_lo.min(v_hi));
+                            if b_lo == branch(v_lo.max(v_hi)) {
+                                fill_wrapped(parts, df, wraps, functions[b_lo], out);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             fill_wrapped(parts, df, wraps, input, out);
             for i in 0..out.len() {
                 let v = out[i];
@@ -1488,8 +2339,77 @@ fn fill_identity(
                 slice_for_index(parts, i as i32);
             }
             let (min_y, height) = (parts.cell_noise_min_y, parts.cell_height);
-            let ys = |i: usize| ((i as i32 + min_y) * height) as f64 * y_scale;
-            df.noise_stack(noise).get_column(x, z, ys, out);
+            if y_scale == 0.0 {
+                // Y-invariant leaf: one scalar sample fills the column (the
+                // masked arm's `get` form; every `get_column` lane would
+                // repeat this same `y = 0` evaluation).
+                let v = df.noise_stack(noise).get(x, 0.0, z);
+                out.fill(v);
+            } else {
+                let ys = |i: usize| ((i as i32 + min_y) * height) as f64 * y_scale;
+                df.noise_stack(noise).get_column(x, z, ys, out);
+            }
+        }
+        Node::Gradient {
+            axis,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } => {
+            let (axis, tiling, from_c, to_c, from_v, to_v) = (
+                *axis,
+                *tiling,
+                *from_coordinate,
+                *to_coordinate,
+                *from_value,
+                *to_value,
+            );
+            if axis != Axis::Y {
+                let v = crate::density::gradient_at(
+                    axis,
+                    tiling,
+                    from_c,
+                    to_c,
+                    from_v,
+                    to_v,
+                    parts.ctx(),
+                );
+                out.fill(v);
+            } else {
+                for i in 0..out.len() {
+                    let ctx = slice_for_index(parts, i as i32);
+                    out[i] =
+                        crate::density::gradient_at(axis, tiling, from_c, to_c, from_v, to_v, ctx);
+                }
+            }
+        }
+        Node::Shift { kind, noise } => {
+            let (kind, noise) = (*kind, *noise);
+            let here = parts.ctx();
+            for i in 0..out.len() {
+                slice_for_index(parts, i as i32);
+            }
+            let stack = df.noise_stack(noise);
+            match kind {
+                crate::density::ShiftKind::Shift => {
+                    let (min_y, height) = (parts.cell_noise_min_y, parts.cell_height);
+                    let ys = |i: usize| ((i as i32 + min_y) * height) as f64 * 0.25;
+                    stack.get_column(here.x as f64 * 0.25, here.z as f64 * 0.25, ys, out);
+                    for v in out.iter_mut() {
+                        *v = 4.0 * *v;
+                    }
+                }
+                crate::density::ShiftKind::ShiftA => {
+                    let v = 4.0 * stack.get(here.x as f64 * 0.25, 0.0, here.z as f64 * 0.25);
+                    out.fill(v);
+                }
+                crate::density::ShiftKind::ShiftB => {
+                    let v = 4.0 * stack.get(here.z as f64 * 0.25, here.x as f64 * 0.25, 0.0);
+                    out.fill(v);
+                }
+            }
         }
         Node::OldBlendedNoise(b_idx) => {
             let b_idx = *b_idx;
@@ -2208,6 +3128,10 @@ fn wrap_df(parts: &mut NoiseInterp, df: DensityFunction, fn_i: usize) -> Wrapped
             wraps[i] = WrapKind::Interpolator(id);
         }
     }
+    let plan = parts.bulk_plan_cache.get_or_build(&df, &wraps);
+    let key = bulk_plan_key(&df, &wraps);
+    parts.bulk_plans.push((key, plan));
+    parts.bulk_plan_memo = None;
     WrappedFn { df, wraps, root }
 }
 
@@ -2855,7 +3779,10 @@ impl NoiseChunk {
             cell_noise_min_y,
             first_cell_x,
             first_cell_z,
-            prelim_local: FxHashMap::default(),
+            prelim_window: PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] },
+            bulk_plans: Vec::new(),
+            bulk_plan_memo: None,
+            bulk_plan_cache: rs.bulk_plan_cache.clone(),
             cell_points: cell_point_order(cell_width, cell_height),
             col_cache_xz: (i32::MIN, i32::MIN),
             col_noises: Vec::with_capacity(8),
@@ -4326,7 +5253,8 @@ impl BlendSamples for BlendView<'_> {
 }
 
 /// `NoiseChunk.preliminarySurfaceLevel` (`NoiseChunk`) through
-/// the two-level cache (chunk-local front + 64-shard `PrelimCache`, `EG1` + `FG3`).
+/// the two-level cache (chunk-local direct-mapped window + 64-shard
+/// `PrelimCache`, `EG1` + `FG3` + H1).
 fn prelim_cached(
     interp: &mut NoiseInterp,
     shared: &PrelimCache,
@@ -4337,7 +5265,7 @@ fn prelim_cached(
     qz: i32,
 ) -> i32 {
     let key = column_as_long(qx, qz);
-    if let Some(&v) = interp.prelim_local.get(&key) {
+    if let Some(v) = interp.prelim_window.get(key) {
         return v;
     }
     let v = match shared.get(qx, qz, key) {
@@ -4355,7 +5283,7 @@ fn prelim_cached(
             v
         }
     };
-    interp.prelim_local.insert(key, v);
+    interp.prelim_window.insert(key, v);
     v
 }
 
@@ -4824,6 +5752,714 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prelim_window_never_aliases_and_handles_negative_columns() {
+        let mut w = PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] };
+        for (qx, qz, v) in [(-4, -8, 11), (-16, 0, -3), (0, 0, 7), (12, -20, 99), (-100, 44, 5)] {
+            let key = column_as_long(qx, qz);
+            w.insert(key, v);
+            assert_eq!(w.get(key), Some(v), "roundtrip ({qx},{qz})");
+        }
+        // A colliding key must evict, never return the other column's value.
+        let k1 = column_as_long(0, 0);
+        let mut k2 = None;
+        let mut cx = -1000;
+        while k2.is_none() && cx < 1000 {
+            let cand = column_as_long(cx, 0);
+            if cand != k1 && prelim_slot_index(cand) == prelim_slot_index(k1) {
+                k2 = Some(cand);
+            }
+            cx += 1;
+        }
+        let k2 = k2.expect("a colliding column exists in range");
+        w.insert(k1, 7);
+        assert_eq!(w.get(k1), Some(7));
+        w.insert(k2, 9);
+        assert_eq!(w.get(k2), Some(9));
+        assert_eq!(w.get(k1), None, "evicted slot must miss, not alias");
+    }
+
+    #[test]
+    fn prelim_window_matches_fresh_evals_across_negatives_repeats_and_evictions() {
+        let rs = RandomState::create("minecraft:overworld", 332303982);
+        let mut noise = NoiseChunk::new(
+            &rs, -2, 3, -64, 384, 4, 8, true,
+            FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+        );
+        let quarts: Vec<(i32, i32)> = (-40..40)
+            .step_by(4)
+            .flat_map(|qx| (-40..40).step_by(4).map(move |qz| (qx, qz)))
+            .collect();
+        assert!(quarts.len() > 64, "more quart columns than window slots");
+        let mut expected: Vec<(i64, i32)> = Vec::new();
+        for &(qx, qz) in &quarts {
+            noise.prelim_cache = std::sync::Arc::new(PrelimCache::new());
+            noise.interp.prelim_window = PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] };
+            let v = noise.preliminary_surface_level(qx, qz);
+            expected.push((column_as_long(qx, qz), v));
+        }
+        for _ in 0..3 {
+            for &(qx, qz) in quarts.iter().rev() {
+                // Non-quart block coords must quantize to the same column.
+                let v = noise.preliminary_surface_level(qx + 1, qz + 2);
+                let exp = expected
+                    .iter()
+                    .find(|(k, _)| *k == column_as_long(qx, qz))
+                    .unwrap()
+                    .1;
+                assert_eq!(v, exp, "prelim mismatch at ({qx},{qz})");
+            }
+        }
+    }
+
+    #[test]
+    fn wave_g_synthetic_columns_match_point_bits() {
+        fn assert_masked(
+            interp: &mut NoiseInterp,
+            f: &WrappedFn,
+            x: i32,
+            z: i32,
+            active: &[u8],
+            label: &str,
+        ) {
+            let mut out = vec![0.0f32; 49];
+            interp.cell_start_block_x = x;
+            interp.cell_start_block_z = z;
+            interp.in_cell_x = 0;
+            interp.in_cell_z = 0;
+            interp.array_interpolation_counter += 1;
+            fill_wrapped_masked(interp, &f.df, &f.wraps, f.root, active, &mut out);
+            for &yi in active {
+                let y = (yi as i32 + interp.cell_noise_min_y) * interp.cell_height;
+                let exp = f.df.compute(FunctionContext::new(x, y, z));
+                assert_eq!(out[yi as usize].to_bits(), exp.to_bits(), "{label} masked y={y}");
+            }
+        }
+        fn assert_unmasked(
+            interp: &mut NoiseInterp,
+            f: &WrappedFn,
+            x: i32,
+            z: i32,
+            len: usize,
+            label: &str,
+        ) {
+            let mut out = vec![0.0f32; len];
+            interp.cell_start_block_x = x;
+            interp.cell_start_block_z = z;
+            interp.in_cell_x = 0;
+            interp.in_cell_z = 0;
+            interp.array_interpolation_counter += 1;
+            fill_identity(interp, &f.df, &f.wraps, f.root, &mut out);
+            for i in 0..len {
+                let y = (i as i32 + interp.cell_noise_min_y) * interp.cell_height;
+                let exp = f.df.compute(FunctionContext::new(x, y, z));
+                assert_eq!(out[i].to_bits(), exp.to_bits(), "{label} unmasked y={y}");
+            }
+        }
+
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let mut noise = NoiseChunk::new(
+            &rs, 0, 0, -64, 384, 4, 8, false,
+            FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+        );
+        let mut params = FxHashMap::default();
+        params.insert(
+            "minecraft:test".to_string(),
+            crate::synth263::NormalNoise::parity_parameters(-3, &[1.0, 0.5]),
+        );
+        let named = FxHashMap::default();
+        let compile = |noise: &mut NoiseChunk, v: &serde_json::Value| -> WrappedFn {
+            let mut compiler =
+                crate::density::Compiler::new(&named, &params, 7, false, rs.positional.clone());
+            let root = compiler.compile_value(v);
+            wrap_df(&mut noise.interp, compiler.finish(root), 0)
+        };
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        let noise3d = serde_json::json!({"type": "minecraft:noise", "noise": "minecraft:test",
+            "xz_scale": 0.25, "y_scale": 0.5});
+        let noise2d = serde_json::json!({"type": "minecraft:noise", "noise": "minecraft:test",
+            "xz_scale": 0.25, "y_scale": 0.0});
+        let full: Vec<u8> = (0..49).collect();
+        let sub: &[u8] = &[0, 1, 5, 17, 48];
+
+        // Shift / ShiftA / ShiftB. Plans off forces the dedicated Shift arms.
+        for (label, expr) in [
+            ("shift", serde_json::json!({"type": "minecraft:shift", "noise": "minecraft:test"})),
+            (
+                "shift_a",
+                serde_json::json!({"type": "minecraft:add",
+                    "left": {"type": "minecraft:shift_a", "noise": "minecraft:test"},
+                    "right": grad_y.clone()}),
+            ),
+            (
+                "shift_b",
+                serde_json::json!({"type": "minecraft:add",
+                    "left": {"type": "minecraft:shift_b", "noise": "minecraft:test"},
+                    "right": grad_y.clone()}),
+            ),
+        ] {
+            for plans_on in [true, false] {
+                let f = compile(&mut noise, &expr);
+                if !plans_on {
+                    noise.interp.bulk_plans.clear();
+                    noise.interp.bulk_plan_memo = None;
+                }
+                assert_masked(&mut noise.interp, &f, 8, -12, &full, label);
+                assert_masked(&mut noise.interp, &f, -20, 4, sub, label);
+                assert_unmasked(&mut noise.interp, &f, 8, -12, 80, label);
+                assert_unmasked(&mut noise.interp, &f, -20, 4, 3, label);
+            }
+        }
+
+        // Gradient leaves (both paths, plans on and off).
+        for (label, expr) in [("grad_y", grad_y.clone()), ("grad_x", grad_x.clone())] {
+            for plans_on in [true, false] {
+                let f = compile(&mut noise, &expr);
+                if !plans_on {
+                    noise.interp.bulk_plans.clear();
+                    noise.interp.bulk_plan_memo = None;
+                }
+                assert_masked(&mut noise.interp, &f, 8, -12, &full, label);
+                assert_unmasked(&mut noise.interp, &f, 8, -12, 80, label);
+            }
+        }
+
+        // Y-invariant noise leaf.
+        for plans_on in [true, false] {
+            let f = compile(&mut noise, &noise2d);
+            if !plans_on {
+                noise.interp.bulk_plans.clear();
+                noise.interp.bulk_plan_memo = None;
+            }
+            assert_masked(&mut noise.interp, &f, 8, -12, &full, "noise2d");
+            assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "noise2d");
+        }
+
+        // Y-constant composite under a Y-dependent parent (entry shortcut).
+        let composite = serde_json::json!({"type": "minecraft:add",
+            "left": {"type": "minecraft:add", "left": noise2d.clone(),
+                "right": {"type": "minecraft:mul", "left": grad_x.clone(), "right": 3.0}},
+            "right": grad_y.clone()});
+        let f = compile(&mut noise, &composite);
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "const_y_composite");
+        assert_masked(&mut noise.interp, &f, -20, 4, sub, "const_y_composite");
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "const_y_composite");
+
+        // RangeChoice on a Y ramp: partial band, all-in and all-out masks.
+        let rc = serde_json::json!({"type": "minecraft:range_choice", "input": grad_y.clone(),
+            "min_inclusive": -10.0, "max_exclusive": 40.0,
+            "when_in_range": noise3d.clone(), "when_out_of_range": -1.0});
+        let f = compile(&mut noise, &rc);
+        let below: Vec<u8> = (0..=5).collect();
+        let inside: Vec<u8> = (7..=12).collect();
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "rc_grad_partial");
+        assert_masked(&mut noise.interp, &f, 8, -12, &below, "rc_grad_all_out");
+        assert_masked(&mut noise.interp, &f, 8, -12, &inside, "rc_grad_all_in");
+
+        // RangeChoice on a scaled ramp (BinaryConst input defeats the
+        // dedicated noise-column fast path, exercising generalized pruning
+        // in the unmasked path, including the partial-band segment copy).
+        let rc2 = serde_json::json!({"type": "minecraft:range_choice",
+            "input": {"type": "minecraft:mul", "left": grad_y.clone(), "right": 2.0},
+            "min_inclusive": -10.0, "max_exclusive": 40.0,
+            "when_in_range": noise3d.clone(), "when_out_of_range": -1.0});
+        let f = compile(&mut noise, &rc2);
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "rc_scaled_masked");
+        noise.interp.cell_noise_min_y = -8;
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "rc_scaled_partial");
+        noise.interp.cell_noise_min_y = 0;
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 3, "rc_scaled_all_in");
+        noise.interp.cell_noise_min_y = -8;
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 3, "rc_scaled_all_out");
+        noise.interp.cell_noise_min_y = -8;
+
+        // IntervalSelect on a Y ramp (masked segment prune + unmasked
+        // all-same-segment prune and partial generic path).
+        let isel = serde_json::json!({"type": "minecraft:interval_select",
+            "input": grad_y.clone(), "thresholds": [-10.0, 40.0],
+            "functions": [-2.0, noise3d.clone(), 5.0]});
+        let f = compile(&mut noise, &isel);
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "isel_partial");
+        assert_masked(&mut noise.interp, &f, 8, -12, &below, "isel_below");
+        assert_masked(&mut noise.interp, &f, 8, -12, &inside, "isel_inside");
+        noise.interp.cell_noise_min_y = 0;
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 3, "isel_all_same");
+        noise.interp.cell_noise_min_y = -8;
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "isel_unmasked_partial");
+
+        // Non-monotone interior inputs through the formerly unsound
+        // Binary Mul(Const, None) / Div(None, Const) arms: both endpoints
+        // sit in the outer branch while interior Ys near zero cross into
+        // the inner segment. Endpoint pruning must not fire; every path
+        // must stay bit-identical to scalar evaluation.
+        let const_dir = serde_json::json!({"type": "minecraft:add",
+            "left": grad_x.clone(), "right": 2.0});
+        let abs_y = serde_json::json!({"type": "minecraft:abs", "input": grad_y.clone()});
+        let mul_nonmono = serde_json::json!({"type": "minecraft:mul",
+            "left": const_dir.clone(), "right": abs_y.clone()});
+        let div_nonmono = serde_json::json!({"type": "minecraft:div",
+            "left": abs_y.clone(), "right": const_dir});
+        for (label, input) in [("mul", &mul_nonmono), ("div", &div_nonmono)] {
+            let rc = serde_json::json!({"type": "minecraft:range_choice",
+                "input": input.clone(), "min_inclusive": -10.0, "max_exclusive": 40.0,
+                "when_in_range": noise3d.clone(), "when_out_of_range": -1.0});
+            let f = compile(&mut noise, &rc);
+            assert_masked(&mut noise.interp, &f, 8, -12, &full, &format!("rc_nonmono_{label}"));
+            assert_masked(&mut noise.interp, &f, 8, -12, &sub, &format!("rc_nonmono_{label}_sub"));
+            assert_unmasked(&mut noise.interp, &f, 8, -12, 80, &format!("rc_nonmono_{label}_unmasked"));
+
+            let isel = serde_json::json!({"type": "minecraft:interval_select",
+                "input": input.clone(), "thresholds": [-10.0, 40.0],
+                "functions": [-2.0, noise3d.clone(), 5.0]});
+            let f = compile(&mut noise, &isel);
+            assert_masked(&mut noise.interp, &f, 8, -12, &full, &format!("isel_nonmono_{label}"));
+            assert_masked(&mut noise.interp, &f, 8, -12, &sub, &format!("isel_nonmono_{label}_sub"));
+            assert_unmasked(&mut noise.interp, &f, 8, -12, 80, &format!("isel_nonmono_{label}_unmasked"));
+        }
+
+        // `Min`/`Max` masking an overflowing ramp times zero: the masked
+        // input is `10, 0, 10` (resp. `-10, 0, -10`) over the column, so
+        // both finite endpoints sit in the outer branch while interior Ys
+        // near the ramp crossing are in range. Endpoint pruning must not
+        // fire on either path; results stay bit-identical to scalar.
+        let grad_big = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320,
+            "from_value": -1.0e37, "to_value": 1.0e37});
+        let zero_overflow = serde_json::json!({"type": "minecraft:mul",
+            "left": {"type": "minecraft:mul",
+                "left": grad_big, "right": 100.0},
+            "right": 0.0});
+        let min_masked = serde_json::json!({"type": "minecraft:min",
+            "left": zero_overflow.clone(), "right": 10.0});
+        let max_masked = serde_json::json!({"type": "minecraft:max",
+            "left": zero_overflow, "right": -10.0});
+        for (label, input, min, max) in [
+            ("min_masked", &min_masked, 0.0, 10.0),
+            ("max_masked", &max_masked, -1.0, 5.0),
+        ] {
+            let rc = serde_json::json!({"type": "minecraft:range_choice",
+                "input": input.clone(), "min_inclusive": min, "max_exclusive": max,
+                "when_in_range": noise3d.clone(), "when_out_of_range": -1.0});
+            let f = compile(&mut noise, &rc);
+            assert_masked(&mut noise.interp, &f, 8, -12, &full, &format!("rc_{label}"));
+            assert_masked(&mut noise.interp, &f, 8, -12, &sub, &format!("rc_{label}_sub"));
+            assert_unmasked(&mut noise.interp, &f, 8, -12, 80, &format!("rc_{label}_unmasked"));
+        }
+        let isel = serde_json::json!({"type": "minecraft:interval_select",
+            "input": min_masked.clone(), "thresholds": [-5.0, 5.0],
+            "functions": [-2.0, noise3d.clone(), 5.0]});
+        let f = compile(&mut noise, &isel);
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "isel_min_masked");
+        assert_masked(&mut noise.interp, &f, 8, -12, &sub, "isel_min_masked_sub");
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "isel_min_masked_unmasked");
+
+        // The finite counterpart keeps endpoint pruning and parity.
+        let min_finite = serde_json::json!({"type": "minecraft:min",
+            "left": {"type": "minecraft:mul",
+                "left": grad_y.clone(), "right": 2.0},
+            "right": 30.0});
+        let rc = serde_json::json!({"type": "minecraft:range_choice",
+            "input": min_finite, "min_inclusive": -10.0, "max_exclusive": 25.0,
+            "when_in_range": noise3d.clone(), "when_out_of_range": -1.0});
+        let f = compile(&mut noise, &rc);
+        assert_masked(&mut noise.interp, &f, 8, -12, &full, "rc_min_finite");
+        assert_masked(&mut noise.interp, &f, 8, -12, &sub, "rc_min_finite_sub");
+        assert_unmasked(&mut noise.interp, &f, 8, -12, 80, "rc_min_finite_unmasked");
+    }
+
+
+    #[test]
+    fn wave_g_y_mono_mul_div_zero_nonfinite_soundness() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let params = FxHashMap::default();
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        // Y-constant but not a compile-time constant, so parents stay
+        // `Binary` (a numeric literal would fold to `BinaryConst`).
+        let const_dir = serde_json::json!({"type": "minecraft:add",
+            "left": grad_x.clone(), "right": 2.0});
+        let abs_y = serde_json::json!({"type": "minecraft:abs", "input": grad_y.clone()});
+        let root_dir = |doc: serde_json::Value| -> YDir {
+            let mut compiler =
+                crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(&doc);
+            let df = compiler.finish(root);
+            let wraps = vec![WrapKind::Identity; df.node_count()];
+            build_bulk_plan(&df, &wraps).y_mono[df.root() as usize]
+        };
+        assert_eq!(root_dir(abs_y.clone()), YDir::None, "abs sanity");
+        // Mul(Const, None) / Mul(None, Const) must not claim monotonicity:
+        // the interior near y=0 crosses branches the endpoints never reach.
+        for doc in [
+            serde_json::json!({"type": "minecraft:mul", "left": const_dir.clone(), "right": abs_y.clone()}),
+            serde_json::json!({"type": "minecraft:mul", "left": abs_y.clone(), "right": const_dir.clone()}),
+            // Div(None, Const) likewise.
+            serde_json::json!({"type": "minecraft:div", "left": abs_y.clone(), "right": const_dir.clone()}),
+            // Zero times a non-monotone operand: `0 * inf`/`NaN` interiors
+            // stay non-constant even though finite endpoints read as 0.
+            serde_json::json!({"type": "minecraft:mul", "left": abs_y.clone(), "right": 0.0}),
+        ] {
+            assert_eq!(root_dir(doc.clone()), YDir::None, "{doc}");
+        }
+        // Monotone operands keep their (possibly direction-unknown) claims.
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:mul",
+                "left": const_dir.clone(), "right": grad_y.clone()})),
+            YDir::Any,
+            "Mul(Const, Inc)"
+        );
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:div",
+                "left": grad_y.clone(), "right": const_dir.clone()})),
+            YDir::Any,
+            "Div(Inc, Const)"
+        );
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:mul",
+                "left": grad_y.clone(), "right": 0.0})),
+            YDir::Const,
+            "zero times monotone stays constant"
+        );
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:mul",
+                "left": grad_y.clone(), "right": -2.0})),
+            YDir::Dec,
+            "negative BinaryConst mul flips"
+        );
+        // Neither a zero denominator nor a multiplier overflowing f32
+        // may support endpoint pruning.
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:div",
+                "left": grad_y.clone(), "right": 0.0})),
+            YDir::None,
+            "div by literal zero"
+        );
+        let nonfinite = serde_json::json!({"type":"minecraft:mul", "left":grad_y, "right":1e99});
+        assert_eq!(root_dir(nonfinite), YDir::None, "non-finite BinaryConst");
+
+        // `Min`/`Max` mask a NaN operand, so a non-finite descendant must
+        // taint the whole subtree even when the masked endpoints are
+        // finite: `0 * (100 * big_ramp)` is `NaN, 0, NaN` over Y and
+        // `min(that, 10)` is `10, 0, 10` — neither is monotone/constant,
+        // although endpoint probes read `10` at both ends.
+        let grad_big = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320,
+            "from_value": -1.0e37, "to_value": 1.0e37});
+        let grad_finite = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320,
+            "from_value": -64.0, "to_value": 320.0});
+        let grad_x_finite = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320,
+            "from_value": -1.0, "to_value": 1.0});
+        let mul = |l: serde_json::Value, r: serde_json::Value| {
+            serde_json::json!({"type": "minecraft:mul", "left": l, "right": r})
+        };
+        let overflow = mul(grad_big.clone(), serde_json::json!(100.0));
+        let zero_overflow = mul(overflow.clone(), serde_json::json!(0.0));
+        for (label, doc) in [
+            ("overflow", overflow.clone()),
+            ("zero_overflow", zero_overflow.clone()),
+            (
+                "min_masked_const",
+                serde_json::json!({"type": "minecraft:min",
+                    "left": zero_overflow.clone(), "right": 10.0}),
+            ),
+            (
+                "max_masked_const",
+                serde_json::json!({"type": "minecraft:max",
+                    "left": zero_overflow.clone(), "right": -10.0}),
+            ),
+            (
+                "min_masked_binary",
+                serde_json::json!({"type": "minecraft:min",
+                    "left": zero_overflow.clone(),
+                    "right": {"type": "minecraft:add",
+                        "left": grad_x_finite.clone(), "right": 10.0}}),
+            ),
+            (
+                "min_masked_nonfinite_const",
+                serde_json::json!({"type": "minecraft:min",
+                    "left": mul(grad_big.clone(), serde_json::json!(1e99)),
+                    "right": 10.0}),
+            ),
+            (
+                "slice_y_lerp_unbounded_alpha",
+                serde_json::json!({"type": "minecraft:slice", "axis": "y",
+                    "coordinate": 3,
+                    "input": {"type": "minecraft:lerp",
+                        "alpha": overflow.clone(),
+                        "first": grad_finite.clone(),
+                        "second": grad_finite.clone()}}),
+            ),
+        ] {
+            assert_eq!(root_dir(doc.clone()), YDir::None, "{label}: {doc}");
+        }
+        // Finite `Min`/`Max` of monotone inputs keep their claims.
+        for (label, doc) in [
+            (
+                "min_finite",
+                serde_json::json!({"type": "minecraft:min",
+                    "left": mul(grad_finite.clone(), serde_json::json!(2.0)),
+                    "right": 30.0}),
+            ),
+            (
+                "max_finite",
+                serde_json::json!({"type": "minecraft:max",
+                    "left": mul(grad_finite.clone(), serde_json::json!(2.0)),
+                    "right": -30.0}),
+            ),
+        ] {
+            assert_eq!(root_dir(doc.clone()), YDir::Inc, "{label}: {doc}");
+        }
+        // A bounded-alpha lerp under a Y slice stays constant.
+        assert_eq!(
+            root_dir(serde_json::json!({"type": "minecraft:slice", "axis": "y",
+                "coordinate": 3,
+                "input": {"type": "minecraft:lerp",
+                    "alpha": grad_finite.clone(),
+                    "first": grad_finite.clone(),
+                    "second": grad_finite}})),
+            YDir::Const,
+            "slice_y_lerp_bounded_alpha"
+        );
+    }
+
+    #[test]
+    fn wave_g_uniform_y_const_propagation_is_deps_guarded() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let mut params = FxHashMap::default();
+        params.insert(
+            "minecraft:test".to_string(),
+            crate::synth263::NormalNoise::parity_parameters(-3, &[1.0, 0.5]),
+        );
+        let grad_y = serde_json::json!({"type": "minecraft:gradient", "axis": "y",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -64.0, "to_value": 320.0});
+        let grad_x = serde_json::json!({"type": "minecraft:gradient", "axis": "x",
+            "from_coordinate": -64, "to_coordinate": 320, "from_value": -1.0, "to_value": 1.0});
+        let noise_2d = serde_json::json!({"type": "minecraft:noise", "noise": "minecraft:test",
+            "xz_scale": 0.25, "y_scale": 0.0});
+        let compile = |doc: &serde_json::Value| -> DensityFunction {
+            let mut compiler =
+                crate::density::Compiler::new(&named, &params, 7, false, rs.positional);
+            let root = compiler.compile_value(doc);
+            compiler.finish(root)
+        };
+        // Wrapping a Y-independent child must preserve the parent's
+        // evaluate-once plan as well as its monotonicity.
+        let cached = serde_json::json!({"type": "minecraft:add",
+            "left": noise_2d.clone(), "right": grad_x.clone()});
+        let df = compile(&serde_json::json!({"type": "minecraft:add",
+            "left": {"type":"minecraft:cache", "input":cached.clone()}, "right":grad_x}));
+        let mut wraps = vec![WrapKind::Identity; df.node_count()];
+        let cache_idx = (0..df.node_count() as u32)
+            .find(|&i| matches!(df.node(i), Node::Cache(_))).unwrap();
+        wraps[cache_idx as usize] = WrapKind::UniformY(0);
+        assert!(build_bulk_plan(&df, &wraps).const_y[df.root() as usize]);
+        assert_eq!(
+            build_bulk_plan(&df, &wraps).y_mono[df.root() as usize],
+            YDir::Const,
+            "UniformY-wrapped Y-invariant cache node"
+        );
+
+        let df = compile(&serde_json::json!({"type": "minecraft:add",
+            "left": {"type": "minecraft:cache", "input": cached},
+            "right": grad_y.clone()}));
+        let cache_idx = (0..df.node_count() as u32)
+            .find(|&i| matches!(df.node(i), Node::Cache(_)))
+            .expect("cache node");
+        let mut wraps = vec![WrapKind::Identity; df.node_count()];
+        wraps[cache_idx as usize] = WrapKind::UniformY(0);
+        assert_eq!(
+            build_bulk_plan(&df, &wraps).y_mono[df.root() as usize],
+            YDir::Inc,
+            "parent inherits UniformY constness"
+        );
+
+        // The guard: a `UniformY` wrap on a Y-dependent node must not
+        // manufacture constness — the structural direction stands.
+        let df = compile(&serde_json::json!({"type": "minecraft:mul",
+            "left": grad_y, "right": 2.0}));
+        let mut wraps = vec![WrapKind::Identity; df.node_count()];
+        wraps[df.root() as usize] = WrapKind::UniformY(0);
+        assert_eq!(
+            build_bulk_plan(&df, &wraps).y_mono[df.root() as usize],
+            YDir::Inc,
+            "UniformY on a Y-dependent node is not const"
+        );
+    }
+
+    #[test]
+    fn wave_g_bulk_plan_cache_reuses_across_chunks() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let make = |rs: &RandomState, cx: i32| {
+            NoiseChunk::new(
+                rs, cx, 0, -64, 384, 4, 8, false,
+                FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+            )
+        };
+        let a = make(&rs, 0);
+        let mut b = make(&rs, 1);
+        assert!(!a.interp.bulk_plans.is_empty());
+        assert_eq!(a.interp.bulk_plans.len(), b.interp.bulk_plans.len());
+        for ((_, pa), (_, pb)) in a.interp.bulk_plans.iter().zip(&b.interp.bulk_plans) {
+            assert!(std::sync::Arc::ptr_eq(pa, pb), "same RandomState must share plans");
+        }
+        // A second RandomState owns distinct graph allocations: no sharing.
+        let rs2 = RandomState::create("minecraft:overworld", 42);
+        let c = make(&rs2, 0);
+        for ((_, pa), (_, pc)) in a.interp.bulk_plans.iter().zip(&c.interp.bulk_plans) {
+            assert!(!std::sync::Arc::ptr_eq(pa, pc), "foreign RandomState must not alias");
+        }
+        // Same immutable graph wrapped twice: wrap slot ids differ, the
+        // category layout does not, and the plan is shared.
+        let named = FxHashMap::default();
+        let mut params = FxHashMap::default();
+        params.insert(
+            "minecraft:test".to_string(),
+            crate::synth263::NormalNoise::parity_parameters(-3, &[1.0, 0.5]),
+        );
+        let doc = serde_json::json!({"type": "minecraft:cache",
+            "input": {"type": "minecraft:add",
+                "left": {"type": "minecraft:noise", "noise": "minecraft:test",
+                    "xz_scale": 0.25, "y_scale": 0.0},
+                "right": {"type": "minecraft:gradient", "axis": "x",
+                    "from_coordinate": -64, "to_coordinate": 320,
+                    "from_value": -1.0, "to_value": 1.0}}});
+        let mut compiler =
+            crate::density::Compiler::new(&named, &params, 7, false, rs.positional);
+        let root = compiler.compile_value(&doc);
+        let df = compiler.finish(root);
+        let w1 = wrap_df(&mut b.interp, df.clone(), 0);
+        let w2 = wrap_df(&mut b.interp, df.clone(), 0);
+        assert!(
+            w1.wraps.iter().zip(&w2.wraps).any(|(x, y)| x != y),
+            "second wrap must assign fresh slot ids"
+        );
+        let n = b.interp.bulk_plans.len();
+        assert!(std::sync::Arc::ptr_eq(
+            &b.interp.bulk_plans[n - 2].1,
+            &b.interp.bulk_plans[n - 1].1
+        ));
+    }
+    #[test]
+    fn wave_g_bulk_plan_cache_retains_only_min_v_arc() {
+        let rs = RandomState::create("minecraft:overworld", 42);
+        let named = FxHashMap::default();
+        let params = FxHashMap::default();
+        let doc = serde_json::json!({"type": "minecraft:mul",
+            "left": {"type": "minecraft:gradient", "axis": "y",
+                "from_coordinate": -64, "to_coordinate": 320,
+                "from_value": -64.0, "to_value": 320.0},
+            "right": 2.0});
+        let other_doc = serde_json::json!({"type": "minecraft:add",
+            "left": {"type": "minecraft:gradient", "axis": "y",
+                "from_coordinate": -64, "to_coordinate": 320,
+                "from_value": -64.0, "to_value": 320.0},
+            "right": 3.0});
+        let compile = |doc: &serde_json::Value| -> DensityFunction {
+            let mut compiler =
+                crate::density::Compiler::new(&named, &params, 0, false, rs.positional);
+            let root = compiler.compile_value(doc);
+            compiler.finish(root)
+        };
+        let beardifier = std::sync::Arc::new(crate::structure::beardifier::Beardifier::empty());
+        let beardifier_weak = std::sync::Arc::downgrade(&beardifier);
+        let df = compile(&doc).with_beardifier(Some(beardifier));
+        let min_v_weak = std::sync::Arc::downgrade(&df.min_v);
+        let key = bulk_graph_key(&df);
+        let cache = BulkPlanCache::new();
+        let plan = cache.get_or_build(&df, &vec![WrapKind::Identity; df.node_count()]);
+        drop(df);
+        // The entry pins only the `min_v` allocation behind the pointer
+        // key: it survives the graph, but the beardifier does not.
+        assert!(
+            min_v_weak.upgrade().is_some(),
+            "cache entry must retain the min_v allocation"
+        );
+        assert!(
+            beardifier_weak.upgrade().is_none(),
+            "cache entry must not retain the graph's beardifier"
+        );
+        // While the entry lives, a different graph cannot recycle the key.
+        let df2 = compile(&other_doc);
+        assert_ne!(bulk_graph_key(&df2), key);
+        let plan2 = cache.get_or_build(&df2, &vec![WrapKind::Identity; df2.node_count()]);
+        assert!(!std::sync::Arc::ptr_eq(&plan, &plan2));
+        drop(cache);
+        assert!(
+            min_v_weak.upgrade().is_none(),
+            "dropping the cache must release the min_v allocation"
+        );
+    }
+
+    #[test]
+    fn wave_g_bulk_plans_match_baseline_bit_exact() {
+        for (dim, min_y, height, cw, ch, cy_count) in [
+            ("minecraft:overworld", -64, 384, 4, 8, 48),
+            ("minecraft:nether", 0, 128, 4, 8, 16),
+            ("minecraft:end", 0, 128, 8, 4, 32),
+        ] {
+            let rs = RandomState::create(dim, 332303982);
+            let mut fast = NoiseChunk::new(
+                &rs, 3, -5, min_y, height, cw, ch, dim == "minecraft:overworld",
+                FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+            );
+            let mut baseline = NoiseChunk::new(
+                &rs, 3, -5, min_y, height, cw, ch, dim == "minecraft:overworld",
+                FluidPicker::new(63, BlockState::AIR), BlockState::AIR, None,
+            );
+            assert!(
+                fast.interp.bulk_plans.iter().any(|(_, p)| p.const_y.iter().any(|&b| b)),
+                "{dim}: expected some Y-constant bulk nodes"
+            );
+            assert!(
+                fast.interp
+                    .bulk_plans
+                    .iter()
+                    .any(|(_, p)| p.y_mono.iter().any(|&d| d != YDir::None)),
+                "{dim}: expected some Y-monotone bulk nodes"
+            );
+            baseline.range_guard = None;
+            baseline.yinv_prepassed = true;
+            baseline.interp.bulk_plans.clear();
+            baseline.interp.bulk_plan_memo = None;
+
+            fast.initialize_for_first_cell_x();
+            baseline.initialize_for_first_cell_x();
+            let cx_count = 16 / cw;
+            for x in 0..cx_count {
+                fast.advance_cell_x(x);
+                baseline.advance_cell_x(x);
+                for z in 0..cx_count {
+                    for y in 0..cy_count {
+                        fast.select_cell_yz(y, z);
+                        baseline.select_cell_yz(y, z);
+                        let fv = &fast.interp.cell_caches[fast.full_cache].values;
+                        let bv = &baseline.interp.cell_caches[baseline.full_cache].values;
+                        for k in 0..fv.len() {
+                            assert_eq!(
+                                fv[k].to_bits(),
+                                bv[k].to_bits(),
+                                "{dim} mismatch cell=({x},{y},{z}) k={k}"
+                            );
+                        }
+                    }
+                }
+                fast.swap_slices();
+                baseline.swap_slices();
+            }
+            fast.stop_interpolation();
+            baseline.stop_interpolation();
         }
     }
 

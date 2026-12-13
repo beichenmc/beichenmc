@@ -162,12 +162,15 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-gui-context"))
         .chain(wit_files("wit-arena"))
         .chain(wit_files("wit-team-nametag"))
+        .chain(wit_files("wit-skin-mask"))
         .chain(wit_files("wit-udp"))
         .chain(wit_files("wit-world-nbt"))
         .chain(wit_files("wit-block-physics"))
         .chain(wit_files("wit-damage"))
+        .chain(wit_files("wit-enchant"))
         .chain(wit_files("wit-db-write"))
-        .chain(wit_files("wit-item-meta"));
+        .chain(wit_files("wit-item-meta"))
+        .chain(wit_files("wit-hot-restart"));
     let mut wit = Wit {
         ifaces: BTreeMap::new(),
         events: Vec::new(),
@@ -414,6 +417,14 @@ fn team_nametag_0_1_0_is_frozen_independently() {
 }
 
 #[test]
+fn skin_mask_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-skin-mask")),
+        "dc2f238220e45c3eb8523be7c67f53f01a12422157f1e02ceb08cdfca160d0a7"
+    );
+}
+
+#[test]
 fn udp_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-udp")),
@@ -446,6 +457,14 @@ fn damage_0_1_0_is_frozen_independently() {
 }
 
 #[test]
+fn enchant_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-enchant")),
+        "fc42883c677456e3a0f4e8ad196cb723a1e0ef348f750443b93e34a9f42f741b"
+    );
+}
+
+#[test]
 fn block_physics_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-block-physics")),
@@ -467,6 +486,35 @@ fn item_meta_0_1_0_is_frozen_independently() {
         sha256_hex(&normalised_wit("wit-item-meta")),
         "6f9d895e29445f32cb34c34eb0c970453f7ce0df8da225c8fc234d5f53920e67"
     );
+}
+
+#[test]
+fn hot_restart_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-hot-restart")),
+        "5e756305dc3b4739e206d18ab2fa4d106301c9f787406d026a46989ddf05878e"
+    );
+}
+
+#[test]
+fn hot_restart_0_1_0_exposes_expected_additive_surface() {
+    let wit_text = normalised_wit("wit-hot-restart");
+    for expected in [
+        "package beichenmc:hot-restart@0.1.0;",
+        "interface hot-restart",
+        "on-hot-save: func() -> result<list<u8>, string>;",
+        "on-hot-restore: func(state: list<u8>) -> result<_, string>;",
+        "world hot-restart-extension",
+        "export hot-restart;",
+    ] {
+        assert!(
+            wit_text.contains(expected),
+            "wit-hot-restart/hot-restart.wit missing expected declaration: {expected}"
+        );
+    }
+    // Additive-only: the extension world exports nothing beyond hot-restart,
+    // so legacy guests keep the frozen beichenmc:plugin@0.14.0 lifecycle.
+    assert_eq!(wit_text.matches("export ").count(), 1);
 }
 
 #[test]

@@ -9,8 +9,8 @@
 //!   `Section::write_network`); `VarInt` block-entity count, per entry `u8`
 //!   packed xz, `i16` y, `VarInt` block-entity-type registry id, NBT tag
 //!   (EndTag for none)
-//! - light data: four bitsets (`writeBitSet` = VarInt word count +
-//!   `i64` words BE, trailing zero words trimmed like `BitSet.toLongArray`)
+//! - light data: four bitsets (VarInt byte count + little-endian bytes
+//!   with trailing zero bytes trimmed)
 //!   — sky mask, block mask, empty sky mask, empty block mask — then `VarInt`
 //!   count + `VarInt` len + 2048 bytes for each sky layer, same for block.
 //!
@@ -208,72 +208,71 @@ pub fn encode_packet_body_with_encoder(
         }
     }
 
-    // ---- ClientboundLightUpdatePacketData.write ----
-    // ≤26 light sections < 64 → a single word each.
+    write_light_data(out, parts.light, u64::MAX, u64::MAX, None);
+}
+
+/// Encode a standalone light update directly from borrowed chunk rows. In
+/// dimensions without a sky the caller passes a zero sky filter, even if a
+/// legacy chunk happens to contain stored sky data.
+pub fn encode_light_update(
+    out: &mut Vec<u8>,
+    pos: ChunkPos,
+    light: &[SectionLight],
+    sky_filter: u64,
+    block_filter: u64,
+) {
+    write_light_data(out, light, sky_filter, block_filter, Some(pos));
+}
+
+/// Full chunks already have their coordinates in the enclosing packet.
+/// Both forms share the mask encoding and ascending data-layer order.
+#[inline]
+fn write_light_data(
+    out: &mut Vec<u8>,
+    light: &[SectionLight],
+    sky_filter: u64,
+    block_filter: u64,
+    coords: Option<ChunkPos>,
+) {
     let (mut sky_mask, mut block_mask, mut empty_sky, mut empty_block) = (0u64, 0u64, 0u64, 0u64);
-    let (mut sky_count, mut block_count) = (0i32, 0i32);
-    for (i, light) in parts.light.iter().enumerate() {
-        match &light.sky {
-            LightData::Data(_) | LightData::DataZero | LightData::Filled(_) => {
-                sky_mask |= 1 << i;
-                sky_count += 1;
+    for (i, section) in light.iter().enumerate() {
+        if sky_filter & (1 << i) != 0 {
+            match &section.sky {
+                LightData::Absent => {}
+                LightData::Empty => empty_sky |= 1 << i,
+                _ => sky_mask |= 1 << i,
             }
-            LightData::Empty => empty_sky |= 1 << i,
-            LightData::Absent => {}
         }
-        match &light.block {
-            LightData::Data(_) | LightData::DataZero | LightData::Filled(_) => {
-                block_mask |= 1 << i;
-                block_count += 1;
+        if block_filter & (1 << i) != 0 {
+            match &section.block {
+                LightData::Absent => {}
+                LightData::Empty => empty_block |= 1 << i,
+                _ => block_mask |= 1 << i,
             }
-            LightData::Empty => empty_block |= 1 << i,
-            LightData::Absent => {}
         }
     }
-    // writeBitSet → BitSet.toLongArray → writeLongArray (trailing zero
-    // words trimmed).
+    let sky_count = sky_mask.count_ones() as usize;
+    let block_count = block_mask.count_ones() as usize;
+    // Four single-word bitsets, optional coordinates and both layer counts
+    // fit in 64 bytes. Every present layer has a two-byte length prefix.
+    out.reserve(64 + (sky_count + block_count) * (LAYER_BYTES + 2));
+    if let Some(pos) = coords {
+        write_varint(out, pos.x);
+        write_varint(out, pos.z);
+    }
     write_mask(out, sky_mask);
     write_mask(out, block_mask);
     write_mask(out, empty_sky);
     write_mask(out, empty_block);
-
-    write_varint(out, sky_count);
-    let total_layers = (sky_count + block_count) as usize;
-    if total_layers > 0 {
-        out.reserve(total_layers * (2 + LAYER_BYTES) + 8);
-    }
-    if sky_count > 0 {
-        for light in parts.light {
-            write_light_layer(out, &light.sky);
-        }
-    }
-    write_varint(out, block_count);
-    if block_count > 0 {
-        for light in parts.light {
-            write_light_layer(out, &light.block);
-        }
-    }
-}
-
-#[inline]
-fn write_light_layer(out: &mut Vec<u8>, light: &LightData) {
-    match light {
-        LightData::Data(d) => {
+    for (mut mask, count, sky) in [(sky_mask, sky_count, true), (block_mask, block_count, false)] {
+        write_varint(out, count as i32);
+        while mask != 0 {
+            let section = &light[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
             write_varint(out, LAYER_BYTES as i32);
-            out.extend_from_slice(&d[..]);
+            let layer = if sky { &section.sky } else { &section.block };
+            layer.write_bytes(out);
         }
-        LightData::DataZero => {
-            write_varint(out, LAYER_BYTES as i32);
-            let start = out.len();
-            out.resize(start + LAYER_BYTES, 0);
-        }
-        LightData::Filled(v) => {
-            write_varint(out, LAYER_BYTES as i32);
-            let packed = v | (v << 4);
-            let start = out.len();
-            out.resize(start + LAYER_BYTES, packed);
-        }
-        LightData::Empty | LightData::Absent => {}
     }
 }
 

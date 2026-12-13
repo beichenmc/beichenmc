@@ -25,11 +25,97 @@
 //! ```
 
 use crate::export::render_prometheus;
+use crate::histogram::{AtomicHdrHistogram, HistogramSnapshot};
 use crate::kernel::{KernelSampler, KernelSnapshot};
 use crate::net::{ConnectionQualitySnapshot, ConnectionQualityTracker};
 use crate::tick::{DEFAULT_TICK_BUDGET_NS, PluginCostSnapshot, PluginCostTracker, TickTelemetry, TickTelemetrySnapshot};
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Snapshot of zero-drop hot-restart counters and latency quantiles.
+#[derive(Clone, Debug, Serialize)]
+pub struct HotRestartTelemetrySnapshot {
+    pub success_total: u64,
+    pub aborted_total: u64,
+    pub failed_total: u64,
+    pub last_duration_ms: u64,
+    pub last_adopted_players: u64,
+    pub last_preserved_entities: u64,
+    pub generation: u64,
+    pub duration_ms: HistogramSnapshot,
+}
+
+/// Lock-free recorder for zero-drop hot-restart outcomes and freeze latency.
+pub struct HotRestartTelemetry {
+    success_total: AtomicU64,
+    aborted_total: AtomicU64,
+    failed_total: AtomicU64,
+    last_duration_ms: AtomicU64,
+    last_adopted_players: AtomicU64,
+    last_preserved_entities: AtomicU64,
+    generation: AtomicU64,
+    duration_ms: AtomicHdrHistogram,
+}
+
+impl Default for HotRestartTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HotRestartTelemetry {
+    pub fn new() -> Self {
+        Self {
+            success_total: AtomicU64::new(0),
+            aborted_total: AtomicU64::new(0),
+            failed_total: AtomicU64::new(0),
+            last_duration_ms: AtomicU64::new(0),
+            last_adopted_players: AtomicU64::new(0),
+            last_preserved_entities: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+            duration_ms: AtomicHdrHistogram::new(),
+        }
+    }
+
+    pub fn record_success(
+        &self,
+        generation: u64,
+        elapsed_ms: u64,
+        adopted_players: usize,
+        preserved_entities: usize,
+    ) {
+        self.success_total.fetch_add(1, Ordering::Relaxed);
+        self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
+        self.last_adopted_players
+            .store(adopted_players as u64, Ordering::Relaxed);
+        self.last_preserved_entities
+            .store(preserved_entities as u64, Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.duration_ms.record(elapsed_ms);
+    }
+
+    pub fn record_aborted(&self) {
+        self.aborted_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_failed(&self) {
+        self.failed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> HotRestartTelemetrySnapshot {
+        HotRestartTelemetrySnapshot {
+            success_total: self.success_total.load(Ordering::Relaxed),
+            aborted_total: self.aborted_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            last_duration_ms: self.last_duration_ms.load(Ordering::Relaxed),
+            last_adopted_players: self.last_adopted_players.load(Ordering::Relaxed),
+            last_preserved_entities: self.last_preserved_entities.load(Ordering::Relaxed),
+            generation: self.generation.load(Ordering::Relaxed),
+            duration_ms: self.duration_ms.snapshot(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TelemetrySnapshot {
@@ -41,6 +127,7 @@ pub struct TelemetrySnapshot {
     pub plugins: Vec<PluginCostSnapshot>,
     pub network: ConnectionQualitySnapshot,
     pub kernel: KernelSnapshot,
+    pub hot_restart: HotRestartTelemetrySnapshot,
 }
 
 /// Central telemetry coordinator safe for lock-free recording on the tick & network threads.
@@ -52,6 +139,7 @@ pub struct TelemetryEngine {
     plugins: PluginCostTracker,
     network: ConnectionQualityTracker,
     kernel: KernelSampler,
+    hot_restart: HotRestartTelemetry,
 }
 
 impl TelemetryEngine {
@@ -68,6 +156,7 @@ impl TelemetryEngine {
             plugins: PluginCostTracker::new(),
             network: ConnectionQualityTracker::new(),
             kernel: KernelSampler::new(),
+            hot_restart: HotRestartTelemetry::new(),
         }
     }
 
@@ -91,6 +180,11 @@ impl TelemetryEngine {
         &self.kernel
     }
 
+    #[inline]
+    pub fn hot_restart(&self) -> &HotRestartTelemetry {
+        &self.hot_restart
+    }
+
     /// Capture a unified snapshot (samples fresh kernel stats and sorts plugins by CPU cost).
     pub fn snapshot(&self, include_players: bool) -> TelemetrySnapshot {
         let mut plugins = self.plugins.snapshot_all(false);
@@ -104,6 +198,7 @@ impl TelemetryEngine {
             plugins,
             network: self.network.snapshot(include_players),
             kernel: self.kernel.sample(),
+            hot_restart: self.hot_restart.snapshot(),
         }
     }
 

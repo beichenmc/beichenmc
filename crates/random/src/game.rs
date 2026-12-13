@@ -53,6 +53,10 @@ impl GameRng {
     /// output is discarded, so neighbouring indices don't share prefixes).
     pub fn stream(base: u64, index: u64) -> Self {
         let mut s = Self::from_seed(base ^ mix64(index.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        // The discarded warm-up output is stream derivation, not a
+        // draw: keep it off the trace (see `draw_trace`).
+        #[cfg(feature = "draw-trace")]
+        let _suppressed = crate::draw_trace::suppress();
         let _ = s.next_u64();
         s
     }
@@ -61,7 +65,13 @@ impl GameRng {
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        mix64(self.state)
+        let value = mix64(self.state);
+        // Every derived draw (`next_f32`, `rand` methods, …) funnels
+        // through here, so under `draw-trace` each raw `u64` is one
+        // `game` record — replayable, and invisible in production.
+        #[cfg(feature = "draw-trace")]
+        crate::draw_trace::draw_for("game", "u64", value);
+        value
     }
 
     /// Next 32 bits (high half of the next draw).

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package or install any BeichenMC guest component.
-#   plugin-bundle.sh <name> bundle <checkout> <out dir> [--tier x86_64-v3|x86_64-v4|aarch64]
+#   plugin-bundle.sh <name> bundle <checkout> <out dir> [--tier x86_64-v3|x86_64-v4|aarch64] [--keep-unwind]
 #   plugin-bundle.sh <name> install <server root> <bundle>
 #
 # Target tier selection for `bundle` (highest priority first):
@@ -8,6 +8,11 @@
 #   2. `BEICHEN_PLUGIN_TARGET_CPU` (explicit Cranelift CPU preset override)
 #   3. `BEICHEN_PLUGIN_TIER` env var (`x86_64-v3`, `x86_64-v4`, `aarch64`)
 #   4. Default: `x86-64-v3` (backward compatible)
+#
+# Production bundles pass --strip-unwind to beichen-plugin-compile by default
+# (smaller .cwasm: no native unwind info / guest address maps). Pass
+# --keep-unwind (or BEICHEN_PLUGIN_KEEP_UNWIND=1) to preserve them for
+# debug/backtrace/perf attribution. Manifest verification is unchanged.
 #
 # Bundles contain <name>.cwasm (AOT-compiled via beichen-plugin-compile),
 # manifest.txt (SHA-256 verification manifest), <name>.toml, and <name>/ seeded data.
@@ -82,6 +87,12 @@ bundle() {
   local co=$1 out=$2
   shift 2
   local cli_tier=""
+  local keep_unwind=0
+  case "${BEICHEN_PLUGIN_KEEP_UNWIND:-}" in
+    ""|0|false|FALSE|no|NO) ;;
+    1|true|TRUE|yes|YES) keep_unwind=1 ;;
+    *) echo "BEICHEN_PLUGIN_KEEP_UNWIND must be 1/true/yes to keep unwind info (got '${BEICHEN_PLUGIN_KEEP_UNWIND}')" >&2; exit 2 ;;
+  esac
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --tier)
@@ -90,6 +101,14 @@ bundle() {
         ;;
       --tier=*)
         cli_tier=${1#--tier=}
+        shift
+        ;;
+      --keep-unwind)
+        keep_unwind=1
+        shift
+        ;;
+      --strip-unwind)
+        keep_unwind=0
         shift
         ;;
       *)
@@ -127,13 +146,16 @@ bundle() {
   compiler=$(resolve_compiler "$co")
   rm -rf "$out"; mkdir -p "$out/$name"
   local -a compile_args=(--out-dir "$out" --target-cpu "$target_cpu")
+  [ "$keep_unwind" -eq 0 ] && compile_args+=(--strip-unwind)
   [ -n "$target_triple" ] && compile_args+=(--target "$target_triple")
   "$compiler" "${compile_args[@]}" "$wasm"
   cp "$co/plugins/$name/plugin.toml" "$out/$name.toml"
   [ -d "$co/plugins/$name/data" ] && cp -r "$co/plugins/$name/data/." "$out/$name/"
   local sha
   sha=$(verify_manifest_entry "$out/manifest.txt" "$out/$name.cwasm" "$name.cwasm")
-  echo "bundle: $(git -C "$co" rev-parse --short=9 HEAD) $name.cwasm cpu=$target_cpu sha256 ${sha:0:16} -> $out"
+  local unwind_state=stripped
+  [ "$keep_unwind" -eq 1 ] && unwind_state=kept
+  echo "bundle: $(git -C "$co" rev-parse --short=9 HEAD) $name.cwasm cpu=$target_cpu unwind=$unwind_state sha256 ${sha:0:16} -> $out"
 }
 
 keep() {
@@ -205,5 +227,5 @@ case ${2:-} in
     bundle "$co" "$out" "$@"
     ;;
   install) install_bundle "${3:?server root required}" "${4:?bundle required}" ;;
-  *) echo "usage: $0 <name> bundle|install <checkout|server root> <out dir|bundle> [--tier x86_64-v3|x86_64-v4|aarch64]" >&2; exit 2 ;;
+  *) echo "usage: $0 <name> bundle|install <checkout|server root> <out dir|bundle> [--tier x86_64-v3|x86_64-v4|aarch64] [--keep-unwind]" >&2; exit 2 ;;
 esac

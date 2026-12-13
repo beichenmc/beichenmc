@@ -178,6 +178,81 @@ async fn async_main() -> Result<()> {
                 println!("Wrote default proxy config to {}", out.display());
                 return Ok(());
             }
+            "--generate-gate-config" => {
+                i += 1;
+                let out = PathBuf::from(
+                    args.get(i)
+                        .context("--generate-gate-config requires a file path")?,
+                );
+                let env_or = |key: &str, fallback: &str| {
+                    std::env::var(key)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| fallback.to_owned())
+                };
+                let bind = env_or("BEICHEN_GATE_BIND", "0.0.0.0:25565");
+                let backend_name = env_or("BEICHEN_GATE_BACKEND_NAME", "standalone");
+                let backend_addr = env_or("BEICHEN_GATE_BACKEND_ADDR", "127.0.0.1:25566");
+                beichen_proxy::config::loopback_socket_addrs(&backend_addr, "gate backend")?;
+                let online_mode = match env_or("BEICHEN_GATE_ONLINE_MODE", "true")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => {
+                        anyhow::bail!("BEICHEN_GATE_ONLINE_MODE `{other}` (expected true|false)")
+                    }
+                };
+                let mut sample = ProxyConfig::default();
+                sample.bind = bind;
+                let _ = sample.bind_addr()?;
+                sample.online_mode = online_mode;
+                sample.player_info_forwarding_mode =
+                    beichen_proxy::config::ForwardingMode::Modern;
+                // The secret itself is never written into the config (file reference only).
+                sample.forwarding_secret = None;
+                sample.forwarding_secret_file = Some(PathBuf::from(env_or(
+                    "BEICHEN_GATE_SECRET_FILE",
+                    "forwarding.secret",
+                )));
+                sample.servers.backends.insert(backend_name.clone(), backend_addr);
+                sample.servers.try_order = vec![backend_name.clone()];
+                // Obey top-level online-mode exactly like a standalone server would:
+                // online-mode=true -> Mojang auth at the proxy (Disabled passes
+                // through to it); online-mode=false -> Hybrid password auth, so a
+                // generated gate config never forwards unauthenticated identities.
+                sample.auth.mode = if online_mode {
+                    AuthMode::Disabled
+                } else {
+                    AuthMode::Hybrid
+                };
+                sample.geyser.enabled = false;
+                sample.limbo.enabled = true;
+                sample.limbo.reconnect_on_backend_drop = true;
+                sample.limbo.reconnect_on_initial_offline = true;
+                sample.limbo.standalone_gate = true;
+                sample.limbo.standalone_gate_backend = backend_name.clone();
+                sample.limbo.restart_servers = vec![backend_name];
+                let toml_str = toml::to_string_pretty(&sample)?;
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out, toml_str)?;
+                println!("Wrote standalone edge-gate proxy config to {}", out.display());
+                println!("Next: create the forwarding secret file (never commit or log it):");
+                println!(
+                    "  openssl rand -hex 24 | tr -d '\\n' > forwarding.secret && chmod 600 forwarding.secret"
+                );
+                println!(
+                    "and point the backend server.toml at the same file: loopback bind + gate backend port, \
+                     online-mode = false, forwarding = {{ velocity_secret_file = \"<same secret path>\", \
+                     trusted_proxies = [\"127.0.0.1\"] }} (see docs/hot-restart.md section 6)."
+                );
+                return Ok(());
+            }
             "--check-config" => {
                 check_only = true;
             }
@@ -203,6 +278,7 @@ async fn async_main() -> Result<()> {
                        beichenmc-proxy [--config <proxy.toml|velocity.toml>] [--data-dir <dir>] [--accept-eula] [--check-config]\n\
                        beichenmc-proxy --extract [--data-dir <dir>] --accept-eula\n\
                        beichenmc-proxy --generate-config <out.toml>\n\
+                       beichenmc-proxy --generate-gate-config <proxy.toml>   (standalone edge gate; honors BEICHEN_GATE_* env)\n\
                        beichenmc-proxy --migrate-auth --from <url> --to <url> [--from-schema auto|authme_fastlogin|limboauth|nlogin] [--to-schema limboauth|authme_fastlogin] [--dry-run]"
                 );
                 return Ok(());
@@ -259,7 +335,7 @@ async fn async_main() -> Result<()> {
 
     if check_only {
         println!(
-            "Config OK: bind={} backends={} forwarding={:?} via={}-{} geyser={} auth={:?}/{:?} bans={}",
+            "Config OK: bind={} backends={} forwarding={:?} via={}-{} geyser={} auth={:?}/{:?} bans={} gate={}",
             cfg.bind,
             cfg.servers.backends.len(),
             cfg.player_info_forwarding_mode,
@@ -269,6 +345,11 @@ async fn async_main() -> Result<()> {
             cfg.auth.mode,
             cfg.auth.schema,
             cfg.bans.enabled,
+            if cfg.limbo.standalone_gate {
+                cfg.limbo.standalone_gate_backend.as_str()
+            } else {
+                "-"
+            },
         );
         return Ok(());
     }

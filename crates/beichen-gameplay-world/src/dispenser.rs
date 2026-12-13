@@ -467,10 +467,48 @@ fn is_slope(state: BlockState) -> bool {
     state.property("shape").is_some_and(|s| s.starts_with("ascending"))
 }
 
+/// The cancellable creature-spawn seam for a dispensed TNT minecart: the
+/// one vehicle this port lets game hooks veto before it exists. Fired
+/// from the same `CreatureSpawn` hook as mob births, masked by
+/// `EventKind::CreatureSpawn` so modes that never override it pay
+/// nothing; every other dispensed vehicle (plain minecarts, boats)
+/// spawns exactly as before and never reaches the seam. A vetoed
+/// dispense leaves the stack untouched in its slot.
+fn tnt_minecart_spawn_allowed(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    center: Vec3,
+) -> bool {
+    if !server.listens(beichen_state::hooks::EventKind::CreatureSpawn) {
+        return true;
+    }
+    let mut g = server.take_game_slot();
+    let allow = g
+        .as_mut()
+        .map(|g| {
+            g.on_creature_spawn(
+                server.as_host_ops_mut(),
+                level,
+                "minecraft:tnt_minecart",
+                center,
+                "dispenser",
+            )
+        })
+        .unwrap_or(true);
+    let _ = server.swap_game_slot(g);
+    allow
+}
+
 /// `MinecartDispenseItemBehavior.execute` (`MinecartDispenseItemBehavior:…`): the cart is placed one and a
 /// bit cells out, on the rail in front (or the rail below an empty front cell). Anything else takes the default
 /// drop. `createMinecart` returns no cart for a non-minecart item, which leaves the stack alone.
-fn dispense_minecart(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos, facing: u8, stack: &ItemStack) -> ItemStack {
+fn dispense_minecart(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    pos: BlockPos,
+    facing: u8,
+    stack: &ItemStack,
+) -> ItemStack {
     let (dx, dy, dz) = dir::step(facing);
     let spawn_x = pos.x as f64 + 0.5 + dx as f64 * 1.125;
     let spawn_y = pos.y as f64 + dy as f64; // `Math.floor(center.y()) + direction.getStepY()`
@@ -506,6 +544,11 @@ fn dispense_minecart(server: &mut beichen_state::ServerState, level: LevelId, po
     // `createMinecart(level, spawnX, spawnY + yOffset, spawnZ, …)` takes the feet; the port spawns at the centre.
     let half_y = mc_physics::Kinematics::default_half_extents(name).y;
     let center = Vec3::new(spawn_x, spawn_y + y_offset + half_y, spawn_z);
+    // A vetoed TNT-cart spawn dispenses nothing: the cart stays in its
+    // slot (the caller writes the returned stack back unchanged).
+    if name == "minecraft:tnt_minecart" && !tnt_minecart_spawn_allowed(server, level, center) {
+        return stack.clone();
+    }
     crate::entities::spawn_entity(server, level, data, center, Vec3::new(0.0, 0.0, 0.0), 0.0, 0.0, None);
     broadcast_level_event(server, level, 1000, pos, 0);
     broadcast_level_event(server, level, 2000, pos, facing as i32);

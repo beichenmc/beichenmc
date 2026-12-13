@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use beichen_anticheat::blocks::{BlockBreakInput, BlockPlaceInput};
 use beichen_anticheat::combat::AttackCheckInput;
-use beichen_anticheat::config::{ClientVersionProfile, Mode};
+use beichen_anticheat::config::{ClientPhysicsTier, ClientVersionProfile, Mode};
 use beichen_anticheat::engine::{Action, PlayerPolicyOverride, ViolationEvent};
 use beichen_anticheat::movement::{
     ClientMove, DeclaredInput, PlayerContext, VehicleMoveInput, player_aabb,
@@ -123,9 +123,10 @@ pub fn on_player_join(server: &mut Server, eid: i32) {
         return;
     };
     server.0.services.telemetry.network().upsert_player(uuid, name);
-    if !server.0.services.anticheat.engine.config.enabled {
-        return;
-    }
+    // Register engine state + version tier even while the engine is
+    // disabled (mode off -> on live): players who joined during Off
+    // are tracked the moment it is enabled. Evaluation itself skips
+    // all work while disabled (submit/flush/evaluate early-return).
     let pid = PlayerId(eid as u64);
     server.0.services.anticheat.engine.add_player(pid, pos, on_ground);
     // Seed initial version tier from native Bedrock protocol or Floodgate UUID convention
@@ -216,6 +217,21 @@ pub fn on_client_meta_payload(server: &mut Server, eid: i32, payload: &[u8]) {
         tracing::debug!("dropped unauthenticated beichen:client_meta payload from eid={eid}");
         return;
     };
+    let pid = PlayerId(eid as u64);
+    // A Java (non-Bedrock) meta frame must never downgrade an already-established
+    // Bedrock profile (native Bedrock listener, or an authenticated Geyser
+    // attestation on this connection): platform cannot change mid-connection,
+    // and silently replacing the Bedrock tier with a Java one would both loosen
+    // the wrong invariants and reset movement confidence. Genuine Bedrock
+    // senders attest `is_bedrock = true`, which still applies below.
+    if !meta.is_bedrock
+        && server.0.services.anticheat.engine.player_version(pid).tier == ClientPhysicsTier::Bedrock
+    {
+        tracing::debug!(
+            "ignored Java beichen:client_meta downgrade for eid={eid} (Bedrock profile preserved)"
+        );
+        return;
+    }
     if let Some(p) = server.0.players.players.get_mut(&eid) {
         p.edge_client_meta = Some(meta);
     }
@@ -224,10 +240,12 @@ pub fn on_client_meta_payload(server: &mut Server, eid: i32, payload: &[u8]) {
         mc_data::PROTOCOL_VERSION,
         meta.is_bedrock,
     );
-    server.0
-        .services.anticheat
+    server
+        .0
+        .services
+        .anticheat
         .engine
-        .set_player_version(PlayerId(eid as u64), profile);
+        .set_player_version(pid, profile);
 }
 
 /// Handle a `ServerboundPlay::KeepAlive` RTT answer against edge kernel `TCP_INFO` (`PingSpoof`).
@@ -824,19 +842,50 @@ fn pose_half_extents(pose: i32) -> Vec3 {
     }
 }
 
-fn declared_input_of(p: &Player) -> DeclaredInput {
-    DeclaredInput {
-        forward: p.input_forward,
-        backward: p.input_backward,
-        left: p.input_left,
-        right: p.input_right,
-        jump: p.input_jump,
-        shift: p.input_shift,
-        sprint: p.input_sprint,
+/// Declared-input source for the exact-input path. `None` until a REAL
+/// on-foot `ServerboundPlayerInput` arrived (`p.declared_input` gated by
+/// `has_seen_player_input` so pre-1.21.2 translated clients that only emit
+/// vehicle steering never poison on-foot movement): passing a fabricated
+/// all-zero input before that made the engine expect no movement at all from
+/// a legitimately moving player. Sprint commands never write `p.declared_input`
+/// (they write `input_sprint`, the actual sprinting state), so the declared
+/// sprint key cannot be overwritten by `START_SPRINTING`/`STOP_SPRINTING`.
+/// Bedrock has no `PlayerInput` packet: its per-tick `PlayerAuthInput` live
+/// flags are the first real input (the engine strips them for the Bedrock tier).
+fn declared_input_of(p: &Player, has_seen_on_foot_input: bool) -> Option<DeclaredInput> {
+    if has_seen_on_foot_input
+        && let Some(d) = p.declared_input
+    {
+        return Some(DeclaredInput {
+            forward: d.forward,
+            backward: d.backward,
+            left: d.left,
+            right: d.right,
+            jump: d.jump,
+            shift: d.shift,
+            sprint: d.sprint,
+        });
     }
+    if p.conn.is_bedrock() {
+        return Some(DeclaredInput {
+            forward: p.input_forward,
+            backward: p.input_backward,
+            left: p.input_left,
+            right: p.input_right,
+            jump: p.input_jump,
+            shift: p.input_shift,
+            sprint: p.input_sprint,
+        });
+    }
+    None
 }
 
-fn build_player_context(p: &mut Player, has_seen_player_input: bool) -> PlayerContext {
+fn build_player_context(
+    p: &mut Player,
+    pose_id: i32,
+    extra_boxes: Vec<Aabb>,
+    has_seen_player_input: bool,
+) -> PlayerContext {
     let may_fly = p
         .may_fly
         .unwrap_or(p.gamemode == player::GAMEMODE_CREATIVE || p.gamemode == player::GAMEMODE_SPECTATOR);
@@ -880,10 +929,10 @@ fn build_player_context(p: &mut Player, has_seen_player_input: bool) -> PlayerCo
             && !crate::gameplay::spear::is_kinetic_weapon(s)
     });
     let entity_push = p.expected_dist.x.abs() > 1.0e-6 || p.expected_dist.z.abs() > 1.0e-6;
-    // Pass Protocol 775 `ServerboundPlayerInput` only once the client has actually
-    // emitted on-foot `PlayerInput` bits; pre-1.21.2 translated clients never send it
-    // on foot and must use the discrete input-grid search instead of all-false `DeclaredInput`.
-    let declared_input = has_seen_player_input.then(|| declared_input_of(p));
+    // Protocol 775 `ServerboundPlayerInput` only after a real on-foot input
+    // packet (see `declared_input_of`); `None` keeps the engine on its grid
+    // search so pre-1.21.2 translated clients never get an all-false input.
+    let declared_input = declared_input_of(p, has_seen_player_input);
     let base_speed = {
         let bs = p.attributes.base_value("movement_speed") as f32;
         if bs > 0.0 && bs.is_finite() { bs } else { 0.1 }
@@ -931,9 +980,19 @@ fn build_player_context(p: &mut Player, has_seen_player_input: bool) -> PlayerCo
         in_vehicle: p.vehicle.is_some(),
         entity_push,
         step_height,
-        half_extents: pose_half_extents(p.pose),
+        // The trial pose the server validated this move with, not the
+        // last synced pose: a crawl/swim transition must predict with
+        // the box that actually moved.
+        half_extents: pose_half_extents(pose_id),
+        extra_boxes,
         rtt_ticks,
         declared_input,
+        // Riptide spin-attack grace window (engine keys its post-impulse
+        // abstention off the 0 -> positive edge).
+        riptide_ticks: p.auto_spin_attack_ticks.max(0) as u32,
+        // Authoritative level index: the engine abstains one tick on a
+        // 0 -> N dimension change instead of flagging the transition.
+        dimension_id: p.level.0 as i32,
         gravity,
         jump_strength,
         swimming: p.pose == player::pose::SWIMMING
@@ -990,53 +1049,186 @@ impl BlockGetter for AnticheatMovementWorld<'_> {
     }
 }
 
-/// Evaluate a client movement step against `beichen-anticheat`.
-/// Returns `Some(setback_pos)` ONLY in `Mode::Mitigate` when a movement setback fires.
-pub fn check_move(
+/// Submit one accepted movement packet to the anticheat, synchronized to
+/// client-tick boundaries. Modern Java clients (they send
+/// `ClientTickEnd`) buffer their positional move until that boundary —
+/// one engine feed per client tick, with the tick's `PlayerInput`
+/// transitions already applied — except when the engine may set back
+/// this player right now (`may_setback`, per-check gating), where
+/// positional moves evaluate immediately so no setback (or movement
+/// plugin effect gated on it) is ever delayed. Legacy and Bedrock
+/// clients evaluate immediately, as before. Status-only packets are
+/// dropped here; rotation/status-only packets never advance movement
+/// prediction (see `evaluate_pending_move` gating). Returns
+/// `Some(setback_pos)` ONLY in `Mode::Mitigate` when a movement
+/// setback fires.
+pub fn submit_move(
     server: &mut Server,
     eid: i32,
-    prev_pos: Vec3,
-    pos: Vec3,
-    y_rot: f32,
-    x_rot: f32,
-    on_ground: bool,
+    mv: player::movement::AcPendingMove,
 ) -> Option<Vec3> {
     if !server.0.services.anticheat.engine.config.enabled {
         return None;
     }
+    let modern = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .map(|p| p.ac_seen_client_tick_end && !p.conn.is_bedrock())?;
+    // Per-check mitigation gating: deferral is only safe when no check
+    // for this player may set back right now.
+    let may_setback = server
+        .0
+        .services
+        .anticheat
+        .engine
+        .may_setback(PlayerId(eid as u64));
+    let defer = player::movement::ac_should_defer_positional(modern, may_setback);
+
+    // Status-only packets carry neither position nor rotation: nothing
+    // to buffer, nothing to feed, and they never flush a buffered
+    // positional move (ancillary packet within the same client tick).
+    if !mv.has_pos && !mv.has_rot {
+        return None;
+    }
+    // Rotation-only arriving after a buffered positional move (same
+    // client tick): fold the fresh rotation into the pending snapshot
+    // and keep the position pending until tick end, so declared keys
+    // arriving late within the tick still apply to its evaluation.
+    let pending_is_positional = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .is_some_and(|p| p.ac_pending_move.as_ref().is_some_and(|pend| pend.has_pos));
+    if !mv.has_pos && mv.has_rot && pending_is_positional {
+        if let Some(pend) = server
+            .0
+            .players
+            .players
+            .get_mut(&eid)
+            .and_then(|p| p.ac_pending_move.as_mut())
+        {
+            pend.y_rot = mv.y_rot;
+            pend.x_rot = mv.x_rot;
+            pend.has_rot = true;
+        }
+        return None;
+    }
+    // A positional arrival flushes any withheld pending from an
+    // earlier client tick first, in order — at the latest on this
+    // movement packet.
+    let stale_setback = if mv.has_pos {
+        server
+            .0
+            .players
+            .players
+            .get_mut(&eid)
+            .and_then(|p| p.take_ac_pending_move())
+            .and_then(|stale| evaluate_pending_move(server, eid, stale))
+    } else {
+        None
+    };
+    if defer {
+        if let Some(p) = server.0.players.players.get_mut(&eid) {
+            // Superseded rotation-only pending is dropped unevaluated:
+            // one rotation sample per client tick, the latest.
+            p.store_ac_pending_move(mv);
+        }
+        return stale_setback;
+    }
+    if !mv.has_pos {
+        // Immediate rotation evaluation supersedes any buffered
+        // rotation-only pending (a positional pending was merged or
+        // flushed above, never dropped here).
+        if let Some(p) = server.0.players.players.get_mut(&eid) {
+            let _ = p.take_ac_pending_move();
+        }
+    }
+    let now_setback = evaluate_pending_move(server, eid, mv);
+    now_setback.or(stale_setback)
+}
+
+/// Flush the buffered anticheat move at a `ClientTickEnd` boundary.
+/// Returns `Some(setback_pos)` ONLY in `Mode::Mitigate`.
+pub fn flush_pending_move(server: &mut Server, eid: i32) -> Option<Vec3> {
+    let mv = server
+        .0
+        .players
+        .players
+        .get_mut(&eid)
+        .and_then(|p| p.take_ac_pending_move())?;
+    evaluate_pending_move(server, eid, mv)
+}
+
+pub use beichen_anticheat::engine::MovementSample;
+
+/// Evaluated movement samples, oldest first, without copying the history ring.
+pub fn movement_history(server: &Server, eid: i32) -> Option<&std::collections::VecDeque<MovementSample>> {
+    Some(server.0.services.anticheat.engine.player(PlayerId(eid as u64))?.movement_history())
+}
+
+/// Evaluate one movement packet snapshot against `beichen-anticheat`.
+/// Only a packet that carried a position feeds movement prediction,
+/// and only a packet that carried a rotation feeds the rotation
+/// check — status-only packets (and the unchanged rotation they used
+/// to re-sample) can no longer advance either. The server-tick field
+/// and packet timestamp are the packet-time captures, so deferred
+/// evaluation preserves knockback timing exactly.
+fn evaluate_pending_move(
+    server: &mut Server,
+    eid: i32,
+    mv: player::movement::AcPendingMove,
+) -> Option<Vec3> {
+    if !server.0.services.anticheat.engine.config.enabled {
+        return None;
+    }
+    let pid = PlayerId(eid as u64);
+    let has_seen_input = server.0.services.anticheat.seen_player_input.contains(&pid);
     let (level, uuid, client_move, ctx, tcp, sprint_moved) = {
         let p = server.0.players.players.get_mut(&eid)?;
-        if p.gamemode == player::GAMEMODE_SPECTATOR || p.dead {
-            server.0
-                .services.anticheat
-                .engine
-                .reset_player(PlayerId(eid as u64), pos, on_ground);
+        // Stale pending — a teleport ack is outstanding or the level
+        // switched since capture — never processes.
+        if player::movement::ac_pending_is_stale(&mv, p.level, p.awaiting_pos.is_some()) {
             return None;
         }
-        let sprinting = (p.shared_flag_bits & player::shared_flags::SPRINTING) != 0;
-        let sneaking = (p.shared_flag_bits & player::shared_flags::SHIFT) != 0;
-        let dx = pos.x - prev_pos.x;
-        let dz = pos.z - prev_pos.z;
-        let sprint_moved = sprinting && (dx * dx + dz * dz) > 0.0225;
+        if p.gamemode == player::GAMEMODE_SPECTATOR || p.dead {
+            if mv.has_pos {
+                server
+                    .0
+                    .services
+                    .anticheat
+                    .engine
+                    .reset_player(pid, mv.pos, mv.on_ground);
+            }
+            return None;
+        }
+        let dx = mv.pos.x - mv.prev_pos.x;
+        let dz = mv.pos.z - mv.prev_pos.z;
+        let sprint_moved = mv.has_pos && mv.sprinting && (dx * dx + dz * dz) > 0.0225;
         let cm = ClientMove {
-            pos,
-            y_rot,
-            x_rot,
-            on_ground,
-            sprinting,
-            sneaking,
-            tick: server.0.core.tick_count,
+            pos: mv.pos,
+            y_rot: mv.y_rot,
+            x_rot: mv.x_rot,
+            on_ground: mv.on_ground,
+            sprinting: mv.sprinting,
+            sneaking: mv.sneaking,
+            tick: mv.tick,
         };
         let level = p.level;
         let uuid = p.identity.uuid;
         let tcp = player_tcp_telemetry(p);
-        let di = declared_input_of(p);
-        let pid = PlayerId(eid as u64);
-        if p.vehicle.is_none() && di.bitmask() != 0 {
-            server.0.services.anticheat.seen_player_input.insert(pid);
-        }
-        let has_seen_input = server.0.services.anticheat.seen_player_input.contains(&pid);
-        let ctx = build_player_context(p, has_seen_input);
+        // Full context (attributes, effects, entity boxes) is built
+        // ONLY for positional moves — rotation/status-only evaluation
+        // must not pay for it. The entity boxes are the snapshot play.rs
+        // captured from the accepted move's physics sweep, never a
+        // second collider query here.
+        let ctx = if mv.has_pos {
+            Some(build_player_context(p, mv.pose_id, mv.extra_boxes, has_seen_input))
+        } else {
+            None
+        };
         (level, uuid, cm, ctx, tcp, sprint_moved)
     };
 
@@ -1044,26 +1236,42 @@ pub fn check_move(
         record_acoustic(server, eid, ImpulseKind::FootstepSprint);
     }
 
-    let ts_us = server.0.services.anticheat.now_us();
-    let pid = PlayerId(eid as u64);
-    let mut events = {
-        // Each input hypothesis reads the same immutable neighborhood. Keep
-        // the cache local to this packet so the next one sees all intervening edits.
-        let getter = AnticheatMovementWorld::new(
-            &server.0.worlds.levels[level.0 as usize].world,
-        );
-        server.0
-            .services.anticheat
+    let ts_us = mv.ts_us;
+    let mut events = Vec::new();
+    if mv.has_pos {
+        let mut ctx = ctx.expect("positional moves build a PlayerContext");
+        events = {
+            // Each input hypothesis reads the same immutable neighborhood. Keep
+            // the 4x4 cache local to this packet (with lossless cold-tier fallback)
+            // so the next packet sees all intervening world edits.
+            let getter = AnticheatMovementWorld::new(
+                &server.0.worlds.levels[level.0 as usize].world,
+            );
+            server
+                .0
+                .services
+                .anticheat
+                .engine
+                .on_move(pid, &getter, &client_move, &ctx, ts_us, tcp)
+        };
+        if ctx.extra_boxes.capacity() != 0
+            && let Some(p) = server.0.players.players.get_mut(&eid)
+            && ctx.extra_boxes.capacity() > p.ac_move_colliders.capacity()
+        {
+            ctx.extra_boxes.clear();
+            p.ac_move_colliders = ctx.extra_boxes;
+        }
+    }
+    if mv.has_rot {
+        if let Some(rot_ev) = server
+            .0
+            .services
+            .anticheat
             .engine
-            .on_move(pid, &getter, &client_move, &ctx, ts_us, tcp)
-    };
-    if let Some(rot_ev) =
-        server.0
-            .services.anticheat
-            .engine
-            .on_rotation(pid, y_rot, x_rot, server.0.core.tick_count, ts_us)
-    {
-        events.push(rot_ev);
+            .on_rotation(pid, mv.y_rot, mv.x_rot, mv.tick, ts_us)
+        {
+            events.push(rot_ev);
+        }
     }
 
     let mut setback = None;
@@ -1171,7 +1379,16 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
             p.identity.name.clone(),
             p.identity.uuid,
             inp,
-            declared_input_of(p).bitmask(),
+            declared_input_of(
+                p,
+                server
+                    .0
+                    .services
+                    .anticheat
+                    .seen_player_input
+                    .contains(&PlayerId(attacker_eid as u64)),
+            )
+            .map_or(0, DeclaredInput::bitmask),
             kernel_rtt_us,
         )
     };

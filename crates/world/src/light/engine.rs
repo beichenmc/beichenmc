@@ -616,6 +616,13 @@ pub struct LayerEngine {
     /// 3x3x3 neighbourhood of every initialised section — this is exact, so
     /// the server can keep a still-valid cached chunk packet.
     changed: FxHashSet<i64>,
+    /// Sections whose stored light DATA in a loaded chunk changed since the
+    /// last `LevelLightEngine::take_changed_light_sections` drain. Unlike
+    /// `changed` (which `run_light_init` drains per install for cache
+    /// invalidation), this persists across installs in the same tick so
+    /// `flush_light_updates` sends every real neighbor light change to
+    /// viewers without broadcasting `affected`'s unchanged 3x3x3 fan-out.
+    changed_sections: FxHashSet<i64>,
     /// Memo of the last section inserted into `changed` by `set_stored_level`
     /// (inserting a present key is a no-op). Reset on drain.
     last_changed: Option<i64>,
@@ -667,6 +674,7 @@ impl LayerEngine {
             to_remove: FxHashSet::default(),
             affected: FxHashSet::default(),
             changed: FxHashSet::default(),
+            changed_sections: FxHashSet::default(),
             last_changed: None,
             last_around: None,
             current_lowest_y: i32::MAX,
@@ -738,6 +746,12 @@ impl LayerEngine {
         self.stored_layer(world, node).is_some()
     }
 
+    #[inline]
+    fn mark_changed(&mut self, sec: i64) {
+        self.changed.insert(sec);
+        self.changed_sections.insert(sec);
+    }
+
     /// `setLayer` — write a layer into its owning chunk (or `deferred`).
     fn set_layer<W: LightWorld + ?Sized>(&mut self, world: &mut W, node: i64, data: LightData) {
         let layer = self.layer;
@@ -746,7 +760,7 @@ impl LayerEngine {
         self.deferred.remove(&node);
         if let Some(slot) = chunk_slot_mut(world, layer, node) {
             if self.track_dirty && (slot.exists() || data.exists()) {
-                self.changed.insert(node);
+                self.mark_changed(node);
             }
             *slot = data;
         } else if data.exists() {
@@ -772,7 +786,7 @@ impl LayerEngine {
                 };
                 let taken = std::mem::take(slot);
                 if self.track_dirty && taken.exists() {
-                    self.changed.insert(node);
+                    self.mark_changed(node);
                 }
                 taken
             }
@@ -837,7 +851,7 @@ impl LayerEngine {
                 && (!matches!(slot, LightData::Data(_) | LightData::DataZero) || slot.get(rx, ry, rz) != level as u8)
                 && self.last_changed != Some(sec)
             {
-                self.changed.insert(sec);
+                self.mark_changed(sec);
                 self.last_changed = Some(sec);
             }
             slot.set(rx, ry, rz, level as u8);
@@ -885,7 +899,7 @@ impl LayerEngine {
             && (!matches!(slot, LightData::Data(_) | LightData::DataZero) || slot.get(rx, ry, rz) != level as u8)
             && self.last_changed != Some(sec)
         {
-            self.changed.insert(sec);
+            self.mark_changed(sec);
             self.last_changed = Some(sec);
         }
         slot.set(rx, ry, rz, level as u8);
@@ -1407,7 +1421,7 @@ impl LayerEngine {
 
                 let to = block_node(x + dx, y + dy, z + dz);
                 if self.track_dirty && self.last_changed != Some(sec) {
-                    self.changed.insert(sec);
+                    self.mark_changed(sec);
                     self.last_changed = Some(sec);
                 }
                 let byte_idx = index >> 1;
@@ -1473,7 +1487,7 @@ impl LayerEngine {
 
             let to = block_node(x + dx, y + dy, z + dz);
             if self.track_dirty && self.last_changed != Some(sec) {
-                self.changed.insert(sec);
+                self.mark_changed(sec);
                 self.last_changed = Some(sec);
             }
             let b = sec_light.materialize();
@@ -2157,19 +2171,21 @@ impl LayerEngine {
 
     /// `SkyLightEngine.setLightEnabled` (SkyLightEngine) — fill
     /// still-empty sky layers below `highestLowestSourceY - 1`.
-    fn set_light_enabled_sky<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos, enable: bool) {
+    fn set_light_enabled_sky<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos, enable: bool, sky_top: Option<i32>) {
         self.set_light_enabled_raw(zero_node_of(pos.x, pos.z), enable);
         if !enable {
             return;
         }
-        let sources = match world.chunk(pos) {
-            Some(c) if c.sky_sources.is_populated() => c.sky_sources.clone(),
-            Some(c) => SkyLightSources::fill_from_new(c),
-            // An all-sentinel map reads `NEG_INF` everywhere, whatever the
-            // level range (`emptyChunkSources`).
-            None => SkyLightSources::default(),
-        };
-        let highest = sources.highest_lowest_source_y();
+        // Only the highest scalar is read below: take it straight off the
+        // populated map (or a temporary `fill_from_new`) instead of cloning
+        // the 512-byte map. An absent chunk is an all-sentinel map, whose
+        // highest is `NEG_INF` whatever the level range
+        // (`emptyChunkSources`).
+        let highest = sky_top.unwrap_or_else(|| match world.chunk(pos) {
+            Some(c) if c.sky_sources.is_populated() => c.sky_sources.highest_lowest_source_y(),
+            Some(c) => SkyLightSources::fill_from_new(c).highest_lowest_source_y(),
+            None => NEG_INF,
+        });
         // `highestNonSourceY = getHighestLowestSourceY() - 1`, then
         // `lowestFullySourceSectionY = blockToSectionCoord(highestNonSourceY) + 1`
         // and `bottom = max(bottomSectionY, lowestFullySourceSectionY)`
@@ -2199,7 +2215,7 @@ impl LayerEngine {
                 empty
             });
             if self.track_dirty && filled == Some(true) {
-                self.changed.insert(node);
+                self.mark_changed(node);
             }
             sy -= 1;
         }
@@ -2216,30 +2232,49 @@ impl LayerEngine {
         let section_min_x = pos.x << 4;
         let section_min_z = pos.z << 4;
 
-        // Own + 4 neighbor source maps (cloned once: 5x512B, no per-block world borrow).
-        let src = |world: &W, dx: i32, dz: i32| -> SkyLightSources {
-            world
-                .chunk(ChunkPos { x: pos.x + dx, z: pos.z + dz })
-                .map(|c| {
-                    if c.sky_sources.is_populated() {
-                        c.sky_sources.clone()
-                    } else {
-                        SkyLightSources::fill_from_new(c)
-                    }
-                })
-                .unwrap_or_default()
+        // Snapshot only what seeding reads, without cloning the five
+        // 512-byte source maps: own column values as a stack array, and per
+        // neighbour just the border facing this chunk plus its
+        // highest-lowest scalar. Every value comes from the same accessors
+        // on the same map (populated directly, else a temporary
+        // `fill_from_new` dropped here, else the all-`NEG_INF` absent
+        // default), so seeded levels, boundary enqueues and the
+        // `sources_below` decisions below are unchanged.
+        let own_arr: [i32; 256] = match world.chunk(pos) {
+            Some(c) if c.sky_sources.is_populated() => {
+                std::array::from_fn(|i| c.sky_sources.lowest_source_y(i & 15, i >> 4))
+            }
+            Some(c) => {
+                let s = SkyLightSources::fill_from_new(c);
+                std::array::from_fn(|i| s.lowest_source_y(i & 15, i >> 4))
+            }
+            None => [NEG_INF; 256],
         };
-        let own = src(world, 0, 0);
-        let north = src(world, 0, -1);
-        let south = src(world, 0, 1);
-        let west = src(world, -1, 0);
-        let east = src(world, 1, 0);
-        let own_highest = own.highest_lowest_source_y();
-        let any_neighbor_highest = north
-            .highest_lowest_source_y()
-            .max(south.highest_lowest_source_y())
-            .max(west.highest_lowest_source_y())
-            .max(east.highest_lowest_source_y());
+        let neighbor = |world: &W, dx: i32, dz: i32, border: fn(usize) -> (usize, usize)| -> ([i32; 16], i32) {
+            let snap = |s: &SkyLightSources| {
+                let mut arr = [0i32; 16];
+                for (i, v) in arr.iter_mut().enumerate() {
+                    let (x, z) = border(i);
+                    *v = s.lowest_source_y(x, z);
+                }
+                (arr, s.highest_lowest_source_y())
+            };
+            match world.chunk(ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
+                Some(c) if c.sky_sources.is_populated() => snap(&c.sky_sources),
+                Some(c) => snap(&SkyLightSources::fill_from_new(c)),
+                None => ([NEG_INF; 16], NEG_INF),
+            }
+        };
+        let (north_arr, north_highest) = neighbor(world, 0, -1, |i| (i, 15));
+        let (south_arr, south_highest) = neighbor(world, 0, 1, |i| (i, 0));
+        let (west_arr, west_highest) = neighbor(world, -1, 0, |i| (15, i));
+        let (east_arr, east_highest) = neighbor(world, 1, 0, |i| (0, i));
+        // `highest_lowest_source_y` is `extend(max raw)`; max over the
+        // already-extended column values is the same scalar (the sentinel
+        // maps to `NEG_INF`, below every real value).
+        let own_highest = own_arr.iter().copied().max().unwrap_or(NEG_INF);
+        let any_neighbor_highest =
+            north_highest.max(south_highest).max(west_highest).max(east_highest);
         let mut sy = top - 1;
         while sy >= bottom {
             let sec = sec_node(pos.x, sy, pos.z);
@@ -2293,6 +2328,7 @@ impl LayerEngine {
                         };
                         if slot_in_chunk && !already_full_data {
                             self.changed.insert(sec);
+                            self.changed_sections.insert(sec);
                             changed_marked = true;
                         }
                         if !already_full_data {
@@ -2310,7 +2346,7 @@ impl LayerEngine {
                     for z in 0..16usize {
                         let z_border = z == 0 || z == 15;
                         for x in 0..16usize {
-                            let lowest = own.lowest_source_y(x, z);
+                            let lowest = own_arr[z * 16 + x];
                             if lowest < section_min_y {
                                 sources_below = true;
                             }
@@ -2326,10 +2362,10 @@ impl LayerEngine {
                                 }
                                 continue;
                             }
-                            let n_low = if z == 0 { north.lowest_source_y(x, 15) } else { own.lowest_source_y(x, z - 1) };
-                            let s_low = if z == 15 { south.lowest_source_y(x, 0) } else { own.lowest_source_y(x, z + 1) };
-                            let w_low = if x == 0 { west.lowest_source_y(15, z) } else { own.lowest_source_y(x - 1, z) };
-                            let e_low = if x == 15 { east.lowest_source_y(0, z) } else { own.lowest_source_y(x + 1, z) };
+                            let n_low = if z == 0 { north_arr[x] } else { own_arr[(z - 1) * 16 + x] };
+                            let s_low = if z == 15 { south_arr[x] } else { own_arr[(z + 1) * 16 + x] };
+                            let w_low = if x == 0 { west_arr[z] } else { own_arr[z * 16 + x - 1] };
+                            let e_low = if x == 15 { east_arr[z] } else { own_arr[z * 16 + x + 1] };
                             let neighbor_lowest = n_low.max(s_low).max(w_low).max(e_low);
                             if neighbor_lowest <= section_min_y && lowest < section_min_y {
                                 continue;
@@ -2355,14 +2391,14 @@ impl LayerEngine {
             } else {
                 for z in 0..16usize {
                     for x in 0..16usize {
-                        let lowest = own.lowest_source_y(x, z);
+                        let lowest = own_arr[z * 16 + x];
                         if lowest > section_max_y {
                             continue;
                         }
-                        let n_low = if z == 0 { north.lowest_source_y(x, 15) } else { own.lowest_source_y(x, z - 1) };
-                        let s_low = if z == 15 { south.lowest_source_y(x, 0) } else { own.lowest_source_y(x, z + 1) };
-                        let w_low = if x == 0 { west.lowest_source_y(15, z) } else { own.lowest_source_y(x - 1, z) };
-                        let e_low = if x == 15 { east.lowest_source_y(0, z) } else { own.lowest_source_y(x + 1, z) };
+                        let n_low = if z == 0 { north_arr[x] } else { own_arr[(z - 1) * 16 + x] };
+                        let s_low = if z == 15 { south_arr[x] } else { own_arr[(z + 1) * 16 + x] };
+                        let w_low = if x == 0 { west_arr[z] } else { own_arr[z * 16 + x - 1] };
+                        let e_low = if x == 15 { east_arr[z] } else { own_arr[z * 16 + x + 1] };
                         let neighbor_lowest = n_low.max(s_low).max(w_low).max(e_low);
 
                         let mut y = section_max_y;
@@ -2375,6 +2411,7 @@ impl LayerEngine {
                                     && (!matches!(slot, LightData::Data(_)) || slot.get(x, (y & 15) as usize, z) != 15)
                                 {
                                     self.changed.insert(sec);
+                                    self.changed_sections.insert(sec);
                                     changed_marked = true;
                                 }
                                 slot.set(x, (y & 15) as usize, z, 15);
@@ -2617,6 +2654,15 @@ impl LevelLightEngine {
     ///
     /// The caller finishes with [`Self::run_updates`].
     pub fn initialize_chunk<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos, has_stored_light: bool) {
+        self.initialize_chunk_with_sky_top(world, pos, has_stored_light, None);
+    }
+
+    /// Region workers may already have scanned a stored chunk. The hint is
+    /// valid only for the unchanged blocks of that load; propagation and
+    /// adoption of all neighbour layers still run here, in their usual order.
+    pub fn initialize_chunk_with_sky_top<W: LightWorld + ?Sized>(
+        &mut self, world: &mut W, pos: ChunkPos, has_stored_light: bool, sky_top: Option<i32>,
+    ) {
         // `LevelLightEngine` without a sky engine (ChunkMap —
         // `dimensionType().hasSkyLight()` false, the Nether) queues nothing
         // for SKY: `queueSectionData` hits the null `skyEngine`, so a parsed
@@ -2706,7 +2752,7 @@ impl LevelLightEngine {
         // to the end of the next `run_updates` (kept in `retained` while
         // that run's `markNewInconsistencies` sweeps, exactly like
         // vanilla's `retainData(false)` arriving after the sweep).
-        self.set_light_enabled(world, pos, has_stored_light);
+        self.enable_with_sky_top(world, pos, has_stored_light, sky_top);
         for layer in [LightLayer::Sky, LightLayer::Block] {
             let e = match layer {
                 LightLayer::Sky => &mut self.sky,
@@ -2737,11 +2783,17 @@ impl LevelLightEngine {
     /// (LevelLightEngine); the sky override fills empty layers
     /// (SkyLightEngine).
     pub fn set_light_enabled<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos, enable: bool) {
+        self.enable_with_sky_top(world, pos, enable, None);
+    }
+
+    fn enable_with_sky_top<W: LightWorld + ?Sized>(
+        &mut self, world: &mut W, pos: ChunkPos, enable: bool, sky_top: Option<i32>,
+    ) {
         if let Some(e) = &mut self.block {
             e.set_light_enabled_raw(zero_node_of(pos.x, pos.z), enable);
         }
         if let Some(e) = &mut self.sky {
-            e.set_light_enabled_sky(world, pos, enable);
+            e.set_light_enabled_sky(world, pos, enable, sky_top);
         }
     }
     /// `retainData(pos, retain)` (LayerLightSectionStorage +
@@ -2923,6 +2975,36 @@ impl LevelLightEngine {
             if let Some(e) = e {
                 e.last_around = None;
                 out.extend(e.affected.drain().map(|node| DirtyLightSection { node, layer }));
+            }
+        }
+        out
+    }
+
+    /// Clear `affected` without allocating when the caller uses
+    /// [`Self::take_changed_light_sections`] instead of
+    /// [`Self::take_dirty_light_sections`].
+    pub fn clear_dirty_light_sections(&mut self) {
+        for e in [self.sky.as_mut(), self.block.as_mut()].into_iter().flatten() {
+            e.last_around = None;
+            e.affected.clear();
+        }
+    }
+
+    /// Drain only the sections whose stored light data in a loaded chunk
+    /// actually changed (created, replaced, removed, or value-modified) since
+    /// the last call. Unlike [`Self::take_dirty_light_sections`], this omits
+    /// unchanged 3×3×3 / 1-block neighbor fan-out entries so server
+    /// `ClientboundLightUpdatePacket` broadcasts never send no-op layers.
+    pub fn take_changed_light_sections(&mut self) -> Vec<DirtyLightSection> {
+        let mut out = Vec::new();
+        for layer in [LightLayer::Sky, LightLayer::Block] {
+            let e = match layer {
+                LightLayer::Sky => &mut self.sky,
+                LightLayer::Block => &mut self.block,
+            };
+            if let Some(e) = e {
+                e.last_changed = None;
+                out.extend(e.changed_sections.drain().map(|node| DirtyLightSection { node, layer }));
             }
         }
         out

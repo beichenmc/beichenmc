@@ -2859,7 +2859,112 @@ pub fn broadcast_current_menu(server: &mut beichen_state::ServerState, player_id
 /// `AbstractContainerMenu.broadcastChanges`
 /// (`AbstractContainerMenu`):
 /// diff the active window in place; unchanged ticks allocate and copy nothing.
+/// Clear the preview slots a gate vetoed: cost `0` and clues `-1` — the
+/// exact encoding `slots_changed` uses for an empty/unenchantable slot,
+/// so the client renders no offer and `enchant_offers` refuses the click
+/// (no XP or lapis can be charged for a vetoed button). Pure over the
+/// menu data array (`costs 0..3`, seed `3`, enchant clues `4..7`,
+/// level clues `7..10`); missing verdicts allow their slot.
+fn apply_enchant_preview_vetoes(data: &mut [i32], verdicts: &[bool]) {
+    for slot in 0..3 {
+        if verdicts.get(slot) == Some(&false) {
+            if let Some(cost) = data.get_mut(slot) {
+                *cost = 0;
+            }
+            if let Some(clue) = data.get_mut(4 + slot) {
+                *clue = -1;
+            }
+            if let Some(clue) = data.get_mut(7 + slot) {
+                *clue = -1;
+            }
+        }
+    }
+}
+
+/// `PrepareItemEnchantEvent` preview gate (`EnchantmentMenu.slotsChanged`
+/// offers): when the installed mode listens for
+/// [`beichen_state::hooks::EventKind::EnchantOffers`], ask it about every
+/// priced button of the player's open enchanting menu and clear the
+/// vetoed previews in `menu.data` before any broadcast sends them.
+/// No listener (vanilla / legacy guests) keeps previews untouched.
+fn apply_enchant_preview_gate(server: &mut beichen_state::ServerState, player_id: i32) {
+    if !server.listens(beichen_state::hooks::EventKind::EnchantOffers) {
+        return;
+    }
+    let lid = server.player_level(player_id);
+    let offers: Vec<beichen_state::hooks::EnchantPreviewOffer> = {
+        let (_core, worlds, players, _) = server.state_split_mut();
+        let Some(p) = players.players.get(&player_id) else {
+            return;
+        };
+        let Some(menu) = p.open_menu.as_ref() else {
+            return;
+        };
+        let beichen_menu::MenuKind::Enchant { pos } = menu.kind else {
+            return;
+        };
+        let costs: [i32; 3] = [
+            menu.data.get(0).copied().unwrap_or(0),
+            menu.data.get(1).copied().unwrap_or(0),
+            menu.data.get(2).copied().unwrap_or(0),
+        ];
+        if costs.iter().all(|c| *c <= 0) {
+            return;
+        }
+        // Raw (unclamped) shelf count — the cap decision belongs to the
+        // mode, which clamps against its own configured maximum.
+        let shelves = beichen_menu::enchant::bookshelves(&worlds.levels[lid.0 as usize].world, pos);
+        (0..3)
+            .filter(|i| costs[*i] > 0)
+            .map(|i| {
+                let clue = menu.data.get(4 + i).copied().unwrap_or(-1);
+                beichen_state::hooks::EnchantPreviewOffer {
+                    shelves,
+                    hint: if clue >= 0 {
+                        beichen_menu::enchant::enchantment_name(clue).unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                }
+            })
+            .collect()
+    };
+    let mut g = server.take_game_slot();
+    let verdicts = g
+        .as_mut()
+        .map(|g| g.on_enchant_offers(server.as_host_ops_mut(), &offers))
+        .unwrap_or_else(|| vec![true; offers.len()]);
+    let _ = server.swap_game_slot(g);
+    if verdicts.iter().all(|v| *v) {
+        return;
+    }
+    let (_core, _worlds, players, _) = server.state_split_mut();
+    let Some(p) = players.players.get_mut(&player_id) else {
+        return;
+    };
+    let Some(menu) = p.open_menu.as_mut() else {
+        return;
+    };
+    // Verdicts align with the priced slots in button order; expand them
+    // to per-button slots before clearing (unpriced slots stay untouched).
+    let mut by_slot = [true; 3];
+    let costs: [i32; 3] = [
+        menu.data.get(0).copied().unwrap_or(0),
+        menu.data.get(1).copied().unwrap_or(0),
+        menu.data.get(2).copied().unwrap_or(0),
+    ];
+    let mut idx = 0usize;
+    for slot in 0..3 {
+        if costs[slot] > 0 {
+            by_slot[slot] = verdicts.get(idx).copied().unwrap_or(true);
+            idx += 1;
+        }
+    }
+    apply_enchant_preview_vetoes(&mut menu.data, &by_slot);
+}
+
 pub fn broadcast_open_menu(server: &mut beichen_state::ServerState, player_id: i32) {
+    apply_enchant_preview_gate(server, player_id);
     use mc_protocol::packets::play_clientbound_world as wp;
     // `AbstractContainerMenu.broadcastChanges` fires the menu's slot listeners
     // (`ServerPlayer`'s `containerListener` → `INVENTORY_CHANGED` for `slot.container ==
@@ -2915,6 +3020,7 @@ pub fn broadcast_open_menu(server: &mut beichen_state::ServerState, player_id: i
 /// `AbstractContainerMenu.sendAllDataToRemote`
 /// (`AbstractContainerMenu`).
 pub fn broadcast_open_menu_full(server: &mut beichen_state::ServerState, player_id: i32) {
+    apply_enchant_preview_gate(server, player_id);
     use mc_protocol::packets::play_clientbound_world as wp;
     // A menu that opens while the player holds a cursor stack on container 0 starts with an EMPTY `carried`
     // (`ServerPlayer.initMenu` → the new `AbstractContainerMenu` has its own `carried`), so the stack in
@@ -2979,6 +3085,26 @@ fn clear_dirty_covered_by(dirty: &mut beichen_menu::SlotDirtyMask, menu: &Menu) 
 mod tests {
     use super::*;
     use mc_protocol::text::{Text, TextColor, TextContent};
+
+    #[test]
+    fn enchant_preview_vetoes_clear_only_the_vetoed_slots() {
+        // Menu data layout: costs 0..3, replaced seed 3, enchant clues
+        // 4..7, level clues 7..10. Vetoing slot 1 clears exactly its
+        // cost + both clues; allowed slots and the seed are untouched,
+        // and a short verdict slice allows the missing tail.
+        let mut data = [5, 12, 24, 7, 3, 9, 1, 2, 4, 3];
+        apply_enchant_preview_vetoes(&mut data, &[true, false, true]);
+        assert_eq!(data, [5, 0, 24, 7, 3, -1, 1, 2, -1, 3]);
+        let mut data = [5, 12, 24, 7, 3, 9, 1, 2, 4, 3];
+        apply_enchant_preview_vetoes(&mut data, &[false]);
+        assert_eq!(data[0], 0);
+        assert_eq!(data[1], 12, "missing verdicts must allow their slot");
+        assert_eq!(data[2], 24);
+        // A short data array (defensive) must not panic.
+        let mut short = [5, 12];
+        apply_enchant_preview_vetoes(&mut short, &[false, false, false]);
+        assert_eq!(short, [0, 0]);
+    }
 
     #[test]
     fn click_guard_refuses_dead_or_dying_players() {

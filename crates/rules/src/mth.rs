@@ -200,6 +200,7 @@ pub fn fast_inv_sqrt(x: f64) -> f64 {
 }
 
 /// `Mth.atan2(double, double)` (`Mth`): vanilla's own polynomial over the tables, not libm's `atan2`.
+#[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
     let d2 = x * x + y * y;
     if d2.is_nan() {

@@ -34,6 +34,15 @@ pub const CLIENT_META_PAYLOAD_LEN: usize = 23;
 /// `flags` bit 0: client is a Bedrock edition player bridged via Geyser/Floodgate.
 pub const CLIENT_META_FLAG_BEDROCK: u8 = 1 << 0;
 
+/// `translator_kind`: native/passthrough (client protocol == backend protocol).
+pub const TRANSLATOR_NATIVE: u8 = 0;
+/// `translator_kind`: external ViaVersion/ViaBackwards-style translation.
+pub const TRANSLATOR_VIA: u8 = 1;
+/// `translator_kind`: the edge proxy's built-in `beichen-via` translator.
+pub const TRANSLATOR_BEICHEN_VIA: u8 = 2;
+/// `translator_kind`: Geyser/Floodgate Bedrock bridge.
+pub const TRANSLATOR_GEYSER: u8 = 3;
+
 /// Authenticated client protocol & platform metadata pushed once by the edge proxy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EdgeClientMeta {
@@ -203,5 +212,31 @@ mod tests {
         };
         let bwire = encode_client_meta_payload(&bedrock, secret);
         assert_eq!(decode_and_verify_client_meta(&bwire, secret), Some(bedrock));
+    }
+
+    #[test]
+    fn client_meta_golden_vectors_match_proxy_encoder() {
+        // Golden vectors shared with the proxy/Geyser `client_meta` encoder:
+        // any drift between the proxy signer and this verifier fails here (and in
+        // the proxy's mirror test) before it can silently drop client metadata.
+        let secret = b"edge-shared-secret";
+        let cases: [(EdgeClientMeta, [u8; CLIENT_META_PAYLOAD_LEN]); 3] = [
+            (
+                EdgeClientMeta { protocol_version: 769, is_bedrock: false, translator_kind: TRANSLATOR_BEICHEN_VIA },
+                [0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x02, 0xe0, 0xab, 0xad, 0x96, 0x5a, 0xa7, 0x59, 0xed, 0xcc, 0xd8, 0xf5, 0xeb, 0x3c, 0x4b, 0xa2, 0xb3],
+            ),
+            (
+                EdgeClientMeta { protocol_version: 778, is_bedrock: true, translator_kind: TRANSLATOR_GEYSER },
+                [0x01, 0x00, 0x00, 0x03, 0x0a, 0x01, 0x03, 0x28, 0xa3, 0xc8, 0xdc, 0x4c, 0x0d, 0xd7, 0x29, 0x54, 0xda, 0x63, 0x0a, 0x8c, 0x01, 0x8e, 0x63],
+            ),
+            (
+                EdgeClientMeta { protocol_version: 778, is_bedrock: false, translator_kind: TRANSLATOR_NATIVE },
+                [0x01, 0x00, 0x00, 0x03, 0x0a, 0x00, 0x00, 0x12, 0x36, 0xf8, 0x9e, 0x32, 0x65, 0xbd, 0x6c, 0xa1, 0x23, 0x46, 0x30, 0x68, 0xd1, 0xe7, 0x26],
+            ),
+        ];
+        for (meta, golden) in cases {
+            assert_eq!(encode_client_meta_payload(&meta, secret), golden, "{meta:?}");
+            assert_eq!(decode_and_verify_client_meta(&golden, secret), Some(meta));
+        }
     }
 }

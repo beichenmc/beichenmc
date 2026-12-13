@@ -340,6 +340,31 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 pl.input_right = p.right;
                 pl.input_jump = p.jump;
                 pl.input_sprint = p.sprint;
+                // Declared input for the anticheat exact-input path: ONLY a
+                // real `ServerboundPlayerInput` writes this (unconditionally,
+                // like `setLastClientInput` above). Sprint commands
+                // (`START_SPRINTING`/`STOP_SPRINTING` -> `set_sprinting`)
+                // write `input_sprint`, the actual sprinting state, and must
+                // never overwrite the declared sprint key here. Until the
+                // first real on-foot input packet this stays gated, so legacy /
+                // translated clients get no fabricated all-zero input.
+                pl.declared_input = Some(movement::PlayerDeclaredInput {
+                    forward: p.forward,
+                    backward: p.backward,
+                    left: p.left,
+                    right: p.right,
+                    jump: p.jump,
+                    shift: p.shift,
+                    sprint: p.sprint,
+                });
+                if pl.vehicle.is_none() {
+                    server
+                        .0
+                        .services
+                        .anticheat
+                        .seen_player_input
+                        .insert(beichen_anticheat::PlayerId(eid as u64));
+                }
                 if loaded {
                     pl.last_action = std::time::Instant::now();
                     let changed = pl.input_shift != p.shift;
@@ -774,6 +799,27 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
         ServerboundPlay::ClientTickEnd(_) => {
             if let Some(p) = server.0.players.players.get_mut(&eid) {
                 p.received_position_this_tick = false;
+                p.ac_seen_client_tick_end = true;
+            }
+            // Diagnostics clock: exactly once per ClientTickEnd packet.
+            server
+                .0
+                .services
+                .anticheat
+                .engine
+                .note_client_tick_end(beichen_anticheat::PlayerId(eid as u64));
+            // Client-tick boundary: flush the buffered anticheat move now
+            // (with this tick's PlayerInput transitions already applied),
+            // before any movement plugin batch delivery at pump end.
+            if let Some(back) = crate::anticheat_bridge::flush_pending_move(server, eid) {
+                let (y_rot, x_rot) = server
+                    .0
+                    .players
+                    .players
+                    .get(&eid)
+                    .map(|p| (p.y_rot, p.x_rot))
+                    .unwrap_or((0.0, 0.0));
+                apply_ac_setback(server, eid, back, y_rot, x_rot);
             }
             if server.listens(crate::gameplay::EventKind::CombatTelemetry) {
                 let (want_batch, want_sync) = server
@@ -853,9 +899,14 @@ fn accept_teleportation(
         server.disconnect_player(eid, mc_protocol::text::Text::translatable("multiplayer.disconnect.invalid_player_movement"));
         return;
     };
+    let level = p.level;
     p.pos = pos;
     p.last_good = pos;
     p.delta = Vec3::default();
+    // A teleport ack resets the authoritative position under any buffered
+    // anticheat move: the stale claim must never be evaluated after it.
+    p.ac_pending_move = None;
+    server.0.sync_waypoint_transmitter_pos(level, eid, pos);
     crate::anticheat_bridge::on_player_teleport_ack(server, eid, pos);
     server.check_chunk_crossing(eid);
 }
@@ -1220,6 +1271,9 @@ pub(crate) fn move_player(
     // spectator/no-physics and sleeping (short-circuits there).
     prof_gate.stop();
     let mut collided: Option<(Vec3, Vec3)> = None;
+    // Set when the physics sweep below filled `ac_move_colliders` for
+    // this move's anticheat snapshot (reused colliders, no second query).
+    let mut ac_colliders_filled = false;
     let accepted = if no_physics || sleeping {
         true
     } else if zero_delta_stationary {
@@ -1330,6 +1384,16 @@ pub(crate) fn move_player(
             false
         };
         prof_validate.stop();
+        // Hand the validated entity colliders to the anticheat snapshot
+        // (copied into the player's spare buffer): evaluation — possibly
+        // deferred to ClientTickEnd — must not re-query entity colliders.
+        if server.0.services.anticheat.engine.config.enabled {
+            ac_colliders_filled = true;
+            if let Some(p) = server.0.players.players.get_mut(&eid) {
+                p.ac_move_colliders.clear();
+                p.ac_move_colliders.extend_from_slice(&colliders);
+            }
+        }
         colliders.clear();
         MOVE_COLLIDERS.with(|c| {
             let mut slot = c.borrow_mut();
@@ -1375,11 +1439,16 @@ pub(crate) fn move_player(
         if is_bedrock {
             // Bedrock handles movement setbacks via native `CorrectPlayerMovePrediction` in `bedrock_play.rs`;
             // avoid sending Java `MovePlayer::Teleport` + `awaiting_pos` stalls that cause double rollbacks.
+            let mut setback_level = None;
             if let Some(p) = server.0.players.players.get_mut(&eid) {
                 p.pos = start;
                 p.first_good = start;
                 p.last_good = start;
                 p.delta = Vec3::default();
+                setback_level = Some(p.level);
+            }
+            if let Some(lvl) = setback_level {
+                server.0.sync_waypoint_transmitter_pos(lvl, eid, start);
             }
         } else {
             server.send_connection_teleport(eid, start, y_rot, x_rot);
@@ -1485,6 +1554,7 @@ pub(crate) fn move_player(
     let jumping = was_on_ground && !on_ground && delta.y > 0.0;
     // `player.absSnapTo(targetX, targetY, targetZ, yRot, xRot)` — the claim
     // becomes authoritative (the sim only gates, never rewrites).
+    let move_level = p.level;
     p.pos = target;
     p.y_rot = y_rot;
     p.x_rot = x_rot;
@@ -1605,6 +1675,7 @@ pub(crate) fn move_player(
     if impulse_reset && p.impulse_grace == 0 {
         p.impulse_impact = None;
     }
+    server.0.sync_waypoint_transmitter_pos(move_level, eid, target);
     if let Some(start) = fall_from_height_start {
         crate::gameplay::advancements::fall_from_height(server, eid, [start.x, start.y, start.z]);
     }
@@ -1802,24 +1873,98 @@ pub(crate) fn move_player(
         crate::gameplay::waypoints::on_move(server, eid);
         prof_chunk.stop();
     }
+    // Anticheat feed, synchronized to client-tick boundaries: snapshot the
+    // packet-time state the engine needs (actual sprint flag, authoritative
+    // sneak input, trial pose, server tick, packet timestamp). The bridge
+    // evaluates modern Java positional moves at `ClientTickEnd` (except
+    // under Mitigate, where they evaluate now), legacy/Bedrock moves
+    // immediately, and never lets rotation/status-only packets advance
+    // movement prediction.
     let prof_anticheat = crate::movement_profile::Guard::new(crate::movement_profile::ANTICHEAT);
-    let anticheat_back = crate::anticheat_bridge::check_move(server, eid, start, target, y_rot, x_rot, on_ground);
-    prof_anticheat.stop();
-    if let Some(back) = anticheat_back {
-        if is_bedrock {
-            if let Some(p) = server.0.players.players.get_mut(&eid) {
-                p.pos = back;
-                p.first_good = back;
-                p.last_good = back;
-                p.delta = Vec3::default();
-            }
-            server.0.services.anticheat.engine.push_teleport(beichen_anticheat::PlayerId(eid as u64), back);
-            server.check_move_tracking(eid, start, target);
+    let mut ac_setback = None;
+    if server.0.services.anticheat.engine.config.enabled {
+        let (ac_sprinting, ac_sneaking, ac_level) = match server.0.players.players.get(&eid) {
+            Some(p) => (
+                (p.shared_flag_bits & shared_flags::SPRINTING) != 0,
+                p.input_shift || (p.shared_flag_bits & shared_flags::SHIFT) != 0,
+                p.level,
+            ),
+            None => (false, false, beichen_world::LevelId::OVERWORLD),
+        };
+        // Colliders captured by this move's physics sweep (spare taken
+        // only when filled this call, so a rejected earlier move's
+        // boxes can never leak into this snapshot).
+        let ac_extra_boxes = if ac_colliders_filled {
+            server
+                .0
+                .players
+                .players
+                .get_mut(&eid)
+                .map(|p| std::mem::take(&mut p.ac_move_colliders))
+                .unwrap_or_default()
         } else {
-            server.send_connection_teleport(eid, back, y_rot, x_rot);
+            Vec::new()
+        };
+        let ac_move = movement::AcPendingMove {
+            prev_pos: start,
+            pos: target,
+            y_rot,
+            x_rot,
+            on_ground,
+            has_pos: pos.is_some(),
+            has_rot: rot.is_some(),
+            sprinting: ac_sprinting,
+            sneaking: ac_sneaking,
+            pose_id,
+            level: ac_level,
+            tick: server.0.core.tick_count,
+            ts_us: server.0.services.anticheat.now_us(),
+            extra_boxes: ac_extra_boxes,
+        };
+        ac_setback = crate::anticheat_bridge::submit_move(server, eid, ac_move);
+    }
+    prof_anticheat.stop();
+    if let Some(back) = ac_setback {
+        apply_ac_setback(server, eid, back, y_rot, x_rot);
+        if is_bedrock {
+            server.check_move_tracking(eid, start, target);
         }
     } else if batch_move {
         server.0.effects.move_batch.push((eid, start, target));
+    }
+}
+
+/// Apply an anticheat movement setback: Bedrock snaps the authoritative
+/// position and queues a native correction (never a Java connection
+/// teleport, which would double-rollback against `CorrectPlayerMovePrediction`);
+/// Java sends the connection teleport the client acks.
+fn apply_ac_setback(server: &mut Server, eid: i32, back: Vec3, y_rot: f32, x_rot: f32) {
+    let is_bedrock = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .is_some_and(|p| p.conn.is_bedrock());
+    if is_bedrock {
+        let mut setback_level = None;
+        if let Some(p) = server.0.players.players.get_mut(&eid) {
+            p.pos = back;
+            p.first_good = back;
+            p.last_good = back;
+            p.delta = Vec3::default();
+            setback_level = Some(p.level);
+        }
+        if let Some(lvl) = setback_level {
+            server.0.sync_waypoint_transmitter_pos(lvl, eid, back);
+        }
+        server
+            .0
+            .services
+            .anticheat
+            .engine
+            .push_teleport(beichen_anticheat::PlayerId(eid as u64), back);
+    } else {
+        server.send_connection_teleport(eid, back, y_rot, x_rot);
     }
 }
 
@@ -2391,7 +2536,8 @@ pub(crate) fn apply_player_view_resize(server: &mut Server, eid: i32, new_vd: i3
             if throttle_loads {
                 p.chunk_sender.queue_pending_load(*pos);
             } else {
-                world.request_load(*pos);
+                let prio = beichen_world::chunkio::LoadPriority::for_distance(ctr, *pos);
+                world.request_load_with_priority(*pos, prio);
             }
         }
     }

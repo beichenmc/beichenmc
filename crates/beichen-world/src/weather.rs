@@ -280,8 +280,10 @@ pub enum Precipitation {
 /// from the world's climate table (`has_precipitation` + `cold_enough_to_snow`
 /// with the same `TEMPERATURE_NOISE` the snow layer uses), so rain and snow
 /// agree with the snow-layer placement the feature pass already uses.
-pub fn precipitation_at(
-    server: &dyn crate::access::LevelAccess,
+/// `Level.precipitationAt` (`Level`) against a bare `&World`, requiring no
+/// [`crate::access::LevelAccess`] or player-probe context.
+pub fn precipitation_at_world(
+    world: &crate::state::World,
     raining: bool,
     pos: BlockPos,
     sea_level: i32,
@@ -293,7 +295,6 @@ pub fn precipitation_at(
     // (`BlockAndLightGetter`) — the SKY LIGHT at the cell, NOT a
     // heightmap comparison. That is what lets the block just under the
     // heightmap's first air cell (a cauldron, a snow layer) count as exposed.
-    let world = server.world();
     if crate::blocks::misc::sky_light_of(world, pos) < 15 {
         return Precipitation::None;
     }
@@ -305,7 +306,30 @@ pub fn precipitation_at(
         }
     }
     // `biome.getPrecipitationAt(pos, seaLevel)`.
-    biome_precipitation_at(server, pos, sea_level)
+    let Some(biome) = world.biome_at(pos) else {
+        return Precipitation::None;
+    };
+    biome_precipitation_for(biome, pos, sea_level)
+}
+
+/// `Level.isRainingAt(pos)` (`Level`) against a bare `&World` — the `== RAIN` arm.
+#[inline]
+pub fn is_raining_at_world(
+    world: &crate::state::World,
+    raining: bool,
+    pos: BlockPos,
+    sea_level: i32,
+) -> bool {
+    precipitation_at_world(world, raining, pos, sea_level) == Precipitation::Rain
+}
+
+pub fn precipitation_at(
+    server: &dyn crate::access::LevelAccess,
+    raining: bool,
+    pos: BlockPos,
+    sea_level: i32,
+) -> Precipitation {
+    precipitation_at_world(server.world(), raining, pos, sea_level)
 }
 
 

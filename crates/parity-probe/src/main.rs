@@ -589,6 +589,9 @@ fn op_pos(op: &serde_json::Value, key: &str) -> BlockPos {
 /// `tickPending` for one game tick (`ticks::tick_scheduled_unfiltered`), with the host-only block ticks checked: only the
 /// empty command block, dispenser and crafter are modelled, since the others need the server's entities and recipes.
 fn run_scheduled_tick(level: &mut ProbeLevel) -> Result<(), String> {
+    // The drain increments the game time first (mirrored in the
+    // oracle's `stepScheduled`); stamp the trace tick to match.
+    mc_random::draw_trace::set_tick(level.ticks.game_time().wrapping_add(1));
     for pos in beichen_world::ticks::tick_scheduled_unfiltered(level) {
         let state = level.get_block(pos);
         let name = state.block().name();
@@ -1083,6 +1086,35 @@ fn main() {
         out.push_str(&format!("case {index}\n"));
         match serde_json::from_str::<serde_json::Value>(line) {
             Ok(case) => {
+                // Per-stream trace context for this case (mirrored by
+                // `VanillaBlockUpdateOracle.build`): the level random
+                // is stream `level`; `run_scheduled_tick` advances
+                // the tick. The `subj` string and the context are
+                // skipped entirely when no trace is running, so a
+                // non-traced probe allocates nothing per case.
+                let _trace_ctx = mc_random::draw_trace::trace_active().then(|| {
+                    let subj = match case.get("pos").and_then(serde_json::Value::as_array) {
+                        Some(pos) if pos.len() >= 3 => format!(
+                            "pos:{},{},{}",
+                            pos[0].as_i64().unwrap_or(0),
+                            pos[1].as_i64().unwrap_or(0),
+                            pos[2].as_i64().unwrap_or(0)
+                        ),
+                        _ => "chunk:0,0".to_string(),
+                    };
+                    mc_random::draw_trace::enter(
+                        case.get("time").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                        case
+                            .get("dimension")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("minecraft:overworld"),
+                        case.get("mode")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("block_update"),
+                        subj,
+                        "level",
+                    )
+                });
                 if let Err(error) = run_case(&case, &facts, &mut out) {
                     out.push_str(&format!("error {error}\n"));
                 }

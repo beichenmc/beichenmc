@@ -1279,15 +1279,16 @@ pub fn send_entity_packet_to_trackers(
     // so an early return here silently dropped the self half. That is why a
     // player hurt by a direction-less source (splash potion's magic damage) got
     // no `set_entity_motion` at all.
+    let mut fanout = beichen_net::PacketFanout::new(packet_id, body);
     if let Some(tr) = server.players().tracker.tracked.get(&eid) {
         for &cid in &tr.seen_by {
             if let Some(p) = server.players().players.get(&cid) {
-                p.conn.send_shared(packet_id, body.clone());
+                fanout.send(&p.conn);
             }
         }
     }
     if include_self && let Some(p) = server.players().players.get(&eid) {
-        p.conn.send_shared(packet_id, body);
+        fanout.send(&p.conn);
     }
 }
 
@@ -1395,7 +1396,7 @@ pub fn send_particles_within(
         )
     }
     .encode(&mut body);
-    let bytes = bytes::Bytes::from(body);
+    let mut fanout = beichen_net::PacketFanout::new(wp::LevelParticles::ID, Bytes::from(body));
     let mut sent = 0usize;
     for p in server.players().players.values() {
         if p.level != level || actor.is_some_and(|a| p.hides_entity(a)) {
@@ -1409,7 +1410,7 @@ pub fn send_particles_within(
         if dx * dx + dy * dy + dz * dz >= range * range {
             continue;
         }
-        p.conn.send_shared(wp::LevelParticles::ID, bytes.clone());
+        fanout.send(&p.conn);
         sent += 1;
     }
     sent
@@ -1612,7 +1613,7 @@ pub(super) fn broadcast_sound_filtered(
         seed: server.next_sound_seed(),
     }
     .encode(&mut body);
-    let bytes = Bytes::from(body);
+    let mut fanout = beichen_net::PacketFanout::new(wp::Sound::ID, Bytes::from(body));
     let range = (volume.max(1.0) * 16.0) as f64;
     for (&eid, p) in server.players().players.iter() {
         if p.level != level || except == Some(eid) || viewers.is_some_and(|v| !v.contains(&eid)) || actor.is_some_and(|a| p.hides_entity(a)) {
@@ -1625,7 +1626,7 @@ pub(super) fn broadcast_sound_filtered(
         // `player.distanceToSqr(entity) < range * range` — STRICT, which is
         // what makes a 0-range type (`Marker`) truly never sent.
         if dx * dx + dy * dy + dz * dz < range * range {
-            p.conn.send_shared(wp::Sound::ID, bytes.clone());
+            fanout.send(&p.conn);
         }
     }
 }
@@ -1688,7 +1689,7 @@ pub(super) fn broadcast_entity_sound_filtered(
         seed: server.next_sound_seed(),
     }
     .encode(&mut body);
-    let bytes = Bytes::from(body);
+    let mut fanout = beichen_net::PacketFanout::new(wp::SoundEntity::ID, Bytes::from(body));
     let range = (volume.max(1.0) * 16.0) as f64;
     for p in server.players().players.values() {
         // A viewer that hid the source (`hide-entity`: a vanished player) hears none of its sounds either.
@@ -1697,7 +1698,7 @@ pub(super) fn broadcast_entity_sound_filtered(
         }
         let (dx, dy, dz) = (p.pos.x - origin.x, p.pos.y - origin.y, p.pos.z - origin.z);
         if dx * dx + dy * dy + dz * dz < range * range {
-            p.conn.send_shared(wp::SoundEntity::ID, bytes.clone());
+            fanout.send(&p.conn);
         }
     }
 }

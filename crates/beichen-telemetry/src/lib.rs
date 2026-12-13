@@ -8,7 +8,9 @@ pub mod kernel;
 pub mod net;
 pub mod tick;
 
-pub use engine::{TelemetryEngine, TelemetrySnapshot};
+pub use engine::{
+    HotRestartTelemetry, HotRestartTelemetrySnapshot, TelemetryEngine, TelemetrySnapshot,
+};
 pub use export::{MetricsHttpServer, render_prometheus};
 pub use histogram::{AtomicHdrHistogram, BUCKET_COUNT, HdrHistogram, HistogramSnapshot};
 pub use kernel::{

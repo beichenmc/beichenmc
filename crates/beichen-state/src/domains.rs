@@ -178,6 +178,9 @@ pub struct ServerCore {
     pub maps: MapStore,
     pub debug_done: bool,
     pub stopping: Arc<AtomicBool>,
+    /// Set when the supervisor triggers a zero-drop hot-restart takeover so the
+    /// tick loop exits at a clean tick boundary without running `close_world` disconnects.
+    pub handoff_armed: Arc<AtomicBool>,
 }
 
 /// Loaded dimensions, container openers, custom spawners, arena snapshots,
@@ -285,6 +288,15 @@ pub struct RuntimeServices {
     pub schematic_baker: SchematicBaker,
     pub db: DbSlot,
     pub updates: crate::update_check::UpdateState,
+    /// Optional callback installed by `--worker` mode so `/hotrestart` forwards
+    /// `RequestHotRestart` over the supervisor control socket. The callback
+    /// deliberately takes no executable path: the supervisor alone chooses
+    /// the standby binary from its trusted configuration.
+    pub hot_restart_request:
+        Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// Serialized per-plugin hot-restart state blobs captured by `on-hot-save()`
+    /// immediately before quiesce so `capture_snapshot` embeds them in `memfd`.
+    pub pending_plugin_hot_states: Vec<(String, Vec<u8>)>,
 }
 
 /// Concrete server state aggregating all five disjoint domains.
@@ -333,6 +345,9 @@ impl ServerState {
         &mut RuntimeServices,
         &mut EffectQueue,
     ) {
+        for l in &mut self.worlds.levels {
+            l.waypoints.snaps_valid = false;
+        }
         (
             &mut self.core,
             &mut self.worlds,
@@ -346,6 +361,9 @@ impl ServerState {
     pub fn state_split_mut(
         &mut self,
     ) -> (&mut ServerCore, &mut WorldSet, &mut PlayerSet, &mut EffectQueue) {
+        for l in &mut self.worlds.levels {
+            l.waypoints.snaps_valid = false;
+        }
         (&mut self.core, &mut self.worlds, &mut self.players, &mut self.effects)
     }
 
@@ -394,7 +412,67 @@ impl ServerState {
 
     #[inline]
     pub fn players_mut(&mut self) -> &mut PlayerSet {
+        for l in &mut self.worlds.levels {
+            l.waypoints.snaps_valid = false;
+        }
         &mut self.players
+    }
+
+    /// Invalidate cached waypoint transmitter snapshots on all loaded levels.
+    #[inline]
+    pub fn invalidate_waypoint_transmitters(&mut self) {
+        for l in &mut self.worlds.levels {
+            l.waypoints.snaps_valid = false;
+        }
+    }
+
+    /// Update one player's cached waypoint transmitter position in O(1) without
+    /// invalidating the rest of the level's snapshot table.
+    #[inline]
+    pub fn sync_waypoint_transmitter_pos(&mut self, level: LevelId, eid: i32, pos: Vec3) {
+        let Some(lvl) = self.worlds.levels.get_mut(level.0 as usize) else { return };
+        let wm = &mut lvl.waypoints;
+        if !wm.snaps_valid {
+            return;
+        }
+        if let Some(&idx) = wm.source_by_eid.get(&eid) {
+            if let Some(slot) = wm.snaps.get_mut(idx) {
+                if slot.eid == eid && slot.is_player {
+                    slot.update_pos((pos.x, pos.y, pos.z));
+                    return;
+                }
+            }
+            wm.snaps_valid = false;
+        }
+    }
+
+    /// Synchronize one player's full cached waypoint transmitter snapshot in O(1)
+    /// without invalidating the rest of the level's snapshot table.
+    #[inline]
+    pub fn sync_waypoint_transmitter(&mut self, eid: i32) {
+        let Some(p) = self.players.players.get(&eid) else {
+            self.invalidate_waypoint_transmitters();
+            return;
+        };
+        let level = p.level;
+        let Some(lvl) = self.worlds.levels.get_mut(level.0 as usize) else { return };
+        let wm = &mut lvl.waypoints;
+        if !wm.snaps_valid {
+            return;
+        }
+        if let Some(&idx) = wm.source_by_eid.get(&eid) {
+            if let Some(slot) = wm.snaps.get_mut(idx) {
+                *slot = crate::waypoints::TransmitterSnap::from_player_fields(
+                    eid,
+                    (p.pos.x, p.pos.y, p.pos.z),
+                    p.attributes.value_of_now(&mc_rules::attributes::WAYPOINT_TRANSMIT_RANGE),
+                    p.gamemode == 3,
+                    p.first_tick,
+                );
+            } else {
+                wm.snaps_valid = false;
+            }
+        }
     }
 
     #[inline]

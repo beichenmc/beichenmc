@@ -37,6 +37,7 @@ fn install_ring(srv: &mut TestServer, center: ChunkPos) {
             }
             let pos = ChunkPos::new(center.x + dx, center.z + dz);
             srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+                sky_top: None,
                 pos,
                 chunk: Some(Chunk::new(pos, HeightRange::OVERWORLD)),
                 error: None,
@@ -59,6 +60,7 @@ fn promote(marked: bool) -> (BlockState, bool) {
         chunk.mark_post_processing(FENCE);
     }
     srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+        sky_top: None,
         pos: CHUNK,
         chunk: Some(chunk),
         error: None,
@@ -110,6 +112,7 @@ fn marked_water_source_spreads_into_air_below_on_promotion() {
     chunk.set_block(SOURCE, named("minecraft:water"));
     chunk.mark_post_processing(SOURCE);
     srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+        sky_top: None,
         pos: WATER_CHUNK,
         chunk: Some(chunk),
         error: None,
@@ -154,6 +157,7 @@ fn marked_torch_on_a_fence_post_survives_the_shape_replay() {
     chunk.set_block(torch, named("minecraft:torch"));
     chunk.mark_post_processing(torch);
     srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+        sky_top: None,
         pos: C,
         chunk: Some(chunk),
         error: None,

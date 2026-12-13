@@ -177,6 +177,10 @@ pub fn spawn_bot(
         input_left: false,
         input_right: false,
         input_jump: false,
+        declared_input: None,
+        ac_pending_move: None,
+        ac_move_colliders: Vec::new(),
+        ac_seen_client_tick_end: false,
         last_vehicle: None,
         active_location: Vec::new(),
         attr_inputs: None,
@@ -213,6 +217,7 @@ pub fn spawn_bot(
         },
         hidden_entities: Default::default(),
         hidden_tab_entries: Default::default(),
+        skin_hidden: false,
         hidden_by_default: false,
         container_silent_viewers: None,
         hidden_command_paths: Vec::new(),
@@ -733,7 +738,9 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
     }
 
     let mut landed_fall = false;
+    let mut bot_level = None;
     if let Some(p) = server.0.players.players.get_mut(&eid) {
+        bot_level = Some(p.level);
         p.pos = new_pos;
         p.on_ground = on_ground;
         p.horizontal_collision = h_collided;
@@ -768,6 +775,9 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
         if in_water && p.fire_ticks > 0 {
             p.fire_ticks = 0;
         }
+    }
+    if let Some(lvl) = bot_level {
+        server.0.sync_waypoint_transmitter_pos(lvl, eid, new_pos);
     }
 
     if old_chunk != new_chunk {

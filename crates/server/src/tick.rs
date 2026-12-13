@@ -172,6 +172,13 @@ pub fn run(mut server: Server) -> Server {
     crate::boot_plugins::install(&mut server);
     // Load Bukkit/Paper `commands.yml` aliases after plugins register theirs.
     server.load_command_aliases();
+    run_with_plugins_installed(server)
+}
+
+/// Tick-thread entry when plugins and command aliases were already installed
+/// ahead of time (used by hot-restart takeover so `adopt_hot_players` sees
+/// plugin commands and scoreboards before Tick 1).
+pub fn run_with_plugins_installed(mut server: Server) -> Server {
     spawn_update_checker(&server);
     tracing::info!("tick thread started");
     if let Some(fault) = debug_fault_from_env() {
@@ -182,6 +189,15 @@ pub fn run(mut server: Server) -> Server {
     spawn_watchdog(server.core.stopping.clone(), max_tick);
     match run_loop(&mut server) {
         Ok(()) => {
+            if server.core.handoff_armed.load(Ordering::Acquire) {
+                tracing::info!(
+                    "tick thread paused after {} ticks for zero-drop hot-restart handoff",
+                    server.core.tick_count
+                );
+                crate::hot_restart::prepare_for_handoff_quiesce(&mut server);
+                // Keep `net.cancel` clear so `main` sees the handoff quiesce path rather than a normal stop.
+                return server;
+            }
             tracing::info!("tick thread stopped after {} ticks", server.core.tick_count);
             // Ensure the network listeners always wake even if `stopping` was
             // flipped directly without calling `Server::request_stop`.
@@ -273,31 +289,53 @@ pub struct TickPanic {
 }
 /// The pacing loop until `server.stopping`. A panic in any tick section is
 /// caught at the recovery boundary here and returned as [`TickPanic`], so the
-/// caller still owns the `Server` for the bounded fault save. A panic outside
+/// caller still owns the `Server` for the bounded drain. A panic outside
 /// this boundary aborts the process (`beichen-fault`'s panic hook).
 pub fn run_loop(server: &mut Server) -> Result<(), TickPanic> {
-    beichen_fault::recoverable(|| pace_loop(server)).map_err(|message| {
+    beichen_fault::recoverable(|| pace_loop(server)).and_then(|result| result).map_err(|message| {
         let phase_name = phase::name(current_phase());
         // The panicked tick never reached `tick_end`: clear the stall probe
-        // so the watchdog stays quiet during the fault save, and stop it.
+        // so the watchdog stays quiet during the drain, and stop it.
         tick_end();
         server.core.stopping.store(true, Ordering::Relaxed);
-        // A hook site that panicked with the game taken out parked it
-        // (`GameSlot::drop`): take it back so `save_after_fault` still runs
-        // `game.on_shutdown` (`run_stop_hooks`).
+        // Restore ownership for callers that inspect the failed server.
+        // The process fault path itself never re-enters the guest.
         server.services.game.adopt_parked();
         TickPanic { tick: server.core.tick_count, phase: phase_name, message }
     })
 }
 
-fn pace_loop(server: &mut Server) {
+/// Completed loop iterations, including frozen ticks. The supervisor samples
+/// this without taking a server lock or relying on the network runtime.
+pub fn tick_progress_counter() -> &'static AtomicU64 {
+    static PROGRESS: AtomicU64 = AtomicU64::new(0);
+    &PROGRESS
+}
+
+fn checkpoint_interval() -> u64 {
+    std::env::var("BEICHEN_CHECKPOINT_TICKS").ok()
+        .map(|s| s.parse::<u64>().expect("BEICHEN_CHECKPOINT_TICKS must be an unsigned tick count"))
+        .unwrap_or(0)
+}
+
+fn pace_loop(server: &mut Server) -> Result<(), String> {
+    let interval = checkpoint_interval();
+    let journal = (interval != 0).then(|| {
+        beichen_world::checkpoint::Journal::new(server.core.config.world_dir.as_path())
+    });
     let mut next = Instant::now();
-    while !server.core.stopping.load(Ordering::Relaxed) {
+    let mut checkpoint_pending = false;
+    while !server.core.stopping.load(Ordering::Relaxed)
+        && !server.core.handoff_armed.load(Ordering::Acquire)
+    {
         // `MinecraftServer.runServer` (`MinecraftServer`): a sprint
         // tick (only while `tickRateManager.isSprinting()`) runs with a zero
         // wait and its own clock; every other tick waits
         // `tickRateManager.nanosecondsPerTick()`, which is the historical 50 ms
         // at the default 20 TPS.
+        if journal.as_ref().is_some_and(|j| j.failed()) {
+            return Err("checkpoint writer failed; preserving committed journal for recovery".into());
+        }
         let sprinting = server.core.tickrate.is_sprinting() && crate::tickrate::sprint_this_tick(server);
         if sprinting {
             next = Instant::now();
@@ -305,8 +343,18 @@ fn pace_loop(server: &mut Server) {
         let t0 = Instant::now();
         tick_begin();
         set_phase(phase::EVENTS);
+        let batch = beichen_world::checkpoint::TickBatch::begin(journal.as_ref());
+        let tick = server.core.tick_count;
         server.tick();
+        if let Some(writer) = &journal && tick != server.core.tick_count {
+            checkpoint_pending |= server.core.tick_count.is_multiple_of(interval);
+            if checkpoint_pending && writer.can_snapshot() {
+                checkpoint_pending = server.checkpoint_dirty();
+            }
+        }
+        batch.commit();
         tick_end();
+        tick_progress_counter().fetch_add(1, Ordering::Relaxed);
         if sprinting {
             // `MinecraftServer`: the sprint clock closes after the
             // tick's wait, which a sprint tick does not have.
@@ -340,16 +388,21 @@ fn pace_loop(server: &mut Server) {
             }
         }
     }
+    // A final published batch may still be applying when the stop or
+    // handoff signal arrives. Never start the next writer on top of it.
+    if let Some(journal) = journal
+        && (!beichen_world::fswriter::drain() || journal.failed())
+    {
+        return Err("could not finish the last checkpoint before shutdown".into());
+    }
+    Ok(())
 }
 
-/// Budget for the best-effort save after a tick panic. The save runs on its
-/// own thread and is abandoned past this, so a wedged save cannot hang exit.
-const FAULT_SAVE_BUDGET: Duration = Duration::from_secs(20);
+/// Bounded wait for previously published writes after a tick panic.
+const FAULT_DRAIN_BUDGET: Duration = Duration::from_secs(20);
 
-/// Fault exit after a tick panic: log it, attempt [`close_world`] within
-/// [`FAULT_SAVE_BUDGET`], then exit non-zero. The save reads state the panic
-/// may have left half-mutated; it is a best-effort attempt (vanilla writes no
-/// save on a crash), and its failure is logged rather than propagated.
+/// Only previously published snapshots may reach storage after a fault.
+/// Never call `save_all` or re-enter guest code on a half-mutated tick.
 fn fail_stop(server: Server, fault: TickPanic) -> ! {
     tracing::error!(
         "tick thread panicked in phase {} at tick {} ({}): {}",
@@ -359,17 +412,17 @@ fn fail_stop(server: Server, fault: TickPanic) -> ! {
         fault.message
     );
     tracing::error!(
-        "best-effort save (budget {} s), then exiting non-zero",
-        FAULT_SAVE_BUDGET.as_secs()
+        "draining committed writes (budget {} s), then exiting non-zero",
+        FAULT_DRAIN_BUDGET.as_secs()
     );
-    match run_bounded("fault-save", FAULT_SAVE_BUDGET, move || save_after_fault(server)) {
-        Bounded::Done => tracing::error!("best-effort save finished"),
-        Bounded::Panicked(msg) => tracing::error!("best-effort save panicked: {msg}"),
+    match run_bounded("fault-drain", FAULT_DRAIN_BUDGET, move || drain_after_fault(server)) {
+        Bounded::Done => tracing::error!("fault drain finished"),
+        Bounded::Panicked(msg) => tracing::error!("fault drain panicked: {msg}"),
         Bounded::TimedOut => tracing::error!(
-            "best-effort save still running after {} s; abandoning it",
-            FAULT_SAVE_BUDGET.as_secs()
+            "fault drain still running after {} s; abandoning it",
+            FAULT_DRAIN_BUDGET.as_secs()
         ),
-        Bounded::NotStarted => tracing::error!("could not start the best-effort save thread"),
+        Bounded::NotStarted => tracing::error!("could not start the fault drain thread"),
     }
     // The queued log lines (the save outcome above) are written before the process ends; a bounded wait, since stdout may be stuck.
     crate::fswriter::drain_logs(Duration::from_secs(2));
@@ -413,7 +466,7 @@ where
 /// flush or close their own menus during `on_disable`; they cannot get quit or menu-close
 /// events from the subsequent host removal. Native modes also finish in `on_shutdown`.
 /// A panic in either hook is contained so the stop can keep going.
-fn run_stop_hooks(server: &mut Server) {
+pub(crate) fn run_stop_hooks(server: &mut Server) {
     // A panic caught anywhere else (a hook `recoverable` contains, a command) may
     // have left the game parked instead of in the slot; the stop still runs it.
     server.services.game.adopt_parked();
@@ -433,18 +486,17 @@ fn run_stop_hooks(server: &mut Server) {
 /// (`ServerCommonPacketListenerImpl`,
 /// `Connection`).
 pub fn save_on_stop(server: &mut Server) {
+    let journal = (checkpoint_interval() != 0).then(|| {
+        beichen_world::checkpoint::Journal::new(server.core.config.world_dir.as_path())
+    });
+    let cut = journal.as_ref().map(|j| (j.as_ref(), beichen_world::checkpoint::TickBatch::begin_shutdown(j)));
     run_stop_hooks(server);
     server.set_listen_mask(crate::gameplay::EventMask::EMPTY);
     server.set_native_listen_mask(crate::gameplay::EventMask::EMPTY);
-    server.save_all_on_stop();
+    server.save_all_on_stop(cut);
 }
 
-/// The fault exit's save. The save goes first: a stop hook runs guest and mode code after a tick panic, and a slow one can use up
-/// the fault budget (`FAULT_SAVE_BUDGET`) before the save runs. The hooks' own writes are queued after the save and land in the
-/// final drain if the budget allows.
-fn save_after_fault(mut server: Server) {
-    server.save_all();
-    run_stop_hooks(&mut server);
+fn drain_after_fault(mut server: Server) {
     for l in server.worlds.levels.drain(..) {
         l.world.io.shutdown();
     }

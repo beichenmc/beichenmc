@@ -38,6 +38,95 @@ use std::time::{Duration, Instant};
 /// Default intra-tick spin window before workers fall back to futex sleep.
 pub const DEFAULT_SPIN_BUDGET: Duration = Duration::from_micros(40);
 
+/// Opt-in `fleet-profile` per-worker timing slot (padded to 64 bytes, zero heap alloc).
+#[cfg(feature = "fleet-profile")]
+pub const MAX_PROFILED_WORKERS: usize = 16;
+
+/// Calling thread's on-CPU nanoseconds (`CLOCK_THREAD_CPUTIME_ID` on Linux).
+#[cfg(feature = "fleet-profile")]
+#[inline]
+pub fn thread_cpu_ns() -> u64 {
+    beichen_profiler::thread_cpu_ns()
+}
+
+/// Snapshot of one participant's timings in the most recent `ForkJoinPool` dispatch.
+#[cfg(feature = "fleet-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkerDispatchStats {
+    pub wake_delay_ns: u64,
+    pub exec_wall_ns: u64,
+    pub exec_cpu_ns: u64,
+    pub items_claimed: u64,
+}
+
+/// Snapshot of the most recent `ForkJoinPool::dispatch_raw` call.
+#[cfg(feature = "fleet-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LastDispatchStats {
+    pub num_threads: usize,
+    pub total_items: usize,
+    pub dispatch_wall_ns: u64,
+    pub join_wait_wall_ns: u64,
+    pub join_wait_cpu_ns: u64,
+    pub notified_sleepers: bool,
+    pub workers: [WorkerDispatchStats; MAX_PROFILED_WORKERS],
+}
+
+#[cfg(feature = "fleet-profile")]
+#[repr(align(64))]
+struct WorkerTimingSlot {
+    wake_delay_ns: AtomicU64,
+    exec_wall_ns: AtomicU64,
+    exec_cpu_ns: AtomicU64,
+    items_claimed: AtomicU64,
+}
+
+#[cfg(feature = "fleet-profile")]
+impl WorkerTimingSlot {
+    const fn new() -> Self {
+        Self {
+            wake_delay_ns: AtomicU64::new(0),
+            exec_wall_ns: AtomicU64::new(0),
+            exec_cpu_ns: AtomicU64::new(0),
+            items_claimed: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.wake_delay_ns.store(0, Ordering::Relaxed);
+        self.exec_wall_ns.store(0, Ordering::Relaxed);
+        self.exec_cpu_ns.store(0, Ordering::Relaxed);
+        self.items_claimed.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "fleet-profile")]
+struct DispatchProfile {
+    dispatch_t0: UnsafeCell<Option<Instant>>,
+    total_items: AtomicUsize,
+    dispatch_wall_ns: AtomicU64,
+    join_wait_wall_ns: AtomicU64,
+    join_wait_cpu_ns: AtomicU64,
+    notified_sleepers: AtomicBool,
+    workers: [WorkerTimingSlot; MAX_PROFILED_WORKERS],
+}
+
+#[cfg(feature = "fleet-profile")]
+impl DispatchProfile {
+    fn new() -> Self {
+        Self {
+            dispatch_t0: UnsafeCell::new(None),
+            total_items: AtomicUsize::new(0),
+            dispatch_wall_ns: AtomicU64::new(0),
+            join_wait_wall_ns: AtomicU64::new(0),
+            join_wait_cpu_ns: AtomicU64::new(0),
+            notified_sleepers: AtomicBool::new(false),
+            workers: [const { WorkerTimingSlot::new() }; MAX_PROFILED_WORKERS],
+        }
+    }
+}
+
 /// Cache-line padded wrapper preventing false sharing between hot atomics.
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -63,20 +152,17 @@ impl WorkerRange {
         self.end.store(end, Ordering::Relaxed);
     }
 
-    /// Lock-free batch claim of up to `batch` contiguous indices. Fast-checks
-    /// `next >= end` with a plain load before issuing an RMW so exhausted ranges
-    /// never dirty remote caches.
+    /// Lock-free single-item claim. Fast-checks `next >= end` with a plain load
+    /// before issuing an RMW so exhausted ranges never dirty remote caches.
     #[inline]
-    fn claim_batch(&self, batch: usize) -> Option<(usize, usize)> {
+    fn claim_one(&self) -> Option<usize> {
         let end = self.end.load(Ordering::Relaxed);
-        let cur = self.next.load(Ordering::Relaxed);
-        if cur >= end {
+        if self.next.load(Ordering::Relaxed) >= end {
             return None;
         }
-        let step = batch.min(end - cur).max(1);
-        let start = self.next.fetch_add(step, Ordering::Relaxed);
-        if start < end {
-            Some((start, (start + step).min(end)))
+        let idx = self.next.fetch_add(1, Ordering::Relaxed);
+        if idx < end {
+            Some(idx)
         } else {
             None
         }
@@ -158,6 +244,9 @@ struct PoolInner {
     /// delayed (e.g., preempted or waking from futex under CPU contention).
     done_lock: Mutex<()>,
     done_cv: Condvar,
+
+    #[cfg(feature = "fleet-profile")]
+    profile: DispatchProfile,
 }
 
 // SAFETY: `PoolInner` synchronizes every non-atomic field (`job`) through
@@ -180,33 +269,27 @@ impl PoolInner {
     #[inline]
     fn drain_indices(&self, worker_id: usize, mut f: impl FnMut(usize)) {
         let n = self.num_threads;
-        // 1) Own contiguous range first (hot local cache line). Claim small
-        //    batches of 4 when deep in the range to cut atomic RMW traffic 4×
-        //    while leaving fine-grained work near the tail for stealers.
+        // 1) Own contiguous range first (hot local cache line). Claim one
+        //    coarse item at a time so a stalled or preempted worker never locks
+        //    multiple spatial batches (e.g. up to 4 × 64 entities/chunks)
+        //    unstealably from idle siblings.
         let own = &self.ranges[worker_id];
-        loop {
-            let end = own.end.load(Ordering::Relaxed);
-            let cur = own.next.load(Ordering::Relaxed);
-            if cur >= end {
-                break;
+        while let Some(idx) = own.claim_one() {
+            if self.aborted.0.load(Ordering::Relaxed) {
+                return;
             }
-            let batch = if end - cur >= 16 { 4 } else { 1 };
-            let Some((s, e)) = own.claim_batch(batch) else {
-                break;
-            };
-            for idx in s..e {
-                if self.aborted.0.load(Ordering::Relaxed) {
-                    return;
-                }
-                f(idx);
+            #[cfg(feature = "fleet-profile")]
+            if worker_id < MAX_PROFILED_WORKERS {
+                self.profile.workers[worker_id].items_claimed.fetch_add(1, Ordering::Relaxed);
             }
+            f(idx);
         }
         if n <= 1 {
             return;
         }
-        // 2) Steal from siblings in coprime order until a full sweep finds no work.
-        //    Steal up to 4 indices at a time when a victim has >= 8 remaining so
-        //    idle workers do not bounce the victim's cache line on every item.
+        // 2) Steal one item at a time from siblings in coprime order until a
+        //    full sweep finds no work, keeping remaining tail items stealable
+        //    by every idle sibling.
         let stride = self.steal_stride;
         loop {
             let mut stole_any = false;
@@ -214,23 +297,18 @@ impl PoolInner {
             for _ in 1..n {
                 victim = (victim + stride) % n;
                 let range = &self.ranges[victim];
-                loop {
-                    let end = range.end.load(Ordering::Relaxed);
-                    let cur = range.next.load(Ordering::Relaxed);
-                    if cur >= end {
-                        break;
-                    }
-                    let batch = ((end - cur) / 2).clamp(1, 4);
-                    let Some((s, e)) = range.claim_batch(batch) else {
-                        break;
-                    };
+                while let Some(idx) = range.claim_one() {
                     stole_any = true;
-                    for idx in s..e {
-                        if self.aborted.0.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        f(idx);
+                    if self.aborted.0.load(Ordering::Relaxed) {
+                        return;
                     }
+                    #[cfg(feature = "fleet-profile")]
+                    if worker_id < MAX_PROFILED_WORKERS {
+                        self.profile.workers[worker_id]
+                            .items_claimed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    f(idx);
                 }
             }
             if !stole_any {
@@ -317,9 +395,28 @@ impl PoolInner {
             // SAFETY: `generation` Acquire-load synchronized with caller's
             // `SeqCst` publish after writing `*self.job.get()`.
             let job = unsafe { *self.job.get() };
+            #[cfg(feature = "fleet-profile")]
+            let (prof_t0, prof_c0) = {
+                let now = Instant::now();
+                if worker_id < MAX_PROFILED_WORKERS {
+                    if let Some(d0) = unsafe { *self.profile.dispatch_t0.get() } {
+                        self.profile.workers[worker_id]
+                            .wake_delay_ns
+                            .store(now.saturating_duration_since(d0).as_nanos() as u64, Ordering::Relaxed);
+                    }
+                }
+                (now, thread_cpu_ns())
+            };
             let res = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
                 (job.run_worker)(job.ctx, worker_id);
             }));
+            #[cfg(feature = "fleet-profile")]
+            if worker_id < MAX_PROFILED_WORKERS {
+                let slot = &self.profile.workers[worker_id];
+                slot.exec_wall_ns.store(prof_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                slot.exec_cpu_ns
+                    .store(thread_cpu_ns().saturating_sub(prof_c0), Ordering::Relaxed);
+            }
             if let Err(payload) = res {
                 self.record_panic(payload);
             }
@@ -354,9 +451,26 @@ impl PoolInner {
         self.remaining_workers.0.store(bg_workers, Ordering::Relaxed);
         self.park_signal.0.store(false, Ordering::Relaxed);
 
+        #[cfg(feature = "fleet-profile")]
+        let dispatch_t0 = {
+            let now = Instant::now();
+            // SAFETY: we hold `dispatch_lock` and all workers are idle (`remaining_workers == 0`).
+            unsafe {
+                *self.profile.dispatch_t0.get() = Some(now);
+            }
+            self.profile.total_items.store(len, Ordering::Relaxed);
+            for i in 0..n.min(MAX_PROFILED_WORKERS) {
+                self.profile.workers[i].reset();
+            }
+            now
+        };
+
         // Publish job (`SeqCst` pairs with worker `sleeping_workers` Dekker fence).
         let next_gen = self.generation.0.fetch_add(1, Ordering::SeqCst) + 1;
-        if bg_workers > 0 && self.sleeping_workers.0.load(Ordering::SeqCst) > 0 {
+        let woke_sleepers = bg_workers > 0 && self.sleeping_workers.0.load(Ordering::SeqCst) > 0;
+        #[cfg(feature = "fleet-profile")]
+        self.profile.notified_sleepers.store(woke_sleepers, Ordering::Relaxed);
+        if woke_sleepers {
             let mut st = self.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
             st.generation = next_gen;
             drop(st);
@@ -364,15 +478,40 @@ impl PoolInner {
         }
 
         // Participant 0 (the calling tick thread) executes immediately.
+        #[cfg(feature = "fleet-profile")]
+        let (p0_t0, p0_c0) = (Instant::now(), thread_cpu_ns());
         let res = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
             run_worker(ctx, 0);
         }));
+        #[cfg(feature = "fleet-profile")]
+        {
+            let slot = &self.profile.workers[0];
+            slot.wake_delay_ns
+                .store(p0_t0.saturating_duration_since(dispatch_t0).as_nanos() as u64, Ordering::Relaxed);
+            slot.exec_wall_ns.store(p0_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            slot.exec_cpu_ns
+                .store(thread_cpu_ns().saturating_sub(p0_c0), Ordering::Relaxed);
+        }
         if let Err(payload) = res {
             self.record_panic(payload);
         }
 
         // Wait for all background workers to release `ctx` before returning.
+        #[cfg(feature = "fleet-profile")]
+        let (jw_t0, jw_c0) = (Instant::now(), thread_cpu_ns());
         self.wait_for_workers();
+        #[cfg(feature = "fleet-profile")]
+        {
+            self.profile
+                .join_wait_wall_ns
+                .store(jw_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.profile
+                .join_wait_cpu_ns
+                .store(thread_cpu_ns().saturating_sub(jw_c0), Ordering::Relaxed);
+            self.profile
+                .dispatch_wall_ns
+                .store(dispatch_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
 
         if let Some(payload) = self.panic_payload.lock().unwrap_or_else(|e| e.into_inner()).take() {
             panic::resume_unwind(payload);
@@ -457,6 +596,8 @@ impl ForkJoinPool {
             sleep_cv: Condvar::new(),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
+            #[cfg(feature = "fleet-profile")]
+            profile: DispatchProfile::new(),
         });
 
         let mut workers = Vec::with_capacity(num_threads - 1);
@@ -490,6 +631,32 @@ impl ForkJoinPool {
     #[inline]
     pub fn num_threads(&self) -> usize {
         self.inner.num_threads
+    }
+
+    /// Snapshot per-worker and join-wait timings from the most recent dispatch.
+    #[cfg(feature = "fleet-profile")]
+    pub fn last_dispatch_stats(&self) -> LastDispatchStats {
+        let p = &self.inner.profile;
+        let n = self.inner.num_threads;
+        let mut workers = [WorkerDispatchStats::default(); MAX_PROFILED_WORKERS];
+        for (i, out) in workers.iter_mut().take(n.min(MAX_PROFILED_WORKERS)).enumerate() {
+            let slot = &p.workers[i];
+            *out = WorkerDispatchStats {
+                wake_delay_ns: slot.wake_delay_ns.load(Ordering::Relaxed),
+                exec_wall_ns: slot.exec_wall_ns.load(Ordering::Relaxed),
+                exec_cpu_ns: slot.exec_cpu_ns.load(Ordering::Relaxed),
+                items_claimed: slot.items_claimed.load(Ordering::Relaxed),
+            };
+        }
+        LastDispatchStats {
+            num_threads: n,
+            total_items: p.total_items.load(Ordering::Relaxed),
+            dispatch_wall_ns: p.dispatch_wall_ns.load(Ordering::Relaxed),
+            join_wait_wall_ns: p.join_wait_wall_ns.load(Ordering::Relaxed),
+            join_wait_cpu_ns: p.join_wait_cpu_ns.load(Ordering::Relaxed),
+            notified_sleepers: p.notified_sleepers.load(Ordering::Relaxed),
+            workers,
+        }
     }
 
     /// Signal spinning workers to enter futex sleep immediately.
@@ -948,6 +1115,31 @@ mod tests {
             });
             assert_eq!(completed.load(Ordering::Relaxed), 16, "round {round}");
         }
+    }
+
+    #[test]
+    fn single_item_claiming_allows_immediate_stealing_of_remaining_items() {
+        let pool = ForkJoinPool::new(4).expect("build pool");
+        let completed_others = AtomicUsize::new(0);
+        // With 64 items across 4 threads (16 each), worker 0 starts on item 0.
+        // Under single-item claiming, items 1..64 (including 1, 2, 3 in worker
+        // 0's own partition) must all be stolen and completed by siblings while
+        // worker 0 waits on item 0.
+        pool.for_each_index(64, |i| {
+            if i == 0 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while completed_others.load(Ordering::Acquire) < 63 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    completed_others.load(Ordering::Acquire),
+                    63,
+                    "siblings must steal all 63 remaining items including 1..4"
+                );
+            } else {
+                completed_others.fetch_add(1, Ordering::Release);
+            }
+        });
     }
 
     #[test]

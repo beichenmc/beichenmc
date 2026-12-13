@@ -73,7 +73,7 @@ impl Operation {
 }
 
 /// `TrackedWaypoint.Type` — the enum ordinal is the wire id.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaypointKind {
     /// `EmptyWaypoint`: no contents.
     Empty,
@@ -149,42 +149,133 @@ impl TrackedWaypoint {
     }
 }
 
+#[inline]
+fn encode_tracked_waypoint(
+    out: &mut Vec<u8>,
+    operation: Operation,
+    uuid: Uuid,
+    icon_style: &str,
+    icon_color: Option<i32>,
+    kind: &WaypointKind,
+) {
+    VarInt(operation.id()).encode(out);
+    // `Either<UUID, String>` left variant: `writeEither` writes a **boolean**
+    // (`FriendlyByteBuf`), not a VarInt.
+    out.push(1);
+    uuid.encode(out);
+    // `Waypoint.Icon.STREAM_CODEC` (`Waypoint`): the style is
+    // `ResourceKey.streamCodec` → `Identifier.STREAM_CODEC` → `STRING_UTF8`,
+    // then `optional(RGB_COLOR)` where `RGB_COLOR` is three raw bytes
+    // (`ByteBufCodecs`) and the optional is another **boolean**
+    // (`ByteBufCodecs`).
+    write_utf8(out, icon_style, crate::types::MAX_STRING_CHARS);
+    match icon_color {
+        Some(color) => {
+            out.push(1);
+            out.push((color >> 16) as u8);
+            out.push((color >> 8) as u8);
+            out.push(color as u8);
+        }
+        None => out.push(0),
+    }
+    VarInt(kind.id()).encode(out);
+    match kind {
+        WaypointKind::Empty => {}
+        WaypointKind::Position { x, y, z } => {
+            VarInt(*x).encode(out);
+            VarInt(*y).encode(out);
+            VarInt(*z).encode(out);
+        }
+        WaypointKind::Chunk { x, z } => {
+            VarInt(*x).encode(out);
+            VarInt(*z).encode(out);
+        }
+        WaypointKind::Azimuth { angle } => angle.encode(out),
+    }
+}
+
 impl Encode for TrackedWaypoint {
     fn encode(&self, out: &mut Vec<u8>) {
-        VarInt(self.operation.id()).encode(out);
-        // `Either<UUID, String>` left variant: `writeEither` writes a **boolean**
-        // (`FriendlyByteBuf`), not a VarInt.
-        out.push(1);
-        self.uuid.encode(out);
-        // `Waypoint.Icon.STREAM_CODEC` (`Waypoint`): the style is
-        // `ResourceKey.streamCodec` → `Identifier.STREAM_CODEC` → `STRING_UTF8`,
-        // then `optional(RGB_COLOR)` where `RGB_COLOR` is three raw bytes
-        // (`ByteBufCodecs`) and the optional is another **boolean**
-        // (`ByteBufCodecs`).
-        write_utf8(out, &self.icon.style, crate::types::MAX_STRING_CHARS);
-        match self.icon.color {
-            Some(color) => {
-                out.push(1);
-                out.push((color >> 16) as u8);
-                out.push((color >> 8) as u8);
-                out.push(color as u8);
-            }
-            None => out.push(0),
+        encode_tracked_waypoint(
+            out,
+            self.operation,
+            self.uuid,
+            &self.icon.style,
+            self.icon.color,
+            &self.kind,
+        );
+    }
+}
+
+/// Borrowed zero-allocation view of one `ClientboundTrackedWaypointPacket`.
+///
+/// Produces bit-for-bit identical wire bytes to [`TrackedWaypoint`] without
+/// cloning [`WaypointIcon::style`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackedWaypointRef<'a> {
+    pub operation: Operation,
+    pub uuid: Uuid,
+    pub icon_style: &'a str,
+    pub icon_color: Option<i32>,
+    pub kind: WaypointKind,
+}
+
+impl<'a> TrackedWaypointRef<'a> {
+    pub const ID: PacketId = TrackedWaypoint::ID;
+
+    #[inline]
+    pub fn new(operation: Operation, uuid: Uuid, icon: &'a WaypointIcon, kind: WaypointKind) -> Self {
+        Self {
+            operation,
+            uuid,
+            icon_style: &icon.style,
+            icon_color: icon.color,
+            kind,
         }
-        VarInt(self.kind.id()).encode(out);
-        match &self.kind {
-            WaypointKind::Empty => {}
-            WaypointKind::Position { x, y, z } => {
-                VarInt(*x).encode(out);
-                VarInt(*y).encode(out);
-                VarInt(*z).encode(out);
-            }
-            WaypointKind::Chunk { x, z } => {
-                VarInt(*x).encode(out);
-                VarInt(*z).encode(out);
-            }
-            WaypointKind::Azimuth { angle } => angle.encode(out),
+    }
+
+    /// Zero-allocation equivalent of [`TrackedWaypoint::remove`].
+    #[inline]
+    pub fn remove(uuid: Uuid) -> TrackedWaypointRef<'static> {
+        TrackedWaypointRef {
+            operation: Operation::Untrack,
+            uuid,
+            icon_style: STYLE_DEFAULT,
+            icon_color: None,
+            kind: WaypointKind::Empty,
         }
+    }
+
+    /// Zero-allocation equivalent of [`TrackedWaypoint::position`].
+    #[inline]
+    pub fn position(operation: Operation, uuid: Uuid, icon: &'a WaypointIcon, pos: (i32, i32, i32)) -> Self {
+        Self::new(operation, uuid, icon, WaypointKind::Position { x: pos.0, y: pos.1, z: pos.2 })
+    }
+
+    /// Zero-allocation chunk waypoint packet.
+    #[inline]
+    pub fn chunk(operation: Operation, uuid: Uuid, icon: &'a WaypointIcon, chunk: (i32, i32)) -> Self {
+        Self::new(operation, uuid, icon, WaypointKind::Chunk { x: chunk.0, z: chunk.1 })
+    }
+
+    /// Zero-allocation equivalent of [`TrackedWaypoint::azimuth`].
+    #[inline]
+    pub fn azimuth(operation: Operation, uuid: Uuid, icon: &'a WaypointIcon, angle: f32) -> Self {
+        Self::new(operation, uuid, icon, WaypointKind::Azimuth { angle })
+    }
+}
+
+impl Encode for TrackedWaypointRef<'_> {
+    #[inline]
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode_tracked_waypoint(
+            out,
+            self.operation,
+            self.uuid,
+            self.icon_style,
+            self.icon_color,
+            &self.kind,
+        );
     }
 }
 
@@ -279,5 +370,66 @@ mod tests {
         want.push(0x00); // no color
         want.push(0x00); // Type.EMPTY
         assert_eq!(out, want, "untrack bytes diverge from TrackedWaypoint.empty");
+    }
+
+    #[test]
+    fn tracked_waypoint_ref_matches_owned_wire_bytes_for_all_variants() {
+        let uuids = [
+            Uuid::from_u128(0),
+            Uuid::from_u128(1),
+            Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
+            Uuid::from_u128(u128::MAX),
+        ];
+        let ops = [Operation::Track, Operation::Untrack, Operation::Update];
+        let styles = [STYLE_DEFAULT, STYLE_BOWTIE, "custom:star", ""];
+        let colors = [None, Some(0), Some(0x00FF_55AA), Some(0xFF12_3456u32 as i32), Some(-1)];
+        let kinds = [
+            WaypointKind::Empty,
+            WaypointKind::Position { x: 0, y: 0, z: 0 },
+            WaypointKind::Position { x: 100, y: 64, z: -3 },
+            WaypointKind::Position { x: i32::MIN, y: -64, z: i32::MAX },
+            WaypointKind::Chunk { x: 0, z: 0 },
+            WaypointKind::Chunk { x: -12345, z: 67890 },
+            WaypointKind::Azimuth { angle: 0.0 },
+            WaypointKind::Azimuth { angle: -std::f32::consts::PI },
+            WaypointKind::Azimuth { angle: 90.0 },
+            WaypointKind::Azimuth { angle: f32::MIN_POSITIVE },
+        ];
+
+        let mut owned_bytes = Vec::new();
+        let mut ref_bytes = Vec::new();
+
+        for &uuid in &uuids {
+            owned_bytes.clear();
+            ref_bytes.clear();
+            TrackedWaypoint::remove(uuid).encode(&mut owned_bytes);
+            TrackedWaypointRef::remove(uuid).encode(&mut ref_bytes);
+            assert_eq!(ref_bytes, owned_bytes, "remove mismatch for {uuid}");
+
+            for &op in &ops {
+                for &style in &styles {
+                    for &color in &colors {
+                        let icon = WaypointIcon { style: style.into(), color };
+                        for &kind in &kinds {
+                            let owned = TrackedWaypoint {
+                                operation: op,
+                                uuid,
+                                icon: icon.clone(),
+                                kind,
+                            };
+                            let borrowed = TrackedWaypointRef::new(op, uuid, &icon, kind);
+                            owned_bytes.clear();
+                            ref_bytes.clear();
+                            owned.encode(&mut owned_bytes);
+                            borrowed.encode(&mut ref_bytes);
+                            assert_eq!(
+                                ref_bytes, owned_bytes,
+                                "wire mismatch for op={op:?} style={style:?} color={color:?} kind={kind:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

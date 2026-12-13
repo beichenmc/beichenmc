@@ -135,6 +135,17 @@ pub struct RunningProxy {
 impl RunningProxy {
     /// Bind and start the proxy asynchronously.
     pub async fn start(cfg: ProxyConfig, config_path: Option<PathBuf>) -> Result<Self> {
+        // Fail closed even for programmatically built configs (the file loader
+        // already validates): a gate proxy must never start with downgraded
+        // forwarding, a non-loopback backend, or limbo reconnects switched off.
+        if cfg.limbo.standalone_gate {
+            cfg.validate_security()?;
+            tracing::info!(
+                backend = %cfg.limbo.standalone_gate_backend,
+                "standalone edge gate enabled: public listener fronts the loopback backend; \
+                 Restart-Limbo holds players across backend crash/restart"
+            );
+        }
         let boot_started = std::time::Instant::now();
         let bind_addr = cfg.bind_addr()?;
         let reuse_port = cfg.advanced.enable_reuse_port;

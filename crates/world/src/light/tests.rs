@@ -687,3 +687,106 @@ fn engine_output_is_bit_exact_under_random_edits() {
     }
     assert_eq!(got, GOLDEN, "light engine output changed");
 }
+
+#[test]
+fn changed_light_sections_skip_unchanged_neighbors_and_capture_real_edits() {
+    use crate::light::engine::{sec_x, sec_y, sec_z};
+    use crate::light::{LightData, LightLayer};
+    let stone = World::state("minecraft:stone");
+    let glowstone = World::state("minecraft:glowstone");
+
+    let make_stored_lit = |cx: i32, cz: i32, top_y: i32| {
+        let mut c = Chunk::new(ChunkPos { x: cx, z: cz }, HeightRange::OVERWORLD);
+        for x in 0..16 {
+            for z in 0..16 {
+                c.set_block(BlockPos { x: cx * 16 + x, y: top_y, z: cz * 16 + z }, stone);
+            }
+        }
+        c.light_correct = true;
+        for light in c.light.iter_mut() {
+            light.sky = LightData::Filled(15);
+            light.block = LightData::Empty;
+        }
+        c
+    };
+
+    // (a) Installing a stored light_correct=true chunk next to an already-lit neighbor
+    // whose light layers do not change must emit 0 changed_sections (while affected is non-empty).
+    let mut w = World { chunks: HashMap::new() };
+    let mut engine = LevelLightEngine::new(true, true);
+    w.chunks.insert((0, 0), make_stored_lit(0, 0, 64));
+    engine.initialize_chunk(&mut w, ChunkPos { x: 0, z: 0 }, true);
+    engine.run_updates(&mut w);
+    let _ = engine.take_changed_light_sections();
+    engine.clear_dirty_light_sections();
+    let _ = engine.take_light_changed_chunks();
+
+    w.chunks.insert((1, 0), make_stored_lit(1, 0, 64));
+    engine.initialize_chunk(&mut w, ChunkPos { x: 1, z: 0 }, true);
+    engine.run_updates(&mut w);
+    assert!(
+        !engine.take_dirty_light_sections().is_empty(),
+        "affected still records initialize_section 3x3x3 fan-out for parity"
+    );
+    assert!(
+        engine.take_changed_light_sections().is_empty(),
+        "unchanged stored-lit install must emit 0 changed_sections"
+    );
+
+    // (b) Real border block-light edit emits exact changed sections in both chunks,
+    // while an interior edit away from borders does NOT emit unchanged neighbor chunks.
+    let redstone_torch = World::state("minecraft:redstone_torch");
+    let interior = BlockPos { x: 8, y: 65, z: 8 };
+    let c0 = w.chunks.get_mut(&(0, 0)).unwrap();
+    let old = c0.set_block(interior, redstone_torch).unwrap();
+    engine.on_block_change(&mut w, interior, old, redstone_torch);
+    engine.run_updates(&mut w);
+    let interior_changed = engine.take_changed_light_sections();
+    assert!(
+        interior_changed.iter().any(|d| d.layer == LightLayer::Block && sec_x(d.node) == 0 && sec_z(d.node) == 0 && sec_y(d.node) == 4),
+        "interior redstone torch must mark its own block section changed"
+    );
+    assert!(
+        interior_changed.iter().all(|d| sec_x(d.node) == 0 && sec_z(d.node) == 0),
+        "interior redstone torch (emission 7) must not mark neighbor chunk (1,0) changed: {interior_changed:?}"
+    );
+    engine.clear_dirty_light_sections();
+
+    let border = BlockPos { x: 15, y: 65, z: 8 };
+    let c0 = w.chunks.get_mut(&(0, 0)).unwrap();
+    let old = c0.set_block(border, glowstone).unwrap();
+    engine.on_block_change(&mut w, border, old, glowstone);
+    engine.run_updates(&mut w);
+    let border_changed = engine.take_changed_light_sections();
+    assert!(
+        border_changed.iter().any(|d| d.layer == LightLayer::Block && sec_x(d.node) == 1 && sec_z(d.node) == 0 && sec_y(d.node) == 4),
+        "border glowstone spilling across x=15|16 must mark neighbor chunk (1,0) section 4 changed"
+    );
+    engine.clear_dirty_light_sections();
+
+    // (c) Absent -> Empty/Filled transition when a taller neighbor initializes an empty air section
+    // above an existing chunk MUST still report that exact neighbor section as changed.
+    let mut w2 = World { chunks: HashMap::new() };
+    let mut e2 = LevelLightEngine::new(true, true);
+    let mut low = Chunk::new(ChunkPos { x: 0, z: 0 }, HeightRange::OVERWORLD);
+    low.set_block(BlockPos { x: 2, y: 0, z: 2 }, stone);
+    w2.chunks.insert((0, 0), low);
+    e2.initialize_chunk(&mut w2, ChunkPos { x: 0, z: 0 }, false);
+    e2.run_updates(&mut w2);
+    let _ = e2.take_changed_light_sections();
+    let _ = e2.take_light_changed_chunks();
+    e2.clear_dirty_light_sections();
+
+    let mut tall = Chunk::new(ChunkPos { x: 1, z: 0 }, HeightRange::OVERWORLD);
+    tall.set_block(BlockPos { x: 18, y: 160, z: 2 }, stone);
+    w2.chunks.insert((1, 0), tall);
+    e2.initialize_chunk(&mut w2, ChunkPos { x: 1, z: 0 }, false);
+    e2.run_updates(&mut w2);
+    // Simulate run_light_init draining take_light_changed_chunks BEFORE tick_light:
+    let _ = e2.take_light_changed_chunks();
+    let tall_changed = e2.take_changed_light_sections();
+    assert!(
+        tall_changed.iter().any(|d| sec_x(d.node) == 0 && sec_z(d.node) == 0 && sec_y(d.node) == 10),
+        "Absent->Empty/Filled section created in neighbor (0,0) must survive take_light_changed_chunks and emit"
+    );
+}

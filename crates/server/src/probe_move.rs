@@ -62,6 +62,7 @@ impl Server {
         p.dead = false;
         p.auto_spin_attack_ticks = 0;
         p.effects.clear();
+        self.0.invalidate_waypoint_transmitters();
     }
 
     /// Feed one serverbound packet to the server, as the wire does.

@@ -40,6 +40,25 @@ fn count_in(srv: &TestServer, pos: BlockPos, size: usize) -> i32 {
     items_in(srv, pos, size).iter().filter(|s| !s.is_empty()).map(|s| s.count).sum()
 }
 
+/// Set/clear the generic `beichen:lock_transfers` byte on a block entity
+/// (read-modify-write, preserving `Items`), as a guest would through the
+/// world-nbt block-entity surface.
+fn set_lock_transfers(srv: &mut TestServer, pos: BlockPos, on: bool) {
+    let mut be = srv
+        .server
+        .overworld()
+        .world
+        .block_entity(pos)
+        .cloned()
+        .unwrap_or_default();
+    if on {
+        be.insert("beichen:lock_transfers", mc_nbt::Tag::Byte(1));
+    } else {
+        be.remove("beichen:lock_transfers");
+    }
+    srv.server.overworld_mut().world.set_block_entity(pos, be);
+}
+
 fn ground_stones(srv: &TestServer) -> usize {
     srv.item_entities().iter().filter(|(eid, _)| srv.item_entity_name(*eid).as_deref() == Some("minecraft:stone")).count()
 }
@@ -158,6 +177,95 @@ fn a_hopper_fills_the_far_half_of_a_paired_chest() {
             .unwrap_or(false)
     });
     assert_eq!(count_in(&srv, BlockPos::new(5, 201, 5), 27), 1, "the item went to the paired half");
+}
+
+/// A chest carrying `beichen:lock_transfers=1` refuses a hopper's push:
+/// the stone stays in the hopper. Clearing the byte resumes vanilla
+/// transfer on the next cycles (unrelated hoppers untouched throughout).
+#[test]
+fn a_locked_chest_refuses_a_hopper_push_until_unlocked() {
+    let mut srv = boot();
+    srv.cmd("setblock 4 201 5 minecraft:chest[facing=north,type=single,waterlogged=false]");
+    srv.tick_n(2);
+    set_lock_transfers(&mut srv, BELOW, true);
+    stone_item(&mut srv, 4.5, 203.0, 5.5);
+    srv.tick_n(40);
+    assert_eq!(
+        count_in(&srv, BELOW, 27),
+        0,
+        "the locked chest took nothing from the hopper"
+    );
+    assert_eq!(
+        count_in(&srv, HOPPER, 5),
+        1,
+        "the stone stays in the hopper, not lost"
+    );
+    set_lock_transfers(&mut srv, BELOW, false);
+    srv.tick_until("the unlocked chest takes the stone", 80, |s| {
+        items_in_be(s, BELOW, 27) == 1
+    });
+}
+
+/// The same lock refuses the pull direction: a hopper under a locked chest
+/// takes nothing from it until the byte is cleared.
+#[test]
+fn a_locked_chest_refuses_a_hopper_pull_until_unlocked() {
+    let mut srv = boot();
+    let above = BlockPos::new(4, 203, 5);
+    srv.cmd("setblock 4 203 5 minecraft:chest[facing=north,type=single,waterlogged=false]");
+    srv.cmd("item replace block 4 203 5 container.0 with minecraft:stone 1");
+    // Lock before any tick: the hopper below is already live (boot) and
+    // would pull the stone out during a setup tick.
+    set_lock_transfers(&mut srv, above, true);
+    assert_eq!(
+        count_in(&srv, above, 27),
+        1,
+        "setup: the stone is in the chest"
+    );
+    srv.tick_n(40);
+    assert_eq!(
+        count_in(&srv, above, 27),
+        1,
+        "the locked chest kept its stone"
+    );
+    assert_eq!(
+        count_in(&srv, HOPPER, 5),
+        0,
+        "the hopper below took nothing"
+    );
+    set_lock_transfers(&mut srv, above, false);
+    srv.tick_until("the unlocked chest gives up its stone", 80, |s| {
+        items_in_be(s, HOPPER, 5) == 1
+    });
+    assert_eq!(count_in(&srv, above, 27), 0, "the stone moved exactly once");
+}
+
+/// A paired chest is one container: locking only the far half refuses a
+/// push into the near half too, until that half is unlocked.
+#[test]
+fn a_double_chest_locked_on_one_half_refuses_a_hopper_push() {
+    let mut srv = boot();
+    let partner = BlockPos::new(5, 201, 5);
+    srv.cmd("setblock 4 201 5 minecraft:chest[facing=north,type=left,waterlogged=false]");
+    srv.cmd("setblock 5 201 5 minecraft:chest[facing=north,type=right,waterlogged=false]");
+    srv.tick_n(2);
+    set_lock_transfers(&mut srv, partner, true);
+    stone_item(&mut srv, 4.5, 203.0, 5.5);
+    srv.tick_n(40);
+    assert_eq!(
+        count_in(&srv, BELOW, 27) + count_in(&srv, partner, 27),
+        0,
+        "neither half of the locked double chest took the stone"
+    );
+    assert_eq!(
+        count_in(&srv, HOPPER, 5),
+        1,
+        "the stone stays in the hopper"
+    );
+    set_lock_transfers(&mut srv, partner, false);
+    srv.tick_until("the unlocked double chest takes the stone", 80, |s| {
+        items_in_be(s, BELOW, 27) + items_in_be(s, partner, 27) == 1
+    });
 }
 
 /// Drop one `name` item into the hopper's suck box.

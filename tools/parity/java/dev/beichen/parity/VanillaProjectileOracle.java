@@ -80,6 +80,18 @@ public final class VanillaProjectileOracle {
         return "dx=" + VanillaCombatOracle.dhex(v.x) + " dy=" + VanillaCombatOracle.dhex(v.y) + " dz=" + VanillaCombatOracle.dhex(v.z);
     }
 
+    /** Per-stream trace context for one case (mirrored by the probe's
+     *  `projectile` main): tick = case time or -1, sub = op,
+     *  subj = `entity:<kind>`, stream = `entity`. */
+    static void traceContext(JsonObject c) {
+        DrawTrace.setContext(
+            c.has("time") ? c.get("time").getAsLong() : -1,
+            c.has("dimension") ? c.get("dimension").getAsString() : "minecraft:overworld",
+            c.has("op") ? c.get("op").getAsString() : "projectile",
+            "entity:" + (c.has("kind") ? c.get("kind").getAsString() : "projectile"),
+            "entity");
+    }
+
     static String run(VanillaBlockUpdateOracle.World level, JsonObject c) throws Exception {
         switch (c.get("op").getAsString()) {
             case "power": {
@@ -103,7 +115,7 @@ public final class VanillaProjectileOracle {
                 return "value dur=" + duration + " pow=" + VanillaCombatOracle.hex(pow);
             }
             case "from_rot": {
-                RandomSource random = RandomSource.create(c.get("seed").getAsLong());
+                RandomSource random = DrawTrace.wrap(RandomSource.create(c.get("seed").getAsLong()));
                 VanillaCombatOracle.Melee src = shooter(level, c);
                 Projectile p = projectile(c.get("kind").getAsString(), random);
                 float xRot = c.get("x_rot").getAsFloat();
@@ -114,7 +126,7 @@ public final class VanillaProjectileOracle {
                 return rotationLine(p, random);
             }
             case "crossbow_shot": {
-                RandomSource random = RandomSource.create(c.get("seed").getAsLong());
+                RandomSource random = DrawTrace.wrap(RandomSource.create(c.get("seed").getAsLong()));
                 VanillaCombatOracle.Melee src = shooter(level, c);
                 Projectile p = projectile("arrow", random);
                 float angle = c.get("angle").getAsFloat();
@@ -172,7 +184,17 @@ public final class VanillaProjectileOracle {
      * sets the state the tick starts from through the setters a spawn uses. Positions are the exact f64 bits in the case.
      */
     static String flight(JsonObject c) throws Exception {
-        VanillaBlockUpdateOracle.World level = VanillaBlockUpdateOracle.build(c);
+        // `build` derives the level-stream subject from `pos` and parses
+        // it as ints, but a flight case's `pos` is the projectile's
+        // f64 bits in hex — hand it a copy without `pos` (the subject
+        // falls back to `chunk:0,0`, which no record ever sees because
+        // the entity context below is restored before any draw).
+        JsonObject levelCase = (JsonObject) c.deepCopy();
+        levelCase.remove("pos");
+        VanillaBlockUpdateOracle.World level = VanillaBlockUpdateOracle.build(levelCase);
+        // `build` stamps the level-stream trace context; restore this
+        // case's entity-stream context (the probe sets only that one).
+        traceContext(c);
         level.server = VanillaEnchantOracle.make(VanillaBlockUpdateOracle.Server.class);
         level.server.loot = VanillaEnchantOracle.make(VanillaBlockUpdateOracle.Loot.class);
         VanillaBlockUpdateOracle.set(net.minecraft.server.MinecraftServer.class, level.server, "debugSubscribers",
@@ -192,7 +214,7 @@ public final class VanillaProjectileOracle {
         var v = c.getAsJsonArray("delta");
         // `Entity.random` (`RandomSource.create()`, unseeded in vanilla) drives `AbstractArrow.startFalling`'s scale; the
         // case's seed makes it reproducible (`RandomSource.create(long)`, the Legacy stream the probe reads).
-        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.Entity.class, p, "random", RandomSource.create(c.get("seed").getAsLong()));
+        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.Entity.class, p, "random", DrawTrace.wrap(RandomSource.create(c.get("seed").getAsLong())));
         p.setPos(bits(at.get(0)), bits(at.get(1)), bits(at.get(2)));
         p.setDeltaMovement(bits(v.get(0)), bits(v.get(1)), bits(v.get(2)));
         p.setXRot(c.get("x_rot").getAsFloat());
@@ -317,6 +339,8 @@ public final class VanillaProjectileOracle {
             int index = 0;
             for (var line : (Iterable<String>) lines::iterator) {
                 JsonObject c = JsonParser.parseString(line).getAsJsonObject();
+                DrawTrace.caseMark(index);
+                traceContext(c);
                 out.println("case " + index++);
                 try {
                     out.println(run(level, c));

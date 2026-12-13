@@ -22,37 +22,924 @@ pub mod game;
 
 pub use game::GameRng;
 
-/// Parity tracing for `parity-probe` (feature `draw-trace`): every public draw of `LegacyRandomSource` is one line of
-/// `$BEICHEN_RNG_TRACE`, `<kind> <value> <file>:<line>` with the caller's location, and `case N` marks each harness case.
-/// Without the variable nothing is written. The oracle's `PARITY_RNG_TRACE` writes the same kinds of line.
-#[cfg(feature = "draw-trace")]
+/// Per-stream draw tracing for `parity-probe` (feature `draw-trace`).
+///
+/// Every public draw of every random source in this crate (`Legacy`,
+/// `SingleThreaded`, `Xoroshiro`, `GameRng`, `WorldgenRandom`) is one
+/// record keyed by `(case, tick, dim, sub, subj, stream)` with a
+/// per-stream `idx` monotonic from 0:
+///
+/// ```text
+/// draw case=0 tick=12 dim=minecraft:overworld sub=random subj=pos:0,0,0 stream=level idx=3 kind=intb val=4:2 at=src/main.rs:123
+/// ```
+///
+/// `dim`/`sub`/`subj`/`stream` are probe-set context ([`set_tick`],
+/// [`enter`], …); an empty context `stream` falls back to the source
+/// kind. With `$BEICHEN_RNG_TRACE` set the record is written v2
+/// (default) or legacy v1 (`<kind> <value> <file>:<line>`, the pre-v2
+/// format) when `$BEICHEN_RNG_TRACE_V1` is set, and `case N` marks
+/// each harness case and resets the per-stream counters. Without the
+/// variable (and without the feature) nothing is written and the
+/// draw sites compile away — no production overhead; when the
+/// feature is unified in but the variable is unset, every draw site
+/// and scoped helper short-circuits on one flag read ([`trace_active`])
+/// before any allocation, formatting or counter access. The Java
+/// oracle's `PARITY_RNG_TRACE` writes the same v2/v1 shapes (see
+/// `dev.beichen.parity.DrawTrace`), and
+/// [`first_divergence`] / `tools/parity/draw_trace_harness.py`
+/// verify two traces per-stream, ignoring `at` and the global
+/// interleaving of independent streams.
 pub mod draw_trace {
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fmt::Display;
-    use std::fs::File;
-    use std::io::Write;
+    #[cfg(feature = "draw-trace")]
     use std::panic::Location;
-    use std::sync::{LazyLock, Mutex};
 
-    static SINK: LazyLock<Option<Mutex<File>>> = LazyLock::new(|| {
-        std::env::var_os("BEICHEN_RNG_TRACE")
-            .map(|path| Mutex::new(File::create(path).expect("BEICHEN_RNG_TRACE is not writable")))
-    });
+    #[cfg(feature = "draw-trace")]
+    static SINK: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::LazyLock::new(|| {
+            std::env::var_os("BEICHEN_RNG_TRACE").map(|path| {
+                std::sync::Mutex::new(
+                    std::fs::File::create(path).expect("BEICHEN_RNG_TRACE is not writable"),
+                )
+            })
+        });
 
-    /// One draw, attributed to the caller of the `LegacyRandomSource` method that took it.
-    #[track_caller]
-    pub fn draw(kind: &str, value: impl Display) {
-        if let Some(file) = SINK.as_ref() {
-            let at = Location::caller();
-            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = writeln!(file, "{kind} {value} {}:{}", at.file(), at.line());
+    #[cfg(feature = "draw-trace")]
+    static SINK_V1: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("BEICHEN_RNG_TRACE_V1").is_some());
+
+    /// Probe-set context attached to every record on this thread.
+    /// `tick = -1` and empty fields mean "unset"; an empty `stream`
+    /// means "use the source kind".
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DrawContext {
+        pub tick: i64,
+        pub dim: String,
+        pub sub: String,
+        pub subj: String,
+        pub stream: String,
+    }
+
+    impl DrawContext {
+        /// Unset context: `tick = -1`, dimension/subsystem/subject
+        /// `-`, stream empty (source kind).
+        pub fn new() -> Self {
+            Self {
+                tick: -1,
+                dim: "-".into(),
+                sub: "-".into(),
+                subj: "-".into(),
+                stream: String::new(),
+            }
         }
     }
 
-    /// The `case N` marker, numbered as the harness numbers its cases.
-    pub fn case(index: usize) {
+    /// One recorded draw.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DrawRecord {
+        pub case: i64,
+        pub tick: i64,
+        pub dim: String,
+        pub sub: String,
+        pub subj: String,
+        pub stream: String,
+        pub idx: u64,
+        pub kind: String,
+        pub val: String,
+        pub at: String,
+    }
+
+    /// Replace whitespace and `|`/`=` (field separators) with `_`;
+    /// empty becomes `-`. Applied to every field of a v2 line.
+    pub fn sanitize(value: &str) -> String {
+        if value.is_empty() {
+            return "-".into();
+        }
+        value
+            .chars()
+            .map(|c| if c.is_whitespace() || c == '|' || c == '=' { '_' } else { c })
+            .collect()
+    }
+
+    impl DrawRecord {
+        /// Per-stream identity: `(case, dim, sub, subj, stream)`.
+        pub fn key(&self) -> String {
+            format!(
+                "{}|{}|{}|{}|{}",
+                self.case, self.dim, self.sub, self.subj, self.stream
+            )
+        }
+
+        /// The v2 line for this record.
+        pub fn to_line(&self) -> String {
+            format!(
+                "draw case={} tick={} dim={} sub={} subj={} stream={} idx={} kind={} val={} at={}",
+                self.case,
+                self.tick,
+                sanitize(&self.dim),
+                sanitize(&self.sub),
+                sanitize(&self.subj),
+                sanitize(&self.stream),
+                self.idx,
+                sanitize(&self.kind),
+                sanitize(&self.val),
+                sanitize(&self.at),
+            )
+        }
+
+        /// Parse one v2 (`draw …`) or v1 (`<kind> <value> <at…>`) line.
+        /// `case N` marker lines parse to `None` (see [`parse_lines`]).
+        /// A v1 record gets `case/tick = -1`, `dim/sub/subj = -`,
+        /// `stream = legacy`, `idx = 0`; [`parse_lines`] reassigns
+        /// `case` and the sequential per-stream `idx`.
+        pub fn parse_line(line: &str) -> Option<Self> {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("case ") {
+                return None;
+            }
+            if let Some(rest) = line.strip_prefix("draw ") {
+                let mut rec = Self {
+                    case: -1,
+                    tick: -1,
+                    dim: "-".into(),
+                    sub: "-".into(),
+                    subj: "-".into(),
+                    stream: "legacy".into(),
+                    idx: 0,
+                    kind: String::new(),
+                    val: String::new(),
+                    at: "-".into(),
+                };
+                for token in rest.split_whitespace() {
+                    let Some((field, value)) = token.split_once('=') else {
+                        continue;
+                    };
+                    match field {
+                        "case" => rec.case = value.parse().unwrap_or(-1),
+                        "tick" => rec.tick = value.parse().unwrap_or(-1),
+                        "dim" => rec.dim = value.into(),
+                        "sub" => rec.sub = value.into(),
+                        "subj" => rec.subj = value.into(),
+                        "stream" => rec.stream = value.into(),
+                        "idx" => rec.idx = value.parse().unwrap_or(0),
+                        "kind" => rec.kind = value.into(),
+                        "val" => rec.val = value.into(),
+                        "at" => rec.at = value.into(),
+                        _ => {}
+                    }
+                }
+                if rec.kind.is_empty() {
+                    return None;
+                }
+                return Some(rec);
+            }
+            // Legacy v1: `<kind> <value> <at…>` (Java `at` may hold
+            // several space-separated frames; keep them joined).
+            let mut parts = line.splitn(3, ' ');
+            let kind = parts.next()?;
+            let val = parts.next()?;
+            let at = parts.next().unwrap_or("-").replace(' ', ",");
+            Some(Self {
+                case: -1,
+                tick: -1,
+                dim: "-".into(),
+                sub: "-".into(),
+                subj: "-".into(),
+                stream: "legacy".into(),
+                idx: 0,
+                kind: kind.into(),
+                val: val.into(),
+                at,
+            })
+        }
+    }
+
+    /// Parse a whole trace: `case N` markers set the case of the
+    /// records that follow (v1 records only), and v1 records receive
+    /// their sequential per-stream `idx` in file order. Non-draw
+    /// lines are skipped.
+    pub fn parse_lines(text: &str) -> Vec<DrawRecord> {
+        let mut case = -1i64;
+        let mut sequential: HashMap<String, u64> = HashMap::new();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(n) = line.strip_prefix("case ") {
+                case = n.trim().parse().unwrap_or(-1);
+                continue;
+            }
+            let Some(mut rec) = DrawRecord::parse_line(line) else {
+                continue;
+            };
+            if !line.starts_with("draw ") {
+                rec.case = case;
+                let next = sequential.entry(rec.key()).or_insert(0);
+                rec.idx = *next;
+                *next += 1;
+            }
+            out.push(rec);
+        }
+        out
+    }
+
+    /// The first place two traces disagree, pinpointed to one
+    /// per-stream record. Compared fields: everything but `at`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Divergence {
+        /// Per-stream key of the diverging record ([`DrawRecord::key`]).
+        pub key: String,
+        /// Draw index within that stream.
+        pub idx: u64,
+        /// Tick of the diverging record (the earlier side's tick).
+        pub tick: i64,
+        /// `value` | `kind` | `tick` | `idx` | `missing-in-probe` |
+        /// `missing-in-oracle` | `duplicate-idx-oracle` |
+        /// `duplicate-idx-probe`.
+        pub reason: &'static str,
+        pub oracle: Option<DrawRecord>,
+        pub probe: Option<DrawRecord>,
+    }
+
+    impl Divergence {
+        /// One-line pinpoint for harness reports.
+        pub fn describe(&self) -> String {
+            format!(
+                "first divergence: stream={} idx={} tick={} reason={} oracle={:?} probe={:?}",
+                self.key,
+                self.idx,
+                self.tick,
+                self.reason,
+                self.oracle.as_ref().map(|r| format!("{}={}", r.kind, r.val)),
+                self.probe.as_ref().map(|r| format!("{}={}", r.kind, r.val)),
+            )
+        }
+    }
+
+    impl Display for Divergence {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.describe())
+        }
+    }
+
+    /// First divergence between an oracle trace and a probe trace,
+    /// compared **per stream**: records are grouped by
+    /// [`DrawRecord::key`], ordered by `idx` within the group, and
+    /// compared position by position (kind, value, tick, idx).
+    /// Global interleaving is ignored, so reordering independent
+    /// streams is not a divergence. Among diverging streams the
+    /// earliest `(tick, idx, key)` wins. `None` means the traces
+    /// agree on every stream.
+    pub fn first_divergence(
+        oracle: &[DrawRecord],
+        probe: &[DrawRecord],
+    ) -> Option<Divergence> {
+        fn group(records: &[DrawRecord]) -> BTreeMap<String, Vec<DrawRecord>> {
+            let mut groups: BTreeMap<String, Vec<DrawRecord>> = BTreeMap::new();
+            for record in records {
+                groups.entry(record.key()).or_default().push(record.clone());
+            }
+            for records in groups.values_mut() {
+                records.sort_by_key(|r| r.idx);
+            }
+            groups
+        }
+
+        fn duplicate(records: &[DrawRecord]) -> Option<&DrawRecord> {
+            records
+                .windows(2)
+                .find(|pair| pair[0].idx == pair[1].idx)
+                .map(|pair| &pair[1])
+        }
+
+        let oracle_groups = group(oracle);
+        let probe_groups = group(probe);
+        let keys: BTreeSet<&String> = oracle_groups.keys().chain(probe_groups.keys()).collect();
+        let mut candidates: Vec<Divergence> = Vec::new();
+        for key in keys {
+            let empty: &[DrawRecord] = &[];
+            let oracle_stream = oracle_groups.get(key).map(Vec::as_slice).unwrap_or(empty);
+            let probe_stream = probe_groups.get(key).map(Vec::as_slice).unwrap_or(empty);
+            let candidate = if let Some(record) = duplicate(oracle_stream) {
+                Some(Divergence {
+                    key: key.clone(),
+                    idx: record.idx,
+                    tick: record.tick,
+                    reason: "duplicate-idx-oracle",
+                    oracle: Some(record.clone()),
+                    probe: probe_stream.iter().find(|r| r.idx == record.idx).cloned(),
+                })
+            } else if let Some(record) = duplicate(probe_stream) {
+                Some(Divergence {
+                    key: key.clone(),
+                    idx: record.idx,
+                    tick: record.tick,
+                    reason: "duplicate-idx-probe",
+                    oracle: oracle_stream.iter().find(|r| r.idx == record.idx).cloned(),
+                    probe: Some(record.clone()),
+                })
+            } else {
+                let mut found = None;
+                for position in 0..oracle_stream.len().max(probe_stream.len()) {
+                    match (oracle_stream.get(position), probe_stream.get(position)) {
+                        (Some(a), Some(b)) => {
+                            let reason = if a.kind != b.kind {
+                                Some("kind")
+                            } else if a.val != b.val {
+                                Some("value")
+                            } else if a.tick != b.tick {
+                                Some("tick")
+                            } else if a.idx != b.idx {
+                                Some("idx")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reason {
+                                found = Some(Divergence {
+                                    key: key.clone(),
+                                    idx: a.idx.min(b.idx),
+                                    tick: a.tick.min(b.tick),
+                                    reason,
+                                    oracle: Some(a.clone()),
+                                    probe: Some(b.clone()),
+                                });
+                                break;
+                            }
+                        }
+                        (Some(a), None) => {
+                            found = Some(Divergence {
+                                key: key.clone(),
+                                idx: a.idx,
+                                tick: a.tick,
+                                reason: "missing-in-probe",
+                                oracle: Some(a.clone()),
+                                probe: None,
+                            });
+                            break;
+                        }
+                        (None, Some(b)) => {
+                            found = Some(Divergence {
+                                key: key.clone(),
+                                idx: b.idx,
+                                tick: b.tick,
+                                reason: "missing-in-oracle",
+                                oracle: None,
+                                probe: Some(b.clone()),
+                            });
+                            break;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                found
+            };
+            if let Some(divergence) = candidate {
+                candidates.push(divergence);
+            }
+        }
+        candidates.into_iter().min_by(|a, b| {
+            (a.tick, a.idx, &a.key).cmp(&(b.tick, b.idx, &b.key))
+        })
+    }
+
+    /// Verify two trace texts per-stream; `Ok(n)` is the number of
+    /// matched oracle records, `Err` pinpoints the first divergence.
+    pub fn verify_lines(oracle: &str, probe: &str) -> Result<usize, Divergence> {
+        let oracle_records = parse_lines(oracle);
+        let probe_records = parse_lines(probe);
+        match first_divergence(&oracle_records, &probe_records) {
+            Some(divergence) => Err(divergence),
+            None => Ok(oracle_records.len()),
+        }
+    }
+
+    thread_local! {
+        static CONTEXT: RefCell<DrawContext> = RefCell::new(DrawContext::new());
+        static CASE: Cell<i64> = const { Cell::new(-1) };
+        static COUNTERS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+        static STREAM_OVERRIDE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static SUPPRESS: Cell<u32> = const { Cell::new(0) };
+        static MEMORY: RefCell<Vec<DrawRecord>> = const { RefCell::new(Vec::new()) };
+        static CAPTURE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether this thread can emit records: a capture is open, or the
+    /// `BEICHEN_RNG_TRACE` sink resolved (feature builds only; without
+    /// the feature every draw site compiles away). When false every
+    /// public API — `enter`, `with_stream_override`, `suppress`,
+    /// `draw_for`, `case`, … — returns early, so a draw costs one
+    /// `Cell<bool>` read and nothing else: no allocations, no
+    /// formatting, no `HashMap` access.
+    pub fn trace_active() -> bool {
+        if CAPTURE.with(Cell::get) {
+            return true;
+        }
+        #[cfg(feature = "draw-trace")]
+        {
+            SINK.is_some()
+        }
+        #[cfg(not(feature = "draw-trace"))]
+        {
+            false
+        }
+    }
+
+    /// The current thread's draw context.
+    pub fn context() -> DrawContext {
+        CONTEXT.with(|ctx| ctx.borrow().clone())
+    }
+
+    /// Replace the whole draw context.
+    pub fn set_context(ctx: DrawContext) {
+        CONTEXT.with(|current| *current.borrow_mut() = ctx);
+    }
+
+    /// Back to the unset context (case and counters kept).
+    pub fn clear_context() {
+        set_context(DrawContext::new());
+    }
+
+    /// Set only the tick of the current context.
+    pub fn set_tick(tick: i64) {
+        if !trace_active() {
+            return;
+        }
+        CONTEXT.with(|ctx| ctx.borrow_mut().tick = tick);
+    }
+
+    /// Set only the dimension field `dim` of the current context.
+    pub fn set_dimension(dim: impl Into<String>) {
+        if !trace_active() {
+            return;
+        }
+        CONTEXT.with(|ctx| ctx.borrow_mut().dim = dim.into());
+    }
+
+    /// Set only the subsystem field `sub` of the current context.
+    pub fn set_subsystem(sub: impl Into<String>) {
+        if !trace_active() {
+            return;
+        }
+        CONTEXT.with(|ctx| ctx.borrow_mut().sub = sub.into());
+    }
+
+    /// Set only the subject field `subj` (entity id, chunk, pos, …)
+    /// of the current context.
+    pub fn set_subject(subj: impl Into<String>) {
+        if !trace_active() {
+            return;
+        }
+        CONTEXT.with(|ctx| ctx.borrow_mut().subj = subj.into());
+    }
+
+    /// Set only the explicit stream name (empty = source kind).
+    pub fn set_stream(stream: impl Into<String>) {
+        if !trace_active() {
+            return;
+        }
+        CONTEXT.with(|ctx| ctx.borrow_mut().stream = stream.into());
+    }
+
+    /// The current case index (`-1` before any [`case`] call).
+    pub fn current_case() -> i64 {
+        CASE.with(Cell::get)
+    }
+
+    /// Restart every per-stream draw index at 0.
+    pub fn reset_stream_counters() {
+        COUNTERS.with(|counters| counters.borrow_mut().clear());
+    }
+
+    /// Drop all tracing state on this thread (context, case,
+    /// counters, overrides, suppression, captured records).
+    pub fn reset_all() {
+        clear_context();
+        CASE.with(|case| case.set(-1));
+        reset_stream_counters();
+        STREAM_OVERRIDE.with(|stack| stack.borrow_mut().clear());
+        SUPPRESS.with(|depth| depth.set(0));
+        MEMORY.with(|memory| memory.borrow_mut().clear());
+        CAPTURE.with(|on| on.set(false));
+    }
+
+    /// Scoped context: restores the previous context on drop.
+    /// `previous` is `None` when the enter ran with no trace active.
+    pub struct ContextGuard {
+        previous: Option<DrawContext>,
+    }
+
+    impl Drop for ContextGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                set_context(previous);
+            }
+        }
+    }
+
+    /// Enter `(tick, dim, sub, subj, stream)` until the returned
+    /// guard drops. An empty `stream` means "use the source kind".
+    /// With no sink and no capture this allocates nothing: the stored
+    /// `Option<DrawContext>` is `None`, the arguments are never
+    /// `into()`'d, and the guard's drop is free.
+    pub fn enter(
+        tick: i64,
+        dim: impl Into<String>,
+        sub: impl Into<String>,
+        subj: impl Into<String>,
+        stream: impl Into<String>,
+    ) -> ContextGuard {
+        let previous = if trace_active() {
+            let previous = context();
+            set_context(DrawContext {
+                tick,
+                dim: dim.into(),
+                sub: sub.into(),
+                subj: subj.into(),
+                stream: stream.into(),
+            });
+            Some(previous)
+        } else {
+            let _ = (tick, dim, sub, subj, stream);
+            None
+        };
+        ContextGuard { previous }
+    }
+
+    /// Scoped source-kind override (used by the `SingleThreaded`
+    /// wrapper so its draws name `single-threaded`, not `legacy`).
+    /// An explicit context stream still wins over the override.
+    /// `Some(true)` means a value is on the stack; `None`/`Some(false)`
+    /// means the push was skipped (no trace active) and the drop is
+    /// free.
+    pub struct StreamOverrideGuard(Option<bool>);
+
+    impl Drop for StreamOverrideGuard {
+        fn drop(&mut self) {
+            if self.0.take() == Some(true) {
+                STREAM_OVERRIDE.with(|stack| {
+                    stack.borrow_mut().pop();
+                });
+            }
+        }
+    }
+
+    /// Push a source-kind override until the returned guard drops.
+    /// With no trace active this pushes nothing, so callers in hot
+    /// paths (every `SingleThreaded` draw) pay only the activity check.
+    pub fn with_stream_override(source_kind: impl Into<String>) -> StreamOverrideGuard {
+        if trace_active() {
+            STREAM_OVERRIDE.with(|stack| stack.borrow_mut().push(source_kind.into()));
+            StreamOverrideGuard(Some(true))
+        } else {
+            let _ = source_kind;
+            StreamOverrideGuard(None)
+        }
+    }
+
+    /// Scoped suppression: draws taken under the guard produce no
+    /// record and advance no counter (used where the other side of
+    /// a trace cannot observe the inner draws: `fork`, the inner
+    /// draws of `nextGaussian`, `WorldgenRandom.next`).
+    /// `Some(true)` means the depth was bumped; `None`/`Some(false)`
+    /// means the bump was skipped (no trace active) and the drop is
+    /// free.
+    pub struct SuppressGuard(Option<bool>);
+
+    impl Drop for SuppressGuard {
+        fn drop(&mut self) {
+            if self.0.take() == Some(true) {
+                SUPPRESS.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            }
+        }
+    }
+
+    /// Suppress recording until the returned guard drops.
+    /// With no trace active nothing can record anyway, so the TLS
+    /// counter is left alone: the guard costs one `Cell<bool>` read.
+    pub fn suppress() -> SuppressGuard {
+        if trace_active() {
+            SUPPRESS.with(|depth| depth.set(depth.get() + 1));
+            SuppressGuard(Some(true))
+        } else {
+            SuppressGuard(None)
+        }
+    }
+
+    /// Whether recording is currently suppressed on this thread.
+    pub fn is_suppressed() -> bool {
+        SUPPRESS.with(|depth| depth.get() > 0)
+    }
+
+    /// Start capturing records in memory (see [`captured`],
+    /// [`capture_stop`]); also resets counters and the case. For
+    /// tests and replay checks that must not touch a file.
+    pub fn capture_start() {
+        reset_all();
+        CAPTURE.with(|on| on.set(true));
+    }
+
+    /// Records captured since [`capture_start`].
+    pub fn captured() -> Vec<DrawRecord> {
+        MEMORY.with(|memory| memory.borrow().clone())
+    }
+
+    /// Stop capturing and drain the captured records.
+    pub fn capture_stop() -> Vec<DrawRecord> {
+        CAPTURE.with(|on| on.set(false));
+        MEMORY.with(|memory| std::mem::take(&mut *memory.borrow_mut()))
+    }
+
+    /// Build the next record for `(kind, value)` under the current
+    /// context, advancing that stream's `idx`. `None` while
+    /// suppressed (no counter advances) and `None` with no trace
+    /// active, so a caller may also run outside `draw-trace` builds.
+    /// Successful sources call this only under
+    /// `#[cfg(feature = "draw-trace")]` (via [`draw_for`]), so
+    /// production builds pay nothing.
+    pub fn record_for(
+        source_kind: &str,
+        kind: impl Display,
+        value: impl Display,
+        at: &str,
+    ) -> Option<DrawRecord> {
+        if !trace_active() || is_suppressed() {
+            return None;
+        }
+        let ctx = context();
+        let stream = if !ctx.stream.is_empty() {
+            ctx.stream.clone()
+        } else if let Some(kind_override) = STREAM_OVERRIDE.with(|s| s.borrow().last().cloned()) {
+            kind_override
+        } else {
+            source_kind.to_string()
+        };
+        let mut record = DrawRecord {
+            case: current_case(),
+            tick: ctx.tick,
+            dim: if ctx.dim.is_empty() { "-".into() } else { ctx.dim },
+            sub: if ctx.sub.is_empty() { "-".into() } else { ctx.sub },
+            subj: if ctx.subj.is_empty() { "-".into() } else { ctx.subj },
+            stream,
+            idx: 0,
+            kind: kind.to_string(),
+            val: value.to_string(),
+            at: at.to_string(),
+        };
+        COUNTERS.with_borrow_mut(|counters| {
+            let next = counters.entry(record.key()).or_insert(0);
+            record.idx = *next;
+            *next += 1;
+        });
+        Some(record)
+    }
+
+    #[cfg(feature = "draw-trace")]
+    fn emit(record: &DrawRecord) {
+        if CAPTURE.with(Cell::get) {
+            MEMORY.with(|memory| memory.borrow_mut().push(record.clone()));
+        }
         if let Some(file) = SINK.as_ref() {
+            use std::io::Write;
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = writeln!(file, "case {index}");
+            if *SINK_V1 {
+                let _ = writeln!(file, "{} {} {}", record.kind, record.val, record.at);
+            } else {
+                let _ = writeln!(file, "{}", record.to_line());
+            }
+        }
+    }
+
+    /// Record one draw of `source_kind` attributed to the caller.
+    /// The Java wrapper passes the wrapped source's kind the same
+    /// way, so both sides name streams identically.
+    /// With the feature compiled in but no `$BEICHEN_RNG_TRACE` (and
+    /// no open capture) this is one `Cell<bool>` read: the
+    /// `file:line` `format!`, the value's `Display` and the record
+    /// allocation all run only when a line can actually be written.
+    #[track_caller]
+    pub fn draw_for(source_kind: &str, kind: impl Display, value: impl Display) {
+        #[cfg(feature = "draw-trace")]
+        {
+            if !trace_active() {
+                return;
+            }
+            let at = Location::caller();
+            let site = format!("{}:{}", at.file(), at.line());
+            if let Some(record) = record_for(source_kind, kind, value, &site) {
+                emit(&record);
+            }
+        }
+        #[cfg(not(feature = "draw-trace"))]
+        let _ = (source_kind, kind, value);
+    }
+
+    /// One draw of a `LegacyRandomSource`, attributed to its caller
+    /// (the historical entry point; v2 lines carry the context).
+    #[track_caller]
+    pub fn draw(kind: &str, value: impl Display) {
+        draw_for("legacy", kind, value);
+    }
+
+    /// The `case N` marker, numbered as the harness numbers its
+    /// cases. Sets the current case and resets the per-stream
+    /// counters, so `idx` restarts at 0 for every stream of the case.
+    /// With no trace active the counters stay dirty in memory (they
+    /// reset on the next [`capture_start`] or marker anyway) and this
+    /// is one `Cell` write plus the activity check.
+    pub fn case(index: usize) {
+        CASE.with(|case| case.set(index as i64));
+        #[cfg(feature = "draw-trace")]
+        if trace_active() {
+            reset_stream_counters();
+            if let Some(file) = SINK.as_ref() {
+                use std::io::Write;
+                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writeln!(file, "case {index}");
+            }
+        }
+        #[cfg(not(feature = "draw-trace"))]
+        {
+            if CAPTURE.with(Cell::get) {
+                reset_stream_counters();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rec(case: i64, tick: i64, stream: &str, idx: u64, kind: &str, val: &str) -> DrawRecord {
+            DrawRecord {
+                case,
+                tick,
+                dim: "-".into(),
+                sub: "-".into(),
+                subj: "-".into(),
+                stream: stream.into(),
+                idx,
+                kind: kind.into(),
+                val: val.into(),
+                at: "x.rs:1".into(),
+            }
+        }
+
+        #[test]
+        fn v2_roundtrip_and_sanitize() {
+            let mut original = rec(2, 7, "lev el", 3, "intb", "4:2");
+            original.dim = "minecraft:over world".into();
+            original.at = "a b.rs:9".into();
+            original.subj = "pos:0, 0,0".into();
+            let parsed = DrawRecord::parse_line(&original.to_line()).expect("v2 line");
+            assert_eq!(parsed.case, 2);
+            assert_eq!(parsed.tick, 7);
+            assert_eq!(parsed.idx, 3);
+            assert_eq!(parsed.kind, "intb");
+            assert_eq!(parsed.val, "4:2");
+            let reparsed = DrawRecord::parse_line(&parsed.to_line()).expect("roundtrip");
+            assert_eq!(parsed, reparsed);
+            assert_eq!(parsed.dim, "minecraft:over_world");
+            assert_eq!(parsed.stream, "lev_el");
+            assert_eq!(parsed.at, "a_b.rs:9");
+            assert_eq!(parsed.subj, "pos:0,_0,0");
+        }
+
+        #[test]
+        fn v1_lines_get_case_and_sequential_idx() {
+            let text = "case 4\nint 10 a.rs:1\nint 20 a.rs:2\nlong 30 b.rs:1\ncase 5\nint 40 a.rs:3\n";
+            let records = parse_lines(text);
+            assert_eq!(records.len(), 4);
+            assert_eq!((records[0].case, records[0].idx, records[0].stream.as_str()), (4, 0, "legacy"));
+            assert_eq!(records[1].idx, 1);
+            assert_eq!((records[2].case, records[2].idx), (4, 2));
+            assert_eq!((records[3].case, records[3].idx), (5, 0));
+            assert!(records.iter().all(|r| r.tick == -1 && r.dim == "-"));
+        }
+
+        #[test]
+        fn reordered_independent_streams_pass() {
+            let a0 = rec(0, 1, "a", 0, "int", "1").to_line();
+            let a1 = rec(0, 1, "a", 1, "int", "2").to_line();
+            let b0 = rec(0, 1, "b", 0, "int", "9").to_line();
+            let b1 = rec(0, 1, "b", 1, "int", "8").to_line();
+            // Same per-stream sequences, interleaved differently.
+            let oracle = format!("{a0}\n{b0}\n{a1}\n{b1}\n");
+            let probe = format!("{b0}\n{b1}\n{a0}\n{a1}\n");
+            assert_eq!(verify_lines(&oracle, &probe), Ok(4));
+            assert!(first_divergence(&parse_lines(&oracle), &parse_lines(&probe)).is_none());
+        }
+
+        #[test]
+        fn mismatch_pinpoints_first_by_tick_then_idx() {
+            // Stream a diverges late (tick 9), stream b early (tick 2):
+            // the pinpoint must be b's record, not the first key.
+            let late = rec(0, 9, "a", 5, "int", "oracle");
+            let late_probe = rec(0, 9, "a", 5, "int", "probe");
+            let early = rec(0, 2, "b", 0, "long", "111");
+            let early_probe = rec(0, 2, "b", 0, "long", "222");
+            let expected_key = early.key();
+            let divergence = first_divergence(&[late, early], &[late_probe, early_probe])
+                .expect("divergence");
+            assert_eq!(divergence.key, expected_key);
+            assert_eq!((divergence.tick, divergence.idx, divergence.reason), (2, 0, "value"));
+            assert!(divergence.describe().contains("stream="));
+        }
+
+        #[test]
+        fn missing_and_duplicate_are_pinpointed() {
+            let a0 = rec(0, 3, "a", 0, "int", "1");
+            let a1 = rec(0, 3, "a", 1, "int", "2");
+            let divergence = first_divergence(&[a0.clone(), a1.clone()], &[a0.clone()])
+                .expect("missing");
+            assert_eq!((divergence.idx, divergence.reason), (1, "missing-in-probe"));
+            assert!(divergence.probe.is_none());
+
+            let divergence = first_divergence(&[a0.clone()], &[a0.clone(), a0.clone()])
+                .expect("duplicate");
+            assert_eq!((divergence.idx, divergence.reason), (0, "duplicate-idx-probe"));
+        }
+
+            #[test]
+        fn context_counters_override_and_suppression() {
+            capture_start();
+            case(3);
+            let _guard = enter(7, "minecraft:overworld", "random", "pos:0,0,0", "");
+            let first = record_for("legacy", "int", 10, "a.rs:1").expect("record");
+            let second = record_for("legacy", "int", 20, "a.rs:2").expect("record");
+            assert_eq!((first.case, first.tick, first.idx), (3, 7, 0));
+            assert_eq!(second.idx, 1);
+            assert_eq!(first.stream, "legacy");
+            // A different subject is an independent stream.
+            set_subject("pos:1,0,0");
+            assert_eq!(record_for("legacy", "int", 30, "a.rs:3").expect("record").idx, 0);
+            // Source-kind override names the wrapper's stream.
+            let _override = with_stream_override("single-threaded");
+            let overridden = record_for("legacy", "int", 40, "a.rs:4").expect("record");
+            assert_eq!(overridden.stream, "single-threaded");
+            // An explicit context stream beats the override.
+            set_stream("level");
+            assert_eq!(record_for("legacy", "int", 50, "a.rs:5").expect("record").stream, "level");
+            // Suppression consumes no index.
+            let _suppressed = suppress();
+            assert!(record_for("legacy", "int", 60, "a.rs:6").is_none());
+            drop(_suppressed);
+            assert_eq!(record_for("legacy", "int", 70, "a.rs:7").expect("record").idx, 1);
+            // A new case restarts every stream.
+            case(4);
+            assert_eq!(record_for("xoroshiro", "long", 80, "a.rs:8").expect("record").idx, 0);
+            capture_stop();
+        }
+
+        /// A scoped `enter` on an inactive thread keeps the context
+        /// untouched and a later capture finds none of the skipped
+        /// work (the same gate `draw_for`/`suppress` use). The
+        /// inactive half runs only when no `BEICHEN_RNG_TRACE` sink
+        /// resolved (feature builds can still have the env set).
+        #[test]
+        fn inactive_scopes_are_noops() {
+            reset_all();
+            if !trace_active() {
+                {
+                    let _ctx = enter(9, "minecraft:overworld", "probe", "pos:1,2,3", "level");
+                    let _ov = with_stream_override("single-threaded");
+                    let _sup = suppress();
+                    // Suppression without a trace is also a no-op for
+                    // the counter, so nothing below can record.
+                }
+                let ctx = context();
+                assert_eq!(
+                    (ctx.tick, ctx.dim.as_str(), ctx.stream.is_empty()),
+                    (-1, "-", true),
+                    "an inactive enter must not install a context"
+                );
+            }
+            capture_start();
+            let _ctx = enter(4, "minecraft:overworld", "probe", "pos:0,0,0", "level");
+            let record = record_for("legacy", "int", 1, "a.rs:1").expect("record");
+            assert_eq!((record.stream.as_str(), record.tick), ("level", 4));
+            assert_eq!(record.idx, 0);
+            capture_stop();
+        }
+
+        #[test]
+        fn kinds_and_ticks_compared_at_ignored() {
+            let oracle = rec(0, 1, "a", 0, "int", "1");
+            let mut other = oracle.clone();
+            other.at = "totally/different.rs:99".into();
+            assert!(first_divergence(&[oracle.clone()], &[other]).is_none());
+
+            let mut ticked = oracle.clone();
+            ticked.tick = 2;
+            let divergence = first_divergence(&[oracle.clone()], &[ticked]).expect("tick divergence");
+            assert_eq!(divergence.reason, "tick");
+            assert_eq!(divergence.tick, 1);
+
+            let mut kinded = oracle;
+            kinded.kind = "long".into();
+            let divergence = first_divergence(&[rec(0, 1, "a", 0, "int", "1")], &[kinded])
+                .expect("kind divergence");
+            assert_eq!(divergence.reason, "kind");
         }
     }
 }
@@ -541,23 +1428,36 @@ impl LegacyRandomSource {
         value
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_gaussian(&mut self) -> f64 {
-        if self.gaussian.have_next {
-            self.gaussian.have_next = false;
-            return self.gaussian.next_next;
-        }
-        loop {
-            let x = 2.0 * self.next_double() - 1.0;
-            let y = 2.0 * self.next_double() - 1.0;
-            if let Some(v) = gaussian_step(
-                &mut self.gaussian.have_next,
-                &mut self.gaussian.next_next,
-                x,
-                y,
-            ) {
-                return v;
+        // The constituent `nextDouble` draws are suppressed: the trace
+        // records the one public `gauss` draw, like the Java wrapper
+        // (whose inner source draws bypass it). A cached value still
+        // counts as a public draw on both sides.
+        let value = {
+            #[cfg(feature = "draw-trace")]
+            let _suppressed = draw_trace::suppress();
+            if self.gaussian.have_next {
+                self.gaussian.have_next = false;
+                self.gaussian.next_next
+            } else {
+                loop {
+                    let x = 2.0 * self.next_double() - 1.0;
+                    let y = 2.0 * self.next_double() - 1.0;
+                    if let Some(v) = gaussian_step(
+                        &mut self.gaussian.have_next,
+                        &mut self.gaussian.next_next,
+                        x,
+                        y,
+                    ) {
+                        break v;
+                    }
+                }
             }
-        }
+        };
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw("gauss", value.to_bits() as i64);
+        value
     }
 
     pub fn consume_count(&mut self, rounds: i32) {
@@ -567,10 +1467,16 @@ impl LegacyRandomSource {
     }
 
     pub fn fork(&mut self) -> RandomSource {
+        // Untraced, matching the Java wrapper (`fork` is not a draw
+        // record there); the seed draw stays off the trace.
+        #[cfg(feature = "draw-trace")]
+        let _suppressed = draw_trace::suppress();
         RandomSource::Legacy(LegacyRandomSource::new(self.next_long()))
     }
 
     pub fn fork_positional(&mut self) -> PositionalRandomFactory {
+        #[cfg(feature = "draw-trace")]
+        let _suppressed = draw_trace::suppress();
         PositionalRandomFactory::legacy(self.next_long())
     }
 }
@@ -594,36 +1500,59 @@ impl SingleThreadedRandomSource {
     pub fn next(&mut self, bits: u32) -> i32 {
         self.inner.next(bits)
     }
+    // Every delegating draw names the `single-threaded` stream (the
+    // inner `Legacy` draws would otherwise read `legacy`); an
+    // explicit probe stream still wins (see `draw_trace`).
     pub fn next_int(&mut self) -> i32 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_int()
     }
     pub fn next_int_bound(&mut self, bound: i32) -> i32 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_int_bound(bound)
     }
     pub fn next_long(&mut self) -> i64 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_long()
     }
     pub fn next_boolean(&mut self) -> bool {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_boolean()
     }
     pub fn next_float(&mut self) -> f32 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_float()
     }
     pub fn next_double(&mut self) -> f64 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_double()
     }
     pub fn next_gaussian(&mut self) -> f64 {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.next_gaussian()
     }
     pub fn consume_count(&mut self, rounds: i32) {
+        #[cfg(feature = "draw-trace")]
+        let _stream = draw_trace::with_stream_override("single-threaded");
         self.inner.consume_count(rounds);
     }
     pub fn fork(&mut self) -> RandomSource {
+        #[cfg(feature = "draw-trace")]
+        let _suppressed = draw_trace::suppress();
         RandomSource::SingleThreaded(SingleThreadedRandomSource::new(self.next_long()))
     }
     pub fn fork_positional(&mut self) -> PositionalRandomFactory {
         // `SingleThreadedRandomSource.forkPositional` returns Legacy factory
         // (`SingleThreadedRandomSource`).
+        #[cfg(feature = "draw-trace")]
+        let _suppressed = draw_trace::suppress();
         PositionalRandomFactory::legacy(self.next_long())
     }
 }
@@ -706,73 +1635,113 @@ impl XoroshiroRandomSource {
         self.gaussian.reset();
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_int(&mut self) -> i32 {
-        self.rng.next_long() as i32
+        let value = self.rng.next_long() as i32;
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "int", value);
+        value
     }
 
     /// Lemire-method `nextInt(bound)` (`XoroshiroRandomSource`).
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_int_bound(&mut self, bound: i32) -> i32 {
         if bound <= 0 {
             panic!("Bound must be positive");
         }
-        let bound_u = bound as u32 as u64;
-        let mut random_bits = self.next_int() as u32 as u64;
-        let mut multiplied = random_bits.wrapping_mul(bound_u);
-        let mut fractional = multiplied & 0xFFFF_FFFF;
-        if fractional < bound_u {
-            let remainder = (!bound as u32).wrapping_add(1) % bound as u32;
-            let unbiased = remainder as u64;
-            while fractional < unbiased {
-                random_bits = self.next_int() as u32 as u64;
-                multiplied = random_bits.wrapping_mul(bound_u);
-                fractional = multiplied & 0xFFFF_FFFF;
+        // The raw `nextInt` steps of the Lemire reduction are
+        // suppressed: the trace records the one public `intb` draw,
+        // exactly like the Java wrapper around `nextInt(bound)`.
+        let value = {
+            #[cfg(feature = "draw-trace")]
+            let _suppressed = draw_trace::suppress();
+            let bound_u = bound as u32 as u64;
+            let mut random_bits = self.next_int() as u32 as u64;
+            let mut multiplied = random_bits.wrapping_mul(bound_u);
+            let mut fractional = multiplied & 0xFFFF_FFFF;
+            if fractional < bound_u {
+                let remainder = (!bound as u32).wrapping_add(1) % bound as u32;
+                let unbiased = remainder as u64;
+                while fractional < unbiased {
+                    random_bits = self.next_int() as u32 as u64;
+                    multiplied = random_bits.wrapping_mul(bound_u);
+                    fractional = multiplied & 0xFFFF_FFFF;
+                }
             }
-        }
-        (multiplied >> 32) as i32
+            (multiplied >> 32) as i32
+        };
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "intb", format_args!("{bound}:{value}"));
+        value
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_long(&mut self) -> i64 {
-        self.rng.next_long()
+        let value = self.rng.next_long();
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "long", value);
+        value
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_boolean(&mut self) -> bool {
-        (self.rng.next_long() & 1) != 0
+        let value = (self.rng.next_long() & 1) != 0;
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "bool", value);
+        value
     }
 
     fn next_bits(&mut self, bits: u32) -> u64 {
         (self.rng.next_long() as u64) >> (64 - bits)
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_float(&mut self) -> f32 {
-        self.next_bits(24) as f32 * FLOAT_MULTIPLIER
+        let value = self.next_bits(24) as f32 * FLOAT_MULTIPLIER;
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "float", value.to_bits() as i32);
+        value
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_double(&mut self) -> f64 {
-        self.next_bits(53) as f64 * DOUBLE_MULTIPLIER
+        let value = self.next_bits(53) as f64 * DOUBLE_MULTIPLIER;
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "double", value.to_bits() as i64);
+        value
     }
 
+    #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_gaussian(&mut self) -> f64 {
-        if self.gaussian.have_next {
-            self.gaussian.have_next = false;
-            return self.gaussian.next_next;
-        }
-        loop {
-            let x = 2.0 * self.next_double() - 1.0;
-            let y = 2.0 * self.next_double() - 1.0;
-            if let Some(v) = gaussian_step(
-                &mut self.gaussian.have_next,
-                &mut self.gaussian.next_next,
-                x,
-                y,
-            ) {
-                return v;
+        let value = {
+            #[cfg(feature = "draw-trace")]
+            let _suppressed = draw_trace::suppress();
+            if self.gaussian.have_next {
+                self.gaussian.have_next = false;
+                self.gaussian.next_next
+            } else {
+                loop {
+                    let x = 2.0 * self.next_double() - 1.0;
+                    let y = 2.0 * self.next_double() - 1.0;
+                    if let Some(v) = gaussian_step(
+                        &mut self.gaussian.have_next,
+                        &mut self.gaussian.next_next,
+                        x,
+                        y,
+                    ) {
+                        break v;
+                    }
+                }
             }
-        }
+        };
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("xoroshiro", "gauss", value.to_bits() as i64);
+        value
     }
 
     pub fn consume_count(&mut self, rounds: i32) {
         for _ in 0..rounds {
-            self.rng.next_long();
+            self.next_long();
         }
     }
 
@@ -953,11 +1922,20 @@ impl WorldgenRandom {
     /// `WorldgenRandom.next(bits)` (`WorldgenRandom`).
     pub fn next(&mut self, bits: u32) -> i32 {
         self.count += 1;
-        let value = if self.inner.is_legacy() {
-            self.inner.next_bits(bits)
-        } else {
-            (self.inner.next_long() as u64 >> (64 - bits)) as i32
+        // One `bitsN` record per counted raw draw (the same unit the
+        // feature-trace hook sees); the inner source's own public
+        // draw (the xoroshiro fallback's `nextLong`) is suppressed.
+        let value = {
+            #[cfg(feature = "draw-trace")]
+            let _suppressed = draw_trace::suppress();
+            if self.inner.is_legacy() {
+                self.inner.next_bits(bits)
+            } else {
+                (self.inner.next_long() as u64 >> (64 - bits)) as i32
+            }
         };
+        #[cfg(feature = "draw-trace")]
+        draw_trace::draw_for("worldgen", format_args!("bits{bits}"), value);
         if let Some(hook) = draw_hook() {
             hook(bits, value, self.count);
         }
@@ -1086,5 +2064,75 @@ mod tests {
         let a = r.next_int();
         r.set_seed(1);
         assert_eq!(a, r.next_int());
+    }
+
+    /// With the feature on, every non-Legacy source records under its
+    /// own stream name, `fork` records nothing, and a probe-set
+    /// context (`level`) overrides the source kind.
+    #[cfg(feature = "draw-trace")]
+    #[test]
+    fn draw_trace_captures_non_legacy_streams() {
+        draw_trace::capture_start();
+        let _ctx = draw_trace::enter(5, "minecraft:the_nether", "probe", "chunk:1,2", "");
+        let mut xoroshiro = XoroshiroRandomSource::new(42);
+        let _ = xoroshiro.next_int_bound(10);
+        let _ = xoroshiro.next_gaussian();
+        let mut single = SingleThreadedRandomSource::new(42);
+        let _ = single.next_long();
+        let mut game = GameRng::from_seed(42);
+        let _ = game.next_u64();
+        let mut worldgen = WorldgenRandom::new(RandomSource::xoroshiro(42));
+        let _ = worldgen.next_int();
+        let records = draw_trace::capture_stop();
+        let streams: Vec<(&str, &str, u64)> = records
+            .iter()
+            .map(|r| (r.stream.as_str(), r.kind.as_str(), r.idx))
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                ("xoroshiro", "intb", 0),
+                ("xoroshiro", "gauss", 1),
+                ("single-threaded", "long", 0),
+                ("game", "u64", 0),
+                ("worldgen", "bits32", 0),
+            ]
+        );
+        assert!(records.iter().all(|r| r.tick == 5 && r.dim == "minecraft:the_nether"));
+        // Same seed, same xoroshiro stream: replay matches exactly,
+        // and `fork` (untraced on both sides) adds no record.
+        draw_trace::capture_start();
+        let _replay_ctx = draw_trace::enter(5, "minecraft:the_nether", "probe", "chunk:1,2", "");
+        let mut replay = XoroshiroRandomSource::new(42);
+        let _ = replay.next_int_bound(10);
+        let _ = replay.next_gaussian();
+        let _forked = replay.fork();
+        let replay_records = draw_trace::capture_stop();
+        // Compare without `at` (the call-site lines differ by design).
+        let fingerprint = |rs: &[draw_trace::DrawRecord]| {
+            rs.iter()
+                .map(|r| (r.stream.clone(), r.kind.clone(), r.val.clone(), r.idx, r.tick))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fingerprint(&replay_records), fingerprint(&records[..2]));
+        // An explicit probe stream overrides the source kind.
+        draw_trace::capture_start();
+        let _level = draw_trace::enter(5, "minecraft:the_nether", "probe", "chunk:1,2", "level");
+        let _ = XoroshiroRandomSource::new(42).next_long();
+        let level_records = draw_trace::capture_stop();
+        assert_eq!(level_records[0].stream, "level");
+        assert_eq!(level_records[0].idx, 0);
+        // Tracing on or off changes nothing about the values drawn:
+        // the inactive fast path must not consume or skip draws.
+        draw_trace::reset_all();
+        let mut plain = GameRng::from_seed(42);
+        let plain_values: Vec<u64> = (0..4).map(|_| plain.next_u64()).collect();
+        draw_trace::capture_start();
+        let mut traced = GameRng::from_seed(42);
+        let traced_values: Vec<u64> = (0..4).map(|_| traced.next_u64()).collect();
+        let game_records = draw_trace::capture_stop();
+        assert_eq!(plain_values, traced_values);
+        assert_eq!(game_records.len(), 4);
+        assert!(game_records.iter().all(|r| r.kind == "u64" && r.stream == "game"));
     }
 }

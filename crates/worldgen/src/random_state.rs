@@ -1,6 +1,8 @@
 //! `RandomState` / `NoiseRouter` wiring (`RandomState`, `NoiseRouter`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -93,11 +95,22 @@ pub const AQUIFER_FIELDS: &[&str] = &[
     "surface_level",
 ];
 
+/// Monotonic source of [`PrelimCache`] / carver-cache identities. Ids are
+/// never reused, so a worker-local front entry tagged with an id can never
+/// alias a later cache allocated at the same address.
+pub(crate) static NEXT_SHARED_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_shared_cache_id() -> u64 {
+    NEXT_SHARED_CACHE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 64-shard preliminary-surface-level cache shared across worker threads (`EG1` + `FG3`).
 /// Eliminates global `Mutex` contention during `/pregen` and aquifer initialization.
 #[derive(Debug)]
 pub struct PrelimCache {
     shards: Box<[parking_lot::Mutex<FxHashMap<i64, i32>>; 64]>,
+    id: u64,
+    epoch: AtomicU64,
 }
 
 impl PrelimCache {
@@ -109,7 +122,49 @@ impl PrelimCache {
             .collect();
         Self {
             shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+            id: next_shared_cache_id(),
+            epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Unique, never-reused identity of this cache instance (see
+    /// [`next_shared_cache_id`]).
+    pub fn cache_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Invalidation epoch: bumped by [`Self::clear_and_shrink`] before any
+    /// shard is emptied, so any front entry tagged with an older epoch is
+    /// stale. (Prelim values are pure in seed+column, so a stale entry
+    /// would still be *correct* — the epoch exists so fronts can be
+    /// dropped wholesale together with the shared cache.)
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Total entries across all shards. Locks every shard; for reports and
+    /// maintenance only, never the hot path.
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Empties every shard and returns its bucket capacity to the allocator
+    /// (`shrink_to_fit`), after bumping the epoch. Returns the number of
+    /// entries dropped. Values are recomputed identically on the next miss.
+    pub fn clear_and_shrink(&self) -> usize {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let mut dropped = 0usize;
+        for shard in self.shards.iter() {
+            let mut map = shard.lock();
+            dropped += map.len();
+            map.clear();
+            map.shrink_to_fit();
+        }
+        dropped
     }
 
     #[inline(always)]
@@ -119,7 +174,13 @@ impl PrelimCache {
 
     #[inline]
     pub fn get(&self, qx: i32, qz: i32, key: i64) -> Option<i32> {
-        self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied()
+        if !crate::chunkgen::cache::timing_enabled() {
+            return self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied();
+        }
+        let t0 = Instant::now();
+        let hit = self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied();
+        crate::chunkgen::cache::record_prelim(hit.is_some(), t0.elapsed().as_nanos() as u64);
+        hit
     }
 
     #[inline]
@@ -162,6 +223,18 @@ pub struct RandomState {
     pub prelim_cache: std::sync::Arc<PrelimCache>,
     /// Shared 64-shard carver plan cache (`EG8`), shared across workers via `GenCache`.
     pub carver_cache: std::sync::Arc<crate::carver::CarverCache>,
+    /// Bounded worker-local front cache for the shared carver plans
+    /// (`CarverLocalCache`): one `RandomState` per worker thread, so a
+    /// neighbouring target chunk's replay of the same source plans hits
+    /// here with no shard lock. Entries are tagged with the full plan key,
+    /// the shared cache's identity and its epoch (see
+    /// `crate::carver::CarverLocalCache`).
+    pub carver_local: crate::carver::CarverLocalCache,
+    /// Cross-chunk `NoiseChunk` bulk-plan cache (`BulkPlanCache`): plans are
+    /// a pure function of an immutable compiled graph and its wrap-layout
+    /// categories, so every chunk of this state reuses the first chunk's
+    /// build instead of allocating per wrapped function per chunk.
+    pub(crate) bulk_plan_cache: std::sync::Arc<crate::noise_chunk::BulkPlanCache>,
     /// The router is compiled on first use: `--test noise` only needs the
     /// `Noise` instances, so building the density graph eagerly would make
     /// every noise check depend on the density parser.
@@ -583,6 +656,8 @@ impl RandomState {
             positional_randoms: FxHashMap::default(),
             prelim_cache: std::sync::Arc::new(PrelimCache::new()),
             carver_cache: std::sync::Arc::new(crate::carver::CarverCache::new()),
+            carver_local: crate::carver::CarverLocalCache::new(),
+            bulk_plan_cache: std::sync::Arc::new(crate::noise_chunk::BulkPlanCache::new()),
             router: std::sync::OnceLock::new(),
             #[cfg(feature = "vanilla-aot")]
             is_vanilla_overworld: false,
@@ -913,6 +988,47 @@ pub fn density_document(id: &str) -> Option<&'static str> {
 /// All noise_settings ids.
 pub fn noise_settings_ids() -> Vec<&'static str> {
     NOISE_SETTINGS.iter().map(|(id, _)| *id).collect()
+}
+
+#[cfg(test)]
+mod prelim_cache_tests {
+    use super::*;
+
+    /// `clear_and_shrink` empties every shard, bumps the epoch exactly
+    /// once per call, and reports the dropped count; values recompute
+    /// identically afterwards (the cache is a pure memo).
+    #[test]
+    fn clear_and_shrink_drops_all_and_bumps_epoch_once() {
+        let cache = PrelimCache::new();
+        assert_eq!(cache.epoch(), 0);
+        cache.insert(0, 0, 100, 63);
+        cache.insert(64, -32, 101, 64);
+        cache.insert(8192, 8192, 102, 65);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(0, 0, 100), Some(63));
+
+        assert_eq!(cache.clear_and_shrink(), 3);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.epoch(), 1);
+        assert_eq!(cache.get(0, 0, 100), None, "cleared entry misses and recomputes");
+
+        // Reinsertion after a clear works and reads back the same value.
+        cache.insert(0, 0, 100, 63);
+        assert_eq!(cache.get(0, 0, 100), Some(63));
+        assert_eq!(cache.clear_and_shrink(), 1);
+        assert_eq!(cache.epoch(), 2);
+    }
+
+    /// Instances get distinct, never-reused ids (owner tags for
+    /// worker-local fronts rely on this).
+    #[test]
+    fn prelim_cache_ids_are_unique() {
+        let a = PrelimCache::new();
+        let b = PrelimCache::new();
+        assert_ne!(a.cache_id(), b.cache_id());
+        assert_ne!(a.cache_id(), 0);
+    }
 }
 
 pub fn sample_points(count: usize) -> Vec<(f64, f64, f64)> {

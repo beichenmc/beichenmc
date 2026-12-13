@@ -87,7 +87,7 @@ fn load_latency_under_save_storm() {
     let io = Arc::new(ChunkIo::spawn(dir.clone(), 1, range));
 
     // Warm the worker (thread up, world layout resolved).
-    io.load(ChunkPos::new(0, 0));
+    io.load(ChunkPos::new(0, 0), false);
     let deadline = Instant::now() + Duration::from_secs(10);
     while io.drain().is_empty() && Instant::now() < deadline {
         std::thread::yield_now();
@@ -124,7 +124,7 @@ fn load_latency_under_save_storm() {
     let storm_start = Instant::now();
     while load_lat.len() < MEASURED_LOADS && saved_resp < STORM_SAVES {
         let pos = ChunkPos::new((load_lat.len() % LOAD_POSITIONS) as i32, 0);
-        io.load(pos);
+        io.load(pos, false);
         sent_load.push_back((pos, Instant::now()));
         let deadline = Instant::now() + Duration::from_millis(8);
         while Instant::now() < deadline {

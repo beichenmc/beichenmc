@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::biome_source::BiomeSource;
-use crate::climate::Sampler;
+use crate::climate::{Sampler, TargetPoint};
 use crate::structure::placement::{ConcentricRingsStructurePlacement, StructurePlacement};
 use crate::mth;
 
@@ -460,6 +460,40 @@ pub fn find_biome_horizontal(
     allowed: &dyn Fn(u16) -> bool,
     random: &mut RandomSource,
 ) -> Option<(BlockPos, u16)> {
+    find_biome_horizontal_inner(
+        source,
+        sampler,
+        origin_x,
+        origin_y,
+        origin_z,
+        search_radius,
+        allowed,
+        random,
+        true,
+    )
+}
+
+/// The scan behind [`find_biome_horizontal`]: rows are walked `z` outer /
+/// `x` inner in 16-wide quart segments at the fixed `noise_y`, and each
+/// segment is replayed in the original scan order against `allowed` and
+/// the reservoir RNG — batching only reorders pure climate evaluation,
+/// never an observable draw. With `batched` false every probe goes
+/// through the original scalar `get_noise_biome` (the pre-batch path, used
+/// as the test oracle through this same scan); with it true, full
+/// multi-noise segments take the batched climate path and The End / short
+/// segments stay scalar inside `get_noise_biomes_segment`.
+#[allow(clippy::too_many_arguments)]
+fn find_biome_horizontal_inner(
+    source: &BiomeSource,
+    sampler: &Sampler,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    search_radius: i32,
+    allowed: &dyn Fn(u16) -> bool,
+    random: &mut RandomSource,
+    batched: bool,
+) -> Option<(BlockPos, u16)> {
     let noise_center_x = origin_x >> 2;
     let noise_center_z = origin_z >> 2;
     let noise_radius = search_radius >> 2;
@@ -472,17 +506,36 @@ pub fn find_biome_horizontal(
         while z <= current_radius {
             let mut x = -current_radius;
             while x <= current_radius {
-                let noise_x = noise_center_x + x;
-                let noise_z = noise_center_z + z;
-                let biome = source.get_noise_biome(noise_x, noise_y, noise_z, sampler);
-                if allowed(biome) {
-                    if result.is_none() || random.next_int_bound(found + 1) == 0 {
-                        let result_pos = BlockPos::new(noise_x << 2, origin_y, noise_z << 2);
-                        result = Some((result_pos, biome));
-                    }
-                    found += 1;
+                let seg_len = (current_radius - x + 1).min(16) as usize;
+                let mut probes = [(0i32, 0i32); 16];
+                let mut biomes = [0u16; 16];
+                for (lane, probe) in probes[..seg_len].iter_mut().enumerate() {
+                    *probe = (noise_center_x + x + lane as i32, noise_center_z + z);
                 }
-                x += 1;
+                if batched {
+                    source.get_noise_biomes_segment(
+                        sampler,
+                        noise_y,
+                        &probes[..seg_len],
+                        &mut biomes[..seg_len],
+                    );
+                } else {
+                    for (lane, &(noise_x, noise_z)) in probes[..seg_len].iter().enumerate() {
+                        biomes[lane] = source.get_noise_biome(noise_x, noise_y, noise_z, sampler);
+                    }
+                }
+                for (lane, &biome) in biomes[..seg_len].iter().enumerate() {
+                    let noise_x = noise_center_x + x + lane as i32;
+                    let noise_z = noise_center_z + z;
+                    if allowed(biome) {
+                        if result.is_none() || random.next_int_bound(found + 1) == 0 {
+                            let result_pos = BlockPos::new(noise_x << 2, origin_y, noise_z << 2);
+                            result = Some((result_pos, biome));
+                        }
+                        found += 1;
+                    }
+                }
+                x += seg_len as i32;
             }
             z += 1;
         }
@@ -500,6 +553,167 @@ pub fn generate_ring_positions(
     sampler: &Sampler,
     concentric_rings_seed: i64,
 ) -> Vec<ChunkPos> {
+    let parallel_workers = ring_parallel_workers(placement.count, biome_source);
+    generate_ring_positions_inner(
+        set_id,
+        placement,
+        biome_source,
+        sampler,
+        concentric_rings_seed,
+        true,
+        parallel_workers,
+    )
+}
+
+/// Hard cap on threads sampling one ring group, caller included, so the
+/// bounded scoped helpers (at most three) never nest into an unbounded pool.
+const MAX_RING_WORKERS: usize = 4;
+/// Below this many rings the serial batched scan is cheaper than spawning.
+const MIN_PARALLEL_RINGS: i32 = 16;
+/// Rings sampled as one bounded group; the scratch squares are reused
+/// across groups, so temporary memory is independent of the ring count.
+const RING_GROUP_RINGS: usize = 4;
+/// Points in one ring square: the serial scan starts at the full radius
+/// (112 blocks = 28 quart), so it visits exactly one `[-28, 28]` square.
+const RING_SQUARE_POINTS: usize = 57 * 57;
+const RING_NOISE_Y: i32 = 0;
+
+/// Worker count for the parallel climate-sampling path: serial for small
+/// counts, one core (or an unreported parallelism), and The End (whose
+/// probes are not `Sampler::sample_segment` targets); otherwise
+/// `available_parallelism` capped at [`MAX_RING_WORKERS`] including the caller.
+fn ring_parallel_workers(count: i32, source: &BiomeSource) -> usize {
+    if count < MIN_PARALLEL_RINGS || !matches!(source, BiomeSource::MultiNoise(_)) {
+        return 1;
+    }
+    match std::thread::available_parallelism() {
+        Ok(parallelism) => parallelism.get().min(MAX_RING_WORKERS),
+        Err(_) => 1,
+    }
+}
+
+/// Sample consecutive 57x57 quart squares (one 3249-point slice each)
+/// row-major (z outer, x inner) in 16,16,16,9 row segments — exactly the
+/// serial scan's single square per ring.
+fn sample_ring_squares(sampler: &Sampler, centers: &[(i32, i32)], out: &mut [TargetPoint]) {
+    debug_assert_eq!(out.len(), centers.len() * RING_SQUARE_POINTS);
+    for (index, &(center_x, center_z)) in centers.iter().enumerate() {
+        let start = index * RING_SQUARE_POINTS;
+        let square = &mut out[start..start + RING_SQUARE_POINTS];
+        for (row, row_out) in square.chunks_exact_mut(57).enumerate() {
+            let quart_z = center_z - 28 + row as i32;
+            for (segment, output) in row_out.chunks_mut(16).enumerate() {
+                let mut probes = [(0, 0); 16];
+                let probes = &mut probes[..output.len()];
+                for (lane, probe) in probes.iter_mut().enumerate() {
+                    *probe = (center_x - 28 + (segment * 16 + lane) as i32, quart_z);
+                }
+                sampler.sample_segment(RING_NOISE_Y, probes, output);
+            }
+        }
+    }
+}
+
+/// Sample one group's squares, split by whole squares over at most
+/// `workers` threads (caller included). Sampling is pure per square, so
+/// the split cannot change any target. If a helper spawn fails, the whole
+/// group is resampled serially after the scope (the failed slice was
+/// dropped with its closure, and may hold stale scratch).
+fn sample_ring_group_parallel(
+    sampler: &Sampler,
+    centers: &[(i32, i32)],
+    targets: &mut [TargetPoint],
+    workers: usize,
+) {
+    let workers = workers.min(MAX_RING_WORKERS).min(centers.len());
+    if workers <= 1 {
+        sample_ring_squares(sampler, centers, targets);
+        return;
+    }
+    let squares_per_worker = centers.len().div_ceil(workers);
+    let chunk_points = squares_per_worker * RING_SQUARE_POINTS;
+    let spawn_failed = std::thread::scope(|scope| {
+        let mut center_chunks = centers.chunks(squares_per_worker);
+        let mut target_chunks = targets.chunks_mut(chunk_points);
+        let first_centers = center_chunks.next().expect("nonempty group");
+        let first_targets = target_chunks.next().expect("nonempty group");
+        for (chunk_centers, chunk_targets) in center_chunks.zip(target_chunks) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    sample_ring_squares(sampler, chunk_centers, chunk_targets);
+                })
+                .is_err()
+            {
+                return true;
+            }
+        }
+        sample_ring_squares(sampler, first_centers, first_targets);
+        false
+    });
+    if spawn_failed {
+        sample_ring_squares(sampler, centers, targets);
+    }
+}
+
+/// Sample one group of rings in parallel, then replay the biome lookup
+/// (the stateful `RTree` warm start) and each ring's reservoir RNG
+/// serially in the original ring/scan order (x fastest), so results —
+/// including tied leaves — match the serial scan exactly.
+#[allow(clippy::too_many_arguments)]
+fn generate_ring_group_parallel(
+    headers: &[(i32, i32, RandomSource)],
+    centers: &[(i32, i32)],
+    biome_source: &BiomeSource,
+    sampler: &Sampler,
+    allowed: &dyn Fn(u16) -> bool,
+    workers: usize,
+    scratch: &mut [TargetPoint],
+    tasks: &mut Vec<ChunkPos>,
+) {
+    let targets = &mut scratch[..headers.len() * RING_SQUARE_POINTS];
+    sample_ring_group_parallel(sampler, centers, targets, workers);
+    for (index, &(initial_x, initial_z, fork)) in headers.iter().enumerate() {
+        let mut generator = fork;
+        let (center_x, center_z) = centers[index];
+        let square = &targets[index * RING_SQUARE_POINTS..(index + 1) * RING_SQUARE_POINTS];
+        let mut result: Option<BlockPos> = None;
+        let mut found = 0;
+        for (row, points) in square.chunks_exact(57).enumerate() {
+            let quart_z = center_z - 28 + row as i32;
+            for (col, &target) in points.iter().enumerate() {
+                let biome = biome_source.get_noise_biome_target(target);
+                if allowed(biome) {
+                    if result.is_none() || generator.next_int_bound(found + 1) == 0 {
+                        result = Some(BlockPos::new(
+                            (center_x - 28 + col as i32) << 2,
+                            0,
+                            quart_z << 2,
+                        ));
+                    }
+                    found += 1;
+                }
+            }
+        }
+        match result {
+            Some(position) => tasks.push(ChunkPos::new(position.x >> 4, position.z >> 4)),
+            None => tasks.push(ChunkPos::new(initial_x, initial_z)),
+        }
+    }
+}
+
+/// The ring loop behind [`generate_ring_positions`]; `batched` selects the
+/// [`find_biome_horizontal_inner`] flavour (false = the scalar test oracle)
+/// and `parallel_workers > 1` (batched multi-noise only) takes the grouped
+/// parallel-sampling path behind [`generate_ring_group_parallel`].
+fn generate_ring_positions_inner(
+    set_id: &str,
+    placement: &ConcentricRingsStructurePlacement,
+    biome_source: &BiomeSource,
+    sampler: &Sampler,
+    concentric_rings_seed: i64,
+    batched: bool,
+    parallel_workers: usize,
+) -> Vec<ChunkPos> {
     if placement.count == 0 {
         return Vec::new();
     }
@@ -513,42 +727,83 @@ pub fn generate_ring_positions(
     let mut angle = random.next_double() * std::f64::consts::PI * 2.0;
     let mut position_in_circle = 0;
     let mut circle = 0;
-    let mut tasks: Vec<ChunkPos> = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let dist = 4.0 * distance as f64
-            + (distance as f64) * (circle as f64) * 6.0
-            + (random.next_double() - 0.5) * (distance as f64 * 2.5);
-        // `Math.round(double)` is `floor(x + 0.5)`, not Rust's round-half-away.
-        let initial_x = mth::floor(libm::cos(angle) * dist + 0.5);
-        let initial_z = mth::floor(libm::sin(angle) * dist + 0.5);
-        let mut biome_search_generator = random.fork();
-        let found = find_biome_horizontal(
-            biome_source,
-            sampler,
-            (initial_x << 4) + 8,
-            0,
-            (initial_z << 4) + 8,
-            112,
-            &allowed,
-            &mut biome_search_generator,
-        );
-        // `Util.sequence` preserves task order, so results line up with the
-        // ring order even though vanilla runs them on an executor.
-        match found {
-            Some((position, _)) => tasks.push(ChunkPos::new(position.x >> 4, position.z >> 4)),
-            None => tasks.push(ChunkPos::new(initial_x, initial_z)),
+    // Headers are built one bounded group at a time on the stack: the
+    // parent RNG advances only here (searches use the fork), so grouping
+    // cannot change any draw, and no O(count) header vec is held.
+    let parallel =
+        batched && parallel_workers > 1 && matches!(biome_source, BiomeSource::MultiNoise(_));
+    // Fully overwritten per group; the zero fill only sizes the scratch.
+    let mut scratch: Vec<TargetPoint> = if parallel {
+        vec![
+            TargetPoint::target(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            RING_GROUP_RINGS * RING_SQUARE_POINTS
+        ]
+    } else {
+        Vec::new()
+    };
+    let _ = set_id;
+    let mut tasks: Vec<ChunkPos> = Vec::with_capacity(count.max(0) as usize);
+    let mut i = 0;
+    while i < count {
+        let group_len = (count - i).min(RING_GROUP_RINGS as i32) as usize;
+        let mut headers = [(0, 0, RandomSource::create(0)); RING_GROUP_RINGS];
+        let mut centers = [(0i32, 0i32); RING_GROUP_RINGS];
+        for slot in 0..group_len {
+            let dist = 4.0 * distance as f64
+                + (distance as f64) * (circle as f64) * 6.0
+                + (random.next_double() - 0.5) * (distance as f64 * 2.5);
+            // `Math.round(double)` is `floor(x + 0.5)`, not Rust's round-half-away.
+            let initial_x = mth::floor(libm::cos(angle) * dist + 0.5);
+            let initial_z = mth::floor(libm::sin(angle) * dist + 0.5);
+            headers[slot] = (initial_x, initial_z, random.fork());
+            centers[slot] = (((initial_x << 4) + 8) >> 2, ((initial_z << 4) + 8) >> 2);
+            angle += std::f64::consts::PI * 2.0 / spread as f64;
+            position_in_circle += 1;
+            if position_in_circle == spread {
+                circle += 1;
+                position_in_circle = 0;
+                spread += 2 * spread / (circle + 1);
+                spread = spread.min(count - i);
+                angle += random.next_double() * std::f64::consts::PI * 2.0;
+            }
+            i += 1;
         }
-        angle += std::f64::consts::PI * 2.0 / spread as f64;
-        position_in_circle += 1;
-        if position_in_circle == spread {
-            circle += 1;
-            position_in_circle = 0;
-            spread += 2 * spread / (circle + 1);
-            spread = spread.min(count - i);
-            angle += random.next_double() * std::f64::consts::PI * 2.0;
+        let headers = &headers[..group_len];
+        let centers = &centers[..group_len];
+        if parallel {
+            generate_ring_group_parallel(
+                headers,
+                centers,
+                biome_source,
+                sampler,
+                &allowed,
+                parallel_workers,
+                &mut scratch,
+                &mut tasks,
+            );
+        } else {
+            for &(initial_x, initial_z, fork) in headers {
+                let mut biome_search_generator = fork;
+                let found = find_biome_horizontal_inner(
+                    biome_source,
+                    sampler,
+                    (initial_x << 4) + 8,
+                    0,
+                    (initial_z << 4) + 8,
+                    112,
+                    &allowed,
+                    &mut biome_search_generator,
+                    batched,
+                );
+                match found {
+                    Some((position, _)) => {
+                        tasks.push(ChunkPos::new(position.x >> 4, position.z >> 4))
+                    }
+                    None => tasks.push(ChunkPos::new(initial_x, initial_z)),
+                }
+            }
         }
     }
-    let _ = set_id;
     tasks
 }
 
@@ -633,8 +888,8 @@ impl WeightedSelector {
 mod tests {
     use super::*;
     use crate::structure::placement::{
-        ExclusionZone, FrequencyReductionMethod, PlacementBase, RandomSpreadStructurePlacement,
-        RandomSpreadType,
+        ConcentricRingsStructurePlacement, ExclusionZone, FrequencyReductionMethod, PlacementBase,
+        RandomSpreadStructurePlacement, RandomSpreadType,
     };
 
     fn make_set(
@@ -667,6 +922,482 @@ mod tests {
                 }),
             },
         }
+    }
+
+    /// Scalar oracle for [`find_biome_horizontal`]: the same scan and
+    /// reservoir replay with `batched = false`, so every probe goes through
+    /// the original scalar `get_noise_biome`.
+    fn scalar_find_biome_horizontal(
+        source: &BiomeSource,
+        sampler: &Sampler,
+        origin_x: i32,
+        origin_y: i32,
+        origin_z: i32,
+        search_radius: i32,
+        allowed: &dyn Fn(u16) -> bool,
+        random: &mut RandomSource,
+    ) -> Option<(BlockPos, u16)> {
+        find_biome_horizontal_inner(
+            source,
+            sampler,
+            origin_x,
+            origin_y,
+            origin_z,
+            search_radius,
+            allowed,
+            random,
+            false,
+        )
+    }
+
+    /// Scalar oracle for [`generate_ring_positions`]: the same ring loop
+    /// driving [`scalar_find_biome_horizontal`].
+    fn scalar_ring_positions(
+        placement: &ConcentricRingsStructurePlacement,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        concentric_rings_seed: i64,
+    ) -> Vec<ChunkPos> {
+        generate_ring_positions_inner(
+            "test",
+            placement,
+            biome_source,
+            sampler,
+            concentric_rings_seed,
+            false,
+            1,
+        )
+    }
+
+    /// Wave-1 serial batch oracle: batched segments, one worker.
+    fn serial_batched_ring_positions(
+        placement: &ConcentricRingsStructurePlacement,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        concentric_rings_seed: i64,
+    ) -> Vec<ChunkPos> {
+        generate_ring_positions_inner(
+            "test",
+            placement,
+            biome_source,
+            sampler,
+            concentric_rings_seed,
+            true,
+            1,
+        )
+    }
+
+    /// Bounded parallel path with an explicit worker count (the production
+    /// count comes from `available_parallelism` via `ring_parallel_workers`),
+    /// so the grouped sampling is exercised even on a one-core host.
+    fn parallel_ring_positions(
+        placement: &ConcentricRingsStructurePlacement,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        concentric_rings_seed: i64,
+        workers: usize,
+    ) -> Vec<ChunkPos> {
+        generate_ring_positions_inner(
+            "test",
+            placement,
+            biome_source,
+            sampler,
+            concentric_rings_seed,
+            true,
+            workers,
+        )
+    }
+
+    /// A mixed subset of the source biomes (every third id), so the
+    /// reservoir predicate accepts a scattered slice of probes.
+    fn mixed_preferred(source: &BiomeSource) -> Vec<u16> {
+        possible_biomes(source)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == 0)
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    fn ring_placement(count: i32, preferred_biomes: Vec<u16>) -> ConcentricRingsStructurePlacement {
+        ConcentricRingsStructurePlacement {
+            base: PlacementBase {
+                locate_offset: (0, 0, 0),
+                frequency_reduction_method: FrequencyReductionMethod::Default,
+                frequency: 1.0,
+                salt: 0,
+                exclusion_zone: None,
+            },
+            distance: 32,
+            spread: 3,
+            count,
+            preferred_biomes,
+        }
+    }
+
+    fn preset_source_sampler(preset: &str, seed: i64) -> (BiomeSource, Sampler) {
+        let rs = crate::random_state::RandomState::create(preset, seed);
+        let sampler = Sampler::from_router(rs.router());
+        (BiomeSource::from_preset(preset), sampler)
+    }
+
+    #[test]
+    fn ring_positions_match_scalar_reference() {
+        for seed in [0i64, 332_303_982, -987_654_321] {
+            let (source, sampler) = preset_source_sampler("minecraft:overworld", seed);
+            let placement = ring_placement(12, possible_biomes(&source));
+            assert_eq!(
+                generate_ring_positions("test", &placement, &source, &sampler, seed),
+                scalar_ring_positions(&placement, &source, &sampler, seed),
+                "overworld seed {seed}"
+            );
+        }
+        let (source, sampler) = preset_source_sampler("minecraft:nether", 424_242);
+        let placement = ring_placement(8, possible_biomes(&source));
+        assert_eq!(
+            generate_ring_positions("test", &placement, &source, &sampler, 424_242),
+            scalar_ring_positions(&placement, &source, &sampler, 424_242),
+            "nether"
+        );
+        // The End source: central-island early exit plus far erosion probes,
+        // sampled through an overworld climate sampler.
+        let (_, sampler) = preset_source_sampler("minecraft:overworld", 2_468);
+        let source = BiomeSource::from_preset("minecraft:end");
+        let placement = ring_placement(8, possible_biomes(&source));
+        assert_eq!(
+            generate_ring_positions("test", &placement, &source, &sampler, 2_468),
+            scalar_ring_positions(&placement, &source, &sampler, 2_468),
+            "end"
+        );
+        // Nonstandard (datapack-shaped) two-biome multi-noise source.
+        let custom = BiomeSource::MultiNoise(
+            crate::biome_source::MultiNoiseBiomeSource::create_from_biomes_json(
+                &serde_json::json!([
+                    {
+                        "parameters": {
+                            "temperature": [-1.0, 0.0], "humidity": 0.0,
+                            "continentalness": [-0.5, 0.5], "erosion": 0.0,
+                            "depth": 0.0, "weirdness": 0.0, "offset": 0.0
+                        },
+                        "biome": "minecraft:plains"
+                    },
+                    {
+                        "parameters": {
+                            "temperature": [0.0, 1.0], "humidity": 0.0,
+                            "continentalness": [-0.5, 0.5], "erosion": 0.0,
+                            "depth": 0.0, "weirdness": 0.0, "offset": 0.25
+                        },
+                        "biome": "minecraft:desert"
+                    }
+                ]),
+            )
+            .unwrap(),
+        );
+        let (_, sampler) = preset_source_sampler("minecraft:overworld", 777);
+        let placement = ring_placement(
+            6,
+            vec![
+                crate::biome_source::biome_id_for("minecraft:plains"),
+                crate::biome_source::biome_id_for("minecraft:desert"),
+            ],
+        );
+        assert_eq!(
+            generate_ring_positions("test", &placement, &custom, &sampler, 777),
+            scalar_ring_positions(&placement, &custom, &sampler, 777),
+            "custom multi-noise"
+        );
+        let empty = ring_placement(0, placement.preferred_biomes.clone());
+        assert!(generate_ring_positions("test", &empty, &custom, &sampler, 777).is_empty());
+    }
+
+    #[test]
+    fn ring_positions_parallel_matches_wave1_serial_batch() {
+        // 128 (group multiple) and 127, forced-parallel (4 workers) and
+        // (for 128) production both reproduce the Wave-1 serial batch.
+        for (seed, count) in [(-987_654_321i64, 128), (332_303_982, 127)] {
+            let (source, sampler) = preset_source_sampler("minecraft:overworld", seed);
+            let placement = ring_placement(count, mixed_preferred(&source));
+            let serial = serial_batched_ring_positions(&placement, &source, &sampler, seed);
+            assert_eq!(
+                parallel_ring_positions(&placement, &source, &sampler, seed, 4),
+                serial,
+                "overworld {count} parallel vs serial batch"
+            );
+            if count == 128 {
+                assert_eq!(
+                    generate_ring_positions("test", &placement, &source, &sampler, seed),
+                    serial,
+                    "overworld 128 production vs serial batch"
+                );
+            }
+        }
+        // Nether 18 (nonmultiple, above the production threshold) vs scalar.
+        let (source, sampler) = preset_source_sampler("minecraft:nether", 424_242);
+        let placement = ring_placement(18, mixed_preferred(&source));
+        let scalar = scalar_ring_positions(&placement, &source, &sampler, 424_242);
+        assert_eq!(
+            serial_batched_ring_positions(&placement, &source, &sampler, 424_242),
+            scalar,
+            "nether 18 serial batch vs scalar"
+        );
+        assert_eq!(
+            parallel_ring_positions(&placement, &source, &sampler, 424_242, 4),
+            scalar,
+            "nether 18 parallel vs scalar"
+        );
+        // Small counts (5: one short group; 17: first above threshold).
+        let (source, sampler) = preset_source_sampler("minecraft:overworld", 777);
+        for count in [5, 17] {
+            let placement = ring_placement(count, mixed_preferred(&source));
+            let scalar = scalar_ring_positions(&placement, &source, &sampler, 777);
+            assert_eq!(
+                parallel_ring_positions(&placement, &source, &sampler, 777, 4),
+                scalar,
+                "overworld {count} parallel vs scalar"
+            );
+            assert_eq!(
+                generate_ring_positions("test", &placement, &source, &sampler, 777),
+                scalar,
+                "overworld {count} production vs scalar"
+            );
+        }
+        let (multi, _) = preset_source_sampler("minecraft:overworld", 1);
+        let end = BiomeSource::from_preset("minecraft:end");
+        assert_eq!(ring_parallel_workers(8, &multi), 1, "small count serial");
+        assert_eq!(ring_parallel_workers(128, &end), 1, "end serial fallback");
+        assert!(ring_parallel_workers(128, &multi) <= MAX_RING_WORKERS);
+        let (_, sampler) = preset_source_sampler("minecraft:overworld", 2_468);
+        let placement = ring_placement(17, possible_biomes(&end));
+        assert_eq!(
+            generate_ring_positions("test", &placement, &end, &sampler, 2_468),
+            scalar_ring_positions(&placement, &end, &sampler, 2_468),
+            "end production vs scalar"
+        );
+    }
+
+    #[test]
+    fn ring_positions_parallel_preserves_rtree_warm_start_sequence() {
+        // Parallel vs scalar worlds: positions and a follow-up target
+        // sequence must match — a diverged RTree warm start would flip
+        // tied leaves in the sequence.
+        let seed = 13_579;
+        let (source_par, sampler_par) = preset_source_sampler("minecraft:overworld", seed);
+        let (source_ser, sampler_ser) = preset_source_sampler("minecraft:overworld", seed);
+        let placement = ring_placement(6, possible_biomes(&source_par));
+        assert_eq!(
+            parallel_ring_positions(&placement, &source_par, &sampler_par, seed, 4),
+            scalar_ring_positions(&placement, &source_ser, &sampler_ser, seed),
+            "parallel vs scalar positions"
+        );
+        let targets: Vec<TargetPoint> = (0..128i64)
+            .map(|i| TargetPoint {
+                temperature: ((i * 37) % 11 - 5) * 1000,
+                humidity: if i % 3 == 0 {
+                    0
+                } else {
+                    ((i * 11) % 7 - 3) * 1000
+                },
+                continentalness: ((i * 5) % 9 - 4) * 1000,
+                erosion: 0,
+                depth: if i % 4 == 0 {
+                    0
+                } else {
+                    ((i * 13) % 5 - 2) * 1000
+                },
+                weirdness: ((i * 7) % 3 - 1) * 1000,
+            })
+            .collect();
+        let par_seq: Vec<u16> = targets
+            .iter()
+            .map(|target| source_par.get_noise_biome_target(*target))
+            .collect();
+        let ser_seq: Vec<u16> = targets
+            .iter()
+            .map(|target| source_ser.get_noise_biome_target(*target))
+            .collect();
+        assert_eq!(par_seq, ser_seq, "post-ring warm-start target sequence");
+    }
+
+    #[test]
+    fn find_biome_horizontal_matches_scalar_reference() {
+        let (source, sampler) = preset_source_sampler("minecraft:overworld", 13_579);
+        let plains = crate::biome_source::biome_id_for("minecraft:plains");
+        let none = |_: u16| false;
+        let all = |_: u16| true;
+        let only_plains = |b: u16| b == plains;
+        let preds: [&dyn Fn(u16) -> bool; 3] = [&none, &all, &only_plains];
+        // (origin_x, origin_y, origin_z, search_radius): negative origins,
+        // odd/zero radii (noise_radius 0 and 1) and the ring search radius.
+        let cases = [
+            (-1000, -64, -2000, 112),
+            (-37, 0, 41, 0),
+            (8, 320, -8, 7),
+            (12_345, -192, -54_321, 113),
+        ];
+        for (ox, oy, oz, radius) in cases {
+            for (pred_idx, pred) in preds.iter().enumerate() {
+                let mut got_rng = RandomSource::create(999);
+                let mut want_rng = RandomSource::create(999);
+                let got = find_biome_horizontal(
+                    &source,
+                    &sampler,
+                    ox,
+                    oy,
+                    oz,
+                    radius,
+                    *pred,
+                    &mut got_rng,
+                );
+                let want = scalar_find_biome_horizontal(
+                    &source,
+                    &sampler,
+                    ox,
+                    oy,
+                    oz,
+                    radius,
+                    *pred,
+                    &mut want_rng,
+                );
+                assert_eq!(
+                    got, want,
+                    "case ({ox},{oy},{oz},r={radius}) pred {pred_idx}"
+                );
+                // Reservoir draws consumed in scan order: the streams must
+                // still be in lockstep after the search.
+                assert_eq!(
+                    got_rng.next_int_bound(1_000_000),
+                    want_rng.next_int_bound(1_000_000),
+                    "rng drift case ({ox},{oy},{oz},r={radius}) pred {pred_idx}"
+                );
+                assert_eq!(
+                    got_rng.next_double().to_bits(),
+                    want_rng.next_double().to_bits(),
+                    "rng drift case ({ox},{oy},{oz},r={radius}) pred {pred_idx}"
+                );
+            }
+        }
+        // End source: origins inside the central island (every probe takes
+        // the early exit) and far away on both signs (erosion probes).
+        let end = BiomeSource::from_preset("minecraft:end");
+        let the_end = crate::biome_source::biome_id_for("minecraft:the_end");
+        let only_end = |b: u16| b == the_end;
+        let preds: [&dyn Fn(u16) -> bool; 2] = [&all, &only_end];
+        for (ox, oy, oz, radius) in [
+            (0, 0, 0, 112),
+            (100_000, 0, -100_000, 112),
+            (-100_000, 0, 100_000, 7),
+        ] {
+            for pred in preds.iter() {
+                let mut got_rng = RandomSource::create(31337);
+                let mut want_rng = RandomSource::create(31337);
+                let got =
+                    find_biome_horizontal(&end, &sampler, ox, oy, oz, radius, *pred, &mut got_rng);
+                let want = scalar_find_biome_horizontal(
+                    &end,
+                    &sampler,
+                    ox,
+                    oy,
+                    oz,
+                    radius,
+                    *pred,
+                    &mut want_rng,
+                );
+                assert_eq!(got, want, "end case ({ox},{oy},{oz},r={radius})");
+                assert_eq!(
+                    got_rng.next_int_bound(1_000_000),
+                    want_rng.next_int_bound(1_000_000),
+                    "end rng drift case ({ox},{oy},{oz},r={radius})"
+                );
+            }
+        }
+    }
+
+    /// Wave-2 A/B (`--release --ignored --nocapture`, taskset 4 cores):
+    /// Wave-1 serial batch vs the bounded parallel path (4 workers) on a
+    /// 128-ring overworld set. One AB/BA round (candidate, serial, serial,
+    /// candidate) keeps order/thermal bias out of a single fast run;
+    /// parity is asserted on every call.
+    #[test]
+    #[ignore = "timing only"]
+    fn wave2_bench_rings() {
+        let seed = 332_303_982;
+        let (source, sampler) = preset_source_sampler("minecraft:overworld", seed);
+        let placement = ring_placement(128, possible_biomes(&source));
+        let t = std::time::Instant::now();
+        let cand = parallel_ring_positions(&placement, &source, &sampler, seed, 4);
+        let cand_first = t.elapsed();
+        let t = std::time::Instant::now();
+        let old = serial_batched_ring_positions(&placement, &source, &sampler, seed);
+        let ref_first = t.elapsed();
+        assert_eq!(cand, old, "ring parity AB");
+        let t = std::time::Instant::now();
+        let old = serial_batched_ring_positions(&placement, &source, &sampler, seed);
+        let ref_second = t.elapsed();
+        let t = std::time::Instant::now();
+        let cand2 = parallel_ring_positions(&placement, &source, &sampler, seed, 4);
+        let cand_second = t.elapsed();
+        assert_eq!(cand2, old, "ring parity BA");
+        let mut sink = 0i64;
+        for p in &cand {
+            sink = sink
+                .wrapping_mul(31)
+                .wrapping_add(p.x as i64)
+                .wrapping_mul(31)
+                .wrapping_add(p.z as i64);
+        }
+        println!(
+            "candidate {cand_first:?}/{cand_second:?}, reference {ref_first:?}/{ref_second:?}; sink {}",
+            std::hint::black_box(sink)
+        );
+    }
+
+    /// Cold-init A/B (`--release --ignored --nocapture`): the batched
+    /// `generate_ring_positions` against the scalar ring path, on
+    /// a real fixed-seed overworld stronghold-shaped ring. Parity is
+    /// asserted every interleaved round; timings are per full ring call.
+    #[test]
+    #[ignore = "timing only"]
+    fn wave_bench_ring_positions() {
+        let seed = 332_303_982;
+        let (source, sampler) = preset_source_sampler("minecraft:overworld", seed);
+        let mut preferred = possible_biomes(&source);
+        preferred.truncate(8);
+        let placement = ring_placement(64, preferred);
+        let rounds = 4u32;
+        let (mut cand_total, mut ref_total) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let mut sink = 0i64;
+        for round in 0..rounds {
+            let t = std::time::Instant::now();
+            let cand = generate_ring_positions(
+                "minecraft:strongholds",
+                &placement,
+                &source,
+                &sampler,
+                seed,
+            );
+            let cand_elapsed = t.elapsed();
+            let t = std::time::Instant::now();
+            let old = scalar_ring_positions(&placement, &source, &sampler, seed);
+            let ref_elapsed = t.elapsed();
+            assert_eq!(cand, old, "ring parity round {round}");
+            for p in &cand {
+                sink = sink
+                    .wrapping_mul(31)
+                    .wrapping_add(p.x as i64)
+                    .wrapping_mul(31)
+                    .wrapping_add(p.z as i64);
+            }
+            cand_total += cand_elapsed;
+            ref_total += ref_elapsed;
+            println!("round {round}: candidate {cand_elapsed:?}, reference {ref_elapsed:?}");
+        }
+        println!(
+            "avg candidate {:?}, avg reference {:?}; sink {}",
+            cand_total / rounds,
+            ref_total / rounds,
+            std::hint::black_box(sink)
+        );
     }
 
     #[test]

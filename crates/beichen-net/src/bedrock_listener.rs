@@ -239,12 +239,44 @@ pub async fn start_bedrock_listener_with_root_key(
     })
 }
 
-/// Long-running listener entry point for `main.rs` — runs until `shared.cancel` fires.
+/// Long-running listener entry point for `main.rs` — runs until `shared.cancel` or
+/// `shared.handoff_quiesce` fires. During a hot restart, gives active standalone
+/// Bedrock sessions a brief flush window to deliver `TransferPacket` (`0x55`) so
+/// clients auto-reconnect cleanly once the replacement worker binds UDP.
 pub async fn listen_bedrock(cfg: Arc<Config>, shared: Arc<NetShared>) -> Result<()> {
     let running = start_bedrock_listener(cfg, Arc::clone(&shared)).await?;
-    shared.cancel.cancelled().await;
+    tokio::select! {
+        biased;
+        _ = shared.handoff_quiesce.cancelled() => {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        _ = shared.cancel.cancelled() => {}
+    }
     running.shutdown().await;
     Ok(())
+}
+
+/// Resolve the target `(host, port)` embedded in standalone Bedrock `TransferPacket`
+/// fallback redirects during a server hot restart.
+fn bedrock_transfer_target(gcfg: &GeyserConfig) -> Option<(String, u16)> {
+    let addr = gcfg.bind_addr().ok()?;
+    let port = addr.port();
+    if port == 0 {
+        return None;
+    }
+    if let Ok(public_host) = std::env::var("BEICHEN_BEDROCK_PUBLIC_HOST") {
+        let trimmed = public_host.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_owned(), port));
+        }
+    }
+    let ip = addr.ip();
+    let host = if ip.is_unspecified() {
+        "127.0.0.1".to_owned()
+    } else {
+        ip.to_string()
+    };
+    Some((host, port))
 }
 
 /// Drive one Bedrock connection through NetworkSettings -> Login -> ECDH Encryption ->
@@ -509,6 +541,21 @@ async fn run_bedrock_session(
 
     'play: loop {
         tokio::select! {
+            biased;
+            _ = shared.handoff_quiesce.cancelled() => {
+                if let Some((host, port)) = bedrock_transfer_target(&gcfg) {
+                    tracing::info!(
+                        conn_id,
+                        %host,
+                        port,
+                        "hot restart: sending Bedrock TransferPacket fallback to standalone client"
+                    );
+                    let pkt = codec.encode_transfer(&host, port);
+                    let _ = send_pkts(&conn.tx, &[pkt], compression_enabled, &mut cipher);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                break;
+            }
             _ = shared.cancel.cancelled() => break,
             Some((skin_uuid, fetched_skin)) = skin_rx.recv() => {
                 let refresh_pkts = encoder.encode_skin_refresh(skin_uuid, fetched_skin);
@@ -1429,6 +1476,10 @@ async fn run_bedrock_session(
                             }
                         }
                         OutMsg::EnableEncryption { .. } => {}
+                        OutMsg::Quiesce => {
+                            close_reason = Some("OutMsg::Quiesce".to_string());
+                            should_close = true;
+                        }
                     }
                     coalesced += 1;
                     if !should_close && coalesced < 32 && out_bytes < 1024 {

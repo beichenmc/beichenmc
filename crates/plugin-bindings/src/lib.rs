@@ -47,6 +47,15 @@ pub mod bindings {
         pub use beichenmc::team_nametag::team_nametag::{NametagVisibility, set_nametag_visibility};
     }
 
+    pub mod skin_mask {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-skin-mask",
+        });
+
+        pub use beichenmc::skin_mask::skin_mask::set_skin_hidden;
+    }
+
     pub mod udp {
         wit_bindgen::generate!({
             world: "extension",
@@ -161,9 +170,26 @@ pub mod bindings {
             has_permissions_mask, online_player_states, set_handler_listening,
         };
     }
+
+    /// Optional guest export (`beichenmc:hot-restart@0.1.0`) for preserving
+    /// live in-memory plugin state across zero-drop server hot restarts
+    /// (`on-hot-save` / `on-hot-restore`). Guests opt in by implementing
+    /// [`hot_restart::HotRestartGuest`] and invoking
+    /// `bindings::hot_restart::export_hot_restart!(MyPlugin with_types_in bindings::hot_restart)`.
+    pub mod hot_restart {
+        wit_bindgen::generate!({
+            world: "hot-restart-extension",
+            path: "../plugin-host/wit-hot-restart",
+            pub_export_macro: true,
+            export_macro_name: "export_hot_restart",
+        });
+
+        pub use exports::beichenmc::hot_restart::hot_restart::Guest as HotRestartGuest;
+    }
 }
 
 pub use bindings::block_physics::BlockPhysicsGuest;
 pub use bindings::damage::DamageGuest;
+pub use bindings::hot_restart::HotRestartGuest;
 pub use bindings::tick_batch::TickBatchGuest;
 pub use bindings::Guest;

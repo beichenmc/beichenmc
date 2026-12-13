@@ -42,6 +42,7 @@ pub mod campfire;
 pub mod chiseled_bookshelf;
 pub mod chunk_map;
 pub mod chunkio;
+pub mod checkpoint;
 pub mod cold_chunk;
 pub mod easing;
 pub mod dimension;
@@ -113,8 +114,10 @@ pub use multi_arena::{
 pub use poi::{Occupancy, PoiManager, PoiRecord, PoiSection, PoiTypeDef};
 pub use state::{LevelDat, LoadedChunk, PregenCoverage, World};
 
-/// Return the calling thread's cached allocator pages to the OS (`mi_collect(true)` on Linux mimalloc).
-/// Safe and cheap to invoke once on worker idle transitions (`chunk-gen-*`, `chunk-io-*`, `gen-cache-maint`).
+/// Return the calling thread's cached allocator pages to the OS (`mi_collect(true)` on Linux mimalloc,
+/// `malloc_trim(0)` on Linux glibc).
+/// Safe and cheap to invoke once on worker idle transitions (`chunk-gen-*`, `chunk-io-*`, `gen-cache-maint`)
+/// or between streamed pregen tiles.
 pub fn trim_thread_allocator() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     {
@@ -123,6 +126,16 @@ pub fn trim_thread_allocator() {
         // only the calling thread's mimalloc `theap`.
         unsafe {
             libmimalloc_sys::mi_collect(true);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint to release free arena pages to the OS.
+        unsafe {
+            malloc_trim(0);
         }
     }
 }

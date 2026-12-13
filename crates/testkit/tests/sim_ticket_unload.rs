@@ -106,7 +106,7 @@ fn simulation_radius_chunk_outside_the_view_stays_loaded_and_ticking_past_the_gr
     plant_cacti(&mut |p, s| {
         sim.set_block(p, s);
     }, SIM_ONLY);
-    srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded { pos: SIM_ONLY, chunk: Some(sim), error: None });
+    srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded { sky_top: None, pos: SIM_ONLY, chunk: Some(sim), error: None });
     assert!(srv.server.overworld().world.chunk(SIM_ONLY).is_some(), "the chunk is resident");
     assert!(
         srv.server.overworld().world.tickets().is_entity_ticking(SIM_ONLY),

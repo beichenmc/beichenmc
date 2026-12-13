@@ -95,6 +95,7 @@ impl std::fmt::Display for DrainError {
 /// Wait until every job submitted so far has run, with no time limit. For shutdown and `save-all flush`, where a write left
 /// behind is lost data. Returns `false` (and logs an error) when the writer is gone, so the caller knows the queue did not land.
 pub fn drain() -> bool {
+    crate::checkpoint::publish_before_drain();
     match drain_on(&TX, None) {
         Ok(()) => true,
         Err(e) => {

@@ -342,7 +342,7 @@ public final class VanillaCombatOracle {
                     arrowDamage = net.minecraft.world.item.enchantment.EnchantmentHelper.modifyDamage(level,
                         VanillaEnchantOracle.stack(Items.BOW, c.getAsJsonObject("bow")), target, source("minecraft:arrow"), (float) arrowDamage);
                 }
-                return "value " + net.minecraft.util.Mth.ceil(net.minecraft.util.Mth.clamp(pow * arrowDamage, 0.0, 2.147483647E9));
+                return "value " + net.minecraft.util.Mth.ceil(Math.clamp(pow * arrowDamage, 0.0, 2.147483647E9));
             }
             case "absorb": {
                 // actuallyHurt (LivingEntity) after the armor and magic steps. Absorption is a plain
@@ -385,7 +385,7 @@ public final class VanillaCombatOracle {
                 float blocked = 0.0F;
                 int durability = 0;
                 if (damage > 0.0F && !bypassed) {
-                    blocked = blocksAttacks.resolveBlockedDamage(source, damage, angle);
+                    blocked = blocksAttacks.resolveBlockedDamage(source, damage, angle).orElse(0.0F);
                     durability = blocksAttacks.itemDamage().apply(blocked);
                 }
                 int ticks = 0;

@@ -155,6 +155,33 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
         let _ = writeln!(out, "beichen_kernel_noisy_neighbor_verdict{{verdict=\"{}\"}} {val}", v.as_str());
     }
 
+    let hr = &snap.hot_restart;
+    let _ = writeln!(out, "# HELP beichen_hot_restart_total Total zero-drop hot-restart outcomes.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_total counter");
+    let _ = writeln!(out, "beichen_hot_restart_total{{outcome=\"success\"}} {}", hr.success_total);
+    let _ = writeln!(out, "beichen_hot_restart_total{{outcome=\"aborted\"}} {}", hr.aborted_total);
+    let _ = writeln!(out, "beichen_hot_restart_total{{outcome=\"failed\"}} {}", hr.failed_total);
+
+    let _ = writeln!(out, "# HELP beichen_hot_restart_last_duration_ms Most recent hot-restart freeze duration in milliseconds.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_last_duration_ms gauge");
+    let _ = writeln!(out, "beichen_hot_restart_last_duration_ms {}", hr.last_duration_ms);
+
+    let _ = writeln!(out, "# HELP beichen_hot_restart_duration_ms Hot-restart freeze duration quantiles in milliseconds.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_duration_ms summary");
+    write_hist_quantiles(&mut out, "beichen_hot_restart_duration_ms", None, &hr.duration_ms);
+
+    let _ = writeln!(out, "# HELP beichen_hot_restart_last_adopted_players Live players adopted on the most recent hot restart.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_last_adopted_players gauge");
+    let _ = writeln!(out, "beichen_hot_restart_last_adopted_players {}", hr.last_adopted_players);
+
+    let _ = writeln!(out, "# HELP beichen_hot_restart_last_preserved_entities Live non-player entities preserved via Tier 2 memfd.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_last_preserved_entities gauge");
+    let _ = writeln!(out, "beichen_hot_restart_last_preserved_entities {}", hr.last_preserved_entities);
+
+    let _ = writeln!(out, "# HELP beichen_hot_restart_generation Current worker generation number.");
+    let _ = writeln!(out, "# TYPE beichen_hot_restart_generation gauge");
+    let _ = writeln!(out, "beichen_hot_restart_generation {}", hr.generation);
+
     out
 }
 
@@ -407,5 +434,20 @@ mod security_tests {
         assert!(resp431.contains("431"), "expected 431, got {resp431}");
 
         srv.shutdown();
+    }
+
+    #[test]
+    fn hot_restart_metrics_render_in_prometheus() {
+        let engine = TelemetryEngine::new("node-01", "vanilla");
+        engine.hot_restart().record_success(3, 94, 42, 310);
+        engine.hot_restart().record_aborted();
+        let text = engine.render_prometheus();
+        assert!(text.contains("beichen_hot_restart_total{outcome=\"success\"} 1"));
+        assert!(text.contains("beichen_hot_restart_total{outcome=\"aborted\"} 1"));
+        assert!(text.contains("beichen_hot_restart_total{outcome=\"failed\"} 0"));
+        assert!(text.contains("beichen_hot_restart_last_duration_ms 94"));
+        assert!(text.contains("beichen_hot_restart_last_adopted_players 42"));
+        assert!(text.contains("beichen_hot_restart_last_preserved_entities 310"));
+        assert!(text.contains("beichen_hot_restart_generation 3"));
     }
 }

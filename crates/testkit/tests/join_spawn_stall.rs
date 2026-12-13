@@ -56,6 +56,7 @@ fn install_marked(srv: &mut TestServer, at: ChunkPos) {
     chunk.mark_post_processing(fence);
     chunk.set_dirty(true);
     srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+        sky_top: None,
         pos: at,
         chunk: Some(chunk),
         error: None,

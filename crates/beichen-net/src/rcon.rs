@@ -33,13 +33,30 @@ const MAX_CLIENTS: usize = 32;
 /// keeps a stalled client from holding one of the `MAX_CLIENTS` slots indefinitely.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Run the RCON listener until shutdown.
+/// Run the RCON listener until shutdown or hot-restart quiesce.
 pub async fn listen(cfg: RconConfig, shared: Arc<NetShared>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(format!("{}:{}", cfg.bind, cfg.port)).await?;
-    tracing::info!("rcon listening on {}:{}", cfg.bind, cfg.port);
+    serve(listener, cfg, shared).await
+}
+
+/// Run the RCON listener on a pre-bound (or hot-restart adopted) `TcpListener`.
+pub async fn serve(
+    listener: TcpListener,
+    cfg: RconConfig,
+    shared: Arc<NetShared>,
+) -> anyhow::Result<()> {
+    let local = listener.local_addr().ok();
+    tracing::info!("rcon listening on {:?}", local);
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         tokio::select! {
+            biased;
+            _ = shared.handoff_quiesce.cancelled() => {
+                if let Ok(std_listener) = listener.into_std() {
+                    *shared.quiesced_rcon_listener.lock() = Some(std_listener);
+                }
+                return Ok(());
+            }
             _ = shared.cancel.cancelled() => return Ok(()),
             accept = listener.accept() => {
                 match accept {

@@ -337,6 +337,37 @@ mod ore_direction_tests {
     }
 }
 
+/// Widest clamped z-span (inclusive width minus one) for which `ore_z_span`
+/// skips the square root. Vanilla ore radii are ~0.5-3, so the clamped span
+/// is almost always this narrow and exact tightening would save at most a
+/// couple of rejected iterations per column — less than one f64 `sqrt`.
+const ORE_Z_ELIDE_MAX_WIDTH: i64 = 8;
+
+/// Conservative z-span for one `(x, y)` disc column: every `z` in
+/// `[z_min, z_max]` (already clamped to the writable region and to
+/// `floor(zz - r)..=floor(zz + r)`) satisfying the exact disc test
+/// `xy2 + zd*zd < 1.0` lies in the returned span, and the span is a subset
+/// of `[z_min, z_max]`.
+///
+/// On narrow spans the full clamped range is returned without a square
+/// root. This only *widens* the searched range: the exact inner disc check
+/// in every `do_place_region` specialization branch still gates the tested
+/// bitset, target/RNG draws and writes, so widening adds only rejected
+/// iterations — no voxel, RNG draw, bit or discard decision can change.
+/// On wide spans the original widened-by-1.0 exact-sqrt span is returned
+/// unchanged.
+#[inline]
+fn ore_z_span(zz: f64, r: f64, xy2: f64, z_min: i32, z_max: i32) -> (i32, i32) {
+    if z_max as i64 - z_min as i64 <= ORE_Z_ELIDE_MAX_WIDTH {
+        return (z_min, z_max);
+    }
+    let half_z = (1.0 - xy2).sqrt() * r + 1.0;
+    (
+        crate::mth::floor(zz - half_z).max(z_min),
+        crate::mth::floor(zz + half_z).min(z_max),
+    )
+}
+
 /// Direct-section specialization of `OreFeature.doPlace` for `FeatureRegion`:
 /// eliminates per-voxel `&mut dyn FeatureLevel` vtable dispatch, pre-clamps sphere
 /// bounds to the 3×3 writable region and build height, and reads raw section arrays
@@ -482,9 +513,8 @@ pub(crate) fn do_place_region(
                 }
                 // Conservative Z-span tightening (`EG3`): widen by 1.0 block so rounding
                 // can never drop a valid `xy2 + zd*zd < 1.0` voxel, verified by exact inner check.
-                let half_z = (1.0 - xy2).sqrt() * r + 1.0;
-                let z_lo = crate::mth::floor(zz - half_z).max(z_min);
-                let z_hi = crate::mth::floor(zz + half_z).min(z_max);
+                // Narrow clamped spans skip the sqrt entirely (see `ore_z_span`).
+                let (z_lo, z_hi) = ore_z_span(zz, r, xy2, z_min, z_max);
                 if z_lo > z_hi {
                     continue;
                 }
@@ -761,4 +791,359 @@ pub(crate) fn do_place_region(
         }
     }
     placed > 0
+}
+
+#[cfg(test)]
+mod ore_z_span_tests {
+    use super::*;
+    use mc_random::RandomSource;
+
+    /// Reference span: the pre-elision exact f64-sqrt computation.
+    fn orig_span(zz: f64, r: f64, xy2: f64, z_min: i32, z_max: i32) -> (i32, i32) {
+        let half_z = (1.0 - xy2).sqrt() * r + 1.0;
+        (
+            crate::mth::floor(zz - half_z).max(z_min),
+            crate::mth::floor(zz + half_z).min(z_max),
+        )
+    }
+
+    /// Alternative: never tighten.
+    fn full_span(_zz: f64, _r: f64, _xy2: f64, z_min: i32, z_max: i32) -> (i32, i32) {
+        (z_min, z_max)
+    }
+
+    /// Alternative: polynomial upper bound for `sqrt(1 - t)` on `[0, 1]`.
+    /// The Taylor coefficients of `sqrt(1 - t)` past the constant term are
+    /// all negative, so every truncation is an upper bound; this quartic
+    /// truncation is additionally padded by the caller's `+1.0` widening.
+    fn poly_span(zz: f64, r: f64, xy2: f64, z_min: i32, z_max: i32) -> (i32, i32) {
+        let t = xy2;
+        let s = 1.0 - t * (0.5 + t * (0.125 + t * (0.0625 + t * 0.0390625)));
+        let half_z = s * r + 1.0;
+        (
+            crate::mth::floor(zz - half_z).max(z_min),
+            crate::mth::floor(zz + half_z).min(z_max),
+        )
+    }
+
+    /// Alternative: f32 sqrt (subtraction in f64 first, so the cast keeps
+    /// relative accuracy) with doubled padding.
+    fn f32_span(zz: f64, r: f64, xy2: f64, z_min: i32, z_max: i32) -> (i32, i32) {
+        let half_z = ((1.0 - xy2) as f32).sqrt() as f64 * r + 2.0;
+        (
+            crate::mth::floor(zz - half_z).max(z_min),
+            crate::mth::floor(zz + half_z).min(z_max),
+        )
+    }
+
+    fn in_span(z: i32, span: (i32, i32)) -> bool {
+        span.0 <= z && z <= span.1
+    }
+
+    /// The production span never drops an exact-disc voxel, never widens
+    /// past the clamped range, and never narrows the original span. The
+    /// same disc-superset property is checked for the polynomial and f32
+    /// bench alternatives over the swept ranges.
+    #[test]
+    fn ore_z_span_never_drops_exact_voxel() {
+        // (zz, r, clamp_lo, clamp_hi): fractional/negative/large/boundary
+        // centres, tiny radii, a huge radius on a wide range (exact path)
+        // and on a tiny clamped range (elision path), near i32 extremes.
+        let cases: [(f64, f64, i32, i32); 11] = [
+            (0.0, 0.5, -10, 10),
+            (0.5, 1.0, -10, 10),
+            (-0.5, 2.75, -10, 10),
+            (100.999999, 3.25, 90, 110),
+            (-12345.678, 8.0, -12360, -12330),
+            (29_999_999.75, 4.5, 29_999_990, 30_000_010),
+            (-29_999_999.25, 64.0, -30_000_100, -29_999_900),
+            (1_000_000.3, 1000.0, 999_000, 1_001_000),
+            (1_000_000.3, 1000.0, 999_998, 1_000_002),
+            (2_147_483_646.5, 2.0, 2_147_483_640, i32::MAX),
+            (-2_147_483_647.5, 2.0, i32::MIN, -2_147_483_640),
+        ];
+        for &(zz, r, clamp_lo, clamp_hi) in &cases {
+            let z_min = crate::mth::floor(zz - r).max(clamp_lo);
+            let z_max = crate::mth::floor(zz + r).min(clamp_hi);
+            if z_min > z_max {
+                continue;
+            }
+            for xy2 in [0.0f64, 0.1, 0.5, 0.9, 0.999999, 0.999999999] {
+                let prod = ore_z_span(zz, r, xy2, z_min, z_max);
+                let orig = orig_span(zz, r, xy2, z_min, z_max);
+                let poly = poly_span(zz, r, xy2, z_min, z_max);
+                let f32s = f32_span(zz, r, xy2, z_min, z_max);
+                for span in [prod, poly, f32s] {
+                    assert!(
+                        span.0 >= z_min && span.1 <= z_max,
+                        "span escapes clamp: {span:?}"
+                    );
+                }
+                assert!(
+                    prod.0 <= orig.0 && prod.1 >= orig.1,
+                    "prod {prod:?} narrows orig {orig:?} (zz={zz} r={r} xy2={xy2})"
+                );
+                let mut z = z_min;
+                loop {
+                    let zd = (z as f64 + 0.5 - zz) / r;
+                    if xy2 + zd * zd < 1.0 {
+                        assert!(
+                            in_span(z, prod),
+                            "prod drops z={z} (zz={zz} r={r} xy2={xy2})"
+                        );
+                        assert!(
+                            in_span(z, poly),
+                            "poly drops z={z} (zz={zz} r={r} xy2={xy2})"
+                        );
+                        assert!(
+                            in_span(z, f32s),
+                            "f32 drops z={z} (zz={zz} r={r} xy2={xy2})"
+                        );
+                    }
+                    if z == z_max {
+                        break;
+                    }
+                    z += 1;
+                }
+            }
+        }
+        // Polynomial bound really is an upper bound on the swept grid.
+        for k in 0..=1000u32 {
+            let t = k as f64 / 1000.0;
+            let s = 1.0 - t * (0.5 + t * (0.125 + t * (0.0625 + t * 0.0390625)));
+            assert!((1.0 - t).sqrt() <= s + 1e-12, "poly below sqrt at t={t}");
+        }
+    }
+
+    #[test]
+    fn ore_z_span_threshold_boundary() {
+        // Width 8 (105 - 97): elided to the full clamped range.
+        assert_eq!(ore_z_span(100.5, 20.0, 0.99, 97, 105), (97, 105));
+        assert_eq!(orig_span(100.5, 20.0, 0.99, 97, 105), (97, 103));
+        // Width 9: original exact span, unchanged.
+        assert_eq!(ore_z_span(100.5, 20.0, 0.99, 96, 105), (97, 103));
+        assert_eq!(
+            ore_z_span(100.5, 20.0, 0.99, 96, 105),
+            orig_span(100.5, 20.0, 0.99, 96, 105)
+        );
+        // Single-voxel and empty-adjacent spans stay sane.
+        assert_eq!(ore_z_span(0.5, 1.0, 0.0, 7, 7), (7, 7));
+        assert_eq!(ore_z_span(0.5, 1.0, 0.999999, 7, 8), (7, 8));
+    }
+
+    /// RNG/bitset parity model: two overlapping blobs scanned in production
+    /// order (x, then y, then z ascending), tested bit set and one RNG draw
+    /// consumed only on exact-disc hits. Elided and original spans must
+    /// produce the identical hit/draw sequence, proving widening cannot
+    /// shift draws for later blobs.
+    #[test]
+    fn ore_z_span_rng_and_tested_bitset_parity() {
+        let mut results: Vec<Vec<(i32, i32, i32, f32)>> = Vec::new();
+        for use_prod in [false, true] {
+            let mut random = RandomSource::create(20260930);
+            let mut tested = vec![false; 9 * 9 * 9];
+            let mut hits: Vec<(i32, i32, i32, f32)> = Vec::new();
+            for (cx, cy, cz, r) in [(0.37f64, -0.73f64, 1.29f64, 2.6f64), (1.1, 0.2, -0.9, 1.4)] {
+                let z_min = crate::mth::floor(cz - r).max(-4);
+                let z_max = crate::mth::floor(cz + r).min(4);
+                for x in -4..=4 {
+                    let xd = (x as f64 + 0.5 - cx) / r;
+                    let xd2 = xd * xd;
+                    if xd2 >= 1.0 {
+                        continue;
+                    }
+                    for y in -4..=4 {
+                        let yd = (y as f64 + 0.5 - cy) / r;
+                        let xy2 = xd2 + yd * yd;
+                        if xy2 >= 1.0 {
+                            continue;
+                        }
+                        let (z_lo, z_hi) = if use_prod {
+                            ore_z_span(cz, r, xy2, z_min, z_max)
+                        } else {
+                            orig_span(cz, r, xy2, z_min, z_max)
+                        };
+                        for z in z_lo..=z_hi {
+                            let idx = (((x + 4) * 9 + (y + 4)) * 9 + (z + 4)) as usize;
+                            if tested[idx] {
+                                continue;
+                            }
+                            let zd = (z as f64 + 0.5 - cz) / r;
+                            if xy2 + zd * zd < 1.0 {
+                                tested[idx] = true;
+                                hits.push((x, y, z, random.next_float()));
+                            }
+                        }
+                    }
+                }
+            }
+            hits.push((i32::MAX, 0, 0, random.next_float()));
+            results.push(hits);
+        }
+        assert!(results[0].len() > 10, "model must actually hit voxels");
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[inline(always)]
+    fn bench_span_hits<F>(cols: &[(f64, f64, f64, i32, i32)], span: F, repeats: usize) -> u64
+    where
+        F: Fn(f64, f64, f64, i32, i32) -> (i32, i32),
+    {
+        let mut total = 0u64;
+        for _ in 0..repeats {
+            let mut hits = 0u64;
+            for &(zz, r, xy2, z_min, z_max) in cols {
+                let (lo, hi) = span(zz, r, xy2, z_min, z_max);
+                let mut z = lo;
+                while z <= hi {
+                    let zd = (z as f64 + 0.5 - zz) / r;
+                    if xy2 + zd * zd < 1.0 {
+                        hits += 1;
+                    }
+                    z += 1;
+                }
+            }
+            total = total.wrapping_add(std::hint::black_box(hits));
+        }
+        total
+    }
+
+    fn bench_columns(r: f64) -> Vec<(f64, f64, f64, i32, i32)> {
+        let (cx, cy, cz) = (100.37f64, -40.62f64, 77.62f64);
+        let z_min = crate::mth::floor(cz - r).max(16);
+        let z_max = crate::mth::floor(cz + r).min(140);
+        let mut cols = Vec::new();
+        for x in crate::mth::floor(cx - r)..=crate::mth::floor(cx + r) {
+            let xd = (x as f64 + 0.5 - cx) / r;
+            let xd2 = xd * xd;
+            if xd2 >= 1.0 {
+                continue;
+            }
+            for y in crate::mth::floor(cy - r)..=crate::mth::floor(cy + r) {
+                let yd = (y as f64 + 0.5 - cy) / r;
+                let xy2 = xd2 + yd * yd;
+                if xy2 >= 1.0 {
+                    continue;
+                }
+                cols.push((cz, r, xy2, z_min, z_max));
+            }
+        }
+        cols
+    }
+
+    // Isolated model of the discard specialization split: `skip` stands in
+    // for `should_skip_air_check`, `adj_air` for the adjacency test.
+    #[inline(always)]
+    fn model_split(data: &[u32], discard_active: bool, repeats: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..repeats {
+            let mut c = 0u64;
+            if discard_active {
+                for &v in data {
+                    if (v & 1) == 0 || ((v >> 8) & 3) != 0 {
+                        c += 1;
+                    }
+                }
+            } else {
+                for &v in data {
+                    let _ = v;
+                    c += 1;
+                }
+            }
+            total = total.wrapping_add(std::hint::black_box(c));
+        }
+        total
+    }
+
+    #[inline(always)]
+    fn model_nosplit(data: &[u32], discard_active: bool, repeats: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..repeats {
+            let mut c = 0u64;
+            for &v in data {
+                if !discard_active || (v & 1) == 0 || ((v >> 8) & 3) != 0 {
+                    c += 1;
+                }
+            }
+            total = total.wrapping_add(std::hint::black_box(c));
+        }
+        total
+    }
+
+    /// Ignored release A/B bench: span candidates (original f64 sqrt, full,
+    /// polynomial upper bound, f32+padding, production elision) exercised
+    /// through the exact inner disc loop, plus split vs no-split discard
+    /// dispatch. Run:
+    /// `cargo test --release -p mc-worldgen ore_z_span_tests::wave_bench_ore -- --ignored --nocapture`
+    #[test]
+    #[ignore = "wave bench: run with --release --ignored --nocapture"]
+    fn wave_bench_ore() {
+        use std::time::{Duration, Instant};
+        let names = ["orig_f64", "full", "poly", "f32_pad", "prod_elide8"];
+        for r in [1.0f64, 3.0, 8.0, 24.0] {
+            let cols = bench_columns(r);
+            assert!(!cols.is_empty(), "r={r}");
+            let visits: usize = cols.iter().map(|c| (c.4 - c.3 + 1) as usize).sum();
+            let repeats = (600_000 / visits.max(1)).clamp(20, 50_000);
+            let mut elapsed = [Duration::ZERO; 5];
+            let mut totals = [0u64; 5];
+            for _round in 0..3 {
+                let mut expected: Option<u64> = None;
+                for ci in 0..5 {
+                    let start = Instant::now();
+                    let hits = match ci {
+                        0 => bench_span_hits(&cols, orig_span, repeats),
+                        1 => bench_span_hits(&cols, full_span, repeats),
+                        2 => bench_span_hits(&cols, poly_span, repeats),
+                        3 => bench_span_hits(&cols, f32_span, repeats),
+                        _ => bench_span_hits(&cols, ore_z_span, repeats),
+                    };
+                    elapsed[ci] += start.elapsed();
+                    totals[ci] = totals[ci].wrapping_add(std::hint::black_box(hits));
+                    match expected {
+                        None => expected = Some(hits),
+                        Some(e) => assert_eq!(hits, e, "parity r={r} cand={}", names[ci]),
+                    }
+                }
+            }
+            for ci in 0..5 {
+                println!(
+                    "wave_bench_ore r={r} {}: {:.3} ms (cols={} repeats={repeats} x3 rounds) total_hits={}",
+                    names[ci],
+                    elapsed[ci].as_secs_f64() * 1e3,
+                    cols.len(),
+                    totals[ci]
+                );
+            }
+        }
+        // Split vs no-split discard specialization dispatch.
+        let data: Vec<u32> = (0..4096u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 7))
+            .collect();
+        let repeats = 600usize;
+        let mut elapsed_split = [Duration::ZERO; 2];
+        let mut elapsed_nosplit = [Duration::ZERO; 2];
+        for _round in 0..3 {
+            for (mi, &active) in [true, false].iter().enumerate() {
+                let t0 = Instant::now();
+                let hs = model_split(&data, active, repeats);
+                elapsed_split[mi] += t0.elapsed();
+                let t1 = Instant::now();
+                let hn = model_nosplit(&data, active, repeats);
+                elapsed_nosplit[mi] += t1.elapsed();
+                assert_eq!(
+                    std::hint::black_box(hs),
+                    std::hint::black_box(hn),
+                    "discard model active={active}"
+                );
+            }
+        }
+        for (mi, &active) in [true, false].iter().enumerate() {
+            println!(
+                "wave_bench_ore discard_split active={active}: split {:.3} ms, nosplit {:.3} ms (repeats={repeats} x3 rounds)",
+                elapsed_split[mi].as_secs_f64() * 1e3,
+                elapsed_nosplit[mi].as_secs_f64() * 1e3
+            );
+        }
+    }
 }

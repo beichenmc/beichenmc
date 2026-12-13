@@ -36,6 +36,13 @@ use crate::server::Server;
 
 impl HostOps for Server {
     #[inline]
+    fn refresh_player_info(&mut self, uuid: Uuid) {
+        // Inherent `Server::refresh_player_info` (same crate) wins over
+        // this trait method in resolution.
+        self.refresh_player_info(uuid);
+    }
+
+    #[inline]
     fn core(&self) -> &ServerCore {
         &self.0.core
     }
@@ -62,7 +69,7 @@ impl HostOps for Server {
 
     #[inline]
     fn players_mut(&mut self) -> &mut PlayerSet {
-        &mut self.0.players
+        self.0.players_mut()
     }
 
     #[inline]
@@ -77,7 +84,7 @@ impl HostOps for Server {
 
     #[inline]
     fn state_split_mut(&mut self) -> (&mut ServerCore, &mut WorldSet, &mut PlayerSet, &mut EffectQueue) {
-        (&mut self.0.core, &mut self.0.worlds, &mut self.0.players, &mut self.0.effects)
+        self.0.state_split_mut()
     }
 
     // ---- Service-slot accessors ----
@@ -205,6 +212,15 @@ impl HostOps for Server {
 
     fn set_mob_cap(&mut self, category: &str, limit: i32) -> Result<(i32, i32), String> {
         Server::set_mob_cap(self, category, limit)
+    }
+
+    fn request_hot_restart(&mut self, caller: &str) -> Result<String, String> {
+        let Some(cb) = self.0.services.hot_restart_request.clone() else {
+            return Err(
+                "hot restart requires running `beichenmc --supervise` on Linux".into(),
+            );
+        };
+        cb(caller)
     }
 
     fn has_command_root(&self, name: &str) -> bool {

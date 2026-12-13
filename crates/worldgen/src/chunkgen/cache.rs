@@ -706,6 +706,203 @@ pub struct MemoryReport {
     pub poi_sections: u64,
     /// Chunks delivered to the server.
     pub delivered: u64,
+    /// Carver plans held by the shared carver cache (pure memo; see
+    /// `CarverCache::clear_and_shrink`).
+    pub carver_plans: u64,
+    /// Preliminary-surface entries held by the shared prelim cache (pure memo).
+    pub prelim_entries: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in generation timing (stage / lock / cache counters)
+//
+// Off by default: every hook is one atomic load, and `Instant` sampling only
+// happens while enabled. Enable with `BEICHEN_GEN_TIMING=1` (or
+// `true`/`yes`) in the environment, or programmatically via
+// [`set_timing_enabled`] (the `beichen-pregen --timing` flag does the
+// latter). Counters are process-wide; a benchmark snapshots before/after
+// and diffs — see `GenTimingSnapshot::diff`.
+// ---------------------------------------------------------------------------
+
+/// Process-wide timing counters. `AtomicU64` is const-constructible, so the
+/// registry is a plain static with no lazy-lock tax on the hot path.
+struct GenTimingCounters {
+    carver_stage_calls: AtomicU64,
+    carver_stage_ns: AtomicU64,
+    carver_local_hits: AtomicU64,
+    carver_local_misses: AtomicU64,
+    carver_shared_hits: AtomicU64,
+    carver_shared_builds: AtomicU64,
+    carver_shared_lock_ns: AtomicU64,
+    prelim_hits: AtomicU64,
+    prelim_misses: AtomicU64,
+    prelim_lock_ns: AtomicU64,
+    maintain_calls: AtomicU64,
+    maintain_ns: AtomicU64,
+}
+
+static GEN_TIMING: GenTimingCounters = GenTimingCounters {
+    carver_stage_calls: AtomicU64::new(0),
+    carver_stage_ns: AtomicU64::new(0),
+    carver_local_hits: AtomicU64::new(0),
+    carver_local_misses: AtomicU64::new(0),
+    carver_shared_hits: AtomicU64::new(0),
+    carver_shared_builds: AtomicU64::new(0),
+    carver_shared_lock_ns: AtomicU64::new(0),
+    prelim_hits: AtomicU64::new(0),
+    prelim_misses: AtomicU64::new(0),
+    prelim_lock_ns: AtomicU64::new(0),
+    maintain_calls: AtomicU64::new(0),
+    maintain_ns: AtomicU64::new(0),
+};
+
+static GEN_TIMING_ON: AtomicBool = AtomicBool::new(false);
+static GEN_TIMING_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(
+        std::env::var("BEICHEN_GEN_TIMING").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+});
+
+fn timing_env_on() -> bool {
+    *GEN_TIMING_ENV
+}
+
+/// Whether generation timing collection is on (see the module note above).
+pub fn timing_enabled() -> bool {
+    GEN_TIMING_ON.load(Ordering::Relaxed) || timing_env_on()
+}
+
+/// Turn timing collection on/off programmatically (the pregen CLI's
+/// `--timing` flag). Enabling is sticky: there is no off-switch below the
+/// process, matching the env-var opt-in.
+pub fn set_timing_enabled(on: bool) {
+    if on {
+        GEN_TIMING_ON.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Zero every counter. Call at benchmark start so a snapshot diff covers
+/// exactly the measured run (a diff also works without resetting).
+pub fn reset_timing_counters() {
+    GEN_TIMING.carver_stage_calls.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_stage_ns.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_local_hits.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_local_misses.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_shared_hits.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_shared_builds.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_shared_lock_ns.store(0, Ordering::Relaxed);
+    GEN_TIMING.prelim_hits.store(0, Ordering::Relaxed);
+    GEN_TIMING.prelim_misses.store(0, Ordering::Relaxed);
+    GEN_TIMING.prelim_lock_ns.store(0, Ordering::Relaxed);
+    GEN_TIMING.maintain_calls.store(0, Ordering::Relaxed);
+    GEN_TIMING.maintain_ns.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn record_carver_stage(elapsed_ns: u64) {
+    GEN_TIMING.carver_stage_calls.fetch_add(1, Ordering::Relaxed);
+    GEN_TIMING.carver_stage_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+}
+
+pub(crate) fn record_carver_local(hit: bool) {
+    if hit {
+        GEN_TIMING.carver_local_hits.fetch_add(1, Ordering::Relaxed);
+    } else {
+        GEN_TIMING.carver_local_misses.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_carver_shared(hit: bool, lock_ns: u64) {
+    if hit {
+        GEN_TIMING.carver_shared_hits.fetch_add(1, Ordering::Relaxed);
+    } else {
+        GEN_TIMING.carver_shared_builds.fetch_add(1, Ordering::Relaxed);
+    }
+    GEN_TIMING.carver_shared_lock_ns.fetch_add(lock_ns, Ordering::Relaxed);
+}
+
+pub(crate) fn record_prelim(hit: bool, lock_ns: u64) {
+    if hit {
+        GEN_TIMING.prelim_hits.fetch_add(1, Ordering::Relaxed);
+    } else {
+        GEN_TIMING.prelim_misses.fetch_add(1, Ordering::Relaxed);
+    }
+    GEN_TIMING.prelim_lock_ns.fetch_add(lock_ns, Ordering::Relaxed);
+}
+
+pub(crate) fn record_maintain(elapsed_ns: u64) {
+    GEN_TIMING.maintain_calls.fetch_add(1, Ordering::Relaxed);
+    GEN_TIMING.maintain_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+}
+
+/// A point-in-time copy of the timing counters (see [`GenTimingSnapshot::diff`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GenTimingSnapshot {
+    pub carver_stage_calls: u64,
+    pub carver_stage_ns: u64,
+    pub carver_local_hits: u64,
+    pub carver_local_misses: u64,
+    pub carver_shared_hits: u64,
+    pub carver_shared_builds: u64,
+    pub carver_shared_lock_ns: u64,
+    pub prelim_hits: u64,
+    pub prelim_misses: u64,
+    pub prelim_lock_ns: u64,
+    pub maintain_calls: u64,
+    pub maintain_ns: u64,
+}
+
+impl GenTimingSnapshot {
+    /// `after - before` per counter (saturating: a reset between snapshots
+    /// yields 0 rather than wrapping).
+    pub fn diff(&self, before: &GenTimingSnapshot) -> GenTimingSnapshot {
+        let d = |a: u64, b: u64| a.saturating_sub(b);
+        GenTimingSnapshot {
+            carver_stage_calls: d(self.carver_stage_calls, before.carver_stage_calls),
+            carver_stage_ns: d(self.carver_stage_ns, before.carver_stage_ns),
+            carver_local_hits: d(self.carver_local_hits, before.carver_local_hits),
+            carver_local_misses: d(self.carver_local_misses, before.carver_local_misses),
+            carver_shared_hits: d(self.carver_shared_hits, before.carver_shared_hits),
+            carver_shared_builds: d(self.carver_shared_builds, before.carver_shared_builds),
+            carver_shared_lock_ns: d(
+                self.carver_shared_lock_ns,
+                before.carver_shared_lock_ns,
+            ),
+            prelim_hits: d(self.prelim_hits, before.prelim_hits),
+            prelim_misses: d(self.prelim_misses, before.prelim_misses),
+            prelim_lock_ns: d(self.prelim_lock_ns, before.prelim_lock_ns),
+            maintain_calls: d(self.maintain_calls, before.maintain_calls),
+            maintain_ns: d(self.maintain_ns, before.maintain_ns),
+        }
+    }
+
+    /// Mean carver-stage duration over the generations in this snapshot
+    /// (0 when no generation reached the carver stage).
+    pub fn carver_stage_mean_ns(&self) -> u64 {
+        if self.carver_stage_calls == 0 {
+            0
+        } else {
+            self.carver_stage_ns / self.carver_stage_calls
+        }
+    }
+}
+
+/// The timing counters now.
+pub fn timing_snapshot() -> GenTimingSnapshot {
+    GenTimingSnapshot {
+        carver_stage_calls: GEN_TIMING.carver_stage_calls.load(Ordering::Relaxed),
+        carver_stage_ns: GEN_TIMING.carver_stage_ns.load(Ordering::Relaxed),
+        carver_local_hits: GEN_TIMING.carver_local_hits.load(Ordering::Relaxed),
+        carver_local_misses: GEN_TIMING.carver_local_misses.load(Ordering::Relaxed),
+        carver_shared_hits: GEN_TIMING.carver_shared_hits.load(Ordering::Relaxed),
+        carver_shared_builds: GEN_TIMING.carver_shared_builds.load(Ordering::Relaxed),
+        carver_shared_lock_ns: GEN_TIMING.carver_shared_lock_ns.load(Ordering::Relaxed),
+        prelim_hits: GEN_TIMING.prelim_hits.load(Ordering::Relaxed),
+        prelim_misses: GEN_TIMING.prelim_misses.load(Ordering::Relaxed),
+        prelim_lock_ns: GEN_TIMING.prelim_lock_ns.load(Ordering::Relaxed),
+        maintain_calls: GEN_TIMING.maintain_calls.load(Ordering::Relaxed),
+        maintain_ns: GEN_TIMING.maintain_ns.load(Ordering::Relaxed),
+    }
 }
 
 /// The process's memory as the kernel and the allocator report it, for the generator's memory log. Read only when that
@@ -1645,10 +1842,45 @@ impl GenCache {
     /// generation in flight; an evicted position must not be touched again.
     /// The live generator never evicts (see the module's "Memory" section).
     pub fn evict_outside(&self, keep: impl Fn(ChunkPos) -> bool) -> usize {
+        self.evict_outside_split(&keep, &keep)
+    }
+
+    /// Like [`Self::evict_outside`], with independent retention predicates for
+    /// chunk entries (`keep_entry`) and decoration claims (`keep_deco`).
+    ///
+    /// Keeping decoration claims over a wider frontier than heavy proto-chunk
+    /// entries allows tile-streamed `PhaseOrdered` exports to drop already-delivered
+    /// proto chunks outside the immediate dependency halo while still stopping
+    /// predecessor recursion at completed neighbours.
+    pub fn evict_outside_split(
+        &self,
+        keep_entry: impl Fn(ChunkPos) -> bool,
+        keep_deco: impl Fn(ChunkPos) -> bool,
+    ) -> usize {
+        self.evict_and_pack_outside(keep_entry, keep_deco, |_, _| true).0
+    }
+
+    /// Like [`Self::evict_outside_split`], and additionally compresses remaining
+    /// `Hot` proto cores for which `keep_hot(pos, delivered)` returns `false` into
+    /// `CoreSlot::Packed` (~10× smaller). Only call with no generation in flight.
+    /// Returns `(evicted_entries, packed_cores)`.
+    pub fn evict_and_pack_outside(
+        &self,
+        keep_entry: impl Fn(ChunkPos) -> bool,
+        keep_deco: impl Fn(ChunkPos) -> bool,
+        keep_hot: impl Fn(ChunkPos, bool) -> bool,
+    ) -> (usize, usize) {
         let mut removed: Vec<Arc<GenEntry>> = Vec::new();
+        let mut to_pack: Vec<Arc<GenEntry>> = Vec::new();
         for shard in self.entries.iter() {
             let mut map = shard.map.lock();
-            removed.extend(map.extract_if(|k, _| !keep(unpack(*k))).map(|(_, entry)| entry));
+            removed.extend(map.extract_if(|k, _| !keep_entry(unpack(*k))).map(|(_, entry)| entry));
+            for entry in map.values() {
+                let delivered = entry.delivered.load(Ordering::Acquire);
+                if !keep_hot(entry.pos, delivered) {
+                    to_pack.push(Arc::clone(entry));
+                }
+            }
         }
         let evicted = removed.len();
         self.live_entries.fetch_sub(evicted as u64, Ordering::Relaxed);
@@ -1656,10 +1888,18 @@ impl GenCache {
             let mut st = entry.lock.lock();
             st.replace_core(&self.acct, entry.pos, CoreSlot::None);
         }
-        for shard in self.deco.iter() {
-            shard.map.lock().retain(|p, _| keep(*p));
+        let mut packed = 0usize;
+        for entry in to_pack {
+            let mut st = entry.lock.lock();
+            if matches!(st.core, CoreSlot::Hot { .. }) {
+                st.core.compress(&self.acct);
+                packed += 1;
+            }
         }
-        evicted
+        for shard in self.deco.iter() {
+            shard.map.lock().retain(|p, _| keep_deco(*p));
+        }
+        (evicted, packed)
     }
 
     /// `StructureManager`'s cross-chunk start lookup: the published starts of
@@ -1828,6 +2068,7 @@ impl GenCache {
     /// spills the least recently used packed cores while the packed bytes exceed the budget (or exceed live-play age),
     /// and compacts a sparse spill file.
     pub fn maintain(&self, max_pack: usize, budget: Option<Duration>) -> MemoryReport {
+        let timing_start = timing_enabled().then(Instant::now);
         let policy = self.memory_policy();
         let epoch = self.acct.bump_epoch();
         let pregen = self.is_pregen_mode();
@@ -1914,6 +2155,16 @@ impl GenCache {
                 }
             }
         }
+        // Give shared memo memory back after a burst: the shared carver
+        // and prelim caches — pure memos, recomputed on demand — are
+        // dropped wholesale and their epochs bumped, which also invalidates
+        // every worker-local carver front entry in one step. Triggers:
+        // idle (post-burst quiet), or still over budget after the
+        // compress/spill work above (the memos are the next-largest
+        // resident after the packed cores).
+        if is_idle || self.acct.packed_bytes() > effective_budget {
+            self.release_shared_caches();
+        }
         if is_idle {
             for shard in self.acct.live.iter() {
                 let mut live = shard.map.lock();
@@ -1939,7 +2190,28 @@ impl GenCache {
         }
         let report = self.memory_report();
         self.log_if_changed(report);
+        if let Some(t0) = timing_start {
+            record_maintain(t0.elapsed().as_nanos() as u64);
+        }
         report
+    }
+
+    /// Drops the shared carver-plan and preliminary-surface memos wholesale
+    /// (pure functions of seed/column/config, so a later lookup recomputes
+    /// the same value) and bumps both cache epochs, invalidating all
+    /// worker-local front entries. Returns `(carver plans dropped,
+    /// prelim entries dropped)`. Called by [`Self::maintain`] after bursts;
+    /// also safe to call explicitly at the end of a batch/pregen run.
+    pub fn release_shared_caches(&self) -> (u64, u64) {
+        // Skip the epoch bumps when both memos are already empty: maintain
+        // may call this every round while over budget, and bumping an empty
+        // cache's epoch would only evict workers' local front entries.
+        if self.carver_cache.len() == 0 && self.prelim_cache.len() == 0 {
+            return (0, 0);
+        }
+        let carvers = self.carver_cache.clear_and_shrink() as u64;
+        let prelim = self.prelim_cache.clear_and_shrink() as u64;
+        (carvers, prelim)
     }
 
     fn log_if_changed(&self, report: MemoryReport) {
@@ -1969,6 +2241,8 @@ impl GenCache {
                 structure_checks = report.structure_checks,
                 poi_sections = report.poi_sections,
                 delivered = report.delivered,
+                carver_plans = report.carver_plans,
+                prelim_entries = report.prelim_entries,
                 rss_mb = mb(process.rss_bytes),
                 heap_in_use_mb = mb(process.heap_in_use),
                 heap_free_mb = mb(process.heap_free),
@@ -1999,6 +2273,8 @@ impl GenCache {
             structure_checks: self.acct.structure_memos.load(Ordering::Relaxed),
             poi_sections: self.poi_sections.load(Ordering::Relaxed),
             delivered: self.stats.delivered.load(Ordering::Relaxed),
+            carver_plans: self.carver_cache.len() as u64,
+            prelim_entries: self.prelim_cache.len() as u64,
         }
     }
 
@@ -2338,6 +2614,117 @@ mod memory_tests {
         assert_eq!(acct.hot.load(Ordering::Relaxed), 0);
         assert_eq!(acct.retired.load(Ordering::Relaxed), 1);
         assert!(!acct.live_contains(pack(pos)));
+    }
+
+    /// Maintenance gives the shared memo memory back after a burst: with an
+    /// immediately-idle policy, one `maintain` round empties both the
+    /// prelim and carver shared caches (epoch bumped, lengths zero), and
+    /// `release_shared_caches` on already-empty caches is a no-op that
+    /// does not bump the epochs again.
+    #[test]
+    fn maintain_releases_shared_caches_when_idle() {
+        let cache = GenCache::new(7, false);
+        cache.prelim_cache.insert(0, 0, 42, 63);
+        cache.prelim_cache.insert(16, 16, 43, 64);
+        assert_eq!(cache.prelim_cache.len(), 2);
+        let epoch_before = cache.prelim_cache.epoch();
+
+        let mut policy = MemoryPolicy::default();
+        policy.idle_after = Some(Duration::ZERO);
+        cache.set_memory_policy(policy);
+        let report = cache.maintain(0, None);
+        assert_eq!(report.prelim_entries, 0, "idle maintain drops prelim entries");
+        assert_eq!(report.carver_plans, 0);
+        assert_eq!(cache.prelim_cache.len(), 0);
+        assert!(cache.prelim_cache.epoch() > epoch_before, "clear bumps the epoch");
+
+        // Second release on empty caches: no drops, no epoch bump (so
+        // worker-local fronts built since are not needlessly evicted).
+        let epoch_after = cache.prelim_cache.epoch();
+        let carver_epoch_after = cache.carver_cache.epoch();
+        assert_eq!(cache.release_shared_caches(), (0, 0));
+        assert_eq!(cache.prelim_cache.epoch(), epoch_after);
+        assert_eq!(cache.carver_cache.epoch(), carver_epoch_after);
+    }
+
+    /// Explicit release drops exactly what is resident and reports counts.
+    #[test]
+    fn release_shared_caches_reports_dropped_counts() {
+        let cache = GenCache::new(7, false);
+        cache.prelim_cache.insert(0, 0, 1, 10);
+        cache.prelim_cache.insert(0, 0, 2, 20);
+        assert_eq!(cache.release_shared_caches(), (0, 2));
+        assert!(cache.prelim_cache.is_empty());
+        let report = cache.memory_report();
+        assert_eq!(report.prelim_entries, 0);
+        assert_eq!(report.carver_plans, 0);
+    }
+
+    /// Timing snapshot diffs are per-counter saturating subtractions, and
+    /// the mean-stage helper divides by calls (0 calls -> 0).
+    #[test]
+    fn timing_snapshot_diff_and_mean() {
+        let before = GenTimingSnapshot {
+            carver_stage_calls: 10,
+            carver_stage_ns: 1_000,
+            carver_local_hits: 5,
+            carver_local_misses: 5,
+            carver_shared_hits: 3,
+            carver_shared_builds: 2,
+            carver_shared_lock_ns: 700,
+            prelim_hits: 8,
+            prelim_misses: 2,
+            prelim_lock_ns: 90,
+            maintain_calls: 4,
+            maintain_ns: 400,
+        };
+        let after = GenTimingSnapshot {
+            carver_stage_calls: 25,
+            carver_stage_ns: 4_000,
+            carver_local_hits: 20,
+            carver_local_misses: 5,
+            carver_shared_hits: 3,
+            carver_shared_builds: 9,
+            carver_shared_lock_ns: 700,
+            prelim_hits: 8,
+            prelim_misses: 12,
+            prelim_lock_ns: 190,
+            maintain_calls: 4,
+            maintain_ns: 400,
+        };
+        let d = after.diff(&before);
+        assert_eq!(d.carver_stage_calls, 15);
+        assert_eq!(d.carver_stage_ns, 3_000);
+        assert_eq!(d.carver_local_hits, 15);
+        assert_eq!(d.carver_local_misses, 0);
+        assert_eq!(d.carver_shared_builds, 7);
+        assert_eq!(d.prelim_misses, 10);
+        assert_eq!(d.maintain_ns, 0);
+        assert_eq!(d.carver_stage_mean_ns(), 200);
+        assert_eq!(GenTimingSnapshot::default().carver_stage_mean_ns(), 0);
+        // Saturation: a reset between snapshots never wraps.
+        let backwards = before.diff(&after);
+        assert_eq!(backwards.carver_stage_ns, 0);
+    }
+
+    /// The record hooks land in the snapshot (asserted with `>=` because
+    /// counters are process-global and sibling tests may record too).
+    #[test]
+    fn timing_records_reach_snapshot() {
+        set_timing_enabled(true);
+        let before = timing_snapshot();
+        record_carver_stage(123);
+        record_carver_stage(77);
+        record_carver_local(true);
+        record_carver_shared(false, 55);
+        record_prelim(true, 66);
+        record_maintain(99);
+        let d = timing_snapshot().diff(&before);
+        assert!(d.carver_stage_calls >= 2 && d.carver_stage_ns >= 200, "{d:?}");
+        assert!(d.carver_local_hits >= 1);
+        assert!(d.carver_shared_builds >= 1 && d.carver_shared_lock_ns >= 55);
+        assert!(d.prelim_hits >= 1 && d.prelim_lock_ns >= 66);
+        assert!(d.maintain_calls >= 1 && d.maintain_ns >= 99);
     }
 
     #[test]

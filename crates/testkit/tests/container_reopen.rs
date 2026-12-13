@@ -229,17 +229,35 @@ fn stop_and_reboot_preserve_the_player_crafting_grid_once() {
 
 #[test]
 fn stop_saves_a_cursor_dropped_in_a_chunk_that_has_not_been_read_yet() {
+    check_unread_cursor_on_stop(false);
+}
+
+#[test]
+fn stop_saves_a_cursor_while_teleport_destination_is_pending() {
+    check_unread_cursor_on_stop(true);
+}
+
+fn check_unread_cursor_on_stop(prewarm: bool) {
     let (world, mut srv, mut c) = boot_exit_fixture();
     srv.cmd(&format!("give {N} {EXIT_MARK} {EXIT_COUNT}"));
     let flat = c.wait_inv_slot(&mut srv, EXIT_MARK);
     c.click(&mut srv, flat);
     assert_eq!(c.carried_name(), Some(EXIT_MARK));
-    // `/tp` and `/stop` can both run between ticks. Move the server-side
-    // player before the next tick requests its destination chunk and entities.
-    let out = srv.cmd(&format!("tp {N} 1024.5 300 1024.5"));
-    assert!(out.contains("Teleported"), "{out}");
-    assert_eq!(srv.player(N).pos.x, 1024.5);
-    assert!(!srv.server.overworld().world.entity_chunks.contains_key(&ChunkPos::new(64, 64)));
+    let dest = ChunkPos::new(64, 64);
+    if prewarm {
+        // `/tp` prewarms the landing ring immediately. No tick has
+        // installed its entity payload when `/stop` follows it.
+        let out = srv.cmd(&format!("tp {N} 1024.5 300 1024.5"));
+        assert!(out.contains("Teleported"), "{out}");
+        assert_eq!(srv.player(N).pos.x, 1024.5);
+        let world = &srv.server.overworld().world;
+        assert!(world.entity_chunks.contains_key(&dest) && !world.entities_loaded(dest));
+    } else {
+        // A server-side move without prewarm must request the first read
+        // at shutdown, before storing the new drop.
+        srv.player_mut(N).pos = Vec3::new(1024.5, 300.0, 1024.5);
+        assert!(!srv.server.overworld().world.entity_chunks.contains_key(&dest));
+    }
 
     let mut srv = stop_and_reboot(&world, srv, BlockPos::new(1024, 300, 1024));
     assert_marker_only_on_ground(&world, &mut srv);

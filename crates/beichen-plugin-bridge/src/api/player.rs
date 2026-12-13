@@ -2546,3 +2546,24 @@ impl Api<'_> {
     }
 }
 
+impl Api<'_> {
+    /// `skin-mask.set-skin-hidden` — presentation-only skin masking:
+    /// suppress (or restore) the player's `textures` property in the
+    /// player-info entries sent to viewers and re-broadcast the entry.
+    /// The authoritative profile is untouched; repeating the current
+    /// state sends nothing.
+    pub fn set_player_skin_hidden(&mut self, uuid: Uuid, hidden: bool) {
+        beichen_gameplay_world::skin_mask::set_skin_hidden(self.server, uuid, hidden);
+    }
+}
+
+impl beichen_plugin_host::skin_mask::beichenmc::skin_mask::skin_mask::Host for ServerCtx {
+    fn set_skin_hidden(&mut self, player: String, hidden: bool) -> R<()> {
+        // An unparseable player id is a guest bug, not a trap: masking is
+        // cosmetic, so the call simply does nothing.
+        if let Ok(uuid) = player.parse::<Uuid>() {
+            self.api()?.set_player_skin_hidden(uuid, hidden);
+        }
+        Ok(())
+    }
+}

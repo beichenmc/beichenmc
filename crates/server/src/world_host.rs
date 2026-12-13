@@ -17,8 +17,8 @@ pub(crate) static WORLD_UPCALLS: WorldUpcalls = WorldUpcalls {
     // ------------------------------------------------------------------
     // LevelCtx upward mob hooks (2 total)
     // ------------------------------------------------------------------
-    warden_try_warn: |players, entities, probes, pos, trigger| {
-        gameplay::mobs::warden::try_warn(players, entities, probes, pos, trigger)
+    warden_try_warn: |players, entities, level, probes, pos, trigger| {
+        gameplay::mobs::warden::try_warn(players, entities, level, probes, pos, trigger)
     },
     creaking_heart_pre_remove: gameplay::creaking_heart::pre_remove_side_effects,
 

@@ -41,7 +41,7 @@ pub use chunk::{Chunk, LIGHT_SECTIONS, MIN_LIGHT_SECTION, MIN_SECTION, MIN_Y, SE
 pub use container::{ContainerKind, PackScratch, PalettedContainer};
 pub use heightmap::{Heightmap, HeightmapKind, HEIGHTMAP_KINDS};
 pub use light::{pack_nibbles, layer_index, LightData, SectionLight, SkyLightSources, LevelLightEngine, LightLayer, LightWorld, DirtyLightSection, LAYER_BYTES};
-pub use nbt_conv::{chunk_from_nbt, chunk_from_nbt_bytes, chunk_to_nbt, write_chunk_nbt_bytes, ChunkDecodeError, ChunkNbtError, DATA_VERSION};
+pub use nbt_conv::{chunk_from_nbt, chunk_from_nbt_bytes, chunk_to_nbt, write_chunk_nbt_bytes, write_chunk_nbt_bytes_with_ticks, ChunkDecodeError, ChunkNbtError, DATA_VERSION};
 pub use packet::encode_chunk_packet_body;
 pub use section::Section;
 

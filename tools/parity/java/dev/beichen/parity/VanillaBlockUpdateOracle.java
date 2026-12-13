@@ -128,63 +128,10 @@ public final class VanillaBlockUpdateOracle {
         }
     }
 
-    /**
-     * `PARITY_RNG_TRACE=<file>`, for diagnosing a draw-count diff: every public draw of the level's random source, one line
-     * per draw with the first two vanilla frames that took it, and a `case N` line before each case. The probe writes the
-     * same kinds of line to `BEICHEN_RNG_TRACE` (`mc_random::draw_trace`). Unset, the level keeps the plain source.
-     * `nextGaussian`, `fork` and `forkPositional` are not traced: their bodies draw from the inner source.
-     */
-    static final class TraceRandom implements RandomSource {
-        private static final PrintWriter TRACE = open();
-
-        private static PrintWriter open() {
-            String path = System.getenv("PARITY_RNG_TRACE");
-            if (path == null) return null;
-            try {
-                return new PrintWriter(Files.newBufferedWriter(Path.of(path)), true);
-            } catch (java.io.IOException e) {
-                throw new java.io.UncheckedIOException(e);
-            }
-        }
-
-        static RandomSource wrap(RandomSource source) {
-            return TRACE == null ? source : new TraceRandom(source);
-        }
-
-        static void caseMark(int index) {
-            if (TRACE != null) TRACE.println("case " + index);
-        }
-
-        private final RandomSource source;
-
-        private TraceRandom(RandomSource source) {
-            this.source = source;
-        }
-
-        private static void log(String kind, String value) {
-            StringBuilder frames = new StringBuilder();
-            int shown = 0;
-            for (StackTraceElement e : new Throwable().getStackTrace()) {
-                if (shown == 2) break;
-                if (!e.getClassName().startsWith("net.minecraft.")) continue;
-                frames.append(' ').append(e.getClassName().substring("net.minecraft.".length()))
-                    .append('.').append(e.getMethodName()).append(':').append(e.getLineNumber());
-                shown++;
-            }
-            TRACE.println(kind + ' ' + value + frames);
-        }
-
-        @Override public RandomSource fork() { return source.fork(); }
-        @Override public net.minecraft.world.level.levelgen.PositionalRandomFactory forkPositional() { return source.forkPositional(); }
-        @Override public void setSeed(long seed) { source.setSeed(seed); }
-        @Override public int nextInt() { int v = source.nextInt(); log("int", Integer.toString(v)); return v; }
-        @Override public int nextInt(int bound) { int v = source.nextInt(bound); log("intb", bound + ":" + v); return v; }
-        @Override public long nextLong() { long v = source.nextLong(); log("long", Long.toString(v)); return v; }
-        @Override public boolean nextBoolean() { boolean v = source.nextBoolean(); log("bool", Boolean.toString(v)); return v; }
-        @Override public float nextFloat() { float v = source.nextFloat(); log("float", Integer.toString(Float.floatToRawIntBits(v))); return v; }
-        @Override public double nextDouble() { double v = source.nextDouble(); log("double", Long.toString(Double.doubleToRawLongBits(v))); return v; }
-        @Override public double nextGaussian() { return source.nextGaussian(); }
-    }
+    // The draw trace lives in `DrawTrace` (shared by the oracles):
+    // `PARITY_RNG_TRACE=<file>` wraps the level random source there,
+    // per-stream v2 records by default, legacy v1 with
+    // `PARITY_RNG_TRACE_V1=1`. Unset, the level keeps the plain source.
 
     static final class World extends net.minecraft.server.level.ServerLevel {
         Map<BlockPos, BlockState> cells = new HashMap<>();
@@ -222,7 +169,7 @@ public final class VanillaBlockUpdateOracle {
         Server server;
         boolean raining, thundering;
         World() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
         }
         java.util.LinkedHashSet<String> blockEvents;
         /** Spawner oracle fixtures (VanillaSpawnerOracle): null, 0 or false for every other oracle. */
@@ -700,7 +647,7 @@ public final class VanillaBlockUpdateOracle {
     static final class Server extends net.minecraft.server.MinecraftServer {
         Loot loot;
         Server() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null, null, false, null, 0L);
         }
         /** Crafting recipes, for the oracles that craft (the crafter); null elsewhere. */
         static net.minecraft.world.item.crafting.RecipeManager recipes;
@@ -813,7 +760,7 @@ public final class VanillaBlockUpdateOracle {
             int index = 0;
             for (var line : (Iterable<String>) lines::iterator) {
                 var f = JsonParser.parseString(line).getAsJsonObject();
-                TraceRandom.caseMark(index);
+                DrawTrace.caseMark(index);
                 StringBuilder result = new StringBuilder("case " + index++ + "\n");
                 try {
                     run(f, result);
@@ -894,8 +841,20 @@ public final class VanillaBlockUpdateOracle {
             BlockState s = Block.stateById(c.get(3).getAsInt());
             if (s != AIR) w.cells.put(new BlockPos(c.get(0).getAsInt(), c.get(1).getAsInt(), c.get(2).getAsInt()), s);
         }
-        w.rng = TraceRandom.wrap(new LegacyRandomSource(f.get("seed").getAsLong()));
+        w.rng = DrawTrace.wrap(new LegacyRandomSource(f.get("seed").getAsLong()));
         w.time = f.has("time") ? f.get("time").getAsLong() : 0;
+        // Per-stream trace context for this case (mirrored by the
+        // probe): tick = case time, advanced in `stepScheduled`.
+        {
+            String dim = f.has("dimension") ? f.get("dimension").getAsString() : "minecraft:overworld";
+            String sub = f.has("mode") ? f.get("mode").getAsString() : "block_update";
+            String subj = "chunk:0,0";
+            if (f.has("pos")) {
+                var pa = f.getAsJsonArray("pos");
+                subj = "pos:" + pa.get(0).getAsInt() + "," + pa.get(1).getAsInt() + "," + pa.get(2).getAsInt();
+            }
+            DrawTrace.setContext(w.time, dim, sub, subj, "level");
+        }
         w.rules = new GameRules(FeatureFlags.DEFAULT_FLAGS);
         if (f.has("light")) {
             w.skyLight = f.getAsJsonArray("light").get(0).getAsInt();
@@ -929,6 +888,7 @@ public final class VanillaBlockUpdateOracle {
      */
     static void stepScheduled(World w) {
         w.time++;
+        DrawTrace.setTick(w.time);
         w.blockTicks.tick(w.time, 65536, (bp, b) -> {
             traceRun(w, w.blockTicks, "bt", bp, BuiltInRegistries.BLOCK.getKey(b).toString());
             if (w.getBlockState(bp).is(b)) w.getBlockState(bp).tick(w, bp, w.rng);

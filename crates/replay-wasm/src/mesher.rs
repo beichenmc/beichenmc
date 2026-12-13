@@ -82,6 +82,13 @@ fn tile_map_rgb(tile: u8, tint: [u8; 3]) -> [u8; 3] {
         82 | 83 | 96 | 98 | 99 => [152, 32, 42], // crimson
         84 | 85 | 97 | 100 | 101 => [36, 146, 134], // warped
         118 | 119 | 120 => [48, 62, 74], // spawner / trial spawner
+        121 => [148, 102, 62],           // leaf litter
+        122 => [124, 174, 72],           // wildflowers
+        123 => [226, 162, 186],          // pink petals
+        124 => [112, 78, 44],            // podzol top
+        125 => [162, 136, 84],           // dirt path top
+        126 => [118, 84, 58],            // coarse dirt
+        127 => [66, 132, 46],            // lily pad
         _ => [180, 180, 180],
     };
     [
@@ -347,7 +354,13 @@ impl WorldStore {
                         let st = self.get_block_raw(wx, y, wz);
                         if st != 0 {
                             let d = desc_of(st);
-                            if d.class != CLASS_AIR {
+                            // Skip leaves and thin/cross vegetation so distant LOD follows ground level
+                            // rather than floating treetop plateaus.
+                            let skip_canopy = d.class == CLASS_AIR
+                                || d.top == 20
+                                || d.top == 21
+                                || (d.flags & (F_CROSS | F_THIN_LAYER)) != 0;
+                            if !skip_canopy {
                                 hit_st = st;
                                 hit_y = y;
                                 break;
@@ -377,7 +390,7 @@ impl WorldStore {
 
                     let x0 = rel_ox + (sx * 8) as f32;
                     let z0 = rel_oz + (sz * 8) as f32;
-                    let y0 = hit_y as f32 + 0.65;
+                    let y0 = hit_y as f32 + 0.15;
                     let base = (verts.len() / 4) as u32;
                     verts.extend_from_slice(&[
                         x0, y0, z0 + 8.0, col,

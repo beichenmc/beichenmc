@@ -347,17 +347,6 @@ impl FlatSpline {
         mth::lerp_f32(t, y1, y2) + t * (1.0 - t) * mth::lerp_f32(t, a, b)
     }
 
-    pub(crate) fn bounds(&self) -> (f32, f32) {
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for v in self.values.iter() {
-            if let FlatSplineVal::Constant(c) = *v {
-                lo = lo.min(c);
-                hi = hi.max(c);
-            }
-        }
-        (lo, hi)
-    }
 }
 
 /// One AST node.
@@ -489,15 +478,270 @@ pub struct DensityFunction {
     /// short-circuits and by the callers that bound a field.
     pub(crate) min_v: std::sync::Arc<[f32]>,
     pub(crate) max_v: std::sync::Arc<[f32]>,
-    /// Precomputed per-node Y-invariance table (computed once at compile time in O(N),
-    /// replacing repeated recursive tree walks per chunk in `NoiseChunk::wrap_df`).
-    y_inv: std::sync::Arc<[bool]>,
+    /// Per-node conservative may-produce-NaN flags from compile-time analysis
+    /// (`Compiler::node_may_nan`). Finite bounds alone do not exclude NaN, so
+    /// structural monotonicity consumers (`NoiseChunk` bulk plans, the point
+    /// sampler's positive-Y band) read this alongside `min_v`/`max_v`.
+    pub(crate) may_nan: std::sync::Arc<[bool]>,
+    /// Precomputed per-node axis-dependency bitmask (`DEP_X`/`DEP_Y`/`DEP_Z`), computed
+    /// once at compile time in O(N) during `Compiler::push`. Y-invariance for a node is
+    /// `deps[idx] & DEP_Y == 0`, exposed as `is_y_invariant_node`.
+    deps: std::sync::Arc<[u8]>,
+    /// Compile-time graph-reduction counters (dead-branch pruning, spline trimming).
+    reduction_stats: GraphReductionStats,
     /// The chunk's `Beardifier` (`Beardifier.CONTEXT_KEY`); `None` is
     /// `Beardifier.EMPTY` (0).
     beardifier: Option<std::sync::Arc<crate::structure::beardifier::Beardifier>>,
     /// Optional AOT ore-vein fast path for vanilla 26.3 Overworld.
     #[cfg(feature = "vanilla-aot")]
     aot_ore_vein: Option<(worldgen_vanilla_aot::OreVeinKind, std::sync::Arc<crate::random_state::OverworldAotNoises>)>,
+}
+
+/// Counters for compile-time graph reduction (interval-driven dead-branch pruning and
+/// spline optimization), recorded during `Compiler::push` and exposed on the finished
+/// [`DensityFunction`] via [`DensityFunction::graph_reduction_stats`] for benchmarks and
+/// tests. Every counter counts *prune decisions* at compile time; a pruned node is never
+/// emitted, so parents reference the surviving child directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphReductionStats {
+    /// `range_choice` nodes replaced by their `when_in_range` branch (input provably
+    /// always in `[min_inclusive, max_exclusive)` and provably never NaN).
+    pub range_choice_to_in_range: u32,
+    /// `range_choice` nodes replaced by their `when_out_of_range` branch (input provably
+    /// always outside the range, or the range is empty / NaN-bounded so the predicate is
+    /// always false — NaN inputs also land here, matching evaluation).
+    pub range_choice_to_out_of_range: u32,
+    /// `interval_select` nodes replaced by their single provably-selected function.
+    pub interval_select_to_function: u32,
+    /// Individual thresholds (and their leading/trailing functions) dropped from
+    /// `interval_select` nodes whose unreachable selection regions were trimmed.
+    pub interval_select_thresholds_dropped: u32,
+    /// `clamp` nodes replaced by their input (input bounds already inside `[min, max]`;
+    /// bit-exact also for NaN inputs, which `clamp` passes through).
+    pub clamp_identity: u32,
+    /// `clamp` nodes replaced by the constant `min` (input provably never above `min`).
+    pub clamp_to_min: u32,
+    /// `clamp` nodes replaced by the constant `max` (input provably never below `max`).
+    pub clamp_to_max: u32,
+    /// `min`/`max` nodes replaced by the operand that provably always wins (strict
+    /// interval separation, winner provably never NaN).
+    pub min_max_pruned: u32,
+    /// `spline` nodes folded to a constant (every reachable value is the same finite
+    /// non-zero constant with all-zero derivatives, or a single zero-derivative point).
+    pub spline_constant_folded: u32,
+    /// Spline points dropped because the coordinate's bounds prove their segments
+    /// unreachable (summed over all headers of trimmed splines).
+    pub spline_points_dropped: u32,
+    /// Total prune decisions (one per replaced/trimmed node; `interval_select` trimming
+    /// counts once here plus its dropped thresholds above).
+    pub total_pruned: u32,
+}
+
+/// Axis-dependency bitmask bits stored per node (see the `deps` table on `DensityFunction`).
+const DEP_X: u8 = 1;
+const DEP_Y: u8 = 1 << 1;
+const DEP_Z: u8 = 1 << 2;
+const DEP_ALL: u8 = DEP_X | DEP_Y | DEP_Z;
+
+#[inline]
+fn axis_bit(axis: Axis) -> u8 {
+    match axis {
+        Axis::X => DEP_X,
+        Axis::Y => DEP_Y,
+        Axis::Z => DEP_Z,
+    }
+}
+
+/// Sanitize a computed `(lo, hi)` interval into a conservative bound: NaN endpoints or an
+/// inverted interval (both produced by NaN corner arithmetic in the interval helpers)
+/// widen to the full range. Stored per-node bounds are always sanitized *and* widened by
+/// a few ulps (see `widen_bounds`) before any pruning decision reads them, so an unsound
+/// endpoint can never justify removing a branch.
+#[inline]
+fn sanitize_bounds(lo: f32, hi: f32) -> (f32, f32) {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        (lo, hi)
+    }
+}
+
+#[inline]
+fn next_up_f32(v: f32) -> f32 {
+    if v == f32::INFINITY {
+        v
+    } else if v == 0.0 {
+        f32::from_bits(1)
+    } else if v > 0.0 {
+        f32::from_bits(v.to_bits() + 1)
+    } else {
+        f32::from_bits(v.to_bits() - 1)
+    }
+}
+
+#[inline]
+fn next_down_f32(v: f32) -> f32 {
+    if v == f32::NEG_INFINITY {
+        v
+    } else if v == 0.0 {
+        -f32::from_bits(1)
+    } else if v > 0.0 {
+        f32::from_bits(v.to_bits() - 1)
+    } else {
+        f32::from_bits(v.to_bits() + 1)
+    }
+}
+
+/// Widen a sanitized interval outward by a few ulps per side, covering the rounding of
+/// the endpoint arithmetic that produced it (products, divisions, `powf`, …). Applied to
+/// every stored node bound at compile time; compounding over depth stays far below any
+/// pruning margin in practice and only ever *disables* a prune.
+#[inline]
+fn widen_bounds(lo: f32, hi: f32) -> (f32, f32) {
+    let (mut lo, mut hi) = (lo, hi);
+    for _ in 0..4 {
+        lo = next_down_f32(lo);
+        hi = next_up_f32(hi);
+    }
+    (lo, hi)
+}
+
+/// Whether a `(lo, hi, may_be_nan)` interval can hold a non-finite value.
+#[inline]
+fn desc_unbounded(b: (f32, f32, bool)) -> bool {
+    b.0 == f32::NEG_INFINITY || b.1 == f32::INFINITY
+}
+
+/// Which side of a `min`/`max` always wins, if either provably does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MinMaxWinner {
+    Left,
+    Right,
+}
+
+/// Sound `min`/`max` pruning for one pair of operands given `(lo, hi, may_be_nan)` bounds.
+/// A winner must *strictly* separate from the loser (`<`/`>`), which avoids every
+/// signed-zero equality hazard, and the winner must provably never be NaN (Rust
+/// `f32::min`/`max` swallow a NaN *loser*, returning the winner, but a NaN winner would be
+/// replaced by the loser). A NaN loser is fine.
+fn minmax_winner(kind: BinaryKind, left: (f32, f32, bool), right: (f32, f32, bool)) -> Option<MinMaxWinner> {
+    match kind {
+        BinaryKind::Min => {
+            if !left.2 && left.1 < right.0 {
+                Some(MinMaxWinner::Left)
+            } else if !right.2 && right.1 < left.0 {
+                Some(MinMaxWinner::Right)
+            } else {
+                None
+            }
+        }
+        BinaryKind::Max => {
+            if !left.2 && left.0 > right.1 {
+                Some(MinMaxWinner::Left)
+            } else if !right.2 && right.0 > left.1 {
+                Some(MinMaxWinner::Right)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What a `clamp` node can be replaced by, given its input bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClampPrune {
+    Identity,
+    ToMin(f32),
+    ToMax(f32),
+}
+
+/// Sound `clamp` pruning. Identity (`clamp(v) == v` for every `v`, including NaN which
+/// `clamp_f32` passes through untouched) needs the input interval inside `[min, max]`.
+/// Constant folds additionally need the input provably never NaN (a NaN would pass through
+/// `clamp`, not become the bound), `min <= max`, and a signed-zero guard: when the bound is
+/// `±0` and the input interval contains zero, `clamp` can return the input's zero sign
+/// rather than the bound's, so folding to the bound would change bits.
+fn clamp_prune(lo: f32, hi: f32, may_nan: bool, min: f32, max: f32) -> Option<ClampPrune> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return None;
+    }
+    if lo >= min && hi <= max {
+        return Some(ClampPrune::Identity);
+    }
+    if may_nan {
+        return None;
+    }
+    let zero_ambiguous = lo <= 0.0 && hi >= 0.0;
+    // `hi == min` needs `min <= max` (otherwise `v == min` falls through to `max`);
+    // strict `hi < min` always takes the `min` branch regardless of `max`.
+    if hi <= min && !(min == 0.0 && zero_ambiguous) && (min <= max || hi < min) {
+        return Some(ClampPrune::ToMin(min));
+    }
+    // Symmetrically for `max`: the input must also never take the `min` branch
+    // (`lo >= min`), and strict `lo > max` always takes the `max` branch.
+    if lo >= max && lo >= min && !(max == 0.0 && zero_ambiguous) && (min <= max || lo > max) {
+        return Some(ClampPrune::ToMax(max));
+    }
+    None
+}
+
+/// Which branch of a `range_choice` is provably always taken, if either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeBranch {
+    InRange,
+    OutOfRange,
+}
+
+/// Sound `range_choice` pruning. Evaluation is `v >= min && v < max`; NaN takes the
+/// out-of-range branch. Hence out-of-range is provable from ordered separation alone
+/// (`hi < min` strict — `hi == min` admits `v == min`, which is in range; or `lo >= max` —
+/// `lo == max` admits only out-of-range values), while in-range additionally requires the
+/// input provably never NaN. An empty range (`!(min < max)`, including NaN bounds) makes
+/// the predicate always false, NaN input included.
+fn range_choice_branch(lo: f32, hi: f32, may_nan: bool, min_inclusive: f32, max_exclusive: f32) -> Option<RangeBranch> {
+    if !(min_inclusive < max_exclusive) {
+        return Some(RangeBranch::OutOfRange);
+    }
+    if hi < min_inclusive || lo >= max_exclusive {
+        return Some(RangeBranch::OutOfRange);
+    }
+    if !may_nan && lo >= min_inclusive && hi < max_exclusive {
+        return Some(RangeBranch::InRange);
+    }
+    None
+}
+
+/// Inclusive range of `interval_select` function indices that can still be selected given
+/// the input bounds, assuming ascending thresholds and `functions.len() == thresholds.len() + 1`
+/// (callers check both; the helper itself also bails to keep-everything on a NaN
+/// threshold or a non-ascending pair, so a singleton `[NaN]` threshold — where the
+/// caller's `windows` check is vacuous — cannot fold to the wrong function).
+/// Function `i` is selected iff `thresholds[i-1] <= v < thresholds[i]`
+/// (with the ends open); NaN selects the last function, so a may-NaN input never trims the
+/// tail. The result is a superset of the truly reachable indices (bounds are widened), and
+/// `(0, thresholds.len())` — keep everything — for any degenerate input.
+fn interval_select_kept_range(lo: f32, hi: f32, may_nan: bool, thresholds: &[f32]) -> (usize, usize) {
+    let last_fn = thresholds.len();
+    if lo.is_nan()
+        || hi.is_nan()
+        || lo > hi
+        || thresholds.iter().any(|t| t.is_nan())
+        || thresholds.windows(2).any(|w| w[0] > w[1])
+    {
+        return (0, last_fn);
+    }
+    let first = thresholds.iter().filter(|&&t| t <= lo).count();
+    let last = if may_nan {
+        last_fn
+    } else {
+        thresholds.iter().filter(|&&t| t <= hi).count()
+    };
+    if first > last {
+        (0, last_fn)
+    } else {
+        (first, last)
+    }
 }
 
 impl DensityFunction {
@@ -552,115 +796,12 @@ impl DensityFunction {
     /// True iff this density function's value never depends on `ctx.y` (2D XZ-only field).
     /// Conservative: returns `false` for any node that may observe `ctx.y`.
     pub fn is_y_independent(&self) -> bool {
-        fn spline_y_indep(sp: &FlatSpline, nodes: &[Node], memo: &mut [u8]) -> bool {
-            sp.headers.iter().all(|h| node_y_indep(h.coordinate, nodes, memo))
-        }
-        fn node_y_indep(idx: u32, nodes: &[Node], memo: &mut [u8]) -> bool {
-            let i = idx as usize;
-            if memo[i] != 0 {
-                return memo[i] == 2;
-            }
-            let ok = match &nodes[i] {
-                Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
-                Node::Unary(_, a)
-                | Node::BinaryConst(_, a, _, _)
-                | Node::Clamp { input: a, .. }
-                | Node::BlendDensity(a)
-                | Node::Cache(a) => node_y_indep(*a, nodes, memo),
-                Node::Binary(_, a, b)
-                | Node::Round { input: a, multiple: b, .. }
-                | Node::Pow { base: a, exponent: b } => {
-                    node_y_indep(*a, nodes, memo) && node_y_indep(*b, nodes, memo)
-                }
-                Node::Lerp { alpha, first, second } => {
-                    node_y_indep(*alpha, nodes, memo)
-                        && node_y_indep(*first, nodes, memo)
-                        && node_y_indep(*second, nodes, memo)
-                }
-                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
-                    node_y_indep(*input, nodes, memo)
-                        && node_y_indep(*when_in_range, nodes, memo)
-                        && node_y_indep(*when_out_of_range, nodes, memo)
-                }
-                Node::IntervalSelect { input, functions, .. } => {
-                    node_y_indep(*input, nodes, memo)
-                        && functions.iter().all(|&f| node_y_indep(f, nodes, memo))
-                }
-                Node::Gradient { axis, .. } => *axis != Axis::Y,
-                Node::Slice { axis, input, .. } => *axis == Axis::Y || node_y_indep(*input, nodes, memo),
-                Node::Noise { y_scale, shift_x, shift_z, .. } => {
-                    *y_scale == 0.0
-                        && shift_x.map_or(true, |s| node_y_indep(s, nodes, memo))
-                        && shift_z.map_or(true, |s| node_y_indep(s, nodes, memo))
-                }
-                Node::Shift { kind, .. } => matches!(kind, ShiftKind::ShiftA | ShiftKind::ShiftB),
-                Node::Spline(sp) => spline_y_indep(sp, nodes, memo),
-                Node::Beardifier
-                | Node::Interpolated { .. }
-                | Node::FindTopSurface { .. }
-                | Node::OldBlendedNoise(_)
-                | Node::DistanceToPoint { .. } => false,
-            };
-            memo[i] = if ok { 2 } else { 1 };
-            ok
-        }
-        let mut memo = vec![0u8; self.nodes.len()];
-        node_y_indep(self.root, &self.nodes, &mut memo)
+        !self.depends_on_axis(self.root, Axis::Y)
     }
 
     /// True iff subgraph rooted at `root` never depends on `ctx.y`.
     pub(crate) fn is_node_y_independent(&self, root: u32) -> bool {
-        fn node_y_indep(idx: u32, nodes: &[Node], memo: &mut [u8]) -> bool {
-            let i = idx as usize;
-            if memo[i] != 0 {
-                return memo[i] == 2;
-            }
-            let ok = match &nodes[i] {
-                Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
-                Node::Unary(_, a)
-                | Node::BinaryConst(_, a, _, _)
-                | Node::Clamp { input: a, .. }
-                | Node::BlendDensity(a)
-                | Node::Cache(a) => node_y_indep(*a, nodes, memo),
-                Node::Binary(_, a, b)
-                | Node::Round { input: a, multiple: b, .. }
-                | Node::Pow { base: a, exponent: b } => {
-                    node_y_indep(*a, nodes, memo) && node_y_indep(*b, nodes, memo)
-                }
-                Node::Lerp { alpha, first, second } => {
-                    node_y_indep(*alpha, nodes, memo)
-                        && node_y_indep(*first, nodes, memo)
-                        && node_y_indep(*second, nodes, memo)
-                }
-                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
-                    node_y_indep(*input, nodes, memo)
-                        && node_y_indep(*when_in_range, nodes, memo)
-                        && node_y_indep(*when_out_of_range, nodes, memo)
-                }
-                Node::IntervalSelect { input, functions, .. } => {
-                    node_y_indep(*input, nodes, memo)
-                        && functions.iter().all(|&f| node_y_indep(f, nodes, memo))
-                }
-                Node::Gradient { axis, .. } => *axis != Axis::Y,
-                Node::Slice { axis, input, .. } => *axis == Axis::Y || node_y_indep(*input, nodes, memo),
-                Node::Noise { y_scale, shift_x, shift_z, .. } => {
-                    *y_scale == 0.0
-                        && shift_x.map_or(true, |s| node_y_indep(s, nodes, memo))
-                        && shift_z.map_or(true, |s| node_y_indep(s, nodes, memo))
-                }
-                Node::Shift { kind, .. } => matches!(kind, ShiftKind::ShiftA | ShiftKind::ShiftB),
-                Node::Spline(sp) => sp.headers.iter().all(|h| node_y_indep(h.coordinate, nodes, memo)),
-                Node::Beardifier
-                | Node::Interpolated { .. }
-                | Node::FindTopSurface { .. }
-                | Node::OldBlendedNoise(_)
-                | Node::DistanceToPoint { .. } => false,
-            };
-            memo[i] = if ok { 2 } else { 1 };
-            ok
-        }
-        let mut memo = vec![0u8; self.nodes.len()];
-        node_y_indep(root, &self.nodes, &mut memo)
+        !self.depends_on_axis(root, Axis::Y)
     }
 
     /// Match `Add(Gradient(Y), y_inv)` or `Add(y_inv, Gradient(Y))` (peeling `Cache`),
@@ -1099,10 +1240,34 @@ impl DensityFunction {
         self.max_v[idx as usize]
     }
 
+    /// Whether evaluating node `idx` may produce NaN for some context
+    /// (conservative compile-time analysis; see `Compiler::node_may_nan`).
+    #[inline]
+    pub(crate) fn may_be_nan(&self, idx: u32) -> bool {
+        self.may_nan[idx as usize]
+    }
+
     /// O(1) lookup of precomputed Y-invariance for node `idx` (matching `density_sampler::y_invariant`).
     #[inline]
     pub(crate) fn is_y_invariant_node(&self, idx: u32) -> bool {
-        self.y_inv[idx as usize]
+        !self.depends_on_axis(idx, Axis::Y)
+    }
+
+    /// Whether node `idx`'s value may depend on `ctx`'s coordinate along `axis`
+    /// (conservative: `true` unless the compile-time dependency analysis proves the
+    /// coordinate cannot be observed — e.g. a `gradient` on another axis, a `slice`
+    /// fixing this axis, a `noise` with zero scale on it and axis-independent shifts,
+    /// or a branch pruned away at compile time). O(1).
+    #[inline]
+    pub(crate) fn depends_on_axis(&self, idx: u32, axis: Axis) -> bool {
+        self.deps[idx as usize] & axis_bit(axis) != 0
+    }
+
+    /// Compile-time graph-reduction counters recorded while this function was compiled
+    /// (dead-branch pruning and spline trimming). Benchmarks can read these to verify
+    /// reduction actually fired without inspecting the graph.
+    pub fn graph_reduction_stats(&self) -> GraphReductionStats {
+        self.reduction_stats
     }
 
     pub(crate) fn node(&self, idx: u32) -> &Node {
@@ -1220,6 +1385,50 @@ impl DensityFunction {
         self.sample_cell_column_with(layer, xs, ys, zs, None)
     }
 
+    /// Fill `out[i]` with [`Self::eval_volume_with`] at `(x, ys(i), z)` for all `i`, reusing the
+    /// Y-invariant memo across the column (see [`Self::eval_find_top_surface_memo`]) so Y-independent
+    /// subtrees are evaluated once per column instead of once per point. Bit-identical to per-point
+    /// `eval_volume_with`: only nodes the compile-time `y_inv` table marks Y-independent are cached,
+    /// and they are pure functions of `(x, z)` (the memo evaluator reproduces `eval_volume_with`'s
+    /// volume semantics for noise leaves, interpolated collapse and blend nodes).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_eval_volume_column(
+        &self,
+        idx: u32,
+        x: i32,
+        z: i32,
+        blend: Option<&dyn BlendSamples>,
+        ys: impl Fn(usize) -> i32,
+        out: &mut [f32],
+    ) {
+        if out.len() > 1 {
+            let mut filled = false;
+            YINV_COL_MEMO.with(|cell| {
+                if let Ok(mut memo) = cell.try_borrow_mut() {
+                    memo.begin(self.nodes.len());
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = self.eval_memo_node(
+                            idx,
+                            FunctionContext::new(x, ys(i), z),
+                            x,
+                            z,
+                            blend,
+                            true,
+                            &mut memo,
+                        );
+                    }
+                    filled = true;
+                }
+            });
+            if filled {
+                return;
+            }
+        }
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.eval_volume_with(idx, x, ys(i), z, blend);
+        }
+    }
+
     /// [`Self::sample_cell_column`] with the blender's samples for the blend nodes below `layer`.
     /// The corner grid of `layer`'s input over the cells of `xs`/`ys`/`zs`, the values `fillCell` interpolates
     /// (`InterpolatedFunction`): one input value per cell corner, with one extra cell on an axis whose
@@ -1236,14 +1445,24 @@ impl DensityFunction {
         let count_x = max_cell_x - min_cell_x + 1 + if aligned(xs[xs.len() - 1], cell_xz) { 0 } else { 1 };
         let count_y = max_cell_y - min_cell_y + 1 + if aligned(ys[ys.len() - 1], cell_y) { 0 } else { 1 };
         let count_z = max_cell_z - min_cell_z + 1 + if aligned(zs[zs.len() - 1], cell_xz) { 0 } else { 1 };
-        let gi = |cx: i32, cy: i32, cz: i32| (cy + (cx + cz * count_x) * count_y) as usize;
         let mut grid = vec![0.0f32; (count_x * count_y * count_z) as usize];
+        // Column-major fill in the same `(cz, cx, cy)` order as a per-corner loop:
+        // each `(cx, cz)` column's Y corners are contiguous in `grid` and share one
+        // Y-invariant memo session, so 2D coordinates/shift noises/splines over them
+        // are sampled once per column instead of once per corner (bit-identical,
+        // see `fill_eval_volume_column`).
         for cz in 0..count_z {
             for cx in 0..count_x {
-                for cy in 0..count_y {
-                    let (bx, by, bz) = ((min_cell_x + cx) * cell_xz, (min_cell_y + cy) * cell_y, (min_cell_z + cz) * cell_xz);
-                    grid[gi(cx, cy, cz)] = self.eval_volume_with(input, bx, by, bz, blend);
-                }
+                let base = ((cx + cz * count_x) * count_y) as usize;
+                let count_y_usize = count_y as usize;
+                self.fill_eval_volume_column(
+                    input,
+                    (min_cell_x + cx) * cell_xz,
+                    (min_cell_z + cz) * cell_xz,
+                    blend,
+                    |cy| (min_cell_y + cy as i32) * cell_y,
+                    &mut grid[base..base + count_y_usize],
+                );
             }
         }
         CornerGrid {
@@ -1362,9 +1581,9 @@ impl DensityFunction {
     /// query uses, and it matches vanilla bit-for-bit (see
     /// `--test structures base_height_matches`).
     pub fn sample_column_exact(&self, ys: &[i32], x: i32, z: i32) -> Vec<f32> {
-        ys.iter()
-            .map(|&y| self.eval_volume(self.root, x, y, z))
-            .collect()
+        let mut out = vec![0.0f32; ys.len()];
+        self.fill_eval_volume_column(self.root, x, z, None, |i| ys[i], &mut out);
+        out
     }
 
     /// Evaluate `idx`, returning `subst` instead of the `layer` node's own
@@ -1494,7 +1713,7 @@ impl DensityFunction {
         memo: &mut YInvColMemo,
     ) -> f32 {
         let i = idx as usize;
-        let cacheable = ctx.x == col_x && ctx.z == col_z && self.y_inv[i];
+        let cacheable = ctx.x == col_x && ctx.z == col_z && !self.depends_on_axis(idx, Axis::Y);
         if cacheable && memo.stamps[i] == memo.stamp {
             return memo.values[i];
         }
@@ -1992,9 +2211,9 @@ impl DensityFunction {
         else {
             return None;
         };
-        let (sum_node, factor_node, sum_is_left) = if self.y_inv[mb as usize] {
+        let (sum_node, factor_node, sum_is_left) = if self.is_y_invariant_node(mb) {
             (ma, mb, true)
-        } else if self.y_inv[ma as usize] {
+        } else if self.is_y_invariant_node(ma) {
             (mb, ma, false)
         } else {
             return None;
@@ -2018,7 +2237,7 @@ impl DensityFunction {
             }
         };
         if let Some((from_c, to_c, from_v, to_v)) = match_grad(aa)
-            && self.y_inv[ab as usize]
+            && self.is_y_invariant_node(ab)
         {
             return Some(FindTopSurfaceLinear {
                 c_outer,
@@ -2034,7 +2253,7 @@ impl DensityFunction {
             });
         }
         if let Some((from_c, to_c, from_v, to_v)) = match_grad(ab)
-            && self.y_inv[aa as usize]
+            && self.is_y_invariant_node(aa)
         {
             return Some(FindTopSurfaceLinear {
                 c_outer,
@@ -2286,10 +2505,6 @@ fn pure_node_key(node: &Node) -> Option<PureNodeKey> {
     })
 }
 
-fn spline_y_inv(spline: &FlatSpline, y_inv: &[bool]) -> bool {
-    spline.headers.iter().all(|h| y_inv[h.coordinate as usize])
-}
-
 /// Compiles one density document into a [`DensityFunction`].
 pub struct Compiler<'a> {
     pub density_json: &'a FxHashMap<String, Value>,
@@ -2298,6 +2513,14 @@ pub struct Compiler<'a> {
     pub use_legacy: bool,
     pub positional: mc_random::PositionalRandomFactory,
     nodes: Vec<Node>,
+    /// Per-node conservative bounds / may-be-NaN / axis-dependency analysis, parallel to
+    /// `nodes` (index-aligned, appended by `push` for every emitted node). Bounds are
+    /// sanitized and widened before storage, so pruning decisions can trust them.
+    min_v: Vec<f32>,
+    max_v: Vec<f32>,
+    may_nan: Vec<bool>,
+    deps: Vec<u8>,
+    reduction: GraphReductionStats,
     cse: FxHashMap<PureNodeKey, u32>,
     named: FxHashMap<String, u32>,
     noise_by_id: FxHashMap<String, u32>,
@@ -2321,6 +2544,11 @@ impl<'a> Compiler<'a> {
             use_legacy,
             positional,
             nodes: Vec::new(),
+            min_v: Vec::new(),
+            max_v: Vec::new(),
+            may_nan: Vec::new(),
+            deps: Vec::new(),
+            reduction: GraphReductionStats::default(),
             cse: FxHashMap::default(),
             named: FxHashMap::default(),
             noise_by_id: FxHashMap::default(),
@@ -2331,17 +2559,167 @@ impl<'a> Compiler<'a> {
     }
 
     fn push(&mut self, n: Node) -> u32 {
+        // Compile-time dead-branch pruning, decided from the already-analyzed child
+        // subgraphs. A pruned node is never emitted (and never recorded in the CSE map):
+        // the caller gets the surviving child's index directly. Every decision goes
+        // through the pure helpers above and reads only sanitized, widened bounds.
+        match &n {
+            Node::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let input = *input;
+                match range_choice_branch(
+                    self.min_v[input as usize],
+                    self.max_v[input as usize],
+                    self.may_nan[input as usize],
+                    *min_inclusive,
+                    *max_exclusive,
+                ) {
+                    Some(RangeBranch::InRange) => {
+                        self.reduction.range_choice_to_in_range += 1;
+                        self.reduction.total_pruned += 1;
+                        return *when_in_range;
+                    }
+                    Some(RangeBranch::OutOfRange) => {
+                        self.reduction.range_choice_to_out_of_range += 1;
+                        self.reduction.total_pruned += 1;
+                        return *when_out_of_range;
+                    }
+                    None => {}
+                }
+            }
+            Node::IntervalSelect { input, thresholds, functions } => {
+                if !functions.is_empty()
+                    && functions.len() == thresholds.len() + 1
+                    && thresholds.windows(2).all(|w| w[0] <= w[1])
+                {
+                    let input = *input;
+                    let (first, last) = interval_select_kept_range(
+                        self.min_v[input as usize],
+                        self.max_v[input as usize],
+                        self.may_nan[input as usize],
+                        thresholds,
+                    );
+                    if first == last {
+                        self.reduction.interval_select_to_function += 1;
+                        self.reduction.total_pruned += 1;
+                        return functions[first];
+                    }
+                    if first > 0 || last + 1 < functions.len() {
+                        self.reduction.interval_select_thresholds_dropped +=
+                            (first + (functions.len() - 1 - last)) as u32;
+                        self.reduction.total_pruned += 1;
+                        let trimmed_thresholds = thresholds[first..last].to_vec();
+                        let trimmed_functions = functions[first..=last].to_vec();
+                        return self.push(Node::IntervalSelect {
+                            input,
+                            thresholds: trimmed_thresholds,
+                            functions: trimmed_functions,
+                        });
+                    }
+                }
+            }
+            Node::Clamp { input, min, max } => {
+                let input = *input;
+                match clamp_prune(
+                    self.min_v[input as usize],
+                    self.max_v[input as usize],
+                    self.may_nan[input as usize],
+                    *min,
+                    *max,
+                ) {
+                    Some(ClampPrune::Identity) => {
+                        self.reduction.clamp_identity += 1;
+                        self.reduction.total_pruned += 1;
+                        return input;
+                    }
+                    Some(ClampPrune::ToMin(c)) => {
+                        self.reduction.clamp_to_min += 1;
+                        self.reduction.total_pruned += 1;
+                        return self.push(Node::Constant(c));
+                    }
+                    Some(ClampPrune::ToMax(c)) => {
+                        self.reduction.clamp_to_max += 1;
+                        self.reduction.total_pruned += 1;
+                        return self.push(Node::Constant(c));
+                    }
+                    None => {}
+                }
+            }
+            Node::Binary(kind @ (BinaryKind::Min | BinaryKind::Max), a, b) => {
+                let (a, b, kind) = (*a, *b, *kind);
+                let left = (self.min_v[a as usize], self.max_v[a as usize], self.may_nan[a as usize]);
+                let right = (self.min_v[b as usize], self.max_v[b as usize], self.may_nan[b as usize]);
+                match minmax_winner(kind, left, right) {
+                    Some(MinMaxWinner::Left) => {
+                        self.reduction.min_max_pruned += 1;
+                        self.reduction.total_pruned += 1;
+                        return a;
+                    }
+                    Some(MinMaxWinner::Right) => {
+                        self.reduction.min_max_pruned += 1;
+                        self.reduction.total_pruned += 1;
+                        return b;
+                    }
+                    None => {}
+                }
+            }
+            Node::BinaryConst(kind @ (BinaryKind::Min | BinaryKind::Max), other, c, value_is_left) => {
+                let (other, c, kind, value_is_left) = (*other, *c, *kind, *value_is_left);
+                let other_desc = (
+                    self.min_v[other as usize],
+                    self.max_v[other as usize],
+                    self.may_nan[other as usize],
+                );
+                let (clo, chi) = sanitize_bounds(c, c);
+                let const_desc = (clo, chi, c.is_nan());
+                let (left, right) = if value_is_left {
+                    (const_desc, other_desc)
+                } else {
+                    (other_desc, const_desc)
+                };
+                match minmax_winner(kind, left, right) {
+                    Some(winner) => {
+                        self.reduction.min_max_pruned += 1;
+                        self.reduction.total_pruned += 1;
+                        let const_wins = (value_is_left && winner == MinMaxWinner::Left)
+                            || (!value_is_left && winner == MinMaxWinner::Right);
+                        return if const_wins {
+                            self.push(Node::Constant(c))
+                        } else {
+                            other
+                        };
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
         if let Some(key) = pure_node_key(&n) {
             if let Some(&existing) = self.cse.get(&key) {
                 return existing;
             }
             let i = self.nodes.len() as u32;
             self.nodes.push(n);
+            let (lo, hi, nan, dep) = self.analyze(i);
+            self.min_v.push(lo);
+            self.max_v.push(hi);
+            self.may_nan.push(nan);
+            self.deps.push(dep);
             self.cse.insert(key, i);
             return i;
         }
         let i = self.nodes.len() as u32;
         self.nodes.push(n);
+        let (lo, hi, nan, dep) = self.analyze(i);
+        self.min_v.push(lo);
+        self.max_v.push(hi);
+        self.may_nan.push(nan);
+        self.deps.push(dep);
         i
     }
 
@@ -2353,65 +2731,334 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub fn finish(self, root: u32) -> DensityFunction {
-        let n = self.nodes.len();
-        let mut min_v = vec![0.0f32; n];
-        let mut max_v = vec![0.0f32; n];
-        let mut y_inv = vec![false; n];
-        for i in 0..n {
-            let (lo, hi) = node_bounds(
-                &self.nodes[i],
-                &min_v,
-                &max_v,
-                &self.noises,
-                &self.blended,
-            );
-            min_v[i] = lo;
-            max_v[i] = hi;
-            y_inv[i] = match &self.nodes[i] {
-                Node::Constant(_) | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => true,
-                Node::Gradient { axis, .. } => !matches!(axis, Axis::Y),
-                Node::Slice { axis: Axis::Y, .. } => true,
-                Node::Slice { input, .. }
-                | Node::Cache(input)
-                | Node::Unary(_, input)
-                | Node::BinaryConst(_, input, _, _)
-                | Node::Clamp { input, .. } => y_inv[*input as usize],
-                Node::Binary(_, a, b)
-                | Node::Pow { base: a, exponent: b }
-                | Node::Round { input: a, multiple: b, .. } => {
-                    y_inv[*a as usize] && y_inv[*b as usize]
-                }
-                Node::Lerp { alpha, first, second } => {
-                    y_inv[*alpha as usize] && y_inv[*first as usize] && y_inv[*second as usize]
-                }
-                Node::Noise { y_scale, shift_x, shift_z, .. } => {
-                    *y_scale == 0.0
-                        && shift_x.is_none_or(|s| y_inv[s as usize])
-                        && shift_z.is_none_or(|s| y_inv[s as usize])
-                }
-                Node::Shift { kind, .. } => !matches!(kind, ShiftKind::Shift),
-                Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
-                    y_inv[*input as usize]
-                        && y_inv[*when_in_range as usize]
-                        && y_inv[*when_out_of_range as usize]
-                }
-                Node::IntervalSelect { input, functions, .. } => {
-                    y_inv[*input as usize] && functions.iter().all(|&f| y_inv[f as usize])
-                }
-                Node::Spline(spline) => spline_y_inv(spline, &y_inv),
-                _ => false,
-            };
+    /// Graph-reduction counters recorded so far (also carried into the finished
+    /// [`DensityFunction`]; see [`GraphReductionStats`]).
+    pub fn reduction_stats(&self) -> GraphReductionStats {
+        self.reduction
+    }
+
+    /// Bounds / may-be-NaN / axis-dependency analysis for the node just inserted at
+    /// `idx`. Children always have smaller indices (post-order compilation), so their
+    /// analysis is already recorded in the parallel vectors. Bounds are sanitized and
+    /// widened before storage.
+    fn analyze(&self, idx: u32) -> (f32, f32, bool, u8) {
+        let node = &self.nodes[idx as usize];
+        let (lo, hi) = match node {
+            Node::Spline(s) => spline_bounds(s, &self.min_v, &self.max_v),
+            Node::Pow { base, exponent } => self.pow_bounds(*base, *exponent),
+            _ => node_bounds(node, &self.min_v, &self.max_v, &self.noises, &self.blended),
+        };
+        let (lo, hi) = sanitize_bounds(lo, hi);
+        let (lo, hi) = widen_bounds(lo, hi);
+        (lo, hi, self.node_may_nan(node), self.node_deps(node))
+    }
+
+    /// Conservative `pow` bounds. Only a constant exponent is analyzable without
+    /// over-claiming (two-variable `pow` ranges and negative-base fractional powers are
+    /// not interval-monotone); anything else is the full range.
+    fn pow_bounds(&self, base: u32, exponent: u32) -> (f32, f32) {
+        let inf = f32::INFINITY;
+        let e = match self.const_val(exponent) {
+            Some(e) => e,
+            None => return (-inf, inf),
+        };
+        if e == 0.0 {
+            return (1.0, 1.0);
         }
+        if !e.is_finite() {
+            return (-inf, inf);
+        }
+        let blo = self.min_v[base as usize];
+        let bhi = self.max_v[base as usize];
+        if e == 1.0 {
+            return (blo, bhi);
+        }
+        let endpoint = |b: f32| (b as f64).powf(e as f64) as f32;
+        if e.fract() == 0.0 && e.abs() <= 1024.0 {
+            if e < 0.0 && blo <= 0.0 && 0.0 <= bhi {
+                return (-inf, inf);
+            }
+            let p_lo = endpoint(blo);
+            let p_hi = endpoint(bhi);
+            let (lo, hi) = if e < 0.0 {
+                (p_lo.min(p_hi), p_lo.max(p_hi))
+            } else if (e as i64) % 2 == 0 {
+                let lo = if blo <= 0.0 && 0.0 <= bhi { 0.0 } else { p_lo.min(p_hi) };
+                (lo, p_lo.max(p_hi))
+            } else {
+                (p_lo.min(p_hi), p_lo.max(p_hi))
+            };
+            (lo, hi)
+        } else {
+            if blo < 0.0 {
+                return (-inf, inf);
+            }
+            let p_lo = endpoint(blo);
+            let p_hi = endpoint(bhi);
+            (p_lo.min(p_hi), p_lo.max(p_hi))
+        }
+    }
+
+    /// Whether evaluating `node` can produce NaN for some context. Conservative
+    /// over-approximation driven by the children's may-NaN flags and bounds; this is what
+    /// licenses (or blocks) in-range `range_choice` and constant `clamp`/`min` pruning —
+    /// finite bounds alone do not exclude NaN (e.g. `sqrt` of a negative).
+    fn node_may_nan(&self, node: &Node) -> bool {
+        let desc = |i: u32| {
+            (
+                self.min_v[i as usize],
+                self.max_v[i as usize],
+                self.may_nan[i as usize],
+            )
+        };
+        match node {
+            Node::Constant(c) => c.is_nan(),
+            Node::Unary(kind, input) => match kind {
+                UnaryKind::Log | UnaryKind::Sign => false,
+                UnaryKind::Sqrt => {
+                    let (lo, _, nan) = desc(*input);
+                    nan || lo < 0.0
+                }
+                _ => desc(*input).2,
+            },
+            Node::Binary(kind, a, b) => binary_may_nan(*kind, desc(*a), desc(*b)),
+            Node::BinaryConst(kind, other, c, value_is_left) => {
+                let (clo, chi) = sanitize_bounds(*c, *c);
+                let const_desc = (clo, chi, c.is_nan());
+                let other_desc = desc(*other);
+                let (left, right) = if *value_is_left {
+                    (const_desc, other_desc)
+                } else {
+                    (other_desc, const_desc)
+                };
+                binary_may_nan(*kind, left, right)
+            }
+            Node::Clamp { input, .. } => desc(*input).2,
+            Node::Round { input, multiple, .. } => {
+                let m = desc(*multiple);
+                desc(*input).2 || m.2 || m.0 == f32::NEG_INFINITY || m.1 == f32::INFINITY
+            }
+            Node::Pow { base, exponent } => {
+                if matches!(self.const_val(*exponent), Some(c) if c == 0.0) {
+                    false
+                } else {
+                    let b = desc(*base);
+                    let e = desc(*exponent);
+                    b.2 || e.2 || b.0 < 0.0
+                }
+            }
+            Node::Lerp { alpha, first, second } => {
+                let a = desc(*alpha);
+                let f = desc(*first);
+                let s = desc(*second);
+                // `a == 0.0` returns `first` and `a == 1.0` returns `second` untouched
+                // (`LerpFunction`); every other alpha takes the
+                // `first + a * (second - first)` path, where any infinite `first`
+                // NaNs: `inf - inf` when `second` overflows the subtraction, else
+                // `inf + a * -inf`. Widened bounds can't prove alpha is confined to
+                // {0, 1}, so interior alpha is always conservatively reachable.
+                a.2 || f.2 || s.2 || desc_unbounded(f) || desc_unbounded(a)
+            }
+            Node::Gradient {
+                from_coordinate,
+                to_coordinate,
+                from_value,
+                to_value,
+                ..
+            } => {
+                let range = *to_coordinate as i64 - *from_coordinate as i64;
+                let factor = (*to_value - *from_value) / range as f32;
+                from_value.is_nan()
+                    || to_value.is_nan()
+                    || !from_value.is_finite()
+                    || !to_value.is_finite()
+                    || range == 0
+                    || !factor.is_finite()
+            }
+            Node::Slice { input, .. } => desc(*input).2,
+            Node::Noise {
+                xz_scale,
+                y_scale,
+                shift_x,
+                shift_z,
+                ..
+            } => {
+                // `coord * scale + shift` reaching ±inf (or `0 * inf` → NaN) feeds
+                // the noise stack's `wrap`, whose `inf - inf` produces NaN. Covers
+                // non-finite scales, finite scales so large an `i32` block
+                // coordinate overflows the f64 product, and may-NaN or unbounded
+                // (±inf) shift values.
+                let coord_inf = |scale: f64| {
+                    !scale.is_finite() || !(i32::MAX as f64 * scale.abs()).is_finite()
+                };
+                let bad_shift = |s: u32| {
+                    self.may_nan[s as usize]
+                        || !self.min_v[s as usize].is_finite()
+                        || !self.max_v[s as usize].is_finite()
+                };
+                coord_inf(*xz_scale)
+                    || coord_inf(*y_scale)
+                    || shift_x.is_some_and(|s| bad_shift(s))
+                    || shift_z.is_some_and(|s| bad_shift(s))
+            }
+            Node::Shift { .. } | Node::BlendAlpha | Node::BlendOffset | Node::EndIsland(_) => false,
+            Node::Beardifier | Node::BlendDensity(_) => true,
+            Node::FindTopSurface { .. } | Node::DistanceToPoint { .. } => false,
+            Node::RangeChoice {
+                when_in_range,
+                when_out_of_range,
+                ..
+            } => desc(*when_in_range).2 || desc(*when_out_of_range).2,
+            Node::IntervalSelect { functions, .. } => {
+                functions.iter().any(|&f| self.may_nan[f as usize])
+            }
+            Node::Spline(s) => spline_may_nan(s, &self.may_nan, &self.min_v, &self.max_v),
+            Node::Cache(input) => desc(*input).2,
+            Node::Interpolated { input, .. } => {
+                let d = desc(*input);
+                d.2 || !d.0.is_finite() || !d.1.is_finite() || d.0.abs().max(d.1.abs()) > f32::MAX * 0.25
+            }
+            Node::OldBlendedNoise(i) => {
+                let b = &self.blended[*i as usize].0;
+                // `0 * inf` / `inf * 0` scale products and `x / 0` factors make the
+                // sampled coordinates (and any fbm layer frequency) NaN/inf, so
+                // conservatively mark the node may-NaN rather than checking scales
+                // alone.
+                !(b.xz_scale.is_finite()
+                    && b.y_scale.is_finite()
+                    && b.xz_factor.is_finite()
+                    && b.y_factor.is_finite()
+                    && b.smear_scale_multiplier.is_finite()
+                    && b.xz_factor != 0.0
+                    && b.y_factor != 0.0
+                    && b.xz_multiplier().is_finite()
+                    && b.y_multiplier().is_finite())
+            }
+        }
+    }
+
+    /// Axis-dependency bitmask for `node` from its children's recorded masks. Sound:
+    /// a clear bit means the coordinate provably cannot be observed (`gradient` reads one
+    /// axis; `slice` fixes one; `noise`/`shift` read only their scaled coordinates and
+    /// shift subgraphs; `spline` reads its coordinate subgraphs — after trimming, only
+    /// the surviving headers').
+    fn node_deps(&self, node: &Node) -> u8 {
+        let dep = |i: u32| self.deps[i as usize];
+        match node {
+            Node::Constant(_) => 0,
+            // `Blender.OutputBuffer.getAlpha/getOffset` (`Blender`): both read
+            // only the block column `(x, z)` of the chunk's blend samples.
+            Node::BlendAlpha | Node::BlendOffset => DEP_X | DEP_Z,
+            Node::EndIsland(_) => DEP_X | DEP_Z,
+            Node::Gradient { axis, .. } => axis_bit(*axis),
+            Node::Slice { axis, input, .. } => dep(*input) & !axis_bit(*axis),
+            Node::Unary(_, a)
+            | Node::BinaryConst(_, a, _, _)
+            | Node::Clamp { input: a, .. }
+            | Node::Cache(a) => dep(*a),
+            Node::Binary(_, a, b) | Node::Pow { base: a, exponent: b } => dep(*a) | dep(*b),
+            Node::Round { input: a, multiple: b, .. } => dep(*a) | dep(*b),
+            Node::Lerp { alpha, first, second } => dep(*alpha) | dep(*first) | dep(*second),
+            Node::Noise {
+                xz_scale,
+                y_scale,
+                shift_x,
+                shift_z,
+                ..
+            } => {
+                let mut d = 0u8;
+                if *xz_scale != 0.0 {
+                    d |= DEP_X | DEP_Z;
+                }
+                if *y_scale != 0.0 {
+                    d |= DEP_Y;
+                }
+                if let Some(s) = shift_x {
+                    d |= dep(*s);
+                }
+                if let Some(s) = shift_z {
+                    d |= dep(*s);
+                }
+                d
+            }
+            Node::Shift { kind, .. } => match kind {
+                ShiftKind::Shift => DEP_ALL,
+                ShiftKind::ShiftA | ShiftKind::ShiftB => DEP_X | DEP_Z,
+            },
+            Node::Beardifier
+            | Node::BlendDensity(_)
+            | Node::Interpolated { .. }
+            | Node::FindTopSurface { .. }
+            | Node::OldBlendedNoise(_)
+            | Node::DistanceToPoint { .. } => DEP_ALL,
+            Node::RangeChoice {
+                input,
+                when_in_range,
+                when_out_of_range,
+                ..
+            } => dep(*input) | dep(*when_in_range) | dep(*when_out_of_range),
+            Node::IntervalSelect { input, functions, .. } => {
+                let mut d = dep(*input);
+                for &f in functions {
+                    d |= dep(f);
+                }
+                d
+            }
+            Node::Spline(s) => {
+                let mut d = 0u8;
+                for h in s.headers.iter() {
+                    d |= dep(h.coordinate);
+                }
+                d
+            }
+        }
+    }
+
+    /// Push a spline with safe optimizations: drop points whose segments the coordinate's
+    /// bounds prove unreachable, then fold to a constant when the (possibly trimmed)
+    /// spline provably always returns the same bits.
+    fn push_spline_optimized(&mut self, spline: FlatSpline) -> u32 {
+        let ranges = spline_keep_ranges(&spline, &self.min_v, &self.max_v, &self.may_nan);
+        let trimmed_any = ranges
+            .iter()
+            .enumerate()
+            .any(|(i, &(f, l))| f != 0 || (spline.headers[i].len > 0 && l + 1 != spline.headers[i].len as u32));
+        let eff_owned: Option<FlatSpline> = if trimmed_any {
+            let orig_points: u32 = spline.headers.iter().map(|h| h.len as u32).sum();
+            let t = trim_spline(&spline, &ranges);
+            let kept_points: u32 = t.headers.iter().map(|h| h.len as u32).sum();
+            self.reduction.spline_points_dropped += orig_points - kept_points;
+            self.reduction.total_pruned += 1;
+            Some(t)
+        } else {
+            None
+        };
+        let eff: &FlatSpline = eff_owned.as_ref().unwrap_or(&spline);
+        if let Some(bits) = spline_constant_bits(eff, 0, 0) {
+            self.reduction.spline_constant_folded += 1;
+            self.reduction.total_pruned += 1;
+            return self.push(Node::Constant(f32::from_bits(bits)));
+        }
+        match eff_owned {
+            Some(t) => self.push(Node::Spline(t)),
+            None => self.push(Node::Spline(spline)),
+        }
+    }
+
+    pub fn finish(self, root: u32) -> DensityFunction {
+        // Bounds, may-NaN flags and dependency masks were computed incrementally in
+        // `push` (children always precede parents), so finishing is a plain move.
         DensityFunction {
             nodes: self.nodes.into(),
             root,
             noises: self.noises.into(),
             blended: self.blended.into(),
             islands: self.islands.into(),
-            min_v: min_v.into(),
-            max_v: max_v.into(),
-            y_inv: y_inv.into(),
+            min_v: self.min_v.into(),
+            max_v: self.max_v.into(),
+            may_nan: self.may_nan.into(),
+            deps: self.deps.into(),
+            reduction_stats: self.reduction,
             beardifier: None,
             #[cfg(feature = "vanilla-aot")]
             aot_ore_vein: None,
@@ -2639,7 +3286,7 @@ impl<'a> Compiler<'a> {
             }
             "spline" => {
                 let spline = self.compile_flat_spline(&v["spline"]);
-                self.push(Node::Spline(spline))
+                self.push_spline_optimized(spline)
             }
             "old_blended_noise" => {
                 let blended = BlendedNoise::from_json(v);
@@ -2738,8 +3385,11 @@ impl<'a> Compiler<'a> {
                 let c = c as f32;
                 let other = self.compile_value(left_v);
                 // A constant divisor folds to a multiply by the reciprocal
-                // (`BinaryFunction`).
-                if kind == BinaryKind::Div {
+                // (`BinaryFunction`). Guard against a non-finite reciprocal
+                // (`c` denormal or `0`): the `l / c` form cannot be represented
+                // by the `Mul`-const node, so keeping `Div` is the conservative
+                // result; the evaluator's `l == 0` short-circuit still applies.
+                if kind == BinaryKind::Div && (1.0 / c).is_finite() {
                     let recip = 1.0 / c;
                     if let Some(l) = self.const_val(other) {
                         return self.push(Node::Constant(binary(BinaryKind::Mul, l, || recip)));
@@ -2887,6 +3537,438 @@ fn is_zero_reference(v: &Value) -> bool {
     }
 }
 
+/// Whether a binary operation can produce NaN from operands with the given
+/// `(lo, hi, may_be_nan)` bounds, following the evaluator's exact short-circuits:
+/// `mul`/`div` return `+0.0` when the left operand is `±0` without touching the right,
+/// and Rust `f32::min`/`max` swallow a single NaN operand (NaN only if both are NaN).
+fn binary_may_nan(kind: BinaryKind, left: (f32, f32, bool), right: (f32, f32, bool)) -> bool {
+    let contains_zero = |b: (f32, f32, bool)| b.0 <= 0.0 && 0.0 <= b.1;
+    let definite_zero = |b: (f32, f32, bool)| !b.2 && b.0 == 0.0 && b.1 == 0.0;
+    let unbounded = desc_unbounded;
+    match kind {
+        BinaryKind::Add => {
+            left.2
+                || right.2
+                || (left.1 == f32::INFINITY && right.0 == f32::NEG_INFINITY)
+                || (left.0 == f32::NEG_INFINITY && right.1 == f32::INFINITY)
+        }
+        BinaryKind::Sub => {
+            left.2
+                || right.2
+                || (left.1 == f32::INFINITY && right.1 == f32::INFINITY)
+                || (left.0 == f32::NEG_INFINITY && right.0 == f32::NEG_INFINITY)
+        }
+        BinaryKind::Mul => {
+            !definite_zero(left) && (left.2 || right.2 || (unbounded(left) && contains_zero(right)))
+        }
+        // `x / 0` yields ±inf, not NaN, and `0 / 0` never reaches the division
+        // (the evaluator returns +0 for a zero left operand) — the only non-flag
+        // NaN is `±inf / ±inf`.
+        BinaryKind::Div => {
+            !definite_zero(left) && (left.2 || right.2 || (unbounded(left) && unbounded(right)))
+        }
+        BinaryKind::Min | BinaryKind::Max => left.2 && right.2,
+    }
+}
+
+/// Conservative spline bounds by f64 interval arithmetic over the Hermite evaluation
+/// (the old constants-only hull ignored derivatives, extrapolation rays and Hermite
+/// overshoot). The result is widened by a magnitude-scaled term covering f32 rounding in
+/// the runtime evaluation, and is the full range whenever anything is non-finite,
+/// unsorted, or extreme enough for f32 intermediates to overflow.
+fn spline_bounds(s: &FlatSpline, min_v: &[f32], max_v: &[f32]) -> (f32, f32) {
+    let (lo, hi, mag) = spline_header_bounds(s, 0, min_v, max_v, 0);
+    if !mag.is_finite() || mag > f32::MAX as f64 * 0.25 {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
+    let extra = mag * 2f64.powi(-16);
+    ((lo - extra) as f32, (hi + extra) as f32)
+}
+
+type SplineIv = (f64, f64);
+const IV_FULL: SplineIv = (f64::NEG_INFINITY, f64::INFINITY);
+
+fn iv_add(a: SplineIv, b: SplineIv) -> SplineIv {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn iv_sub(a: SplineIv, b: SplineIv) -> SplineIv {
+    (a.0 - b.1, a.1 - b.0)
+}
+
+fn iv_mul(a: SplineIv, b: SplineIv) -> SplineIv {
+    let ps = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+    if ps.iter().any(|p| p.is_nan()) {
+        IV_FULL
+    } else {
+        (
+            ps.iter().copied().fold(f64::INFINITY, f64::min),
+            ps.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+}
+
+fn iv_scale(a: SplineIv, k: f64) -> SplineIv {
+    if k.is_nan() {
+        IV_FULL
+    } else if k >= 0.0 {
+        (a.0 * k, a.1 * k)
+    } else {
+        (a.1 * k, a.0 * k)
+    }
+}
+
+/// f64 interval bounds `(lo, hi, max intermediate magnitude)` for one spline header,
+/// recursing into sub-splines for point values. Dependency between `t` and the point
+/// values is ignored (intervals are independent), which only widens the result.
+fn spline_header_bounds(
+    s: &FlatSpline,
+    hdr_idx: u32,
+    min_v: &[f32],
+    max_v: &[f32],
+    depth: u32,
+) -> (f64, f64, f64) {
+    if depth > 256 || (hdr_idx as usize) >= s.headers.len() {
+        return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+    }
+    let hdr = &s.headers[hdr_idx as usize];
+    let off = hdr.offset as usize;
+    let len = hdr.len as usize;
+    if len == 0 || off + len > s.locations.len() {
+        return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+    }
+    let locs = &s.locations[off..off + len];
+    let ders = &s.derivatives[off..off + len];
+    let vals = &s.values[off..off + len];
+    let mut mag = 0.0f64;
+    for &l in locs {
+        if !l.is_finite() {
+            return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+        }
+        mag = mag.max(l.abs() as f64);
+    }
+    if locs.windows(2).any(|w| !(w[0] < w[1])) {
+        return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+    }
+    for &d in ders {
+        if !d.is_finite() {
+            return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+        }
+        mag = mag.max(d.abs() as f64);
+    }
+    let coord = hdr.coordinate as usize;
+    if coord >= min_v.len() {
+        return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+    }
+    let cc: SplineIv = (min_v[coord] as f64, max_v[coord] as f64);
+    if cc.0.is_nan() || cc.1.is_nan() {
+        return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+    }
+    if cc.0.is_finite() {
+        mag = mag.max(cc.0.abs());
+    }
+    if cc.1.is_finite() {
+        mag = mag.max(cc.1.abs());
+    }
+    let mut pv: Vec<SplineIv> = Vec::with_capacity(len);
+    for v in vals {
+        match v {
+            FlatSplineVal::Constant(c) => {
+                if !c.is_finite() {
+                    return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+                }
+                mag = mag.max(c.abs() as f64);
+                pv.push((*c as f64, *c as f64));
+            }
+            FlatSplineVal::SubSpline(sub) => {
+                let (lo, hi, smag) = spline_header_bounds(s, *sub, min_v, max_v, depth + 1);
+                if !smag.is_finite() {
+                    return (IV_FULL.0, IV_FULL.1, f64::INFINITY);
+                }
+                mag = mag.max(smag);
+                pv.push((lo, hi));
+            }
+        }
+    }
+    let mut acc: Option<SplineIv> = None;
+    let hull = |seg: SplineIv, acc: &mut Option<SplineIv>| {
+        *acc = Some(match *acc {
+            None => seg,
+            Some(a) => (a.0.min(seg.0), a.1.max(seg.1)),
+        });
+    };
+    // Extrapolation rays below the first / above the last location.
+    if cc.0 < locs[0] as f64 {
+        let seg = if ders[0] == 0.0 {
+            pv[0]
+        } else {
+            iv_add(pv[0], iv_scale((cc.0 - locs[0] as f64, 0.0), ders[0] as f64))
+        };
+        hull(seg, &mut acc);
+    }
+    if cc.1 >= locs[len - 1] as f64 {
+        let seg = if ders[len - 1] == 0.0 {
+            pv[len - 1]
+        } else {
+            iv_add(
+                pv[len - 1],
+                iv_scale((0.0, cc.1 - locs[len - 1] as f64), ders[len - 1] as f64),
+            )
+        };
+        hull(seg, &mut acc);
+    }
+    for k in 0..len - 1 {
+        let x1 = locs[k] as f64;
+        let x2 = locs[k + 1] as f64;
+        if !(x1 <= cc.1 && cc.0 < x2) {
+            continue;
+        }
+        let dx = x2 - x1;
+        let t0 = ((cc.0.max(x1) - x1) / dx).clamp(0.0, 1.0);
+        let t1 = ((cc.1.min(x2) - x1) / dx).clamp(0.0, 1.0);
+        let t: SplineIv = (t0.min(t1), t0.max(t1));
+        let dy = iv_sub(pv[k + 1], pv[k]);
+        let a = iv_sub((ders[k] as f64 * dx, ders[k] as f64 * dx), dy);
+        let b = iv_add((-(ders[k + 1] as f64 * dx), -(ders[k + 1] as f64 * dx)), dy);
+        mag = mag
+            .max(a.0.abs())
+            .max(a.1.abs())
+            .max(b.0.abs())
+            .max(b.1.abs())
+            .max(dy.0.abs())
+            .max(dy.1.abs());
+        let lerpv = iv_add(pv[k], iv_mul(t, dy));
+        let f0 = t.0 * (1.0 - t.0);
+        let f1 = t.1 * (1.0 - t.1);
+        let phi_hi = if t.0 <= 0.5 && 0.5 <= t.1 { 0.25 } else { f0.max(f1) };
+        let phi: SplineIv = (f0.min(f1), phi_hi);
+        let inner = iv_add(a, iv_mul(t, iv_sub(b, a)));
+        let seg = iv_add(lerpv, iv_mul(phi, inner));
+        hull(seg, &mut acc);
+    }
+    match acc {
+        Some(a) if !a.0.is_nan() && !a.1.is_nan() => (a.0, a.1, mag),
+        _ => (IV_FULL.0, IV_FULL.1, f64::INFINITY),
+    }
+}
+
+/// Whether evaluating this spline can produce NaN. Conservative: any NaN-capable or
+/// unbounded coordinate, any non-finite or extreme (>1e30) location/derivative/value,
+/// unsorted locations, or an f32 intermediate that can overflow to infinity (which the
+/// Hermite correction can turn into `0 * inf`).
+fn spline_may_nan(s: &FlatSpline, may_nan: &[bool], min_v: &[f32], max_v: &[f32]) -> bool {
+    for h in s.headers.iter() {
+        let c = h.coordinate as usize;
+        if may_nan[c] || !min_v[c].is_finite() || !max_v[c].is_finite() {
+            return true;
+        }
+    }
+    if s.locations.iter().any(|l| !l.is_finite() || l.abs() > 1e30) {
+        return true;
+    }
+    if s.derivatives.iter().any(|d| !d.is_finite() || d.abs() > 1e30) {
+        return true;
+    }
+    if s
+        .values
+        .iter()
+        .any(|v| matches!(v, FlatSplineVal::Constant(c) if !c.is_finite() || c.abs() > 1e30))
+    {
+        return true;
+    }
+    for h in s.headers.iter() {
+        let off = h.offset as usize;
+        let len = h.len as usize;
+        let locs = &s.locations[off..off + len];
+        let ders = &s.derivatives[off..off + len];
+        let vals = &s.values[off..off + len];
+        if locs.windows(2).any(|w| !(w[0] < w[1])) {
+            return true;
+        }
+        for k in 0..len.saturating_sub(1) {
+            let dx = locs[k + 1] - locs[k];
+            if !dx.is_finite() || !(ders[k] * dx).is_finite() || !(ders[k + 1] * dx).is_finite() {
+                return true;
+            }
+            if let (FlatSplineVal::Constant(y1), FlatSplineVal::Constant(y2)) = (vals[k], vals[k + 1]) {
+                if !(y2 - y1).is_finite() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Per-header inclusive point keep-ranges `(first, last)` for spline trimming: segments
+/// that the coordinate's bounds prove unreachable are dropped. A NaN-capable coordinate
+/// evaluates the *last* point (`binary_search` falls off the end), so suffix trimming is
+/// disabled for it; prefix trimming still applies. Degenerate headers keep everything.
+fn spline_keep_ranges(
+    s: &FlatSpline,
+    min_v: &[f32],
+    max_v: &[f32],
+    may_nan: &[bool],
+) -> Vec<(u32, u32)> {
+    s.headers
+        .iter()
+        .map(|h| {
+            let off = h.offset as usize;
+            let len = h.len as usize;
+            if len <= 1 {
+                return (0, len.saturating_sub(1) as u32);
+            }
+            let locs = &s.locations[off..off + len];
+            if locs.iter().any(|l| !l.is_finite()) || locs.windows(2).any(|w| !(w[0] < w[1])) {
+                return (0, (len - 1) as u32);
+            }
+            let c = h.coordinate as usize;
+            let (clo, chi) = (min_v[c], max_v[c]);
+            let coord_nan = may_nan[c];
+            let mut first_seg: Option<usize> = None;
+            let mut last_seg: Option<usize> = None;
+            for k in 0..len - 1 {
+                if locs[k] <= chi && clo < locs[k + 1] {
+                    if first_seg.is_none() {
+                        first_seg = Some(k);
+                    }
+                    last_seg = Some(k);
+                }
+            }
+            match (first_seg, last_seg) {
+                (Some(f), Some(l)) => {
+                    let last = if coord_nan { (len - 1) as u32 } else { (l + 1) as u32 };
+                    (f as u32, last)
+                }
+                _ => {
+                    if coord_nan {
+                        (0, (len - 1) as u32)
+                    } else if chi < locs[0] {
+                        (0, 0)
+                    } else {
+                        ((len - 1) as u32, (len - 1) as u32)
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Rebuild a spline keeping only the `(first, last)` point range of each header,
+/// remapping sub-spline indices. Dropped headers become unreachable and are omitted.
+fn trim_spline(s: &FlatSpline, ranges: &[(u32, u32)]) -> FlatSpline {
+    fn rebuild(
+        s: &FlatSpline,
+        hdr_idx: u32,
+        ranges: &[(u32, u32)],
+        headers: &mut Vec<FlatSplineHeader>,
+        locations: &mut Vec<f32>,
+        derivatives: &mut Vec<f32>,
+        values: &mut Vec<FlatSplineVal>,
+    ) -> u32 {
+        let hdr = &s.headers[hdr_idx as usize];
+        let off = hdr.offset as usize;
+        let len = hdr.len as usize;
+        let (first, last) = ranges[hdr_idx as usize];
+        let first = first as usize;
+        let last = if len == 0 { 0 } else { (last as usize).min(len - 1) };
+        let kept_len = if len == 0 { 0 } else { last + 1 - first };
+        let new_idx = headers.len() as u32;
+        headers.push(FlatSplineHeader {
+            coordinate: hdr.coordinate,
+            offset: locations.len() as u32,
+            len: kept_len as u16,
+        });
+        if len > 0 {
+            let base = values.len();
+            for k in first..=last {
+                locations.push(s.locations[off + k]);
+                derivatives.push(s.derivatives[off + k]);
+                values.push(FlatSplineVal::Constant(0.0));
+            }
+            for (i, k) in (first..=last).enumerate() {
+                if let FlatSplineVal::SubSpline(sub) = s.values[off + k] {
+                    let nsub = rebuild(s, sub, ranges, headers, locations, derivatives, values);
+                    values[base + i] = FlatSplineVal::SubSpline(nsub);
+                } else {
+                    values[base + i] = s.values[off + k];
+                }
+            }
+        }
+        new_idx
+    }
+    let mut headers = Vec::new();
+    let mut locations = Vec::new();
+    let mut derivatives = Vec::new();
+    let mut values = Vec::new();
+    rebuild(s, 0, ranges, &mut headers, &mut locations, &mut derivatives, &mut values);
+    FlatSpline {
+        headers: headers.into_boxed_slice(),
+        locations: locations.into_boxed_slice(),
+        derivatives: derivatives.into_boxed_slice(),
+        values: values.into_boxed_slice(),
+    }
+}
+
+/// If this spline header provably always returns the same f32 bits, those bits. A
+/// multi-point header needs the constant finite and non-zero (interior Hermite terms
+/// like `lerp(t, C, C)` collapse `±0`/`inf` constants to a different value), every
+/// derivative `±0`, and finite strictly-ascending locations whose f32 segment
+/// widths are finite and positive (an infinite width makes `t`/`a` NaN in the
+/// Hermite body even when every value agrees), so endpoint branches, interior
+/// segments and the NaN-coordinate last-point branch all return exactly `C`. A
+/// single point with finite location and derivative `±0` is returned for any
+/// constant bits, since evaluation always takes an endpoint branch.
+fn spline_constant_bits(s: &FlatSpline, hdr_idx: u32, depth: u32) -> Option<u32> {
+    if depth > 256 {
+        return None;
+    }
+    let hdr = s.headers.get(hdr_idx as usize)?;
+    let off = hdr.offset as usize;
+    let len = hdr.len as usize;
+    if len == 0 {
+        return None;
+    }
+    let locs = s.locations.get(off..off + len)?;
+    if locs.iter().any(|l| !l.is_finite())
+        || locs
+            .windows(2)
+            .any(|w| !(w[1] - w[0] > 0.0) || !(w[1] - w[0]).is_finite())
+    {
+        return None;
+    }
+    let mut result: Option<u32> = None;
+    for k in 0..len {
+        let bits = match s.values[off + k] {
+            FlatSplineVal::Constant(c) => c.to_bits(),
+            FlatSplineVal::SubSpline(sub) => spline_constant_bits(s, sub, depth + 1)?,
+        };
+        match result {
+            None => result = Some(bits),
+            Some(b) if b == bits => {}
+            _ => return None,
+        }
+    }
+    let bits = result?;
+    if len == 1 {
+        if s.derivatives[off] == 0.0 {
+            Some(bits)
+        } else {
+            None
+        }
+    } else {
+        let c = f32::from_bits(bits);
+        if c.is_finite()
+            && c != 0.0
+            && s.derivatives[off..off + len].iter().all(|d| *d == 0.0)
+        {
+            Some(bits)
+        } else {
+            None
+        }
+    }
+}
+
 fn node_bounds(
     n: &Node,
     min_v: &[f32],
@@ -2914,37 +3996,98 @@ fn node_bounds(
                 binary_bounds(*kind, min_v[*other as usize], max_v[*other as usize], *c, *c)
             }
         }
-        Node::Clamp { input, min, max } => (
-            min_v[*input as usize].max(*min).min(*max),
-            max_v[*input as usize].max(*min).min(*max),
-        ),
-        // `RoundFunction.range` (`RoundFunction`) —
-        // `mul(mapMonotonic(div(input, multiple)), multiple)`.
-        Node::Round {
-            input, multiple, ..
-        } => mul_bounds(
-            min_v[*input as usize],
-            max_v[*input as usize],
-            min_v[*multiple as usize].min(1.0),
-            max_v[*multiple as usize].max(1.0),
-        ),
-        Node::Pow { base, exponent } => {
-            let lo = min_v[*base as usize].powf(max_v[*exponent as usize]);
-            let hi = max_v[*base as usize].powf(max_v[*exponent as usize]);
-            (lo.min(hi), lo.max(hi))
+        Node::Clamp { input, min, max } => {
+            if min <= max {
+                (
+                    min_v[*input as usize].max(*min).min(*max),
+                    max_v[*input as usize].max(*min).min(*max),
+                )
+            } else {
+                // `clamp_f32` with `min > max` returns `min` or `max` for every input.
+                (min.min(*max), min.max(*max))
+            }
         }
-        // `Interval.lerp` (`Interval`): the hull of the two branches.
-        Node::Lerp { first, second, .. } => (
-            min_v[*first as usize].min(min_v[*second as usize]),
-            max_v[*first as usize].max(max_v[*second as usize]),
-        ),
+        // `roundToInteger(input / multiple) * multiple` lies within one multiple (plus
+        // f32 division/multiplication rounding) of the input — *not* within
+        // `input * multiple`, so the product interval is unsound here. A multiple interval
+        // straddling zero (or a quotient that can overflow f32) can also produce
+        // infinities, hence the full range in those cases.
+        Node::Round { input, multiple, .. } => {
+            let (ilo, ihi) = (min_v[*input as usize], max_v[*input as usize]);
+            let (mlo, mhi) = (min_v[*multiple as usize], max_v[*multiple as usize]);
+            if !ilo.is_finite() || !ihi.is_finite() || !mlo.is_finite() || !mhi.is_finite() {
+                (-inf, inf)
+            } else {
+                let mag_in = ilo.abs().max(ihi.abs()) as f64;
+                let mag_m = mlo.abs().max(mhi.abs()) as f64;
+                let min_abs_m = if mlo > 0.0 {
+                    mlo as f64
+                } else if mhi < 0.0 {
+                    -mhi as f64
+                } else {
+                    0.0
+                };
+                if min_abs_m == 0.0 {
+                    if mag_in == 0.0 { (ilo, ihi) } else { (-inf, inf) }
+                } else if mag_in / min_abs_m > f32::MAX as f64 {
+                    (-inf, inf)
+                } else {
+                    let mag = mag_in + 3.0 * mag_m;
+                    (-(mag as f32), mag as f32)
+                }
+            }
+        }
+        // Two-variable `pow` has no sound endpoint formula (negative bases, fractional
+        // exponents, poles at zero); `Compiler::pow_bounds` handles constant exponents
+        // and everything else is the full range.
+        Node::Pow { .. } => (-inf, inf),
+        // `Interval.lerp` (`Interval`): the hull of the two branches — sound only while
+        // alpha stays in `[0, 1]` (and then only with a magnitude widening, because the
+        // f32 evaluation subtracts the branches first and can overflow — the lerp NaN
+        // cases are tracked by `node_may_nan`, which treats such bounds as may-NaN).
+        // Outside that, plain interval arithmetic on `first + alpha * (second - first)`.
+        Node::Lerp { alpha, first, second } => {
+            let (alo, ahi) = (min_v[*alpha as usize], max_v[*alpha as usize]);
+            let (flo, fhi) = (min_v[*first as usize], max_v[*first as usize]);
+            let (slo, shi) = (min_v[*second as usize], max_v[*second as usize]);
+            if alo >= 0.0 && ahi <= 1.0 {
+                let mag = flo.abs().max(fhi.abs()).max(slo.abs()).max(shi.abs()) as f64;
+                if !mag.is_finite() || mag > f32::MAX as f64 * 0.25 {
+                    (-inf, inf)
+                } else {
+                    let extra = mag * 2f64.powi(-18);
+                    (
+                        (flo.min(slo) as f64 - extra) as f32,
+                        (fhi.max(shi) as f64 + extra) as f32,
+                    )
+                }
+            } else {
+                let prod = mul_bounds(alo, ahi, slo - fhi, shi - flo);
+                binary_bounds(BinaryKind::Add, flo, fhi, prod.0, prod.1)
+            }
+        }
         // `Interval.encapsulating(fromValue, toValue)`
         // (`GradientFunction`).
         Node::Gradient {
+            from_coordinate,
+            to_coordinate,
             from_value,
             to_value,
             ..
-        } => (from_value.min(*to_value), from_value.max(*to_value)),
+        } => {
+            let range = *to_coordinate as i64 - *from_coordinate as i64;
+            let diff = to_value - from_value;
+            if range == 0
+                || !from_value.is_finite()
+                || !to_value.is_finite()
+                || !diff.is_finite()
+                || diff.abs() > f32::MAX * 0.5
+            {
+                (-inf, inf)
+            } else {
+                (from_value.min(*to_value), from_value.max(*to_value))
+            }
+        }
         Node::Slice { input, .. } => (min_v[*input as usize], max_v[*input as usize]),
         Node::Noise { noise, .. } => {
             let m = noises[*noise as usize].range_max();
@@ -2961,7 +4104,9 @@ fn node_bounds(
         Node::BlendOffset => (-inf, inf),
         // `Beardifier.RANGE` (`SimpleDensityFunction`).
         Node::Beardifier => (-inf, inf),
-        Node::BlendDensity(input) => (min_v[*input as usize], max_v[*input as usize]),
+        // The blender can move the value arbitrarily (alpha/offset are external), so the
+        // input interval is not a sound bound here.
+        Node::BlendDensity(_) => (-inf, inf),
         Node::RangeChoice {
             when_in_range,
             when_out_of_range,
@@ -2977,9 +4122,19 @@ fn node_bounds(
                 .map(|f| max_v[*f as usize])
                 .fold(f32::NEG_INFINITY, f32::max),
         ),
-        Node::Spline(s) => s.bounds(),
-        Node::Cache(input) | Node::Interpolated { input, .. } => {
-            (min_v[*input as usize], max_v[*input as usize])
+        Node::Spline(s) => spline_bounds(s, min_v, max_v),
+        Node::Cache(input) => (min_v[*input as usize], max_v[*input as usize]),
+        Node::Interpolated { input, .. } => {
+            // Trilinear interpolation of corners in the input interval, but the f32
+            // `lerp3` differences can overflow at extreme magnitudes.
+            let (lo, hi) = (min_v[*input as usize], max_v[*input as usize]);
+            let mag = lo.abs().max(hi.abs()) as f64;
+            if !mag.is_finite() || mag > f32::MAX as f64 * 0.25 {
+                (-inf, inf)
+            } else {
+                let extra = mag * 2f64.powi(-18);
+                ((lo as f64 - extra) as f32, (hi as f64 + extra) as f32)
+            }
         }
         Node::FindTopSurface { lower_bound, .. } => (*lower_bound as f32, inf),
         Node::OldBlendedNoise(i) => {
@@ -3053,10 +4208,18 @@ fn binary_bounds(kind: BinaryKind, min1: f32, max1: f32, min2: f32, max2: f32) -
 }
 
 fn mul_bounds(min1: f32, max1: f32, min2: f32, max2: f32) -> (f32, f32) {
-    // `Interval.mul`.
-    let lo = (min1 * min2).min(min1 * max2).min(max1 * min2).min(max1 * max2);
-    let hi = (min1 * min2).max(min1 * max2).max(max1 * min2).max(max1 * max2);
-    (lo, hi)
+    // `Interval.mul`. A `0 * ±inf` corner produces NaN, and the `f32::min`/`max`
+    // fold would silently swallow it, leaving finite-looking endpoints that
+    // pruning would trust — so check every corner product first: any NaN
+    // widens to the full range.
+    let ps = [min1 * min2, min1 * max2, max1 * min2, max1 * max2];
+    if ps.iter().any(|p| p.is_nan()) {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
+    (
+        ps.iter().copied().fold(f32::INFINITY, f32::min),
+        ps.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    )
 }
 
 /// The blender's per-block samples that a density tree reads at its blend nodes
@@ -3324,5 +4487,886 @@ fn validate_density_at(
             validate_density_at(child, noise_known, &format!("{path}[{i}]"))
         }),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::random_state::RandomState;
+
+    #[test]
+    fn volume_column_memo_matches_single_point_bits() {
+        for seed in [332303982i64, 0] {
+            let rs = RandomState::create("minecraft:overworld", seed);
+            for field in ["continents", "final_density"] {
+                let df = rs.router_field(field).clone();
+                let root = df.root();
+                // Atypical Y sequences: unaligned, duplicated and negative
+                // coordinates in non-sorted order — memo reuse must be
+                // transparent whatever the evaluation order is.
+                let ys = [-64, -63, -1, 0, 7, 8, 63, 320, 319, -64, 100, 7];
+                for (x, z) in [(0, 0), (3, -7), (-129, 65), (1024, -2048)] {
+                    let mut got = [0.0f32; 12];
+                    df.fill_eval_volume_column(root, x, z, None, |i| ys[i], &mut got);
+                    for (i, y) in ys.iter().enumerate() {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            df.eval_volume_with(root, x, *y, z, None).to_bits(),
+                            "{field} seed={seed} ({x},{y},{z})"
+                        );
+                    }
+                }
+                // The exact-column entry point rides the same column memo.
+                let exact = df.sample_column_exact(&ys, 3, -7);
+                for (i, y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        exact[i].to_bits(),
+                        df.eval_volume_with(root, 3, *y, -7, None).to_bits(),
+                        "exact {field} seed={seed} y={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Release A/B: column-memoized `final_density` volume evaluations (the
+    /// corner-grid workload) vs the same points evaluated one by one.
+    #[test]
+    #[ignore = "release bench: cargo test -p mc-worldgen --release wave_bench_noise_column -- --ignored --nocapture"]
+    fn wave_bench_noise_column() {
+        use std::time::{Duration, Instant};
+        let rs = RandomState::create("minecraft:overworld", 332303982);
+        let df = rs.router_field("final_density").clone();
+        let root = df.root();
+        let ys: Vec<i32> = (-64..320).step_by(8).collect();
+        let cols = [(0, 0), (37, -91), (-128, 64), (1024, 2048), (-4096, 777)];
+        let mut cand = vec![0.0f32; ys.len()];
+        // Parity on every column before timing either side.
+        for &(x, z) in &cols {
+            df.fill_eval_volume_column(root, x, z, None, |i| ys[i], &mut cand);
+            for (i, y) in ys.iter().enumerate() {
+                assert_eq!(
+                    cand[i].to_bits(),
+                    df.eval_volume_with(root, x, *y, z, None).to_bits(),
+                    "({x},{y},{z})"
+                );
+            }
+        }
+        let target = Duration::from_millis(150);
+        let (mut cand_total, mut ref_total) = (Duration::ZERO, Duration::ZERO);
+        let mut sink = 0u32;
+        let mut round = 0u32;
+        while cand_total < target || ref_total < target {
+            round += 1;
+            let run_cand = |cand_total: &mut Duration, sink: &mut u32, cand: &mut [f32]| {
+                let start = Instant::now();
+                for &(x, z) in &cols {
+                    df.fill_eval_volume_column(root, x, z, None, |i| ys[i], cand);
+                    for v in cand.iter() {
+                        *sink ^= v.to_bits();
+                    }
+                }
+                *cand_total += start.elapsed();
+            };
+            let run_ref = |ref_total: &mut Duration, sink: &mut u32, reference: &mut [f32]| {
+                let start = Instant::now();
+                for &(x, z) in &cols {
+                    for (i, y) in ys.iter().enumerate() {
+                        reference[i] = df.eval_volume_with(root, x, *y, z, None);
+                    }
+                    for v in reference.iter() {
+                        *sink ^= v.to_bits();
+                    }
+                }
+                *ref_total += start.elapsed();
+            };
+            let mut reference = vec![0.0f32; ys.len()];
+            if round % 2 == 0 {
+                run_cand(&mut cand_total, &mut sink, &mut cand);
+                run_ref(&mut ref_total, &mut sink, &mut reference);
+            } else {
+                run_ref(&mut ref_total, &mut sink, &mut reference);
+                run_cand(&mut cand_total, &mut sink, &mut cand);
+            }
+        }
+        println!(
+            "wave_bench_noise_column final_density volume column ({} cols x {} ys): candidate {:?}, single_point {:?}, speedup {:.2}x",
+            cols.len(),
+            ys.len(),
+            cand_total,
+            ref_total,
+            ref_total.as_secs_f64() / cand_total.as_secs_f64()
+        );
+        std::hint::black_box(sink);
+    }
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn compile(v: &Value) -> DensityFunction {
+        compile_with(&FxHashMap::default(), v)
+    }
+
+    /// `compile` plus a `worldgen/noise` registry carrying one minimal
+    /// `minecraft:offset` entry for tests that instantiate noise.
+    fn compile_with_noise(v: &Value) -> DensityFunction {
+        let mut noise_params = FxHashMap::default();
+        noise_params.insert(
+            "minecraft:offset".to_string(),
+            NoiseParameters::try_from_json(&json!({
+                "base_amplitude": 1.0,
+                "base_octave": 0,
+                "octave_count": 1,
+            }))
+            .unwrap(),
+        );
+        compile_with(&noise_params, v)
+    }
+
+    fn compile_with(
+        noise_params: &FxHashMap<String, NoiseParameters>,
+        v: &Value,
+    ) -> DensityFunction {
+        let density_json = FxHashMap::default();
+        let mut c = Compiler::new(
+            &density_json,
+            noise_params,
+            42,
+            false,
+            mc_random::PositionalRandomFactory::legacy(42),
+        );
+        let root = c.compile_value(v);
+        c.finish(root)
+    }
+
+    fn eval(df: &DensityFunction, x: i32, y: i32, z: i32) -> f32 {
+        df.compute(FunctionContext::new(x, y, z))
+    }
+
+    /// `gradient` on `axis`, coordinate `0..=10`, values `from_value..=to_value`
+    /// (clamped tiling), so the value at coordinate `k` is linear and controllable.
+    fn gradient(axis: &str, from_value: f32, to_value: f32) -> Value {
+        json!({
+            "type": "gradient",
+            "axis": axis,
+            "from_coordinate": 0,
+            "to_coordinate": 10,
+            "from_value": from_value,
+            "to_value": to_value,
+        })
+    }
+
+    fn range_choice(input: Value, min: f32, max: f32, in_v: f32, out_v: f32) -> Value {
+        json!({
+            "type": "range_choice",
+            "input": input,
+            "min_inclusive": min,
+            "max_exclusive": max,
+            "when_in_range": in_v,
+            "when_out_of_range": out_v,
+        })
+    }
+
+    #[test]
+    fn range_choice_always_out_pruned_including_nan_input() {
+        // sqrt(gradient) is NaN for x < 5, in [0, 2] otherwise; the range [10, 20) is
+        // unreachable for finite values and NaN also selects the out branch, so the
+        // choice folds to the out constant with identical observable results.
+        let doc = range_choice(
+            json!({"type": "sqrt", "input": gradient("x", -4.0, 4.0)}),
+            10.0,
+            20.0,
+            111.0,
+            222.0,
+        );
+        let df = compile(&doc);
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.range_choice_to_out_of_range, 1);
+        assert_eq!(stats.range_choice_to_in_range, 0);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if v.to_bits() == 222.0f32.to_bits()));
+        for x in [0, 5, 10] {
+            assert_eq!(eval(&df, x, 0, 0).to_bits(), 222.0f32.to_bits(), "x={x}");
+        }
+    }
+
+    #[test]
+    fn range_choice_always_in_blocked_by_may_nan() {
+        // Same sqrt input, range [0, 10): finite values are always in range, but the
+        // input can be NaN (negative gradient), so pruning to the in branch would be
+        // wrong — the node must survive and evaluate NaN to the out branch.
+        let doc = range_choice(
+            json!({"type": "sqrt", "input": gradient("x", -4.0, 4.0)}),
+            0.0,
+            10.0,
+            111.0,
+            222.0,
+        );
+        let df = compile(&doc);
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.range_choice_to_in_range, 0);
+        assert_eq!(stats.range_choice_to_out_of_range, 0);
+        assert!(matches!(df.node(df.root()), Node::RangeChoice { .. }));
+        assert_eq!(eval(&df, 0, 0, 0), 222.0);
+        assert_eq!(eval(&df, 10, 0, 0), 111.0);
+        assert_eq!(eval(&df, 5, 0, 0), 111.0);
+    }
+
+    #[test]
+    fn range_choice_always_in_pruned() {
+        let doc = range_choice(
+            json!({"type": "clamp", "input": gradient("y", -2.0, 2.0), "min": -5.0, "max": 5.0}),
+            -10.0,
+            10.0,
+            7.0,
+            9.0,
+        );
+        let df = compile(&doc);
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.range_choice_to_in_range, 1);
+        assert_eq!(stats.clamp_identity, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if *v == 7.0));
+        for y in [0, 5, 10] {
+            assert_eq!(eval(&df, 0, y, 0), 7.0, "y={y}");
+        }
+        // The pruned-away input depended on Y; the surviving constant must not.
+        assert!(!df.depends_on_axis(df.root(), Axis::Y));
+    }
+
+    #[test]
+    fn clamp_prune_decision_edges() {
+        // Identity holds even for may-NaN inputs: clamp passes NaN through untouched.
+        assert_eq!(clamp_prune(-1.0, 1.0, true, -2.0, 2.0), Some(ClampPrune::Identity));
+        assert_eq!(clamp_prune(-5.0, -1.0, false, 0.0, 10.0), Some(ClampPrune::ToMin(0.0)));
+        assert_eq!(clamp_prune(5.0, 9.0, false, 0.0, 3.0), Some(ClampPrune::ToMax(3.0)));
+        // Signed-zero ambiguity: input interval contains ±0 and the bound is ±0, so
+        // clamp can return the input's zero sign instead of the bound's — no fold.
+        assert_eq!(clamp_prune(-1.0, 0.0, false, 0.0, 10.0), None);
+        assert_eq!(clamp_prune(0.0, 1.0, false, -10.0, 0.0), None);
+        // may-NaN blocks constant folds (a NaN input passes through clamp unchanged).
+        assert_eq!(clamp_prune(-5.0, -1.0, true, 0.0, 10.0), None);
+        // min > max: clamp returns one of the bounds, never the input. Strict
+        // separation still folds (every input takes the same branch); straddling the
+        // min does not.
+        assert_eq!(clamp_prune(0.0, 10.0, true, 5.0, 3.0), None);
+        assert_eq!(clamp_prune(4.0, 6.0, false, 5.0, 3.0), None);
+        assert_eq!(clamp_prune(0.0, 4.0, false, 5.0, 3.0), Some(ClampPrune::ToMin(5.0)));
+        assert_eq!(clamp_prune(6.0, 9.0, false, 5.0, 3.0), Some(ClampPrune::ToMax(3.0)));
+        // hi == min exactly with a non-zero bound: v == min returns v, whose bits equal
+        // the (non-zero) bound's bits, so folding is exact.
+        assert_eq!(clamp_prune(-2.0, 3.0, false, 3.0, 9.0), Some(ClampPrune::ToMin(3.0)));
+    }
+
+    #[test]
+    fn clamp_integration_bit_exact() {
+        // Identity: gradient in [0, 1] clamped to [-5, 5] compiles away the clamp.
+        let df = compile(&json!({
+            "type": "clamp", "input": gradient("x", 0.0, 1.0), "min": -5.0, "max": 5.0
+        }));
+        assert_eq!(df.graph_reduction_stats().clamp_identity, 1);
+        assert_eq!(eval(&df, 0, 0, 0).to_bits(), 0.0f32.to_bits());
+        assert_eq!(eval(&df, 10, 0, 0), 1.0);
+
+        // Constant fold to min: gradient always <= -1 < min 0.
+        let df = compile(&json!({
+            "type": "clamp", "input": gradient("x", -3.0, -1.0), "min": 0.0, "max": 10.0
+        }));
+        assert_eq!(df.graph_reduction_stats().clamp_to_min, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if v.to_bits() == 0));
+        assert_eq!(eval(&df, 0, 0, 0).to_bits(), 0);
+
+        // Signed zero must survive: negate(+0) = -0, clamp(-0, +0, 5) returns -0.
+        // The widened bounds correctly block the (bit-changing) fold to +0.
+        let df = compile(&json!({
+            "type": "clamp",
+            "input": {"type": "negate", "input": gradient("x", 0.0, 1.0)},
+            "min": 0.0, "max": 5.0
+        }));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.clamp_to_min, 0);
+        assert_eq!(stats.clamp_identity, 0);
+        assert!(matches!(df.node(df.root()), Node::Clamp { .. }));
+        assert_eq!(eval(&df, 0, 0, 0).to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn min_max_prune_decisions_and_integration() {
+        // Strict separation prunes; a may-NaN winner or a touching (non-strict)
+        // separation does not (signed-zero/equality hazards live at the touch point).
+        assert_eq!(
+            minmax_winner(BinaryKind::Min, (0.0, 1.0, false), (2.0, 3.0, true)),
+            Some(MinMaxWinner::Left)
+        );
+        assert_eq!(minmax_winner(BinaryKind::Min, (0.0, 1.0, true), (2.0, 3.0, false)), None);
+        assert_eq!(minmax_winner(BinaryKind::Min, (0.0, 1.0, false), (1.0, 2.0, false)), None);
+        assert_eq!(
+            minmax_winner(BinaryKind::Max, (5.0, 6.0, false), (0.0, 1.0, false)),
+            Some(MinMaxWinner::Left)
+        );
+        assert_eq!(
+            minmax_winner(BinaryKind::Max, (0.0, 1.0, false), (5.0, 6.0, false)),
+            Some(MinMaxWinner::Right)
+        );
+
+        // min(gx in [0,1], gz in [5,6]) is provably gx.
+        let df = compile(&json!({
+            "type": "min", "left": gradient("x", 0.0, 1.0), "right": gradient("z", 5.0, 6.0)
+        }));
+        assert_eq!(df.graph_reduction_stats().min_max_pruned, 1);
+        assert!(matches!(df.node(df.root()), Node::Gradient { axis: Axis::X, .. }));
+        assert_eq!(eval(&df, 10, 0, 0), 1.0);
+        assert_eq!(eval(&df, 0, 0, 0), 0.0);
+
+        // Overlapping bounds: no prune, plain evaluation.
+        let df = compile(&json!({
+            "type": "min", "left": gradient("x", -4.0, 4.0), "right": gradient("z", -4.0, 4.0)
+        }));
+        assert_eq!(df.graph_reduction_stats().min_max_pruned, 0);
+        assert_eq!(eval(&df, 10, 0, 0), -4.0);
+        assert_eq!(eval(&df, 0, 0, 10), -4.0);
+    }
+
+    #[test]
+    fn interval_select_pruning() {
+        // Pure kept-range decisions, including the NaN tail rule.
+        let t = [0.0f32, 10.0, 20.0];
+        assert_eq!(interval_select_kept_range(-5.0, -1.0, false, &t), (0, 0));
+        assert_eq!(interval_select_kept_range(25.0, 30.0, false, &t), (3, 3));
+        assert_eq!(interval_select_kept_range(5.0, 15.0, false, &t), (1, 2));
+        assert_eq!(interval_select_kept_range(-5.0, 5.0, true, &t), (0, 3));
+
+        // Input in [-4, 4] with thresholds [10, 20] always selects function 0.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": gradient("x", -4.0, 4.0),
+            "thresholds": [10.0, 20.0],
+            "functions": [111.0, 222.0, 333.0],
+        }));
+        assert_eq!(df.graph_reduction_stats().interval_select_to_function, 1);
+        assert_eq!(eval(&df, 0, 0, 0), 111.0);
+        assert_eq!(eval(&df, 10, 0, 0), 111.0);
+
+        // Input in [-1, 1] with thresholds [-2, 0, 2]: only functions 1 and 2 survive;
+        // the trimmed select must agree with the original selection at the edges.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": gradient("x", -1.0, 1.0),
+            "thresholds": [-2.0, 0.0, 2.0],
+            "functions": [10.0, 20.0, 30.0, 40.0],
+        }));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.interval_select_thresholds_dropped, 2);
+        assert!(matches!(
+            df.node(df.root()),
+            Node::IntervalSelect { thresholds, functions, .. }
+                if thresholds.len() == 1 && functions.len() == 2
+        ));
+        assert_eq!(eval(&df, 0, 0, 0), 20.0);
+        assert_eq!(eval(&df, 10, 0, 0), 30.0);
+    }
+
+    #[test]
+    fn spline_constant_fold_and_trim() {
+        // All values equal (finite, non-zero), all derivatives zero: folds to a constant.
+        let df = compile(&json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("x", 0.0, 1.0),
+                "points": [
+                    {"location": -1.0, "derivative": 0.0, "value": 2.5},
+                    {"location": 0.0, "derivative": 0.0, "value": 2.5},
+                    {"location": 1.0, "derivative": 0.0, "value": 2.5},
+                ],
+            }
+        }));
+        assert_eq!(df.graph_reduction_stats().spline_constant_folded, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if v.to_bits() == 2.5f32.to_bits()));
+        assert_eq!(eval(&df, 0, 0, 0), 2.5);
+        assert_eq!(eval(&df, 10, 0, 0), 2.5);
+
+        // Coordinate in [0, 1]: the segments below location 0 and above location 2 are
+        // unreachable, so points 0 (loc -2) and 6 (loc 3) drop; evaluation at the kept
+        // locations is unchanged.
+        let df = compile(&json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("x", 0.0, 1.0),
+                "points": [
+                    {"location": -2.0, "derivative": 0.0, "value": 10.0},
+                    {"location": -1.0, "derivative": 0.0, "value": 20.0},
+                    {"location": 0.0, "derivative": 0.0, "value": 30.0},
+                    {"location": 0.5, "derivative": 0.0, "value": 40.0},
+                    {"location": 1.0, "derivative": 0.0, "value": 50.0},
+                    {"location": 2.0, "derivative": 0.0, "value": 60.0},
+                    {"location": 3.0, "derivative": 0.0, "value": 70.0},
+                ],
+            }
+        }));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.spline_points_dropped, 2, "{stats:?}");
+        assert!(matches!(
+            df.node(df.root()),
+            Node::Spline(s) if s.headers.iter().map(|h| h.len).sum::<u16>() == 5
+        ));
+        assert_eq!(eval(&df, 0, 0, 0), 30.0);
+        assert_eq!(eval(&df, 5, 0, 0), 40.0);
+        assert_eq!(eval(&df, 10, 0, 0), 50.0);
+    }
+
+    #[test]
+    fn spline_bounds_cover_hermite_overshoot() {
+        // Values are all zero but derivative 100 at location 0 overshoots to 12.5 at
+        // t=0.5; the old constants-only hull [0, 0] would miss it.
+        let df = compile(&json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("x", 0.0, 1.0),
+                "points": [
+                    {"location": 0.0, "derivative": 100.0, "value": 0.0},
+                    {"location": 1.0, "derivative": 0.0, "value": 0.0},
+                ],
+            }
+        }));
+        let root = df.root();
+        assert!(df.max_value(root) > 12.0, "hi={}", df.max_value(root));
+        assert_eq!(eval(&df, 5, 0, 0).to_bits(), 12.5f32.to_bits());
+    }
+
+    #[test]
+    fn depends_on_axis_and_y_invariant_api() {
+        // Gradient X: depends on X only.
+        let df = compile(&gradient("x", 0.0, 1.0));
+        let root = df.root();
+        assert!(df.depends_on_axis(root, Axis::X));
+        assert!(!df.depends_on_axis(root, Axis::Y));
+        assert!(!df.depends_on_axis(root, Axis::Z));
+        assert!(df.is_y_invariant_node(root));
+        assert!(df.is_y_independent());
+
+        // Gradient Y: depends on Y.
+        let df = compile(&gradient("y", 0.0, 1.0));
+        assert!(df.depends_on_axis(df.root(), Axis::Y));
+        assert!(!df.is_y_independent());
+
+        // Slice on Y fixes y: the Y-gradient underneath becomes constant.
+        let df = compile(&json!({
+            "type": "slice", "axis": "y", "coordinate": 3,
+            "input": gradient("y", 0.0, 10.0),
+        }));
+        let root = df.root();
+        assert!(!df.depends_on_axis(root, Axis::X));
+        assert!(!df.depends_on_axis(root, Axis::Y));
+        assert!(!df.depends_on_axis(root, Axis::Z));
+        assert_eq!(eval(&df, 0, 99, 0), 3.0);
+        assert_eq!(eval(&df, 7, -50, 2), 3.0);
+
+        // Add(Gradient(X), Slice(Y, Gradient(Y))) depends on X only.
+        let df = compile(&json!({
+            "type": "add",
+            "left": gradient("x", 0.0, 10.0),
+            "right": {"type": "slice", "axis": "y", "coordinate": 3, "input": gradient("y", 0.0, 10.0)},
+        }));
+        let root = df.root();
+        assert!(df.depends_on_axis(root, Axis::X));
+        assert!(!df.depends_on_axis(root, Axis::Y));
+        assert!(df.is_y_independent());
+        assert_eq!(eval(&df, 10, 0, 0), 13.0);
+
+        // Spline over a Z gradient depends on Z only.
+        let df = compile(&json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("z", 0.0, 1.0),
+                "points": [
+                    {"location": 0.0, "derivative": 1.0, "value": 0.0},
+                    {"location": 1.0, "derivative": 1.0, "value": 1.0},
+                ],
+            }
+        }));
+        let root = df.root();
+        assert!(matches!(df.node(root), Node::Spline(_)));
+        assert!(df.depends_on_axis(root, Axis::Z));
+        assert!(!df.depends_on_axis(root, Axis::X));
+        assert!(!df.depends_on_axis(root, Axis::Y));
+    }
+
+    #[test]
+    fn binary_may_nan_div_and_inf_cases() {
+        // The evaluator short-circuits `left == 0` to +0 before dividing.
+        // Division by zero is therefore ±inf (or the short-circuited +0).
+        // `x / 0` is ±inf (not NaN) and `0 / 0` is short-circuited to +0 by the
+        // evaluator, so a zero-crossing divisor does NOT flag may-NaN.
+        assert!(!binary_may_nan(BinaryKind::Div, (1.0, 1.0, false), (-1.0, 1.0, false)));
+        assert!(!binary_may_nan(BinaryKind::Div, (1.0, 2.0, false), (0.0, 0.0, false)));
+        assert!(!binary_may_nan(BinaryKind::Div, (0.0, 0.0, false), (0.0, 0.0, false)));
+        assert!(!binary_may_nan(BinaryKind::Div, (1.0, 2.0, false), (1.0, 4.0, false)));
+        // inf/inf is the only real NaN source besides flagged operands.
+        assert!(binary_may_nan(
+            BinaryKind::Div,
+            (f32::NEG_INFINITY, f32::INFINITY, false),
+            (0.0, f32::INFINITY, false)
+        ));
+        // mul keeps its 0*inf case.
+        assert!(binary_may_nan(
+            BinaryKind::Mul,
+            (0.0, f32::INFINITY, false),
+            (-1.0, 1.0, false)
+        ));
+        // mul/div constants fold through the same table: l==0 always +0.
+        assert!(!binary_may_nan(
+            BinaryKind::Mul,
+            (0.0, 0.0, false),
+            (f32::NEG_INFINITY, f32::INFINITY, false)
+        ));
+        assert!(!binary_may_nan(
+            BinaryKind::Div,
+            (0.0, 0.0, false),
+            (f32::NEG_INFINITY, f32::INFINITY, false)
+        ));
+    }
+
+    #[test]
+    fn mul_bounds_nan_corner_widens() {
+        // A `0 * inf` corner must widen to the full range — the min/max fold
+        // swallows NaN, which previously produced a finite-looking (unsound)
+        // interval such as [inf, inf] for `[0, 1] * [inf, inf]`.
+        assert_eq!(
+            mul_bounds(0.0, 1.0, f32::INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::INFINITY)
+        );
+        assert_eq!(
+            mul_bounds(-1.0, 2.0, 0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::INFINITY)
+        );
+        assert_eq!(mul_bounds(-1.0, 2.0, 3.0, 4.0), (-4.0, 8.0));
+        assert_eq!(
+            mul_bounds(0.0, 0.0, f32::NEG_INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::INFINITY)
+        );
+        // Integration: mul by +inf of a [0, 1] gradient keeps full bounds, so a
+        // wrapping range_choice cannot prune on interval evidence.
+        let df = compile(&range_choice(
+            json!({
+                "type": "mul",
+                "left": gradient("x", 0.0, 1.0),
+                "right": {"type": "reciprocal", "input": 0.0},
+            }),
+            -100.0,
+            100.0,
+            1.0,
+            2.0,
+        ));
+        assert_eq!(df.graph_reduction_stats().range_choice_to_in_range, 0);
+        assert_eq!(df.graph_reduction_stats().range_choice_to_out_of_range, 0);
+        assert!(matches!(df.node(df.root()), Node::RangeChoice { .. }));
+    }
+
+    #[test]
+    fn interval_select_singleton_and_degenerate_thresholds() {
+        // Empty thresholds: the input can only ever select function 0, so the
+        // select folds to it (the NaN tail rule is moot — there is only the tail).
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": {"type": "sqrt", "input": gradient("x", -4.0, 4.0)},
+            "thresholds": [],
+            "functions": [42.0],
+        }));
+        assert_eq!(df.graph_reduction_stats().interval_select_to_function, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if *v == 42.0));
+        assert_eq!(eval(&df, 0, 0, 0), 42.0);
+        assert_eq!(eval(&df, 10, 0, 0), 42.0);
+
+        // A single threshold above the input bounds folds to function 0.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": gradient("x", -4.0, 4.0),
+            "thresholds": [100.0],
+            "functions": [7.0, 9.0],
+        }));
+        assert_eq!(df.graph_reduction_stats().interval_select_to_function, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if *v == 7.0));
+        assert_eq!(eval(&df, 0, 0, 0), 7.0);
+        assert_eq!(eval(&df, 10, 0, 0), 7.0);
+
+        // …but NOT when the input can be NaN: NaN selects the last function,
+        // which stays reachable, so the select must survive.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": {"type": "sqrt", "input": gradient("x", -4.0, 4.0)},
+            "thresholds": [100.0],
+            "functions": [7.0, 9.0],
+        }));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.interval_select_to_function, 0);
+        assert_eq!(stats.interval_select_thresholds_dropped, 0);
+        assert!(matches!(df.node(df.root()), Node::IntervalSelect { .. }));
+        assert_eq!(eval(&df, 10, 0, 0), 7.0);
+        assert_eq!(eval(&df, 0, 0, 0), 9.0);
+
+        // A NaN-capable input that can only reach the tail still folds.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": {"type": "sqrt", "input": gradient("x", -4.0, 4.0)},
+            "thresholds": [-100.0],
+            "functions": [7.0, 9.0],
+        }));
+        assert_eq!(df.graph_reduction_stats().interval_select_to_function, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if *v == 9.0));
+        assert_eq!(eval(&df, 0, 0, 0), 9.0);
+
+        // Non-ascending thresholds: trimming is disabled wholesale — the
+        // selection order `position(v < t)` no longer partitions the line, so
+        // the node must survive untouched.
+        let df = compile(&json!({
+            "type": "interval_select",
+            "input": gradient("x", -4.0, 4.0),
+            "thresholds": [10.0, 5.0],
+            "functions": [1.0, 2.0, 3.0],
+        }));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.interval_select_to_function, 0);
+        assert_eq!(stats.interval_select_thresholds_dropped, 0);
+        assert!(matches!(df.node(df.root()), Node::IntervalSelect { .. }));
+
+        // A NaN threshold is unreachable via JSON (serde_json has no NaN), but
+        // the kept-range helper must still bail to keep-everything — including
+        // the singleton `[NaN]` case where a `windows` check is vacuous and
+        // the wrong function would otherwise win.
+        assert_eq!(interval_select_kept_range(-1.0, 1.0, false, &[f32::NAN]), (0, 1));
+        assert_eq!(interval_select_kept_range(-1.0, 1.0, true, &[f32::NAN]), (0, 1));
+        assert_eq!(
+            interval_select_kept_range(-100.0, 100.0, false, &[10.0, f32::NAN]),
+            (0, 2)
+        );
+    }
+
+    #[test]
+    fn lerp_and_infinite_branch_nan_hardening() {
+        // lerp(a, inf, finite): interior alpha hits `inf - inf`, so the node is
+        // may-NaN and a downstream range_choice cannot prune to the in branch.
+        // (serde_json can't carry ±inf/NaN literals; `reciprocal(0)` folds to a
+        // `+inf` constant at compile time.)
+        let lerp = json!({
+            "type": "lerp",
+            "alpha": gradient("x", 0.0, 1.0),
+            "first": {"type": "reciprocal", "input": 0.0},
+            "second": 5.0,
+        });
+        // The bare lerp genuinely NaNs at interior alpha (x = 5 → alpha 0.5 →
+        // inf + 0.5·(5 - inf) = inf - inf), while alpha == 0 returns `first`.
+        let bare = compile(&lerp);
+        assert!(eval(&bare, 5, 0, 0).is_nan());
+        assert_eq!(eval(&bare, 0, 0, 0), f32::INFINITY);
+        // An unbounded alpha is itself a NaN source (`inf * 0` when both
+        // branches agree), even with finite, never-NaN branches.
+        let grad_x = gradient("x", -1.0, 1.0);
+        let df = compile(&json!({
+            "type": "lerp",
+            "alpha": {"type": "reciprocal", "input": 0.0},
+            "first": grad_x.clone(),
+            "second": grad_x,
+        }));
+        assert!(eval(&df, 5, 0, 0).is_nan());
+        assert!(df.may_be_nan(df.root()), "unbounded lerp alpha must flag may-nan");
+        let df = compile(&range_choice(lerp, -100.0, 100.0, 1.0, 2.0));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.range_choice_to_in_range, 0);
+        assert_eq!(stats.range_choice_to_out_of_range, 0);
+        assert!(matches!(df.node(df.root()), Node::RangeChoice { .. }));
+        // Through the choice, the NaN selects the out branch — never the in one.
+        assert_eq!(eval(&df, 5, 0, 0), 2.0);
+
+        // lerp with alpha fixed at 0 returns `first` untouched: an infinite
+        // `second` never flows through the lerp body, so it adds no NaN source.
+        let df = compile(&range_choice(
+            json!({
+                "type": "lerp",
+                "alpha": 0.0,
+                "first": gradient("x", -1.0, 1.0),
+                "second": {"type": "reciprocal", "input": 0.0},
+            }),
+            -10.0,
+            10.0,
+            1.0,
+            2.0,
+        ));
+        // alpha == 0.0 folds the lerp to `first` outright.
+        assert_eq!(df.graph_reduction_stats().range_choice_to_in_range, 1);
+        assert!(matches!(df.node(df.root()), Node::Constant(v) if *v == 1.0));
+
+        // A noise node whose shift can be ±inf marks may-NaN (`x*scale + inf`
+        // feeds `inf` into the noise stack's wrap, whose `inf - inf` is NaN):
+        // a wrapping range_choice keeps both branches.
+        let df = compile_with_noise(&range_choice(
+            json!({
+                "type": "noise",
+                "noise": "minecraft:offset",
+                "xz_scale": 1.0,
+                "y_scale": 0.0,
+                "shift_x": {"type": "reciprocal", "input": 0.0},
+            }),
+            -100.0,
+            100.0,
+            1.0,
+            2.0,
+        ));
+        assert_eq!(df.graph_reduction_stats().range_choice_to_in_range, 0);
+        assert_eq!(df.graph_reduction_stats().range_choice_to_out_of_range, 0);
+        assert!(matches!(df.node(df.root()), Node::RangeChoice { .. }));
+    }
+
+    #[test]
+    fn spline_degenerate_points_fail_conservative() {
+        // Non-ascending locations: bounds go to the full range and the node is
+        // may-NaN, so a wrapping range_choice cannot prune to either branch on
+        // interval evidence. (Values differ so the constant fold can't fire —
+        // a same-valued spline legitimately folds to that constant regardless
+        // of ordering.)
+        let spline = |locations: [f64; 2]| {
+            json!({
+                "type": "spline",
+                "spline": {
+                    "coordinate": gradient("x", 0.0, 1.0),
+                    "points": [
+                        {"location": locations[0], "derivative": 0.0, "value": 1.0},
+                        {"location": locations[1], "derivative": 0.0, "value": 2.0},
+                    ],
+                }
+            })
+        };
+        let df = compile(&range_choice(spline([1.0, 0.0]), -100.0, 100.0, 1.0, 2.0));
+        let stats = df.graph_reduction_stats();
+        assert_eq!(stats.range_choice_to_in_range, 0);
+        assert_eq!(stats.range_choice_to_out_of_range, 0);
+        assert!(matches!(df.node(df.root()), Node::RangeChoice { .. }));
+        // Trimming is disabled for unsorted headers: both points stay.
+        let df2 = compile(&spline([1.0, 0.0]));
+        assert!(matches!(
+            df2.node(df2.root()),
+            Node::Spline(s) if s.headers[0].len == 2
+        ));
+
+        // Infinite locations are unreachable via JSON (serde_json has no ±inf),
+        // so exercise the helpers directly: an infinite-width segment makes
+        // the Hermite body NaN even when every value agrees, so the constant
+        // fold must not fire, trimming stays disabled, and may-NaN is flagged.
+        let inf_spline = FlatSpline {
+            headers: vec![FlatSplineHeader {
+                coordinate: 0,
+                offset: 0,
+                len: 2,
+            }]
+            .into_boxed_slice(),
+            locations: vec![0.0, f32::INFINITY].into_boxed_slice(),
+            derivatives: vec![0.0, 0.0].into_boxed_slice(),
+            values: vec![
+                FlatSplineVal::Constant(3.0),
+                FlatSplineVal::Constant(3.0),
+            ]
+            .into_boxed_slice(),
+        };
+        assert_eq!(spline_constant_bits(&inf_spline, 0, 0), None);
+        assert_eq!(
+            spline_keep_ranges(&inf_spline, &[0.0], &[1.0], &[false]),
+            vec![(0, 1)]
+        );
+        assert!(spline_may_nan(&inf_spline, &[false], &[0.0], &[1.0]));
+        assert_eq!(
+            spline_bounds(&inf_spline, &[0.0], &[1.0]),
+            (f32::NEG_INFINITY, f32::INFINITY)
+        );
+        // Descending locations likewise block the constant fold.
+        let desc_spline = FlatSpline {
+            headers: vec![FlatSplineHeader {
+                coordinate: 0,
+                offset: 0,
+                len: 2,
+            }]
+            .into_boxed_slice(),
+            locations: vec![1.0, 0.0].into_boxed_slice(),
+            derivatives: vec![0.0, 0.0].into_boxed_slice(),
+            values: vec![
+                FlatSplineVal::Constant(3.0),
+                FlatSplineVal::Constant(3.0),
+            ]
+            .into_boxed_slice(),
+        };
+        assert_eq!(spline_constant_bits(&desc_spline, 0, 0), None);
+
+        // An unbounded coordinate (blend_offset is ±inf) disables suffix
+        // trimming as well: a may-NaN/unbounded coordinate can land anywhere.
+        let df = compile(&json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": {"type": "blend_offset"},
+                "points": [
+                    {"location": -1.0, "derivative": 0.0, "value": 5.0},
+                    {"location": 0.0, "derivative": 0.0, "value": 6.0},
+                    {"location": 1.0, "derivative": 0.0, "value": 7.0},
+                ],
+            }
+        }));
+        assert_eq!(df.graph_reduction_stats().spline_points_dropped, 0);
+        assert!(matches!(df.node(df.root()), Node::Spline(_)));
+    }
+
+    #[test]
+    fn blend_nodes_depend_on_xz_not_y() {
+        // BlendAlpha/BlendOffset read the chunk's blend samples at the block
+        // column `(x, z)` (`Blender`): they must be X/Z-dependent so Y-invariant
+        // batching never hoists them, but provably Y-independent.
+        for ty in ["blend_alpha", "blend_offset"] {
+            let df = compile(&json!({"type": ty}));
+            let root = df.root();
+            assert!(df.depends_on_axis(root, Axis::X), "{ty}");
+            assert!(df.depends_on_axis(root, Axis::Z), "{ty}");
+            assert!(!df.depends_on_axis(root, Axis::Y), "{ty}");
+            assert!(df.is_y_independent(), "{ty}");
+            // The no-blender point value is still the vanilla fallback.
+            assert_eq!(eval(&df, 3, 99, 7), if ty == "blend_alpha" { 1.0 } else { 0.0 });
+        }
+        // A parent wrapping a blend node inherits X/Z, never Y.
+        let df = compile(&json!({
+            "type": "add",
+            "left": {"type": "blend_alpha"},
+            "right": {"type": "blend_offset"},
+        }));
+        let root = df.root();
+        assert!(df.depends_on_axis(root, Axis::X));
+        assert!(df.depends_on_axis(root, Axis::Z));
+        assert!(df.is_y_independent());
+    }
+
+    #[test]
+    fn stored_bounds_are_sanitized_and_widened() {
+        // A finite constant's stored interval strictly contains the value (widened) —
+        // and stays within a few ulps of it.
+        let df = compile(&json!(5.0));
+        let root = df.root();
+        let (lo, hi) = (df.min_value(root), df.max_value(root));
+        assert!(lo < 5.0 && hi > 5.0, "({lo}, {hi})");
+        assert!(5.0 - lo < 1e-5 && hi - 5.0 < 1e-5, "({lo}, {hi})");
+
+        // sqrt(-1) folds to a NaN constant; its bounds sanitize to the full range,
+        // never to a finite interval that would mislead a pruning decision.
+        let df = compile(&json!({"type": "sqrt", "input": -1.0}));
+        let root = df.root();
+        assert_eq!(df.min_value(root), f32::NEG_INFINITY);
+        assert_eq!(df.max_value(root), f32::INFINITY);
+        assert!(eval(&df, 0, 0, 0).is_nan());
+
+        // pow with a constant exponent gets real bounds; a variable exponent is ±inf.
+        let df = compile(&json!({
+            "type": "pow", "base": gradient("x", 0.0, 2.0), "exponent": 2.0
+        }));
+        let root = df.root();
+        assert!(df.max_value(root) >= 4.0, "hi={}", df.max_value(root));
+        assert!(df.min_value(root) <= 0.0, "lo={}", df.min_value(root));
+        assert_eq!(eval(&df, 10, 0, 0), 4.0);
+
+        let df = compile(&json!({
+            "type": "pow", "base": gradient("x", 0.0, 2.0), "exponent": gradient("x", 0.0, 2.0)
+        }));
+        assert_eq!(df.max_value(df.root()), f32::INFINITY);
     }
 }

@@ -376,7 +376,89 @@ fn unbreakable_armor_takes_no_wear_when_hurt() {
     c.sync(&mut srv, 4);
     assert!(damage_at(&mut srv, name, 5) > 0, "control: the breakable helmet wears from the hit");
     assert_eq!(damage_at(&mut srv, name, 6), 0, "the unbreakable chestplate takes no armour wear");
-    assert_eq!(counts.item_damage.load(Ordering::SeqCst), 0, "armour wear never fires PlayerItemDamageEvent");
+    assert_eq!(
+        counts.item_damage.load(Ordering::SeqCst),
+        1,
+        "only the breakable helmet reaches PlayerItemDamageEvent (armour wear fires it too, \
+         like held/shield wear); the unbreakable chestplate's zero outcome never does"
+    );
+}
+
+/// `PlayerItemDamageEvent` — a cancelled write stops BOTH armour wear
+/// (`doHurtEquipment`, 1 point from the hit) and thorns wear
+/// (`ChangeItemDamage`, 2 points on the same piece) on the victim, exactly
+/// like held/shield wear. The control hit (same mode allowing) lands the
+/// full 1 + 2, proving the cancel — not a missing thorns roll — held it at 0.
+#[test]
+fn cancelled_item_damage_blocks_armor_and_thorns_wear() {
+    let (mut srv, counts) = boot();
+    install(&mut srv, true, item_damage_mask(), &counts);
+    let (a_name, v_name) = ("SeamThornA", "SeamThornV");
+    let mut a = FakeClient::connect(&mut srv, a_name);
+    let mut v = FakeClient::connect(&mut srv, v_name);
+    srv.tp(a_name, 0.5, 201.0, 0.5);
+    srv.tp(v_name, 2.5, 201.0, 0.5);
+    a.sync(&mut srv, 6);
+    v.sync(&mut srv, 6);
+    srv.give(a_name, "diamond_sword", 1);
+    a.hold(&mut srv, "diamond_sword");
+    srv.cmd(&format!(
+        "give {v_name} minecraft:diamond_chestplate[enchantments={{thorns:10}}] 1"
+    ));
+    v.sync(&mut srv, 4);
+    v.equip_armor(&mut srv, "diamond_chestplate", 6);
+    v.sync(&mut srv, 4);
+    let held = 36 + srv.player_mut(a_name).inventory.selected as usize;
+    let full_hit = |srv: &mut TestServer, a: &mut FakeClient, v: &mut FakeClient| {
+        a.sync(srv, 15);
+        a.look_at(
+            srv,
+            mc_data::math::Vec3 {
+                x: 2.5,
+                y: 202.2,
+                z: 0.5,
+            },
+        );
+        let veid = srv.eid(v_name);
+        a.attack(srv, veid);
+        v.sync(srv, 12);
+        a.sync(srv, 4);
+    };
+
+    let chest0 = damage_at(&mut srv, v_name, 6);
+    let sword0 = damage_at(&mut srv, a_name, held);
+    full_hit(&mut srv, &mut a, &mut v);
+    assert_eq!(
+        damage_at(&mut srv, v_name, 6) - chest0,
+        0,
+        "cancelled armour + thorns wear keeps the chestplate undamaged"
+    );
+    assert_eq!(
+        damage_at(&mut srv, a_name, held) - sword0,
+        0,
+        "cancelled held wear keeps the sword undamaged"
+    );
+    assert!(
+        counts.item_damage.load(Ordering::SeqCst) >= 2,
+        "armour wear and thorns wear both reached the ItemDamage hook"
+    );
+
+    // Control: the same hit allowing lands armour 1 + thorns 2 (no double
+    // wear from the gate — the outcome is written exactly once).
+    install(&mut srv, false, item_damage_mask(), &counts);
+    let chest1 = damage_at(&mut srv, v_name, 6);
+    let sword1 = damage_at(&mut srv, a_name, held);
+    full_hit(&mut srv, &mut a, &mut v);
+    assert_eq!(
+        damage_at(&mut srv, v_name, 6) - chest1,
+        3,
+        "allowed armour (1) + thorns (2) wear lands once each"
+    );
+    assert_eq!(
+        damage_at(&mut srv, a_name, held) - sword1,
+        1,
+        "allowed held wear lands once"
+    );
 }
 
 /// `Item.mineBlock` → `hurtAndBreak(1)` (`ItemStack`): an unbreakable shovel keeps damage 0 and fires no

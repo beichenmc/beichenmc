@@ -509,3 +509,211 @@ fn a_spectator_inside_a_cactus_is_not_hurt() {
     srv.tick_n(6);
     assert_eq!(srv.player(N).health, before);
 }
+
+#[test]
+fn ordinary_terrain_step_on_is_noop_and_never_populates_probe_scratch() {
+    let (mut srv, mut c) = boot();
+    let stone = BlockPos::new(0, 201, 0);
+    place(&mut srv, stone, "minecraft:stone", &[]);
+    srv.tick_n(2);
+    stand_on(&mut srv, &mut c, stone);
+    let eid = srv.eid(N);
+    let health_before = srv.player(N).health;
+    srv.player_mut(N).delta = mc_data::math::Vec3::new(0.2, 0.0, -0.1);
+    srv.player_mut(N).on_ground = true;
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(srv.player(N).health, health_before);
+    assert_eq!(
+        srv.player(N).delta,
+        mc_data::math::Vec3::new(0.2, 0.0, -0.1),
+        "ordinary terrain leaves velocity untouched"
+    );
+    assert!(
+        srv.server.0.worlds.probe_scratch.is_empty(),
+        "level_ctx / step_on must never eagerly populate probe_scratch"
+    );
+}
+
+#[test]
+fn slime_block_damps_low_dy_only_and_sneaking_skips() {
+    let (mut srv, _c) = boot();
+    let slime = BlockPos::new(0, 201, 0);
+    place(&mut srv, slime, "minecraft:slime_block", &[]);
+    let eid = srv.eid(N);
+    srv.tp(N, 0.5, 202.0, 0.5);
+
+    // Low |dy| and not sneaking => damped by 0.4 + |dy| * 0.2.
+    {
+        let p = srv.player_mut(N);
+        p.on_ground = true;
+        p.input_shift = false;
+        p.delta = mc_data::math::Vec3::new(1.0, -0.05, -0.5);
+    }
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    let expected_scale = 0.4 + 0.05 * 0.2;
+    let d = srv.player(N).delta;
+    assert!((d.x - expected_scale).abs() < 1e-9, "x damped: got {}", d.x);
+    assert!((d.z - (-0.5 * expected_scale)).abs() < 1e-9, "z damped: got {}", d.z);
+    assert!((d.y - (-0.05)).abs() < 1e-9, "y unchanged: got {}", d.y);
+
+    // High |dy| (>= 0.1) => no horizontal damping.
+    {
+        let p = srv.player_mut(N);
+        p.on_ground = true;
+        p.input_shift = false;
+        p.delta = mc_data::math::Vec3::new(1.0, -0.2, -0.5);
+    }
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(srv.player(N).delta, mc_data::math::Vec3::new(1.0, -0.2, -0.5));
+
+    // Low |dy| while sneaking => no horizontal damping.
+    {
+        let p = srv.player_mut(N);
+        p.on_ground = true;
+        p.input_shift = true;
+        p.delta = mc_data::math::Vec3::new(1.0, -0.02, -0.5);
+    }
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(srv.player(N).delta, mc_data::math::Vec3::new(1.0, -0.02, -0.5));
+}
+
+#[test]
+fn redstone_ore_and_deepslate_redstone_ore_respect_sneaking_and_lit_state() {
+    for ore_name in ["minecraft:redstone_ore", "minecraft:deepslate_redstone_ore"] {
+        let (mut srv, _c) = boot();
+        let ore = BlockPos::new(0, 201, 0);
+        place(&mut srv, ore, ore_name, &[("lit", "false")]);
+        let eid = srv.eid(N);
+        srv.tp(N, 0.5, 202.0, 0.5);
+
+        // Sneaking over unlit ore keeps lit=false.
+        {
+            let p = srv.player_mut(N);
+            p.on_ground = true;
+            p.input_shift = true;
+        }
+        beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+        assert_eq!(
+            srv.server.overworld().world.block_state(ore).property("lit"),
+            Some("false"),
+            "{ore_name}: sneaking must not light ore"
+        );
+
+        // Standing normally lights ore to lit=true.
+        {
+            let p = srv.player_mut(N);
+            p.on_ground = true;
+            p.input_shift = false;
+        }
+        beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+        assert_eq!(
+            srv.server.overworld().world.block_state(ore).property("lit"),
+            Some("true"),
+            "{ore_name}: non-sneaking step must light ore"
+        );
+
+        // Standing on already-lit ore stays lit=true without error.
+        beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+        assert_eq!(
+            srv.server.overworld().world.block_state(ore).property("lit"),
+            Some("true"),
+            "{ore_name}: already-lit ore stays lit"
+        );
+    }
+}
+
+#[test]
+fn sneaking_on_turtle_egg_spares_it_even_on_winning_rng() {
+    let (mut srv, _c) = boot();
+    let egg = BlockPos::new(0, 201, 0);
+    place(&mut srv, egg, "minecraft:turtle_egg", &[("eggs", "1")]);
+    let eid = srv.eid(N);
+    srv.tp(N, 0.5, 202.0, 0.5);
+    let rng = (0..)
+        .map(mc_random::LegacyRandomSource::new)
+        .find(|seed| {
+            let mut random = *seed;
+            random.next_int_bound(100) == 0
+        })
+        .expect("a seed whose first draw breaks the egg");
+
+    // Sneaking spares the egg even with the winning RNG seed.
+    srv.server.overworld_mut().world_ticks.random = rng;
+    {
+        let p = srv.player_mut(N);
+        p.on_ground = true;
+        p.input_shift = true;
+    }
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(srv.block_name(egg), "minecraft:turtle_egg");
+
+    // Standing normally with the same seed breaks it.
+    srv.server.overworld_mut().world_ticks.random = rng;
+    {
+        let p = srv.player_mut(N);
+        p.on_ground = true;
+        p.input_shift = false;
+    }
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(srv.block_name(egg), "minecraft:air");
+}
+
+#[test]
+fn standing_on_a_calibrated_sculk_sensor_respects_vanish_and_activates() {
+    let (mut srv, mut c) = boot();
+    let sensor = BlockPos::new(0, 201, 0);
+    place(&mut srv, sensor, "minecraft:calibrated_sculk_sensor", &[]);
+    srv.tick_n(2);
+    let uuid = srv.player(N).identity.uuid;
+
+    // Vanished player does not trigger calibrated sculk sensor.
+    srv.server.set_hidden_by_default(uuid, true);
+    stand_on(&mut srv, &mut c, sensor);
+    srv.tick_n(6);
+    assert_eq!(sensor_phase(&srv, sensor), "inactive");
+
+    // Unvanished player triggers calibrated sculk sensor with STEP frequency 1.
+    srv.server.set_hidden_by_default(uuid, false);
+    stand_on(&mut srv, &mut c, sensor);
+    let mut activated = false;
+    for _ in 0..10 {
+        srv.tick();
+        if sensor_phase(&srv, sensor) == "active" {
+            activated = true;
+            break;
+        }
+    }
+    assert!(activated, "calibrated sculk sensor activates on step");
+    assert_eq!(sensor_frequency(&srv, sensor), 1);
+}
+
+#[test]
+fn level_ctx_reads_live_player_state_without_probe_scratch() {
+    let (mut srv, _c) = boot();
+    let eid = srv.eid(N);
+    srv.tp(N, 32.5, 201.0, 48.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+
+    {
+        let mut ctx = srv.server.level_ctx(LevelId::OVERWORLD);
+        assert!(ctx.probes.is_none(), "live level_ctx must not allocate/attach probe_scratch");
+        assert!(ctx.any_player(&mut |p| p.eid == eid && p.chunk == mc_data::math::ChunkPos::new(2, 3)));
+        let mut chunks = Vec::new();
+        ctx.for_each_player_chunk(&mut |cp| chunks.push(cp));
+        assert!(chunks.contains(&mc_data::math::ChunkPos::new(2, 3)));
+
+        // Mutate the player's position mid-LevelCtx and verify live queries see the new chunk immediately.
+        ctx.players_mut()
+            .get_mut(&eid)
+            .unwrap()
+            .pos = mc_data::math::Vec3::new(64.5, 201.0, 80.5);
+        assert!(ctx.any_player(&mut |p| p.eid == eid && p.chunk == mc_data::math::ChunkPos::new(4, 5)));
+        let mut moved_chunks = Vec::new();
+        ctx.for_each_player_chunk(&mut |cp| moved_chunks.push(cp));
+        assert!(moved_chunks.contains(&mc_data::math::ChunkPos::new(4, 5)));
+    }
+    assert!(
+        srv.server.0.worlds.probe_scratch.is_empty(),
+        "probe_scratch must remain empty across live level_ctx calls"
+    );
+}

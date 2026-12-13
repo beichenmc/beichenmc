@@ -1446,6 +1446,16 @@ pub mod team_nametag {
     });
 }
 
+/// Optional versioned player skin-masking extension (presentation-only
+/// `textures` suppression in player-info entries).
+pub mod skin_mask {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-skin-mask",
+        imports: { default: trappable },
+    });
+}
+
 /// Optional capability-gated off-tick UDP socket extension.
 pub mod udp {
     wasmtime::component::bindgen!({
@@ -1486,6 +1496,19 @@ pub mod damage {
 
 pub use damage::exports::beichenmc::damage::damage::Receipt as DamageReceipt;
 
+/// Optional synchronous gate for enchanting-table preview offers
+/// (`beichenmc:enchant@0.1.0`). One call carries every button's offer
+/// and returns one verdict per offer; guests that omit the export keep
+/// vanilla previews at zero cost.
+pub mod enchant {
+    wasmtime::component::bindgen!({
+        world: "enchant-extension",
+        path: "wit-enchant",
+    });
+}
+
+pub use enchant::exports::beichenmc::enchant::enchant::PreviewOffer as EnchantPreviewOffer;
+
 /// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
 /// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
 /// `on-block-spread`). Zero overhead and zero ABI breakage for legacy guests.
@@ -1503,6 +1526,16 @@ pub mod db_write {
         world: "extension",
         path: "wit-db-write",
         imports: { default: trappable },
+    });
+}
+
+/// Optional guest export (`beichenmc:hot-restart@0.1.0`) for stateful
+/// zero-drop hot restarts (`on-hot-save` / `on-hot-restore`). Unmodified
+/// guests continue running the v1 `on-disable`/`on-enable` lifecycle.
+pub mod hot_restart {
+    wasmtime::component::bindgen!({
+        world: "hot-restart-extension",
+        path: "wit-hot-restart",
     });
 }
 
@@ -1568,6 +1601,7 @@ use fast_batch::beichenmc::fast_batch::fast_host as fast_host_wit;
 use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
 use runtime_tuning::beichenmc::runtime_tuning::runtime_tuning as runtime_tuning_wit;
+use skin_mask::beichenmc::skin_mask::skin_mask as skin_mask_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
@@ -1633,6 +1667,131 @@ pub use tick_batch::exports::beichenmc::tick_batch::tick_batch::{
 
 const TICK_BATCH_EXPORT_IFACE: &str = "beichenmc:tick-batch/tick-batch@0.1.0";
 const BLOCK_PHYSICS_EXPORT_IFACE: &str = "beichenmc:block-physics/block-physics@0.1.0";
+const HOT_RESTART_EXPORT_IFACE: &str = "beichenmc:hot-restart/hot-restart@0.1.0";
+
+/// Maximum serialized hot-restart state blob accepted per WASM plugin (4 MiB).
+pub const MAX_PLUGIN_HOT_STATE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of per-plugin hot-restart state entries carried in one
+/// handoff snapshot. Bounds the aggregate against a guest (or native mode)
+/// returning an unbounded entry list.
+pub const MAX_PLUGIN_HOT_STATES: usize = 256;
+
+/// Maximum aggregate bytes of all per-plugin hot-restart state entries in
+/// one handoff (64 MiB; the snapshot envelope itself is capped separately
+/// by `beichen-hot-restart`).
+pub const MAX_PLUGIN_HOT_STATES_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Sanitize `(plugin_id, state)` hot-restart pairs before they enter (save
+/// path) or are applied from (restore path) a handoff snapshot.
+///
+/// Deterministic and order-preserving: entries are scanned in input order
+/// and dropped (with a warning) when the plugin id is empty, the blob
+/// exceeds [`MAX_PLUGIN_HOT_STATE_BYTES`], the id already produced a kept
+/// entry (first valid entry wins), [`MAX_PLUGIN_HOT_STATES`] entries were
+/// already kept, or keeping the entry would exceed
+/// [`MAX_PLUGIN_HOT_STATES_TOTAL_BYTES`] (a later smaller entry may still
+/// fit). Empty blobs are valid state and are kept. The output is exactly
+/// what `on-hot-restore` consumers receive, so a
+/// save -> sanitize -> restore roundtrip is byte-identical for every kept
+/// plugin and in the original save order.
+pub fn sanitize_plugin_hot_states(states: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for (id, state) in states {
+        if id.is_empty() {
+            tracing::warn!("dropping hot-restart plugin state with empty plugin id");
+            continue;
+        }
+        if state.len() > MAX_PLUGIN_HOT_STATE_BYTES {
+            tracing::warn!(
+                plugin = %id,
+                bytes = state.len(),
+                cap = MAX_PLUGIN_HOT_STATE_BYTES,
+                "dropping oversized hot-restart plugin state"
+            );
+            continue;
+        }
+        if seen.contains(&id) {
+            tracing::warn!(
+                plugin = %id,
+                "dropping duplicate hot-restart plugin state; first entry wins"
+            );
+            continue;
+        }
+        if out.len() >= MAX_PLUGIN_HOT_STATES {
+            tracing::warn!(
+                plugin = %id,
+                cap = MAX_PLUGIN_HOT_STATES,
+                "dropping hot-restart plugin state beyond entry cap"
+            );
+            continue;
+        }
+        match total.checked_add(state.len()) {
+            Some(next) if next <= MAX_PLUGIN_HOT_STATES_TOTAL_BYTES => total = next,
+            _ => {
+                tracing::warn!(
+                    plugin = %id,
+                    bytes = state.len(),
+                    cap = MAX_PLUGIN_HOT_STATES_TOTAL_BYTES,
+                    "dropping hot-restart plugin state beyond aggregate cap"
+                );
+                continue;
+            }
+        }
+        seen.insert(id.clone());
+        out.push((id, state));
+    }
+    out
+}
+
+/// First valid hot-restart blob for `plugin_id` in `states`, using the same
+/// per-entry rules as [`sanitize_plugin_hot_states`] (empty ids and
+/// oversized blobs skipped, first valid entry per id wins) without cloning
+/// payloads. Aggregate entry/total caps are enforced when the snapshot is
+/// assembled (save path); this lookup is the restore-side selection.
+pub fn plugin_hot_state_for<'a>(
+    states: &'a [(String, Vec<u8>)],
+    plugin_id: &str,
+) -> Option<&'a [u8]> {
+    if plugin_id.is_empty() {
+        return None;
+    }
+    states
+        .iter()
+        .find(|(id, state)| {
+            !id.is_empty() && id == plugin_id && state.len() <= MAX_PLUGIN_HOT_STATE_BYTES
+        })
+        .map(|(_, state)| state.as_slice())
+}
+
+/// Probe an already-instantiated plugin component for the optional
+/// `beichenmc:hot-restart/hot-restart@0.1.0` export. Returns `None` silently
+/// for guests that do not export the interface.
+fn probe_hot_restart_extension<T>(
+    mut store: impl wasmtime::AsContextMut<Data = T>,
+    instance: &wasmtime::component::Instance,
+    plugin: &str,
+) -> Option<hot_restart::HotRestartExtension> {
+    let has_export = instance
+        .get_export_index(&mut store, None, HOT_RESTART_EXPORT_IFACE)
+        .is_some();
+    if !has_export {
+        return None;
+    }
+    match hot_restart::HotRestartExtension::new(&mut store, instance) {
+        Ok(ext) => Some(ext),
+        Err(err) => {
+            tracing::warn!(
+                plugin = %plugin,
+                iface = HOT_RESTART_EXPORT_IFACE,
+                "plugin exports optional hot-restart interface with incompatible signature ({err:#}); ignoring"
+            );
+            None
+        }
+    }
+}
 
 /// Probe an already-instantiated plugin component for the optional
 /// `beichenmc:block-physics/block-physics@0.1.0` export. Returns `None`
@@ -1742,6 +1901,7 @@ pub trait PluginCtx:
     + db_write_wit::Host
     + runtime_tuning_wit::Host
     + team_nametag_wit::Host
+    + skin_mask_wit::Host
     + udp_wit::Host
     + world_nbt_wit::Host
     + wit::bossbar::Host
@@ -1781,6 +1941,7 @@ impl<T> PluginCtx for T where
         + db_write_wit::Host
         + runtime_tuning_wit::Host
         + team_nametag_wit::Host
+        + skin_mask_wit::Host
         + udp_wit::Host
         + world_nbt_wit::Host
         + wit::bossbar::Host
@@ -2308,8 +2469,12 @@ struct LoadedPlugin<C: 'static> {
     /// Optional `beichenmc:block-physics@0.1.0` guest export (`None` for legacy guests).
     block_physics: Option<block_physics::BlockPhysicsExtension>,
     damage: Option<damage::DamageExtension>,
+    /// Optional `beichenmc:enchant@0.1.0` guest export (`None` for legacy guests).
+    enchant: Option<enchant::EnchantExtension>,
     /// Whether `store.call_hook(...)` has been installed (lazy: only when profiling is enabled).
     call_hook_installed: bool,
+    /// Optional `beichenmc:hot-restart@0.1.0` guest export (`None` for legacy guests).
+    hot_restart: Option<hot_restart::HotRestartExtension>,
     name: String,
     file: PathBuf,
     /// Monotonic load generation assigned on each install/reload so replacing a plugin
@@ -2360,6 +2525,8 @@ pub struct PluginHost<C: 'static> {
     has_block_physics: bool,
     /// Cached `any_supports_damage_receipts` flag (updated in `rebuild_enabled_kinds`).
     has_damage_receipts: bool,
+    /// Cached `any_supports_enchant_offers` flag (updated in `rebuild_enabled_kinds`).
+    has_enchant_offers: bool,
     /// Monotonic generation assigned to each loaded plugin instance.
     next_load_gen: u64,
     /// Enabled, unmuted `PlayerPortal` handlers as `(plugin_idx, load_gen, handler_id)`.
@@ -2463,6 +2630,7 @@ impl<C: PluginCtx> PluginHost<C> {
         db_write_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         runtime_tuning_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        skin_mask_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::server::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -2525,6 +2693,7 @@ impl<C: PluginCtx> PluginHost<C> {
             has_tick_batch: false,
             has_block_physics: false,
             has_damage_receipts: false,
+            has_enchant_offers: false,
             next_load_gen: 1,
             portal_handlers: Vec::new(),
             portal_handler_version: 1,
@@ -3180,8 +3349,18 @@ impl<C: PluginCtx> PluginHost<C> {
         } else {
             None
         };
+        const ENCHANT_IFACE: &str = "beichenmc:enchant/enchant@0.1.0";
+        let enchant = if instance
+            .get_export_index(&mut store, None, ENCHANT_IFACE)
+            .is_some()
+        {
+            Some(enchant::EnchantExtension::new(&mut store, &instance)?)
+        } else {
+            None
+        };
         let tick_batch = probe_tick_batch_extension(&mut store, &instance, &name);
         let block_physics = probe_block_physics_extension(&mut store, &instance, &name);
+        let hot_restart = probe_hot_restart_extension(&mut store, &instance, &name);
         store.data_mut().drain_stdio();
 
         // `on-enable` is the handler-registration window. Re-arm the load
@@ -3220,6 +3399,7 @@ impl<C: PluginCtx> PluginHost<C> {
             file = %file.display(),
             tick_batch = tick_batch.is_some(),
             block_physics = block_physics.is_some(),
+            hot_restart = hot_restart.is_some(),
             "wasm plugin loaded"
         );
         let load_gen = self.next_load_gen;
@@ -3230,7 +3410,9 @@ impl<C: PluginCtx> PluginHost<C> {
             tick_batch,
             block_physics,
             damage,
+            enchant,
             call_hook_installed,
+            hot_restart,
             name,
             file: file.to_path_buf(),
             load_gen,
@@ -3302,6 +3484,7 @@ impl<C: PluginCtx> PluginHost<C> {
             has_tick_batch: &mut self.has_tick_batch,
             has_block_physics: &mut self.has_block_physics,
             has_damage_receipts: &mut self.has_damage_receipts,
+            has_enchant_offers: &mut self.has_enchant_offers,
             portal_handlers: &mut self.portal_handlers,
             portal_handler_version: &mut self.portal_handler_version,
             listen_version: &mut self.listen_version,
@@ -3319,6 +3502,7 @@ impl<C: PluginCtx> PluginHost<C> {
                         has_tick_batch: p.tick_batch.is_some(),
                         has_block_physics: p.block_physics.is_some(),
                         has_damage_receipts: p.damage.is_some(),
+                        has_enchant_offers: p.enchant.is_some(),
                     }
                 })
             },
@@ -3776,6 +3960,53 @@ impl<C: PluginCtx> PluginHost<C> {
         self.has_damage_receipts
     }
 
+    /// Consulted on listener-mask rebuild, never on a per-preview scan of all loaded guests (O(1) cached).
+    #[inline]
+    pub fn any_supports_enchant_offers(&self) -> bool {
+        self.has_enchant_offers
+    }
+
+    /// Synchronous enchanting-preview gate: one guest call per exporting
+    /// plugin carrying every offer, verdicts AND-folded per slot (any
+    /// `false` vetoes that slot; a short or errored reply contributes no
+    /// vetoes). With no exporting guest the caller never reaches here —
+    /// and if it does, every offer is allowed (vanilla).
+    pub fn dispatch_enchant_offers(&mut self, offers: &[EnchantPreviewOffer]) -> Vec<bool> {
+        let mut verdicts = vec![true; offers.len()];
+        if offers.is_empty() || !self.has_enchant_offers {
+            return verdicts;
+        }
+        let metered = self.limits.fuel_per_call.is_some();
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins[i].as_mut().filter(|p| p.enabled) else {
+                continue;
+            };
+            let Some(ext) = &p.enchant else { continue };
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let result = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                ext.beichenmc_enchant_enchant()
+                    .call_enchant_offers_allowed(&mut p.store, offers)
+            };
+            match result {
+                Ok(replies) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "enchant:offers".into(), &mut p.store);
+                    }
+                    p.store.data_mut().drain_stdio();
+                    for (slot, verdict) in verdicts.iter_mut().zip(replies.iter()) {
+                        if !*verdict {
+                            *slot = false;
+                        }
+                    }
+                }
+                Err(e) => self.disable(i, format!("enchant-offers-allowed trapped: {e:#}")),
+            }
+        }
+        verdicts
+    }
+
     pub fn dispatch_damage_committed(&mut self, hit: &DamageReceipt) {
         let metered = self.limits.fuel_per_call.is_some();
         for i in 0..self.plugins.len() {
@@ -3797,6 +4028,112 @@ impl<C: PluginCtx> PluginHost<C> {
                     p.store.data_mut().drain_stdio();
                 }
                 Err(e) => self.disable(i, format!("on-committed trapped: {e:#}")),
+            }
+        }
+    }
+
+    /// Invoke `beichenmc:hot-restart@0.1.0` `on-hot-save()` on every enabled
+    /// plugin that exports it. Traps, errors, or oversized blobs (> 4 MiB) are
+    /// logged and skipped safely so the hot restart continues cleanly.
+    pub fn save_hot_restart_states(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for p in self.plugins.iter_mut().flatten() {
+            if !p.enabled {
+                continue;
+            }
+            let Some(ref ext) = p.hot_restart else {
+                continue;
+            };
+            Self::arm(&p.limits, self.limits.fuel_per_call.is_some(), &mut p.store, p.limits.load_budget);
+            match ext
+                .beichenmc_hot_restart_hot_restart()
+                .call_on_hot_save(&mut p.store)
+            {
+                Ok(Ok(bytes)) => {
+                    p.store.data_mut().drain_stdio();
+                    if bytes.len() > MAX_PLUGIN_HOT_STATE_BYTES {
+                        tracing::warn!(
+                            plugin = %p.name,
+                            bytes = bytes.len(),
+                            cap = MAX_PLUGIN_HOT_STATE_BYTES,
+                            "plugin on-hot-save state exceeds size cap; dropping state"
+                        );
+                    } else {
+                        out.push((p.name.clone(), bytes));
+                    }
+                }
+                Ok(Err(msg)) => {
+                    p.store.data_mut().drain_stdio();
+                    tracing::warn!(
+                        plugin = %p.name,
+                        error = %msg,
+                        "plugin on-hot-save returned error; continuing without saved state"
+                    );
+                }
+                Err(e) => {
+                    p.store.data_mut().drain_stdio();
+                    tracing::warn!(
+                        plugin = %p.name,
+                        error = %format!("{e:#}"),
+                        "plugin on-hot-save trapped; continuing without saved state"
+                    );
+                }
+            }
+        }
+        // Bound the aggregate (entry count / total bytes / duplicate ids)
+        // on top of the per-blob cap enforced above, in plugin load order.
+        sanitize_plugin_hot_states(out)
+    }
+
+    /// Invoke `beichenmc:hot-restart@0.1.0` `on-hot-restore(state)` on every
+    /// enabled plugin whose name matches an entry in `states`. Dispatch
+    /// follows plugin load order (not snapshot order); per plugin the first
+    /// valid entry wins and oversized blobs are skipped (see
+    /// [`plugin_hot_state_for`]). Plugins without a matching entry are not
+    /// called, so legacy guests keep their fresh `on-enable` state.
+    pub fn restore_hot_restart_states(&mut self, states: &[(String, Vec<u8>)]) {
+        if states.is_empty() {
+            return;
+        }
+        for p in self.plugins.iter_mut().flatten() {
+            if !p.enabled {
+                continue;
+            }
+            let Some(ref ext) = p.hot_restart else {
+                continue;
+            };
+            let Some(state) = plugin_hot_state_for(states, &p.name) else {
+                continue;
+            };
+            Self::arm(&p.limits, self.limits.fuel_per_call.is_some(), &mut p.store, p.limits.load_budget);
+            match ext
+                .beichenmc_hot_restart_hot_restart()
+                .call_on_hot_restore(&mut p.store, state)
+            {
+                Ok(Ok(())) => {
+                    p.store.data_mut().drain_stdio();
+                    tracing::info!(
+                        plugin = %p.name,
+                        bytes = state.len(),
+                        "restored WASM plugin hot-restart state"
+                    );
+                }
+                Ok(Err(msg)) => {
+                    p.store.data_mut().drain_stdio();
+                    tracing::warn!(
+                        plugin = %p.name,
+                        error = %msg,
+                        "plugin on-hot-restore returned error"
+                    );
+                }
+                Err(e) => {
+                    p.store.data_mut().drain_stdio();
+                    tracing::warn!(
+                        plugin = %p.name,
+                        error = %format!("{e:#}"),
+                        "plugin on-hot-restore trapped"
+                    );
+                }
             }
         }
     }
@@ -4342,6 +4679,7 @@ struct PluginListenMeta {
     has_tick_batch: bool,
     has_block_physics: bool,
     has_damage_receipts: bool,
+    has_enchant_offers: bool,
 }
 
 struct ListenSnapshot<'a> {
@@ -4351,6 +4689,7 @@ struct ListenSnapshot<'a> {
     has_tick_batch: &'a mut bool,
     has_block_physics: &'a mut bool,
     has_damage_receipts: &'a mut bool,
+    has_enchant_offers: &'a mut bool,
     portal_handlers: &'a mut Vec<(usize, u64, u32)>,
     portal_handler_version: &'a mut u64,
     listen_version: &'a mut u64,
@@ -4373,9 +4712,11 @@ fn recompute_listen_snapshot(
 
     let prev_block_physics = *snap.has_block_physics;
     let prev_damage_receipts = *snap.has_damage_receipts;
+    let prev_enchant_offers = *snap.has_enchant_offers;
     let mut any_tick_batch = false;
     let mut any_block_physics = false;
     let mut any_damage_receipts = false;
+    let mut any_enchant_offers = false;
     for idx in 0..plugin_slots {
         if let Some(p) = meta_of(idx)
             && p.enabled
@@ -4383,11 +4724,13 @@ fn recompute_listen_snapshot(
             any_tick_batch |= p.has_tick_batch;
             any_block_physics |= p.has_block_physics;
             any_damage_receipts |= p.has_damage_receipts;
+            any_enchant_offers |= p.has_enchant_offers;
         }
     }
     *snap.has_tick_batch = any_tick_batch;
     *snap.has_block_physics = any_block_physics;
     *snap.has_damage_receipts = any_damage_receipts;
+    *snap.has_enchant_offers = any_enchant_offers;
 
     for h in handlers {
         if !h.listening {
@@ -4433,6 +4776,7 @@ fn recompute_listen_snapshot(
     if kinds_changed
         || portal_changed
         || *snap.has_damage_receipts != prev_damage_receipts
+        || *snap.has_enchant_offers != prev_enchant_offers
         || *snap.has_block_physics != prev_block_physics
     {
         *snap.listen_version = snap.listen_version.wrapping_add(1);
@@ -4681,6 +5025,100 @@ mod tests {
         assert!(
             probe_tick_batch_extension(&mut store, &instance, "legacy").is_none(),
             "component without beichenmc:tick-batch export must cleanly probe None"
+        );
+        assert!(
+            probe_hot_restart_extension(&mut store, &instance, "legacy").is_none(),
+            "component without beichenmc:hot-restart export must cleanly probe None"
+        );
+    }
+
+    #[test]
+    fn hot_restart_sanitize_roundtrips_in_order_and_bounds_each_edge() {
+        // Save -> sanitize -> restore-selection roundtrip: kept entries are
+        // byte-identical and in save order; empty blobs are valid state.
+        let saved: Vec<(String, Vec<u8>)> = vec![
+            ("alpha".into(), b"a-state".to_vec()),
+            ("beta".into(), Vec::new()),
+            ("gamma".into(), vec![7u8; MAX_PLUGIN_HOT_STATE_BYTES]),
+        ];
+        let clean = sanitize_plugin_hot_states(saved.clone());
+        assert_eq!(clean, saved, "valid save output must survive sanitization unchanged");
+        for (id, state) in &clean {
+            assert_eq!(
+                plugin_hot_state_for(&clean, id).map(|b| b.to_vec()),
+                Some(state.clone()),
+                "restore lookup for {id} must return the exact saved bytes"
+            );
+        }
+        assert_eq!(plugin_hot_state_for(&clean, "missing"), None);
+        assert_eq!(plugin_hot_state_for(&clean, ""), None);
+
+        // Empty id and an oversized blob are dropped; a valid entry after
+        // an oversized entry for the same id is NOT shadowed by it.
+        let messy: Vec<(String, Vec<u8>)> = vec![
+            (String::new(), b"nobody".to_vec()),
+            ("alpha".into(), vec![0u8; MAX_PLUGIN_HOT_STATE_BYTES + 1]),
+            ("alpha".into(), b"real-alpha".to_vec()),
+        ];
+        assert_eq!(
+            sanitize_plugin_hot_states(messy.clone()),
+            vec![("alpha".to_string(), b"real-alpha".to_vec())]
+        );
+        assert_eq!(
+            plugin_hot_state_for(&messy, "alpha"),
+            Some(&b"real-alpha"[..]),
+            "oversized first entry must not shadow the valid second entry"
+        );
+    }
+
+    #[test]
+    fn hot_restart_first_valid_entry_wins_and_aggregate_caps_apply() {
+        // Duplicate ids: first valid entry wins on both paths.
+        let dup: Vec<(String, Vec<u8>)> = vec![
+            ("alpha".into(), b"first".to_vec()),
+            ("alpha".into(), b"second".to_vec()),
+            ("beta".into(), b"beta".to_vec()),
+        ];
+        assert_eq!(
+            sanitize_plugin_hot_states(dup.clone()),
+            vec![
+                ("alpha".to_string(), b"first".to_vec()),
+                ("beta".to_string(), b"beta".to_vec()),
+            ]
+        );
+        assert_eq!(plugin_hot_state_for(&dup, "alpha"), Some(&b"first"[..]));
+
+        // Entry-count cap: only the first MAX_PLUGIN_HOT_STATES survive, in order.
+        let many: Vec<(String, Vec<u8>)> = (0..MAX_PLUGIN_HOT_STATES + 3)
+            .map(|i| (format!("p{i}"), vec![i as u8]))
+            .collect();
+        let clean = sanitize_plugin_hot_states(many);
+        assert_eq!(clean.len(), MAX_PLUGIN_HOT_STATES);
+        assert_eq!(clean.first().unwrap().0, "p0");
+        assert_eq!(clean.last().unwrap().0, format!("p{}", MAX_PLUGIN_HOT_STATES - 1));
+
+        // Aggregate cap: entries that fit exactly stay; the entry that would
+        // cross the total is dropped, a later small entry still fits.
+        let chunk = MAX_PLUGIN_HOT_STATE_BYTES; // 4 MiB; 16 of them == 64 MiB cap
+        let mut agg: Vec<(String, Vec<u8>)> = (0..MAX_PLUGIN_HOT_STATES_TOTAL_BYTES / chunk)
+            .map(|i| (format!("big{i}"), vec![1u8; chunk]))
+            .collect();
+        agg.push(("overflow".into(), vec![2u8; chunk]));
+        agg.push(("small".into(), vec![3u8; 8]));
+        // The exact-fit prefix already consumes the whole aggregate, so the
+        // small tail is dropped too; shrink one entry to leave headroom and
+        // confirm the small tail (not the oversized-for-remaining chunk) fits.
+        agg[0].1 = vec![1u8; chunk - 8];
+        agg.push(("tail".into(), vec![4u8; 8]));
+        let clean = sanitize_plugin_hot_states(agg);
+        let mut expected_ids: Vec<String> = (0..MAX_PLUGIN_HOT_STATES_TOTAL_BYTES / chunk)
+            .map(|i| format!("big{i}"))
+            .collect();
+        expected_ids.push("small".to_string());
+        assert_eq!(
+            clean.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            expected_ids,
+            "exact-fit entries and the fitting small tail are kept in order; the crossing chunk is dropped"
         );
     }
 
@@ -5045,6 +5483,7 @@ mod tests {
             has_tick_batch: bool,
             has_block_physics: bool,
             has_damage_receipts: bool,
+            has_enchant_offers: bool,
             portal_handlers: Vec<(usize, u64, u32)>,
             portal_handler_version: u64,
             listen_version: u64,
@@ -5063,6 +5502,7 @@ mod tests {
                     has_tick_batch: &mut self.has_tick_batch,
                     has_block_physics: &mut self.has_block_physics,
                     has_damage_receipts: &mut self.has_damage_receipts,
+                    has_enchant_offers: &mut self.has_enchant_offers,
                     portal_handlers: &mut self.portal_handlers,
                     portal_handler_version: &mut self.portal_handler_version,
                     listen_version: &mut self.listen_version,
@@ -5085,6 +5525,7 @@ mod tests {
             has_tick_batch: false,
             has_block_physics: false,
             has_damage_receipts: false,
+            has_enchant_offers: false,
             portal_handlers: Vec::new(),
             portal_handler_version: 1,
             listen_version: 1,
@@ -5105,6 +5546,7 @@ mod tests {
                 has_tick_batch: false,
                 has_block_physics: false,
                 has_damage_receipts: false,
+                has_enchant_offers: false,
             }),
             None,
         ];
@@ -5136,6 +5578,7 @@ mod tests {
             has_tick_batch: false,
             has_block_physics: false,
             has_damage_receipts: false,
+            has_enchant_offers: false,
         });
         st.recompute(&[h_p0, h_p1], &[], &metas);
         assert_eq!(st.enabled_kinds.as_ref(), &[EventKind::PlayerPortal]);
@@ -5170,5 +5613,16 @@ mod tests {
         st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
         assert!(!st.has_damage_receipts && st.has_block_physics);
         assert_eq!(st.listen_version, 7);
+
+        // 7. Enabling enchant_offers without changing enabled_kinds MUST bump
+        //    listen_version (so EnchantOffers is published immediately).
+        metas[0].as_mut().unwrap().has_enchant_offers = true;
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert!(st.has_enchant_offers);
+        assert_eq!(st.portal_handler_version, 5);
+        assert_eq!(
+            st.listen_version, 8,
+            "enchant_offers change must bump listen_version"
+        );
     }
 }

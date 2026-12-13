@@ -63,7 +63,7 @@ fn block_state_fingerprint() -> u64 {
         let st = BlockState(s);
         h.put(&st.block().0);
         h.put(st.physics());
-        h.put(st.properties());
+        h.put(&st.properties());
         h.put(st.collision_shape());
         h.put(st.outline_shape());
         h.put(st.occlusion_shape());
@@ -88,7 +88,7 @@ fn block_records_fingerprint() -> u64 {
         h.put(&Block::from_name(blk.name()).map(|x| x.0));
         for s in blk.states() {
             let st = BlockState(s);
-            for &(k, v) in st.properties() {
+            for (k, v) in st.properties() {
                 h.put(&st.property(k));
                 h.put(&st.with_property(k, v).map(|x| x.0));
             }

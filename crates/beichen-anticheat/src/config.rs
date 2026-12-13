@@ -35,7 +35,7 @@ pub struct CheckSettings {
     pub enabled: bool,
     /// Per-check override of [`AnticheatConfig::mode`].
     pub mode: Option<Mode>,
-    /// VL added per finding = `weight * severity` (severity is capped at 10).
+    /// VL multiplier. Motion predictions also scale by corroboration and share a tick budget.
     pub weight: f64,
     /// VL at which staff alerts start.
     pub alert_vl: f64,
@@ -598,12 +598,18 @@ impl Default for AnticheatConfig {
 impl AnticheatConfig {
     /// Settings for `check` (the override if present, else the defaults).
     pub fn settings(&self, check: CheckKind) -> CheckSettings {
-        self.checks.get(&check).cloned().unwrap_or_default()
+        self.checks.get(&check).cloned().unwrap_or_else(|| {
+            let mut settings = CheckSettings::default();
+            if matches!(check, CheckKind::Fly | CheckKind::Speed) {
+                settings.decay_per_sec = 1.0;
+            }
+            settings
+        })
     }
 
     /// The effective mode of `check`: `Off` when disabled globally or per check.
     pub fn effective_mode(&self, check: CheckKind) -> Mode {
-        if !self.enabled {
+        if !self.enabled || self.mode == Mode::Off {
             return Mode::Off;
         }
         let s = self.checks.get(&check);

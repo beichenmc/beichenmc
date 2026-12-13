@@ -66,6 +66,7 @@ pub mod potent_sulfur;
 pub mod recipebook;
 pub mod sculk_sensor;
 pub mod shelf;
+pub mod skin_mask;
 pub mod skin_update;
 pub mod sleep;
 pub mod statistics;

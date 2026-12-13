@@ -532,8 +532,19 @@ def run_case(
             snap_before = _host_snapshot(server_cgroup)
             _write_line(client, b"START", "client")
 
+            # Profiled runs split deadline records out of the bounded RESULT
+            # line. The slot sum includes multi-period stalls and wakeup lag.
+            misses = []
+
+            def server_result(line: str) -> bool:
+                if line.startswith("MISS "):
+                    if len(misses) >= ticks:
+                        raise CaseFailure("more missed ticks than measured ticks")
+                    misses.append(json.loads(line[5:]))
+                return _is_result_line(line)
+
             result_line = server_stream.wait_for(
-                _is_result_line,
+                server_result,
                 result_timeout,
                 guard,
                 watched=((client, "client"),),
@@ -546,6 +557,10 @@ def run_case(
                 raise CaseFailure(f"server RESULT is not valid JSON: {exc}") from exc
             if not isinstance(server_metrics, dict):
                 raise CaseFailure(f"server RESULT must be a JSON object: {payload!r}")
+            if "miss_phases" in server_metrics:
+                if sum(row["slots"] for row in misses) != server_metrics["missed_slots"]:
+                    raise CaseFailure("incomplete deadline trace")
+                server_metrics["missed_ticks"] = misses
             if server_metrics.get("backend_threshold") != threshold or server_metrics.get("players") != n:
                 raise CaseFailure("server reported a different compression threshold or player count")
             # Immediately forward STOP; the server stays connected until DONE.

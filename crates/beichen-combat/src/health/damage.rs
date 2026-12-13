@@ -928,18 +928,12 @@ pub fn cause_exhaustion(server: &mut ServerState, eid: i32, amount: f32) {
     if amount <= 0.0 {
         return;
     }
-    let creative = server
-        .players().players
-        .get(&eid)
-        .map(|p| {
-            p.gamemode == beichen_player::GAMEMODE_CREATIVE
-                || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
-        })
-        .unwrap_or(true);
-    if creative {
-        return;
-    }
-    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+    if let Some(p) = server.players.players.get_mut(&eid) {
+        if p.gamemode == beichen_player::GAMEMODE_CREATIVE
+            || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
+        {
+            return;
+        }
         p.food_data.add_exhaustion(amount);
     }
 }
@@ -1429,6 +1423,17 @@ pub fn write_worn_piece(
 ) {
     let Some(trigger) = out.trigger_damage else { return };
     let item_name = before.item.name().to_string();
+    // `PlayerItemDamageEvent` (`ItemStack.hurtAndBreak`): armour
+    // (`doHurtEquipment`) and thorns (`ChangeItemDamage`) wear respect a
+    // cancel exactly like held/shield wear (`hurt_flat_slot`). The outcome
+    // is already rolled, so the gate only drops the write — the processed
+    // amount (`trigger - before`) is read back, never re-rolled (no double
+    // wear, no double Unbreaking roll). A zero outcome returned above, so
+    // unbreakable pieces still never reach the event.
+    let processed = trigger - beichen_menu::damage(before);
+    if !item_damage_allowed(server, eid, &item_name, processed) {
+        return;
+    }
     if server.adv_listening(eid, mc_advancements::TriggerKind::ItemDurabilityChanged) {
         server.adv_item_durability_changed(eid, before, trigger);
     }
@@ -1447,5 +1452,3 @@ pub fn write_worn_piece(
         server.award_item_broken(eid, &item_name);
     }
 }
-
-

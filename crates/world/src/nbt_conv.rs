@@ -1215,6 +1215,17 @@ thread_local! {
 /// clearing `out`) without building an intermediate [`Compound`] DOM tree.
 /// Output bytes are bit-for-bit identical to `mc_nbt::write_named("", &chunk_to_nbt(chunk), out)`.
 pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_nbt::Error> {
+    write_chunk_nbt_bytes_with_ticks(chunk, &chunk.block_ticks, &chunk.fluid_ticks, out)
+}
+
+/// Like [`write_chunk_nbt_bytes`], overriding the emitted `block_ticks` and
+/// `fluid_ticks` slices without cloning `chunk` (used by Tier 2 hot-restart).
+pub fn write_chunk_nbt_bytes_with_ticks(
+    chunk: &Chunk,
+    block_ticks: &[crate::chunk::SavedTick],
+    fluid_ticks: &[crate::chunk::SavedTick],
+    out: &mut Vec<u8>,
+) -> Result<(), mc_nbt::Error> {
     out.clear();
     out.extend_from_slice(&[mc_nbt::tag_id::COMPOUND, 0, 0]);
 
@@ -1248,13 +1259,13 @@ pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_
                     write_ascii_key(out, mc_nbt::tag_id::INT, "DataVersion");
                     out.extend_from_slice(&DATA_VERSION.to_be_bytes());
                 }
-                "block_ticks" if !chunk.block_ticks.is_empty() => {
+                "block_ticks" if !block_ticks.is_empty() => {
                     emitted |= F_BLOCK_TICKS;
-                    write_saved_ticks_stream(out, "block_ticks", &chunk.block_ticks)?;
+                    write_saved_ticks_stream(out, "block_ticks", block_ticks)?;
                 }
-                "fluid_ticks" if !chunk.fluid_ticks.is_empty() => {
+                "fluid_ticks" if !fluid_ticks.is_empty() => {
                     emitted |= F_FLUID_TICKS;
-                    write_saved_ticks_stream(out, "fluid_ticks", &chunk.fluid_ticks)?;
+                    write_saved_ticks_stream(out, "fluid_ticks", fluid_ticks)?;
                 }
                 "blending_data" if chunk.blending.is_some() => {
                     emitted |= F_BLENDING;
@@ -1335,11 +1346,11 @@ pub fn write_chunk_nbt_bytes(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), mc_
             write_ascii_key(out, mc_nbt::tag_id::INT, "DataVersion");
             out.extend_from_slice(&DATA_VERSION.to_be_bytes());
         }
-        if (emitted & F_BLOCK_TICKS) == 0 && !chunk.block_ticks.is_empty() {
-            write_saved_ticks_stream(out, "block_ticks", &chunk.block_ticks)?;
+        if (emitted & F_BLOCK_TICKS) == 0 && !block_ticks.is_empty() {
+            write_saved_ticks_stream(out, "block_ticks", block_ticks)?;
         }
-        if (emitted & F_FLUID_TICKS) == 0 && !chunk.fluid_ticks.is_empty() {
-            write_saved_ticks_stream(out, "fluid_ticks", &chunk.fluid_ticks)?;
+        if (emitted & F_FLUID_TICKS) == 0 && !fluid_ticks.is_empty() {
+            write_saved_ticks_stream(out, "fluid_ticks", fluid_ticks)?;
         }
         if (emitted & F_BLENDING) == 0 {
             if let Some(b) = &chunk.blending {

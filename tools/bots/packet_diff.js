@@ -43,6 +43,16 @@ let ORACLE = H.oracleEndpoint();
 let OURS = { host: '127.0.0.1', port: 25660, rconPort: 25760, rconPass: 'smoke' };
 let VERBOSE = false;
 let JSON_OUT = null;
+// Unified-runner determinism (tools/parity/runner.py): `--pin` derives the
+// bot name (hence its offline UUID) from `--seed` instead of the wall
+// clock, so a rerun is byte-reproducible; `--list` prints the scenario
+// names for discovery without touching a server; `--freeze` brackets each
+// scenario with `tick freeze`/`tick unfreeze` after its platform setup
+// (command-driven scenarios only — most steps need gametime to advance).
+let SEED = null;
+let PIN = false;
+let FREEZE = false;
+let LIST = false;
 const only = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -50,7 +60,29 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '--ours') OURS = parseEndpoint(argv[++i], OURS);
   else if (a === '--verbose' || a === '-v') VERBOSE = true;
   else if (a === '--json') JSON_OUT = argv[++i];
+  else if (a === '--seed') {
+    SEED = argv[++i];
+    if (!/^\d+$/.test(SEED || '')) { console.error(`packet-diff: --seed needs a non-negative integer, got '${SEED}'`); process.exit(2); }
+    SEED = Number(SEED);
+  }
+  else if (a === '--pin') PIN = true;
+  else if (a === '--freeze') FREEZE = true;
+  else if (a === '--list') LIST = true;
   else only.push(a);
+}
+
+/// A bot name derived from the scenario index and the seed — never the wall
+/// clock. Offline-mode UUIDs are a hash of the name, so a pinned name pins
+/// the UUID the normaliser then aliases deterministically. Unpinned runs
+/// keep the historical fresh-per-run name (saved player data must not leak
+/// inventory across runs on a reused world).
+function pinnedBotName(index, seed = SEED) {
+  let h = 0x811c9dc5;
+  for (const ch of `${seed === null ? 0 : seed}:${index}`) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `Pd${String(index).padStart(2, '0')}${h.toString(36).padStart(6, '0').slice(0, 6)}`.slice(0, 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -7907,6 +7939,11 @@ async function runScenario(ep, scenarioName, botName) {
     await bot.waitForChunksToLoad();
     await platform(rc, botName);
     await clearInventory(rc, botName);
+    // `--freeze`: the platform already pins advance_time off, random ticks 0
+    // and time 6000; this additionally freezes the game-element tick so the
+    // window sees only command-driven packets. Unfrozen in `finally` below,
+    // before teardown (which may need ticks to settle).
+    if (FREEZE) await rc.cmd('tick freeze');
     // The observer goes onto the platform only once `platform()` has laid its floor. Teleported earlier, it fell
     // through the air while the floor was still arriving, and on the oracle it died: the respawn re-paired the
     // subject into the sprint-stop window (2026-11-25 triage).
@@ -8003,6 +8040,9 @@ async function runScenario(ep, scenarioName, botName) {
     const steps = obsRec ? obsRec.steps : rec.steps;
     return { ok: true, steps, contextSteps: rec.steps, timeline, decodeErrors: H.getDecodeErrors() };
   } finally {
+    if (FREEZE && rc) {
+      try { await rc.cmd('tick unfreeze'); } catch (_) { /* best effort */ }
+    }
     // A scenario that leaves a hazard in the shared world (a lava pool, a shrunken
     // border) undoes it AFTER every window closed, so the next scenario (and, on the
     // shared oracle, the next gate) does not start inside it. In `finally`: a scenario
@@ -8135,17 +8175,29 @@ function libSelftests() {
 }
 
 async function main() {
+  if (LIST) {
+    for (const name of Object.keys(SCENARIOS)) console.log(name);
+    return;
+  }
   libSelftests();
   const names = only.length ? only : Object.keys(SCENARIOS);
-  const report = { oracle: `${ORACLE.host}:${ORACLE.port}`, ours: `${OURS.host}:${OURS.port}`, scenarios: [] };
+  const report = {
+    oracle: `${ORACLE.host}:${ORACLE.port}`, ours: `${OURS.host}:${OURS.port}`, scenarios: [],
+    seed: SEED, pinned: PIN, freeze: FREEZE,
+    firstDivergenceByScenario: {},
+  };
   let failures = 0;
   console.log(`packet-diff: oracle ${ORACLE.host}:${ORACLE.port}, ours ${OURS.host}:${OURS.port}`);
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
     if (!SCENARIOS[name]) { console.log(` unknown scenario ${name}`); failures++; continue; }
-    // A fresh name per scenario *and per run*: saved player data would
-    // otherwise leak inventory across runs on either server.
-    const botName = `Pd${String(i).padStart(2, '0')}${String(Date.now() % 1000).padStart(3, '0')}`.slice(0, 16);
+    // A fresh name per scenario *and per run* by default: saved player data
+    // would otherwise leak inventory across runs on either server. `--pin`
+    // (the unified runner) trades that freshness for reproducibility: the
+    // name derives from the seed and the scenario index, never the clock.
+    const botName = PIN
+      ? pinnedBotName(i)
+      : `Pd${String(i).padStart(2, '0')}${String(Date.now() % 1000).padStart(3, '0')}`.slice(0, 16);
     const entry = { scenario: name, label: SCENARIOS[name].label, bot: botName };
     if (SCENARIOS[name].clientLimited) entry.clientLimited = SCENARIOS[name].clientLimited;
     const t0 = Date.now();
@@ -8324,6 +8376,15 @@ async function main() {
     report.scenarios.push(entry);
     await sleep(500);
   }
+  // Per-scenario first divergence, lifted to a stable place in the report
+  // so tools (the unified runner's minimizer/report) never have to know
+  // which of the three push sites above recorded a given scenario.
+  for (const entry of report.scenarios) {
+    entry.firstDivergence = entry.diffs && entry.diffs.length
+      ? entry.diffs[0]
+      : (entry.error ? { error: entry.error } : null);
+    report.firstDivergenceByScenario[entry.scenario] = entry.firstDivergence;
+  }
   if (JSON_OUT) {
     fs.mkdirSync(path.dirname(JSON_OUT), { recursive: true });
     fs.writeFileSync(JSON_OUT, JSON.stringify(report, null, 1));
@@ -8449,11 +8510,19 @@ function selftest() {
   assert.equal(slided.sync_entity_position.length, 1, 'only the stand survives the subject filter');
   assert.equal(slided.sync_entity_position[0].entityId, 'subject', 'and the stand is renamed to `subject`');
 
+  // Pinned bot names (the unified runner's `--pin`): a pure function of
+  // (seed, index) — same inputs, same name, on every host and run; a
+  // different seed or index names a different bot; never over 16 chars.
+  assert.equal(pinnedBotName(3, 424242), pinnedBotName(3, 424242), 'pinned names are deterministic');
+  assert.notEqual(pinnedBotName(3, 424242), pinnedBotName(3, 424243), 'the seed must change the name');
+  assert.notEqual(pinnedBotName(3, 424242), pinnedBotName(4, 424242), 'the index must change the name');
+  assert.ok(pinnedBotName(3, 424242).length <= 16 && /^Pd\d{2}/.test(pinnedBotName(3, 424242)));
+
   console.log('PACKET-DIFF-SELFTEST-PASS  clock comparator (2x caught, jitter passes, long encodings, '
     + 'empty-map skip) + metadataWatch values + observer alias fold + stepped-slide subject filter');
 }
 
-module.exports = { SCENARIOS };
+module.exports = { SCENARIOS, pinnedBotName };
 
 if (require.main === module) {
   if (process.argv.includes('--selftest')) {

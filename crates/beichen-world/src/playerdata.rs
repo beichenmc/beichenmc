@@ -15,7 +15,7 @@
 //! do not model).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use mc_nbt::{Compound, Tag};
 use mc_protocol::item::{ItemStack, Slot};
@@ -80,7 +80,7 @@ impl PlayerData {
     }
 }
 
-fn path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
+pub(crate) fn path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
     world_dir.join("players/data").join(format!("{uuid}.dat"))
 }
 
@@ -210,6 +210,71 @@ pub fn read_player_data(world_dir: &Path, uuid: &Uuid) -> PlayerData {
     })
 }
 
+/// What [`cached_player_data`] can answer without a synchronous disk read on
+/// the caller's thread.
+#[derive(Clone, Debug)]
+pub enum CachedPlayerData {
+    /// The in-process cache holds the player's file (in-flight write first,
+    /// then the bounded recent-read LRU): its root — unknown fields included —
+    /// is the merge base. Written data lands here via
+    /// [`write_player_data`]'s in-flight insert, so a save updates the cache
+    /// before its bytes reach disk.
+    Ready(PlayerData),
+    /// Not cached yet: an async prime read is queued on the fs-writer (or
+    /// already in flight). The caller must defer (never merge over an empty
+    /// base) and retry on a later tick; the prime preserves the file's NBT
+    /// exactly like a join-time load.
+    Priming,
+    /// A queued prime already found the file present but unreadable. The
+    /// caller settles the player as skipped, exactly like a failed
+    /// synchronous [`load_player_data`], instead of deferring forever.
+    Unreadable,
+}
+
+/// Cache-only [`load_player_data`] for tick-thread saves (checkpoint and
+/// autosave drains): never reads or gunzips a file on the calling thread. A
+/// cache miss queues one deduped async prime on the fs-writer and answers
+/// [`CachedPlayerData::Priming`]; the next drain visit answers `Ready` (or
+/// `Unreadable` when the prime read failed). Full/explicit saves keep using
+/// [`load_player_data`] with its synchronous disk fallback.
+pub fn cached_player_data(world_dir: &Path, uuid: &Uuid) -> CachedPlayerData {
+    let path = path_for(world_dir, uuid);
+    let queue_prime = {
+        let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = cache.get_cloned(&path) {
+            return CachedPlayerData::Ready(data);
+        }
+        if cache.prime_failed.remove(&path) {
+            return CachedPlayerData::Unreadable;
+        }
+        cache.prime_pending.len() < MAX_READ_CACHE && cache.prime_pending.insert(path.clone())
+    };
+    if queue_prime {
+        let dir = world_dir.to_path_buf();
+        let uuid = *uuid;
+        let prime_path = path.clone();
+        crate::fswriter::submit(move || {
+            // Same load a join performs (corrupt-file quarantine and the
+            // `.dat_old` fallback included); existing files prime
+            // `recent_reads` inside it, a missing file answers empty and is
+            // cached here so the next visit hits.
+            let result = load_player_data(&dir, &uuid);
+            let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            cache.prime_pending.remove(&prime_path);
+            match result {
+                Ok(data) => {
+                    cache.prime_failed.remove(&prime_path);
+                    if !cache.contains(&prime_path) {
+                        cache.cache_read(prime_path, data);
+                    }
+                }
+                Err(_) => cache.mark_prime_failed(prime_path),
+            }
+        });
+    }
+    CachedPlayerData::Priming
+}
+
 /// One player file as its root compound. `Ok(None)` when the file is absent or does not decode (a `.dat` that does not decode is
 /// first copied aside when `quarantine`); `Err` when it exists but cannot be read.
 fn read_root(path: &Path, quarantine: bool) -> std::io::Result<Option<Compound>> {
@@ -300,6 +365,13 @@ fn finish_load(mut root: Compound, path: &Path) -> PlayerData {
     data
 }
 
+/// Decode a live handoff `PlayerData` root compound directly from RAM (no disk
+/// read) and prime the in-process `WRITTEN` cache so subsequent autosaves merge
+/// without touching disk.
+pub fn decode_player_data_root(world_dir: &Path, uuid: &Uuid, root: Compound) -> PlayerData {
+    finish_load(root, &path_for(world_dir, uuid))
+}
+
 /// `Player.addAdditionalSaveData`'s `EnderItems` and `Inventory` lists (`Player`). The playerdata file and the
 /// `data get entity` view both carry them through this one writer.
 pub fn put_items(root: &mut Compound, ender_items: &[Slot], inventory: &[Slot]) {
@@ -322,6 +394,17 @@ struct PlayerDataCache {
     /// avoid re-reading disk without growing unbounded over server uptime.
     recent_reads: rustc_hash::FxHashMap<PathBuf, (u64, PlayerData)>,
     lru_clock: u64,
+    /// Player files an async cache prime (see [`cached_player_data`]) is
+    /// currently reading on the fs-writer. One entry per path at most, so
+    /// repeated checkpoint visits never queue duplicate reads.
+    prime_pending: rustc_hash::FxHashSet<PathBuf>,
+    /// Paths whose async prime failed to read the file (exists but
+    /// unreadable). Remembered so a checkpoint/autosave drain settles the
+    /// player as skipped — exactly like a failed synchronous load — instead
+    /// of re-priming (and deferring) forever. Bounded like the read LRU: when
+    /// full, an arbitrary entry is forgotten and that player simply re-primes
+    /// on a later visit.
+    prime_failed: rustc_hash::FxHashSet<PathBuf>,
 }
 
 impl PlayerDataCache {
@@ -341,7 +424,17 @@ impl PlayerDataCache {
         None
     }
 
+    fn mark_prime_failed(&mut self, path: PathBuf) {
+        if self.prime_failed.len() >= MAX_READ_CACHE {
+            if let Some(old) = self.prime_failed.iter().next().cloned() {
+                self.prime_failed.remove(&old);
+            }
+        }
+        self.prime_failed.insert(path);
+    }
+
     fn cache_read(&mut self, path: PathBuf, data: PlayerData) {
+        self.prime_failed.remove(&path);
         if self.in_flight.contains_key(&path) {
             return;
         }
@@ -363,8 +456,17 @@ impl PlayerDataCache {
     }
 
     fn insert_in_flight(&mut self, path: PathBuf, seq: u64, data: PlayerData) {
+        self.prime_failed.remove(&path);
         self.recent_reads.remove(&path);
         self.in_flight.insert(path, (seq, data));
+    }
+
+    fn cache_landed(&mut self, path: &Path, seq: u64) {
+        if self.in_flight.get(path).is_some_and(|(s, _)| *s == seq)
+            && let Some((key, (_, data))) = self.in_flight.remove_entry(path)
+        {
+            self.cache_read(key, data);
+        }
     }
 
     fn complete_write(&mut self, path: &Path, seq: u64) {
@@ -421,34 +523,163 @@ pub fn write_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) -> st
         .unwrap_or_else(|e| e.into_inner())
         .insert_in_flight(path.clone(), seq, written.clone());
     note_save(uuid);
-    // The gzip encode and the file write run on the fs-writer thread, in
-    // submission order (`IOWorker.storeAsync`, `IOWorker`): the tick
-    // thread only merges the save and records what the file will hold. A
-    // successful write evicts the in-flight cache entry (if no newer `seq`
-    // superseded it); a failure keeps the cache entry so reads keep the latest data (L4).
-    // The job outlives this call: own the uuid rather than borrow it.
-    let uuid = *uuid;
-    crate::fswriter::submit(move || {
-        // Held to the end of the job: `writes_in_flight` drops only once the file is written.
-        let _in_flight = in_flight;
-        // Encode and write inside this one job: a nested submit would land
-        // after `fswriter::drain`'s ack and the drain would miss the file.
-        match mc_nbt::write_gzip_named("", &written.root) {
-            Ok(bytes) => {
-                if !crate::fswriter::write_replacing(&path, Some(&old), &bytes, "player data") {
-                    tracing::warn!("playerdata {uuid}: write failed");
-                } else {
-                    WRITTEN
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .complete_write(&path, seq);
-                    crate::savetrace::record(|| format!("written player {uuid}"));
-                }
-            }
-            Err(e) => tracing::warn!("playerdata {uuid}: nbt encode failed: {e}"),
-        }
+    crate::checkpoint::player(PendingPlayer {
+        path, old, uuid: *uuid, seq, root: written.root, _in_flight: in_flight,
+        state: AtomicU8::new(PENDING_OPEN),
     });
     Ok(())
+}
+
+/// Settlement states of a [`PendingPlayer`]. Landing and discarding are the
+/// two terminal settlements, each evicting only this write's seq-aware
+/// in-flight cache entry, so a newer queued write for the same player is
+/// never evicted by an older write settling late. A write whose fs attempt
+/// failed (encode error, `replace_file` error) is *retained* instead: its
+/// cache entry stays so later reads still answer the new data and the next
+/// save supersedes it (L4). Only an aborted pre-publication batch — vetoed
+/// or unpublished, i.e. a write that was never attempted — is discarded.
+const PENDING_OPEN: u8 = 0;
+const PENDING_LANDED: u8 = 1;
+const PENDING_DISCARDED: u8 = 2;
+const PENDING_FAILED: u8 = 3;
+
+/// Keeps the write-back cache and the autosave hold alive through the
+/// publication barrier. Compression always runs on the fs-writer.
+///
+/// Dropping a never-attempted (OPEN) write discards it — checkpoint vetoes
+/// and unpublished batches abandon their staged writes by dropping them —
+/// while a failed write (FAILED) is retained per L4 and a landed one is
+/// already settled. An explicit [`PendingPlayer::discard`] from a checkpoint
+/// abort guard discards any non-landed write, failed included.
+pub(crate) struct PendingPlayer {
+    pub(crate) uuid: Uuid,
+    pub(crate) path: PathBuf,
+    old: PathBuf,
+    seq: u64,
+    root: Compound,
+    _in_flight: InFlight,
+    state: AtomicU8,
+}
+
+impl PendingPlayer {
+    pub(crate) fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(mc_nbt::write_gzip_named("", &self.root)?)
+    }
+
+    /// Evict this write's in-flight cache entry (seq-aware: a newer write
+    /// for the same path replaces the entry and is left alone). Called on
+    /// the OPEN → LANDED/DISCARDED transitions only; repeat calls are no-ops.
+    fn evict_cache_entry(&self) {
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).complete_write(&self.path, self.seq);
+    }
+
+    /// Discard the write without landing it: the cache entry is evicted so
+    /// later reads answer the on-disk file (or `dat_old`), never this vetoed
+    /// snapshot. This is the aborted-pre-publication settlement (checkpoint
+    /// veto / unpublished batch); explicit discard wins over FAILED too.
+    /// Idempotent, and a no-op once landed.
+    pub(crate) fn discard(&self) {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                PENDING_LANDED | PENDING_DISCARDED => return,
+                state => {
+                    if self
+                        .state
+                        .compare_exchange(state, PENDING_DISCARDED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.evict_cache_entry();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mark an attempted-but-failed write retained (L4): the cache entry
+    /// stays, so reads keep answering the new data until a later save
+    /// supersedes it. Only an OPEN write transitions; landed/discarded are
+    /// terminal.
+    fn retain_failed(&self) {
+        let _ = self.state.compare_exchange(
+            PENDING_OPEN,
+            PENDING_FAILED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Land the encoded bytes on disk, then settle. Landing twice is a no-op
+    /// `Ok`; landing after a discard is an `Err` and writes nothing — a
+    /// vetoed snapshot must not reach the file after its batch was rejected.
+    /// An fs failure marks the write FAILED (retained per L4, retriable by a
+    /// later `land` unless an abort guard discards it first).
+    pub(crate) fn land(&self, bytes: &[u8]) -> std::io::Result<()> {
+        match self.state.load(Ordering::Acquire) {
+            PENDING_LANDED => return Ok(()),
+            PENDING_DISCARDED => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "playerdata write discarded before landing",
+                ));
+            }
+            _ => {}
+        }
+        if let Err(e) = crate::fswriter::replace_file(&self.path, Some(&self.old), bytes) {
+            self.retain_failed();
+            return Err(e);
+        }
+        // OPEN or FAILED -> LANDED (a racing explicit discard wins and has
+        // already evicted; the bytes are on disk either way).
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                PENDING_LANDED | PENDING_DISCARDED => break,
+                state => {
+                    if self
+                        .state
+                        .compare_exchange(state, PENDING_LANDED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).cache_landed(&self.path, self.seq);
+                        break;
+                    }
+                }
+            }
+        }
+        crate::savetrace::record(|| format!("written player {}", self.uuid));
+        Ok(())
+    }
+
+    pub(crate) fn queue(self) {
+        crate::fswriter::submit(move || {
+            match self.encode() {
+                Ok(bytes) => {
+                    if let Err(e) = self.land(&bytes) {
+                        // `land` already marked the write FAILED (retained).
+                        tracing::warn!("playerdata {}: {e}", self.uuid);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("playerdata {}: {e}", self.uuid);
+                    self.retain_failed();
+                }
+            }
+        });
+    }
+}
+
+impl Drop for PendingPlayer {
+    fn drop(&mut self) {
+        // Abandoned before any land attempt (vetoed/unpublished batch whose
+        // owner dropped its staged writes): discard so the cache never
+        // serves bytes that were never even attempted. FAILED writes stay
+        // retained per L4; LANDED/DISCARDED are already settled. A checkpoint
+        // abort guard that must also evict a FAILED batch write calls
+        // `discard()` explicitly — drop deliberately does not.
+        if self.state.load(Ordering::Acquire) == PENDING_OPEN {
+            self.discard();
+        }
+    }
 }
 
 /// `ContainerHelper.saveAllItems(output, enderItems)` — entries with the
@@ -765,6 +996,191 @@ mod tests {
             guard.recent_reads.retain(|p, _| !p.starts_with(&dir));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a `PendingPlayer` exactly as [`write_player_data`] does (root
+    /// cloned in, in-flight cache entry at `seq`), without queueing it: the
+    /// settlement tests drive `land`/`discard`/drop themselves.
+    fn pending_for(dir: &Path, uuid: &Uuid, seq: u64, health: f32) -> PendingPlayer {
+        let path = path_for(dir, uuid);
+        let mut root = Compound::new();
+        root.insert("Health", Tag::Float(health));
+        let data = PlayerData { ender_items: vec![], inventory: vec![], root: root.clone() };
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).insert_in_flight(path.clone(), seq, data);
+        PendingPlayer {
+            uuid: *uuid,
+            path,
+            old: old_path_for(dir, uuid),
+            seq,
+            root,
+            _in_flight: InFlight::new(),
+            state: AtomicU8::new(PENDING_OPEN),
+        }
+    }
+
+    fn in_flight_seq(dir: &Path, uuid: &Uuid) -> Option<u64> {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .get(&path_for(dir, uuid))
+            .map(|(seq, _)| *seq)
+    }
+
+    /// A vetoed/discarded write must never be served as landed data, must
+    /// never reach the file afterwards, and settling it must be idempotent.
+    /// Dropping an unsettled write (the abandoned-batch path) discards it
+    /// the same way.
+    #[test]
+    fn discarded_pending_never_lands_and_drop_discards() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0001_0000_0000_0000_0000_0000_0001);
+
+        let vetoed = pending_for(&dir, &uuid, 41, 3.0);
+        assert_eq!(in_flight_seq(&dir, &uuid), Some(41), "queued write holds a cache entry");
+        vetoed.discard();
+        vetoed.discard(); // idempotent
+        assert_eq!(in_flight_seq(&dir, &uuid), None, "discard evicts the cache entry");
+        assert!(
+            vetoed.land(&vetoed.encode().unwrap()).is_err(),
+            "a vetoed snapshot must not land after its batch was rejected"
+        );
+        assert!(!path_for(&dir, &uuid).exists(), "nothing reached the file");
+        drop(vetoed); // drop after discard: still a no-op
+
+        {
+            let dropped = pending_for(&dir, &uuid, 42, 4.0);
+            assert_eq!(in_flight_seq(&dir, &uuid), Some(42));
+            drop(dropped);
+        }
+        assert_eq!(in_flight_seq(&dir, &uuid), None, "drop discards an unsettled write");
+        assert!(!path_for(&dir, &uuid).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Landing settles exactly once: the bytes reach the file, the cache
+    /// entry is evicted, and repeat land/discard/drop calls change nothing.
+    #[test]
+    fn landed_pending_is_idempotent_and_evicts_cache() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-land-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0002_0000_0000_0000_0000_0000_0002);
+
+        let pending = pending_for(&dir, &uuid, 43, 7.5);
+        let bytes = pending.encode().unwrap();
+        pending.land(&bytes).unwrap();
+        assert_eq!(in_flight_seq(&dir, &uuid), None, "landed write evicts its cache entry");
+        pending.land(&bytes).unwrap(); // idempotent
+        pending.discard(); // no-op after landing
+        pending.land(&bytes).unwrap();
+        let (_, root) = mc_nbt::read_gzip_named(&std::fs::read(path_for(&dir, &uuid)).unwrap()).unwrap();
+        assert_eq!(root.get_float("Health"), Some(7.5));
+        drop(pending);
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(7.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed normal write is retained in the writeback cache (L4): reads
+    /// keep answering the new data, dropping the failed handle does not
+    /// evict it, and only an explicit discard (the aborted-prepub
+    /// settlement) evicts it — after which landing is refused.
+    #[test]
+    fn failed_land_is_retained_until_explicit_discard() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0004_0000_0000_0000_0000_0000_0004);
+        // A directory at the target path makes `replace_file` fail.
+        std::fs::create_dir_all(path_for(&dir, &uuid)).unwrap();
+
+        let failed = pending_for(&dir, &uuid, 61, 5.0);
+        assert!(failed.land(&failed.encode().unwrap()).is_err());
+        assert_eq!(in_flight_seq(&dir, &uuid), Some(61), "failed write stays cached (L4)");
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(5.0));
+        drop(failed);
+        assert_eq!(in_flight_seq(&dir, &uuid), Some(61), "drop must not evict a retained failure");
+
+        let aborted = pending_for(&dir, &uuid, 62, 6.0);
+        assert!(aborted.land(&aborted.encode().unwrap()).is_err());
+        aborted.discard();
+        assert_eq!(in_flight_seq(&dir, &uuid), None, "explicit discard evicts even a failed write");
+        assert!(aborted.land(&aborted.encode().unwrap()).is_err(), "discarded write never lands");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settling an older write late (veto lands after a newer save queued)
+    /// must not evict the newer write's cache entry — the seq check in
+    /// `complete_write` is what keeps the freshest snapshot authoritative.
+    #[test]
+    fn discard_is_seq_aware_and_keeps_the_newer_write_cached() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0003_0000_0000_0000_0000_0000_0003);
+
+        let older = pending_for(&dir, &uuid, 51, 1.0);
+        let newer = pending_for(&dir, &uuid, 52, 2.0);
+        older.discard();
+        assert_eq!(in_flight_seq(&dir, &uuid), Some(52), "older discard must not evict the newer entry");
+        assert_eq!(read_player_data(&dir, &uuid).root.get_float("Health"), Some(2.0));
+        newer.discard();
+        assert_eq!(in_flight_seq(&dir, &uuid), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cached_player_data` never reads on the caller's thread: a miss
+    /// answers `Priming`, the fs-writer prime preserves the file's unknown
+    /// NBT fields, and the next visit answers `Ready` from cache (even after
+    /// the file is removed underneath).
+    #[test]
+    fn cache_miss_primes_async_and_then_hits_without_disk() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-prime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0004_0000_0000_0000_0000_0000_0004);
+        let path = path_for(&dir, &uuid);
+        let mut file = Compound::new();
+        file.insert("SomeModKey", Tag::Int(9));
+        file.insert("Health", Tag::Float(11.0));
+        write_raw(&path, &file);
+
+        assert!(
+            matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Priming),
+            "first visit must defer to the async prime, not read synchronously"
+        );
+        crate::fswriter::drain();
+        std::fs::remove_file(&path).unwrap();
+        match cached_player_data(&dir, &uuid) {
+            CachedPlayerData::Ready(data) => {
+                assert_eq!(data.root.get_int("SomeModKey"), Some(9), "unknown keys survive the prime");
+                assert_eq!(data.root.get_float("Health"), Some(11.0));
+            }
+            other => panic!("expected Ready after prime, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that exists but cannot be read settles as `Unreadable` after
+    /// its prime fails, so a drain drops the player (like a failed
+    /// synchronous load) instead of deferring it forever.
+    #[test]
+    fn unreadable_prime_settles_as_unreadable() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-primefail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0005_0000_0000_0000_0000_0000_0005);
+        // A directory where the file belongs: reads fail with EISDIR.
+        std::fs::create_dir_all(path_for(&dir, &uuid)).unwrap();
+
+        assert!(matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Priming));
+        crate::fswriter::drain();
+        assert!(
+            matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Unreadable),
+            "a failed prime settles instead of re-deferring forever"
+        );
+        // A transient failure must not permanently suppress later saves.
+        std::fs::remove_dir(path_for(&dir, &uuid)).unwrap();
+        assert!(matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Priming));
+        crate::fswriter::drain();
+        assert!(matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Ready(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

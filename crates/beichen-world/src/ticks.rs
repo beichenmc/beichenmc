@@ -836,6 +836,34 @@ impl WorldTicks {
         self.game_seed
     }
 
+    /// Snapshot scalar clocks and RNG counters for zero-drop hot-restart handoff.
+    pub fn snapshot_scalars(&self) -> (i64, i32, i64, u64, u64) {
+        (
+            self.game_time,
+            self.rand_value,
+            self.sub_tick,
+            self.game_seed,
+            self.game_index,
+        )
+    }
+
+    /// Restore scalar clocks and RNG counters captured from a previous worker
+    /// before unpacking live handoff chunk ticks.
+    pub fn restore_scalars(
+        &mut self,
+        game_time: i64,
+        rand_value: i32,
+        sub_tick: i64,
+        game_seed: u64,
+        game_index: u64,
+    ) {
+        self.game_time = game_time;
+        self.rand_value = rand_value;
+        self.sub_tick = sub_tick;
+        self.game_seed = game_seed;
+        self.game_index = game_index;
+    }
+
     /// Deterministic digest of the whole tick state — the `level_parallel`
     /// determinism test hashes this per level (see
     /// [`TickQueues::digest_into`]).
@@ -892,7 +920,7 @@ impl WorldTicks {
 
     /// Pack a chunk snapshot: keep any dormant saved ticks first, then append the live queue.
     /// `LevelChunkTicks`.
-    pub(crate) fn append_saved_ticks_into(&self, cp: ChunkPos, blocks: &mut Vec<SavedTick>, fluids: &mut Vec<SavedTick>) {
+    pub fn append_saved_ticks_into(&self, cp: ChunkPos, blocks: &mut Vec<SavedTick>, fluids: &mut Vec<SavedTick>) {
         let now = self.game_time;
         let block_prefix = blocks.len();
         let fluid_prefix = fluids.len();
@@ -1308,12 +1336,25 @@ pub fn tick_level_random_dyn(mut server: &mut dyn LevelAccess) {
             }
             server.world_mut().random_tick_chunks_dirty = false;
         }
+        if tick_speed > 0 {
+            #[cfg(feature = "fleet-profile")]
+            RANDOM_TICK_CHUNKS.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         for &cp in &chunks {
             tick_chunk_with_bits(*server, cp, tick_speed, rt_bits);
         }
         let world = server.world_mut();
         world.random_tick_chunks = chunks;
     }
+}
+
+#[cfg(feature = "fleet-profile")]
+static RANDOM_TICK_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drain opt-in `fleet-profile` cumulative random-ticked chunk count.
+#[cfg(feature = "fleet-profile")]
+pub fn take_random_tick_chunks() -> u64 {
+    RANDOM_TICK_CHUNKS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Reusable per-worker hit buffer for [`tick_level_random_parallel_with_scratch`].
@@ -1391,6 +1432,8 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         server.world_mut().random_tick_chunks = chunks;
         return;
     }
+    #[cfg(feature = "fleet-profile")]
+    RANDOM_TICK_CHUNKS.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
     // Work-scaled serial fallback: below 4096 chunk-samples (~1365 chunks at
     // default randomTickSpeed=3), serial execution beats fork-join dispatch

@@ -325,6 +325,29 @@ pub(super) fn hurt_item_slot(server: &mut ServerState, eid: i32, use_slot: bool,
     hurt_flat_slot(server, eid, flat, n);
 }
 
+/// The cancellable `PlayerItemDamageEvent` gate shared by every wear path
+/// (`ItemStack.hurtAndBreak`): held/shield wear asks after
+/// `processDurabilityChange` (the processed amount), armour and thorns wear
+/// ask in `write_worn_piece` with the amount their outcome already carries.
+/// Masked out (no listener) it is one bit test and always allows.
+pub(crate) fn item_damage_allowed(
+    server: &mut ServerState,
+    eid: i32,
+    item_name: &str,
+    processed: i32,
+) -> bool {
+    if !server.listens(beichen_state::hooks::EventKind::ItemDamage) {
+        return true;
+    }
+    let mut g = server.take_game_slot();
+    let allowed = g
+        .as_mut()
+        .map(|g| g.on_item_damage(server.as_host_ops_mut(), eid, item_name, processed))
+        .unwrap_or(true);
+    let _ = server.swap_game_slot(g);
+    allowed
+}
+
 fn hurt_flat_slot(server: &mut ServerState, eid: i32, flat: usize, n: i32) {
     use mc_rules::durability::{self, Wearer};
     let Some(p) = server.players().players.get(&eid) else { return };
@@ -351,19 +374,8 @@ fn hurt_flat_slot(server: &mut ServerState, eid: i32, flat: usize, n: i32) {
         return;
     }
     // Paper `PlayerItemDamageEvent` (`ItemStack.hurtAndBreak`, `ItemStack`).
-    if server.listens(beichen_state::hooks::EventKind::ItemDamage) {
-        let allowed = {
-            let mut g = server.take_game_slot();
-            let a = g
-                .as_mut()
-                .map(|g| g.on_item_damage(server.as_host_ops_mut(), eid, &item_name, processed))
-                .unwrap_or(true);
-            let _ = server.swap_game_slot(g);
-            a
-        };
-        if !allowed {
-            return;
-        }
+    if !item_damage_allowed(server, eid, &item_name, processed) {
+        return;
     }
     let out = durability::apply_damage(stack, processed);
     if let Some(trigger) = out.trigger_damage
@@ -584,4 +596,3 @@ pub fn tick_use_item(server: &mut ServerState, eid: i32) {
         }
     });
 }
-

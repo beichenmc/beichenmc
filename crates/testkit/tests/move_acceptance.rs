@@ -393,3 +393,172 @@ fn a_hover_without_a_flight_grant_is_floating() {
 fn a_plugin_granted_flight_is_not_counted_as_floating() {
     assert!(!hover_is_floating(Some(true)), "a granted flight is not floating");
 }
+
+// --- anticheat client-tick synchronization ---
+//
+// Modern Java clients end every client tick with `ClientTickEnd`. The
+// anticheat feed synchronizes to that boundary: positional moves
+// buffer and flush at tick end (one engine trace sample per client
+// tick, with the tick's `PlayerInput` transitions applied),
+// rotation-only packets fold their rotation into a pending positional
+// move instead of feeding a second sample, status-only packets feed
+// nothing. Assertions read the evaluated history, not the packet buffer.
+
+fn trace_len(srv: &TestServer, eid: i32) -> usize {
+    beichen_server::anticheat_bridge::movement_history(&srv.server, eid).unwrap().len()
+}
+
+fn trace_last(srv: &TestServer, eid: i32) -> &beichen_server::anticheat_bridge::MovementSample {
+    beichen_server::anticheat_bridge::movement_history(&srv.server, eid).unwrap().back().unwrap()
+}
+
+/// Drive server ticks WITHOUT the fake client's own tick-end sends
+/// (`sync`/`barrier` steps send `ClientTickEnd` before ticking), so
+/// tick-end boundaries are exactly the packets each test sends.
+fn tick_until(srv: &mut TestServer, ready: impl Fn(&beichen_player::Player) -> bool) -> bool {
+    for _ in 0..200 {
+        srv.tick();
+        if ready(srv.player(N)) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+fn tick_until_trace(srv: &mut TestServer, eid: i32, want: usize) -> bool {
+    for _ in 0..200 {
+        srv.tick();
+        if trace_len(srv, eid) >= want {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+fn player_input(forward: bool, jump: bool, sprint: bool) -> sb::PlayerInput {
+    sb::PlayerInput {
+        forward,
+        backward: false,
+        left: false,
+        right: false,
+        jump,
+        shift: false,
+        sprint,
+    }
+}
+
+fn pos_rot(srv: &TestServer, dx: f64, y_rot: f32) -> sb::MovePlayerPosRot {
+    let at = srv.player(N).pos;
+    sb::MovePlayerPosRot {
+        x: at.x + dx,
+        y: at.y,
+        z: at.z,
+        y_rot,
+        x_rot: 0.0,
+        on_ground: true,
+        horizontal_collision: false,
+    }
+}
+
+/// Trace keys stay `None` until the first REAL `PlayerInput` reaches
+/// the engine, and a sprint command afterwards sets the actual
+/// sprinting sample field without overwriting the declared sprint
+/// key in the sample's key bitmask.
+#[test]
+fn trace_keys_are_none_until_first_input_and_sprint_command_cannot_overwrite_declared() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 2);
+    let eid = srv.eid(N);
+    let base = trace_len(&srv, eid);
+
+    // A positional move with no PlayerInput ever sent.
+    let mv = pos_rot(&srv, 0.2, 0.0);
+    c.send(sb::MovePlayerPosRot::ID, &mv);
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    assert!(tick_until_trace(&mut srv, eid, base + 1), "the move reaches the engine trace at tick end");
+    let last = trace_last(&srv, eid);
+    assert_eq!(last.keys, None, "no fabricated all-zero declared input before the first real PlayerInput");
+
+    // Real input (forward + jump, sprint key up), then START_SPRINTING:
+    // the command applies the actual sprinting state but the declared
+    // sprint bit in the trace keys must stay clear.
+    let inp = player_input(true, true, false);
+    c.send(sb::PlayerInput::ID, &inp);
+    c.send(sb::PlayerCommand::ID, &sb::PlayerCommand { id: eid, action: 1, data: 0 });
+    let mv = pos_rot(&srv, 0.2, 0.0);
+    c.send(sb::MovePlayerPosRot::ID, &mv);
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    assert!(tick_until_trace(&mut srv, eid, base + 2), "the second move reaches the trace");
+    let last = trace_last(&srv, eid);
+    // DeclaredInput::bitmask: forward=1, jump=16, sprint=64.
+    assert_eq!(last.keys, Some(1 | 16), "declared keys as sent, sprint key clear: {:?}", last.keys);
+    assert!(last.sprinting, "the sprint COMMAND applied the actual sprinting state");
+}
+
+/// One trace sample per client tick: pos + status-only in one tick is
+/// a single sample, a rotation-only packet after the pos folds its
+/// yaw into that same sample, and a bare tick end adds none.
+#[test]
+fn trace_advances_once_per_client_tick_not_per_packet() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 2);
+    let eid = srv.eid(N);
+    let base = trace_len(&srv, eid);
+
+    let mv = pos_rot(&srv, 0.2, 10.0);
+    c.send(sb::MovePlayerPosRot::ID, &mv);
+    c.send(sb::MovePlayerStatusOnly::ID, &sb::MovePlayerStatusOnly { on_ground: true, horizontal_collision: false });
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    assert!(tick_until_trace(&mut srv, eid, base + 1), "pos+status flushes as one sample at tick end");
+    assert_eq!(trace_len(&srv, eid), base + 1, "status-only fed no duplicate sample");
+    assert_eq!(trace_last(&srv, eid).yaw, 10.0);
+
+    // Rotation-only after the next pos, same tick: merged, still one sample.
+    let mv = pos_rot(&srv, 0.2, 20.0);
+    c.send(sb::MovePlayerPosRot::ID, &mv);
+    c.send(sb::MovePlayerRot::ID, &sb::MovePlayerRot { y_rot: 42.0, x_rot: 0.0, on_ground: true, horizontal_collision: false });
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    assert!(tick_until_trace(&mut srv, eid, base + 2), "second tick flushes as one sample");
+    assert_eq!(trace_len(&srv, eid), base + 2, "merged rotation fed no extra sample");
+    assert_eq!(trace_last(&srv, eid).yaw, 42.0, "the late rotation is the sample's yaw");
+
+    // A bare tick end records nothing.
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    for _ in 0..10 {
+        srv.tick();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    srv.tick();
+    assert_eq!(trace_len(&srv, eid), base + 2, "bare tick end adds no sample");
+    assert!(c.kicked.is_none(), "ordinary tick-structured movement is never kicked");
+}
+
+/// Ancillary status must not cut off a late input change in the same client tick.
+#[test]
+fn late_input_after_position_and_status_applies_at_tick_end() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 2);
+    let eid = srv.eid(N);
+    let base = trace_len(&srv, eid);
+
+    let mv = pos_rot(&srv, 0.2, 0.0);
+    c.send(sb::MovePlayerPosRot::ID, &mv);
+    c.send(sb::MovePlayerStatusOnly::ID, &sb::MovePlayerStatusOnly { on_ground: true, horizontal_collision: false });
+    assert!(
+        tick_until(&mut srv, |p| p.ac_pending_move.is_some()),
+        "positional move accepted and pending"
+    );
+    for _ in 0..10 {
+        srv.tick();
+    }
+    assert_eq!(trace_len(&srv, eid), base, "ancillary status-only must not flush the pending pos");
+
+    c.send(sb::PlayerInput::ID, &player_input(true, true, true));
+    c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+    assert!(tick_until_trace(&mut srv, eid, base + 1));
+    assert_eq!(trace_last(&srv, eid).keys, Some(1 | 16 | 64));
+    assert!(c.kicked.is_none());
+}
+

@@ -27,12 +27,63 @@
 //! `SoundListener`-style arms are absent because vanilla has none: the table
 //! is exhaustive over the `stepOn` overrides above.
 
+use std::sync::LazyLock;
+
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, Vec3};
 
 use crate::access::LevelAccess;
 use crate::game_event::{GameEvent, GameEventCtx, SourceFlags};
 use crate::update::EntityId;
+
+/// O(1) precomputed `Block.stepOn` classification for a [`BlockState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StepOnKind {
+    None = 0,
+    Magma = 1,
+    Slime = 2,
+    RedstoneOre = 3,
+    TurtleEgg = 4,
+    SculkSensor = 5,
+    CalibratedSculkSensor = 6,
+    SculkShrieker = 7,
+}
+
+/// Classify a block registry name into its [`StepOnKind`].
+#[inline]
+pub fn classify_block_name(name: &str) -> StepOnKind {
+    match name {
+        "minecraft:magma_block" => StepOnKind::Magma,
+        "minecraft:slime_block" => StepOnKind::Slime,
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => StepOnKind::RedstoneOre,
+        "minecraft:turtle_egg" => StepOnKind::TurtleEgg,
+        "minecraft:sculk_sensor" => StepOnKind::SculkSensor,
+        "minecraft:calibrated_sculk_sensor" => StepOnKind::CalibratedSculkSensor,
+        "minecraft:sculk_shrieker" => StepOnKind::SculkShrieker,
+        _ => StepOnKind::None,
+    }
+}
+
+/// L1-resident (~28 KiB) per-`BlockState` LUT for O(1) `stepOn` dispatch.
+static STEP_ON_LUT: LazyLock<Box<[StepOnKind]>> = LazyLock::new(|| {
+    let count = mc_data::block::state_count();
+    let mut lut = vec![StepOnKind::None; count];
+    for id in 0..count {
+        let state = BlockState(id as u16);
+        lut[id] = classify_block_name(state.block().name());
+    }
+    lut.into_boxed_slice()
+});
+
+/// O(1) precomputed `stepOn` classification for `state`.
+#[inline(always)]
+pub fn classify(state: BlockState) -> StepOnKind {
+    STEP_ON_LUT
+        .get(state.0 as usize)
+        .copied()
+        .unwrap_or(StepOnKind::None)
+}
 
 /// Who is stepping: the gates differ per kind (`LivingEntity` for the magma
 /// burn, a `ServerPlayer` for the shrieker's `tryGetPlayer`), and the warden
@@ -98,6 +149,70 @@ pub fn step_on<A: LevelAccess>(
     step_on_dyn(access, pos, on_state, stepper)
 }
 
+/// Pure fast-path `Block.stepOn` evaluation for blocks and preconditions that
+/// never need a [`LevelAccess`] (and therefore never need a `LevelCtx`).
+///
+/// Returns:
+/// - `Some(effect)` when `step_on` is completely resolved without world access
+///   (ordinary blocks, magma, slime, or guarded special blocks whose cheap
+///   preconditions fail).
+/// - `None` when the block needs a live [`LevelAccess`] to mutate state, roll
+///   level RNG, or emit vibrations/shrieks.
+#[inline]
+pub fn try_step_on_pure(on_state: BlockState, stepper: Stepper) -> Option<StepOnEffect> {
+    let careful = stepper.stepping_carefully;
+    match classify(on_state) {
+        StepOnKind::None => Some(StepOnEffect::Nothing),
+        // `MagmaBlock.stepOn`.
+        StepOnKind::Magma => Some(if stepper.living && !careful {
+            StepOnEffect::HotFloor
+        } else {
+            StepOnEffect::Nothing
+        }),
+        // `SlimeBlock.stepOn`.
+        StepOnKind::Slime => {
+            let abs_dy = stepper.delta.y.abs();
+            Some(if abs_dy < 0.1 && !careful {
+                StepOnEffect::DampHorizontal(0.4 + abs_dy * 0.2)
+            } else {
+                StepOnEffect::Nothing
+            })
+        }
+        // `RedStoneOreBlock.stepOn` → `interact`: only mutates when `!careful && lit != true`.
+        StepOnKind::RedstoneOre => {
+            if careful || on_state.property("lit") == Some("true") {
+                Some(StepOnEffect::Nothing)
+            } else {
+                None
+            }
+        }
+        // `TurtleEggBlock.stepOn`: gated on `!careful` and living/player breaker.
+        StepOnKind::TurtleEgg => {
+            if careful || (!stepper.player && !stepper.living) {
+                Some(StepOnEffect::Nothing)
+            } else {
+                None
+            }
+        }
+        // `SculkSensorBlock.stepOn`: no sneak check; skips wardens and non-inactive sensors.
+        StepOnKind::SculkSensor | StepOnKind::CalibratedSculkSensor => {
+            if stepper.warden || !crate::sculk_sensor::can_activate(on_state) {
+                Some(StepOnEffect::Nothing)
+            } else {
+                None
+            }
+        }
+        // `SculkShriekerBlock.stepOn`: no sneak check; skips non-players.
+        StepOnKind::SculkShrieker => {
+            if !stepper.player {
+                Some(StepOnEffect::Nothing)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Non-generic core of [`step_on`], compiled once inside `libbeichen_world.rlib`.
 #[inline(never)]
 pub fn step_on_dyn(
@@ -106,38 +221,20 @@ pub fn step_on_dyn(
     on_state: BlockState,
     stepper: Stepper,
 ) -> StepOnEffect {
+    if let Some(effect) = try_step_on_pure(on_state, stepper) {
+        return effect;
+    }
     let access = &mut access;
-    // `Entity.isSteppingCarefully` gates only the overrides that test it themselves (magma, redstone ore, slime,
-    // turtle egg). `SculkShriekerBlock.stepOn` (`SculkShriekerBlock`) and `SculkSensorBlock.stepOn`
-    //  have no sneak check: a sneaking player still shrieks / activates them.
-    let careful = stepper.stepping_carefully;
-    let name = on_state.block().name();
-    match name {
-        // `MagmaBlock.stepOn` (`MagmaBlock`).
-        "minecraft:magma_block" => {
-            if stepper.living && !careful {
-                return StepOnEffect::HotFloor;
+    match classify(on_state) {
+        // `RedStoneOreBlock.stepOn` → `interact`: LIT=true when unlit.
+        StepOnKind::RedstoneOre => {
+            if let Some(lit) = on_state.with_property("lit", "true") {
+                let _ = access.set_block(pos, lit, 3);
             }
         }
-        // `RedStoneOreBlock.stepOn` (`RedStoneOreBlock`) →
-        // `interact`: spawn particles, then LIT=true when unlit.
-        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
-            if !careful && on_state.property("lit") != Some("true") {
-                if let Some(lit) = on_state.with_property("lit", "true") {
-                    let _ = access.set_block(pos, lit, 3);
-                }
-            }
-        }
-        // `SlimeBlock.stepOn` (`SlimeBlock`).
-        "minecraft:slime_block" => {
-            let abs_dy = stepper.delta.y.abs();
-            if abs_dy < 0.1 && !careful {
-                return StepOnEffect::DampHorizontal(0.4 + abs_dy * 0.2);
-            }
-        }
-        // `TurtleEggBlock.stepOn` (`TurtleEggBlock`).
-        "minecraft:turtle_egg" if !careful => {
-            // `destroyEgg(level, onState, pos, entity, 100)` then `canDestroyEgg` (`TurtleEggBlock`): a
+        // `TurtleEggBlock.stepOn`.
+        StepOnKind::TurtleEgg => {
+            // `destroyEgg(level, onState, pos, entity, 100)` then `canDestroyEgg`: a
             // player always passes, any other living entity needs `mob_griefing`, a non-living entity never does. A
             // `Turtle` or `Bat` never breaks one: the mob tick (`mobs::living_base_tick`) does not enter the table
             // for them over an egg.
@@ -152,17 +249,18 @@ pub fn step_on_dyn(
                 crate::blocks::turtle_egg::step_on(access, pos, on_state, breaker);
             }
         }
-        // `SculkSensorBlock.stepOn` (`SculkSensorBlock`).
-        "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
-            step_on_sculk_sensor(*access, pos, on_state, stepper);
+        // `SculkSensorBlock.stepOn`.
+        StepOnKind::SculkSensor => {
+            step_on_sculk_sensor(*access, pos, on_state, stepper, false);
         }
-        // `SculkShriekerBlock.stepOn` (`SculkShriekerBlock`).
-        "minecraft:sculk_shrieker" => {
-            if stepper.player {
-                crate::sculk_shrieker::try_shriek(access, pos, Some(stepper.entity));
-            }
+        StepOnKind::CalibratedSculkSensor => {
+            step_on_sculk_sensor(*access, pos, on_state, stepper, true);
         }
-        _ => {}
+        // `SculkShriekerBlock.stepOn`.
+        StepOnKind::SculkShrieker => {
+            crate::sculk_shrieker::try_shriek(access, pos, Some(stepper.entity));
+        }
+        StepOnKind::None | StepOnKind::Magma | StepOnKind::Slime => {}
     }
     StepOnEffect::Nothing
 }
@@ -179,6 +277,7 @@ fn step_on_sculk_sensor(
     pos: BlockPos,
     on_state: BlockState,
     stepper: Stepper,
+    calibrated: bool,
 ) {
     let access = &mut access;
     use crate::sculk_sensor::{can_activate, SensorUser};
@@ -187,7 +286,6 @@ fn step_on_sculk_sensor(
     if stepper.warden || !can_activate(on_state) {
         return;
     }
-    let calibrated = on_state.block().name() == "minecraft:calibrated_sculk_sensor";
     let back_signal = if calibrated {
         crate::sculk_sensor::calibrated_back_signal(access, pos, on_state)
     } else {
@@ -229,4 +327,209 @@ fn step_on_sculk_sensor(
 /// `LevelAccess::game_event_source` (`VibrationInfo`'s captured flags).
 fn source_flags<A: LevelAccess>(access: &A, eid: EntityId) -> Option<SourceFlags> {
     access.game_event_source(eid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::block::Block;
+
+    fn player_stepper(careful: bool, dy: f64) -> Stepper {
+        Stepper {
+            stepping_carefully: careful,
+            living: true,
+            player: true,
+            warden: false,
+            delta: Vec3::new(0.2, dy, -0.1),
+            position: Vec3::new(0.5, 65.0, 0.5),
+            entity: 1,
+        }
+    }
+
+    #[test]
+    fn classify_matches_string_table_for_every_mc_data_block_state() {
+        let count = mc_data::block::state_count();
+        assert!(count > 0, "mc-data block state table must be loaded");
+        let mut counts = [0usize; 8];
+        for id in 0..count {
+            let state = BlockState(id as u16);
+            let expected = match state.block().name() {
+                "minecraft:magma_block" => StepOnKind::Magma,
+                "minecraft:slime_block" => StepOnKind::Slime,
+                "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
+                    StepOnKind::RedstoneOre
+                }
+                "minecraft:turtle_egg" => StepOnKind::TurtleEgg,
+                "minecraft:sculk_sensor" => StepOnKind::SculkSensor,
+                "minecraft:calibrated_sculk_sensor" => StepOnKind::CalibratedSculkSensor,
+                "minecraft:sculk_shrieker" => StepOnKind::SculkShrieker,
+                _ => StepOnKind::None,
+            };
+            let actual = classify(state);
+            assert_eq!(
+                actual,
+                expected,
+                "mismatch for state id {id} ({})",
+                state.block().name()
+            );
+            counts[actual as usize] += 1;
+        }
+        // Every non-None variant must be populated in vanilla 26.4 block states.
+        for kind in [
+            StepOnKind::None,
+            StepOnKind::Magma,
+            StepOnKind::Slime,
+            StepOnKind::RedstoneOre,
+            StepOnKind::TurtleEgg,
+            StepOnKind::SculkSensor,
+            StepOnKind::CalibratedSculkSensor,
+            StepOnKind::SculkShrieker,
+        ] {
+            assert!(
+                counts[kind as usize] > 0,
+                "expected at least one state classified as {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_step_on_pure_fast_paths_and_preconditions() {
+        let default = |name: &str| Block::from_name(name).expect(name).default_state();
+
+        // Ordinary blocks always short-circuit to Nothing.
+        for name in [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:grass_block",
+            "minecraft:dirt",
+            "minecraft:oak_planks",
+        ] {
+            assert_eq!(
+                try_step_on_pure(default(name), player_stepper(false, 0.0)),
+                Some(StepOnEffect::Nothing),
+                "ordinary block {name} must resolve purely"
+            );
+        }
+
+        // Magma: living + !careful => HotFloor; careful or non-living => Nothing.
+        let magma = default("minecraft:magma_block");
+        assert_eq!(
+            try_step_on_pure(magma, player_stepper(false, 0.0)),
+            Some(StepOnEffect::HotFloor)
+        );
+        assert_eq!(
+            try_step_on_pure(magma, player_stepper(true, 0.0)),
+            Some(StepOnEffect::Nothing)
+        );
+        let mut non_living = player_stepper(false, 0.0);
+        non_living.living = false;
+        non_living.player = false;
+        assert_eq!(
+            try_step_on_pure(magma, non_living),
+            Some(StepOnEffect::Nothing)
+        );
+
+        // Slime: |dy| < 0.1 && !careful => DampHorizontal(0.4 + |dy| * 0.2).
+        let slime = default("minecraft:slime_block");
+        assert_eq!(
+            try_step_on_pure(slime, player_stepper(false, 0.0)),
+            Some(StepOnEffect::DampHorizontal(0.4))
+        );
+        assert_eq!(
+            try_step_on_pure(slime, player_stepper(false, -0.05)),
+            Some(StepOnEffect::DampHorizontal(0.4 + 0.05 * 0.2))
+        );
+        assert_eq!(
+            try_step_on_pure(slime, player_stepper(false, 0.1)),
+            Some(StepOnEffect::Nothing)
+        );
+        assert_eq!(
+            try_step_on_pure(slime, player_stepper(false, -0.25)),
+            Some(StepOnEffect::Nothing)
+        );
+        assert_eq!(
+            try_step_on_pure(slime, player_stepper(true, 0.0)),
+            Some(StepOnEffect::Nothing)
+        );
+
+        // Redstone ore & deepslate redstone ore: unlit + !careful needs level; lit or careful short-circuits.
+        for ore_name in ["minecraft:redstone_ore", "minecraft:deepslate_redstone_ore"] {
+            let unlit = default(ore_name).with_property("lit", "false").unwrap();
+            let lit = default(ore_name).with_property("lit", "true").unwrap();
+            assert_eq!(try_step_on_pure(unlit, player_stepper(false, 0.0)), None);
+            assert_eq!(
+                try_step_on_pure(unlit, player_stepper(true, 0.0)),
+                Some(StepOnEffect::Nothing)
+            );
+            assert_eq!(
+                try_step_on_pure(lit, player_stepper(false, 0.0)),
+                Some(StepOnEffect::Nothing)
+            );
+            assert_eq!(
+                try_step_on_pure(lit, player_stepper(true, 0.0)),
+                Some(StepOnEffect::Nothing)
+            );
+        }
+
+        // Turtle egg: careful or non-living short-circuits; player/living + !careful needs level.
+        let egg = default("minecraft:turtle_egg");
+        assert_eq!(try_step_on_pure(egg, player_stepper(false, 0.0)), None);
+        assert_eq!(
+            try_step_on_pure(egg, player_stepper(true, 0.0)),
+            Some(StepOnEffect::Nothing)
+        );
+        assert_eq!(
+            try_step_on_pure(egg, non_living),
+            Some(StepOnEffect::Nothing)
+        );
+
+        // Sculk sensor & calibrated sculk sensor: warden or non-inactive short-circuits; sneaking still activates!
+        for sensor_name in ["minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor"] {
+            let inactive = default(sensor_name)
+                .with_property("sculk_sensor_phase", "inactive")
+                .unwrap();
+            let active = default(sensor_name)
+                .with_property("sculk_sensor_phase", "active")
+                .unwrap();
+            let cooldown = default(sensor_name)
+                .with_property("sculk_sensor_phase", "cooldown")
+                .unwrap();
+            assert_eq!(try_step_on_pure(inactive, player_stepper(false, 0.0)), None);
+            assert_eq!(
+                try_step_on_pure(inactive, player_stepper(true, 0.0)),
+                None,
+                "sneaking does not gate sculk sensor stepOn"
+            );
+            assert_eq!(
+                try_step_on_pure(active, player_stepper(false, 0.0)),
+                Some(StepOnEffect::Nothing)
+            );
+            assert_eq!(
+                try_step_on_pure(cooldown, player_stepper(false, 0.0)),
+                Some(StepOnEffect::Nothing)
+            );
+            let mut warden = player_stepper(false, 0.0);
+            warden.player = false;
+            warden.warden = true;
+            assert_eq!(
+                try_step_on_pure(inactive, warden),
+                Some(StepOnEffect::Nothing)
+            );
+        }
+
+        // Sculk shrieker: non-player short-circuits; player (even sneaking) needs level.
+        let shrieker = default("minecraft:sculk_shrieker");
+        assert_eq!(try_step_on_pure(shrieker, player_stepper(false, 0.0)), None);
+        assert_eq!(
+            try_step_on_pure(shrieker, player_stepper(true, 0.0)),
+            None,
+            "sneaking does not gate sculk shrieker stepOn"
+        );
+        let mut mob = player_stepper(false, 0.0);
+        mob.player = false;
+        assert_eq!(
+            try_step_on_pure(shrieker, mob),
+            Some(StepOnEffect::Nothing)
+        );
+    }
 }

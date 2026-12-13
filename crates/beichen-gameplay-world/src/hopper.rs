@@ -40,6 +40,34 @@ const TRANSFER_COOLDOWN: i32 = 8;
 /// with the same value, which is the same `0 >= 0` skip vanilla starts from).
 const TICKED_GAME_TIME: &str = "TickedGameTime";
 
+/// Generic block-entity byte tag (`= 1`) that refuses automation transfers
+/// (hopper push/pull and container inserts) for the tagged container.
+/// Written by guests through the generic world-nbt block-entity surface;
+/// unknown to vanilla chest load, so unprotected containers are untouched.
+pub const LOCK_TRANSFERS_TAG: &str = "beichen:lock_transfers";
+
+fn be_lock_transfers(be: Option<&Compound>) -> bool {
+    be.is_some_and(|be| matches!(be.get(LOCK_TRANSFERS_TAG), Some(Tag::Byte(b)) if *b != 0))
+}
+
+/// Whether the loaded container refuses automation transfers: a paired
+/// container is locked when either half carries [`LOCK_TRANSFERS_TAG`]
+/// (the halves are one container); minecarts carry no block-entity tag.
+fn loaded_lock_transfers(
+    server: &beichen_state::ServerState,
+    level: LevelId,
+    loaded: &Loaded,
+) -> bool {
+    match loaded.place {
+        Place::Block(pos) => be_lock_transfers(server.level(level).world.block_entity(pos)),
+        Place::Pair(a, b) => {
+            be_lock_transfers(server.level(level).world.block_entity(a))
+                || be_lock_transfers(server.level(level).world.block_entity(b))
+        }
+        Place::Cart(_) => false,
+    }
+}
+
 /// `Hopper.SUCK_AABB` = `Block.column(16, 11, 32)` (`Hopper`) on the hopper's cell.
 fn suck_box(pos: BlockPos) -> Aabb {
     Aabb::new(pos.x as f64, pos.y as f64 + 11.0 / 16.0, pos.z as f64, pos.x as f64 + 1.0, pos.y as f64 + 2.0, pos.z as f64 + 1.0)
@@ -480,8 +508,17 @@ fn slot_max_stack_size(kind: Kind, stack: &ItemStack) -> i32 {
 /// `HopperBlockEntity.addItem(from, container, stack, face)` for one item (`HopperBlockEntity:
 /// 262-283`) into the container at `target`, through the side `face` of that container. `None` when no
 /// container is at `target` (`getContainerAt`); `Some(placed)` otherwise.
-pub fn insert_into_container(server: &mut beichen_state::ServerState, level: LevelId, target: BlockPos, face: u8, one: &ItemStack) -> Option<bool> {
+pub fn insert_into_container(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    target: BlockPos,
+    face: u8,
+    one: &ItemStack,
+) -> Option<bool> {
     let mut loaded = container_at(server, level, target)?;
+    if loaded_lock_transfers(server, level, &loaded) {
+        return Some(false);
+    }
     let placed = put_one(&mut loaded, one, Some(face));
     if placed {
         store(server, level, &loaded);
@@ -501,6 +538,9 @@ pub fn insert_stack_into_container(
     stack: &ItemStack,
 ) -> Option<ItemStack> {
     let mut loaded = container_at(server, level, target)?;
+    if loaded_lock_transfers(server, level, &loaded) {
+        return Some(stack.clone());
+    }
     let mut rest = stack.clone();
     // `HopperBlockEntity.tryMoveInItem` (`:…`): `min(container.getMaxStackSize(stack), stack.getMaxStackSize())`.
     let max = slot_max_stack_size(loaded.kind, stack);
@@ -622,10 +662,20 @@ fn set_cooldown_in_place(world: &mut beichen_world::state::World, pos: BlockPos,
 /// `HopperBlockEntity.ejectItems`: every non-empty hopper slot is tried in slot order, one item each, into the
 /// container the hopper faces, through the side opposite its facing; the first item that moves ends the eject.
 /// A slot the container refuses (a reagent into a brewing stand's side) is skipped, not the whole eject.
-fn eject(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos, facing: u8, hopper: &mut [ItemStack], from_ticked: i64) -> bool {
+fn eject(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    pos: BlockPos,
+    facing: u8,
+    hopper: &mut [ItemStack],
+    from_ticked: i64,
+) -> bool {
     let (dx, dy, dz) = dir::step(facing);
     let target = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
     let Some(mut loaded) = container_at(server, level, target) else { return false };
+    if loaded_lock_transfers(server, level, &loaded) {
+        return false;
+    }
     let from_face = dir::opposite(facing);
     if is_full(&loaded, from_face) {
         return false;
@@ -744,6 +794,9 @@ fn suck_from_container(
     mut loaded: Loaded,
     hopper: &mut [ItemStack],
 ) -> bool {
+    if loaded_lock_transfers(server, level, &loaded) {
+        return false;
+    }
     for slot in face_slots(loaded.kind, loaded.items.len(), dir::DOWN) {
         let stack = &loaded.items[slot];
         if stack.is_empty() || !can_take_slot(loaded.kind, slot, stack, dir::DOWN) {
@@ -1139,6 +1192,28 @@ mod tests {
             count,
             patch: Default::default(),
         }
+    }
+
+    #[test]
+    fn lock_transfers_byte_tag_gates_only_when_set_nonzero() {
+        assert!(!be_lock_transfers(None));
+        let mut be = Compound::new();
+        assert!(
+            !be_lock_transfers(Some(&be)),
+            "absent tag: vanilla transfer"
+        );
+        be.insert(LOCK_TRANSFERS_TAG, Tag::Byte(0));
+        assert!(!be_lock_transfers(Some(&be)), "byte 0 clears the lock");
+        be.insert(LOCK_TRANSFERS_TAG, Tag::Byte(1));
+        assert!(be_lock_transfers(Some(&be)), "byte 1 locks transfers");
+        be.insert(
+            LOCK_TRANSFERS_TAG,
+            Tag::String("beichen:lock_transfers".into()),
+        );
+        assert!(
+            !be_lock_transfers(Some(&be)),
+            "a non-byte tag is not the lock"
+        );
     }
 
     #[test]

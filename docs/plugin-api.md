@@ -23,14 +23,17 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:gui-context@0.1.0` | `crates/plugin-host/wit-gui-context/` | none | Opaque per-instance GUI identity (`gui-context.current-instance`, `gui-context.event-instance`) for distinguishing overlapping custom menus across click/drag/close callbacks. |
 | `beichenmc:arena@0.1.0` | `crates/plugin-host/wit-arena/` | none | Copy-on-write arena region snapshots, Sponge `.schem` template baking, 3D replay recording, and custom entity/loot helpers. |
 | `beichenmc:team-nametag@0.1.0` | `crates/plugin-host/wit-team-nametag/` | none | Scoreboard team floating nametag visibility (`team-nametag.set-nametag-visibility`). |
+| `beichenmc:skin-mask@0.1.0` | `crates/plugin-host/wit-skin-mask/` | none | Presentation-only player skin masking (`skin-mask.set-skin-hidden`): suppress or restore a player's `textures` property in outgoing player-info entries. |
 | `beichenmc:udp@0.1.0` | `crates/plugin-host/wit-udp/` | `[egress] allow-udp-bind = [...]` | Bounded off-tick UDP datagram sockets (refused by default). |
 | `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
 | `beichenmc:tick-batch@0.1.0` | `crates/plugin-host/wit-tick-batch/` | none | Optional batched per-tick player/world snapshot callback to collapse high-frequency per-player crossings into one WASM call per tick. |
 | `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
 | `beichenmc:damage@0.1.0` | `crates/plugin-host/wit-damage/` | none | Optional guest export for committed player damage. |
+| `beichenmc:enchant@0.1.0` | `crates/plugin-host/wit-enchant/` | none | Optional guest export for synchronous enchanting-table preview-offer vetoes (`enchant.enchant-offers-allowed`). |
 | `beichenmc:item-meta@0.1.0` | `crates/plugin-host/wit-item-meta/` | none | Optional host import for reading item-stack display metadata (`item-meta.get-item-name`) without loading `mc-data` in guest WASM. |
 | `beichenmc:db-write@0.1.0` | `crates/plugin-host/wit-db-write/` | `[db]` | Asynchronous, operator-owned prepared statements on a separate pool. |
 | `beichenmc:runtime-tuning@0.1.0` | `crates/plugin-host/wit-runtime-tuning/` | none | Optional host import for live view-distance and mob-cap tuning, container memory limit inspection, and zero-generation pregen coverage queries. |
+| `beichenmc:hot-restart@0.1.0` | `crates/plugin-host/wit-hot-restart/` | none | Optional guest export for stateful zero-drop hot restarts (`hot-restart.on-hot-save`, `hot-restart.on-hot-restore`). |
 
 ## Type Conventions
 
@@ -511,6 +514,12 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 |---|---|
 | `team-nametag.set-nametag-visibility(team: string, visibility: nametag-visibility)` | Update a scoreboard team's floating nametag visibility (`always`, `never`, `for-other-teams`) and broadcast team parameters. |
 
+#### `beichenmc:skin-mask@0.1.0`
+
+| WIT function | Description |
+|---|---|
+| `skin-mask.set-skin-hidden(player: string, hidden: bool)` | Suppress (`hidden = true`) or restore (`hidden = false`) a player's skin textures in the player-info entries sent to viewers, and re-broadcast the entry to online viewers immediately. Presentation only: the authoritative login profile is never modified and no property is fabricated, so revealing restores the real `textures` property. Repeating the current state (or naming an offline player) is a no-op. |
+
 #### `beichenmc:udp@0.1.0`
 
 | WIT function | Description |
@@ -542,6 +551,10 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 
 `damage.on-committed(hit: receipt)` observes a player hit after all vetoes, mitigation and health writes, before death or totem handling. `victim` and the optional responsible player `attacker` are UUIDs; `cause` and optional `direct-type` are registry names. `dealt` is actual health lost (excluding overkill); `absorbed` counts lost absorption hearts in health points. An absorption-only hit reports zero `dealt`. Cancelled hits and hits that change neither value produce no receipt. Like other nested notifications, hits raised by guest host calls are delivered in order when the guest returns, not reentrantly. This callback cannot cancel damage.
 
+#### `beichenmc:enchant@0.1.0`
+
+`enchant.enchant-offers-allowed(offers: list<preview-offer>) -> list<bool>` is a synchronous guest export consulted when an enchanting menu's three preview buttons have been priced, before the costs and clues reach the client. One call carries every priced button in button order: `shelves` is the raw (unclamped) count of bookshelves feeding the table, and `hint` is the button's clue enchantment registry name (empty when the button has no clue). The reply carries one verdict per offer: `true` keeps the preview, `false` clears that button's preview (cost `0`, clues `-1`), which also makes the click path refuse the button, so no experience levels or lapis can be charged for a vetoed offer. A short reply treats the missing tail as allowed; with several exporting guests the verdicts are AND-folded per slot, and a guest that traps contributes no vetoes. Guests that do not export this interface (and servers with no such guest loaded) keep vanilla previews unchanged.
+
 #### `beichenmc:db-write@0.1.0`
 
 `db-write.execute(statement: string, params: list<string>) -> result<u64, string>` submits a single named operation. The result ID, limits and result queue are shared with `db.query`; collect the eventual outcome using `db.take-results`. Successful submission does **not** mean the operation succeeded.
@@ -561,6 +574,13 @@ The manifest must grant `[db] allow = true`, a read `connection` and a distinct 
 | Function | Description |
 |---|---|
 | `item-meta.get-item-name(stack: list<u8>) -> option<string>` | Read the `custom_name` JSON text component of a protocol-encoded `item-stack`, or `none` if unset. |
+
+#### `beichenmc:hot-restart@0.1.0`
+
+| Export | Description |
+|---|---|
+| `hot-restart.on-hot-save() -> result<list<u8>, string>` | Optional guest export invoked before quiesce on the outgoing worker to serialize live in-memory plugin state into the hot-restart `memfd` snapshot. Host-sanitized before transfer: at most 4 MiB per plugin, 256 entries and 64 MiB aggregate, unique non-empty plugin ids, save order preserved; oversized, duplicate or excess entries are dropped with a warning and the restart continues. Guests that do not export this interface (and native modes without the save hook) simply carry no state and start fresh from `on-enable`. |
+| `hot-restart.on-hot-restore(state: list<u8>) -> result<_, string>` | Optional guest export invoked on the replacement worker immediately after `on-enable` and live player adoption to restore the state returned at save time. Dispatch follows plugin load order; the first valid entry per plugin id wins and unmatched plugins are not called. |
 
 ## WIT type index
 
@@ -702,6 +722,7 @@ Every record, enum, variant, flags, resource, and type alias across `beichenmc:p
 | `world-nbt` | `entity-nbt-info` | record | `uuid`, `kind`, `x`, `y`, `z`, `nbt` |
 | `block-physics` | `block-pos` | record | `x`, `y`, `z` |
 | `damage` | `receipt` | record | `victim`, `attacker`, `cause`, `direct-type`, `dealt`, `absorbed` |
+| `enchant` | `preview-offer` | record | `shelves`, `hint` |
 
 ## Events
 

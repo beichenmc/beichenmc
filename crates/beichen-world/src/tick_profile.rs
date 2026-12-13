@@ -22,13 +22,15 @@ pub enum Phase {
     LightFlush,
     BlockPackets,
     LightPackets,
+    Install,
 }
 
-const N: usize = Phase::LightPackets as usize + 1;
+const N: usize = Phase::Install as usize + 1;
 const NAMES: [&str; N] = [
     "scheduled", "tickets", "block_collect", "block_drain", "fluid_collect",
     "fluid_drain", "fluid_tick", "slope_search", "neighbors", "shape",
     "postprocess", "light_init", "light_flush", "block_packets", "light_packets",
+    "install",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -133,7 +135,9 @@ impl Summary {
         }
     }
 
-    pub fn finish_tick(&mut self, tick: u32) {
+    /// Fold this tick into the summary and return its inclusive phase times
+    /// in the same order as `rows`. The deadline decision comes afterwards.
+    pub fn finish_tick(&mut self, tick: u32) -> [u64; N] {
         let samples = take();
         let scheduled = Phase::Scheduled as usize;
         BLOCKS.with_borrow_mut(|blocks| {
@@ -149,6 +153,7 @@ impl Summary {
             self.total[i].ns += sample.ns;
             self.peak_ns[i] = self.peak_ns[i].max(sample.ns);
         }
+        samples.map(|s| s.ns)
     }
 
     /// Scheduled block kind, calls and inclusive ns on the same worst tick.

@@ -491,7 +491,7 @@ impl PotentialCalculator {
 // LocalMobCapCalculator (`LocalMobCapCalculator`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NearPlayers {
     /// Bit `i` is set iff `players[i]` is within the 128-block spawning sphere of the chunk.
     Mask(u128),
@@ -601,24 +601,83 @@ impl LocalMobCapCalculator {
         false
     }
 
+    /// Distribute a chunk's mob census using a flat `u64` bitset slice from
+    /// [`SpawningProximityIndex`], avoiding per-chunk `O(players)` scans.
+    fn add_mobs_words(
+        &mut self,
+        words: &[u64],
+        counts: &[i32; MOB_CATEGORY_COUNT],
+        num_players: usize,
+    ) {
+        if self.player_mob_counts.len() < num_players {
+            self.player_mob_counts.resize(num_players, [0; MOB_CATEGORY_COUNT]);
+        }
+        for (wi, &w) in words.iter().enumerate() {
+            let mut bits = w;
+            let base = wi << 6;
+            while bits != 0 {
+                let idx = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let target = &mut self.player_mob_counts[idx];
+                for (t, c) in target.iter_mut().zip(counts) {
+                    *t += c;
+                }
+            }
+        }
+    }
+
+    /// Increment one spawned mob's category for every player in `words`.
+    fn add_mob_words(
+        &mut self,
+        words: &[u64],
+        category: MobCategory,
+        num_players: usize,
+    ) {
+        if self.player_mob_counts.len() < num_players {
+            self.player_mob_counts.resize(num_players, [0; MOB_CATEGORY_COUNT]);
+        }
+        let cat_idx = category.index();
+        for (wi, &w) in words.iter().enumerate() {
+            let mut bits = w;
+            let base = wi << 6;
+            while bits != 0 {
+                let idx = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.player_mob_counts[idx][cat_idx] += 1;
+            }
+        }
+    }
+
+    /// Read-only `canSpawn(category, pos)` using a flat `u64` bitset slice from
+    /// [`SpawningProximityIndex`].
+    #[inline]
+    fn can_spawn_readonly_words(&self, category: MobCategory, words: &[u64]) -> bool {
+        let limit = category.max_instances_per_chunk();
+        let cat_idx = category.index();
+        for (wi, &w) in words.iter().enumerate() {
+            let mut bits = w;
+            let base = wi << 6;
+            while bits != 0 {
+                let idx = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Fast bitmask-accelerated read-only `canSpawn(category, pos)` when the caller
     /// already computed the exact `u128` bitmask of players within 128 blocks of `pos`.
     #[inline]
     pub fn can_spawn_readonly_masked(
         &self,
         category: MobCategory,
-        mut near_mask: u128,
+        near_mask: u128,
     ) -> bool {
-        let limit = category.max_instances_per_chunk();
-        let cat_idx = category.index();
-        while near_mask != 0 {
-            let idx = near_mask.trailing_zeros() as usize;
-            near_mask &= near_mask - 1;
-            if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
-                return true;
-            }
-        }
-        false
+        let words = [near_mask as u64, (near_mask >> 64) as u64];
+        self.can_spawn_readonly_words(category, &words)
     }
 
     /// Read-only `canSpawn(category, pos)` for Tier 2 parallel candidate filtering.
@@ -791,92 +850,645 @@ fn player_box_union_count(player_chunks: &[ChunkPos]) -> i32 {
 static SPAWNABLE_CHUNK_MEMO: LazyLock<Mutex<FxHashMap<LevelId, (bool, Vec<ChunkPos>, i32)>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
-/// `ChunkMap.collectSpawningChunks` — resident chunks with a player close
-/// enough for spawning (`ChunkMap`).
-///
-/// Vanilla walks only the spawn-candidate chunks: the `SPAWN_DISTANCE_CHUNK` boxes around the players
-/// (`ChunkMap`). This port used to test every loaded chunk against every player. Each player now
-/// enumerates its own box and keeps the loaded chunks whose centre its range covers. A chunk is selected iff some
-/// player covers it, so the union is the old set. Every covered chunk lies in its player's box: the range is at most
-/// 128 blocks (`reduced_range_sqr`) and the player's chunk is `floor(x) >> 4`, so `|cx*16+8 - x| < 128` forces
-/// `|cx - chunk(x)| <= 8`.
-///
-/// The result is sorted by (x, z), as before, so the vanilla shuffle that follows draws the same permutation.
-/// Reusable scratch map for `collect_spawning_chunks_masked` (zero per-tick HashMap alloc).
-static SPAWN_CHUNKS_SEEN: LazyLock<Mutex<FxHashMap<ChunkPos, u128>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+/// Dense-grid sentinel values for [`SpawningProximityIndex::grid`].
+const GRID_UNVISITED: u32 = u32::MAX;
+const GRID_UNLOADED: u32 = u32::MAX - 1;
+/// Maximum bitplane words (`stride * grid_w * grid_h <= 131_072` -> `<= 1 MiB` total).
+/// Covers ~5,800×5,800 blocks at `n <= 64` (`stride = 1`) and ~2,048×2,048 blocks at
+/// `n = 512` (`stride = 8`). Beyond this span, falls back to reusable `chunk_ids`.
+const PROXIMITY_BITPLANE_MAX_WORDS: usize = 131_072;
 
-/// Collect resident chunks with at least one player close enough for spawning,
-/// paired with a `u128` bitmask of players within `SPAWN_CHUNK_RANGE_SQR` (when
-/// `mask_valid == true`, i.e. `players.len() <= 128` and every player has effective
-/// spawn radius `>= SPAWN_DISTANCE_CHUNK`).
-fn collect_spawning_chunks_masked<V>(
-    loaded: &beichen_world::chunk_map::ChunkMap<V>,
-    players: &[PlayerSnapshot],
-    mob_spawn_range: i32,
-) -> (Vec<(ChunkPos, u128)>, bool) {
-    if players.is_empty() {
-        return (Vec::new(), true);
-    }
-    let mask_valid = players.len() <= 128
-        && players
-            .iter()
-            .all(|p| mob_spawn_range.min(p.view_distance) >= SPAWN_DISTANCE_CHUNK);
-    let mut seen = SPAWN_CHUNKS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.clear();
-    let mut out: Vec<(ChunkPos, u128)> = Vec::new();
-    for (p_idx, p) in players.iter().enumerate() {
-        let r = mob_spawn_range.min(p.view_distance).min(SPAWN_DISTANCE_CHUNK);
-        if r <= 0 {
-            continue;
-        }
-        let blocks = (r << 4) as f64;
-        let range_sqr = blocks * blocks;
-        let home_x = (p.pos.x.floor() as i32) >> 4;
-        let home_z = (p.pos.z.floor() as i32) >> 4;
-        let bit = if mask_valid { 1u128 << p_idx } else { 0 };
-        for dx in -r..=r {
-            let cx = home_x + dx;
-            let dx_b = ((cx << 4) as f64 + 8.0) - p.pos.x;
-            let dx_sq = dx_b * dx_b;
-            if dx_sq >= range_sqr {
-                continue;
-            }
-            let max_dz_sq = range_sqr - dx_sq;
-            for dz in -r..=r {
-                let cz = home_z + dz;
-                let dz_b = ((cz << 4) as f64 + 8.0) - p.pos.z;
-                if dz_b * dz_b >= max_dz_sq {
-                    continue;
-                }
-                let cp = ChunkPos::new(cx, cz);
-                if let Some(m) = seen.get_mut(&cp) {
-                    *m |= bit;
-                } else if loaded.contains_key(&cp) {
-                    seen.insert(cp, bit);
-                }
-            }
-        }
-    }
-    out.reserve(seen.len());
-    for (&cp, &mask) in seen.iter() {
-        out.push((cp, mask));
-    }
-    out.sort_unstable_by_key(|&(c, _)| (c.x, c.z));
-    (out, mask_valid)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkNearLookup {
+    /// Chunk is loaded and indexed at dense `chunk_id` in `mask_words`.
+    Indexed(u32),
+    /// Provably zero players within 128 blocks of this chunk.
+    Empty,
+    /// Chunk was not loaded (skipped during index build) and may have players
+    /// within 128 blocks — caller falls back to an exact player scan.
+    UnloadedMayHaveNear,
 }
 
-#[allow(dead_code)]
+/// Exact integer interval `[cz_lo, cz_hi]` of chunks satisfying
+/// `dx_sq + ((cz << 4) as f64 + 8.0 - pz)^2 < range_sqr`.
+///
+/// Tightens both endpoints with the exact IEEE-754 predicate so the inner `cz`
+/// loop requires zero floating-point math or per-chunk branches.
+#[inline]
+fn exact_cz_interval(dx_sq: f64, pz: f64, range_sqr: f64) -> Option<(i32, i32)> {
+    if dx_sq >= range_sqr {
+        return None;
+    }
+    let span = (range_sqr - dx_sq).sqrt();
+    let center = pz - 8.0;
+    let mut lo = ((center - span) * (1.0 / 16.0)).floor() as i32;
+    let mut hi = ((center + span) * (1.0 / 16.0)).ceil() as i32;
+    while lo <= hi {
+        let dz_b = ((lo << 4) as f64 + 8.0) - pz;
+        if dx_sq + dz_b * dz_b < range_sqr {
+            break;
+        }
+        lo += 1;
+    }
+    while hi >= lo {
+        let dz_b = ((hi << 4) as f64 + 8.0) - pz;
+        if dx_sq + dz_b * dz_b < range_sqr {
+            break;
+        }
+        hi -= 1;
+    }
+    if lo <= hi { Some((lo, hi)) } else { None }
+}
+
+/// Reusable per-pass 128-block (`SPAWN_CHUNK_RANGE_SQR`) player proximity index
+/// backed by flat `u64` bitset words (`stride = players.len().div_ceil(64)`).
+///
+/// Design highlights:
+/// - **Grid-direct bitplane fill (common case)**: when `stride * grid_w * grid_h <= 1 MiB`,
+///   fills contiguous word-major bitplanes (`bitplanes[wi * cells + cell] |= bit`) over
+///   exact `[cz_lo..=cz_hi]` row slices (auto-vectorizable, zero per-chunk floats/branches/
+///   hashing), then compacts touched loaded chunks in raster `(cx, cz)` order directly into
+///   `mask_words` and `eligible_chunks` — already sorted by `(x, z)` with **zero sort**!
+/// - **Single-pass eligibility decoupling**: `elig_bits` records reduced-radius eligibility
+///   in the same player pass (`elig_row[elo..=ehi].fill(1)`), eliminating any second pass
+///   for `mob_spawn_range < 8` or mixed `view_distance < 8`.
+/// - **Wide-spread fallback**: when players span beyond [`PROXIMITY_BITPLANE_MAX_WORDS`],
+///   uses the reusable `chunk_ids: FxHashMap<ChunkPos, u32>` with the same flat `mask_words`.
+/// - **Zero per-tick heap allocations**: checked out via [`ProximityGuard`] from
+///   [`PROXIMITY_SCRATCH`] and borrowed `&self` (`Sync`) read-only by Tier 2 workers.
+#[derive(Default)]
+struct SpawningProximityIndex {
+    /// Word-major scratch bitplanes (`stride * grid_w * grid_h`) used during grid build.
+    bitplanes: Vec<u64>,
+    /// Per-cell eligibility scratch flags (`grid_w * grid_h`) used when `!all_eligible`.
+    elig_bits: Vec<u8>,
+    /// Dense bounding-box grid (`grid_w * grid_h`) mapping `(cx, cz) -> chunk_id`
+    /// (`GRID_UNVISITED` / `GRID_UNLOADED` sentinels).
+    grid: Vec<u32>,
+    grid_min_x: i32,
+    grid_min_z: i32,
+    grid_w: usize,
+    grid_h: usize,
+    use_grid: bool,
+    /// Fallback map when player spread exceeds [`PROXIMITY_BITPLANE_MAX_WORDS`].
+    chunk_ids: FxHashMap<ChunkPos, u32>,
+    /// Flat bitset storage: chunk `id` owns `mask_words[id * stride .. (id + 1) * stride]`.
+    mask_words: Vec<u64>,
+    /// Parallel array: `chunk_pos[id]` is the `ChunkPos` for `id`.
+    chunk_pos: Vec<ChunkPos>,
+    /// Parallel array (HashMap fallback only): `eligible[id] != 0` iff eligible.
+    eligible: Vec<u8>,
+    /// Reusable sorted `(ChunkPos, chunk_id)` output buffer for eligible chunks.
+    eligible_chunks: Vec<(ChunkPos, u32)>,
+    /// Packed SoA player coordinates for cache-friendly nearest-player checks & exact fallback.
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    /// Number of `u64` words per chunk (`num_players.div_ceil(64)`).
+    stride: usize,
+    /// Number of players (`xs.len()`).
+    num_players: usize,
+    /// Valid-bit mask for the final word (`(1u64 << rem) - 1`, or `u64::MAX` when `rem == 0`).
+    last_word_mask: u64,
+    /// True iff every player has `min(mob_spawn_range, p.view_distance) >= 8`.
+    all_eligible: bool,
+}
+
+static PROXIMITY_SCRATCH: LazyLock<Mutex<Option<SpawningProximityIndex>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// RAII guard that checks out the reusable [`SpawningProximityIndex`] scratch
+/// buffer for the duration of one spawn pass and returns it on drop (zero lock
+/// held during build, census, or parallel candidate evaluation).
+struct ProximityGuard(Option<SpawningProximityIndex>);
+
+impl ProximityGuard {
+    fn take() -> Self {
+        let mut slot = PROXIMITY_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        Self(Some(slot.take().unwrap_or_default()))
+    }
+}
+
+impl std::ops::Deref for ProximityGuard {
+    type Target = SpawningProximityIndex;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("proximity guard active")
+    }
+}
+
+impl std::ops::DerefMut for ProximityGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("proximity guard active")
+    }
+}
+
+impl Drop for ProximityGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0.take() {
+            let mut slot = PROXIMITY_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(idx);
+        }
+    }
+}
+
+impl SpawningProximityIndex {
+    /// Populate the 128-block proximity bitsets and per-chunk eligibility in a
+    /// single pass over `players`, indexing only loaded chunks in `loaded`.
+    fn build<V>(
+        &mut self,
+        loaded: &beichen_world::chunk_map::ChunkMap<V>,
+        players: &[PlayerSnapshot],
+        mob_spawn_range: i32,
+    ) {
+        let n = players.len();
+        self.num_players = n;
+        self.stride = n.div_ceil(64);
+        let rem = n & 63;
+        self.last_word_mask = if n == 0 {
+            0
+        } else if rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+
+        self.xs.clear();
+        self.ys.clear();
+        self.zs.clear();
+        self.chunk_pos.clear();
+        self.eligible.clear();
+        self.mask_words.clear();
+        self.eligible_chunks.clear();
+
+        if n == 0 || loaded.is_empty() {
+            self.use_grid = false;
+            self.chunk_ids.clear();
+            self.all_eligible = true;
+            for p in players {
+                self.xs.push(p.pos.x);
+                self.ys.push(p.pos.y);
+                self.zs.push(p.pos.z);
+            }
+            return;
+        }
+
+        self.xs.reserve(n);
+        self.ys.reserve(n);
+        self.zs.reserve(n);
+
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cz = i32::MAX;
+        let mut max_cz = i32::MIN;
+        let mut all_full = mob_spawn_range >= SPAWN_DISTANCE_CHUNK;
+        for p in players {
+            self.xs.push(p.pos.x);
+            self.ys.push(p.pos.y);
+            self.zs.push(p.pos.z);
+            let hx = (p.pos.x.floor() as i32) >> 4;
+            let hz = (p.pos.z.floor() as i32) >> 4;
+            min_cx = min_cx.min(hx);
+            max_cx = max_cx.max(hx);
+            min_cz = min_cz.min(hz);
+            max_cz = max_cz.max(hz);
+            if p.view_distance < SPAWN_DISTANCE_CHUNK {
+                all_full = false;
+            }
+        }
+        self.all_eligible = all_full;
+
+        let stride = self.stride;
+        let span_x = (max_cx as i64) - (min_cx as i64) + (2 * SPAWN_DISTANCE_CHUNK as i64 + 1);
+        let span_z = (max_cz as i64) - (min_cz as i64) + (2 * SPAWN_DISTANCE_CHUNK as i64 + 1);
+        let grid_cells = span_x
+            .checked_mul(span_z)
+            .and_then(|c| {
+                let c_us = usize::try_from(c).ok()?;
+                let total_words = c_us.checked_mul(stride)?;
+                (c_us > 0 && total_words <= PROXIMITY_BITPLANE_MAX_WORDS).then_some(c_us)
+            });
+
+        if let Some(cells) = grid_cells {
+            self.use_grid = true;
+            self.grid_min_x = min_cx - SPAWN_DISTANCE_CHUNK;
+            self.grid_min_z = min_cz - SPAWN_DISTANCE_CHUNK;
+            self.grid_w = span_x as usize;
+            self.grid_h = span_z as usize;
+
+            let total_words = stride * cells;
+            self.bitplanes.clear();
+            self.bitplanes.resize(total_words, 0);
+            if !all_full {
+                self.elig_bits.clear();
+                self.elig_bits.resize(cells, 0);
+            }
+            if self.grid.len() < cells {
+                self.grid.resize(cells, GRID_UNVISITED);
+            }
+
+            let gx0 = self.grid_min_x;
+            let gz0 = self.grid_min_z;
+            let gw = self.grid_w;
+            let gh = self.grid_h;
+
+            // Phase 1: fill contiguous word-major bitplanes over exact `[cz_lo..=cz_hi]`
+            // row slices (zero per-chunk float ops, branches, or hashing).
+            for (p_idx, p) in players.iter().enumerate() {
+                let plane_base = (p_idx >> 6) * cells;
+                let bit = 1u64 << (p_idx & 63);
+                let r_elig = mob_spawn_range.min(p.view_distance).min(SPAWN_DISTANCE_CHUNK);
+                let full_elig = r_elig >= SPAWN_DISTANCE_CHUNK;
+                let elig_range_sqr = if r_elig <= 0 {
+                    0.0
+                } else {
+                    let b = (r_elig << 4) as f64;
+                    b * b
+                };
+                let home_x = (p.pos.x.floor() as i32) >> 4;
+                for dx in -SPAWN_DISTANCE_CHUNK..=SPAWN_DISTANCE_CHUNK {
+                    let cx = home_x + dx;
+                    let dx_b = ((cx << 4) as f64 + 8.0) - p.pos.x;
+                    let dx_sq = dx_b * dx_b;
+                    let Some((cz_lo, cz_hi)) = exact_cz_interval(dx_sq, p.pos.z, SPAWN_CHUNK_RANGE_SQR) else {
+                        continue;
+                    };
+                    let row_off = (cx - gx0) as usize * gh;
+                    let lo_off = (cz_lo - gz0) as usize;
+                    let hi_off = (cz_hi - gz0) as usize;
+                    let slice = &mut self.bitplanes[plane_base + row_off + lo_off..=plane_base + row_off + hi_off];
+                    for cell in slice {
+                        *cell |= bit;
+                    }
+                    if !all_full {
+                        if full_elig {
+                            self.elig_bits[row_off + lo_off..=row_off + hi_off].fill(1);
+                        } else if let Some((elo, ehi)) = exact_cz_interval(dx_sq, p.pos.z, elig_range_sqr) {
+                            let elo_off = (elo - gz0) as usize;
+                            let ehi_off = (ehi - gz0) as usize;
+                            self.elig_bits[row_off + elo_off..=row_off + ehi_off].fill(1);
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: raster-order compaction `(cx, cz)`. Emits `eligible_chunks`
+            // ALREADY sorted by `(cp.x, cp.z)` (zero sort needed) and checks
+            // `loaded.contains_key(&cp)` at most once per touched chunk.
+            if stride == 1 {
+                for rx in 0..gw {
+                    let cx = gx0 + rx as i32;
+                    let row_base = rx * gh;
+                    for rz in 0..gh {
+                        let cell_idx = row_base + rz;
+                        let w0 = self.bitplanes[cell_idx];
+                        if w0 == 0 {
+                            self.grid[cell_idx] = GRID_UNVISITED;
+                            continue;
+                        }
+                        let cp = ChunkPos::new(cx, gz0 + rz as i32);
+                        if loaded.contains_key(&cp) {
+                            let id = self.chunk_pos.len() as u32;
+                            self.grid[cell_idx] = id;
+                            self.chunk_pos.push(cp);
+                            self.mask_words.push(w0);
+                            if all_full || self.elig_bits[cell_idx] != 0 {
+                                self.eligible_chunks.push((cp, id));
+                            }
+                        } else {
+                            self.grid[cell_idx] = GRID_UNLOADED;
+                        }
+                    }
+                }
+            } else {
+                for rx in 0..gw {
+                    let cx = gx0 + rx as i32;
+                    let row_base = rx * gh;
+                    for rz in 0..gh {
+                        let cell_idx = row_base + rz;
+                        let mut any = 0u64;
+                        for wi in 0..stride {
+                            any |= self.bitplanes[wi * cells + cell_idx];
+                        }
+                        if any == 0 {
+                            self.grid[cell_idx] = GRID_UNVISITED;
+                            continue;
+                        }
+                        let cp = ChunkPos::new(cx, gz0 + rz as i32);
+                        if loaded.contains_key(&cp) {
+                            let id = self.chunk_pos.len() as u32;
+                            self.grid[cell_idx] = id;
+                            self.chunk_pos.push(cp);
+                            for wi in 0..stride {
+                                self.mask_words.push(self.bitplanes[wi * cells + cell_idx]);
+                            }
+                            if all_full || self.elig_bits[cell_idx] != 0 {
+                                self.eligible_chunks.push((cp, id));
+                            }
+                        } else {
+                            self.grid[cell_idx] = GRID_UNLOADED;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Wide player spread (> PROXIMITY_BITPLANE_MAX_WORDS): reuse `chunk_ids` HashMap.
+        self.use_grid = false;
+        self.chunk_ids.clear();
+        for (p_idx, p) in players.iter().enumerate() {
+            let word_off = p_idx >> 6;
+            let bit = 1u64 << (p_idx & 63);
+            let r_elig = mob_spawn_range.min(p.view_distance).min(SPAWN_DISTANCE_CHUNK);
+            let full_elig = r_elig >= SPAWN_DISTANCE_CHUNK;
+            let elig_range_sqr = if r_elig <= 0 {
+                0.0
+            } else {
+                let b = (r_elig << 4) as f64;
+                b * b
+            };
+            let home_x = (p.pos.x.floor() as i32) >> 4;
+            for dx in -SPAWN_DISTANCE_CHUNK..=SPAWN_DISTANCE_CHUNK {
+                let cx = home_x + dx;
+                let dx_b = ((cx << 4) as f64 + 8.0) - p.pos.x;
+                let dx_sq = dx_b * dx_b;
+                let Some((cz_lo, cz_hi)) = exact_cz_interval(dx_sq, p.pos.z, SPAWN_CHUNK_RANGE_SQR) else {
+                    continue;
+                };
+                let elig_interval = if all_full || full_elig {
+                    Some((cz_lo, cz_hi))
+                } else {
+                    exact_cz_interval(dx_sq, p.pos.z, elig_range_sqr)
+                };
+                for cz in cz_lo..=cz_hi {
+                    let is_elig = match elig_interval {
+                        Some((elo, ehi)) => cz >= elo && cz <= ehi,
+                        None => false,
+                    };
+                    let cp = ChunkPos::new(cx, cz);
+                    if let Some(&id) = self.chunk_ids.get(&cp) {
+                        let id_us = id as usize;
+                        self.mask_words[id_us * stride + word_off] |= bit;
+                        if !all_full && is_elig && self.eligible[id_us] == 0 {
+                            self.eligible[id_us] = 1;
+                        }
+                    } else if loaded.contains_key(&cp) {
+                        let id = self.chunk_pos.len() as u32;
+                        self.chunk_ids.insert(cp, id);
+                        self.chunk_pos.push(cp);
+                        if !all_full {
+                            self.eligible.push(u8::from(is_elig));
+                        }
+                        let base = self.mask_words.len();
+                        self.mask_words.resize(base + stride, 0);
+                        self.mask_words[base + word_off] = bit;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ensure `self.eligible_chunks` is populated and sorted by `(x, z)` so
+    /// `Util.shuffle` draws the exact same permutation.
+    ///
+    /// In grid mode (`use_grid == true`), raster compaction already materialized
+    /// `eligible_chunks` in exact `(x, z)` order, so this is a zero-cost no-op.
+    fn collect_eligible_sorted(&mut self) {
+        if self.use_grid {
+            return;
+        }
+        self.eligible_chunks.clear();
+        self.eligible_chunks.reserve(self.chunk_pos.len());
+        if self.all_eligible {
+            for (id, &cp) in self.chunk_pos.iter().enumerate() {
+                self.eligible_chunks.push((cp, id as u32));
+            }
+        } else {
+            for (id, (&cp, &elig)) in self.chunk_pos.iter().zip(self.eligible.iter()).enumerate() {
+                if elig != 0 {
+                    self.eligible_chunks.push((cp, id as u32));
+                }
+            }
+        }
+        self.eligible_chunks.sort_unstable_by_key(|&(c, _)| (c.x, c.z));
+    }
+
+    /// Flat `u64` bitset slice for indexed chunk `chunk_id`.
+    #[inline]
+    fn chunk_words(&self, chunk_id: u32) -> &[u64] {
+        let start = chunk_id as usize * self.stride;
+        &self.mask_words[start..start + self.stride]
+    }
+
+    /// Look up `cp`'s indexed bitset, distinguishing provably-empty chunks from
+    /// unloaded chunks that may still have players within 128 blocks.
+    #[inline]
+    fn lookup_chunk(&self, cp: ChunkPos, is_loaded: impl FnOnce() -> bool) -> ChunkNearLookup {
+        if self.use_grid {
+            let rx = cp.x as i64 - self.grid_min_x as i64;
+            let rz = cp.z as i64 - self.grid_min_z as i64;
+            if rx < 0 || rx >= self.grid_w as i64 || rz < 0 || rz >= self.grid_h as i64 {
+                return ChunkNearLookup::Empty;
+            }
+            let slot = self.grid[rx as usize * self.grid_h + rz as usize];
+            if slot < GRID_UNLOADED {
+                ChunkNearLookup::Indexed(slot)
+            } else if slot == GRID_UNVISITED {
+                ChunkNearLookup::Empty
+            } else {
+                ChunkNearLookup::UnloadedMayHaveNear
+            }
+        } else if let Some(&id) = self.chunk_ids.get(&cp) {
+            ChunkNearLookup::Indexed(id)
+        } else if is_loaded() {
+            ChunkNearLookup::Empty
+        } else {
+            ChunkNearLookup::UnloadedMayHaveNear
+        }
+    }
+
+    #[inline]
+    fn for_each_near_id(&self, chunk_id: u32, mut f: impl FnMut(usize)) {
+        for (wi, &w) in self.chunk_words(chunk_id).iter().enumerate() {
+            let mut bits = w;
+            let base = wi << 6;
+            while bits != 0 {
+                let idx = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(idx);
+            }
+        }
+    }
+
+    /// Exact nearest non-spectator player squared distance for natural spawn
+    /// candidate `(x, y, z)` generated from indexed chunk `(cp, chunk_id)`.
+    ///
+    /// Accelerates queries via the chunk's exact 128-block player bitset:
+    /// 1. **24-block early reject**: if any player in the bitset has `d <= 576.0`
+    ///    (`MIN_SPAWN_DISTANCE_SQR`), `is_right_distance_to_player_and_spawn_point`
+    ///    is guaranteed to reject the candidate (`<= 576.0`), so we return `Some(d)`
+    ///    immediately. Full 64-player words (`w == u64::MAX`) scan contiguous SoA
+    ///    slices for SIMD auto-vectorization and check early reject per 64-player block.
+    /// 2. **Complete-set shortcut**: if all `num_players` bits are set in this
+    ///    chunk's bitset, `best` is immediately exact with zero fallback.
+    /// 3. **Dynamic triangle inequality (L1 fast-path + exact Euclidean)**: every
+    ///    omitted player has horizontal distance `>= 128.0` from chunk center
+    ///    `C = (cp.x*16+8, cp.z*16+8)`, hence 3D distance `>= 128.0 - ||Q_xz - C||_2`
+    ///    from `Q = (x, y, z)`. Tests the conservative zero-`sqrt` L1 bound
+    ///    `128.0 - (|dx_c| + |dz_c|) - 1e-6` first, then the exact Euclidean bound
+    ///    `128.0 - sqrt(dx_c^2 + dz_c^2) - 1e-6`, provably exact for ANY pack walk.
+    /// 4. **SoA exact fallback**: otherwise scans packed `xs`/`ys`/`zs` with
+    ///    exact IEEE-754 arithmetic (`dx*dx + dy*dy + dz*dz`).
+    #[inline]
+    fn nearest_player_distance_sqr_for_spawn(
+        &self,
+        cp: ChunkPos,
+        chunk_id: u32,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Option<f64> {
+        let n = self.num_players;
+        if n == 0 {
+            return None;
+        }
+        let mut best = f64::INFINITY;
+        let checked_all = if self.stride == 1 {
+            let w = self.mask_words[chunk_id as usize];
+            let mut bits = w;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let dx = self.xs[idx] - x;
+                let dy = self.ys[idx] - y;
+                let dz = self.zs[idx] - z;
+                let d = dx * dx + dy * dy + dz * dz;
+                if d <= MIN_SPAWN_DISTANCE_SQR {
+                    return Some(d);
+                }
+                if d < best {
+                    best = d;
+                }
+            }
+            w == self.last_word_mask
+        } else {
+            let words = self.chunk_words(chunk_id);
+            let last_wi = words.len() - 1;
+            let mut all = true;
+            for (wi, &w) in words.iter().enumerate() {
+                let expected = if wi == last_wi {
+                    self.last_word_mask
+                } else {
+                    u64::MAX
+                };
+                if w != expected {
+                    all = false;
+                }
+                if w == 0 {
+                    continue;
+                }
+                let base = wi << 6;
+                if w == u64::MAX {
+                    // Full 64-player block: contiguous SoA scan (SIMD-friendly).
+                    let xs = &self.xs[base..base + 64];
+                    let ys = &self.ys[base..base + 64];
+                    let zs = &self.zs[base..base + 64];
+                    for i in 0..64 {
+                        let dx = xs[i] - x;
+                        let dy = ys[i] - y;
+                        let dz = zs[i] - z;
+                        let d = dx * dx + dy * dy + dz * dz;
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                    if best <= MIN_SPAWN_DISTANCE_SQR {
+                        return Some(best);
+                    }
+                } else {
+                    let mut bits = w;
+                    while bits != 0 {
+                        let idx = base + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let dx = self.xs[idx] - x;
+                        let dy = self.ys[idx] - y;
+                        let dz = self.zs[idx] - z;
+                        let d = dx * dx + dy * dy + dz * dz;
+                        if d <= MIN_SPAWN_DISTANCE_SQR {
+                            return Some(d);
+                        }
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                }
+            }
+            all
+        };
+        if checked_all {
+            return Some(best);
+        }
+        let cx_b = (cp.x << 4) as f64 + 8.0;
+        let cz_b = (cp.z << 4) as f64 + 8.0;
+        let dx_c = x - cx_b;
+        let dz_c = z - cz_b;
+        let l1_margin = 128.0 - (dx_c.abs() + dz_c.abs()) - 1e-6;
+        if l1_margin > 0.0 && best < l1_margin * l1_margin {
+            return Some(best);
+        }
+        let cand_dist = (dx_c * dx_c + dz_c * dz_c).sqrt();
+        let safe_margin = 128.0 - cand_dist - 1e-6;
+        if safe_margin > 0.0 && best < safe_margin * safe_margin {
+            return Some(best);
+        }
+        self.nearest_player_distance_sqr_all_for_spawn(x, y, z)
+    }
+
+    /// Cache-friendly SoA exact fallback scan across all players (with the same
+    /// 24-block early reject and exact IEEE-754 distance formula).
+    #[inline]
+    fn nearest_player_distance_sqr_all_for_spawn(&self, x: f64, y: f64, z: f64) -> Option<f64> {
+        let n = self.num_players;
+        if n == 0 {
+            return None;
+        }
+        let mut best = {
+            let dx = self.xs[0] - x;
+            let dy = self.ys[0] - y;
+            let dz = self.zs[0] - z;
+            dx * dx + dy * dy + dz * dz
+        };
+        if best <= MIN_SPAWN_DISTANCE_SQR {
+            return Some(best);
+        }
+        for i in 1..n {
+            let dx = self.xs[i] - x;
+            let dy = self.ys[i] - y;
+            let dz = self.zs[i] - z;
+            let d = dx * dx + dy * dy + dz * dz;
+            if d <= MIN_SPAWN_DISTANCE_SQR {
+                return Some(d);
+            }
+            if d < best {
+                best = d;
+            }
+        }
+        Some(best)
+    }
+}
+
+#[cfg(test)]
 fn collect_spawning_chunks<V>(
     loaded: &beichen_world::chunk_map::ChunkMap<V>,
     players: &[PlayerSnapshot],
     mob_spawn_range: i32,
 ) -> Vec<ChunkPos> {
-    collect_spawning_chunks_masked(loaded, players, mob_spawn_range)
-        .0
-        .into_iter()
-        .map(|(cp, _)| cp)
-        .collect()
+    let mut prox = SpawningProximityIndex::default();
+    prox.build(loaded, players, mob_spawn_range);
+    prox.collect_eligible_sorted();
+    prox.eligible_chunks.iter().map(|&(cp, _)| cp).collect()
 }
 
 /// `Util.shuffle(list, random)` = `Collections.shuffle`:
@@ -944,6 +1556,24 @@ impl SpawnState {
         players: &[PlayerSnapshot],
         per_player: bool,
         pool: Option<&beichen_world::fork_join::ForkJoinPool>,
+    ) -> SpawnState {
+        Self::create_with_pool_and_proximity(
+            level,
+            spawnable_chunk_count,
+            players,
+            per_player,
+            pool,
+            None,
+        )
+    }
+
+    fn create_with_pool_and_proximity(
+        level: &Level,
+        spawnable_chunk_count: i32,
+        players: &[PlayerSnapshot],
+        per_player: bool,
+        pool: Option<&beichen_world::fork_join::ForkJoinPool>,
+        proximity: Option<&SpawningProximityIndex>,
     ) -> SpawnState {
         let mut spawn_potential = PotentialCalculator::default();
         let mut mob_counts = [0i32; MOB_CATEGORY_COUNT];
@@ -1093,6 +1723,30 @@ impl SpawnState {
         // the repeated chunk/player membership work is aggregated; potential
         // charges above keep entity iteration order (floating-point sums).
         for (cp, counts) in chunk_counts {
+            if let Some(prox) = proximity {
+                match prox.lookup_chunk(cp, || level.world.chunks.contains_key(&cp)) {
+                    ChunkNearLookup::Indexed(chunk_id) => {
+                        let words = prox.chunk_words(chunk_id);
+                        if let Some(local) = local.as_mut() {
+                            local.add_mobs_words(words, &counts, players.len());
+                        }
+                        if per_player {
+                            prox.for_each_near_id(chunk_id, |p_idx| {
+                                let target = &mut player_mob_counts_dense[p_idx];
+                                for (target, count) in target.iter_mut().zip(counts) {
+                                    *target += count;
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    ChunkNearLookup::Empty => continue,
+                    ChunkNearLookup::UnloadedMayHaveNear => {
+                        // Rare entity in an unloaded chunk within 128 blocks of a player:
+                        // fall through to the exact player scan below.
+                    }
+                }
+            }
             if let Some(local) = local.as_mut() {
                 local.add_mobs(cp, &counts, players);
             }
@@ -1176,34 +1830,34 @@ impl SpawnState {
         }
     }
 
-    /// Read-only local/per-player capacity check for Tier 2 parallel chunk pre-filtering.
+    /// Read-only local/per-player capacity check using the indexed chunk's
+    /// 128-block bitset from [`SpawningProximityIndex`].
     #[inline]
-    fn chunk_cap_readonly_masked(
+    fn chunk_cap_readonly_near(
         &self,
         category: MobCategory,
-        cp: ChunkPos,
-        near_mask: u128,
-        mask_valid: bool,
+        chunk_id: u32,
+        proximity: &SpawningProximityIndex,
         knobs: &SpawnKnobs,
-        players: &[PlayerSnapshot],
     ) -> (bool, i32) {
-        if !mask_valid {
-            return self.chunk_cap_readonly(category, cp, knobs, players);
-        }
+        let words = proximity.chunk_words(chunk_id);
         if knobs.per_player_mob_spawns {
             let limit = knobs.spawn_limits[category.index()];
             let cat = category.index();
             let mut min_diff = i32::MAX;
-            let mut m = near_mask;
-            while m != 0 {
-                let idx = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let count = self
-                    .player_mob_counts_dense
-                    .get(idx)
-                    .map(|c| c[cat])
-                    .unwrap_or(0);
-                min_diff = min_diff.min(limit - count);
+            for (wi, &w) in words.iter().enumerate() {
+                let mut bits = w;
+                let base = wi << 6;
+                while bits != 0 {
+                    let idx = base + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let count = self
+                        .player_mob_counts_dense
+                        .get(idx)
+                        .map(|c| c[cat])
+                        .unwrap_or(0);
+                    min_diff = min_diff.min(limit - count);
+                }
             }
             let max = if min_diff == i32::MAX { 0 } else { min_diff };
             (max > 0, max)
@@ -1211,12 +1865,13 @@ impl SpawnState {
             let can = self
                 .local_mob_cap_calculator
                 .as_ref()
-                .map(|l| l.can_spawn_readonly_masked(category, near_mask))
+                .map(|l| l.can_spawn_readonly_words(category, words))
                 .unwrap_or(true);
             (can, i32::MAX)
         }
     }
 
+    #[cfg(test)]
     fn chunk_cap_readonly(
         &self,
         category: MobCategory,
@@ -1277,6 +1932,17 @@ impl SpawnState {
         level: &Level,
         players: &[PlayerSnapshot],
     ) {
+        self.after_spawn_with_proximity(type_id, pos, level, players, None);
+    }
+
+    fn after_spawn_with_proximity(
+        &mut self,
+        type_id: u16,
+        pos: BlockPos,
+        level: &Level,
+        players: &[PlayerSnapshot],
+        proximity: Option<&SpawningProximityIndex>,
+    ) {
         let charge = if Some(pos) == self.last_checked_pos && Some(type_id) == self.last_checked_type {
             self.last_charge
         } else {
@@ -1290,22 +1956,50 @@ impl SpawnState {
         };
         self.mob_category_counts[category.index()] += 1;
         let cp = chunk_of(pos);
-        if let Some(local) = self.local_mob_cap_calculator.as_mut() {
-            local.add_mob(cp, category, players);
-        } else {
-            // Paper per-player mode: `trackEntity.accept(entity)` →
-            // `ChunkMap.updatePlayerMobTypeMap` — a spawn counts toward every
-            // nearby player's `mobCounts` at once, so the later chunks of the
-            // same pass see the reduced capacity (`limit - mobCounts`). Left
-            // out, a pass kept reading the census from the tick's start and
-            // could add up to `maxSpawns` in every chunk of the spawn set.
-            for (idx, p) in players.iter().enumerate() {
-                if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
-                    if let Some(counts) = self.player_mob_counts_dense.get_mut(idx) {
-                        counts[category.index()] += 1;
+        let mut handled = false;
+        if let Some(prox) = proximity {
+            match prox.lookup_chunk(cp, || level.world.chunks.contains_key(&cp)) {
+                ChunkNearLookup::Indexed(chunk_id) => {
+                    let words = prox.chunk_words(chunk_id);
+                    if let Some(local) = self.local_mob_cap_calculator.as_mut() {
+                        local.add_mob_words(words, category, players.len());
+                    } else {
+                        let cat = category.index();
+                        prox.for_each_near_id(chunk_id, |idx| {
+                            if let Some(counts) = self.player_mob_counts_dense.get_mut(idx) {
+                                counts[cat] += 1;
+                            }
+                            if let Some(counts) = self.player_mob_counts.get_mut(&players[idx].eid) {
+                                counts[cat] += 1;
+                            }
+                        });
                     }
-                    if let Some(counts) = self.player_mob_counts.get_mut(&p.eid) {
-                        counts[category.index()] += 1;
+                    handled = true;
+                }
+                ChunkNearLookup::Empty => {
+                    handled = true;
+                }
+                ChunkNearLookup::UnloadedMayHaveNear => {}
+            }
+        }
+        if !handled {
+            if let Some(local) = self.local_mob_cap_calculator.as_mut() {
+                local.add_mob(cp, category, players);
+            } else {
+                // Paper per-player mode: `trackEntity.accept(entity)` →
+                // `ChunkMap.updatePlayerMobTypeMap` — a spawn counts toward every
+                // nearby player's `mobCounts` at once, so the later chunks of the
+                // same pass see the reduced capacity (`limit - mobCounts`). Left
+                // out, a pass kept reading the census from the tick's start and
+                // could add up to `maxSpawns` in every chunk of the spawn set.
+                for (idx, p) in players.iter().enumerate() {
+                    if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
+                        if let Some(counts) = self.player_mob_counts_dense.get_mut(idx) {
+                            counts[category.index()] += 1;
+                        }
+                        if let Some(counts) = self.player_mob_counts.get_mut(&p.eid) {
+                            counts[category.index()] += 1;
+                        }
                     }
                 }
             }
@@ -2215,12 +2909,15 @@ fn tick_level(
 
     let spawnable = spawnable_chunk_count(server, level_id);
     let tier2_pool = server.tier2().pool_arc();
-    let mut state = SpawnState::create_with_pool(
+    let mut proximity = ProximityGuard::take();
+    proximity.build(&server.level(level_id).world.chunks, &players, knobs.mob_spawn_range);
+    let mut state = SpawnState::create_with_pool_and_proximity(
         server.level(level_id),
         spawnable,
         &players,
         per_player,
         tier2_pool.as_deref(),
+        Some(&proximity),
     );
     let spawn_persistent = spawn_cadence_due(knobs.ticks_per[MobCategory::Creature.index()], game_time);
     let categories = get_filtered_spawning_categories(
@@ -2239,23 +2936,23 @@ fn tick_level(
 
     #[cfg(feature = "fleet-profile")]
     let _prof_gather = spawn_profile::Timer::start(spawn_profile::GATHER);
-    let (mut chunks, mask_valid) =
-        collect_spawning_chunks_masked(&server.level(level_id).world.chunks, &players, knobs.mob_spawn_range);
+    proximity.collect_eligible_sorted();
     // Paper skips the shuffle in per-player mode
     // (Paper per-player mob spawns); the vanilla path shuffles every tick.
     if !per_player {
-        shuffle(&mut chunks, random);
+        shuffle(&mut proximity.eligible_chunks, random);
     }
     #[cfg(feature = "fleet-profile")]
     drop(_prof_gather);
+    let prox_ref: &SpawningProximityIndex = &proximity;
     if let Some(pool) = tier2_pool
-        && chunks.len() >= 64
+        && prox_ref.eligible_chunks.len() >= 64
     {
         tick_level_parallel(
             server,
             level_id,
-            &chunks,
-            mask_valid,
+            &prox_ref.eligible_chunks,
+            prox_ref,
             &mut state,
             &categories,
             knobs,
@@ -2269,7 +2966,7 @@ fn tick_level(
     let mut prof_counts = spawn_profile::Counts::new();
     #[cfg(feature = "fleet-profile")]
     let _prof_serial = spawn_profile::Timer::start(spawn_profile::SERIAL_CANDIDATES);
-    for (cp, _) in chunks {
+    for &(cp, chunk_id) in &prox_ref.eligible_chunks {
         if !can_spawn_entities_in_chunk(server, level_id, cp) {
             continue;
         }
@@ -2278,7 +2975,18 @@ fn tick_level(
         {
             prof_counts.chunks += 1;
         }
-        spawn_for_chunk(server, level_id, cp, &mut state, &categories, knobs, &players, random);
+        spawn_for_chunk(
+            server,
+            level_id,
+            cp,
+            chunk_id,
+            &mut state,
+            &categories,
+            knobs,
+            &players,
+            prox_ref,
+            random,
+        );
     }
 }
 
@@ -2386,6 +3094,7 @@ impl SpawnHost for SpawnEnv<'_> {
 /// collision/obstruction/charge check during the Tier 2 parallel fork.
 struct ParallelSpawnCandidate {
     cp: ChunkPos,
+    chunk_id: u32,
     category: MobCategory,
     group_idx: u8,
     data: SpawnerData,
@@ -2420,8 +3129,8 @@ struct ParallelSpawnBatch {
 fn tick_level_parallel(
     server: &mut beichen_state::ServerState,
     level_id: LevelId,
-    chunks: &[(ChunkPos, u128)],
-    mask_valid: bool,
+    chunks: &[(ChunkPos, u32)],
+    proximity: &SpawningProximityIndex,
     state: &mut SpawnState,
     categories: &[MobCategory],
     knobs: &SpawnKnobs,
@@ -2451,7 +3160,7 @@ fn tick_level_parallel(
             let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
             let cached = beichen_world::state::CachedWorld4x4::new(&env.level.world);
             let mut out = ParallelSpawnBatch::default();
-                    for (local_idx, &(cp, near_mask)) in batch.iter().enumerate() {
+                    for (local_idx, &(cp, chunk_id)) in batch.iter().enumerate() {
                         if !can_spawn_entities_in_chunk(&env, level_id, cp) {
                             continue;
                         }
@@ -2467,8 +3176,8 @@ fn tick_level_parallel(
                             {
                                 out.caps_checked += 1;
                             }
-                            let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_masked(
-                                category, cp, near_mask, mask_valid, knobs, players,
+                            let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_near(
+                                category, chunk_id, proximity, knobs,
                             );
                             if !can_spawn {
                                 continue;
@@ -2499,10 +3208,9 @@ fn tick_level_parallel(
                                     out.candidates_tried += 1;
                                     let xx = x as f64 + 0.5;
                                     let zz = z as f64 + 0.5;
-                                    let Some(nearest) = nearest_player_distance_sqr_masked(
-                                        players,
-                                        near_mask,
-                                        mask_valid,
+                                    let Some(nearest) = proximity.nearest_player_distance_sqr_for_spawn(
+                                        cp,
+                                        chunk_id,
                                         xx,
                                         y_start as f64,
                                         zz,
@@ -2571,6 +3279,7 @@ fn tick_level_parallel(
                                     }
                                     out.candidates.push(ParallelSpawnCandidate {
                                         cp,
+                                        chunk_id,
                                         category,
                                         group_idx,
                                         data,
@@ -2646,30 +3355,8 @@ fn tick_level_parallel(
                 cluster_size = 0;
                 group_size = 0;
                 group_stopped = false;
-                let (ok, max_spawns) = if knobs.per_player_mob_spawns {
-                    let limit = knobs.spawn_limits[cand.category.index()];
-                    let cat = cand.category.index();
-                    let mut min_diff = i32::MAX;
-                    for (idx, p) in players.iter().enumerate() {
-                        if player_close_enough_for_spawning(p, cand.cp, SPAWN_CHUNK_RANGE_SQR) {
-                            let count = state
-                                .player_mob_counts_dense
-                                .get(idx)
-                                .map(|c| c[cat])
-                                .unwrap_or(0);
-                            min_diff = min_diff.min(limit - count);
-                        }
-                    }
-                    let max = if min_diff == i32::MAX { 0 } else { min_diff };
-                    (max > 0, max)
-                } else {
-                    let can = state
-                        .local_mob_cap_calculator
-                        .as_mut()
-                        .map(|l| l.can_spawn(cand.category, cand.cp, players))
-                        .unwrap_or(true);
-                    (can, i32::MAX)
-                };
+                let (ok, max_spawns) =
+                    state.chunk_cap_readonly_near(cand.category, cand.chunk_id, proximity, knobs);
                 chunk_cat_ok = ok;
                 max_spawns_cur = max_spawns;
             }
@@ -2716,7 +3403,13 @@ fn tick_level_parallel(
             {
                 prof_accepted += 1;
             }
-            state.after_spawn(cand.data.type_id, cand.pos, server.level(level_id), players);
+            state.after_spawn_with_proximity(
+                cand.data.type_id,
+                cand.pos,
+                server.level(level_id),
+                players,
+                Some(proximity),
+            );
             if is_max_group_size_reached(server, eid, cand.data.type_id, group_size) {
                 group_stopped = true;
             }
@@ -2816,14 +3509,17 @@ fn player_snapshots(server: &beichen_state::ServerState, level_id: LevelId) -> V
 }
 
 /// `NaturalSpawner.spawnForChunk` (`NaturalSpawner`).
+#[allow(clippy::too_many_arguments)]
 fn spawn_for_chunk(
     server: &mut beichen_state::ServerState,
     level_id: LevelId,
     cp: ChunkPos,
+    chunk_id: u32,
     state: &mut SpawnState,
     categories: &[MobCategory],
     knobs: &SpawnKnobs,
     players: &[PlayerSnapshot],
+    proximity: &SpawningProximityIndex,
     random: &mut LegacyRandomSource,
 ) {
     #[cfg(feature = "fleet-profile")]
@@ -2839,33 +3535,11 @@ fn spawn_for_chunk(
         // for this chunk (`getPlayersCloseForSpawning`, the euclidean
         // 128-block rule), and the attempt stops when the smallest one is
         // used up.
-        let (can_spawn, max_spawns) = if knobs.per_player_mob_spawns {
-            let limit = knobs.spawn_limits[category.index()];
-            let cat = category.index();
-            let mut min_diff = i32::MAX;
-            for (idx, p) in players.iter().enumerate() {
-                if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
-                    let count = state
-                        .player_mob_counts_dense
-                        .get(idx)
-                        .map(|c| c[cat])
-                        .unwrap_or(0);
-                    min_diff = min_diff.min(limit - count);
-                }
-            }
-            let max = if min_diff == i32::MAX { 0 } else { min_diff };
-            (max > 0, max)
-        } else {
-            let can = state
-                .local_mob_cap_calculator
-                .as_mut()
-                .map(|l| l.can_spawn(category, cp, players))
-                .unwrap_or(true);
-            (can, i32::MAX)
-        };
+        let (can_spawn, max_spawns) =
+            state.chunk_cap_readonly_near(category, chunk_id, proximity, knobs);
         if can_spawn {
             spawn_category_for_chunk(
-                server, level_id, category, cp, state, max_spawns, players, random,
+                server, level_id, category, cp, chunk_id, state, max_spawns, players, proximity, random,
             );
         }
     }
@@ -2878,9 +3552,11 @@ fn spawn_category_for_chunk(
     level_id: LevelId,
     category: MobCategory,
     cp: ChunkPos,
+    chunk_id: u32,
     state: &mut SpawnState,
     max_spawns: i32,
     players: &[PlayerSnapshot],
+    proximity: &SpawningProximityIndex,
     random: &mut LegacyRandomSource,
 ) {
     let Some(start) = get_random_pos_within(server.level(level_id), cp, random) else {
@@ -2888,7 +3564,7 @@ fn spawn_category_for_chunk(
     };
     if start.y >= min_y(server.level(level_id)) + 1 {
         spawn_category_for_position(
-            server, level_id, category, cp, start, state, max_spawns, players, random,
+            server, level_id, category, cp, chunk_id, start, state, max_spawns, players, proximity, random,
         );
     }
 }
@@ -2976,10 +3652,12 @@ fn spawn_category_for_position(
     level_id: LevelId,
     category: MobCategory,
     cp: ChunkPos,
+    chunk_id: u32,
     start: BlockPos,
     state: &mut SpawnState,
     max_spawns: i32,
     players: &[PlayerSnapshot],
+    proximity: &SpawningProximityIndex,
     random: &mut LegacyRandomSource,
 ) {
     #[cfg(feature = "fleet-profile")]
@@ -3014,7 +3692,13 @@ fn spawn_category_for_position(
             }
             let xx = x as f64 + 0.5;
             let zz = z as f64 + 0.5;
-            let Some(nearest) = nearest_player_distance_sqr(players, xx, y_start as f64, zz) else {
+            let Some(nearest) = proximity.nearest_player_distance_sqr_for_spawn(
+                cp,
+                chunk_id,
+                xx,
+                y_start as f64,
+                zz,
+            ) else {
                 continue;
             };
             if !is_right_distance_to_player_and_spawn_point(server, level_id, cp, pos, nearest) {
@@ -3074,7 +3758,13 @@ fn spawn_category_for_position(
             {
                 prof_counts.accepted += 1;
             }
-            state.after_spawn(data.type_id, pos, server.level(level_id), players);
+            state.after_spawn_with_proximity(
+                data.type_id,
+                pos,
+                server.level(level_id),
+                players,
+                Some(proximity),
+            );
             if cluster_size >= max_spawn_cluster_size(data.type_id) || cluster_size >= max_spawns {
                 return;
             }
@@ -3517,45 +4207,9 @@ fn entity_aabb(type_id: u16, pos: Vec3) -> Aabb {
     spawn_aabb(type_id, pos.x, pos.y, pos.z)
 }
 
-/// Fast bitmask-narrowed nearest player distance²: scans only the 1–2 players
-/// in `near_mask` (within 128 blocks of chunk center). By triangle inequality, if
-/// the closest masked player is within `96` blocks (`96² = 9216`), no unmasked
-/// player (`>= 128` blocks from chunk center, `>= 96` blocks from any group walk
-/// offset <= 32) can possibly be closer; otherwise falls back to the full scan.
-#[inline]
-fn nearest_player_distance_sqr_masked(
-    players: &[PlayerSnapshot],
-    mut near_mask: u128,
-    mask_valid: bool,
-    x: f64,
-    y: f64,
-    z: f64,
-) -> Option<f64> {
-    if !mask_valid || near_mask == 0 {
-        return nearest_player_distance_sqr(players, x, y, z);
-    }
-    let mut best = f64::INFINITY;
-    while near_mask != 0 {
-        let idx = near_mask.trailing_zeros() as usize;
-        near_mask &= near_mask - 1;
-        let p = &players[idx];
-        let dx = p.pos.x - x;
-        let dy = p.pos.y - y;
-        let dz = p.pos.z - z;
-        let d = dx * dx + dy * dy + dz * dz;
-        if d < best {
-            best = d;
-        }
-    }
-    if best < 96.0 * 96.0 {
-        Some(best)
-    } else {
-        nearest_player_distance_sqr(players, x, y, z)
-    }
-}
-
-/// The nearest non-spectator player's squared distance
-/// (`Level.getNearestPlayer(x, y, z, -1.0, false)`).
+/// The nearest non-spectator player's squared distance (brute-force reference
+/// oracle for differential parity tests).
+#[cfg(test)]
 fn nearest_player_distance_sqr(
     players: &[PlayerSnapshot],
     x: f64,
@@ -6860,5 +7514,600 @@ mod spawn_state_hotpath_tests {
         // … while a uniform one draws `nextInt(max - min + 1) + min`.
         let v = sample_spawner_count(&uniform, &mut untouched);
         assert!((1..=4).contains(&v), "uniform count in range (got {v})");
+    }
+}
+
+#[cfg(test)]
+mod proximity_index_parity_tests {
+    use super::*;
+    use beichen_world::chunk_map::ChunkMap;
+
+    const PLAYER_COUNTS: [usize; 6] = [50, 100, 128, 129, 200, 512];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Layout {
+        DistributedUhc,
+        DeathmatchCluster,
+        WideSpreadHashMap,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ViewProfile {
+        AllTen,
+        SingleSix,
+        Mixed,
+    }
+
+    fn snapshot_3d(eid: i32, x: f64, y: f64, z: f64, view_distance: i32) -> PlayerSnapshot {
+        PlayerSnapshot {
+            eid,
+            pos: Vec3::new(x, y, z),
+            chunk: chunk_of(BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32)),
+            view_distance,
+            mob_counts: [0; MOB_CATEGORY_COUNT],
+        }
+    }
+
+    fn make_players(count: usize, layout: Layout, view_profile: ViewProfile, seed: u64) -> Vec<PlayerSnapshot> {
+        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next_u64 = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        let mut next_f64 = |lo: f64, hi: f64| -> f64 {
+            let u = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            lo + u * (hi - lo)
+        };
+        let mut players = Vec::with_capacity(count);
+        for i in 0..count {
+            let (x, y, z) = match layout {
+                Layout::DistributedUhc => {
+                    // Spread across [-800, 800] (uses dense bitplane grid across 50..512 players).
+                    let x = next_f64(-800.0, 800.0);
+                    let z = next_f64(-800.0, 800.0);
+                    let y = next_f64(32.0, 110.0);
+                    (x, y, z)
+                }
+                Layout::DeathmatchCluster => {
+                    // Concentrated core inside [-48, 48] + 10% ring-edge players around 115..145 blocks.
+                    if i % 10 == 0 {
+                        let angle = next_f64(0.0, std::f64::consts::TAU);
+                        let radius = next_f64(110.0, 150.0);
+                        (radius * angle.cos(), next_f64(58.0, 74.0), radius * angle.sin())
+                    } else {
+                        (next_f64(-48.0, 48.0), next_f64(60.0, 72.0), next_f64(-48.0, 48.0))
+                    }
+                }
+                Layout::WideSpreadHashMap => {
+                    // Two far-apart clusters (>10,000 blocks apart) forcing HashMap fallback mode.
+                    let base = if i & 1 == 0 { -10_000.0 } else { 10_000.0 };
+                    (
+                        base + next_f64(-160.0, 160.0),
+                        next_f64(40.0, 90.0),
+                        base + next_f64(-160.0, 160.0),
+                    )
+                }
+            };
+            let view_distance = match view_profile {
+                ViewProfile::AllTen => 10,
+                ViewProfile::SingleSix => {
+                    if i == count / 2 {
+                        6
+                    } else {
+                        10
+                    }
+                }
+                ViewProfile::Mixed => match i % 7 {
+                    0 => 0,
+                    1 => 2,
+                    2 => 6,
+                    3 => 7,
+                    4 => 8,
+                    5 => 10,
+                    _ => 12,
+                },
+            };
+            players.push(snapshot_3d(i as i32 + 1, x, y, z, view_distance));
+        }
+        players
+    }
+
+    fn loaded_around_players(players: &[PlayerSnapshot], hole_mod: i32) -> ChunkMap<()> {
+        let mut map = ChunkMap::default();
+        for p in players {
+            let hx = (p.pos.x.floor() as i32) >> 4;
+            let hz = (p.pos.z.floor() as i32) >> 4;
+            for dx in -9..=9 {
+                for dz in -9..=9 {
+                    let cp = ChunkPos::new(hx + dx, hz + dz);
+                    if hole_mod == 0 || (cp.x.wrapping_mul(31) ^ cp.z.wrapping_mul(17)).rem_euclid(hole_mod) != 0 {
+                        map.insert(cp, ());
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn bruteforce_eligible<V>(
+        loaded: &ChunkMap<V>,
+        players: &[PlayerSnapshot],
+        mob_spawn_range: i32,
+    ) -> Vec<ChunkPos> {
+        let mut out: Vec<ChunkPos> = loaded
+            .keys()
+            .copied()
+            .filter(|&cp| {
+                players.iter().any(|p| {
+                    let r_sqr = reduced_range_sqr(p, mob_spawn_range);
+                    player_close_enough_for_spawning(p, cp, r_sqr)
+                })
+            })
+            .collect();
+        out.sort_unstable_by_key(|c| (c.x, c.z));
+        out
+    }
+
+    fn bruteforce_near_indices(players: &[PlayerSnapshot], cp: ChunkPos) -> Vec<usize> {
+        players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn collect_near_vec(prox: &SpawningProximityIndex, chunk_id: u32) -> Vec<usize> {
+        let mut v = Vec::new();
+        prox.for_each_near_id(chunk_id, |idx| v.push(idx));
+        v
+    }
+
+    fn assert_nearest_spawn_parity(
+        prox: &SpawningProximityIndex,
+        players: &[PlayerSnapshot],
+        cp: ChunkPos,
+        chunk_id: u32,
+        x: f64,
+        y: f64,
+        z: f64,
+        ctx: &str,
+    ) {
+        let want = nearest_player_distance_sqr(players, x, y, z);
+        let got = prox.nearest_player_distance_sqr_for_spawn(cp, chunk_id, x, y, z);
+        match (want, got) {
+            (None, None) => {}
+            (Some(w), Some(g)) if w <= MIN_SPAWN_DISTANCE_SQR => {
+                assert!(
+                    g <= MIN_SPAWN_DISTANCE_SQR,
+                    "{ctx}: expected <= {MIN_SPAWN_DISTANCE_SQR} early reject (want {w}), got {g}"
+                );
+            }
+            (Some(w), Some(g)) => {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "{ctx}: expected bit-exact {w}, got {g}"
+                );
+            }
+            _ => panic!("{ctx}: option mismatch want={want:?} got={got:?}"),
+        }
+    }
+
+    /// Differential parity of chunk eligibility (exact sorted order) and 128-block
+    /// bitset membership across 50..512 players, UHC + deathmatch + wide-spread
+    /// HashMap fallback, mixed view distances (including a single `view_distance = 6`
+    /// player), and `mob_spawn_range` in {6, 8}, reusing a single index across builds.
+    #[test]
+    fn proximity_index_matches_bruteforce_eligibility_and_near_sets() {
+        let mut prox = SpawningProximityIndex::default();
+        for &count in &PLAYER_COUNTS {
+            for layout in [Layout::DistributedUhc, Layout::DeathmatchCluster, Layout::WideSpreadHashMap] {
+                for view_profile in [ViewProfile::AllTen, ViewProfile::SingleSix, ViewProfile::Mixed] {
+                    let players = make_players(count, layout, view_profile, count as u64 * 17 + 3);
+                    let loaded = loaded_around_players(&players, 5);
+
+                    for mob_spawn_range in [6, 8] {
+                        prox.build(&loaded, &players, mob_spawn_range);
+                        prox.collect_eligible_sorted();
+                        match layout {
+                            Layout::WideSpreadHashMap => assert!(!prox.use_grid, "expected HashMap fallback"),
+                            _ => assert!(prox.use_grid, "expected dense grid"),
+                        }
+                        assert_eq!(prox.stride, count.div_ceil(64));
+
+                        let want_chunks = bruteforce_eligible(&loaded, &players, mob_spawn_range);
+                        let got_chunks: Vec<ChunkPos> =
+                            prox.eligible_chunks.iter().map(|&(cp, _)| cp).collect();
+                        assert_eq!(
+                            got_chunks, want_chunks,
+                            "eligible chunk mismatch: count={count} layout={layout:?} view={view_profile:?} range={mob_spawn_range}"
+                        );
+
+                        // Sample up to 64 eligible chunks and verify exact 128-block bitset membership.
+                        let step = (prox.eligible_chunks.len() / 64).max(1);
+                        for &(cp, chunk_id) in prox.eligible_chunks.iter().step_by(step) {
+                            let got_near = collect_near_vec(&prox, chunk_id);
+                            let want_near = bruteforce_near_indices(&players, cp);
+                            assert_eq!(
+                                got_near, want_near,
+                                "near-set mismatch at {cp:?}: count={count} layout={layout:?} view={view_profile:?} range={mob_spawn_range}"
+                            );
+                        }
+                    }
+
+                    // Also verify `lookup_chunk` on loaded annulus, unloaded, and far chunks.
+                    let p0 = &players[0];
+                    let hx = (p0.pos.x.floor() as i32) >> 4;
+                    let hz = (p0.pos.z.floor() as i32) >> 4;
+                    for (dx, dz) in [(7, 0), (-8, 0), (0, 8), (6, 6), (9, 0), (100, 100)] {
+                        let cp = ChunkPos::new(hx + dx, hz + dz);
+                        let want_near = bruteforce_near_indices(&players, cp);
+                        match prox.lookup_chunk(cp, || loaded.contains_key(&cp)) {
+                            ChunkNearLookup::Indexed(id) => {
+                                assert!(loaded.contains_key(&cp));
+                                assert_eq!(collect_near_vec(&prox, id), want_near);
+                            }
+                            ChunkNearLookup::Empty => {
+                                assert!(
+                                    want_near.is_empty(),
+                                    "lookup_chunk returned Empty but brute-force found {want_near:?} at {cp:?}"
+                                );
+                            }
+                            ChunkNearLookup::UnloadedMayHaveNear => {
+                                assert!(
+                                    !loaded.contains_key(&cp),
+                                    "UnloadedMayHaveNear must only occur for unloaded chunks"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicit regression test for the exact `max = 4` pack-walk counterexample
+    /// where the old static `best < 96^2` threshold returned the wrong nearest
+    /// player, plus large displacements (40, 60, 130, 200 blocks), exact 24-block
+    /// early-rejection boundaries, and full-word (`u64::MAX`) SIMD blocks.
+    #[test]
+    fn nearest_player_dynamic_triangle_inequality_handles_large_displacements() {
+        let cp = ChunkPos::new(0, 0);
+        let mut loaded_origin = ChunkMap::default();
+        loaded_origin.insert(cp, ());
+
+        // 1. Exact `max = 4` counterexample:
+        //    Chunk (0, 0) center (8, 8); candidate (35.5, 64, 35.5) -> cand_dist = 38.89.
+        //    Player A at (-30, 64, -30): dist_center = 53.7 < 128 (masked), dist_cand = 92.63 < 96.
+        //    Player B at (99, 64, 99):   dist_center = 128.69 >= 128 (unmasked), dist_cand = 89.80 < 92.63!
+        let players = vec![
+            snapshot_3d(1, -30.0, 64.0, -30.0, 10),
+            snapshot_3d(2, 99.0, 64.0, 99.0, 10),
+        ];
+        let mut prox = SpawningProximityIndex::default();
+        prox.build(&loaded_origin, &players, 8);
+        let ChunkNearLookup::Indexed(chunk_id) = prox.lookup_chunk(cp, || true) else {
+            panic!("player A is within 128 blocks");
+        };
+        assert_eq!(collect_near_vec(&prox, chunk_id), vec![0]);
+        let got = prox
+            .nearest_player_distance_sqr_for_spawn(cp, chunk_id, 35.5, 64.0, 35.5)
+            .unwrap();
+        let want = nearest_player_distance_sqr(&players, 35.5, 64.0, 35.5).unwrap();
+        assert_eq!(got.to_bits(), want.to_bits(), "must find closer unmasked player B");
+        assert!(got < 90.0 * 90.0, "player B distance ~89.80");
+
+        // 2. Exact 24-block early-reject boundary (d <= 576.0 vs d > 576.0).
+        let boundary_players = vec![
+            snapshot_3d(1, 32.0, 64.0, 8.0, 10),   // exactly 24.0 blocks from (8, 64, 8)
+            snapshot_3d(2, 10.0, 64.0, 8.0, 10),   // 2.0 blocks from (8, 64, 8)
+            snapshot_3d(3, 500.0, 64.0, 500.0, 10), // unmasked
+        ];
+        prox.build(&loaded_origin, &boundary_players, 8);
+        let ChunkNearLookup::Indexed(id_b) = prox.lookup_chunk(cp, || true) else {
+            panic!("origin indexed");
+        };
+        assert_nearest_spawn_parity(&prox, &boundary_players, cp, id_b, 8.0, 64.0, 8.0, "exact-24-with-closer");
+
+        let p_edge = vec![
+            snapshot_3d(1, 32.0, 64.0, 8.0, 10),
+            snapshot_3d(2, 500.0, 64.0, 8.0, 10),
+        ];
+        prox.build(&loaded_origin, &p_edge, 8);
+        let ChunkNearLookup::Indexed(id_e) = prox.lookup_chunk(cp, || true) else {
+            panic!("origin indexed");
+        };
+        assert_nearest_spawn_parity(&prox, &p_edge, cp, id_e, 8.0, 64.0, 8.0, "exact-24.0");
+        assert_nearest_spawn_parity(&prox, &p_edge, cp, id_e, 8.0 - 1e-5, 64.0, 8.0, "just-over-24.0");
+        assert_nearest_spawn_parity(&prox, &p_edge, cp, id_e, 8.0 + 1e-5, 64.0, 8.0, "just-under-24.0");
+
+        // 3. Large displacements (0, 16, 32, 40, 60, 100, 127.5, 130, 200) across all scales & layouts.
+        let offsets: [(f64, f64, f64); 12] = [
+            (0.0, 0.0, 0.0),
+            (16.0, 5.0, -12.0),
+            (28.0, -10.0, 28.0),   // 39.6 blocks
+            (40.0, 0.0, 0.0),      // 40 blocks
+            (-40.0, 20.0, 40.0),   // 56.6 blocks
+            (60.0, 0.0, 0.0),      // 60 blocks
+            (0.0, -30.0, -60.0),   // 60 blocks
+            (70.0, 0.0, 70.0),     // 99.0 blocks
+            (127.5, 0.0, 0.0),     // right at 128-block edge
+            (130.0, 0.0, 0.0),     // > 128 blocks (safe_margin <= 0)
+            (-130.0, 15.0, 130.0), // 183.8 blocks
+            (200.0, -20.0, 0.0),   // 200 blocks
+        ];
+        for &count in &PLAYER_COUNTS {
+            for layout in [Layout::DistributedUhc, Layout::DeathmatchCluster] {
+                let players = make_players(count, layout, ViewProfile::SingleSix, count as u64 * 31 + 9);
+                let loaded = loaded_around_players(&players, 0);
+                prox.build(&loaded, &players, 8);
+                prox.collect_eligible_sorted();
+                let step = (prox.eligible_chunks.len() / 24).max(1);
+                for &(chunk, cid) in prox.eligible_chunks.iter().step_by(step) {
+                    let cx_b = (chunk.x << 4) as f64 + 8.0;
+                    let cz_b = (chunk.z << 4) as f64 + 8.0;
+                    for &(ox, oy, oz) in &offsets {
+                        assert_nearest_spawn_parity(
+                            &prox,
+                            &players,
+                            chunk,
+                            cid,
+                            cx_b + ox,
+                            64.0 + oy,
+                            cz_b + oz,
+                            &format!("count={count} layout={layout:?} cp={chunk:?} off=({ox},{oy},{oz})"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. `checked_all` + full-word SIMD (`w == u64::MAX`) fast paths for n=1, 64, 128, 200, 512.
+        for n in [1usize, 64, 128, 200, 512] {
+            let players: Vec<PlayerSnapshot> = (0..n)
+                .map(|i| snapshot_3d(i as i32 + 1, 8.0 + (i % 10) as f64, 64.0, 8.0 + ((i / 10) % 10) as f64, 10))
+                .collect();
+            prox.build(&loaded_origin, &players, 8);
+            let ChunkNearLookup::Indexed(cid) = prox.lookup_chunk(cp, || true) else {
+                panic!("origin indexed");
+            };
+            assert_nearest_spawn_parity(&prox, &players, cp, cid, 180.0, 64.0, 180.0, &format!("checked_all far n={n}"));
+            assert_nearest_spawn_parity(&prox, &players, cp, cid, 12.0, 64.0, 12.0, &format!("checked_all near n={n}"));
+        }
+    }
+
+    /// Differential parity for mobcap census (including unloaded-chunk mob fallback),
+    /// `chunk_cap_readonly_near`, and simulated `after_spawn` updates in both
+    /// `per_player_mob_spawns = true` and `false` modes across 50..512 players,
+    /// UHC + deathmatch, mixed view distances, and `mob_spawn_range` in {6, 8}.
+    #[test]
+    fn mobcap_parity_per_player_and_local_across_scales() {
+        let mut prox = SpawningProximityIndex::default();
+        for &count in &PLAYER_COUNTS {
+            for layout in [Layout::DistributedUhc, Layout::DeathmatchCluster] {
+                let players = make_players(count, layout, ViewProfile::SingleSix, count as u64 * 53 + 11);
+                let loaded = loaded_around_players(&players, 4);
+
+                // Synthesize mob census across loaded near chunks, unloaded holes, annulus, and far chunks.
+                let mut census: Vec<(ChunkPos, [i32; MOB_CATEGORY_COUNT])> = Vec::new();
+                for (i, p) in players.iter().enumerate().step_by((count / 24).max(1)) {
+                    let hx = (p.pos.x.floor() as i32) >> 4;
+                    let hz = (p.pos.z.floor() as i32) >> 4;
+                    for (dx, dz) in [(0, 0), (5, 0), (7, 1), (-6, 5), (10, 10)] {
+                        let cp = ChunkPos::new(hx + dx, hz + dz);
+                        let mut counts = [0i32; MOB_CATEGORY_COUNT];
+                        counts[MobCategory::Monster.index()] = ((i * 13 + 7) % 25) as i32;
+                        counts[MobCategory::Creature.index()] = ((i * 5 + 3) % 6) as i32;
+                        counts[MobCategory::Ambient.index()] = ((i * 7 + 1) % 8) as i32;
+                        counts[MobCategory::WaterAmbient.index()] = ((i * 3 + 2) % 9) as i32;
+                        census.push((cp, counts));
+                    }
+                }
+
+                for mob_spawn_range in [6, 8] {
+                    prox.build(&loaded, &players, mob_spawn_range);
+                    prox.collect_eligible_sorted();
+
+                    for per_player in [false, true] {
+                        let mut ref_local = if per_player { None } else { Some(LocalMobCapCalculator::default()) };
+                        let mut opt_local = if per_player { None } else { Some(LocalMobCapCalculator::default()) };
+                        let mut ref_dense = if per_player { vec![[0; MOB_CATEGORY_COUNT]; count] } else { Vec::new() };
+                        let mut opt_dense = if per_player { vec![[0; MOB_CATEGORY_COUNT]; count] } else { Vec::new() };
+
+                        for &(cp, ref counts) in &census {
+                            if let Some(l) = ref_local.as_mut() {
+                                l.add_mobs(cp, counts, &players);
+                            }
+                            if per_player {
+                                for (idx, p) in players.iter().enumerate() {
+                                    if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
+                                        for (t, c) in ref_dense[idx].iter_mut().zip(counts) {
+                                            *t += c;
+                                        }
+                                    }
+                                }
+                            }
+                            match prox.lookup_chunk(cp, || loaded.contains_key(&cp)) {
+                                ChunkNearLookup::Indexed(cid) => {
+                                    let words = prox.chunk_words(cid);
+                                    if let Some(l) = opt_local.as_mut() {
+                                        l.add_mobs_words(words, counts, count);
+                                    }
+                                    if per_player {
+                                        prox.for_each_near_id(cid, |idx| {
+                                            for (t, c) in opt_dense[idx].iter_mut().zip(counts) {
+                                                *t += c;
+                                            }
+                                        });
+                                    }
+                                }
+                                ChunkNearLookup::Empty => {}
+                                ChunkNearLookup::UnloadedMayHaveNear => {
+                                    if let Some(l) = opt_local.as_mut() {
+                                        l.add_mobs(cp, counts, &players);
+                                    }
+                                    if per_player {
+                                        for (idx, p) in players.iter().enumerate() {
+                                            if player_close_enough_for_spawning(p, cp, SPAWN_CHUNK_RANGE_SQR) {
+                                                for (t, c) in opt_dense[idx].iter_mut().zip(counts) {
+                                                    *t += c;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Simulate live `after_spawn` increments (including shifted neighbor chunks).
+                        for (cp, _) in census.iter().step_by(3) {
+                            let shifted = ChunkPos::new(cp.x + 1, cp.z - 1);
+                            let cat = MobCategory::Monster;
+                            if let Some(l) = ref_local.as_mut() {
+                                l.add_mob(shifted, cat, &players);
+                            }
+                            if per_player {
+                                for (idx, p) in players.iter().enumerate() {
+                                    if player_close_enough_for_spawning(p, shifted, SPAWN_CHUNK_RANGE_SQR) {
+                                        ref_dense[idx][cat.index()] += 1;
+                                    }
+                                }
+                            }
+                            match prox.lookup_chunk(shifted, || loaded.contains_key(&shifted)) {
+                                ChunkNearLookup::Indexed(cid) => {
+                                    let words = prox.chunk_words(cid);
+                                    if let Some(l) = opt_local.as_mut() {
+                                        l.add_mob_words(words, cat, count);
+                                    }
+                                    if per_player {
+                                        prox.for_each_near_id(cid, |idx| {
+                                            opt_dense[idx][cat.index()] += 1;
+                                        });
+                                    }
+                                }
+                                ChunkNearLookup::Empty => {}
+                                ChunkNearLookup::UnloadedMayHaveNear => {
+                                    if let Some(l) = opt_local.as_mut() {
+                                        l.add_mob(shifted, cat, &players);
+                                    }
+                                    if per_player {
+                                        for (idx, p) in players.iter().enumerate() {
+                                            if player_close_enough_for_spawning(p, shifted, SPAWN_CHUNK_RANGE_SQR) {
+                                                opt_dense[idx][cat.index()] += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let make_state = |local, dense: Vec<[i32; MOB_CATEGORY_COUNT]>| SpawnState {
+                            spawnable_chunk_count: 289,
+                            mob_category_counts: [0; MOB_CATEGORY_COUNT],
+                            spawn_potential: PotentialCalculator::default(),
+                            local_mob_cap_calculator: local,
+                            last_checked_pos: None,
+                            last_checked_type: None,
+                            last_charge: 0.0,
+                            player_mob_counts: FxHashMap::default(),
+                            player_mob_counts_dense: dense,
+                        };
+                        let ref_state = make_state(ref_local, ref_dense);
+                        let opt_state = make_state(opt_local, opt_dense);
+
+                        let mut knobs = SpawnKnobs::vanilla();
+                        knobs.mob_spawn_range = mob_spawn_range;
+                        knobs.per_player_mob_spawns = per_player;
+
+                        let step = (prox.eligible_chunks.len() / 48).max(1);
+                        for &(cp, cid) in prox.eligible_chunks.iter().step_by(step) {
+                            for &cat in &MobCategory::SPAWNING_CATEGORIES {
+                                let want = ref_state.chunk_cap_readonly(cat, cp, &knobs, &players);
+                                let got = opt_state.chunk_cap_readonly_near(cat, cid, &prox, &knobs);
+                                assert_eq!(
+                                    got, want,
+                                    "mobcap mismatch: count={count} layout={layout:?} per_player={per_player} range={mob_spawn_range} cp={cp:?} cat={cat:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Focused check: a single player with `view_distance = 6` does NOT make chunks
+    /// at 96..128 blocks eligible on their own, yet MUST still be included in the
+    /// chunk's 128-block bitset (and thus mobcaps + nearest-player checks) for chunks
+    /// within 128 blocks made eligible by another player — for both `<= 128` and
+    /// `> 128` player counts.
+    #[test]
+    fn single_low_view_distance_player_decouples_eligibility_from_proximity() {
+        let mut prox = SpawningProximityIndex::default();
+        for total_players in [50usize, 150usize] {
+            let mut players = Vec::with_capacity(total_players);
+            // Player 0: view_distance = 10 at (0, 64, 0) -> covers chunk (6, 0) center (104, 8) at dist 104.3 < 128.
+            players.push(snapshot_3d(1, 0.0, 64.0, 0.0, 10));
+            // Player 1: view_distance = 6 (reduced radius = 96) at (210, 64, 8):
+            //   - To chunk (6, 0) center (104, 8): dist = 106.0 -> >= 96 (NOT eligible from P1), < 128 (IN proximity of P1!).
+            //   - To chunk (20, 0) center (328, 8): dist = 118.0 -> >= 96 (NOT eligible from P1), < 128 (IN proximity of P1!).
+            players.push(snapshot_3d(2, 210.0, 64.0, 8.0, 6));
+            // Remaining players far away at x = 2000..
+            for i in 2..total_players {
+                players.push(snapshot_3d(i as i32 + 1, 2000.0 + (i as f64) * 32.0, 64.0, 0.0, 10));
+            }
+
+            let mut loaded = ChunkMap::default();
+            let shared_cp = ChunkPos::new(6, 0);   // eligible from P0, within 128 of P0 & P1
+            let p1_annulus = ChunkPos::new(20, 0); // only within 128 of P1, outside P1's 96-block view
+            loaded.insert(shared_cp, ());
+            loaded.insert(p1_annulus, ());
+
+            prox.build(&loaded, &players, 8);
+            prox.collect_eligible_sorted();
+            assert_eq!(prox.eligible_chunks.len(), 1, "only shared_cp should be eligible (total={total_players})");
+            assert_eq!(prox.eligible_chunks[0].0, shared_cp);
+            let cid = prox.eligible_chunks[0].1;
+            assert_eq!(
+                collect_near_vec(&prox, cid),
+                vec![0, 1],
+                "P1 (view_distance=6) must still be in shared_cp's bitset (total={total_players})"
+            );
+
+            // Candidate at (130.5, 64.0, 8.5) in shared_cp: closer to P1 (dist 79.5) than P0 (dist 130.8)!
+            assert_nearest_spawn_parity(
+                &prox,
+                &players,
+                shared_cp,
+                cid,
+                130.5,
+                64.0,
+                8.5,
+                &format!("low-vd-nearest total={total_players}"),
+            );
+
+            // If P1 is at monster cap (70) while P0 has 0, per-player cap for shared_cp must reject!
+            let mut dense = vec![[0i32; MOB_CATEGORY_COUNT]; total_players];
+            dense[1][MobCategory::Monster.index()] = 70;
+            let state = SpawnState {
+                spawnable_chunk_count: 289,
+                mob_category_counts: [0; MOB_CATEGORY_COUNT],
+                spawn_potential: PotentialCalculator::default(),
+                local_mob_cap_calculator: None,
+                last_checked_pos: None,
+                last_checked_type: None,
+                last_charge: 0.0,
+                player_mob_counts: FxHashMap::default(),
+                player_mob_counts_dense: dense,
+            };
+            let mut knobs = SpawnKnobs::vanilla();
+            knobs.per_player_mob_spawns = true;
+            assert_eq!(
+                state.chunk_cap_readonly_near(MobCategory::Monster, cid, &prox, &knobs),
+                (false, 0),
+                "P1's cap must still block shared_cp in per-player mode (total={total_players})"
+            );
+        }
     }
 }

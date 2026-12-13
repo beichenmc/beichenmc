@@ -464,7 +464,7 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
     //    a grounded entity runs the supporting block's `stepOn` —
     //    `TurtleEggBlock.stepOn` (`TurtleEggBlock`).
     if on_ground {
-        crate::host::with_acting(server, player_id, |server| tick_step_on(server, player_id, pos));
+        tick_step_on(server, player_id, pos);
     }
     // --- `Entity.checkFallDamage` — accumulate on descents, land fires
     //    `causeFallDamage` (`Entity-`, Player.checkMovement path
@@ -1401,47 +1401,57 @@ pub(super) fn player_in_rain(server: &mut ServerState, eid: i32) -> bool {
 /// `Entity.getOnPosLegacy()` (`Entity`) → the supporting
 /// block's `stepOn`. `Player.isSteppingCarefully` is the sneak key.
 pub(super) fn tick_step_on(server: &mut ServerState, eid: i32, pos: Vec3) {
+    use beichen_world::blocks::step_on::{self, StepOnEffect, StepOnKind};
     let Some(p) = server.players().players.get(&eid) else { return };
     // `applyEffectsFromBlocks` is skipped for a spectator (`Entity.isAffectedByBlocks`, `Entity`).
     // The sneak key (`Entity.isSteppingCarefully`, `Entity`) is NOT a gate on the call: the table
     // applies it per arm, so a sneaking player still reaches the sculk sensor and shrieker (no sneak check in
     // `SculkSensorBlock.stepOn` / `SculkShriekerBlock.stepOn`).
-    if p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+    if p.gamemode == beichen_player::GAMEMODE_SPECTATOR || !p.on_ground {
         return;
     }
-    let (level, delta, on_ground, sneaking) = (p.level, p.delta, p.on_ground, p.input_shift);
-    // `applyEffectsFromBlocks`'s `if (this.onGround())` gate (`Entity:
-    // 956-960`).
-    if !on_ground {
-        return;
-    }
-    let on_pos = beichen_world::blocks::step_on::on_pos_legacy(pos);
+    let (level, delta, sneaking, hidden) =
+        (p.level, p.delta, p.input_shift, p.hidden_by_default);
+    let on_pos = step_on::on_pos_legacy(pos);
     let state = server.level(level).world.block_state(on_pos);
+    let kind = step_on::classify(state);
+    if kind == StepOnKind::None {
+        return;
+    }
     // SuperVanish's NoTurtleEggBreaking and NoSculkSensorDetection cancel physical
     // contact, including the direct sculk path that bypasses vibration validation.
-    // TurtleEggBlock
-    // SculkSensorBlock
-    // SculkShriekerBlock.
-    if p.hidden_by_default && matches!(state.block().name(),
-        "minecraft:turtle_egg" | "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" | "minecraft:sculk_shrieker")
+    if hidden
+        && matches!(
+            kind,
+            StepOnKind::TurtleEgg
+                | StepOnKind::SculkSensor
+                | StepOnKind::CalibratedSculkSensor
+                | StepOnKind::SculkShrieker
+        )
     {
         return;
     }
-    let effect = server.block_step_on(
-        level,
-        on_pos,
-        state,
-        beichen_world::blocks::step_on::Stepper {
-            stepping_carefully: sneaking,
-            living: true,
-            player: true,
-            warden: false,
-            delta,
-            position: pos,
-            entity: eid,
-        },
-    );
-    apply_step_on_effect(server, eid, pos, effect);
+    let stepper = step_on::Stepper {
+        stepping_carefully: sneaking,
+        living: true,
+        player: true,
+        warden: false,
+        delta,
+        position: pos,
+        entity: eid,
+    };
+    if let Some(effect) = step_on::try_step_on_pure(state, stepper) {
+        if effect != StepOnEffect::Nothing {
+            crate::host::with_acting(server, eid, |server| {
+                apply_step_on_effect(server, eid, pos, effect);
+            });
+        }
+        return;
+    }
+    crate::host::with_acting(server, eid, |server| {
+        let effect = server.block_step_on(level, on_pos, state, stepper);
+        apply_step_on_effect(server, eid, pos, effect);
+    });
 }
 
 /// The host half of [`beichen_world::blocks::step_on::step_on`]: the two arms

@@ -419,6 +419,12 @@ pub trait HostOps {
     /// publication of the same version (the steady-state per-tick sync) is
     /// a no-op. Default: no-op for hosts without native addons.
     fn set_native_portal_handler_version(&mut self, _version: u64) {}
+    /// Re-broadcast `uuid`'s player-info entry to every viewer (the
+    /// `PlayerInfoRemove` + ADD_PLAYER refresh). Default: no-op for
+    /// hosts without a live player roster presentation layer; the
+    /// server overrides it. Used by presentation changes that must
+    /// reach clients immediately (skin masking) without a respawn.
+    fn refresh_player_info(&mut self, _uuid: Uuid) {}
     fn set_game_hooks(&mut self, game: Box<dyn GameHooks>);
 
     // ---- Default-derived domain helpers (zero Server boilerplate) ----
@@ -604,6 +610,14 @@ pub trait HostOps {
     }
     fn set_mob_cap(&mut self, category: &str, _limit: i32) -> Result<(i32, i32), String> {
         Err(format!("mob cap adjustment unavailable for '{category}'"))
+    }
+    /// Request a zero-drop live hot restart when running under `beichenmc --supervise`.
+    /// Deliberately takes no binary path: which executable the standby runs
+    /// is the supervisor's trusted-configuration decision, never a caller's.
+    /// Default (native/test hosts without a supervisor callback): fails safely
+    /// with an error instead of panicking or half-restarting.
+    fn request_hot_restart(&mut self, _caller: &str) -> Result<String, String> {
+        Err("hot restart requires running `beichenmc --supervise` on Linux".into())
     }
     fn has_command_root(&self, name: &str) -> bool;
     fn command_root_names(&self) -> Vec<String>;
@@ -1215,6 +1229,10 @@ pub enum EventKind {
     RegionJobFinished,
     /// Observe player health or absorption actually lost, before death handling.
     DamageCommitted,
+    /// `PrepareItemEnchantEvent` preview gate: an enchanting table's three
+    /// offer buttons were priced (`EnchantmentMenu.slotsChanged`); the mode
+    /// may veto individual buttons before the costs/clues reach the client.
+    EnchantOffers,
 }
 /// Bitset over [`EventKind`] — `GameMode::listens()` result, snapshotted
 /// into `Server::listen_mask` by `set_game`. `EMPTY` = the mode overrides
@@ -1349,6 +1367,26 @@ pub trait GameHooks: Send {
     /// every queued file write has landed when the stop returns. Flush mode-owned logs here too.
     /// Not listen-masked (runs once).
     fn on_shutdown(&mut self, _host: &mut dyn HostOps) {}
+    /// Optional hot-restart state save hook (`beichenmc:hot-restart@0.1.0`).
+    /// Runs right before quiesce on the outgoing worker; returns `(plugin_id, bytes)` pairs.
+    ///
+    /// Contract: plugin ids are unique and non-empty, each blob is at most
+    /// 4 MiB, and the aggregate is bounded (see
+    /// `beichen_plugin_host::sanitize_plugin_hot_states`, which the plugin
+    /// bridge applies to the combined WASM + native-inner result and which
+    /// `PluginHost` applies to guest `on-hot-save` returns). Implementations
+    /// reached without the bridge should self-bound to the same caps.
+    /// Default (native modes without hot-restart support): no state saved,
+    /// restore is a no-op — both fail safely.
+    fn on_hot_save(&mut self, _host: &mut dyn HostOps) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+    /// Optional hot-restart state restore hook (`beichenmc:hot-restart@0.1.0`).
+    /// Runs on the replacement worker after `on-enable` and live player adoption.
+    /// Receives the sanitized pairs from `on_hot_save` (snapshot order
+    /// preserved, first entry per plugin id wins); a mode with no matching
+    /// entry is simply not called by the WASM host.
+    fn on_hot_restore(&mut self, _host: &mut dyn HostOps, _states: &[(String, Vec<u8>)]) {}
     /// Chat message (`message` is mutable — plugins/modes may rewrite the
     /// broadcast text); return true to cancel broadcast.
     fn on_chat(&mut self, _host: &mut dyn HostOps, _player: i32, _message: &mut String) -> bool { false }
@@ -1694,6 +1732,24 @@ pub trait GameHooks: Send {
         _enchants: &mut Vec<EnchantOffer>,
     ) -> bool {
         true
+    }
+
+    /// `PrepareItemEnchantEvent` preview gate — fired when an enchanting
+    /// menu's three offer buttons were priced (costs + clues in
+    /// `EnchantmentMenu.slotsChanged`), before the data reaches the
+    /// client. `offers` carries one entry per priced button in button
+    /// order (`shelves` = raw feeding-bookshelf count, `hint` = the
+    /// button's clue enchantment registry name, empty without a clue).
+    /// Returns one verdict per offer: `false` clears that button's preview
+    /// (cost 0, clues -1 — which also makes the click path refuse it);
+    /// a short reply treats the missing tail as allowed. Default: allow
+    /// every offer (vanilla).
+    fn on_enchant_offers(
+        &mut self,
+        _host: &mut dyn HostOps,
+        offers: &[EnchantPreviewOffer],
+    ) -> Vec<bool> {
+        vec![true; offers.len()]
     }
 
     /// `PrepareAnvilEvent` — fired whenever `AnvilMenu.createResult`
@@ -2446,6 +2502,17 @@ pub struct AcquireTradeInfo<'a> {
     /// `event.getRecipe()` — the offer as generated; mutable in place
     /// (`event.setRecipe`, and `setCancelled(true)` is writing `None`).
     pub offer: &'a mut Option<mc_protocol::item::MerchantOffer>,
+}
+
+/// One enchanting-table preview button (`PrepareItemEnchantEvent`):
+/// the raw feeding-bookshelf count and the button's clue enchantment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnchantPreviewOffer {
+    /// Raw (unclamped) count of bookshelves feeding the table.
+    pub shelves: i32,
+    /// Clue enchantment registry name (`minecraft:sharpness`), or empty
+    /// when the button has no clue.
+    pub hint: String,
 }
 
 /// One entry of `EnchantItemEvent.getEnchantsToAdd()` — the enchantment

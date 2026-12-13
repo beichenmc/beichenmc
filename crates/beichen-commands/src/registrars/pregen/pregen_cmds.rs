@@ -732,6 +732,11 @@ fn advance(task: &mut Task, world: &mut World, ticks: &WorldTicks, now: Instant,
     let stored = world.take_pregen_stored();
     let mut done = 0u64;
     task.in_flight.retain(|&pos| {
+        if world.terrain_quarantined(pos) {
+            tracing::warn!(world = %task.world_name, ?pos, "[Pregen] skipping quarantined chunk");
+            done += 1;
+            return false;
+        }
         if stored.contains(&pos) {
             done += 1;
             return false;
@@ -786,6 +791,7 @@ fn advance(task: &mut Task, world: &mut World, ticks: &WorldTicks, now: Instant,
     let backpressured = world.pending_chunk_saves() >= PREGEN_MAX_PENDING_SAVES
         || world.chunks.len() >= world.pinned_chunks_approx() + PREGEN_MAX_RESIDENT_CHUNKS;
     let window = if fast { FAST_IN_FLIGHT.max(task.lanes.len()) } else { task.window };
+    let first_new = task.in_flight.len();
     while !paused && *budget > 0 && task.in_flight.len() < window {
         let next = match task.retry.pop() {
             Some(pos) => pos,
@@ -802,10 +808,10 @@ fn advance(task: &mut Task, world: &mut World, ticks: &WorldTicks, now: Instant,
         };
         // A `false` answer means the chunk is resident or already loading; it is tracked either way.
         *budget -= 1;
-        world.pregen_probe(next, fast);
         task.in_flight.push(next);
         task.current = next;
     }
+    world.pregen_batch(&task.in_flight[first_new..], fast);
 
     if !paused && !report_every.is_zero() && now.duration_since(task.last_report) >= report_every {
         task.last_report = now;

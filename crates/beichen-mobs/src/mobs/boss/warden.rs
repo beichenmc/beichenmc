@@ -938,7 +938,8 @@ fn sound_by_level(warning_level: i32) -> Option<&'static str> {
 pub fn try_warn(
     players: &mut FxHashMap<i32, Player>,
     entities: &beichen_player::entity::store::EntityStore,
-    probes: &[PlayerProbe],
+    level: LevelId,
+    probes: Option<&[PlayerProbe]>,
     pos: BlockPos,
     trigger: i32,
 ) -> Option<i32> {
@@ -946,15 +947,27 @@ pub fn try_warn(
         return None;
     }
     let center = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
-    let mut participants: Vec<i32> = probes
-        .iter()
-        .filter(|p| {
-            !p.spectator
-                && p.alive
-                && closer_than(p.pos, center, beichen_player::warden_spawn_tracker::PLAYER_SEARCH_RADIUS)
-        })
-        .map(|p| p.eid)
-        .collect();
+    let mut participants: Vec<i32> = match probes {
+        Some(probes) => probes
+            .iter()
+            .filter(|p| {
+                !p.spectator
+                    && p.alive
+                    && closer_than(p.pos, center, beichen_player::warden_spawn_tracker::PLAYER_SEARCH_RADIUS)
+            })
+            .map(|p| p.eid)
+            .collect(),
+        None => players
+            .values()
+            .filter(|p| {
+                p.level == level
+                    && p.gamemode != beichen_player::GAMEMODE_SPECTATOR
+                    && !p.dead
+                    && closer_than(p.pos, center, beichen_player::warden_spawn_tracker::PLAYER_SEARCH_RADIUS)
+            })
+            .map(|p| p.eid)
+            .collect(),
+    };
     if !participants.contains(&trigger) {
         participants.push(trigger);
     }

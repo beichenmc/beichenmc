@@ -50,9 +50,12 @@ pub(crate) static COMBAT_UPCALLS: CombatUpcalls = CombatUpcalls {
         beichen_world::blocks::tripwire::string_entity_inside(&mut s.level_ctx(level), pos);
     },
     is_raining_at: |s, level, raining, pos, sea_level| {
-        beichen_world::weather::is_raining_at(&s.level_ctx(level), raining, pos, sea_level)
+        beichen_world::weather::is_raining_at_world(&s.level(level).world, raining, pos, sea_level)
     },
     block_step_on: |s, level, pos, state, stepper| {
+        if let Some(effect) = beichen_world::blocks::step_on::try_step_on_pure(state, stepper) {
+            return effect;
+        }
         beichen_world::blocks::step_on::step_on(&mut s.level_ctx(level), pos, state, stepper)
     },
     client_seed_hash: |s| Server::client_seed_hash(Server::from_state(s)),

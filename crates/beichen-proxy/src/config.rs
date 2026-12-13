@@ -2,7 +2,7 @@
 //! standard Velocity `velocity.toml` files (such as `deploy/proxy/velocity.toml`).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -178,7 +178,9 @@ impl Default for PacketLimiterConfig {
 /// Velocity's `[servers]` table mixes `<name> = "host:port"` entries with `try = [...]`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ServersSection {
+    #[serde(flatten)]
     pub backends: BTreeMap<String, String>,
+    #[serde(rename = "try")]
     pub try_order: Vec<String>,
 }
 
@@ -478,6 +480,15 @@ pub struct LimboConfig {
     pub reconnect_batch_interval_ms: u64,
     /// Maximum seconds a player waits in Restart-Limbo before timing out.
     pub reconnect_max_wait_secs: u64,
+    /// Standalone edge-gate mode: this proxy is the public listener in front of a
+    /// single loopback-only standalone `beichenmc --supervise` backend (the opt-in
+    /// `BEICHEN_EDGE_GATE=1` launch path, see `docs/hot-restart.md` §6). Fail-closed:
+    /// requires modern forwarding, enabled backend-drop/initial-offline reconnect,
+    /// the gate backend listed in `restart-servers`, and a loopback-only gate
+    /// backend address distinct from `bind`.
+    pub standalone_gate: bool,
+    /// Backend name (in `[servers]`) of the standalone gate backend.
+    pub standalone_gate_backend: String,
     pub brand: String,
 }
 
@@ -496,6 +507,8 @@ impl Default for LimboConfig {
             reconnect_batch_size: 8,
             reconnect_batch_interval_ms: 250,
             reconnect_max_wait_secs: 180,
+            standalone_gate: false,
+            standalone_gate_backend: "standalone".to_owned(),
             brand: "beichenmc-proxy".to_owned(),
         }
     }
@@ -609,6 +622,46 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Resolve a `host:port` backend address and require every resolved address to be
+/// loopback. Used by standalone-gate validation (and the gate config generator) so a
+/// gate backend can never be a public or LAN address reachable around the proxy.
+/// The host must be an IP literal or `localhost` (never a DNS name, so the address
+/// validated here is the address dialled later — no DNS-rebinding window) and the
+/// port must be explicit and non-zero.
+pub fn loopback_socket_addrs(addr: &str, what: &str) -> Result<Vec<SocketAddr>> {
+    let (host, port) = addr.rsplit_once(':').with_context(|| {
+        format!("{what} address `{addr}` must be host:port with an explicit port")
+    })?;
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("{what} address `{addr}` has an invalid port"))?;
+    if port == 0 {
+        anyhow::bail!("{what} address `{addr}` has port 0; give the backend a real port");
+    }
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if host != "localhost" && host.parse::<IpAddr>().is_err() {
+        anyhow::bail!(
+            "{what} address `{addr}` is not an IP literal or localhost; standalone-gate \
+             backends must use 127.0.0.1/localhost/::1 so they are unreachable except \
+             through this proxy"
+        );
+    }
+    let resolved: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .with_context(|| format!("{what} address `{addr}` does not resolve"))?
+        .collect();
+    if resolved.is_empty() {
+        anyhow::bail!("{what} address `{addr}` resolves to nothing");
+    }
+    if !resolved.iter().all(|a| a.ip().is_loopback()) {
+        anyhow::bail!(
+            "{what} address `{addr}` is not loopback-only; standalone-gate backends must \
+             bind 127.0.0.1/localhost/::1 so they are unreachable except through this proxy"
+        );
+    }
+    Ok(resolved)
+}
+
 impl ProxyConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -676,6 +729,123 @@ impl ProxyConfig {
             );
         }
 
+        if self.limbo.standalone_gate {
+            self.validate_standalone_gate()?;
+        }
+
+        Ok(())
+    }
+
+    /// Fail-closed invariants for standalone edge-gate mode (`limbo.standalone-gate`).
+    /// The gate puts this proxy's public listener in front of one standalone backend
+    /// that must stay unreachable except through this proxy: modern signed forwarding
+    /// only (never a silent downgrade to legacy/none), Restart-Limbo reconnects on
+    /// backend drop and initial offline both on, the gate backend registered as a
+    /// restart server, and every restart-server address loopback-only and distinct
+    /// from the public `bind` (no self-loop).
+    fn validate_standalone_gate(&self) -> Result<()> {
+        let limbo = &self.limbo;
+        if self.player_info_forwarding_mode != ForwardingMode::Modern {
+            anyhow::bail!(
+                "limbo.standalone-gate requires player-info-forwarding-mode = \"modern\" \
+                 (HMAC-signed forwarding carrying the client IP); got {:?} — refusing to \
+                 run the edge gate with unauthenticated forwarding",
+                self.player_info_forwarding_mode
+            );
+        }
+        if !limbo.enabled {
+            anyhow::bail!("limbo.standalone-gate requires limbo.enabled = true");
+        }
+        if !limbo.reconnect_on_backend_drop {
+            anyhow::bail!(
+                "limbo.standalone-gate requires limbo.reconnect-on-backend-drop = true \
+                 (otherwise players are kicked when the backend crashes/restarts)"
+            );
+        }
+        if !limbo.reconnect_on_initial_offline {
+            anyhow::bail!(
+                "limbo.standalone-gate requires limbo.reconnect-on-initial-offline = true \
+                 (otherwise fresh joiners are kicked while the backend boots)"
+            );
+        }
+        // No silent auth downgrade: with the proxy as the only public edge, an
+        // offline passthrough (`online-mode = false` + auth disabled) would let
+        // the proxy mint trusted UUIDs for any claimed name and forward them to
+        // the backend under modern forwarding. Gate mode requires either Mojang
+        // authentication at the proxy (`online-mode = true`) or proxy password
+        // authentication (`[auth] mode = "hybrid"|"offline"`).
+        if !self.online_mode && self.auth.mode == AuthMode::Disabled {
+            anyhow::bail!(
+                "limbo.standalone-gate requires authentication at the proxy: set \
+                 online-mode = true (Mojang) or [auth] mode = \"hybrid\"/\"offline\" \
+                 (password auth); offline passthrough in gate mode would forward \
+                 unauthenticated identities to the backend"
+            );
+        }
+        // A standalone gate fronts exactly one backend: extra backends would let
+        // Restart-Limbo `try` failover dump players somewhere other than the
+        // supervised standalone server, and a backend reachable any other way
+        // defeats the gate.
+        if self.servers.backends.len() != 1 {
+            anyhow::bail!(
+                "limbo.standalone-gate requires exactly one backend in [servers] \
+                 (got {}); use a normal multi-backend proxy deployment without \
+                 standalone-gate for networks",
+                self.servers.backends.len()
+            );
+        }
+        let name = limbo.standalone_gate_backend.trim();
+        if name.is_empty() {
+            anyhow::bail!("limbo.standalone-gate-backend must name a [servers] backend");
+        }
+        if !self.servers.backends.contains_key(name) {
+            anyhow::bail!(
+                "limbo.standalone-gate-backend `\"{name}\"` is not in [servers]; \
+                 add `{name} = \"127.0.0.1:<backend-port>\"` pointing at the loopback backend"
+            );
+        }
+        if !self.servers.try_order.is_empty()
+            && !(self.servers.try_order.len() == 1
+                && self.servers.try_order[0].eq_ignore_ascii_case(name))
+        {
+            anyhow::bail!(
+                "limbo.standalone-gate requires servers.try to be exactly \
+                 [\"{name}\"] (or empty): players must reconnect to the gated \
+                 backend, never fail over to another server"
+            );
+        }
+        if !limbo.is_restart_server(name) {
+            anyhow::bail!(
+                "limbo.standalone-gate-backend `\"{name}\"` must also be listed in \
+                 limbo.restart-servers so drops and fresh joins are caught by Restart-Limbo"
+            );
+        }
+        let mut gate_addrs = None;
+        for server in &limbo.restart_servers {
+            let addr = self.servers.backends.get(server).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "limbo.restart-servers entry `\"{server}\"` is not in [servers] \
+                     (required in standalone-gate mode)"
+                )
+            })?;
+            let resolved = loopback_socket_addrs(addr, &format!("limbo.restart-servers backend `\"{server}\"`"))?;
+            if server.eq_ignore_ascii_case(name) {
+                gate_addrs = Some(resolved);
+            }
+        }
+        let gate_addrs = gate_addrs.expect("gate backend validated above");
+        let bind_addrs: Vec<SocketAddr> = self
+            .bind
+            .to_socket_addrs()
+            .with_context(|| format!("invalid bind address {:?}", self.bind))?
+            .collect();
+        if bind_addrs.iter().any(|b| gate_addrs.contains(b)) {
+            anyhow::bail!(
+                "limbo.standalone-gate backend `{name}` resolves to the proxy's own bind \
+                 address {:?} (self-loop); give the backend its own loopback port",
+                self.bind
+            );
+        }
         Ok(())
     }
 
@@ -773,5 +943,113 @@ mod security_tests {
         assert!(hcfg.validate_security().is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn gate_cfg() -> ProxyConfig {
+        let mut cfg = ProxyConfig::default();
+        cfg.bind = "0.0.0.0:25565".to_owned();
+        // Mojang authentication at the proxy (auth Disabled obeys online-mode).
+        cfg.online_mode = true;
+        cfg.player_info_forwarding_mode = ForwardingMode::Modern;
+        cfg.forwarding_secret = Some("0123456789abcdef0123456789abcdef".to_owned());
+        cfg.servers
+            .backends
+            .insert("standalone".to_owned(), "127.0.0.1:25566".to_owned());
+        cfg.servers.try_order = vec!["standalone".to_owned()];
+        cfg.limbo.standalone_gate = true;
+        cfg.limbo.standalone_gate_backend = "standalone".to_owned();
+        cfg.limbo.restart_servers = vec!["standalone".to_owned()];
+        cfg
+    }
+
+    #[test]
+    fn standalone_gate_validation_fail_closed() {
+        // Baseline runnable gate config.
+        assert!(gate_cfg().validate_security().is_ok());
+
+        // No silent downgrade: legacy/none forwarding is refused in gate mode.
+        for mode in [ForwardingMode::None, ForwardingMode::Legacy] {
+            let mut cfg = gate_cfg();
+            cfg.player_info_forwarding_mode = mode;
+            assert!(cfg.validate_security().is_err(), "mode {mode:?} must be refused");
+        }
+
+        // Backend must be loopback-only (unreachable except through the proxy).
+        for addr in ["0.0.0.0:25566", "192.0.2.10:25566"] {
+            let mut cfg = gate_cfg();
+            cfg.servers.backends.insert("standalone".to_owned(), addr.to_owned());
+            assert!(cfg.validate_security().is_err(), "addr {addr} must be refused");
+        }
+        let mut cfg = gate_cfg();
+        cfg.servers
+            .backends
+            .insert("standalone".to_owned(), "localhost:25566".to_owned());
+        assert!(cfg.validate_security().is_ok(), "localhost backend is loopback");
+
+        // Gate backend must exist in [servers] and be a restart server.
+        let mut cfg = gate_cfg();
+        cfg.servers.backends.remove("standalone");
+        assert!(cfg.validate_security().is_err());
+        let mut cfg = gate_cfg();
+        cfg.limbo.restart_servers = vec!["main".to_owned()];
+        assert!(cfg.validate_security().is_err());
+        let mut cfg = gate_cfg();
+        cfg.limbo.restart_servers = vec!["standalone".to_owned(), "ghost".to_owned()];
+        assert!(cfg.validate_security().is_err(), "unknown restart server must be refused");
+
+        // Reconnect limbo must stay on — otherwise the gate silently drops players.
+        let breakers: [fn(&mut ProxyConfig); 3] = [
+            |c: &mut ProxyConfig| c.limbo.enabled = false,
+            |c: &mut ProxyConfig| c.limbo.reconnect_on_backend_drop = false,
+            |c: &mut ProxyConfig| c.limbo.reconnect_on_initial_offline = false,
+        ];
+        for break_it in breakers {
+            let mut cfg = gate_cfg();
+            break_it(&mut cfg);
+            assert!(cfg.validate_security().is_err());
+        }
+
+        // Self-loop: backend address equals the proxy bind address.
+        let mut cfg = gate_cfg();
+        cfg.bind = "127.0.0.1:25566".to_owned();
+        assert!(cfg.validate_security().is_err());
+
+        // No unauthenticated offline passthrough behind the gate: the proxy must
+        // authenticate (Mojang online-mode, or hybrid/offline password auth)
+        // before modern forwarding mints a trusted backend identity.
+        let mut cfg = gate_cfg();
+        cfg.online_mode = false;
+        cfg.auth.mode = AuthMode::Disabled;
+        assert!(cfg.validate_security().is_err());
+        cfg.auth.mode = AuthMode::Hybrid;
+        assert!(cfg.validate_security().is_ok());
+
+        // Exactly one gated backend, routed to by `try` alone.
+        let mut cfg = gate_cfg();
+        cfg.servers
+            .backends
+            .insert("lobby".to_owned(), "127.0.0.1:25567".to_owned());
+        assert!(cfg.validate_security().is_err());
+        let mut cfg = gate_cfg();
+        cfg.servers.try_order = vec!["other".to_owned()];
+        assert!(cfg.validate_security().is_err());
+
+        // Backend host must be an IP literal/localhost with a real port (no DNS
+        // names that could resolve elsewhere when dialled, no port 0).
+        for addr in ["backend.example.com:25566", "127.0.0.1:0", "127.0.0.1"] {
+            let mut cfg = gate_cfg();
+            cfg.servers
+                .backends
+                .insert("standalone".to_owned(), addr.to_owned());
+            assert!(cfg.validate_security().is_err(), "addr {addr} must be refused");
+        }
+
+        // Gate off: none of the gate restrictions apply (opt-in only, no mandatory hop).
+        let mut cfg = gate_cfg();
+        cfg.limbo.standalone_gate = false;
+        cfg.servers
+            .backends
+            .insert("standalone".to_owned(), "192.0.2.10:25566".to_owned());
+        assert!(cfg.validate_security().is_ok());
     }
 }

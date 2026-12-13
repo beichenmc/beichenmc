@@ -39,6 +39,16 @@ pub(crate) mod udp_worker;
 
 pub use api::gui::team_inventory_sync;
 pub use beichen_plugin_host::{enable_perf_map, set_heap_trim_hook};
+/// Hot-restart state bounds + sanitizer (canonical definitions live in
+/// `beichen-plugin-host` next to the `beichenmc:hot-restart@0.1.0` WIT).
+/// Re-exported here so `beichen-server` hot-restart orchestration can apply
+/// the same rules to native-mode `on_hot_save` results without taking a
+/// direct `beichen-plugin-host` dependency (its `--no-default-features`
+/// native build must stay Wasmtime-free — gate use on `wasm-plugins`).
+pub use beichen_plugin_host::{
+    MAX_PLUGIN_HOT_STATES, MAX_PLUGIN_HOT_STATES_TOTAL_BYTES, MAX_PLUGIN_HOT_STATE_BYTES,
+    plugin_hot_state_for, sanitize_plugin_hot_states,
+};
 pub use bridge::PluginGame;
 pub use ctx::{PluginState, SidebarState, TeamState};
 
@@ -334,6 +344,9 @@ fn listen_of(base: EventMask, host: Option<&PluginHost<ServerCtx>>) -> EventMask
     if let Some(host) = host {
         if host.any_supports_damage_receipts() {
             mask = mask.with(HookKind::DamageCommitted);
+        }
+        if host.any_supports_enchant_offers() {
+            mask = mask.with(HookKind::EnchantOffers);
         }
         for kind in host.listened_kinds() {
             for k in bridge::wit_kind_mask(*kind) {
@@ -950,6 +963,29 @@ impl Plugins {
         });
     }
 
+    /// Synchronous enchanting-preview verdicts from every exporting guest
+    /// (AND-folded per slot in the host). During a capture window no
+    /// synchronous query can run, so every offer is allowed — capture is
+    /// observation-only plumbing, never a live preview.
+    pub fn enchant_offers_allowed(
+        &mut self,
+        server: HostPtr,
+        offers: &[beichen_plugin_host::EnchantPreviewOffer],
+    ) -> Vec<bool> {
+        if self.is_capture()
+            || !self
+                .host
+                .as_ref()
+                .is_some_and(|h| h.any_supports_enchant_offers())
+        {
+            return vec![true; offers.len()];
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.dispatch_enchant_offers(offers));
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
     fn damage_committed(&mut self, server: HostPtr, hit: beichen_plugin_host::DamageReceipt) {
         if self.is_capture() {
             capture_notification(Notification::Damage(hit), None);
@@ -1100,6 +1136,33 @@ impl Plugins {
         let out = self.windowed(server, |host| host.dispatch_tick_batch(moves, tick_ends));
         unsafe { win.close(profile_ptr(server)) };
         out
+    }
+
+    /// Invoke optional `beichenmc:hot-restart@0.1.0` `on-hot-save()` hooks
+    /// across loaded WASM plugins before quiesce.
+    pub(crate) fn save_hot_restart_states(&mut self, server: HostPtr) -> Vec<(String, Vec<u8>)> {
+        if self.host.is_none() {
+            return Vec::new();
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.save_hot_restart_states());
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
+    /// Invoke optional `beichenmc:hot-restart@0.1.0` `on-hot-restore(state)` hooks
+    /// across loaded WASM plugins after `on-enable` and live player adoption.
+    pub(crate) fn restore_hot_restart_states(
+        &mut self,
+        server: HostPtr,
+        states: &[(String, Vec<u8>)],
+    ) {
+        if self.host.is_none() || states.is_empty() {
+            return;
+        }
+        let win = PluginWindow::new();
+        self.windowed(server, |host| host.restore_hot_restart_states(states));
+        unsafe { win.close(profile_ptr(server)) };
     }
 
     pub(crate) fn command_to(

@@ -629,3 +629,42 @@ fn a_guest_set_block_replacement_forgets_the_opener_counter() {
     );
     assert!(heard(&viewer, "minecraft:block.barrel.open"), "and plays the open sound");
 }
+
+#[test]
+fn direct_world_replacement_forgets_counter_even_when_step_on_skips_level_ctx() {
+    let (mut srv, mut opener, mut viewer) = boot("minecraft:barrel");
+    open(&mut srv, &mut opener, &mut viewer);
+    assert_eq!(count(&srv), 1);
+
+    // Replace the barrel directly via `World::set_block` (bypassing `LevelCtx::set_block`).
+    let air = mc_data::block::Block::from_name("minecraft:air").expect("air").default_state();
+    let barrel = mc_data::block::Block::from_name("minecraft:barrel").expect("barrel").default_state();
+    assert!(srv.server.level_mut(LevelId::OVERWORLD).world.set_block(POS, air));
+    assert!(srv.server.level_mut(LevelId::OVERWORLD).world.set_block(POS, barrel));
+    assert!(
+        srv.server.level(LevelId::OVERWORLD).world.has_replaced_block_entities(),
+        "direct World::set_block records the replaced block entity"
+    );
+
+    // Player tick over ordinary terrain skips `level_ctx` in `tick_step_on`,
+    // and the normal server tick + container ops still drain replaced counters cleanly.
+    let opener_eid = srv.eid(OPENER);
+    srv.player_mut(OPENER).on_ground = true;
+    beichen_server::gameplay::health::tick_player(&mut srv.server, opener_eid);
+    srv.tick();
+    assert!(
+        !srv.server.level(LevelId::OVERWORLD).world.has_replaced_block_entities(),
+        "server level tick drains replaced block entities"
+    );
+    assert_eq!(count(&srv), 0, "the old barrel's opener counter was forgotten");
+
+    viewer.clear_journal();
+    viewer.place(&mut srv, POS, 1);
+    viewer.sync_settled(&mut srv, 4);
+    assert_eq!(count(&srv), 1);
+    assert_eq!(
+        srv.server.get_block(LevelId::OVERWORLD, POS).property("open"),
+        Some("true")
+    );
+    assert!(heard(&viewer, "minecraft:block.barrel.open"));
+}

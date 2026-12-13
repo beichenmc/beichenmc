@@ -88,7 +88,8 @@ use serde::Serialize;
 use std::sync::Arc;
 
 use crate::chunkgen::{
-    relight_chunk_window, ChunkGenerator, GenResp, GenerateSpec, DEFAULT_CACHE_BUDGET_MB,
+    collect_tile_waves, relight_chunk_window, ChunkGenerator, GenResp, GenerateSpec,
+    DEFAULT_CACHE_BUDGET_MB,
 };
 use mc_worldgen::chunkgen::driver::PHASE_ORDERED_CACHE_MARGIN;
 use mc_worldgen::chunkgen::{DecoBounds, DecoOrder};
@@ -119,6 +120,25 @@ const DETERMINISTIC_TIMESTAMP: i32 = 0;
 /// A new chunk can change only its immediate neighbours; settling those
 /// neighbours from scratch needs another chunk of context.
 const LIGHT_SAVE_MARGIN: i32 = 1;
+/// Region dimension in chunks (`r.<x>.<z>.mca` covers 32×32 chunks).
+const REGION_CHUNKS: i32 = 32;
+/// Cells whose width and height are both at most this stay on the single-tile
+/// fast path (e.g. Meetups `27×27` cells and `r=16` probes). Larger cells are
+/// partitioned into region-aligned `STREAM_TILE_DIM×STREAM_TILE_DIM` sub-tiles
+/// so RAM stays well below 500 MiB regardless of world size.
+const STREAM_THRESHOLD_MAX_DIM: i32 = REGION_CHUNKS;
+/// Sub-tile dimension in chunks for large cells (`16` divides `REGION_CHUNKS = 32`,
+/// so every tile maps 1:1 to a single `.mca` file while bounding the active
+/// `Carvers`/`resident`/`encoded` working set to `<= 20×20 = 400` chunks).
+const STREAM_TILE_DIM: i32 = 16;
+/// Per-axis proto-entry retention halo for tile-streamed single-rect exports:
+/// `Carvers` (`±2`) requires `Biomes` (`±1`) which requires `StructureStarts`
+/// (`±8`), giving max reach `2 + 1 + 8 = 11` chunks; `Decorate` (`±1`) reads
+/// `CacheReads`/`StructureStarts` at `±8` (`9` chunks) and `note_delivered`
+/// touches `±8`. `+1` margin = `12`. Completed decoration claims stay cached
+/// over the wider `PHASE_ORDERED_CACHE_MARGIN` so predecessor recursion stops
+/// immediately at already-decorated neighbours without touching evicted entries.
+const STREAM_ENTRY_CACHE_MARGIN: i32 = 12;
 
 // ---------------------------------------------------------------------------
 // Export arguments (`beichen-pregen` parses them; `export_bank` takes them).
@@ -140,7 +160,7 @@ pub struct Args {
 // Cell geometry (`arena_bank.py`).
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
     x0: i32,
     x1: i32,
@@ -149,8 +169,16 @@ struct Rect {
 }
 
 impl Rect {
+    fn width(&self) -> i32 {
+        self.x1 - self.x0 + 1
+    }
+
+    fn height(&self) -> i32 {
+        self.z1 - self.z0 + 1
+    }
+
     fn count(&self) -> i64 {
-        (self.x1 - self.x0 + 1) as i64 * (self.z1 - self.z0 + 1) as i64
+        self.width() as i64 * self.height() as i64
     }
 
     fn contains(&self, p: ChunkPos) -> bool {
@@ -465,6 +493,127 @@ fn discover_packs(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// One work unit of `export_cells`: either a full small cell (`<= 32×32`) or one
+/// region-aligned `<= 32×32` tile of a large cell.
+struct WorkTile {
+    cell_index: usize,
+    tile_in_cell: usize,
+    tiles_in_cell: usize,
+    rect: Rect,
+    /// Exact disjoint decomposition of all chunks still remaining in this cell
+    /// *after* this tile completes (at most 2 rects: the remainder of the current
+    /// column North of this tile, plus all remaining columns West of this tile).
+    remaining_in_cell: [Option<Rect>; 2],
+    is_last_in_cell: bool,
+}
+
+/// Partition `cell.generation` into deterministic work tiles.
+///
+/// Small cells (`<= 32×32` chunks) stay a single tile (unchanged fast path).
+/// Larger cells are split along `16×16` region-aligned boundaries (exact quarter-regions,
+/// so every tile still maps 1:1 to one `r.<rx>.<rz>.mca` file) and walked East-to-West
+/// (`qx` descending), South-to-North (`qz` descending): `deco_phase(x, z) = (x mod 4) * 4
+/// + (z mod 4)` chains at most 3 chunks West and 15 chunks North (vs. 45 chunks South / 9
+/// chunks East), minimizing speculative lookahead into future tiles while keeping peak
+/// working set bounded to `<= 20×20` chunks.
+fn partition_cell_tiles_with_dims(
+    cell_index: usize,
+    rect: Rect,
+    threshold_dim: i32,
+    tile_dim: i32,
+) -> Vec<WorkTile> {
+    let tile_dim = tile_dim.max(1);
+    if rect.width() <= threshold_dim && rect.height() <= threshold_dim {
+        return vec![WorkTile {
+            cell_index,
+            tile_in_cell: 0,
+            tiles_in_cell: 1,
+            rect,
+            remaining_in_cell: [None, None],
+            is_last_in_cell: true,
+        }];
+    }
+    let rx0 = rect.x0.div_euclid(tile_dim);
+    let rx1 = rect.x1.div_euclid(tile_dim);
+    let rz0 = rect.z0.div_euclid(tile_dim);
+    let rz1 = rect.z1.div_euclid(tile_dim);
+    let mut tiles = Vec::with_capacity(((rx1 - rx0 + 1) * (rz1 - rz0 + 1)) as usize);
+    for rx in (rx0..=rx1).rev() {
+        let tx0 = rect.x0.max(rx * tile_dim);
+        let tx1 = rect.x1.min(rx * tile_dim + (tile_dim - 1));
+        for rz in (rz0..=rz1).rev() {
+            let tz0 = rect.z0.max(rz * tile_dim);
+            let tz1 = rect.z1.min(rz * tile_dim + (tile_dim - 1));
+            let tile_rect = Rect { x0: tx0, x1: tx1, z0: tz0, z1: tz1 };
+            let col_rest = (tz0 > rect.z0).then_some(Rect {
+                x0: tx0,
+                x1: tx1,
+                z0: rect.z0,
+                z1: tz0 - 1,
+            });
+            let west_rest = (tx0 > rect.x0).then_some(Rect {
+                x0: rect.x0,
+                x1: tx0 - 1,
+                z0: rect.z0,
+                z1: rect.z1,
+            });
+            tiles.push(WorkTile {
+                cell_index,
+                tile_in_cell: 0,
+                tiles_in_cell: 0,
+                rect: tile_rect,
+                remaining_in_cell: [col_rest, west_rest],
+                is_last_in_cell: false,
+            });
+        }
+    }
+    let total = tiles.len();
+    for (i, tile) in tiles.iter_mut().enumerate() {
+        tile.tile_in_cell = i;
+        tile.tiles_in_cell = total;
+    }
+    if let Some(last) = tiles.last_mut() {
+        last.is_last_in_cell = true;
+    }
+    tiles
+}
+
+struct PreparedTile {
+    fresh: Vec<ChunkPos>,
+    carvers: Vec<ChunkPos>,
+    deco: Vec<ChunkPos>,
+}
+
+fn prepare_tile(
+    tile: &WorkTile,
+    seen_req: &mut FxHashSet<ChunkPos>,
+    seen_carvers: &mut FxHashSet<ChunkPos>,
+    seen_deco: &mut FxHashSet<ChunkPos>,
+) -> PreparedTile {
+    let fresh: Vec<ChunkPos> = forceload_order(tile.rect)
+        .into_iter()
+        .filter(|p| seen_req.insert(*p))
+        .collect();
+    let (carvers_raw, deco_raw) = collect_tile_waves(&fresh);
+    let carvers = carvers_raw
+        .into_iter()
+        .filter(|q| seen_carvers.insert(*q))
+        .collect();
+    let deco = deco_raw
+        .into_iter()
+        .filter(|c| seen_deco.insert(*c))
+        .collect();
+    PreparedTile { fresh, carvers, deco }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ExportMetrics {
+    tiles_run: usize,
+    peak_cache_entries: usize,
+    peak_hot_cores: u64,
+    peak_resident_chunks: usize,
+}
+
 /// Run one bank export for parsed `args`: writes the region files, `level.dat`, `arena_bank.json` and
 /// `worldgen_ref.json` under `args.out`, then reads every rect chunk back and checks it is `minecraft:full`.
 pub fn export_bank(args: Args) -> Result<()> {
@@ -473,6 +622,15 @@ pub fn export_bank(args: Args) -> Result<()> {
 }
 
 fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
+    export_cells_with_tile_dims(args, cells, STREAM_THRESHOLD_MAX_DIM, STREAM_TILE_DIM).map(|_| ())
+}
+
+fn export_cells_with_tile_dims(
+    args: Args,
+    cells: &[Cell],
+    threshold_dim: i32,
+    tile_dim: i32,
+) -> Result<ExportMetrics> {
     // Discover the terrain packs (`--datapack <dir>`: one pack or a dir of
     // packs) and build the runtime worldgen overlay once.
     let packs = discover_packs(&args.datapack);
@@ -519,7 +677,8 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
     // as `DecoOrder::PhaseOrdered` requires. Passes outside this box never
     // run and are pruned from the ordered-deco recursion.
     let mut remaining_bounds = suffix_bounds(cells);
-    let bounds = remaining_bounds.pop().expect(">= 1 cell").grow(1);
+    let full_bounds = remaining_bounds.pop().expect(">= 1 cell");
+    let bounds = full_bounds.grow(1);
     let bounds = DecoBounds { x0: bounds.x0, x1: bounds.x1, z0: bounds.z0, z1: bounds.z1 };
     let t_boot = Instant::now();
     let pool = ChunkGenerator::spawn_for_pregen(export_generate_spec(args.seed, args.threads, data.clone(), bounds));
@@ -548,98 +707,76 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
     let mut resident: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
     // Structure entities delivered by the pool, waiting for their save pass.
     let mut pending_entities: FxHashMap<ChunkPos, Vec<mc_nbt::Compound>> = FxHashMap::default();
-    let mut cell_times: Vec<CellTime> = Vec::new();
+    let mut cell_times: Vec<CellTime> = Vec::with_capacity(cells.len());
     let mut failures: Vec<String> = Vec::new();
     let mut generated_total = 0usize;
     let mut finalize_s = 0f64;
+    let mut gen_s = 0f64;
+    let mut metrics = ExportMetrics::default();
 
-    // Pre-compute each cell's distinct fresh chunks, their `±2` terrain (`Carvers`) support
-    // sets, and their `±1` decoration centres partitioned into the 16 non-conflicting
-    // `PhaseOrdered` waves (`DECO_PHASE_MODULUS = 4`).
-    //
-    // Why stage-wave instead of `request_pregen`:
-    //   1. `PregenDispatch`'s `PREGEN_GUARD_CHUNKS = 9` caps active workers at 6–9 inside a
-    //      `13×27` or `27×27` cell, starving threads 7..16.
-    //   2. Launching mixed-phase chunks lets `PhaseOrdered` recursion collide across workers
-    //      inside `wait_decoration()`.
-    // Running `Carvers` across all workers in strided order, then `deco_phase = 0..16` waves
-    // (each wave's centres are strictly > `DECO_CONFLICT_RADIUS` apart), then parallel chunk
-    // conversion saturates 16+ threads while keeping `.mca` bytes 100% bit-identical.
+    // Partition each cell into deterministic work tiles: small cells (`<= 32×32`) stay a
+    // single tile, while large cells stream in `32×32` region-aligned tiles so `pool.cache`,
+    // `resident`, and `encoded` remain strictly bounded regardless of total world area.
+    let mut tiles: Vec<WorkTile> = Vec::with_capacity(cells.len());
+    for (ci, cell) in cells.iter().enumerate() {
+        tiles.extend(partition_cell_tiles_with_dims(ci, cell.generation, threshold_dim, tile_dim));
+    }
+    metrics.tiles_run = tiles.len();
+    let any_streamed = tiles.iter().any(|t| t.tiles_in_cell > 1);
+    // When a single cell covers `bounds` with no interior gaps, every point in `bounds`
+    // belongs either to completed tiles (`Past ⊕ 1`, kept in `cache.deco`) or to remaining
+    // tiles (`Future ⊕ 1`), so heavy proto entries only need `STREAM_ENTRY_CACHE_MARGIN` (12).
+    let entry_margin = if cells.len() == 1 {
+        STREAM_ENTRY_CACHE_MARGIN
+    } else {
+        PHASE_ORDERED_CACHE_MARGIN
+    };
+
+    // Prepare tiles on demand (1-tile lookahead for Carvers overlap) instead of materializing
+    // wave lists for the entire world up front.
     let mut seen_req: FxHashSet<ChunkPos> = FxHashSet::default();
-    let cell_fresh: Vec<Vec<ChunkPos>> = cells
-        .iter()
-        .map(|cell| {
-            forceload_order(cell.generation)
-                .into_iter()
-                .filter(|p| seen_req.insert(*p))
-                .collect()
-        })
-        .collect();
-
     let mut seen_carvers: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut seen_deco: FxHashSet<ChunkPos> = FxHashSet::default();
-    let cell_carvers: Vec<Vec<ChunkPos>> = cell_fresh
-        .iter()
-        .map(|fresh| {
-            let mut list: Vec<ChunkPos> = Vec::new();
-            for p in fresh {
-                for dz in -2..=2 {
-                    for dx in -2..=2 {
-                        let q = ChunkPos::new(p.x + dx, p.z + dz);
-                        if seen_carvers.insert(q) {
-                            list.push(q);
-                        }
-                    }
-                }
-            }
-            // Stride by mod-4 phase so concurrent workers land on disjoint structure/biome neighbourhoods.
-            list.sort_unstable_by_key(|p| {
-                (mc_worldgen::chunkgen::deco_phase(*p), p.z, p.x)
-            });
-            list
-        })
-        .collect();
-    let cell_deco_centers: Vec<Vec<ChunkPos>> = cell_fresh
-        .iter()
-        .map(|fresh| {
-            let mut centers: Vec<ChunkPos> = Vec::new();
-            for p in fresh {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        let c = ChunkPos::new(p.x + dx, p.z + dz);
-                        if seen_deco.insert(c) {
-                            centers.push(c);
-                        }
-                    }
-                }
-            }
-            centers
-        })
-        .collect();
-
-    // Kick off cell 0's parallel terrain (`Carvers`) wave immediately.
-    let mut next_carvers_latch = cell_carvers
+    let mut current_prepared = tiles
         .first()
-        .map(|list| pool.dispatch_carvers(list));
+        .map(|tile| prepare_tile(tile, &mut seen_req, &mut seen_carvers, &mut seen_deco));
+    let mut next_carvers_latch = current_prepared
+        .as_ref()
+        .filter(|p| !p.carvers.is_empty())
+        .map(|p| pool.dispatch_carvers(&p.carvers));
 
-    for (ci, cell) in cells.iter().enumerate() {
-        let fresh = &cell_fresh[ci];
-        for p in fresh {
-            requested.insert(*p);
+    // Per-cell accumulators for `CellTime` and summary logging.
+    let mut cell_wait_s = 0f64;
+    let mut cell_light_s = 0f64;
+    let mut cell_save_s = 0f64;
+    let mut cell_delivered = 0usize;
+    let mut cell_batches = 0i64;
+    let mut cell_had_writes = false;
+
+    for ui in 0..tiles.len() {
+        let tile = &tiles[ui];
+        let cell = &cells[tile.cell_index];
+        let prepared = current_prepared.take().expect("tile prepared ahead of loop");
+        let fresh = &prepared.fresh;
+        for &p in fresh {
+            requested.insert(p);
         }
         let t_gen = Instant::now();
-        // 1. Wait for this cell's parallel `Carvers` wave (already started ahead of relight/save).
+        // 1. Wait for this tile's parallel `Carvers` wave (already started ahead of relight/save).
         if let Some(latch) = next_carvers_latch.take() {
             latch.wait();
         }
-        // 2. Run this cell's `PhaseOrdered` decoration centres through the barrier-free
+        // 2. Run this tile's `PhaseOrdered` decoration centres through the barrier-free
         // dependency-counter DAG (zero inter-wave stalls, 100% bit-exact phase ordering).
-        if !cell_deco_centers[ci].is_empty() {
-            pool.dispatch_decorate_dag(&cell_deco_centers[ci]).wait();
+        if !prepared.deco.is_empty() {
+            pool.dispatch_decorate_dag(&prepared.deco).wait();
         }
-        // 3. Deliver every chunk in `fresh` in parallel (terrain + 3×3 decoration are already done).
-        for p in fresh {
-            pool.request(*p);
+        // Bound finished-but-unconsumed chunk memory. Refill from the same
+        // deterministic order as deliveries arrive. Terrain and decoration
+        // dependencies are already complete, so they cannot starve this window.
+        let mut delivery = fresh.iter();
+        for &pos in delivery.by_ref().take(encode_threads.saturating_mul(2)) {
+            pool.request(pos);
         }
         let mut remaining = fresh.len();
         let mut delivered_here = 0usize;
@@ -656,6 +793,9 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
             };
             for resp in batch {
                 remaining -= 1;
+                if let Some(&next) = delivery.next() {
+                    pool.request(next);
+                }
                 match resp {
                     GenResp::Generated { chunk, entities, .. } => {
                         let pos = chunk.pos;
@@ -673,33 +813,106 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
                 }
             }
             if remaining > 0 && last_progress.elapsed() > Duration::from_secs(5) {
-                log(&format!(
-                    "cell {}: {}/{} chunks",
-                    cell.index,
-                    fresh.len() - remaining,
-                    fresh.len()
-                ));
+                if tile.tiles_in_cell > 1 {
+                    log(&format!(
+                        "cell {} tile {}/{}: {}/{} chunks",
+                        cell.index,
+                        tile.tile_in_cell + 1,
+                        tile.tiles_in_cell,
+                        fresh.len() - remaining,
+                        fresh.len()
+                    ));
+                } else {
+                    log(&format!(
+                        "cell {}: {}/{} chunks",
+                        cell.index,
+                        fresh.len() - remaining,
+                        fresh.len()
+                    ));
+                }
                 last_progress = Instant::now();
             }
         }
         let wait_s = t_gen.elapsed().as_secs_f64();
+        gen_s += wait_s;
         generated_total += delivered_here;
-
-        // Every request for `cell` has answered. Evict proto data outside remaining
-        // cells' reach, then immediately overlap the next cell's parallel terrain wave with
-        // this cell's relight + save!
-        if let Some(bounds) = remaining_bounds.pop() {
-            let keep = bounds.grow(PHASE_ORDERED_CACHE_MARGIN);
-            pool.cache.evict_outside(|pos| keep.contains(pos));
+        cell_wait_s += wait_s;
+        cell_delivered += delivered_here;
+        if !fresh.is_empty() {
+            cell_batches += 1;
         }
-        if let Some(next_carvers) = cell_carvers.get(ci + 1) {
-            next_carvers_latch = Some(pool.dispatch_carvers(next_carvers));
+        metrics.peak_cache_entries = metrics.peak_cache_entries.max(pool.cache.entry_count());
+        metrics.peak_hot_cores = metrics.peak_hot_cores.max(pool.cache.memory_report().hot_cores);
+
+        // Every request for `tile` has answered (zero generation in flight).
+        // Evict proto data outside the exact remaining L-shaped frontier of this cell
+        // plus any subsequent cells, and for streamed cells pack cold frontier cores
+        // (already-delivered chunks outside the immediate next tile's read halo, or
+        // speculative overhangs for later columns) so `GenCache` stays compact even
+        // across 5000×5000+ worlds.
+        let next_cell_bounds = if tile.cell_index + 1 < cells.len() {
+            Some(remaining_bounds[cells.len() - 2 - tile.cell_index])
+        } else {
+            None
+        };
+        if tile.remaining_in_cell[0].is_some()
+            || tile.remaining_in_cell[1].is_some()
+            || next_cell_bounds.is_some()
+        {
+            let rem0_entry = tile.remaining_in_cell[0].map(|r| r.grow(entry_margin));
+            let rem1_entry = tile.remaining_in_cell[1].map(|r| r.grow(entry_margin));
+            let next_entry = next_cell_bounds.map(|r| r.grow(PHASE_ORDERED_CACHE_MARGIN));
+            let rem0_deco = tile.remaining_in_cell[0].map(|r| r.grow(PHASE_ORDERED_CACHE_MARGIN));
+            let rem1_deco = tile.remaining_in_cell[1].map(|r| r.grow(PHASE_ORDERED_CACHE_MARGIN));
+            let next_deco = next_entry;
+            let keep_entry = |pos: ChunkPos| {
+                rem0_entry.is_some_and(|r| r.contains(pos))
+                    || rem1_entry.is_some_and(|r| r.contains(pos))
+                    || next_entry.is_some_and(|r| r.contains(pos))
+            };
+            let keep_deco = |pos: ChunkPos| {
+                rem0_deco.is_some_and(|r| r.contains(pos))
+                    || rem1_deco.is_some_and(|r| r.contains(pos))
+                    || next_deco.is_some_and(|r| r.contains(pos))
+            };
+            if tile.tiles_in_cell > 1 {
+                let next_rect = tiles.get(ui + 1).map(|t| t.rect);
+                let hot_delivered = next_rect.map(|r| r.grow(2));
+                let hot_undelivered = next_rect.map(|r| r.grow(tile_dim));
+                pool.cache.evict_and_pack_outside(keep_entry, keep_deco, |pos, delivered| {
+                    if delivered {
+                        hot_delivered.is_some_and(|r| r.contains(pos))
+                    } else {
+                        hot_undelivered.is_some_and(|r| r.contains(pos))
+                    }
+                });
+            } else {
+                pool.cache.evict_outside_split(keep_entry, keep_deco);
+            }
+        } else if any_streamed {
+            // Final tile of a streamed export: drop all generator cache data before final relight+save.
+            pool.cache.evict_outside(|_| false);
+            pool.cache.release_shared_caches();
+        }
+
+        let next_prepared = tiles
+            .get(ui + 1)
+            .map(|next_tile| prepare_tile(next_tile, &mut seen_req, &mut seen_carvers, &mut seen_deco));
+        // When finishing lags generation, reserve the pool for region
+        // compression instead of competing with the next terrain wave.
+        let overlap = encode_threads > 1 && (ui == 0 || finalize_s <= gen_s);
+        if overlap
+            && let Some(ref next) = next_prepared
+            && !next.carvers.is_empty()
+        {
+            next_carvers_latch = Some(pool.dispatch_carvers(&next.carvers));
         }
 
         // Light the fresh coverage plus its neighbours before persisting it.
         let t_light = Instant::now();
         let save = changed.map(|rect| relight(&mut resident, &mut store, &requested, rect)).transpose()?;
         let light_s = t_light.elapsed().as_secs_f64();
+        metrics.peak_resident_chunks = metrics.peak_resident_chunks.max(resident.len());
 
         // Persist only the fresh coverage and the band that its light can change.
         // Encode + zlib-compress chunks in parallel, then write region sectors in
@@ -785,33 +998,85 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
                 .map_err(|e| anyhow!("save entity chunk {pos:?}: {e}"))?;
             }
         }
+        drop(chunk_batch);
+        drop(encoded);
         if save.is_some() {
+            cell_had_writes = true;
+        }
+        // Evict completed chunks from `resident`, retaining only the 2-chunk light context
+        // needed by the next tile so resident memory drops immediately between tiles.
+        if let Some(next_tile) = tiles.get(ui + 1) {
+            let keep_resident = next_tile.rect.grow(LIGHT_SAVE_MARGIN * 2);
+            resident.retain(|p, _| keep_resident.contains(*p));
+        } else {
+            resident.clear();
+        }
+        if tile.is_last_in_cell && cell_had_writes {
             store.flush().map_err(|e| anyhow!("flush regions: {e}"))?;
+        }
+        if tile.tiles_in_cell > 1 {
+            crate::trim_thread_allocator();
         }
         let save_s = t_save.elapsed().as_secs_f64();
         finalize_s += light_s + save_s;
+        cell_light_s += light_s;
+        cell_save_s += save_s;
+        if !overlap
+            && let Some(ref next) = next_prepared
+            && !next.carvers.is_empty()
+        {
+            next_carvers_latch = Some(pool.dispatch_carvers(&next.carvers));
+        }
+        current_prepared = next_prepared;
 
-        log(&format!(
-            "cell {}: {} gen chunks in {:.1}s ({:.1} chunks/s), light {:.1}s, save {:.1}s",
-            cell.index,
-            delivered_here,
-            wait_s,
-            if wait_s > 0.0 { delivered_here as f64 / wait_s } else { 0.0 },
-            light_s,
-            save_s
-        ));
-        cell_times.push(CellTime {
-            index: cell.index,
-            batches: if fresh.is_empty() { 0 } else { 1 },
-            add_s: 0.0,
-            wait_s: (wait_s * 10.0).round() / 10.0,
-            full: delivered_here as i64,
-        });
+        if tile.tiles_in_cell > 1 {
+            let mem = pool.cache.memory_report();
+            log(&format!(
+                "cell {} tile {}/{}: {} gen chunks in {:.1}s ({:.1} chunks/s), light {:.1}s, save {:.1}s (cache {} hot {} packed {} res {})",
+                cell.index,
+                tile.tile_in_cell + 1,
+                tile.tiles_in_cell,
+                delivered_here,
+                wait_s,
+                if wait_s > 0.0 { delivered_here as f64 / wait_s } else { 0.0 },
+                light_s,
+                save_s,
+                pool.cache.entry_count(),
+                mem.hot_cores,
+                mem.packed_cores,
+                resident.len()
+            ));
+        }
+
+        if tile.is_last_in_cell {
+            log(&format!(
+                "cell {}: {} gen chunks in {:.1}s ({:.1} chunks/s), light {:.1}s, save {:.1}s",
+                cell.index,
+                cell_delivered,
+                cell_wait_s,
+                if cell_wait_s > 0.0 { cell_delivered as f64 / cell_wait_s } else { 0.0 },
+                cell_light_s,
+                cell_save_s
+            ));
+            cell_times.push(CellTime {
+                index: cell.index,
+                batches: cell_batches,
+                add_s: 0.0,
+                wait_s: (cell_wait_s * 10.0).round() / 10.0,
+                full: cell_delivered as i64,
+            });
+            cell_wait_s = 0.0;
+            cell_light_s = 0.0;
+            cell_save_s = 0.0;
+            cell_delivered = 0;
+            cell_batches = 0;
+            cell_had_writes = false;
+        }
     }
 
     // Generator stats before the pool is dropped.
     let stats = &pool.cache.stats;
-    let entries = pool.cache.entry_count();
+    let entries = metrics.peak_cache_entries.max(pool.cache.entry_count());
     let status_ns: Vec<(usize, u64)> = stats
         .status_ns
         .iter()
@@ -931,7 +1196,7 @@ fn export_cells(args: Args, cells: &[Cell]) -> Result<()> {
             "bank incomplete: {full_distinct}/{expected_distinct} distinct gen chunks are minecraft:full"
         );
     }
-    Ok(())
+    Ok(metrics)
 }
 
 /// Replace `path` with `bytes` durably: write `<path>.tmp`, `sync_data` it, rename it over `path`, then `sync_all`
@@ -1275,5 +1540,261 @@ mod tests {
         assert!(export.old_chunks.is_none() && live.old_chunks.is_none());
         assert!(matches!(export.deco_order, DecoOrder::PhaseOrdered { .. }));
         assert!(matches!(live.deco_order, DecoOrder::ClaimOrWait));
+    }
+
+    #[test]
+    fn partition_cell_tiles_preserves_small_cells_and_tiles_large_cells_by_region() {
+        let partition = |rect| {
+            partition_cell_tiles_with_dims(0, rect, STREAM_THRESHOLD_MAX_DIM, STREAM_TILE_DIM)
+        };
+        // Cold probe (r=16 -> 17×17) and Meetups cell (r=96 -> 27×27) stay on the single-tile fast path.
+        for radius in [16, DEFAULT_PREGEN_RADIUS_BLOCKS] {
+            let cells = build_cells(1, radius);
+            let tiles = partition(cells[0].generation);
+            assert_eq!(tiles.len(), 1, "radius {radius} should stay single-tile");
+            assert_eq!(tiles[0].rect.count(), cells[0].generation.count());
+            assert!(tiles[0].is_last_in_cell);
+            assert_eq!(tiles[0].remaining_in_cell, [None, None]);
+        }
+
+        // Large cells (r=400 -> 65×65 = 5×5 16-chunk sub-tiles; r=2388 -> 314×314 = 20×20 sub-tiles)
+        // partition cleanly along 16×16 region-aligned boundaries with exact L-shaped remainders.
+        for (radius, expected_tiles) in [(400, 25), (2388, 400)] {
+            let cells = build_cells(1, radius);
+            let rect = cells[0].generation;
+            let tiles = partition(rect);
+            assert_eq!(tiles.len(), expected_tiles, "radius {radius}");
+            let mut covered_count = 0i64;
+            for (i, tile) in tiles.iter().enumerate() {
+                assert!(tile.rect.width() <= STREAM_TILE_DIM && tile.rect.height() <= STREAM_TILE_DIM);
+                // Every sub-tile maps 1:1 to a single Anvil 32×32 region file.
+                assert_eq!(tile.rect.x0 >> 5, tile.rect.x1 >> 5);
+                assert_eq!(tile.rect.z0 >> 5, tile.rect.z1 >> 5);
+                assert_eq!(tile.is_last_in_cell, i + 1 == tiles.len());
+                covered_count += tile.rect.count();
+                // Exact remaining count invariant: `remaining_in_cell` is the disjoint union of tiles[i+1..].
+                let rem_count: i64 = tile.remaining_in_cell.iter().flatten().map(Rect::count).sum();
+                let tail_count: i64 = tiles[i + 1..].iter().map(|t| t.rect.count()).sum();
+                assert_eq!(rem_count, tail_count, "radius {radius} tile {i} remainder mismatch");
+            }
+            assert_eq!(covered_count, rect.count());
+        }
+
+        // Exact point-set coverage & disjointness on r=400 (65×65).
+        let rect = build_cells(1, 400)[0].generation;
+        let tiles = partition(rect);
+        let mut seen: FxHashSet<ChunkPos> = FxHashSet::default();
+        for (i, tile) in tiles.iter().enumerate() {
+            for pos in tile.rect.positions() {
+                assert!(rect.contains(pos));
+                assert!(seen.insert(pos), "duplicate chunk {pos:?} in tile {i}");
+            }
+            for future in &tiles[i + 1..] {
+                for pos in future.rect.positions() {
+                    assert!(
+                        tile.remaining_in_cell.iter().flatten().any(|r| r.contains(pos)),
+                        "future chunk {pos:?} missing from remaining_in_cell at tile {i}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen.len() as i64, rect.count());
+    }
+
+    #[test]
+    fn evict_outside_split_drops_entries_while_retaining_deco_claims() {
+        let cache = GenCache::new(0, false);
+        let near = ChunkPos::new(0, 0);
+        let mid = ChunkPos::new(20, 0);
+        let far = ChunkPos::new(80, 0);
+        for pos in [near, mid, far] {
+            cache.entry(pos);
+            assert!(cache.claim_decoration(pos));
+            cache.finish_decoration(pos);
+        }
+        let evicted = cache.evict_outside_split(
+            |p| p.x <= STREAM_ENTRY_CACHE_MARGIN,
+            |p| p.x <= PHASE_ORDERED_CACHE_MARGIN,
+        );
+        assert_eq!(evicted, 2);
+        assert_eq!(cache.entry_count(), 1);
+        assert!(!cache.claim_decoration(near), "near claim kept");
+        assert!(!cache.claim_decoration(mid), "mid claim kept even though entry was evicted");
+        assert!(cache.claim_decoration(far), "far claim evicted");
+    }
+
+    #[test]
+    fn streamed_multi_tile_export_matches_single_pass_and_is_deterministic() {
+        let tmp = TempBank::new("stream-parity");
+        let rect = Rect { x0: 0, x1: 8, z0: 9, z1: 17 }; // 9×9 = 81 chunks
+        let cell = Cell {
+            index: 0,
+            col: 0,
+            row: 0,
+            center: (0, 0),
+            play: rect,
+            generation: rect,
+        };
+        let run = |name: &str, threshold_dim: i32, tile_dim: i32, threads: usize| -> (PathBuf, ExportMetrics) {
+            let out = tmp.0.join(name);
+            let metrics = export_cells_with_tile_dims(
+                Args {
+                    seed: 20_260_930,
+                    cells: 1,
+                    out: out.clone(),
+                    datapack: vec![],
+                    threads,
+                    pregen_radius: 96,
+                },
+                std::slice::from_ref(&cell),
+                threshold_dim,
+                tile_dim,
+            )
+            .unwrap();
+            (out, metrics)
+        };
+        let (single_dir, single_m) = run("single", STREAM_THRESHOLD_MAX_DIM, STREAM_TILE_DIM, 1);
+        let (stream_a, stream_a_m) = run("stream-a", 4, 4, 2);
+        let (stream_b, stream_b_m) = run("stream-b", 4, 4, 2);
+
+        assert_eq!(single_m.tiles_run, 1);
+        assert_eq!(stream_a_m.tiles_run, 9);
+        assert_eq!(stream_b_m.tiles_run, 9);
+        // Resident map never holds the entire 81-chunk cell at once when tiled at 4×4 (max context 8×8 = 64).
+        assert!(
+            stream_a_m.peak_resident_chunks <= 64 && stream_a_m.peak_resident_chunks < 81,
+            "expected bounded resident chunks, got {}",
+            stream_a_m.peak_resident_chunks
+        );
+
+        let mut single_files = RegionCache::new(single_dir.join("dimensions/minecraft/overworld/region"));
+        let mut stream_files = RegionCache::new(stream_a.join("dimensions/minecraft/overworld/region"));
+        let mut scratch = ReadScratch::new();
+        let mut read = |files: &mut RegionCache, pos: ChunkPos| {
+            let file = files.get_or_open((pos.x >> 5, pos.z >> 5), false).unwrap().unwrap();
+            let bytes = file.read_chunk(pos, &mut scratch).unwrap().unwrap();
+            mc_nbt::read_named(bytes).unwrap().1
+        };
+        for pos in rect.positions() {
+            let actual = read(&mut stream_files, pos);
+            let expected = read(&mut single_files, pos);
+            assert_eq!(actual.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+            assert!(actual.get("sections") == expected.get("sections"), "sections/light differ at {pos:?}");
+            assert_eq!(actual.get("isLightOn"), expected.get("isLightOn"), "{pos:?}");
+        }
+
+        // Determinism: two streamed runs produce byte-identical `.mca` files (region + entities).
+        for sub in ["region", "entities"] {
+            let dir_a = stream_a.join("dimensions/minecraft/overworld").join(sub);
+            let dir_b = stream_b.join("dimensions/minecraft/overworld").join(sub);
+            let mut names_a: Vec<_> = std::fs::read_dir(&dir_a)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let mut names_b: Vec<_> = std::fs::read_dir(&dir_b)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names_a.sort();
+            names_b.sort();
+            assert_eq!(names_a, names_b, "{sub} file list differs");
+            for name in names_a {
+                assert_eq!(
+                    std::fs::read(dir_a.join(&name)).unwrap(),
+                    std::fs::read(dir_b.join(&name)).unwrap(),
+                    "{sub}/{name:?} bytes differ across deterministic runs"
+                );
+            }
+        }
+    }
+
+    /// Multi-region (`r=400` -> `65×65 = 4,225` chunks across `3×3` `32×32` region tiles)
+    /// regression test: verifies 100% `minecraft:full`, bounded `pool.cache` and `resident`,
+    /// valid cross-tile lighting, and byte-identical determinism across two runs.
+    /// Run with: `cargo test --release --locked -p beichen-world --lib pregen::tests::streamed_r400 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "worldgen-heavy: run with --release --ignored"]
+    fn streamed_r400_multi_region_is_verified_deterministic_and_bounded() {
+        let tmp = TempBank::new("stream-r400");
+        let cells = build_cells(1, 400);
+        assert_eq!(cells[0].generation.count(), 65 * 65);
+        let run = |name: &str| -> (PathBuf, ExportMetrics) {
+            let out = tmp.0.join(name);
+            let metrics = export_cells_with_tile_dims(
+                Args {
+                    seed: 20_260_930,
+                    cells: 1,
+                    out: out.clone(),
+                    datapack: vec![],
+                    threads: 4,
+                    pregen_radius: 400,
+                },
+                &cells,
+                STREAM_THRESHOLD_MAX_DIM,
+                STREAM_TILE_DIM,
+            )
+            .unwrap();
+            (out, metrics)
+        };
+        let (dir_a, metrics_a) = run("run-a");
+        let (dir_b, metrics_b) = run("run-b");
+
+        assert_eq!(metrics_a.tiles_run, 25);
+        assert_eq!(metrics_b.tiles_run, 25);
+        // `resident` is bounded by one 16×16 tile + ±2 light context (`20×20 = 400`), far below 4,225.
+        assert!(
+            metrics_a.peak_resident_chunks <= 20 * 20,
+            "resident exceeded one tile + light context: {}",
+            metrics_a.peak_resident_chunks
+        );
+        // `pool.cache` entries and hot cores stay strictly bounded (well below untiled 87×87 = 7,569).
+        assert!(
+            metrics_a.peak_cache_entries < 4225,
+            "pool.cache entries were not bounded by tile eviction: {}",
+            metrics_a.peak_cache_entries
+        );
+        assert!(
+            metrics_a.peak_hot_cores < 1200,
+            "pool.cache hot cores were not bounded by tile packing: {}",
+            metrics_a.peak_hot_cores
+        );
+
+        // Verify cross-tile boundary chunks (`x = -1, 0, 31, 32` and `z = -1, 0, 31, 32`) have `isLightOn == 1`.
+        let mut reg = RegionCache::new(dir_a.join("dimensions/minecraft/overworld/region"));
+        let mut scratch = ReadScratch::new();
+        for &bx in &[-1, 0, 31, 32] {
+            for &bz in &[-1, 0, 31, 32] {
+                let pos = ChunkPos::new(bx, bz);
+                let file = reg.get_or_open((pos.x >> 5, pos.z >> 5), false).unwrap().unwrap();
+                let bytes = file.read_chunk(pos, &mut scratch).unwrap().unwrap();
+                let (_, tag) = mc_nbt::read_named(bytes).unwrap();
+                assert_eq!(tag.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+                assert_eq!(tag.get_byte("isLightOn"), Some(1), "missing light on boundary {pos:?}");
+            }
+        }
+
+        // Byte-identical `.mca` determinism across both runs (terrain + entities).
+        for sub in ["region", "entities"] {
+            let sub_a = dir_a.join("dimensions/minecraft/overworld").join(sub);
+            let sub_b = dir_b.join("dimensions/minecraft/overworld").join(sub);
+            let mut names_a: Vec<_> = std::fs::read_dir(&sub_a)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let mut names_b: Vec<_> = std::fs::read_dir(&sub_b)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names_a.sort();
+            names_b.sort();
+            assert_eq!(names_a, names_b, "{sub} file list differs");
+            for name in names_a {
+                assert_eq!(
+                    std::fs::read(sub_a.join(&name)).unwrap(),
+                    std::fs::read(sub_b.join(&name)).unwrap(),
+                    "{sub}/{name:?} bytes differ across runs"
+                );
+            }
+        }
     }
 }

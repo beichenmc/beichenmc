@@ -572,6 +572,61 @@ impl BiomeSource {
         }
     }
 
+    /// `getNoiseBiome(TargetPoint)` over either source flavour. The
+    /// multi-noise arm is the only one with a sampled target meaning;
+    /// The End probes never take the parallel sampled-target path (they
+    /// stay on the serial scalar fallback), so they have no target here.
+    pub(crate) fn get_noise_biome_target(&self, target: TargetPoint) -> u16 {
+        match self {
+            BiomeSource::MultiNoise(s) => s.get_noise_biome_target(target),
+            BiomeSource::TheEnd(_) => {
+                unreachable!("The End has no sampled TargetPoint biome lookup")
+            }
+        }
+    }
+
+    /// Segment form of [`Self::get_noise_biome`] over one quart row at a
+    /// fixed `quart_y` (`probes.len() <= 16`): `out[i]` is exactly
+    /// `get_noise_biome(probes[i].0, quart_y, probes[i].1, sampler)`.
+    /// Only a full 16-probe multi-noise segment takes the batched climate
+    /// path (its targets resolve through the parameter list in probe
+    /// order, so the RTree warm-start sees the scalar lookup sequence);
+    /// The End probes, short segments and any sampler graph the batch
+    /// evaluator declines go through the original scalar
+    /// [`Self::get_noise_biome`] (direct scalar `Sampler::sample` inside
+    /// [`Sampler::sample_segment`] for declined multi-noise graphs).
+    pub(crate) fn get_noise_biomes_segment(
+        &self,
+        sampler: &Sampler,
+        quart_y: i32,
+        probes: &[(i32, i32)],
+        out: &mut [u16],
+    ) {
+        debug_assert!(!probes.is_empty() && probes.len() <= 16);
+        debug_assert_eq!(out.len(), probes.len());
+        if probes.len() == 16 {
+            if let BiomeSource::MultiNoise(s) = self {
+                let zero = TargetPoint {
+                    temperature: 0,
+                    humidity: 0,
+                    continentalness: 0,
+                    erosion: 0,
+                    depth: 0,
+                    weirdness: 0,
+                };
+                let mut targets = [zero; 16];
+                sampler.sample_segment(quart_y, probes, &mut targets);
+                for (lane, target) in targets.iter().enumerate() {
+                    out[lane] = s.get_noise_biome_target(*target);
+                }
+                return;
+            }
+        }
+        for (lane, &(quart_x, quart_z)) in probes.iter().enumerate() {
+            out[lane] = self.get_noise_biome(quart_x, quart_y, quart_z, sampler);
+        }
+    }
+
     /// `BiomeSource.findClosestBiome3d`: the first noise sample, in the
     /// order of `BlockPos.spiralAround(ZERO, r, EAST, SOUTH)` over a `sample_h` column grid out to
     /// `search_radius`, and within a column in `Mth.outFromOrigin` Y order over `sample_v`, whose

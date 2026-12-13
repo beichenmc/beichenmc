@@ -26,7 +26,6 @@ use beichen_player::entity::store::EntData;
 use mc_data::math::{Aabb, BlockPos, Vec3};
 
 use beichen_state::level::LevelId;
-use beichen_gameplay_world::WorldOps as _;
 
 /// Heightmap index for `MOTION_BLOCKING` in `mc_world::Chunk::heightmaps`
 /// (`mc_world::heightmap::HEIGHTMAP_KINDS` order).
@@ -228,11 +227,8 @@ fn block_pos_floor(pos: Vec3) -> BlockPos {
     BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32)
 }
 
-fn is_raining_at(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos) -> bool {
-    let (raining, sea) = {
-        let l = server.level(level);
-        (l.world.weather.raining, l.spec.sea_level)
-    };
-    beichen_world::weather::is_raining_at(&server.level_ctx(level), raining, pos, sea)
+fn is_raining_at(server: &beichen_state::ServerState, level: LevelId, pos: BlockPos) -> bool {
+    let l = server.level(level);
+    beichen_world::weather::is_raining_at_world(&l.world, l.world.weather.raining, pos, l.spec.sea_level)
 }
 

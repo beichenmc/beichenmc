@@ -38,14 +38,185 @@ const ENTITY_AUTOSAVE_PER_TICK: usize = 8;
 /// advancements/stats JSON); 2 keeps the drain under ~4 ms.
 const PLAYER_AUTOSAVE_PER_TICK: usize = 2;
 
+/// Players drained per `checkpoint_dirty` call (the checkpoint player slice
+/// of the same `player_autosave` queue the housekeeping autosave drains).
+/// Each is a cache-only snapshot (no synchronous disk read or gzip on the
+/// tick thread; a cache miss primes asynchronously off-thread and the
+/// player is retried after the current slice). 2 keeps a checkpoint step at
+/// the same ~4 ms ceiling as the autosave drain.
+const CHECKPOINT_PLAYERS_PER_STEP: usize = 2;
+
+/// Outcome of one cache-only player snapshot (see
+/// `Server::save_player_snapshot_cached`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerSnapshotOutcome {
+    /// Snapshot queued to the writer (gzip + disk off the tick thread).
+    Saved,
+    /// Base data not cached yet; an async prime is in flight. Retry later.
+    Deferred,
+    /// Gone/bot player, or the file is unreadable: settled, nothing queued.
+    Skipped,
+}
+
+/// Enqueue checkpoint-due players (deduped against the queue and within
+/// `online`) at the back — FIFO fair, and the queue can never exceed the
+/// online player count plus whatever the autosave cycle already queued.
+/// Called once at checkpoint cycle start, never per step, so players
+/// settled earlier in a cycle are not re-enqueued by later steps.
+fn enqueue_checkpoint_players(
+    queue: &mut std::collections::VecDeque<i32>,
+    online: impl IntoIterator<Item = i32>,
+) {
+    let mut queued: FxHashSet<i32> = queue.iter().copied().collect();
+    for eid in online {
+        if queued.insert(eid) {
+            queue.push_back(eid);
+        }
+    }
+}
+
+/// Place a pending read behind one slice of work. Moving it to the very
+/// back can evict every primed entry before reuse when more players are
+/// online than fit in the read cache, indefinitely blocking autosaves.
+fn defer_player(queue: &mut std::collections::VecDeque<i32>, eid: i32) {
+    queue.insert(queue.len().min(PLAYER_AUTOSAVE_PER_TICK), eid);
+}
+
+/// The budget counts pops, including deferrals.
+fn drain_player_queue(
+    queue: &mut std::collections::VecDeque<i32>,
+    budget: usize,
+    mut save: impl FnMut(i32) -> bool,
+    still_online: impl Fn(i32) -> bool,
+) -> usize {
+    let mut popped = 0;
+    while popped < budget {
+        let Some(eid) = queue.pop_front() else { break };
+        popped += 1;
+        if !save(eid) && still_online(eid) {
+            defer_player(queue, eid);
+        }
+    }
+    popped
+}
+
+#[cfg(test)]
+mod checkpoint_queue_tests {
+    use super::{drain_player_queue, enqueue_checkpoint_players};
+    use std::collections::VecDeque;
+
+    /// Enqueueing a checkpoint cycle dedupes against the existing queue and
+    /// within the online list, preserving FIFO order — the queue can never
+    /// exceed the number of distinct players.
+    #[test]
+    fn enqueue_dedupes_and_preserves_fifo() {
+        let mut queue: VecDeque<i32> = [2, 5].into_iter().collect();
+        enqueue_checkpoint_players(&mut queue, [1, 2, 3, 2, 5, 4]);
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![2, 5, 1, 3, 4]);
+    }
+
+    /// A deferred (priming) player goes to the back and the pop budget
+    /// still bounds the drain: with the first player always deferring, the
+    /// others settle and the drain terminates at exactly `budget` pops.
+    #[test]
+    fn drain_defers_to_back_and_still_bounds_pops() {
+        let mut queue: VecDeque<i32> = [1, 2, 3].into_iter().collect();
+        let popped = drain_player_queue(&mut queue, 2, |eid| eid != 1, |_| true);
+        assert_eq!(popped, 2);
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![3, 1], "deferred player rotated to the back");
+    }
+
+    #[test]
+    fn large_queue_settles_before_freshly_primed_entries_can_be_evicted() {
+        let mut queue: VecDeque<_> = (0..256).collect();
+        let mut cache = VecDeque::new();
+        let mut writes = 0;
+        for _ in 0..300 {
+            drain_player_queue(&mut queue, 2, |eid| {
+                if cache.contains(&eid) {
+                    writes += 1;
+                    true
+                } else {
+                    if cache.len() == 64 { cache.pop_front(); }
+                    cache.push_back(eid);
+                    false
+                }
+            }, |_| true);
+            if queue.is_empty() { break; }
+        }
+        assert_eq!(writes, 256);
+    }
+
+    /// One permanently-deferring player cannot spin the drain or starve the
+    /// budget: pops stop at the budget even when every attempt defers.
+    #[test]
+    fn drain_never_spins_on_a_single_deferring_player() {
+        let mut queue: VecDeque<i32> = [7].into_iter().collect();
+        let popped = drain_player_queue(&mut queue, 3, |_| false, |_| true);
+        assert_eq!(popped, 3);
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![7], "still queued for a later tick");
+    }
+
+    /// A deferred player who left in the meantime is dropped, not rotated.
+    #[test]
+    fn drain_drops_deferred_player_who_left() {
+        let mut queue: VecDeque<i32> = [9].into_iter().collect();
+        let popped = drain_player_queue(&mut queue, 2, |_| false, |_| false);
+        assert_eq!(popped, 1);
+        assert!(queue.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chunk_io_budget_tests {
+    use super::Server;
+
+    #[test]
+    fn quiet_tick_stays_at_baseline_cap_and_share() {
+        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 1, 8, 4);
+        assert_eq!(icap, 16);
+        assert_eq!(pcap, 16);
+        assert_eq!(ishare, 2.0);
+        assert_eq!(pshare, 2.0);
+    }
+
+    #[test]
+    fn single_player_saturated_backlog_scales_but_stays_bounded() {
+        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 1, 169, 0);
+        assert_eq!(icap, 128, "single-player burst stays < 169 so saturation spans ticks");
+        assert_eq!(ishare, 4.0);
+        assert_eq!(pcap, 128);
+        assert_eq!(pshare, 2.0);
+    }
+
+    #[test]
+    fn hundred_player_scatter_scales_install_and_promote_within_tick_budget() {
+        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 100, 40_000, 500);
+        assert_eq!(icap, 256);
+        assert_eq!(pcap, 256);
+        assert_eq!(ishare, 4.0);
+        assert_eq!(pshare, 4.0);
+        assert!(ishare + pshare <= 8.0, "total chunk-IO wall share must stay well inside 50 ms tick");
+    }
+
+    #[test]
+    fn join_in_flight_uses_bounded_spawn_share() {
+        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(true, 1, 50, 50);
+        assert_eq!(icap, usize::MAX);
+        assert_eq!(pcap, usize::MAX);
+        assert_eq!(ishare, 4.0);
+        assert_eq!(pshare, 4.0);
+    }
+}
+
 use crate::command::Dispatcher;
-use crate::config::{Config, OpsFile};
+use crate::config::Config;
 use crate::entity::{
     can_track, encode_add_entity, entity_changes, send_changes_if_viewed, Broadcast, EntitySnap, EntityTracker, TrackedEntity,
 };
 use crate::entity::store::EntData;
 use crate::gameplay::{GameHooks, GameMode, GameSlot, NoopHooks};
-use crate::features::{Feature, FeatureSet, Profile as ServerProfile, SystemEntry, SystemId};
+use crate::features::{Feature, FeatureSet, SystemEntry, SystemId};
 use crate::net::{ClientInfo, ConnHandle, ConnId, NetEvent, NetShared, Profile};
 use crate::player::chunk_stream::TrackingView;
 use crate::player::conn::{ConnExt, KeepAliveState};
@@ -163,58 +334,41 @@ impl beichen_state::boss_bar::PlayerLookup for Server {
 }
 
 impl Server {
-    pub fn new(mut config: Config, net: Arc<NetShared>, stopping: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        beichen_state::register_trim_allocator(crate::trim_allocator);
-        beichen_state::register_host_ops_caster(
-            |s| Server::from_state(s),
-            |s| Server::from_state_mut(s),
-        );
-        beichen_combat::register_upcalls(&crate::combat_host::COMBAT_UPCALLS);
-        beichen_gameplay_world::register_upcalls(&crate::world_host::WORLD_UPCALLS);
-        beichen_mobs::register_upcalls(&crate::mob_host::MOB_UPCALLS);
-        // `set_components` loot functions decode unmodelled components with the persistent item codec.
-        beichen_world::item_components::install_loot_component_decoder();
-        // Profile first — its feature set drives `systems`/`behaviors` and
-        // bad profiles abort before the world opens.
-        let mut profile = ServerProfile::load(
-            &config.profiles_dir,
-            &config.profile,
-            config.settings_file.as_deref(),
+    pub fn new(config: Config, net: Arc<NetShared>, stopping: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let standby = crate::hot_restart::StandbyBoot::prepare(
+            config,
+            crate::boot_plugins::default_db_slot(),
+            None,
         )?;
-        let features = profile.features;
-        // With no live settings file the profile's own `beichenmc.yml` seed is
-        // the whole truth and its `server-properties:` map carries what the
-        // legacy `[knobs.server]` did — apply it through the same key map
-        // (`Config::apply_server_property`) the migrate tool uses.
-        if config.settings_file.is_none() {
-            for (key, value) in &profile.server_props_seed {
-                config
-                    .apply_server_property(key, value)
-                    .map_err(|e| anyhow::anyhow!("server-properties {key}: {e}"))?;
-            }
-        }
-        // `level-seed` in server.properties overrides the profile's `[world] seed`.
-        profile.world.seed = config.world_seed(profile.world.seed);
-        let mut knobs = profile.knobs.clone();
-        // `knobs.server` mirrors the resolved `server.properties`/`Config`
-        // values: every reader of it sees what this server actually runs
-        // with, whether the seed or the live file provided them.
-        crate::features::fill_knobs_server_from_config(&mut knobs, &config);
-        // The per-world overlays resolve the same way: every world's
-        // `knobs.server` mirrors the live file too.
-        for world_knobs in profile.world_knobs.values_mut() {
-            crate::features::fill_knobs_server_from_config(world_knobs, &config);
-        }
-        // WASM-plugin prewarm: compile every `.wasm` in the plugins dir on a
-        // dedicated thread while the levels are opened below, so the tick
-        // thread's `plugins::install` only deserializes the artifacts
-        // (`Plugins::load` joins the handle). `None` without the feature or
-        // without `.wasm` files.
-        let plugin_prewarm = crate::boot_plugins::spawn_prewarm(&config, &features);
+        Self::from_standby(standby, net, stopping, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Complete server construction from a pre-prepared [`crate::hot_restart::StandbyBoot`].
+    /// Opens world directories exclusively — safe to call immediately after the previous
+    /// worker releases disk ownership during a hot-restart takeover.
+    pub fn from_standby(
+        standby: crate::hot_restart::StandbyBoot,
+        net: Arc<NetShared>,
+        stopping: Arc<AtomicBool>,
+        handoff_armed: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
+        let crate::hot_restart::StandbyBoot {
+            mut config,
+            profile,
+            features,
+            knobs,
+            ops,
+            plugin_prewarm,
+            db_slot,
+            prewarmed_online: _,
+            tier2,
+        } = standby;
         // `/profiler` live-viewer channel (`crate::profiler`): the HTTP
         // responder pushes `ViewerMsg` here, `pump_events` drains it.
         let (viewer_tx, viewer_rx) = tokio::sync::mpsc::unbounded_channel::<crate::profiler::ViewerMsg>();
-        let ops = OpsFile::load(&config.ops_file);
+        // Recover before opening any region, entity or player files. Standby
+        // boot cannot touch the active worker's world or its redo record.
+        beichen_world::checkpoint::recover(&config.world_dir)?;
         // Datapack terrain packs: one registry overlay per world, shared by
         // worldgen and the client registry sync. Loads `[world] datapacks`
         // (strict) plus any enabled `<world>/datapacks/*` (dirs or `.zip`s)
@@ -541,7 +695,6 @@ impl Server {
         };
         let snapshot_cache_dir = config.world_dir.join(".beichen-snapshot-cache");
         let tick_profile = crate::profile::Profile::new(knobs.beichen.profiler.slow_tick_ms);
-        let tier2 = crate::tier2::Tier2Pool::from_settings(&knobs.beichen.threading);
         let mut server = Self(beichen_state::ServerState {
             core: crate::domains::ServerCore {
                 config,
@@ -581,6 +734,7 @@ impl Server {
                 maps: crate::gameplay::maps::MapStore::default(),
                 debug_done: false,
                 stopping,
+                handoff_armed,
             },
             worlds: crate::domains::WorldSet {
                 levels,
@@ -657,8 +811,10 @@ impl Server {
                 schematic_baker: beichen_state::schematic_baker::SchematicBaker::with_cache_dir(
                     snapshot_cache_dir,
                 ),
-                db: crate::boot_plugins::default_db_slot(),
+                db: db_slot,
                 updates: beichen_state::update_check::UpdateState::default(),
+                hot_restart_request: None,
+                pending_plugin_hot_states: Vec::new(),
             },
             effects: crate::domains::EffectQueue::default(),
         });
@@ -939,7 +1095,7 @@ impl Server {
         }
     }
 
-    fn emit_permission_level(&self, player: &Player) {
+    pub(crate) fn emit_permission_level(&self, player: &Player) {
         let level = player.op_level.min(4);
         player.conn.send(wp::EntityEvent::ID, &wp::EntityEvent {
             entity_id: player.eid,
@@ -1231,7 +1387,8 @@ impl Server {
                     if world.is_loaded(cp) {
                         let _ = world.framed_probe_with_priority(cp, threshold, true);
                     } else {
-                        world.request_load(cp);
+                        let prio = beichen_world::chunkio::LoadPriority::for_distance(center, cp);
+                        world.request_load_with_priority(cp, prio);
                     }
                 }
             }
@@ -1324,6 +1481,7 @@ impl Server {
                 .expect("MobAiScratch installed")
                 .players_changed();
         }
+        let p_level = p.level;
         p.pos = pos;
         p.awaiting_pos = Some(pos);
         p.awaiting_teleport += 1;
@@ -1339,6 +1497,7 @@ impl Server {
         p.last_teleport_relatives = relatives;
         let conn = p.conn.clone();
         let tid = p.awaiting_teleport;
+        self.0.sync_waypoint_transmitter_pos(p_level, id, pos);
         conn.send(wp::PlayerPosition::ID, &wp::PlayerPosition {
             teleport_id: tid,
             change: wp::PositionMoveRotation { pos, delta: Vec3::default(), y_rot, x_rot },
@@ -1446,6 +1605,7 @@ impl Server {
             show_hat: None,
             list_order: None,
         };
+        self.0.sync_waypoint_transmitter(id);
         let mut body = Vec::with_capacity(32);
         wp::PlayerInfoUpdate {
             actions: vec![wp::PlayerInfoAction::UpdateGameMode],
@@ -2846,6 +3006,10 @@ impl Server {
             input_left: false,
             input_right: false,
             input_jump: false,
+            declared_input: None,
+            ac_pending_move: None,
+            ac_move_colliders: Vec::new(),
+            ac_seen_client_tick_end: false,
             last_vehicle: None,
             active_location: Vec::new(),
             attr_inputs: None,
@@ -2880,6 +3044,7 @@ impl Server {
             handshake,
             hidden_entities: Default::default(),
             hidden_tab_entries: Default::default(),
+            skin_hidden: false,
             hidden_by_default: false,
             container_silent_viewers: None,
             hidden_command_paths: Vec::new(),
@@ -3374,7 +3539,8 @@ impl Server {
         for cp in pending {
             let world = &mut self.level_mut(join_level).world;
             if loads {
-                world.request_load(cp);
+                let prio = beichen_world::chunkio::LoadPriority::for_distance(view.center, cp);
+                world.request_view_load_with_priority(cp, prio);
             }
             if world.is_sendable(cp) {
                 self.0.players.players.get_mut(&eid).unwrap().chunk_sender.mark_pending(cp);
@@ -3559,42 +3725,127 @@ impl Server {
         if p.is_bot {
             return;
         }
+        self.save_player_snapshot(eid);
+        self.save_player_stats_and_advancements_for(eid);
+    }
+
+    /// The stats + advancements tail of [`Self::save_player_data`], shared by
+    /// the synchronous-disk path and the cache-only drain path.
+    fn save_player_stats_and_advancements_for(&self, eid: i32) {
+        let Some(p) = self.0.players.players.get(&eid) else { return };
+        let uuid = p.identity.uuid;
+        let stats = p.stats.clone();
         let dir = self.overworld().world.dir.clone();
-        let Some(view) = self.player_save_root(eid) else { return };
+        beichen_world::fswriter::submit(move || {
+            if let Err(e) = stats.save(&dir, &uuid) {
+                tracing::warn!("stats save failed: {e}");
+            }
+        });
+        crate::gameplay::advancements::save_player(self, eid);
+    }
+
+    /// Lay one player's live view over a base `PlayerData` (its cached or
+    /// freshly read file root) and queue the write. The merge itself is
+    /// in-memory; gzip + disk happen on the fs-writer / checkpoint writer.
+    /// Returns `false` when the player has no save view (nothing written).
+    fn write_player_snapshot_over(&self, eid: i32, mut data: beichen_world::playerdata::PlayerData) -> bool {
+        let Some(p) = self.0.players.players.get(&eid) else { return false };
+        let dir = &self.overworld().world.dir;
+        let Some(view) = self.player_save_root(eid) else { return false };
+        data.ender_items = p.ender_items.to_vec();
+        data.inventory = crate::pd_slots::inventory_to_pd(&p.inventory);
+        // A key the view omits (no tag, no effects, no respawn point, no explosion impact, no mount, no pearl...) must not
+        // come back from the file, so every key the view can write is cleared before the view is laid over the file's
+        // other fields (`PLAYER_VIEW_KEYS`).
+        for key in Self::PLAYER_VIEW_KEYS {
+            data.root.remove(key);
+        }
+        for (key, tag) in view.iter() {
+            data.root.insert(key, tag.clone());
+        }
+        if let Err(e) = beichen_world::playerdata::write_player_data(dir, &p.identity.uuid, &data) {
+            tracing::warn!("playerdata save failed for {}: {e}", p.identity.name);
+        }
+        true
+    }
+
+    fn save_player_snapshot(&self, eid: i32) {
+        let Some(p) = self.0.players.players.get(&eid) else { return };
+        if p.is_bot { return; }
+        let dir = self.overworld().world.dir.clone();
         // A file that cannot be read now is kept as it is: an empty view laid over it would replace the only copy (see `join_player`).
         match beichen_world::playerdata::load_player_data(&dir, &p.identity.uuid) {
-            Ok(mut data) => {
-                data.ender_items = p.ender_items.to_vec();
-                data.inventory = crate::pd_slots::inventory_to_pd(&p.inventory);
-                // A key the view omits (no tag, no effects, no respawn point, no explosion impact, no mount, no pearl...) must not
-                // come back from the file, so every key the view can write is cleared before the view is laid over the file's
-                // other fields (`PLAYER_VIEW_KEYS`).
-                for key in Self::PLAYER_VIEW_KEYS {
-                    data.root.remove(key);
-                }
-                for (key, tag) in view.iter() {
-                    data.root.insert(key, tag.clone());
-                }
-                if let Err(e) = beichen_world::playerdata::write_player_data(&dir, &p.identity.uuid, &data) {
-                    tracing::warn!("playerdata save failed for {}: {e}", p.identity.name);
-                }
+            Ok(data) => {
+                self.write_player_snapshot_over(eid, data);
             }
             Err(e) => tracing::error!("playerdata save skipped for {}: the file cannot be read: {e}", p.identity.name),
         }
-        // `ServerStatsCounter.save` rides the same logout/autosave path. The
-        // JSON build + write runs on the fs-writer thread (`IOWorker`): the
-        // tick thread only snapshots the counters.
-        {
-            let uuid = p.identity.uuid;
-            let stats = p.stats.clone();
-            let dir2 = dir.clone();
-            beichen_world::fswriter::submit(move || {
-                if let Err(e) = stats.save(&dir2, &uuid) {
-                    tracing::warn!("stats save failed: {e}");
-                }
-            });
+    }
+
+    /// Cache-only snapshot for the bounded drains (checkpoint step and the
+    /// housekeeping autosave): never reads or gunzips a player file on the
+    /// tick thread. A cache miss primes asynchronously on the fs-writer and
+    /// answers [`PlayerSnapshotOutcome::Deferred`] — the caller re-queues
+    /// the player fairly instead of merging over an empty base, so unknown
+    /// NBT fields are preserved exactly as the join-time load read them.
+    fn save_player_snapshot_cached(&self, eid: i32) -> PlayerSnapshotOutcome {
+        use beichen_world::playerdata::CachedPlayerData;
+        let Some(p) = self.0.players.players.get(&eid) else { return PlayerSnapshotOutcome::Skipped };
+        if p.is_bot { return PlayerSnapshotOutcome::Skipped; }
+        let dir = self.overworld().world.dir.clone();
+        match beichen_world::playerdata::cached_player_data(&dir, &p.identity.uuid) {
+            CachedPlayerData::Ready(data) => {
+                self.write_player_snapshot_over(eid, data);
+                PlayerSnapshotOutcome::Saved
+            }
+            CachedPlayerData::Priming => PlayerSnapshotOutcome::Deferred,
+            CachedPlayerData::Unreadable => {
+                tracing::error!(
+                    "playerdata save skipped for {}: the file cannot be read",
+                    p.identity.name
+                );
+                PlayerSnapshotOutcome::Skipped
+            }
         }
-        crate::gameplay::advancements::save_player(self, eid);
+    }
+
+    /// Full cache-only save for the bounded drains: snapshot as in
+    /// [`Self::save_player_snapshot_cached`], plus the stats/advancements
+    /// tail once the snapshot is queued. Returns `false` only when deferred
+    /// for priming (caller re-queues the player); gone/bot/unreadable settle
+    /// as `true` exactly like the synchronous path settling them.
+    fn save_player_data_cached(&self, eid: i32) -> bool {
+        match self.save_player_snapshot_cached(eid) {
+            PlayerSnapshotOutcome::Saved => {
+                self.save_player_stats_and_advancements_for(eid);
+                true
+            }
+            PlayerSnapshotOutcome::Deferred => false,
+            PlayerSnapshotOutcome::Skipped => true,
+        }
+    }
+
+    /// Build a live player's merged `PlayerData` root compound in memory (using the
+    /// in-process `WRITTEN` cache so no disk read occurs) and encode it to named NBT
+    /// bytes for Tier 2 `memfd` handoff.
+    pub(crate) fn encode_player_data_for_handoff(&self, eid: i32) -> Option<Vec<u8>> {
+        let p = self.0.players.players.get(&eid)?;
+        let dir = self.overworld().world.dir.clone();
+        let view = self.player_save_root(eid)?;
+        let mut data = beichen_world::playerdata::load_player_data(&dir, &p.identity.uuid)
+            .unwrap_or_else(|_| beichen_world::playerdata::PlayerData::empty());
+        let ender = p.ender_items.to_vec();
+        let inv = crate::pd_slots::inventory_to_pd(&p.inventory);
+        for key in Self::PLAYER_VIEW_KEYS {
+            data.root.remove(key);
+        }
+        for (key, tag) in view.iter() {
+            data.root.insert(key, tag.clone());
+        }
+        beichen_world::playerdata::put_items(&mut data.root, &ender, &inv);
+        let mut out = Vec::new();
+        mc_nbt::write_named("", &data.root, &mut out).ok()?;
+        Some(out)
     }
 
     /// Every top-level key `player_save_root` can write, whether it is always written or only when the player has that state.
@@ -3885,6 +4136,9 @@ impl Server {
         // this scope drops, in queue order (`beichen_net::FlushScope`).
         let flush_scope = crate::net::defer_flushes();
         self.0.core.tick_count += 1;
+        // Per-tick safety barrier: prevent any out-of-tick direct player field
+        // mutation from surviving across tick boundaries in `WaypointManager::snaps`.
+        self.0.invalidate_waypoint_transmitters();
         // Refresh tick-freeze / step state before running game elements,
         // datapack functions, or scheduled callbacks.
         self.0.core.tickrate.tick();
@@ -3960,6 +4214,9 @@ impl Server {
         // queued during this tick's `pump_events` run now, so their entity
         // spawns/slot writes are first seen by the next tick's `sendChanges`.
         self.run_deferred_commands();
+        // End-of-tick safety barrier: invalidate cached transmitter snaps after
+        // all tick phases and deferred commands complete.
+        self.0.invalidate_waypoint_transmitters();
         // Resume flushing (`MinecraftServer`).
         let flush_t0 = std::time::Instant::now();
         drop(flush_scope);
@@ -3993,8 +4250,18 @@ impl Server {
     /// `pump_events`, which keeps arrival order.
     pub fn wait_until_next_tick(&mut self, deadline: std::time::Instant) {
         loop {
+            if self.0.core.stopping.load(Ordering::Relaxed)
+                || self.0.core.handoff_armed.load(Ordering::Acquire)
+            {
+                return;
+            }
             self.run_deferred_commands();
             if !self.0.services.net.wait_command_until(deadline) {
+                return;
+            }
+            if self.0.core.stopping.load(Ordering::Relaxed)
+                || self.0.core.handoff_armed.load(Ordering::Acquire)
+            {
                 return;
             }
             while let Ok(ev) = self.0.services.inbound_rx.try_recv() {
@@ -4076,7 +4343,12 @@ impl Server {
             }
             SystemId::NaturalSpawn => crate::gameplay::spawning::natural_spawn_tick(self),
             SystemId::HealthTick => crate::gameplay::health::tick_player_shim(self),
-            SystemId::EntitiesTick => crate::gameplay::entities::tick(self),
+            SystemId::EntitiesTick => {
+                crate::gameplay::entities::tick(self);
+                // EntitiesTick is the final Tier-2 parallel phase of the tick;
+                // park workers immediately so they don't spin across NetFlush.
+                self.0.services.tier2.park_until_next_tick();
+            }
             SystemId::TickRiders => crate::gameplay::passengers::tick_riders(self),
             SystemId::EndFightTick => crate::gameplay::end_fight::tick_fight(self),
             SystemId::RaidsTick => Self::raids_tick_sys(self),
@@ -4164,75 +4436,102 @@ impl Server {
         v
     }
 
-    /// Region-read chunk installs per level per tick (`World::next_io_resp`)
-    /// while no join waits on the spawn area. Each install measured 0.158 ms
-    /// mean / 0.405 ms p95 / 0.481 ms max on the benchmark world, but the
-    /// *worst* installs (light init over a decorator-heavy chunk) are what the
-    /// spikes are made of, so the count cap stays as a hard ceiling and the
-    /// wall-clock share below is the real gate.
+    /// Baseline region-read chunk installs per level per tick (`World::next_io_resp`)
+    /// on quiet ticks (0–1 players, small backlog). Under multi-player scatter or
+    /// sustained backlog, [`Self::chunk_io_budget_params`] scales the count ceiling up
+    /// toward [`Self::CHUNK_INSTALLS_MAX_PER_TICK`] while the wall-clock share remains
+    /// the real spike guard.
     const CHUNK_INSTALLS_PER_TICK: usize = 16;
 
-    /// Wall-clock share of one tick the chunk-IO phase may spend, per level
-    /// (`MinecraftServer.haveTime`, `MinecraftServer`; vanilla
-    /// spends it through the `haveTime`-gated main-thread executor,
-    /// `ServerChunkCache`, and in the unload/eager-save drains,
-    /// `ChunkMap`). The spread of one arena
-    /// transition (100-250 ms of work) then costs this much per tick and
-    /// drains over the following ticks from `io_backlog`/`promoted_pending`
-    /// instead of landing whole.
-    ///
-    /// The phase's share of the 50 ms pace is 4 ms
-    /// ([`Self::CHUNK_INSTALL_SHARE_MS`] + [`Self::CHUNK_PROMOTE_SHARE_MS`]),
-    /// which leaves the rest of the tick to events, player-tick and the entity
-    /// loop: at 16 installs the old fixed cap could run ~8 ms, and a join
-    /// burst (unbounded) reached 29.4 ms.
-    ///
-    /// The share is *split* between the two halves rather than shared as one
-    /// pool: installs take [`Self::CHUNK_INSTALL_SHARE_MS`] and the promotion
-    /// walk plus ticking half take [`Self::CHUNK_PROMOTE_SHARE_MS`]. One pool
-    /// starved promotion outright whenever the install queue filled it (a
-    /// spawn view is 25 installs in TestServer's `view_distance = 2`, a
-    /// walked view far more), and a chunk that installs but never promotes is
-    /// not sending — the join waits on exactly that (`spawn_area_ready`
-    /// requires `is_ticking`, which is post-promotion). Splitting them keeps
-    /// both making progress every tick.
+    /// Upper ceiling on installs / promotions per level per tick under heavy
+    /// multi-player backlog (bounded even on fast hardware so no single tick can
+    /// chase workers indefinitely).
+    const CHUNK_INSTALLS_MAX_PER_TICK: usize = 256;
+
+    /// Single-player / low-player backlog ceiling (strictly `< 169` so even a
+    /// saturated single-player view remains spread across ticks).
+    const CHUNK_INSTALLS_SINGLE_BURST_CAP: usize = 128;
+
+    /// Wall-clock share of one tick the chunk-IO phase may spend on installs
+    /// per level on quiet ticks (`MinecraftServer.haveTime`). Split from the
+    /// promotion share so neither half can starve the other.
     const CHUNK_INSTALL_SHARE_MS: f64 = 2.0;
 
-    /// Promotion half of the 4 ms phase share: the post-processing walk and
-    /// the ticking half (packet body, frame, block entities, entities). It is
-    /// the larger half because a chunk that installs but never promotes never
-    /// sends, and the join path waits on exactly that (`spawn_area_ready`).
+    /// Expanded install share when live backlog exceeds 32 chunks or many
+    /// players are active in the level (4 ms install + 4 ms promote = 8 ms
+    /// max, staying well inside the 50 ms tick slot).
+    const CHUNK_INSTALL_BURST_SHARE_MS: f64 = 4.0;
+
+    /// Promotion half of the quiet-tick phase share: post-processing walk and
+    /// ticking half (saved ticks, block-entity registration, entity hand-over).
     const CHUNK_PROMOTE_SHARE_MS: f64 = 2.0;
 
-    /// The install and promotion shares while a join waits on the spawn area
-    /// (`pending_spawns` non-empty). Vanilla blocks the joining connection
-    /// until those chunks are ticking (`ChunkMap.scheduleChunkLoad` joining on
-    /// the main thread, `ServerChunkCache.getChunkFuture` → `managedBlock`), so
-    /// the port spends more of the tick on them — but **bounded**, which is
-    /// what the old `usize::MAX` bypass was not: 8 ms leaves 42 ms of the pace
-    /// for everything else, and the spawn view of the shipped 15×15
-    /// (`view_distance = 7`) drains in ~12 ticks instead of landing 112 ms of
-    /// work on one.
+    /// Expanded promotion share under high promotion backlog or multi-player load.
+    const CHUNK_PROMOTE_BURST_SHARE_MS: f64 = 4.0;
+
+    /// Install and promotion shares while a join waits on the spawn area
+    /// (`pending_spawns` non-empty): larger than the quiet baseline, still bounded.
     const CHUNK_SPAWN_SHARE_MS: f64 = 4.0;
 
-    /// Charged per install toward [`Self::CHUNK_INSTALL_SHARE_MS`]: the
-    /// **mean** of one region-read install on the benchmark world
-    /// (0.158 ms mean, p50 0.003, p95 0.405, max 0.481, n=96). Charging the
-    /// mean rather than the max keeps the normal path at the old 16-chunk
-    /// throughput; the expensive installs are what the budget's *clock* side
-    /// catches, because `IoBudget::used_ns` takes the larger of the charges
-    /// and the real elapsed time — a run of 0.48 ms installs stops the drain
-    /// well before the count cap.
-    const CHUNK_INSTALL_COST: std::time::Duration = std::time::Duration::from_micros(150);
+    /// Synthetic lower-bound cost charged per install toward the wall-clock share.
+    /// Pregenerated/lit chunk installs take ~10–35 µs of real CPU (framing is lazy
+    /// off-thread), so 20 µs prevents an artificial ~13/tick cap while real
+    /// `Instant::now()` elapsed time immediately halts on expensive unlit or
+    /// decorator-heavy installs.
+    const CHUNK_INSTALL_COST: std::time::Duration = std::time::Duration::from_micros(20);
 
-    /// Charged per promoted chunk toward the same share: the ticking half
-    /// (body from the cache, chunk snapshot for the frame job, block-entity
-    /// registration) measured 0.001 ms mean / 0.006 ms max on
-    /// the benchmark world, and the replay walk of an unmarked chunk is a
-    /// list check. 50 µs is well above both, and the walk charges it twice
-    /// (replay + ticking half) so a promotion is never started unless its
-    /// whole pair fits.
-    const CHUNK_PROMOTE_COST: std::time::Duration = std::time::Duration::from_micros(50);
+    /// Synthetic lower-bound cost charged per promoted chunk half toward the
+    /// promotion share (replay + ticking half each charge once = 20 µs/chunk),
+    /// with real wall-clock time guarding heavy post-processing replays.
+    const CHUNK_PROMOTE_COST: std::time::Duration = std::time::Duration::from_micros(10);
+
+    /// Compute `(install_cap, install_share_ms, promote_cap, promote_share_ms)` for
+    /// one live, non-pregen level from active player count and current queue depth.
+    pub(crate) fn chunk_io_budget_params(
+        joining: bool,
+        players_in_level: usize,
+        install_backlog: usize,
+        promote_backlog: usize,
+    ) -> (usize, f64, usize, f64) {
+        if joining {
+            return (
+                usize::MAX,
+                Self::CHUNK_SPAWN_SHARE_MS,
+                usize::MAX,
+                Self::CHUNK_SPAWN_SHARE_MS,
+            );
+        }
+        let max_cap = if players_in_level <= 1 {
+            Self::CHUNK_INSTALLS_SINGLE_BURST_CAP
+        } else {
+            players_in_level
+                .saturating_mul(4)
+                .clamp(Self::CHUNK_INSTALLS_SINGLE_BURST_CAP, Self::CHUNK_INSTALLS_MAX_PER_TICK)
+        };
+        let install_cap = if install_backlog > 32 {
+            max_cap
+        } else if install_backlog > 16 {
+            64.min(max_cap)
+        } else {
+            Self::CHUNK_INSTALLS_PER_TICK.max(players_in_level.saturating_mul(2).min(64))
+        };
+        let promote_cap = if promote_backlog > 32 {
+            max_cap
+        } else {
+            install_cap
+        };
+        let install_share = if install_backlog > 32 || players_in_level >= 8 {
+            Self::CHUNK_INSTALL_BURST_SHARE_MS
+        } else {
+            Self::CHUNK_INSTALL_SHARE_MS
+        };
+        let promote_share = if promote_backlog > 32 || players_in_level >= 8 {
+            Self::CHUNK_PROMOTE_BURST_SHARE_MS
+        } else {
+            Self::CHUNK_PROMOTE_SHARE_MS
+        };
+        (install_cap, install_share, promote_cap, promote_share)
+    }
 
     /// Empty-server pregeneration is deliberately not tick-safe. Authenticated
     /// network handles already span configuration through Join: use that state
@@ -4263,27 +4562,13 @@ impl Server {
     /// (`ChunkMap`,
     /// `ServerLevel`).
     pub(crate) fn chunk_io_tick(&mut self) {
-        // A join in flight (`SpawnPrepare`) gets a larger — but still bounded
-        // — share instead of the old `usize::MAX` install bypass: vanilla
-        // blocks the joining connection until those chunks are ticking
-        // (`ChunkMap.scheduleChunkLoad` joins on the main thread,
-        // `ServerChunkCache.getChunkFuture` → `managedBlock`), so the port
-        // spends more of the tick on them without handing the whole tick
-        // over. The joiner waits a bounded number of ticks, never one
-        // unbounded tick.
         let joining = !self.0.services.pending_spawns.is_empty();
         let fast = self.pregen_fast_mode();
-        let install_cap = if joining { usize::MAX } else { Self::CHUNK_INSTALLS_PER_TICK };
-        let install_share = if joining {
-            Self::CHUNK_SPAWN_SHARE_MS
-        } else {
-            Self::CHUNK_INSTALL_SHARE_MS
-        };
-        let promote_share = if joining {
-            Self::CHUNK_SPAWN_SHARE_MS
-        } else {
-            Self::CHUNK_PROMOTE_SHARE_MS
-        };
+        let has_cross_level = !self.0.effects.cross_level.is_empty();
+        // Compact L1-resident viewer table rebuilt once per level so
+        // `handle_ready_chunk` scans 16 B/player instead of chasing giant
+        // `Player` structs and scanning `cross_level` for every ready chunk.
+        let mut level_viewers: Vec<(i32, TrackingView)> = Vec::new();
         // Per level: every loaded dimension owns its own `ChunkIo` worker
         // pool, so Nether/End chunk reads land through the same system
         // (Phase 10 per-level sweep; previously overworld-only). The
@@ -4291,30 +4576,66 @@ impl Server {
         // region-backed levels).
         for i in 0..self.0.worlds.levels.len() {
             let level_id = self.0.worlds.levels[i].id;
-            // Two budgets so neither half can starve the other (see
-            // `CHUNK_INSTALL_SHARE_MS`); together they bound the phase.
+            level_viewers.clear();
+            if !self.0.players.players.is_empty() {
+                for p in self.0.players.players.values() {
+                    if p.level != level_id || p.chunk_sender.level_id() != level_id.0 {
+                        continue;
+                    }
+                    if has_cross_level
+                        && self.0.effects.cross_level.iter().any(|op| {
+                            matches!(
+                                op,
+                                crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
+                                    if *eid == p.eid && *to != level_id
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    level_viewers.push((p.eid, p.view));
+                }
+            }
+            let players_in_level = level_viewers.len();
             let fast_level = fast && self.0.services.pregen.running_in(level_id);
-            // Bounded even without a wall-clock share: do not chase a worker
-            // producing new responses forever in the same tick.
-            let cap = if fast_level { 256 } else { install_cap };
+            // Drain worker responses into the priority-tiered backlog BEFORE sizing
+            // this tick's adaptive budget so fresh bursts scale up immediately.
+            let (install_backlog, poi_window, cap, install_share) = {
+                let level = &mut self.0.worlds.levels[i];
+                level.world.begin_io_tick();
+                let install_backlog = level.world.io_backlog_len() + level.world.gen_backlog_len();
+                let (install_cap, install_share, _, _) = Self::chunk_io_budget_params(
+                    joining,
+                    players_in_level,
+                    install_backlog,
+                    0,
+                );
+                // Bounded even without a wall-clock share: do not chase a worker
+                // producing new responses forever in the same tick.
+                let cap = if fast_level { Self::CHUNK_INSTALLS_MAX_PER_TICK } else { install_cap };
+                let poi_window = if fast_level {
+                    cap
+                } else if joining {
+                    Self::CHUNK_INSTALLS_MAX_PER_TICK
+                } else {
+                    cap
+                };
+                // Prefetch two install windows in priority order (High → Mid → Low)
+                // so POI readiness scales with the higher install ceiling.
+                level.poi.poll_prefetched();
+                for pos in level.world.backlog_loaded_positions().take(2 * poi_window) {
+                    level.poi.request_chunk(pos);
+                }
+                (install_backlog, poi_window, cap, install_share)
+            };
+            let _ = poi_window;
+            // Two independent budgets so neither half can starve the other;
+            // together they bound the phase within the tick slot.
             let mut budget = if fast_level {
                 beichen_world::state::IoBudget::unlimited(cap)
             } else {
                 beichen_world::state::IoBudget::new(install_share, cap, Self::CHUNK_INSTALL_COST)
             };
-            let level = &mut self.0.worlds.levels[i];
-            level.world.begin_io_tick();
-            // Prefetch two install windows, not the entire scatter backlog on
-            // every tick. The head still waits for its own POI before install.
-            level.poi.poll_prefetched();
-            let window = if fast_level { cap } else if joining {
-                2 * Self::CHUNK_INSTALLS_PER_TICK
-            } else {
-                Self::CHUNK_INSTALLS_PER_TICK
-            };
-            for pos in level.world.backlog_loaded_positions().take(2 * window) {
-                level.poi.request_chunk(pos);
-            }
             loop {
                 // A chunk whose POI is not resident yet holds its install, not the queue behind it: frames, saves and
                 // flushes that may pass the install still drain this tick (`World::next_io_resp_held`).
@@ -4330,7 +4651,7 @@ impl Server {
                 let Some(resp) = next else { break };
                 let ready = self.0.worlds.levels[i].world.on_io_resp(resp);
                 for rc in ready {
-                    self.handle_ready_chunk(level_id, rc);
+                    self.handle_ready_chunk(level_id, rc, &level_viewers);
                 }
             }
             // Generated chunks (`[world] source = "generate"`): the pool's
@@ -4345,67 +4666,33 @@ impl Server {
             {
                 let ready = self.0.worlds.levels[i].world.on_gen_resp(resp);
                 for rc in ready {
-                    self.handle_ready_chunk(level_id, rc);
+                    self.handle_ready_chunk(level_id, rc, &level_viewers);
                 }
             }
             // Chunks that went straight to ticking in the installs above have
             // no generation marks to replay. Unpack their saved ticks now, on
             // both housekeeping paths, before replay can schedule neighbours.
             self.0.worlds.levels[i].install_chunk_ticks();
-            // `ChunkMap.prepareTickingChunk` (ChunkMap): promote
-            // the chunks whose neighbourhood settled and replay their marks
-            // (`LevelChunk.postProcessGeneration`) before they are sent. The
-            // walk stops on the budget and the rest stay pending; the replay
-            // itself is charged per chunk because it ticks fluids and
-            // neighbour shapes.
-            //
-            // Ordering: only as many positions are taken off
-            // `post_process_pending` as the *remaining* share can pay for
-            // replay *and* the ticking half, so a promotion can never be
-            // stranded between the replay walk and
-            // `take_promoted_ready_budgeted` (a position left in
-            // `promoted_pending` without its replay would be encoded and sent
-            // before `postProcessGeneration` ran — the order vanilla keeps,
-            // see the module docs of `beichen_world::postprocess`).
-            // Start the promotion clock here, not before installs. The two
-            // 2 ms shares are independent: a saturated install queue must not
-            // consume the entire promotion share before replay even starts.
-            let mut promote_budget = if fast_level {
-                beichen_world::state::IoBudget::unlimited(cap)
+            // Start the independent promotion share *after* installs, sized to
+            // the live promotion backlog (including chunks installed just above).
+            let promote_backlog = self.0.worlds.levels[i].world.promote_backlog_len();
+            let (_, _, promote_cap, promote_share) = Self::chunk_io_budget_params(
+                joining,
+                players_in_level,
+                install_backlog,
+                promote_backlog,
+            );
+            let promotion = if fast_level {
+                beichen_world::state::IoBudget::unlimited(Self::CHUNK_INSTALLS_MAX_PER_TICK)
             } else {
-                beichen_world::state::IoBudget::new(promote_share, cap, Self::CHUNK_PROMOTE_COST)
+                beichen_world::state::IoBudget::new(promote_share, promote_cap, Self::CHUNK_PROMOTE_COST)
             };
-            let pair_cost = Self::CHUNK_PROMOTE_COST + Self::CHUNK_PROMOTE_COST;
-            let fits = promote_budget.affordable(pair_cost);
-            if fits > 0 {
-                let promoted = self
-                    .worlds.levels[i]
-                    .world
-                    .take_post_process_ready_up_to(
-                        fits.min(if fast_level || joining { cap } else { Self::CHUNK_INSTALLS_PER_TICK }),
-                    );
-                if !promoted.is_empty() {
-                    let mut ctx = self.level_ctx(level_id);
-                    for pos in promoted {
-                        promote_budget.spend(Self::CHUNK_PROMOTE_COST);
-                        beichen_world::postprocess::post_process_generation(&mut ctx, pos);
-                    }
-                }
-            }
-            // Promotion finished: the chunk is now ticking, so encode its
-            // packet body, prebuild the frame, register its block entities
-            // and instantiate the entity payload held back while it was
-            // decorated (`ChunkMap.prepareTickingChunk`'s ticking half). A
-            // halo chunk never gets here. What does not fit stays in
-            // `promoted_pending` for the next tick — its replay has already
-            // run, so the next tick's walk picks it up there.
-            let promoted = self
-                .worlds.levels[i]
-                .world
-                .take_promoted_ready_budgeted(&mut promote_budget, Self::CHUNK_PROMOTE_COST);
+            let promoted = beichen_world::state::World::promote_ready(
+                &mut self.level_ctx(level_id), promotion,
+            );
             self.0.worlds.levels[i].install_chunk_ticks();
             for rc in promoted {
-                self.handle_ready_chunk(level_id, rc);
+                self.handle_ready_chunk(level_id, rc, &level_viewers);
             }
         }
         if !self.0.services.pending_spawns.is_empty() {
@@ -4460,28 +4747,22 @@ impl Server {
     /// SPAWN step for freshly generated chunks (before world-gen entities
     /// load, `ChunkStatusTasks` order), mark the chunk pending for viewers
     /// that track it, instantiate the entity payload (`processPendingLoads`).
-    fn handle_ready_chunk(&mut self, level_id: crate::level::LevelId, rc: beichen_world::state::ReadyChunk) {
+    fn handle_ready_chunk(
+        &mut self,
+        level_id: crate::level::LevelId,
+        rc: beichen_world::state::ReadyChunk,
+        level_viewers: &[(i32, TrackingView)],
+    ) {
         let pos = rc.pos;
         // `ChunkStatusTasks.generateSpawn` → `spawnOriginalMobs` runs before
         // the chunk is finalized, so its mobs see no world-gen entities yet.
         if let Some(biome) = rc.spawn_biome {
             self.spawn_generated_mobs(level_id, pos, biome);
         }
-        if rc.promoted {
-            for p in self.0.players.players.values_mut() {
-                // Skip players already queued to move out of this dimension this tick,
-                // or whose chunk sender is bound to another level.
-                let leaving_level = self.0.effects.cross_level.iter().any(|op| {
-                    matches!(
-                        op,
-                        crate::level::CrossLevelOp::MovePlayer { eid, to, .. }
-                            if *eid == p.eid && *to != level_id
-                    )
-                });
-                if !leaving_level
-                    && p.level == level_id
-                    && p.chunk_sender.level_id() == level_id.0
-                    && p.view.contains(pos.x, pos.z)
+        if rc.promoted && !level_viewers.is_empty() {
+            for &(eid, view) in level_viewers {
+                if view.contains(pos.x, pos.z)
+                    && let Some(p) = self.0.players.players.get_mut(&eid)
                     && !p.chunk_sender.seen.contains(&pos)
                 {
                     p.chunk_sender.mark_pending(pos);
@@ -4797,12 +5078,21 @@ impl Server {
         let mut players_ns = 0u64;
         for _ in 0..PLAYER_AUTOSAVE_PER_TICK {
             let Some(eid) = self.0.players.player_autosave.pop_front() else { break };
-            if debug_probes {
+            // Cache-only save: a player whose base data is not cached yet
+            // (prime in flight on the fs-writer) is retried after this slice
+            // instead of paying a synchronous disk read + gunzip here; the
+            // pop still counts against the per-tick budget, so priming
+            // players rotate fairly and settled players always progress.
+            let settled = if debug_probes {
                 let t = std::time::Instant::now();
-                self.save_player_data(eid);
+                let settled = self.save_player_data_cached(eid);
                 players_ns += t.elapsed().as_nanos() as u64;
+                settled
             } else {
-                self.save_player_data(eid);
+                self.save_player_data_cached(eid)
+            };
+            if !settled && self.0.players.players.contains_key(&eid) {
+                defer_player(&mut self.0.players.player_autosave, eid);
             }
             players_saved += 1;
         }
@@ -4894,7 +5184,17 @@ impl Server {
                             // continuously at full throughput without OOMing small containers.
                             l.world.tick_with_unload_limits(viewed, &l.world_ticks, 256, 256, unload_grace)
                         } else {
-                            l.world.tick(viewed, &l.world_ticks)
+                            // Live play: bound both count (`32` dirty / `96` clean) and wall-clock
+                            // (`2.5 ms/tick`) so mass convergence evictions drain cleanly without
+                            // spiking tick P99.
+                            l.world.tick_with_unload_budget(
+                                viewed,
+                                &l.world_ticks,
+                                beichen_world::state::UNLOAD_DIRTY_CHUNKS_PER_TICK,
+                                beichen_world::state::UNLOAD_CLEAN_CHUNKS_PER_TICK,
+                                unload_grace,
+                                Some(beichen_world::state::UNLOAD_WALL_CLOCK_BUDGET),
+                            )
                         }
                     })
                 });
@@ -4903,37 +5203,49 @@ impl Server {
                 // sections are forgotten. A later query reads them back from the region.
                 // `ServerLevel.unload` → `unregisterTickContainerFromLevel`: the chunk's scheduled ticks leave the
                 // level with it. `World::tick` saved them into the chunk before it was serialized.
-                for u in &unloaded {
-                    self.0.worlds.levels[i].poi.unload_chunk(u.pos);
-                    self.0.worlds.levels[i].world_ticks.remove_chunk(u.pos);
-                }
-                for u in unloaded {
-                    // Store first: `storeChunkSections` serializes the chunk's
-                    // live entities, so they must still be in the store.
-                    if self.0.worlds.levels[i].unload_entity_chunk(u.pos, u.entities) {
-                        // `unloadEntity` — the stored file is authoritative now.
-                        let eids = self.0.worlds.levels[i].entity_ids_in_chunk(u.pos);
-                        for eid in eids {
-                            crate::gameplay::entities::remove_entity_with_cause(
-                                self, eid, crate::entity::store::RemovalCause::Unload,
-                            );
-                        }
+                if !unloaded.is_empty() {
+                    for u in &unloaded {
+                        self.0.worlds.levels[i].poi.unload_chunk(u.pos);
+                        self.0.worlds.levels[i].world_ticks.remove_chunk(u.pos);
                     }
-                    // A deferred store (the read is still in flight) is logged by
-                    // `unload_entity_chunk` itself (debug — ordinary transient);
-                    // the chunk stays queued in `deferred_unloads` and retries
-                    // below once the read lands.
+                    // Single O(E + U) pass to index root entities across all unloaded chunks
+                    // instead of scanning every entity in the level twice per chunk (O(U * E)).
+                    let unload_positions: FxHashSet<ChunkPos> =
+                        unloaded.iter().map(|u| u.pos).collect();
+                    let roots_by_chunk = self.0.worlds.levels[i]
+                        .index_root_entities_for_chunks(&unload_positions);
+                    let mut eids_to_remove: Vec<i32> = Vec::new();
+                    for u in unloaded {
+                        // Store first: `storeChunkSections` serializes the chunk's
+                        // live entities, so they must still be in the store.
+                        let roots = roots_by_chunk
+                            .get(&u.pos)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Some(eids) = self.0.worlds.levels[i]
+                            .unload_entity_chunk_with_roots(u.pos, u.entities, roots)
+                        {
+                            // `unloadEntity` — the stored file is authoritative now.
+                            eids_to_remove.extend(eids);
+                        }
+                        // A deferred store (the read is still in flight) is logged by
+                        // `unload_entity_chunk` itself (debug — ordinary transient);
+                        // the chunk stays queued in `deferred_unloads` and retries
+                        // below once the read lands.
+                    }
+                    for eid in eids_to_remove {
+                        crate::gameplay::entities::remove_entity_with_cause(
+                            self, eid, crate::entity::store::RemovalCause::Unload,
+                        );
+                    }
                 }
             });
             // Retry the evictions whose store was deferred (`chunksToUnload`).
-            let retried = self.0.worlds.levels[i].retry_deferred_unloads();
-            for pos in retried {
-                let eids = self.0.worlds.levels[i].entity_ids_in_chunk(pos);
-                for eid in eids {
-                    crate::gameplay::entities::remove_entity_with_cause(
-                        self, eid, crate::entity::store::RemovalCause::Unload,
-                    );
-                }
+            let retried_eids = self.0.worlds.levels[i].retry_deferred_unloads_with_eids();
+            for eid in retried_eids {
+                crate::gameplay::entities::remove_entity_with_cause(
+                    self, eid, crate::entity::store::RemovalCause::Unload,
+                );
             }
             // `SectionStorage.tick` — write up to 4 dirty POI chunks (64 in empty-server pregen).
             probe!("poi", self.0.worlds.levels[i].poi.tick(if fast_level { 64 } else { 4 }));
@@ -4951,24 +5263,36 @@ impl Server {
         let gc_due = chunk_gc_period > 0
             && self.0.core.tick_count > 0
             && self.0.core.tick_count % chunk_gc_period as u64 == 0;
-        // ET5: rate-limit `trim_allocator()` on unloads (>= 256 cumulative unloads
-        // AND >= 100 ticks cooldown) so steady wandering doesn't stall housekeeping.
+        // Rate-limit allocator trimming so mass eviction waves don't stall tick P99:
+        // - During active eviction (`total_unloaded_chunks > 0`), use non-forced
+        //   `trim_allocator_soft()` every >= 512 unloads / >= 100 ticks and only fall
+        //   back to a hard trim on sustained waves (>= 4096 unloads AND >= 200 ticks).
+        // - On the first quiet tick after eviction drains (`total_unloaded_chunks == 0`
+        //   with >= 256 accumulated unloads and >= 40 ticks since last hard trim), run a
+        //   single full `trim_allocator()` so RSS drops back cleanly off eviction ticks.
         thread_local! {
             static UNLOADED_SINCE_TRIM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
             static LAST_TRIM_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            static LAST_SOFT_TRIM_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         }
         let accum = UNLOADED_SINCE_TRIM.with(|c| {
             let next = c.get().saturating_add(total_unloaded_chunks);
             c.set(next);
             next
         });
-        let last_trim = LAST_TRIM_TICK.with(|c| c.get());
-        let unload_trim_due =
-            accum >= 256 && self.0.core.tick_count.saturating_sub(last_trim) >= 100;
-        if unload_trim_due || gc_due {
+        let now_tick = self.0.core.tick_count;
+        let since_hard = now_tick.saturating_sub(LAST_TRIM_TICK.with(|c| c.get()));
+        let since_soft = now_tick.saturating_sub(LAST_SOFT_TRIM_TICK.with(|c| c.get()));
+        let quiet_post_evict_trim = total_unloaded_chunks == 0 && accum >= 256 && since_hard >= 40;
+        let sustained_evict_trim = accum >= 4096 && since_hard >= 200;
+        if gc_due || quiet_post_evict_trim || sustained_evict_trim {
             UNLOADED_SINCE_TRIM.with(|c| c.set(0));
-            LAST_TRIM_TICK.with(|c| c.set(self.0.core.tick_count));
+            LAST_TRIM_TICK.with(|c| c.set(now_tick));
+            LAST_SOFT_TRIM_TICK.with(|c| c.set(now_tick));
             crate::trim_allocator();
+        } else if total_unloaded_chunks > 0 && accum >= 512 && since_soft >= 100 {
+            LAST_SOFT_TRIM_TICK.with(|c| c.set(now_tick));
+            crate::trim_allocator_soft();
         }
         if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
@@ -5446,10 +5770,11 @@ impl Server {
 
     /// Keepalive + chunk-center + view-diff + chunk send for one player (`tickPlayer`); `physics` runs `doTick` first.
     pub(crate) fn player_tick_with(&mut self, id: i32, physics: bool) {
-        let fire_burp = if let Some(p) = self.0.players.players.get_mut(&id) {
+        let (was_first_tick, fire_burp) = if let Some(p) = self.0.players.players.get_mut(&id) {
             // `Entity.firstTick` is cleared by the first tick (`Entity`).
+            let was_first_tick = p.first_tick;
             p.first_tick = false;
-            if p.burp_delay_ticks > 0 {
+            let burp = if p.burp_delay_ticks > 0 {
                 p.burp_delay_ticks -= 1;
                 if p.burp_delay_ticks == 0 {
                     Some((p.level, p.pos, p.burp_pitch))
@@ -5458,10 +5783,14 @@ impl Server {
                 }
             } else {
                 None
-            }
+            };
+            (was_first_tick, burp)
         } else {
-            None
+            (false, None)
         };
+        if was_first_tick {
+            self.0.sync_waypoint_transmitter(id);
+        }
         if let Some((b_level, b_pos, b_pitch)) = fire_burp {
             use beichen_combat::CombatOps as _;
             self.broadcast_actor_sound(
@@ -5757,11 +6086,13 @@ impl Server {
         if !pending_cross_level {
             if loads && !p.view_loads {
                 let level = p.level;
+                let center = p.view.center;
                 let mut whole = Vec::new();
                 p.view.for_each(|c| whole.push(c));
                 for pos in whole {
                     let world = &mut self.0.worlds.levels[level.0 as usize].world;
-                    world.request_load(pos);
+                    let prio = beichen_world::chunkio::LoadPriority::for_distance(center, pos);
+                    world.request_view_load_with_priority(pos, prio);
                     if world.is_sendable(pos) {
                         p.chunk_sender.mark_pending(pos);
                     }
@@ -5802,7 +6133,25 @@ impl Server {
                         if throttle_loads {
                             p.chunk_sender.queue_pending_load(*pos);
                         } else {
-                            world.request_load(*pos);
+                            let prio = beichen_world::chunkio::LoadPriority::for_distance(cp, *pos);
+                            world.request_view_load_with_priority(*pos, prio);
+                        }
+                    }
+                }
+                // Fast-moving players and spectators move into chunks that entered their
+                // view ticks ago at `r = vd` (`Low` priority). Promote any still-loading
+                // or backlogged chunks in the new inner 5×5 (`r <= 2`) to `High` in O(1).
+                if loads {
+                    let world = &mut self.0.worlds.levels[p_level.0 as usize].world;
+                    for dx in -2..=2 {
+                        for dz in -2..=2 {
+                            let inner = ChunkPos::new(cp.x + dx, cp.z + dz);
+                            if !world.is_sendable(inner) && world.is_loading(inner) {
+                                world.boost_load_priority(
+                                    inner,
+                                    beichen_world::chunkio::LoadPriority::High,
+                                );
+                            }
                         }
                     }
                 }
@@ -5840,10 +6189,11 @@ impl Server {
                             p.chunk_sender.mark_pending(pos);
                             continue;
                         }
-                        // No is_loading shortcut: `request_load` also
+                        // No is_loading shortcut: `request_view_load_with_priority` also
                         // upgrades an in-flight POI-gate probe (halo-only
-                        // install) to a real view load.
-                        world.request_load(pos);
+                        // install) to a real view load and boosts priority if nearer.
+                        let prio = beichen_world::chunkio::LoadPriority::for_distance(p.view.center, pos);
+                        world.request_view_load_with_priority(pos, prio);
                         p.chunk_sender.load_quota -= 1.0;
                         budget -= 1;
                     }
@@ -5853,7 +6203,8 @@ impl Server {
                             if world.is_sendable(pos) {
                                 p.chunk_sender.mark_pending(pos);
                             } else {
-                                world.request_load(pos);
+                                let prio = beichen_world::chunkio::LoadPriority::for_distance(p.view.center, pos);
+                                world.request_view_load_with_priority(pos, prio);
                             }
                         }
                     }
@@ -7474,6 +7825,7 @@ impl Server {
     pub fn apply_pending_teleport_for_test(&mut self, id: i32) -> bool {
         let Some(p) = self.0.players.players.get_mut(&id) else { return false };
         let Some(pos) = p.awaiting_pos.take() else { return false };
+        let p_level = p.level;
         p.pos = pos;
         p.last_good = pos;
         p.delta = Vec3::ZERO;
@@ -7486,15 +7838,95 @@ impl Server {
         if p.awaiting_teleport == i32::MAX {
             p.awaiting_teleport = 0;
         }
+        self.0.sync_waypoint_transmitter_pos(p_level, id, pos);
         self.check_chunk_crossing(id);
         self.mob_ai_players_changed();
+        true
+    }
+
+    /// One bounded step of a `BEICHEN_CHECKPOINT_TICKS` cycle: capture
+    /// critical state after simulation, before publishing this tick's
+    /// region and player writes. Returns `true` while checkpoint work
+    /// remains — the tick loop should call again on subsequent ticks until
+    /// it settles to `false` (each call publishes its own tick batch, so a
+    /// crash keeps every completed batch and loses only the un-drained
+    /// remainder, which is still live state a later cycle recaptures).
+    ///
+    /// Semantics (`BEICHEN_CHECKPOINT_TICKS=N`, N>0): a cycle starts on the
+    /// interval tick — all online non-bot players are enqueued (deduped)
+    /// onto the shared autosave queue and every level begins its bounded
+    /// chunk/entity scan — then each step drains at most
+    /// [`CHECKPOINT_PLAYERS_PER_STEP`] cache-only player saves (no
+    /// synchronous player file read or gzip on the tick thread; misses
+    /// prime asynchronously off-thread and re-queue fairly) plus, per
+    /// level, [`beichen_state::world_state::persist::CHECKPOINT_CHUNK_SAVES_PER_STEP`]
+    /// dirty-chunk saves, [`beichen_state::world_state::persist::CHECKPOINT_ENTITY_ROOTS_PER_STEP`]
+    /// root serializations and
+    /// [`beichen_state::world_state::persist::CHECKPOINT_ENTITY_WRITES_PER_STEP`]
+    /// entity-chunk flushes (see `Level::checkpoint_step`). Work appearing
+    /// mid-cycle (new players/chunks/entities) waits for the next cycle;
+    /// nothing queued is ever the only copy (dirty/live/raw state stays
+    /// resident until its successor lands), and queues are rebuilt per
+    /// cycle from resident state, so they cannot grow without bound.
+    /// Full/explicit saves are unchanged: [`Self::save_all_players`] and
+    /// logout still save synchronously from disk, tier-2 included.
+    pub(crate) fn checkpoint_dirty(&mut self) -> bool {
+        if self.overworld().world.no_save || self.overworld().world.ephemeral_void {
+            return false;
+        }
+        // Sweep start, exactly once: enqueue this sweep's players (deduped
+        // against whatever the ordinary autosave already queued — the
+        // shared queue is never reset or reordered, so neither drain can
+        // starve the other) and begin every level's cycle. The sweep gate
+        // on the overworld level stays high until the player queue is
+        // empty AND every level cycle has completed, including across
+        // steps this driver skips (e.g. while a checkpoint writer batch is
+        // still in flight): levels finish before the player queue drains,
+        // and without the gate a finished level would re-enqueue players
+        // this sweep already settled and re-begin finished cycles.
+        if !self.overworld().checkpoint_sweep_active() {
+            let players = &mut self.0.players;
+            let online = players.players.iter().filter(|(_, p)| !p.is_bot).map(|(&eid, _)| eid);
+            enqueue_checkpoint_players(&mut players.player_autosave, online);
+            self.overworld_mut().set_checkpoint_sweep_active(true);
+            for level in &mut self.0.worlds.levels {
+                level.begin_checkpoint_cycle();
+            }
+        }
+        // The queue is taken out so the drain closures can borrow `self`
+        // while it mutates; saves never touch the queue, and it is restored
+        // before any level steps.
+        let mut queue = std::mem::take(&mut self.0.players.player_autosave);
+        drain_player_queue(
+            &mut queue,
+            CHECKPOINT_PLAYERS_PER_STEP,
+            |eid| self.save_player_data_cached(eid),
+            |eid| self.0.players.players.contains_key(&eid),
+        );
+        self.0.players.player_autosave = queue;
+        let mut level_active = false;
+        for level in &mut self.0.worlds.levels {
+            if level.world.no_save || level.world.ephemeral_void {
+                continue;
+            }
+            level_active |= level.checkpoint_step();
+        }
+        // Sweep end: both slices settled on the same step. Until then the
+        // gate (and the true return) keeps the driver calling next tick;
+        // the housekeeping autosave drain meanwhile keeps popping the same
+        // shared queue (cache-only, defer-requeue), so players progress
+        // even on ticks this driver is skipped.
+        if self.0.players.player_autosave.is_empty() && !level_active {
+            self.overworld_mut().set_checkpoint_sweep_active(false);
+            return false;
+        }
         true
     }
 
     /// Flush player and world data without disconnecting anyone.
     pub fn save_all(&mut self) {
         self.save_all_players();
-        self.save_all_worlds();
+        self.save_all_worlds(None);
     }
 
     /// Paper `MinecraftServer.stopServer`: after plugins are disabled, save players, synchronously
@@ -7502,31 +7934,49 @@ impl Server {
     /// Ordinary `PlayerList.remove` closes each menu and drops its stacks before the entity save
     /// (`PlayerList`,
     /// `AbstractContainerMenu`).
-    pub(crate) fn save_all_on_stop(&mut self) {
+    pub(crate) fn save_all_on_stop(
+        &mut self,
+        cut: Option<(&beichen_world::checkpoint::Journal, beichen_world::checkpoint::TickBatch)>,
+    ) {
         if !self.0.players.players.is_empty() {
-            self.save_all_players();
-            beichen_world::fswriter::drain();
+            if cut.is_none() {
+                self.save_all_players();
+                beichen_world::fswriter::drain();
+            }
             let reason = mc_protocol::Text::translatable("multiplayer.disconnect.server_shutdown");
             let eids: Vec<_> = self.0.players.players.keys().copied().collect();
             for eid in eids {
+                // remove_player snapshots the inventory before dropping menu
+                // contents. Only already-disconnected players skip that path.
+                if cut.is_some() && self.0.players.players.get(&eid).is_some_and(|p| p.disconnected) {
+                    self.save_player_data(eid);
+                }
                 self.disconnect_player(eid, reason.clone());
             }
             for level in &mut self.0.worlds.levels {
                 level.queue_live_entity_reads_for_save();
             }
         }
-        self.save_all_worlds();
+        self.save_all_worlds(cut);
     }
 
-    fn save_all_players(&self) {
+    /// Full synchronous save of every online player (`PlayerList.saveAll`):
+    /// disk-fallback snapshot + stats + advancements. Used by explicit
+    /// saves, shutdown, and the tier-2 hot-restart flush (players omitted
+    /// from the memfd snapshot exist only in the live map). The bounded
+    /// checkpoint/autosave drains use the cache-only path instead.
+    pub(crate) fn save_all_players(&self) {
         for &eid in self.0.players.players.keys() {
             self.save_player_data(eid);
         }
     }
 
-    fn save_all_worlds(&mut self) {
-        // Player data from both `saveAll` and logout must be on disk before a chunk write starts.
-        beichen_world::fswriter::drain();
+    fn save_all_worlds(&mut self, cut: Option<(&beichen_world::checkpoint::Journal, beichen_world::checkpoint::TickBatch)>) {
+        // Explicit flushes retain the usual ordering. For a shutdown cut,
+        // the journal lands player data before releasing any region worker.
+        if cut.is_none() {
+            beichen_world::fswriter::drain();
+        }
         // `PersistentEntitySectionManager.saveAll` first waits for every
         // queued entity read (`processPendingLoads` between store passes), so
         // a chunk is never stored from a file that was still in flight.
@@ -7536,7 +7986,32 @@ impl Server {
             // every chunk with entities (or an entity file) before the
             // region handles close.
             l.save_all_entity_chunks();
-            l.world.save_dirty(&l.world_ticks);
+            if cut.is_some() {
+                l.world.queue_dirty(&l.world_ticks);
+            } else {
+                l.world.save_dirty(&l.world_ticks);
+            }
+        }
+        if let Some((journal, batch)) = cut {
+            // Neither fswriter::drain nor a per-level flush may split the
+            // inventory, drops, and terrain into separate publications.
+            batch.commit();
+            if !beichen_world::fswriter::drain() || journal.failed() {
+                tracing::error!("shutdown save failed; preserve the world and checkpoint for recovery");
+                return;
+            }
+            if journal.rejections() != 0 {
+                tracing::error!(skipped = journal.rejections(), "shutdown left quarantined records untouched");
+            }
+        }
+        self.save_world_metadata_only();
+    }
+
+    /// Persist lightweight per-level and server-wide `.dat` metadata + POI without
+    /// synchronously writing `.mca` chunks or entity chunks (shared by `save_all_worlds`
+    /// and Tier 2 `memfd` hot-restart handoff).
+    pub(crate) fn save_world_metadata_only(&mut self) {
+        for l in self.0.worlds.levels.iter_mut() {
             // `SectionStorage.close` — flush + close every dirty `poi/` region file (portal links and job-site claims survive the
             // restart). Before the level data: vanilla's chunk save flushes the POI (`ChunkMap.saveAllChunks`, `ChunkMap`).
             l.poi.flush_all();
@@ -7601,7 +8076,7 @@ impl Server {
     /// A read answered for a chunk that is not ticking keeps its payload in the slot (`on_io_resp`). The
     /// instantiation at the end adds it, as vanilla's `processPendingLoads` (`PersistentEntitySectionManager`)
     /// does for every answered read, so the store writes the chunk's entities and not an empty chunk over them.
-    fn drain_entity_loads(&mut self, budget: std::time::Duration) {
+    pub(crate) fn drain_entity_loads(&mut self, budget: std::time::Duration) {
         let deadline = std::time::Instant::now() + budget;
         loop {
             let mut drained_empty = true;
@@ -7854,6 +8329,14 @@ impl Server {
             }
         }
     }
+
+    /// `skin-mask.set-skin-hidden`: suppress or restore `uuid`'s skin
+    /// textures in outgoing player-info entries and re-broadcast the
+    /// entry. Delegates to the gameplay seam the plugin bridge calls;
+    /// `true` when the mask state changed (duplicates are no-ops).
+    pub fn set_player_skin_hidden(&mut self, uuid: uuid::Uuid, hidden: bool) -> bool {
+        beichen_gameplay_world::skin_mask::set_skin_hidden(self, uuid, hidden)
+    }
 }
 
 /// The destination a teleport stores: the `ServerGamePacketListenerImpl.clampHorizontal` / `clampVertical` bounds (
@@ -7897,7 +8380,19 @@ fn info_entry_add(p: &Player) -> wp::PlayerInfoEntry {
         profile: Some(GameProfile {
             uuid: p.identity.uuid,
             name: p.identity.name.clone(),
-            properties: p.identity.properties.clone(),
+            // `skin-mask.set-skin-hidden`: a masked player's entry omits
+            // the `textures` property (presentation only — the identity
+            // keeps its authoritative properties for the reveal).
+            properties: if p.skin_hidden {
+                p.identity
+                    .properties
+                    .iter()
+                    .filter(|prop| prop.name != "textures")
+                    .cloned()
+                    .collect()
+            } else {
+                p.identity.properties.clone()
+            },
         }),
         chat_session: None,
         game_mode: Some(wp::GameType(p.gamemode)),

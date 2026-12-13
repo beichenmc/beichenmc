@@ -459,6 +459,22 @@ struct WorkerPoolState {
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// Snapshot of the generator scheduler's counters ([`ChunkGenerator::scheduler_stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenSchedulerStats {
+    /// Individual queued jobs removed by [`ChunkGenerator::cancel_queued`] since spawn.
+    pub cancelled: u64,
+    /// Claim attempts that found queued pregen work but no chunk clearing
+    /// [`PREGEN_GUARD_CHUNKS`] from every active chunk (guard-band waits).
+    pub guard_waits: u64,
+    /// Urgent jobs currently queued.
+    pub urgent_queued: usize,
+    /// Pregen jobs currently queued.
+    pub pregen_queued: usize,
+    /// Pregen chunks currently claimed by a worker.
+    pub pregen_active: usize,
+}
+
 /// The generator pool handle.
 pub struct ChunkGenerator {
     /// Unified urgent + pregeneration work dispatcher (`EG1`: single mutex + condvar, zero
@@ -906,17 +922,83 @@ impl ChunkGenerator {
     pub fn request(&self, pos: ChunkPos) {
         self.ensure_workers_started();
         self.cache.note_activity();
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        self.pregen.push_urgent(GenReq::Generate(pos));
+        // Duplicate demand for an already-queued chunk coalesces inside the
+        // dispatch (an urgent request upgrades a queued pregen job in place),
+        // so `pending` is incremented only for a newly counted job.
+        if self.pregen.push_urgent(GenReq::Generate(pos)) {
+            self.pending.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Queue one empty-server pregeneration chunk. Workers take these through [`PregenDispatch::claim`], so it runs
-    /// only while no other worker generates within [`PREGEN_GUARD_CHUNKS`] of it.
+    /// only while no other worker generates within [`PREGEN_GUARD_CHUNKS`] of it. A duplicate for an
+    /// already-queued chunk coalesces (no second job, no extra `pending`).
     pub fn request_pregen(&self, pos: ChunkPos) {
         self.ensure_workers_started();
         self.cache.note_activity();
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        self.pregen.push(pos);
+        if self.pregen.push(pos) {
+            self.pending.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Queue one adjacent pregeneration tile in a single batch behind any already-queued
+    /// pregen work. Positions already queued (or repeated inside `positions`) coalesce;
+    /// the batch is queue-ordered so a guard-spaced cohort fronts it (see
+    /// `tile_queue_order`), saturating idle workers while claim-time inter-worker
+    /// exclusion and urgent preemption are unchanged. Returns how many positions were
+    /// newly enqueued (`pending` grows by the same amount).
+    ///
+    /// The pool has no demand knowledge: callers holding a `World` must skip positions
+    /// whose demand is gone (including terrain-quarantined positions) before calling,
+    /// and cancel already-queued ones with [`Self::cancel_queued`] instead.
+    pub fn request_pregen_tile(&self, positions: &[ChunkPos]) -> usize {
+        if positions.is_empty() {
+            return 0;
+        }
+        self.ensure_workers_started();
+        self.cache.note_activity();
+        let enqueued = self.pregen.push_tile(positions);
+        self.pending.fetch_add(enqueued as u64, Ordering::Relaxed);
+        enqueued
+    }
+
+    /// Cancel obsolete individual generation for `pos` that is still queued: an urgent
+    /// `Generate(pos)` and/or a queued pregen job. Returns `true` iff at least one job
+    /// was removed. On `true`, `pending` is released once per removed job and no
+    /// [`GenResp`] will arrive for it (the caller must drop its loading/demand marks —
+    /// and, for a skipped/quarantined position, report it through its stored/skipped
+    /// path so waiters complete). On `false` nothing changed: the job is active (or
+    /// already answered), so the caller must keep its marks and expect the normal
+    /// response. Active work, batch helpers (`PrepareCarvers`/`DecoratePass`/
+    /// `DecorateDagNode`), their dependencies and explicit batch requests are never
+    /// cancelled by this call.
+    pub fn cancel_queued(&self, pos: ChunkPos) -> bool {
+        let removed = self.pregen.cancel_queued(pos);
+        if removed > 0 {
+            self.pending.fetch_sub(removed as u64, Ordering::Relaxed);
+        }
+        removed > 0
+    }
+
+    /// Batch-cancel obsolete view demand: removes every queued urgent
+    /// `Generate(pos)` whose position is in `obsolete`, in one pass over the
+    /// urgent queue (no per-position queue scans, so a mass disconnect stays
+    /// linear). The pregen queue, active work and batch helpers are untouched.
+    /// On return `obsolete` retains only the positions actually cancelled —
+    /// the caller clears its loading/demand marks for exactly those; positions
+    /// that were merely active, pregen-queued or unknown are dropped from the
+    /// set. Each cancelled job releases one `pending` and bumps the cancelled
+    /// counter (no [`GenResp`] arrives for them).
+    pub fn cancel_queued_views(&self, obsolete: &mut FxHashSet<ChunkPos>) {
+        let removed = self.pregen.cancel_queued_views(obsolete);
+        if removed > 0 {
+            self.pending.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+
+    /// The scheduler's wait/cancel counters and queue depths, for stall dumps and tests.
+    pub fn scheduler_stats(&self) -> GenSchedulerStats {
+        self.pregen.stats()
     }
 
     /// Dispatch a batch of terrain (`ChunkStatus::Carvers`) warm-up jobs across all workers with zero
@@ -1040,11 +1122,14 @@ impl ChunkGenerator {
             })
             .collect();
         format!(
-            "queued={} [{}] active=[{}] gen_pending={}",
+            "queued={} [{}] active=[{}] gen_pending={} urgent_queued={} cancelled={} guard_waits={}",
             st.pregen_queued.len(),
             queued.join(" "),
             active.join(" "),
             self.pending(),
+            st.urgent.len(),
+            st.cancelled,
+            st.guard_waits,
         )
     }
 
@@ -1146,6 +1231,55 @@ pub const PREGEN_GUARD_CHUNKS: i32 = 9;
 /// Idle duration after which a `chunk-gen-*` worker trims its thread-local allocator once (`EM6`).
 const WORKER_IDLE_TRIM_AFTER: Duration = Duration::from_secs(2);
 
+/// Idle duration after the allocator trim at which a `chunk-gen-*` worker drops its retained
+/// `GenDriver` (the expensive per-thread driver state), freeing it until the next burst
+/// rebuilds it. Fires once per burst — afterwards the worker parks indefinitely.
+const WORKER_DRIVER_RECLAIM_AFTER: Duration = Duration::from_secs(30);
+
+/// One worker's idle progression: trim the allocator soon after a burst, reclaim the retained
+/// driver later, then park with no periodic wakeups. Any work resets the progression.
+#[derive(Default)]
+struct IdleReclaim {
+    stage: u8,
+}
+
+impl IdleReclaim {
+    fn timeout(&self) -> Option<Duration> {
+        match self.stage {
+            0 => Some(WORKER_IDLE_TRIM_AFTER),
+            1 => Some(WORKER_DRIVER_RECLAIM_AFTER),
+            _ => None,
+        }
+    }
+
+    /// Whether the driver reclaim is due on this idle timeout.
+    fn reclaim_due(&self) -> bool {
+        self.stage == 1
+    }
+
+    fn on_idle_timeout(&mut self) {
+        self.stage = (self.stage + 1).min(2);
+    }
+
+    fn on_work(&mut self) {
+        self.stage = 0;
+    }
+}
+
+/// One idle timeout of a `chunk-gen-*` worker. At the reclaim stage (the
+/// last wakeup before the worker parks indefinitely) the retained driver
+/// is dropped BEFORE the trim runs, so the trim can return the driver's
+/// freed pages to the OS; trimming first would strand them in the thread
+/// allocator for as long as the worker stays parked. Earlier stages only
+/// trim (the driver is retained for the next burst).
+fn handle_idle_timeout<T>(idle: &mut IdleReclaim, driver: &mut Option<T>, trim: impl FnOnce()) {
+    if idle.reclaim_due() {
+        *driver = None;
+    }
+    trim();
+    idle.on_idle_timeout();
+}
+
 /// Unified urgent + pregeneration work queue shared by the pool's workers (`EG1`).
 ///
 /// Replaces the separate `crossbeam_channel` + `wake_tx`/`select_biased!` loop with a single
@@ -1161,9 +1295,17 @@ struct PregenDispatch {
 struct PregenQueue {
     urgent: VecDeque<GenReq>,
     pregen_queued: VecDeque<ChunkPos>,
+    /// Positions with a still-queued individual job (urgent `Generate` or pregen), across
+    /// both queues: duplicate demand coalesces against this set, and claim/pop/cancel
+    /// remove from it. Claimed (active) positions are not in it.
+    queued_positions: FxHashSet<ChunkPos>,
     /// The pregen chunk each worker is generating (`None` while idle or running urgent work).
     pregen_active: Vec<Option<ChunkPos>>,
     stopped: bool,
+    /// Individual queued jobs removed by `cancel_queued`.
+    cancelled: u64,
+    /// Claims that found queued pregen work but nothing clearing the guard band.
+    guard_waits: u64,
 }
 
 enum WorkerAction {
@@ -1179,8 +1321,11 @@ impl PregenDispatch {
             state: Mutex::new(PregenQueue {
                 urgent: VecDeque::new(),
                 pregen_queued: VecDeque::new(),
+                queued_positions: FxHashSet::default(),
                 pregen_active: vec![None; threads],
                 stopped: false,
+                cancelled: 0,
+                guard_waits: 0,
             }),
             cond: Condvar::new(),
         }
@@ -1190,14 +1335,42 @@ impl PregenDispatch {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push_urgent(&self, req: GenReq) {
+    /// Enqueues one urgent request. Returns `true` only for a newly counted
+    /// `Generate` job (the caller then increments its `pending` once): a duplicate
+    /// `Generate` for an already-queued position coalesces — upgrading a queued
+    /// pregen job for that position to urgent in place — and batch helpers are
+    /// never counted.
+    fn push_urgent(&self, req: GenReq) -> bool {
         let mut st = self.lock();
         if st.stopped {
-            return;
+            return false;
         }
-        st.urgent.push_back(req);
+        let counted = Self::push_urgent_locked(&mut st, req);
         drop(st);
         self.cond.notify_one();
+        counted
+    }
+
+    fn push_urgent_locked(st: &mut PregenQueue, req: GenReq) -> bool {
+        match req {
+            GenReq::Generate(pos) => {
+                if st.queued_positions.contains(&pos) {
+                    if let Some(at) = st.pregen_queued.iter().position(|p| *p == pos) {
+                        st.pregen_queued.remove(at);
+                        st.urgent.push_back(GenReq::Generate(pos));
+                    }
+                    false
+                } else {
+                    st.queued_positions.insert(pos);
+                    st.urgent.push_back(GenReq::Generate(pos));
+                    true
+                }
+            }
+            other => {
+                st.urgent.push_back(other);
+                false
+            }
+        }
     }
 
     fn push_urgent_batch(&self, reqs: impl IntoIterator<Item = GenReq>) {
@@ -1206,7 +1379,9 @@ impl PregenDispatch {
             return;
         }
         let before = st.urgent.len();
-        st.urgent.extend(reqs);
+        for req in reqs {
+            Self::push_urgent_locked(&mut st, req);
+        }
         let added = st.urgent.len() - before;
         drop(st);
         if added == 1 {
@@ -1216,10 +1391,12 @@ impl PregenDispatch {
         }
     }
 
-    fn push(&self, pos: ChunkPos) {
+    /// Enqueues one pregen chunk; `false` when it coalesced with an already-queued
+    /// job for the same position (urgent or pregen) or the dispatch is stopped.
+    fn push(&self, pos: ChunkPos) -> bool {
         let mut st = self.lock();
-        if st.stopped {
-            return;
+        if st.stopped || !st.queued_positions.insert(pos) {
+            return false;
         }
         let eligible_now = st.pregen_active.iter().any(Option::is_none)
             && st
@@ -1231,6 +1408,105 @@ impl PregenDispatch {
         if eligible_now {
             self.cond.notify_one();
         }
+        true
+    }
+
+    /// Enqueues an adjacent tile behind existing queued pregen work, queue-ordered by
+    /// `tile_queue_order` so its front is a guard-spaced cohort. Returns the number of
+    /// positions newly enqueued (duplicates inside the tile and against already-queued
+    /// jobs are coalesced).
+    fn push_tile(&self, positions: &[ChunkPos]) -> usize {
+        let ordered = tile_queue_order(positions);
+        let mut st = self.lock();
+        if st.stopped {
+            return 0;
+        }
+        let mut enqueued = 0usize;
+        for pos in ordered {
+            if st.queued_positions.insert(pos) {
+                st.pregen_queued.push_back(pos);
+                enqueued += 1;
+            }
+        }
+        let wake = enqueued > 0 && Self::any_eligible_for_idle(&st);
+        drop(st);
+        if wake {
+            self.cond.notify_all();
+        }
+        enqueued
+    }
+
+    /// Removes still-queued individual jobs for `pos` (urgent `Generate` and/or
+    /// queued pregen) and returns how many were removed. Active/claimed work and
+    /// batch helper requests are retained and never counted here.
+    fn cancel_queued(&self, pos: ChunkPos) -> u32 {
+        let mut st = self.lock();
+        if st.stopped {
+            return 0;
+        }
+        let mut removed = 0u32;
+        while let Some(at) = st
+            .urgent
+            .iter()
+            .position(|r| matches!(r, GenReq::Generate(p) if *p == pos))
+        {
+            st.urgent.remove(at);
+            removed += 1;
+        }
+        while let Some(at) = st.pregen_queued.iter().position(|p| *p == pos) {
+            st.pregen_queued.remove(at);
+            removed += 1;
+        }
+        if removed > 0 {
+            st.queued_positions.remove(&pos);
+            st.cancelled += u64::from(removed);
+        }
+        removed
+    }
+
+    /// One-pass retain over the urgent queue dropping `Generate` jobs whose
+    /// position is in `obsolete`; `obsolete` is narrowed to the positions
+    /// actually cancelled. Returns how many jobs were removed.
+    fn cancel_queued_views(&self, obsolete: &mut FxHashSet<ChunkPos>) -> u64 {
+        let mut st = self.lock();
+        if st.stopped {
+            obsolete.clear();
+            return 0;
+        }
+        let mut cancelled: FxHashSet<ChunkPos> = FxHashSet::default();
+        let PregenQueue { urgent, queued_positions, .. } = &mut *st;
+        urgent.retain(|req| {
+            if let GenReq::Generate(pos) = req && obsolete.contains(pos) {
+                queued_positions.remove(pos);
+                cancelled.insert(*pos);
+                return false;
+            }
+            true
+        });
+        let removed = cancelled.len() as u64;
+        st.cancelled += removed;
+        drop(st);
+        *obsolete = cancelled;
+        removed
+    }
+
+    fn stats(&self) -> GenSchedulerStats {
+        let st = self.lock();
+        GenSchedulerStats {
+            cancelled: st.cancelled,
+            guard_waits: st.guard_waits,
+            urgent_queued: st.urgent.len(),
+            pregen_queued: st.pregen_queued.len(),
+            pregen_active: st.pregen_active.iter().filter(|s| s.is_some()).count(),
+        }
+    }
+
+    fn pop_urgent_locked(st: &mut PregenQueue) -> Option<GenReq> {
+        let req = st.urgent.pop_front()?;
+        if let GenReq::Generate(pos) = &req {
+            st.queued_positions.remove(pos);
+        }
+        Some(req)
     }
 
     /// Claims the first queued request that keeps the guard band from every other worker's chunk.
@@ -1243,17 +1519,30 @@ impl PregenDispatch {
     fn claim_locked(st: &mut PregenQueue, worker: usize) -> Option<ChunkPos> {
         let PregenQueue {
             pregen_queued,
+            queued_positions,
             pregen_active,
+            guard_waits,
             ..
         } = st;
         let at = pregen_queued.iter().position(|pos| {
             pregen_active.iter().enumerate().all(|(other, slot)| {
                 other == worker || slot.is_none_or(|a| chebyshev(a, *pos) > PREGEN_GUARD_CHUNKS)
             })
-        })?;
-        let pos = pregen_queued.remove(at)?;
-        pregen_active[worker] = Some(pos);
-        Some(pos)
+        });
+        match at {
+            Some(at) => {
+                let pos = pregen_queued.remove(at)?;
+                queued_positions.remove(&pos);
+                pregen_active[worker] = Some(pos);
+                Some(pos)
+            }
+            None => {
+                if !pregen_queued.is_empty() {
+                    *guard_waits += 1;
+                }
+                None
+            }
+        }
     }
 
     fn any_eligible_for_idle(st: &PregenQueue) -> bool {
@@ -1283,6 +1572,7 @@ impl PregenDispatch {
         st.stopped = true;
         st.urgent.clear();
         st.pregen_queued.clear();
+        st.queued_positions.clear();
         drop(st);
         self.cond.notify_all();
     }
@@ -1295,7 +1585,7 @@ impl PregenDispatch {
             if st.stopped {
                 return WorkerAction::Stop;
             }
-            if let Some(req) = st.urgent.pop_front() {
+            if let Some(req) = Self::pop_urgent_locked(&mut st) {
                 return match req {
                     GenReq::Stop => WorkerAction::Stop,
                     other => WorkerAction::Urgent(other),
@@ -1316,7 +1606,7 @@ impl PregenDispatch {
                         if st.stopped {
                             return WorkerAction::Stop;
                         }
-                        if let Some(req) = st.urgent.pop_front() {
+                        if let Some(req) = Self::pop_urgent_locked(&mut st) {
                             return match req {
                                 GenReq::Stop => WorkerAction::Stop,
                                 other => WorkerAction::Urgent(other),
@@ -1334,6 +1624,19 @@ impl PregenDispatch {
             }
         }
     }
+}
+
+/// Queue order for one adjacent pregeneration tile: a stable sort by residue class modulo
+/// `PREGEN_GUARD_CHUNKS + 1` on each axis. Distinct chunks sharing a residue class differ by
+/// a multiple of the stride on at least one axis, so their Chebyshev distance exceeds the
+/// guard band — the front of the queued tile is a cohort idle workers can all claim at once,
+/// while the remaining chunks follow in later cohorts as frontiers release. Intra-cohort
+/// order is the caller's original order. Claim-time exclusion is unchanged.
+fn tile_queue_order(positions: &[ChunkPos]) -> Vec<ChunkPos> {
+    let stride = PREGEN_GUARD_CHUNKS + 1;
+    let mut ordered: Vec<ChunkPos> = positions.to_vec();
+    ordered.sort_by_key(|p| (p.x.rem_euclid(stride), p.z.rem_euclid(stride)));
+    ordered
 }
 
 fn chebyshev(a: ChunkPos, b: ChunkPos) -> i32 {
@@ -1359,21 +1662,19 @@ fn worker(
     // worlds and untouched dimensions (e.g. Nether/End) pay zero worker memory
     // and zero startup cost.
     let mut driver: Option<GenDriver> = None;
-    let mut trimmed_since_work = true;
+    let mut idle = IdleReclaim::default();
     loop {
-        let timeout = if trimmed_since_work {
-            None
-        } else {
-            Some(WORKER_IDLE_TRIM_AFTER)
-        };
-        match pregen.take_work(index, timeout) {
+        match pregen.take_work(index, idle.timeout()) {
             WorkerAction::Stop => return,
             WorkerAction::IdleTimeout => {
-                crate::trim_thread_allocator();
-                trimmed_since_work = true;
+                // `handle_idle_timeout` drops the retained driver before
+                // trimming at the reclaim stage (the last wakeup before
+                // parking); `ensure_worker_driver` rebuilds it lazily on
+                // the next burst.
+                handle_idle_timeout(&mut idle, &mut driver, crate::trim_thread_allocator);
             }
             WorkerAction::Urgent(req) => {
-                trimmed_since_work = false;
+                idle.on_work();
                 match req {
                     GenReq::Stop => return,
                     GenReq::Generate(_) if cancel.load(Ordering::Acquire) => {}
@@ -1476,7 +1777,7 @@ fn worker(
                 }
             }
             WorkerAction::Pregen(pos) => {
-                trimmed_since_work = false;
+                idle.on_work();
                 if !cancel.load(Ordering::Acquire) {
                     if let Some(ref flat) = flat {
                         let (chunk, spawn_biome) = generate_flat_chunk(pos, flat);
@@ -2008,6 +2309,288 @@ mod shutdown_tests {
         assert_eq!(dispatch.claim(0), None, "a request beside another worker's chunk waits for it");
         dispatch.release(1);
         assert_eq!(dispatch.claim(0), Some(ChunkPos::new(far.x - 3, 0)), "and runs once that chunk is released");
+    }
+
+    /// Urgent work preempts eligible pregen at claim time and urgent jobs stay FIFO.
+    #[test]
+    fn urgent_work_preempts_pregen_and_stays_fifo() {
+        let dispatch = PregenDispatch::new(1);
+        dispatch.push(ChunkPos::new(100, 0));
+        assert!(dispatch.push_urgent(GenReq::Generate(ChunkPos::new(1, 1))));
+        assert!(dispatch.push_urgent(GenReq::Generate(ChunkPos::new(2, 2))));
+        match dispatch.take_work(0, None) {
+            WorkerAction::Urgent(GenReq::Generate(p)) => assert_eq!(p, ChunkPos::new(1, 1)),
+            _ => panic!("first urgent job must be taken before eligible pregen"),
+        }
+        match dispatch.take_work(0, None) {
+            WorkerAction::Urgent(GenReq::Generate(p)) => assert_eq!(p, ChunkPos::new(2, 2)),
+            _ => panic!("urgent jobs must stay FIFO"),
+        }
+        match dispatch.take_work(0, None) {
+            WorkerAction::Pregen(p) => assert_eq!(p, ChunkPos::new(100, 0)),
+            _ => panic!("pregen runs once urgent work drains"),
+        }
+    }
+
+    /// Cancellation removes exactly the still-queued individual jobs for a position:
+    /// active work and explicit batch helpers are retained, repeat cancels find nothing.
+    #[test]
+    fn cancelling_queued_jobs_is_exact_and_retains_active_and_batch_work() {
+        let dispatch = PregenDispatch::new(1);
+        let active_pos = ChunkPos::new(100, 0);
+        let pregen_pos = ChunkPos::new(0, 0);
+        let urgent_pos = ChunkPos::new(50, 0);
+        assert!(dispatch.push(active_pos));
+        assert!(dispatch.push(pregen_pos));
+        assert!(dispatch.push_urgent(GenReq::Generate(urgent_pos)), "new urgent job is counted");
+        assert_eq!(dispatch.claim(0), Some(active_pos));
+        assert_eq!(dispatch.cancel_queued(active_pos), 0, "active work is retained");
+        assert_eq!(dispatch.cancel_queued(pregen_pos), 1);
+        assert_eq!(dispatch.cancel_queued(pregen_pos), 0, "second cancel finds nothing");
+        assert_eq!(dispatch.cancel_queued(urgent_pos), 1);
+        assert_eq!(dispatch.cancel_queued(ChunkPos::new(7, 7)), 0, "unknown position");
+        let latch = BatchLatch::new(1);
+        let helper_pos = ChunkPos::new(9, 9);
+        dispatch.push_urgent_batch([GenReq::PrepareCarvers(helper_pos, latch.clone())]);
+        assert_eq!(dispatch.cancel_queued(helper_pos), 0, "batch helpers are explicit work, retained");
+        assert!(!latch.is_done());
+        let st = dispatch.lock();
+        assert_eq!(st.urgent.len(), 1, "only the batch helper remains queued");
+        assert_eq!(st.cancelled, 2);
+        assert!(st.pregen_queued.is_empty());
+    }
+
+    /// Duplicate demand coalesces across both queues; an urgent request upgrades a
+    /// queued pregen job in place instead of counting a second job.
+    #[test]
+    fn duplicate_demand_coalesces_and_urgent_upgrades_queued_pregen() {
+        let dispatch = PregenDispatch::new(1);
+        let pos = ChunkPos::new(3, 3);
+        assert!(dispatch.push(pos));
+        assert!(!dispatch.push(pos), "duplicate pregen demand coalesced");
+        assert!(!dispatch.push_urgent(GenReq::Generate(pos)), "upgrade is not newly counted");
+        {
+            let st = dispatch.lock();
+            assert!(st.pregen_queued.is_empty(), "job upgraded out of the pregen queue");
+            assert_eq!(st.urgent.len(), 1);
+        }
+        assert!(!dispatch.push_urgent(GenReq::Generate(pos)), "duplicate urgent demand coalesced");
+        assert!(!dispatch.push(pos), "pregen duplicate of a queued urgent job coalesced");
+        assert_eq!(dispatch.cancel_queued(pos), 1, "one coalesced job, removed once");
+        assert!(dispatch.lock().urgent.is_empty());
+    }
+
+    /// An adjacent tile fronts a guard-spaced cohort (workers claim concurrently with
+    /// exclusion intact) and a wholly adjacent tile never overlaps in flight.
+    #[test]
+    fn adjacent_tile_front_loads_a_guard_spaced_cohort() {
+        let dispatch = PregenDispatch::new(3);
+        let mut tile = Vec::new();
+        for x in 0..12 {
+            for z in 0..12 {
+                tile.push(ChunkPos::new(x, z));
+            }
+        }
+        assert_eq!(dispatch.push_tile(&tile), 144);
+        assert_eq!(dispatch.push_tile(&tile), 0, "re-requested tile fully coalesced");
+        let queued: Vec<ChunkPos> = dispatch.lock().pregen_queued.iter().copied().collect();
+        assert_eq!(
+            queued[..4],
+            [ChunkPos::new(0, 0), ChunkPos::new(0, 10), ChunkPos::new(10, 0), ChunkPos::new(10, 10)]
+        );
+        let a = dispatch.claim(0).expect("first cohort member");
+        let b = dispatch.claim(1).expect("second cohort member");
+        let c = dispatch.claim(2).expect("third cohort member");
+        for (p, q) in [(a, b), (a, c), (b, c)] {
+            assert!(
+                chebyshev(p, q) > PREGEN_GUARD_CHUNKS,
+                "cohort members keep the guard band apart: {p:?} {q:?}"
+            );
+        }
+
+        let small = PregenDispatch::new(2);
+        assert_eq!(small.push_tile(&[ChunkPos::new(0, 0), ChunkPos::new(1, 0), ChunkPos::new(0, 1)]), 3);
+        assert!(small.claim(0).is_some());
+        assert_eq!(small.claim(1), None, "adjacent tile chunks never generate together");
+    }
+
+    /// Among eligible pregen jobs claims stay FIFO; a guard-blocked head neither blocks
+    /// eligible later jobs nor is skipped once its frontier releases.
+    #[test]
+    fn eligible_pregen_claims_stay_fifo_while_blocked_head_waits() {
+        let dispatch = PregenDispatch::new(2);
+        dispatch.push(ChunkPos::new(0, 0));
+        assert_eq!(dispatch.claim(0), Some(ChunkPos::new(0, 0)));
+        dispatch.push(ChunkPos::new(1, 0));
+        dispatch.push(ChunkPos::new(20, 0));
+        dispatch.push(ChunkPos::new(40, 0));
+        assert_eq!(dispatch.claim(1), Some(ChunkPos::new(20, 0)), "earlier eligible job first");
+        assert_eq!(dispatch.stats().pregen_active, 2);
+        dispatch.release(1);
+        assert_eq!(dispatch.claim(1), Some(ChunkPos::new(40, 0)), "blocked head does not block eligible FIFO");
+        dispatch.release(1);
+        dispatch.release(0);
+        assert_eq!(dispatch.claim(0), Some(ChunkPos::new(1, 0)), "blocked head runs after release");
+        assert_eq!(dispatch.stats().guard_waits, 0, "every claim above found eligible work");
+    }
+
+    /// Guard-blocked claims are counted as waits; a successful claim is not.
+    #[test]
+    fn guard_blocked_claims_are_counted_as_waits() {
+        let dispatch = PregenDispatch::new(2);
+        dispatch.push(ChunkPos::new(0, 0));
+        dispatch.push(ChunkPos::new(1, 0));
+        assert_eq!(dispatch.claim(0), Some(ChunkPos::new(0, 0)));
+        assert_eq!(dispatch.claim(1), None);
+        let stats = dispatch.stats();
+        assert_eq!(stats.guard_waits, 1);
+        assert_eq!(stats.pregen_queued, 1);
+        assert_eq!(stats.pregen_active, 1);
+        assert_eq!(stats.urgent_queued, 0);
+        assert_eq!(stats.cancelled, 0);
+    }
+
+    /// Idle progression: one allocator trim, one driver reclaim, then indefinite parking
+    /// with no periodic wakeups; any work re-arms it.
+    #[test]
+    fn idle_reclaim_trims_then_reclaims_driver_then_parks_forever() {
+        let mut idle = IdleReclaim::default();
+        assert_eq!(idle.timeout(), Some(WORKER_IDLE_TRIM_AFTER));
+        assert!(!idle.reclaim_due());
+        idle.on_idle_timeout();
+        assert_eq!(idle.timeout(), Some(WORKER_DRIVER_RECLAIM_AFTER));
+        assert!(idle.reclaim_due());
+        idle.on_idle_timeout();
+        assert_eq!(idle.timeout(), None, "no periodic wakeups after reclaim");
+        assert!(!idle.reclaim_due());
+        idle.on_work();
+        assert_eq!(idle.timeout(), Some(WORKER_IDLE_TRIM_AFTER), "next burst re-arms the trim");
+    }
+
+    /// At the reclaim stage the retained driver must be dropped BEFORE
+    /// the allocator trim runs (so the trim returns its pages before the
+    /// worker parks indefinitely); the earlier trim-only stage retains it.
+    #[test]
+    fn idle_timeout_drops_driver_before_trimming_at_reclaim_stage() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Probe {
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push("drop");
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let mut idle = IdleReclaim::default();
+        let mut driver = Some(Probe { log: Rc::clone(&log) });
+
+        // Stage 0 (trim only): driver retained, nothing dropped.
+        handle_idle_timeout(&mut idle, &mut driver, || log.borrow_mut().push("trim"));
+        assert!(driver.is_some(), "the trim stage retains the driver for the next burst");
+        assert_eq!(log.borrow().as_slice(), ["trim"]);
+
+        // Stage 1 (reclaim): drop strictly before trim, then park (no
+        // further timeouts).
+        handle_idle_timeout(&mut idle, &mut driver, || log.borrow_mut().push("trim"));
+        assert!(driver.is_none(), "the reclaim stage drops the retained driver");
+        assert_eq!(
+            log.borrow().as_slice(),
+            ["trim", "drop", "trim"],
+            "driver dropped before trimming at reclaim, so its pages are returned before parking"
+        );
+        assert_eq!(idle.timeout(), None, "worker parks indefinitely after reclaim");
+
+        // Parked: a further timeout (the worker will not schedule one)
+        // drops nothing and stays parked; work re-arms the progression.
+        handle_idle_timeout(&mut idle, &mut driver, || log.borrow_mut().push("trim"));
+        assert_eq!(log.borrow().as_slice(), ["trim", "drop", "trim", "trim"]);
+        assert_eq!(idle.timeout(), None);
+        idle.on_work();
+        assert_eq!(idle.timeout(), Some(WORKER_IDLE_TRIM_AFTER), "next burst re-arms the trim");
+    }
+
+    /// A timed idle wait returns `IdleTimeout` exactly once per wait.
+    #[test]
+    fn timed_idle_wait_returns_idle_timeout() {
+        let dispatch = PregenDispatch::new(1);
+        assert!(matches!(
+            dispatch.take_work(0, Some(Duration::from_millis(10))),
+            WorkerAction::IdleTimeout
+        ));
+    }
+
+    /// `cancel_queued` on the pool releases exactly the cancelled job's `pending`
+    /// count, and a failed cancel releases nothing.
+    #[test]
+    fn cancelling_a_queued_generator_job_releases_its_pending_count() {
+        let generator = ChunkGenerator::spawn(GenerateSpec {
+            seed: 7,
+            threads: 1,
+            preset: "nether",
+            level_min_y: 0,
+            level_height: 256,
+            data: None,
+            deco_order: mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+            old_chunks: None,
+            cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
+            spill_dir: None,
+            flat: Some(FlatGeneratorConfig::classic_default()),
+        });
+        // Enqueue directly on the dispatch, as `request_pregen` would, without
+        // starting workers — the cancel race against a claim cannot occur.
+        let pos = ChunkPos::new(4, 4);
+        assert!(generator.pregen.push(pos));
+        generator.pending.fetch_add(1, Ordering::Relaxed);
+        assert!(generator.cancel_queued(pos));
+        assert_eq!(generator.pending(), 0);
+        assert_eq!(generator.scheduler_stats().cancelled, 1);
+        assert!(!generator.cancel_queued(pos));
+        assert_eq!(generator.pending(), 0, "failed cancel must not release pending");
+        assert_eq!(generator.request_pregen_tile(&[]), 0);
+        // Batch view cancel: enqueued directly as above, workers still unstarted.
+        let view_pos = ChunkPos::new(8, 8);
+        assert!(generator.pregen.push_urgent(GenReq::Generate(view_pos)));
+        generator.pending.fetch_add(1, Ordering::Relaxed);
+        let mut obsolete: FxHashSet<ChunkPos> =
+            [view_pos, ChunkPos::new(9, 9)].into_iter().collect();
+        generator.cancel_queued_views(&mut obsolete);
+        assert_eq!(obsolete, [view_pos].into_iter().collect::<FxHashSet<_>>());
+        assert_eq!(generator.pending(), 0);
+        assert_eq!(generator.scheduler_stats().cancelled, 2);
+    }
+
+    /// Batch view cancellation drops queued urgent `Generate`s in one pass and
+    /// narrows the caller's obsolete set to exactly those positions; active
+    /// pregen work, other urgent jobs and batch helpers survive.
+    #[test]
+    fn cancel_queued_views_narrows_obsolete_to_actually_cancelled() {
+        let dispatch = PregenDispatch::new(2);
+        let (a, b, c) = (ChunkPos::new(1, 0), ChunkPos::new(2, 0), ChunkPos::new(3, 0));
+        let active = ChunkPos::new(100, 0);
+        for p in [a, b, c] {
+            assert!(dispatch.push_urgent(GenReq::Generate(p)));
+        }
+        assert!(dispatch.push(active));
+        assert_eq!(dispatch.claim(0), Some(active));
+        let latch = BatchLatch::new(1);
+        dispatch.push_urgent_batch([GenReq::PrepareCarvers(ChunkPos::new(4, 0), latch.clone())]);
+        let mut obsolete: FxHashSet<ChunkPos> =
+            [a, c, active, ChunkPos::new(99, 99)].into_iter().collect();
+        assert_eq!(dispatch.cancel_queued_views(&mut obsolete), 2);
+        assert_eq!(obsolete, [a, c].into_iter().collect::<FxHashSet<_>>());
+        let st = dispatch.lock();
+        assert_eq!(st.urgent.len(), 2, "surviving urgent job + batch helper retained");
+        assert_eq!(st.cancelled, 2);
+        assert_eq!(st.pregen_active[0], Some(active), "active work retained");
+        assert!(!st.queued_positions.contains(&a) && st.queued_positions.contains(&b));
+        drop(st);
+        let mut rest: FxHashSet<ChunkPos> = [b].into_iter().collect();
+        assert_eq!(dispatch.cancel_queued_views(&mut rest), 1);
+        assert_eq!(rest, [b].into_iter().collect::<FxHashSet<_>>());
     }
 
     /// Dropping the pool with a long queued backlog returns after the in-flight chunks only: the queued

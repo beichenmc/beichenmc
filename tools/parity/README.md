@@ -5,6 +5,74 @@ own code on a headless level and a Rust **probe** runs ours on the same input,
 and the two outputs must be byte-identical. Horizon's kit, adapted to this repo —
 `docs/plan/v3-horizon-plan.md`, phase A2.
 
+## Unified runner
+
+`tools/parity/runner.py` schedules every differential workflow in this repo
+under one deterministic, resource-aware plan — the `test_*_parity.py`
+harnesses below, `tools/lockstep/lockstep.js` (frozen ticks), one
+`tools/bots/packet_diff.js` job per scenario, `tools/save_diff.py`, and
+arbitrary commands from a `--manifest` JSON file:
+
+```bash
+python3 tools/parity/runner.py list                        # discover, spawn nothing
+python3 tools/parity/runner.py run --only loot --count 400 --seed 7 --rng-trace
+python3 tools/parity/runner.py run --kind lockstep --ours 127.0.0.1:25760:smoke \
+    --oracle 127.0.0.1:25561:oracle@25560 --only mob_fall
+python3 tools/parity/runner.py run --kind packet --packet-scenarios inventory,crafting --packet-ours host:port:rcon:pass
+python3 tools/parity/runner.py run --kind save --save-slot 6
+python3 tools/parity/runner.py run --dry-run --only loot   # plan only: argv, seeds, permits
+python3 tools/parity/runner.py report  run/parity-runner/seed-7
+python3 tools/parity/runner.py minimize run/parity-runner/seed-7   # shrink + re-verify failures
+python3 tools/parity/runner.py reproduce run/parity-runner/seed-7  # exact recorded commands
+```
+
+Determinism: the plan in `plan.json` (written before anything spawns) is a
+pure function of the master `--seed` and options. Per-job seeds derive from
+`sha256("<master>:<job id>")`; every job writes only under its own dir in
+the run dir (`--build`, lockstep `--out-dir`, packet/save `--json` +
+`--scratch`); packet bot names derive from the seed with `--pin` (offline
+UUIDs included); lockstep `{seed}` substitution and `--ticks` override
+live in `lockstep.js`. Artifact comparison normalizes only actual
+volatile identities on copies (originals untouched): UUIDs, ISO
+wall-clock timestamps, minted bot names (`Pd<digit>…`, `LsKeep…`,
+`Bot<Upper/digit>…`), and repo/run roots in either separator spelling
+(case-insensitive for drive-letter roots). Bare epoch-looking integers
+and lookalike words (`Bottle`, `Bottom`, `Both`) are semantic values
+and are never folded, so a real divergence in them still diverges.
+
+Resources: a job starts only when its CPU/RAM permits fit `--cpu` /
+`--ram-mib` (host-detected defaults) **and** none of its exclusive keys
+(shared lockstep/packet endpoints, save slot/world) is held. Parity runs
+are prewarmed once, sequentially (fixtures, every oracle class including
+`DrawTrace`, the probe), so parallel harnesses cannot race the
+fixture/compile stamps; `oracle_harness` also serializes cache writers
+with a lock file (and publishes the compile stamp atomically), so even
+direct parallel harness runs cannot interleave `javac` output. A job that
+can never fit its budget fails in the report instead of deadlocking.
+
+Sharding is exactly-once, with one mechanism per harness: a `--count`
+harness is partitioned by seeded count slices (`--shards N` splits the
+count, each slice with its own seed, zero-width slices dropped) and
+never receives `PARITY_SHARD`; a harness declaring `PARITY_SHARDS = n`
+(non-count) runs as exactly n jobs with `PARITY_SHARD=i/n`, slicing its
+fixed case list (named cases included) disjointly; any other harness
+runs once, whole, with a warning if `--shards` was requested. An
+explicit `--count 0` is a single named-cases-only job.
+
+Failures: each report row carries the job's first divergence (parity case
+diff or `rng_trace_divergences`, lockstep divergent tick, packet
+`diffs[0]`, save `entries[0]`) and a `reproduce` command. `minimize`
+bisects parity `--count` (case generation is prefix-stable), truncates
+lockstep to the divergent tick, and keeps packet runs at their single
+scenario — every reduction is re-run and kept only if it still fails.
+
+RNG traces: `--rng-trace` passes `--trace-rng` to shared-parser harnesses
+(verified per stream in-harness by `draw_trace_harness.compare_traces`)
+and sets `PARITY_RNG_TRACE` / `BEICHEN_RNG_TRACE` per job; the runner
+locates either naming (`rng-*.txt`, `*-rng.trace`) and reports the draw
+pinpoint. The runner's own tests are `tools/parity/test_runner.py`
+(scheduler permits, exclusivity, isolation, seeds, minimization).
+
 ## Run one harness
 
 The first harness is block updates (vanilla `BlockState.updateShape` and

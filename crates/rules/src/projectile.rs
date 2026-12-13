@@ -257,6 +257,159 @@ pub fn facing(x_rot: f32, y_rot: f32, movement: Vec3) -> (f32, f32) {
 }
 
 // ---------------------------------------------------------------------------
+// Entity-stream effect draws (`Entity.random`)
+// ---------------------------------------------------------------------------
+
+/// The draw surface the projectile hit/fluid effects run off an entity's own
+/// `Entity.random` stream. One trait so the live server (`GameRng`) and the
+/// parity probe (`LegacyRandomSource`, the stream vanilla's
+/// `RandomSource.create(seed)` gives the oracle) run the *same* draw
+/// sequences through the functions below: the draws are unconditional game
+/// logic, taken whether or not a draw trace is recording.
+pub trait ProjectileRandom {
+    /// `RandomSource.nextFloat`.
+    fn next_float(&mut self) -> f32;
+    /// `RandomSource.nextDouble`.
+    fn next_double(&mut self) -> f64;
+    /// Paired X/Z portal particle velocities.
+    fn gaussian_pair(&mut self) -> (f64, f64);
+    /// `RandomSource.nextInt(bound)`.
+    fn next_int_bound(&mut self, bound: i32) -> i32;
+}
+
+impl ProjectileRandom for mc_random::LegacyRandomSource {
+    #[inline]
+    fn next_float(&mut self) -> f32 {
+        mc_random::LegacyRandomSource::next_float(self)
+    }
+    #[inline]
+    fn next_double(&mut self) -> f64 {
+        mc_random::LegacyRandomSource::next_double(self)
+    }
+    #[inline]
+    fn gaussian_pair(&mut self) -> (f64, f64) {
+        (self.next_gaussian(), self.next_gaussian())
+    }
+    #[inline]
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        mc_random::LegacyRandomSource::next_int_bound(self, bound)
+    }
+}
+
+impl ProjectileRandom for mc_random::GameRng {
+    #[inline]
+    fn next_float(&mut self) -> f32 {
+        self.next_f32()
+    }
+    #[inline]
+    fn next_double(&mut self) -> f64 {
+        self.next_f64()
+    }
+    fn gaussian_pair(&mut self) -> (f64, f64) {
+        // GameRng has no Gaussian cache. Consume both polar samples together.
+        loop {
+            let x = 2.0 * self.next_f64() - 1.0;
+            let y = 2.0 * self.next_f64() - 1.0;
+            let s = x * x + y * y;
+            if s > 0.0 && s < 1.0 {
+                let scale = (-2.0 * s.ln() / s).sqrt();
+                return (x * scale, y * scale);
+            }
+        }
+    }
+    #[inline]
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        self.next_int(bound)
+    }
+}
+
+/// `AbstractArrow`'s hit sound pitch (`AbstractArrow.onHitEntity` and the
+/// hit-ground sound of `onHitBlock`): `1.2F / (nextFloat * 0.2F + 0.9F)`, one
+/// `nextFloat` on the arrow's own stream.
+#[inline]
+pub fn arrow_hit_ground_pitch<R: ProjectileRandom>(rng: &mut R) -> f32 {
+    1.2f32 / (rng.next_float() * 0.2f32 + 0.9f32)
+}
+
+/// `ProjectileDeflection.REVERSE`'s turn (`ProjectileDeflection`): `170F +
+/// nextFloat * 20F` degrees, one `nextFloat` on the projectile's own stream.
+#[inline]
+pub fn arrow_deflect_turn<R: ProjectileRandom>(rng: &mut R) -> f32 {
+    170.0f32 + rng.next_float() * 20.0f32
+}
+
+/// `Entity.playEntityOnFireExtinguishedSound`'s pitch (`Entity`):
+/// `1.6 + (nextFloat - nextFloat) * 0.4`, two `nextFloat` draws.
+#[inline]
+pub fn extinguish_pitch<R: ProjectileRandom>(rng: &mut R) -> f32 {
+    1.6 + (rng.next_float() - rng.next_float()) * 0.4
+}
+
+/// The water-splash sound pitch (`Entity.doWaterSplashEffect` via the swim
+/// splash sound): `1 + (nextFloat - nextFloat) * 0.4`, two `nextFloat` draws.
+#[inline]
+pub fn splash_pitch<R: ProjectileRandom>(rng: &mut R) -> f32 {
+    1.0 + (rng.next_float() - rng.next_float()) * 0.4
+}
+
+/// `Entity.doWaterSplashEffect`'s draws on a water entry (the tick the fluid
+/// interaction first finds the box in water): the splash pitch's two floats,
+/// then the bubble particles' five doubles per particle. `half_width` is the
+/// entity's half bounding-box width; the particle count is
+/// `ceil(1 + half_width * 40)`. Reduce the two clouds to packet spreads:
+/// the client samples each particle from one burst per effect.
+pub fn water_entry_splash<R: ProjectileRandom>(rng: &mut R, half_width: f64) -> (f32, usize, Vec3, Vec3) {
+    let pitch = splash_pitch(rng);
+    let particles = (1.0 + half_width * 40.0).ceil() as usize;
+    let mut bubbles = Vec3::ZERO;
+    let mut splash = Vec3::ZERO;
+    let offset = |r: &mut R| (r.next_double() * 2.0 - 1.0) * half_width * 2.0;
+    for _ in 0..particles {
+        let x = offset(rng);
+        let z = offset(rng);
+        let y = rng.next_double() * 0.2;
+        bubbles.x += x * x;
+        bubbles.y += y * y;
+        bubbles.z += z * z;
+    }
+    for _ in 0..particles {
+        let x = offset(rng);
+        let z = offset(rng);
+        splash.x += x * x;
+        splash.z += z * z;
+    }
+    let spread = |v: Vec3| {
+        let n = particles as f64;
+        Vec3::new((v.x / n).sqrt(), (v.y / n).sqrt(), (v.z / n).sqrt())
+    };
+    (pitch, particles, spread(bubbles), spread(splash))
+}
+
+/// `ThrownEgg.onHit`'s hatch (`ThrownEgg`): `nextInt(8) == 0` hatches one
+/// chicken, and only then does `nextInt(32) == 0` make it four. Returns the
+/// chick count (0, 1 or 4).
+pub fn egg_hatch_count<R: ProjectileRandom>(rng: &mut R) -> u32 {
+    if rng.next_int_bound(8) != 0 {
+        return 0;
+    }
+    if rng.next_int_bound(32) == 0 { 4 } else { 1 }
+}
+
+/// `ThrownEnderpearl.onHit`'s portal particles (`ThrownEnderpearl`): 32
+/// particles, each drawing one `nextDouble` (the y offset roll) then two
+/// `nextGaussian` (the x/z velocity rolls) on the pearl's own stream.
+/// Returns the raw `(double, gaussian, gaussian)` triples in draw order.
+pub fn pearl_portal_particle_draws<R: ProjectileRandom>(rng: &mut R) -> [(f64, f64, f64); 32] {
+    let mut draws = [(0.0, 0.0, 0.0); 32];
+    for draw in &mut draws {
+        let y = rng.next_double();
+        let (x, z) = rng.gaussian_pair();
+        *draw = (y, x, z);
+    }
+    draws
+}
+
+// ---------------------------------------------------------------------------
 // Per-projectile flight physics
 // ---------------------------------------------------------------------------
 
@@ -837,5 +990,115 @@ mod hurting_projectile_velocity_tests {
     #[test]
     fn a_ghast_aim_of_five_ten_thousandths_of_a_block_still_fires() {
         assert_eq!(hurting_projectile_velocity(Vec3::new(5e-5, 0.0, 0.0)).x, 0.1);
+    }
+}
+
+#[cfg(test)]
+mod entity_stream_effect_draw_tests {
+    use super::*;
+    use mc_random::LegacyRandomSource;
+
+    /// The arrow hit-ground pitch is one float draw with the vanilla formula,
+    /// and the stream afterwards is exactly one float further on.
+    #[test]
+    fn arrow_hit_pitch_draws_one_float() {
+        let mut got = LegacyRandomSource::new(7);
+        let pitch = arrow_hit_ground_pitch(&mut got);
+        let mut want = LegacyRandomSource::new(7);
+        assert_eq!(pitch.to_bits(), (1.2f32 / (want.next_float() * 0.2f32 + 0.9f32)).to_bits());
+        assert_eq!(got.next_double().to_bits(), want.next_double().to_bits());
+    }
+
+    /// The deflect turn is one float draw (`170 + f * 20`).
+    #[test]
+    fn arrow_deflect_turn_draws_one_float() {
+        let mut got = LegacyRandomSource::new(7);
+        let turn = arrow_deflect_turn(&mut got);
+        let mut want = LegacyRandomSource::new(7);
+        assert_eq!(turn.to_bits(), (170.0f32 + want.next_float() * 20.0f32).to_bits());
+        assert_eq!(got.next_double().to_bits(), want.next_double().to_bits());
+    }
+
+    /// Extinguish and splash pitches are two-float draws with their formulas.
+    #[test]
+    fn extinguish_and_splash_pitches_draw_two_floats() {
+        let mut got = LegacyRandomSource::new(11);
+        let pitch = extinguish_pitch(&mut got);
+        let mut want = LegacyRandomSource::new(11);
+        assert_eq!(pitch.to_bits(), (1.6 + (want.next_float() - want.next_float()) * 0.4).to_bits());
+        let mut got = LegacyRandomSource::new(11);
+        let pitch = splash_pitch(&mut got);
+        let mut want = LegacyRandomSource::new(11);
+        assert_eq!(pitch.to_bits(), (1.0 + (want.next_float() - want.next_float()) * 0.4).to_bits());
+        assert_eq!(got.next_double().to_bits(), want.next_double().to_bits());
+    }
+
+    /// A water entry draws the splash pitch, then five doubles per bubble
+    /// particle, `ceil(1 + half_width * 40)` particles.
+    #[test]
+    fn water_entry_splash_draws_pitch_then_bubble_doubles() {
+        let half_width = 0.25;
+        let mut got = LegacyRandomSource::new(3);
+        let (pitch, particles, bubbles, splash) = water_entry_splash(&mut got, half_width);
+        assert!(bubbles.y > 0.0 && bubbles.y < 0.2);
+        assert_eq!(splash.y, 0.0);
+        let mut want = LegacyRandomSource::new(3);
+        let want_pitch = 1.0 + (want.next_float() - want.next_float()) * 0.4;
+        assert_eq!(particles, (1.0 + half_width * 40.0).ceil() as usize);
+        for _ in 0..particles * 5 {
+            want.next_double();
+        }
+        assert_eq!(pitch.to_bits(), want_pitch.to_bits());
+        assert_eq!(got.next_double().to_bits(), want.next_double().to_bits());
+    }
+
+    /// The egg hatch draws `nextInt(8)`, and the `nextInt(32)` sub-roll only
+    /// on a hatch: across seeds the shared count and the following stream
+    /// position match the manual two-step replay, and all three count arms
+    /// (0, 1, 4) occur.
+    #[test]
+    fn egg_hatch_count_matches_manual_replay() {
+        // Adjacent small Java seeds share the first high bits. Use a
+        // known seed for each outcome, including the four-chick roll.
+        for (seed, expected) in [(0, 0), (4096, 1), (4104, 4)] {
+            let mut got = LegacyRandomSource::new(seed);
+            assert_eq!(egg_hatch_count(&mut got), expected, "seed {seed}");
+            let mut want = LegacyRandomSource::new(seed);
+            want.next_int_bound(8);
+            if expected != 0 {
+                want.next_int_bound(32);
+            }
+            assert_eq!(got.next_double().to_bits(), want.next_double().to_bits(), "seed {seed}");
+        }
+    }
+
+    /// The pearl's portal particles are 32 `(double, gaussian, gaussian)`
+    /// triples in draw order, after which the stream matches the manual replay.
+    #[test]
+    fn pearl_particle_draws_match_manual_replay() {
+        let mut got = LegacyRandomSource::new(5);
+        let draws = pearl_portal_particle_draws(&mut got);
+        let mut want = LegacyRandomSource::new(5);
+        for draw in &draws {
+            assert_eq!(draw.0.to_bits(), want.next_double().to_bits());
+            assert_eq!(draw.1.to_bits(), want.next_gaussian().to_bits());
+            assert_eq!(draw.2.to_bits(), want.next_gaussian().to_bits());
+        }
+        assert_eq!(got.next_double().to_bits(), want.next_double().to_bits());
+    }
+
+    /// The live server's `GameRng` runs the same functions: deterministic per
+    /// seed, hatch counts bounded, pearl draws finite.
+    #[test]
+    fn game_rng_runs_the_effect_draws() {
+        let mut a = mc_random::GameRng::from_seed(10);
+        let mut b = mc_random::GameRng::from_seed(10);
+        assert_eq!(egg_hatch_count(&mut a), egg_hatch_count(&mut b));
+        let draws_a = pearl_portal_particle_draws(&mut a);
+        let draws_b = pearl_portal_particle_draws(&mut b);
+        assert_eq!(draws_a, draws_b);
+        assert!(draws_a.iter().all(|(y, gx, gz)| y.is_finite() && gx.is_finite() && gz.is_finite()));
+        let mut c = mc_random::GameRng::from_seed(1);
+        assert!(matches!(egg_hatch_count(&mut c), 0 | 1 | 4));
     }
 }

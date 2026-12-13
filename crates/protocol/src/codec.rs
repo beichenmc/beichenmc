@@ -712,6 +712,25 @@ impl FrameCompressor {
     }
 }
 
+/// Peek the VarInt packet ID of an already-framed packet without full allocation.
+/// Handles both uncompressed (`compressed = false`) and threshold-compressed frames.
+pub fn peek_frame_packet_id(mut frame: &[u8], compressed: bool) -> Option<i32> {
+    let _pkt_len = VarInt::decode(&mut frame).ok()?.0;
+    if !compressed {
+        return VarInt::decode(&mut frame).ok().map(|v| v.0);
+    }
+    let data_len = VarInt::decode(&mut frame).ok()?.0;
+    if data_len == 0 {
+        return VarInt::decode(&mut frame).ok().map(|v| v.0);
+    }
+    let mut out = [0u8; 8];
+    let mut dec = Decompress::new(true);
+    let _ = dec.decompress(frame, &mut out, FlushDecompress::None);
+    let n = (dec.total_out() as usize).min(out.len());
+    let mut slice = &out[..n];
+    VarInt::decode(&mut slice).ok().map(|v| v.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

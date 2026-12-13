@@ -686,5 +686,75 @@ pub fn build_atlas_rgba() -> Vec<u8> {
         }
     });
 
+    // 121: Leaf Litter (cutout scattered dry autumn leaves on transparent background)
+    fill_tile(&mut buf, 121, |x, y| {
+        let h = hash2((x / 2) as u32, (y / 2) as u32, 179);
+        if h % 4 == 0 {
+            noise_rgb([196, 176, 152], x, y, 180, 24)
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    // 122: Wildflowers (cutout meadow flowers on transparent background)
+    fill_tile(&mut buf, 122, |x, y| {
+        let h = hash2((x / 2) as u32, (y / 2) as u32, 181);
+        if h % 7 == 0 {
+            [248, 226, 98, 255]
+        } else if h % 9 == 1 {
+            [245, 248, 252, 255]
+        } else if h % 5 == 2 {
+            noise_rgb([74, 134, 48], x, y, 182, 16)
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    // 123: Pink Petals (cutout cherry blossom petals on transparent background)
+    fill_tile(&mut buf, 123, |x, y| {
+        let h = hash2((x / 2) as u32, (y / 2) as u32, 183);
+        if h % 5 == 0 {
+            noise_rgb([244, 176, 206], x, y, 184, 18)
+        } else if h % 11 == 1 {
+            noise_rgb([78, 136, 52], x, y, 185, 14)
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    // 124: Podzol Top (warm pine-needle forest floor)
+    fill_tile(&mut buf, 124, |x, y| {
+        if hash2(x as u32, y as u32, 186) % 5 == 0 {
+            noise_rgb([142, 92, 42], x, y, 187, 18)
+        } else {
+            noise_rgb([102, 68, 36], x, y, 188, 18)
+        }
+    });
+
+    // 125: Dirt Path Top (compacted golden-brown path)
+    fill_tile(&mut buf, 125, |x, y| noise_rgb([162, 136, 84], x, y, 189, 16));
+
+    // 126: Coarse Dirt (pebbly darker dirt)
+    fill_tile(&mut buf, 126, |x, y| {
+        if hash2(x as u32, y as u32, 190) % 7 == 0 {
+            [114, 108, 102, 255]
+        } else {
+            noise_rgb([118, 84, 58], x, y, 191, 20)
+        }
+    });
+
+    // 127: Lily Pad (cutout notched disc on transparent background)
+    fill_tile(&mut buf, 127, |x, y| {
+        let dx = x as i32 - 7;
+        let dy = y as i32 - 7;
+        let in_disc = dx * dx + dy * dy <= 44;
+        let notch = dx > 1 && dy.abs() <= 1;
+        if in_disc && !notch {
+            noise_rgb([182, 212, 152], x, y, 192, 14)
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
     buf
 }

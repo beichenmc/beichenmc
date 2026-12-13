@@ -108,6 +108,11 @@ fn region_bitmap_agrees_with_full_chunk_load() {
     current.remove("blending_data");
     let mut legacy = current.clone();
     legacy.put_int("DataVersion", 4790);
+    // Slot 2 (`at(2)`) stores the legacy record: its embedded coordinates
+    // must be the slot's true position, or the full load rightly rejects
+    // it as another chunk's record (`decode_stored_chunk` validation).
+    legacy.put_int("xPos", at(2).x);
+    legacy.put_int("zPos", at(2).z);
     let mut corrupt = nbt.clone();
     let mut section = Compound::new();
     section.put_byte("Y", 0);

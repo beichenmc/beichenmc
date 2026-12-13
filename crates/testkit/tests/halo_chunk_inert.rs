@@ -129,7 +129,7 @@ fn boot() -> (TestServer, i32, FakeClient) {
 
     {
         let world = &mut srv.server.overworld_mut().world;
-        world.on_io_resp(IoResp::Loaded { pos: CENTER, chunk: Some(centre), error: None });
+        world.on_io_resp(IoResp::Loaded { sky_top: None, pos: CENTER, chunk: Some(centre), error: None });
     }
     // The ring request runs in the post-processing drain, which the server
     // budgets by wall-clock time (`promote_budget.affordable`, `server.rs`).
@@ -155,6 +155,7 @@ fn boot() -> (TestServer, i32, FakeClient) {
             let pos = ChunkPos::new(CENTER.x + dx, CENTER.z + dz);
             let chunk = if pos == HALO { halo_chunk.take().expect("halo chunk") } else { Chunk::new(pos, HeightRange::OVERWORLD) };
             srv.server.overworld_mut().world.on_io_resp(IoResp::Loaded {
+                sky_top: None,
                 pos,
                 chunk: Some(chunk),
                 error: None,
@@ -329,6 +330,10 @@ fn a_view_request_makes_the_ring_support_chunk_tick() {
     let (mut srv, mob, _c) = boot();
     assert!(!srv.server.overworld().world.is_ticking(HALO));
     srv.server.overworld_mut().world.request_load(HALO);
+    assert!(
+        !srv.server.overworld().world.is_ticking(HALO),
+        "queued Full halo upgrade stays non-ticking until on_promoted commits"
+    );
     srv.tick();
     assert!(
         srv.server.overworld().world.is_ticking(HALO),

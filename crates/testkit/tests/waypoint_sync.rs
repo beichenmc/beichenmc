@@ -191,3 +191,122 @@ fn a_moved_transmitter_is_silent_and_the_locator_gate_covers_all_watchers() {
     assert!(waypoint_packets(&mut alpha, &mut srv).is_empty(), "stationary ticks must send nothing to alpha");
     assert!(waypoint_packets(&mut beta, &mut srv).is_empty(), "stationary ticks must send nothing to beta");
 }
+
+/// Exercises every server-side transmitter mutation path (teleport, spectator gamemode,
+/// `/attribute` transmit range, carved pumpkin helmet, `/waypoint modify`, `hideEntity`,
+/// dimension change, and leave/rejoin) against `on_move`'s dense `TransmitterSnap` cache.
+/// Debug builds additionally assert bit-for-bit snapshot equivalence on every `on_move`.
+#[test]
+fn cached_transmitter_snaps_stay_synced_across_all_mutations() {
+    let mut srv = TestServer::new().expect("boot");
+    let mut watcher = FakeClient::connect(&mut srv, "SnapWatch");
+    let mut subject = FakeClient::connect(&mut srv, "SnapSubj");
+    srv.tick_n(3);
+    let _ = waypoint_packets(&mut watcher, &mut srv);
+
+    // 1. Teleport subject far away, then move watcher -> must see Azimuth TRACK (fresh pos).
+    srv.tp("SnapSubj", 500.5, 70.0, 0.5);
+    srv.tp("SnapWatch", 0.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Track && matches!(p.kind, WaypointKind::Azimuth { .. })),
+        "expected Azimuth TRACK after teleport: {pkts:?}"
+    );
+
+    // 2. Switch subject to spectator WITHOUT ticking first, then move watcher -> must UNTRACK.
+    let _ = srv.cmd("gamemode spectator SnapSubj");
+    srv.tp("SnapWatch", 1.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Untrack),
+        "spectator subject must UNTRACK on watcher move: {pkts:?}"
+    );
+
+    // Back to survival -> watcher move must re-TRACK.
+    let _ = srv.cmd("gamemode survival SnapSubj");
+    srv.tp("SnapWatch", 2.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Track),
+        "returning to survival must re-TRACK on watcher move: {pkts:?}"
+    );
+
+    // 3. `/attribute` finite transmit range (100 blocks < 500 distance) -> must UNTRACK on watcher move.
+    let _ = srv.cmd("attribute SnapSubj minecraft:waypoint_transmit_range base set 100");
+    srv.tp("SnapWatch", 3.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Untrack),
+        "reduced transmit_range must UNTRACK far subject: {pkts:?}"
+    );
+
+    // Reset transmit range -> watcher move must re-TRACK.
+    let _ = srv.cmd("attribute SnapSubj minecraft:waypoint_transmit_range base reset");
+    srv.tp("SnapWatch", 4.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Track),
+        "reset transmit_range must re-TRACK far subject: {pkts:?}"
+    );
+
+    // 4. Equip carved pumpkin helmet -> hides transmitter; remove -> restores transmitter.
+    let _ = srv.cmd("item replace entity SnapSubj armor.head with minecraft:carved_pumpkin");
+    srv.tick_n(2);
+    srv.tp("SnapWatch", 5.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Untrack),
+        "carved pumpkin helmet must UNTRACK subject: {pkts:?}"
+    );
+
+    let _ = srv.cmd("item replace entity SnapSubj armor.head with minecraft:air");
+    srv.tick_n(2);
+    srv.tp("SnapWatch", 6.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Track),
+        "removing carved pumpkin must re-TRACK subject: {pkts:?}"
+    );
+
+    // 5. `/waypoint modify` icon style + color -> UNTRACK + TRACK, followed by clean move.
+    let _ = srv.cmd("waypoint modify SnapSubj color red");
+    let _ = srv.cmd("waypoint modify SnapSubj style set minecraft:bowtie");
+    srv.tick_n(1);
+    let _ = waypoint_packets(&mut watcher, &mut srv);
+    srv.tp("SnapWatch", 7.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let _ = waypoint_packets(&mut watcher, &mut srv);
+
+    // 6. Dimension change to Nether and back.
+    let _ = srv.cmd("execute in minecraft:the_nether run tp SnapSubj 0 70 0");
+    srv.tick_n(2);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Untrack),
+        "dimension change must UNTRACK subject in old level: {pkts:?}"
+    );
+
+    let _ = srv.cmd("execute in minecraft:overworld run tp SnapSubj 500.5 70 0.5");
+    srv.tick_n(2);
+    srv.tp("SnapWatch", 8.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let pkts = waypoint_packets(&mut watcher, &mut srv);
+    assert!(
+        pkts.iter().any(|p| p.operation == Operation::Track),
+        "returning to overworld must re-TRACK subject: {pkts:?}"
+    );
+
+    // 7. Quit leaves no stale snapshot.
+    subject.quit(&mut srv);
+    srv.tick_n(1);
+    srv.tp("SnapWatch", 9.5, 70.0, 0.5);
+    srv.tick_n(1);
+    let _ = waypoint_packets(&mut watcher, &mut srv);
+}

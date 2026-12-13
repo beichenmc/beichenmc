@@ -151,3 +151,128 @@ pub fn accept_move(
     }
     (!fail || old_collides) && !anything_new
 }
+
+/// Declared key state from a real `ServerboundPlayerInput` packet (the
+/// `Input` record's seven flags). Written ONLY by that packet (and, for
+/// Bedrock, mirrored from the per-tick `PlayerAuthInput` live flags):
+/// sprint commands (`START_SPRINTING`/`STOP_SPRINTING`) must never
+/// overwrite it — the command moves the actual sprinting state
+/// (`setSprinting`), the declared sprint bit is the sprint KEY.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerDeclaredInput {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub shift: bool,
+    pub sprint: bool,
+}
+
+/// One accepted client movement packet snapshot, buffered on the player
+/// until the client-tick boundary (`ClientTickEnd`) for modern Java
+/// clients (>= 1.21.2, protocol 768+, which send `ClientTickEnd` every
+/// tick). `tick`/`ts_us` are captured at packet time so a deferred
+/// evaluation keeps the server-tick field and packet cadence of the
+/// packet that carried the move (knockback consumption windows key off
+/// the tick). Rotation/status-only packets carry `has_pos == false` and
+/// must never advance movement prediction; `has_rot == false` packets
+/// must never feed a fresh rotation sample.
+#[derive(Clone, Debug)]
+pub struct AcPendingMove {
+    pub prev_pos: Vec3,
+    pub pos: Vec3,
+    pub y_rot: f32,
+    pub x_rot: f32,
+    pub on_ground: bool,
+    pub has_pos: bool,
+    pub has_rot: bool,
+    /// Actual sprinting state (shared `SPRINTING` flag) at packet time.
+    pub sprinting: bool,
+    /// Authoritative sneak input at packet time (the same flag the
+    /// sneak edge-backoff sim reads).
+    pub sneaking: bool,
+    /// Trial pose the server validated this move with.
+    pub pose_id: i32,
+    /// Level the move was captured on; a level switch makes it stale.
+    pub level: beichen_world::LevelId,
+    /// Server tick at packet time (`ClientMove.tick`).
+    pub tick: u64,
+    /// Anticheat monotonic timestamp at packet time.
+    pub ts_us: u64,
+    /// Solid entity colliders the server physics validated this move
+    /// against (boats/shulkers), captured during the accepted move so
+    /// the deferred evaluation never re-queries entity colliders.
+    pub extra_boxes: Vec<Aabb>,
+}
+
+/// Whether a positional move from a modern (tick-ending) client may be
+/// deferred to its `ClientTickEnd`. Deferred evaluation syncs the
+/// anticheat feed to client-tick boundaries (one feed per tick, with
+/// the tick's `PlayerInput` transitions already applied). When the
+/// engine may set back this player (per-check mitigation gating),
+/// positional moves evaluate immediately: a deferred setback would
+/// land after movement plugin effects for the same packet.
+pub const fn ac_should_defer_positional(modern_client_tick: bool, may_setback: bool) -> bool {
+    modern_client_tick && !may_setback
+}
+
+/// Whether a buffered move can no longer be evaluated: a connection
+/// teleport is awaiting its ack (the authoritative position was reset
+/// under the claim), or the player switched levels since capture.
+pub fn ac_pending_is_stale(
+    pending: &AcPendingMove,
+    level: beichen_world::LevelId,
+    awaiting_teleport: bool,
+) -> bool {
+    awaiting_teleport || pending.level != level
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(level: beichen_world::LevelId) -> AcPendingMove {
+        AcPendingMove {
+            prev_pos: Vec3::new(0.0, 64.0, 0.0),
+            pos: Vec3::new(0.2, 64.0, 0.0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            on_ground: true,
+            has_pos: true,
+            has_rot: true,
+            sprinting: false,
+            sneaking: false,
+            pose_id: pose::STANDING,
+            level,
+            tick: 7,
+            ts_us: 1_000,
+            extra_boxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deferral_is_modern_clients_only_and_never_when_setback_may_fire() {
+        assert!(ac_should_defer_positional(true, false));
+        assert!(
+            !ac_should_defer_positional(true, true),
+            "may-setback evaluates positional moves immediately"
+        );
+        assert!(
+            !ac_should_defer_positional(false, false),
+            "legacy/Bedrock clients never defer"
+        );
+        assert!(!ac_should_defer_positional(false, true));
+    }
+
+    #[test]
+    fn pending_move_goes_stale_on_teleport_ack_or_level_switch() {
+        let overworld = beichen_world::LevelId::OVERWORLD;
+        let other = beichen_world::LevelId(1);
+        let mv = pending(overworld);
+        assert!(!ac_pending_is_stale(&mv, overworld, false));
+        assert!(ac_pending_is_stale(&mv, overworld, true), "awaiting a teleport ack");
+        assert!(ac_pending_is_stale(&mv, other, false), "level switched since capture");
+    }
+
+}

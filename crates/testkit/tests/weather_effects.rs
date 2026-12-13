@@ -147,3 +147,57 @@ fn rain_puts_out_an_exposed_fire_but_not_on_netherrack() {
         "the exposed fire on stone is rained out (got {stone_fire})"
     );
 }
+
+#[test]
+fn burning_player_is_extinguished_in_open_rain_but_not_under_roof() {
+    let (mut srv, mut c) = boot();
+    srv.cmd("weather rain 400");
+    srv.cmd("fill 2 201 0 2 220 0 minecraft:air");
+    srv.cmd("fill 5 201 0 5 220 0 minecraft:air");
+    srv.cmd("fill 5 205 0 5 205 0 minecraft:stone");
+    srv.tick_n(4);
+
+    let level = lvl_id(&srv);
+    let sea = srv.server.level(level).spec.sea_level;
+    let raining = srv.server.overworld().world.weather.raining;
+    assert!(raining);
+
+    // Direct bare-World helper agrees with LevelAccess helper on open vs roofed cells.
+    let open = BlockPos::new(2, 201, 0);
+    let roofed = BlockPos::new(5, 201, 0);
+    assert!(beichen_world::weather::is_raining_at_world(
+        &srv.server.level(level).world,
+        raining,
+        open,
+        sea,
+    ));
+    assert!(!beichen_world::weather::is_raining_at_world(
+        &srv.server.level(level).world,
+        raining,
+        roofed,
+        sea,
+    ));
+
+    // Burning player under roof stays on fire.
+    let eid = srv.eid(N);
+    srv.tp(N, 5.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    srv.player_mut(N).fire_ticks = 120;
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert!(
+        srv.player(N).fire_ticks > 0,
+        "player under stone roof stays on fire in rain"
+    );
+
+    // Burning player under open sky is extinguished by rain without populating probe_scratch.
+    srv.tp(N, 2.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    srv.player_mut(N).fire_ticks = 120;
+    beichen_server::gameplay::health::tick_player(&mut srv.server, eid);
+    assert_eq!(
+        srv.player(N).fire_ticks,
+        0,
+        "burning player in open rain is extinguished"
+    );
+    assert!(srv.server.0.worlds.probe_scratch.is_empty());
+}

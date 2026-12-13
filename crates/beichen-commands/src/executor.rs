@@ -568,6 +568,23 @@ impl Dispatcher {
             ctx.server.request_stop();
             Ok(())
         });
+
+        // /hotrestart — deliberately takes NO binary argument. The standby
+        // binary is chosen only by the supervisor's trusted configuration
+        // (`--supervise --upgrade-binary` / `supervisor upgrade` on PID 1
+        // stdin); an in-game caller must never select an executable for
+        // PID 1 to spawn. `/hotrestart <path>` simply fails to parse.
+        let hotrestart = self.literal("hotrestart");
+        self.on(hotrestart, 4, |ctx| {
+            let caller = ctx.source_name;
+            match ctx.server.request_hot_restart(caller) {
+                Ok(msg) => {
+                    ctx.output.push(msg);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        });
         // World-mutation commands (/setblock, /fill) — world_cmds.rs (W1).
         world_cmds::register(self);
         // /item replace — item_cmds.rs (ItemCommands).

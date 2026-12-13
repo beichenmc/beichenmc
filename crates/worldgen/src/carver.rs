@@ -14,7 +14,9 @@
 //! through `ProtoChunkSections::set_surface_block`, which updates both WG
 //! heightmaps exactly like `ChunkAccess.setBlockState(..., false)`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use mc_random::{RandomSource, WorldgenRandom};
 use rustc_hash::FxHasher;
@@ -1523,7 +1525,7 @@ fn build_carver_plan(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CarverPlanKey {
     seed: i64,
     config_hash: u64,
@@ -1543,6 +1545,8 @@ const CARVER_SHARD_GEN: usize = 16;
 /// target chunks within `±8` chunks whose chunk-AABB overlaps the tunnel/canyon.
 pub struct CarverCache {
     shards: Box<[parking_lot::Mutex<GenerationalMemo<CarverPlanKey, Arc<CarverPlan>>>; CARVER_CACHE_SHARDS]>,
+    id: u64,
+    epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for CarverCache {
@@ -1558,7 +1562,50 @@ impl CarverCache {
             .collect();
         Self {
             shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+            id: crate::random_state::next_shared_cache_id(),
+            epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Unique, never-reused identity of this cache instance. Worker-local
+    /// front entries are tagged with it, so they can never alias a later
+    /// cache that happens to reuse this one's address.
+    pub fn cache_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Invalidation epoch: bumped by [`Self::clear_and_shrink`] before any
+    /// shard is emptied. A [`CarverLocalCache`] entry tagged with an older
+    /// epoch is stale and must miss.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Total plans across all shards. Locks every shard; for reports and
+    /// maintenance only, never the hot path.
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Empties every shard (a fresh memo per shard, so the old buckets are
+    /// freed rather than merely cleared) after bumping the epoch — the bump
+    /// comes first, so a racing local-cache lookup can only observe the new
+    /// epoch or already-stale entries, never a half-cleared cache. Returns
+    /// the number of plans dropped. Plans are pure functions of
+    /// seed/config/source and are rebuilt identically on the next miss.
+    pub fn clear_and_shrink(&self) -> usize {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let mut dropped = 0usize;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock();
+            dropped += guard.len();
+            *guard = GenerationalMemo::new(CARVER_SHARD_GEN);
+        }
+        dropped
     }
 
     #[inline(always)]
@@ -1570,9 +1617,62 @@ impl CarverCache {
         ((h ^ (h >> 16)) as usize) & (CARVER_CACHE_SHARDS - 1)
     }
 
+    /// Shared lookup/build core: on a shard hit the stored `Arc` is cloned
+    /// only when `want_plan` accepts the plan (checked by reference under
+    /// the lock); on a build the new plan is stored in the shard (one clone
+    /// into the shard) and the built `Arc` is returned only when `want_plan`
+    /// accepts it. The build runs outside the shard lock, so a slow first
+    /// build of one source chunk does not stall lookups of other chunks in
+    /// the shard.
+    fn fetch_plan(
+        &self,
+        key: CarverPlanKey,
+        config: &ConfiguredCarver,
+        ctx: WorldGenerationContext,
+        random: &mut WorldgenRandom,
+        want_plan: impl Fn(&CarverPlan) -> bool,
+    ) -> Option<Arc<CarverPlan>> {
+        let shard = &self.shards[Self::shard_idx(key.source_x, key.source_z, key.index)];
+        let timing = crate::chunkgen::cache::timing_enabled();
+        let t0 = timing.then(Instant::now);
+        let lock_ns = |t0: Option<Instant>| t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        {
+            let mut guard = shard.lock();
+            let waited_ns = lock_ns(t0);
+            if let Some(plan) = guard.get(&key) {
+                if timing {
+                    crate::chunkgen::cache::record_carver_shared(true, waited_ns);
+                }
+                return want_plan(plan).then(|| Arc::clone(plan));
+            }
+            if timing {
+                crate::chunkgen::cache::record_carver_shared(false, waited_ns);
+            }
+        }
+        let plan = Arc::new(build_carver_plan(config, ctx, random, (key.source_x, key.source_z)));
+        shard.lock().insert(key, Arc::clone(&plan));
+        want_plan(&plan).then_some(plan)
+    }
+
+    /// Look up or build the plan for `key`, returning the plan whether or
+    /// not it overlaps any particular target (the caller checks
+    /// [`CarverPlan::overlaps`]).
+    fn get_plan(
+        &self,
+        key: CarverPlanKey,
+        config: &ConfiguredCarver,
+        ctx: WorldGenerationContext,
+        random: &mut WorldgenRandom,
+    ) -> Arc<CarverPlan> {
+        self.fetch_plan(key, config, ctx, random, |_| true)
+            .expect("fetch_plan with an always-true predicate returns the plan")
+    }
+
     /// Look up or build the plan for `(source_x, source_z, index)` and return it
-    /// ONLY if its union chunk-AABB overlaps `(pos_x, pos_z)`. Non-overlapping cache
-    /// hits return `None` without cloning the `Arc`.
+    /// ONLY if its union chunk-AABB overlaps `(pos_x, pos_z)`. The overlap
+    /// test runs on the stored plan by reference, so a non-overlapping
+    /// shared hit neither clones nor drops an `Arc`.
+    #[cfg(test)]
     fn get_overlapping(
         &self,
         key: CarverPlanKey,
@@ -1582,21 +1682,158 @@ impl CarverCache {
         ctx: WorldGenerationContext,
         random: &mut WorldgenRandom,
     ) -> Option<Arc<CarverPlan>> {
-        let shard = &self.shards[Self::shard_idx(key.source_x, key.source_z, key.index)];
-        {
-            let mut guard = shard.lock();
-            if let Some(plan) = guard.get(&key) {
-                return if plan.overlaps(pos_x, pos_z) {
-                    Some(Arc::clone(plan))
-                } else {
-                    None
-                };
+        self.fetch_plan(key, config, ctx, random, |plan| plan.overlaps(pos_x, pos_z))
+    }
+}
+
+/// Bounded worker-local front cache for [`CarverCache`] (`RandomState` is
+/// per worker thread, so this needs no lock).
+///
+/// `apply_carvers` replays the same source chunks' plans for up to 17×17
+/// neighbouring targets, and the spatially-close targets a worker walks in
+/// succession reuse the same sources again — each shared lookup used to pay
+/// a shard mutex + hash. This direct-mapped front cache absorbs those
+/// repeats: the slot index is only a placement hint, and a hit requires the
+/// slot's full [`CarverPlanKey`] tag to equal the queried key *and* the
+/// owning cache's id and epoch to match, so a hash collision, a swapped-in
+/// cache, or a maintenance clear can never alias a stale plan into a
+/// replay. A collision simply misses (and replaces the slot); correctness
+/// never depends on the hash. `CARVER_LOCAL_SLOTS` bounds the memory at
+/// ~1024 plans' `Arc`s per worker regardless of walk length.
+#[derive(Clone)]
+struct CarverLocalSlot {
+    key: CarverPlanKey,
+    cache_id: u64,
+    epoch: u64,
+    plan: Arc<CarverPlan>,
+}
+
+pub const CARVER_LOCAL_SLOTS: usize = 1024;
+
+pub struct CarverLocalCache {
+    slots: Box<[Option<CarverLocalSlot>]>,
+    hits: u64,
+    misses: u64,
+}
+
+impl CarverLocalCache {
+    pub fn new() -> Self {
+        Self {
+            slots: vec![None; CARVER_LOCAL_SLOTS].into_boxed_slice(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn slot_idx(key: &CarverPlanKey) -> usize {
+        // Mix every key field (seed and config fingerprint included) so
+        // distinct carvers/seeds for one source chunk do not systematically
+        // evict each other. Placement only — the full key is the tag.
+        let mut h = (key.source_x as u32).wrapping_mul(0x9E37_79B1)
+            ^ (key.source_z as u32).wrapping_mul(0x85EB_CA77)
+            ^ (key.index as u32).wrapping_mul(0xC2B2_AE35)
+            ^ (key.seed as u64).rotate_left(23) as u32
+            ^ (key.config_hash as u64).rotate_left(41) as u32
+            ^ ((key.min_gen_y as u16) as u32).wrapping_mul(0x27D4_EB2F)
+            ^ ((key.gen_depth as u16) as u32).wrapping_mul(0x1656_667B)
+            ^ ((key.sea_level as u16) as u32).wrapping_mul(0x85EB_CA77);
+        h ^= h >> 16;
+        (h as usize) & (CARVER_LOCAL_SLOTS - 1)
+    }
+
+    /// The locally held plan for `key` iff the slot's full tag matches and
+    /// the entry belongs to `cache_id` at `epoch`. Any other outcome is a
+    /// miss (counted); there is no partial/evicted distinction. Returns a
+    /// reference into the slot: callers must test
+    /// [`CarverPlan::overlaps`] on it before cloning, so a non-overlapping
+    /// hit neither clones nor drops an `Arc`.
+    fn get_ref(
+        &mut self,
+        key: &CarverPlanKey,
+        cache_id: u64,
+        epoch: u64,
+    ) -> Option<&Arc<CarverPlan>> {
+        let timing = crate::chunkgen::cache::timing_enabled();
+        let slot = &self.slots[Self::slot_idx(key)];
+        match slot {
+            Some(s) if s.key == *key && s.cache_id == cache_id && s.epoch == epoch => {
+                self.hits += 1;
+                if timing {
+                    crate::chunkgen::cache::record_carver_local(true);
+                }
+                Some(&s.plan)
+            }
+            _ => {
+                self.misses += 1;
+                if timing {
+                    crate::chunkgen::cache::record_carver_local(false);
+                }
+                None
             }
         }
-        let plan = Arc::new(build_carver_plan(config, ctx, random, (key.source_x, key.source_z)));
-        let overlaps = plan.overlaps(pos_x, pos_z);
-        shard.lock().insert(key, Arc::clone(&plan));
-        if overlaps { Some(plan) } else { None }
+    }
+
+    fn insert(&mut self, key: CarverPlanKey, cache_id: u64, epoch: u64, plan: Arc<CarverPlan>) {
+        self.slots[Self::slot_idx(&key)] = Some(CarverLocalSlot { key, cache_id, epoch, plan });
+    }
+
+    /// Drops every local entry (counters kept). Maintenance does not need
+    /// this — the epoch bump on the shared cache invalidates lazily — but a
+    /// caller rotating caches wholesale can force it.
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            *slot = None;
+        }
+    }
+
+    /// `(hits, misses)` since construction.
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    /// Occupied slots (scans the table; reports/tests only).
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Local front for [`CarverCache::get_plan`]: look up or build the plan
+    /// for `key` and return it ONLY if its union chunk-AABB overlaps
+    /// `(pos_x, pos_z)`. A tagged local hit tests overlap on the slot's plan
+    /// by reference and clones the `Arc` only for an overlapping hit, so
+    /// the (majority) non-overlapping hits in a 17x17 neighbourhood neither
+    /// clone nor drop an `Arc`. A miss goes to the shared cache and stores
+    /// the plan locally — whether or not it overlaps this target, so later
+    /// targets still hit locally — under the shared cache's *current*
+    /// id/epoch (re-read after the shared lookup, so the stored tag never
+    /// predates a clear that raced the build).
+    fn get_or_plan_overlapping(
+        &mut self,
+        cache: &CarverCache,
+        key: CarverPlanKey,
+        pos_x: i32,
+        pos_z: i32,
+        config: &ConfiguredCarver,
+        ctx: WorldGenerationContext,
+        random: &mut WorldgenRandom,
+    ) -> Option<Arc<CarverPlan>> {
+        if let Some(plan) = self.get_ref(&key, cache.cache_id(), cache.epoch()) {
+            return plan.overlaps(pos_x, pos_z).then(|| Arc::clone(plan));
+        }
+        let plan = cache.get_plan(key, config, ctx, random);
+        let overlapping = plan.overlaps(pos_x, pos_z);
+        self.insert(key, cache.cache_id(), cache.epoch(), Arc::clone(&plan));
+        overlapping.then_some(plan)
+    }
+}
+
+impl Default for CarverLocalCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1752,6 +1989,7 @@ pub fn apply_carvers_traced(
     carvers_by_biome: &[Vec<ConfiguredCarver>],
     trace: Option<&mut Vec<CarveRun>>,
 ) -> CarvingMask {
+    let stage_t0 = crate::chunkgen::cache::timing_enabled().then(Instant::now);
     let mut random = WorldgenRandom::new(RandomSource::create(0));
     let ctx = WorldGenerationContext { min_gen_y: chunk.gen_min_y, gen_depth: chunk.gen_depth, sea_level: system.get_sea_level() };
     // `new CarvingMask(context.getMinGenY() + 1, maxY)` with
@@ -1763,6 +2001,10 @@ pub fn apply_carvers_traced(
     let pos_x = chunk.chunk_x;
     let pos_z = chunk.chunk_z;
     let mut trace = trace;
+    // One `Arc` clone for the whole 17×17 neighbourhood: the worker-local
+    // front (`rs.carver_local`) is borrowed mutably per lookup, so the
+    // shared cache is taken by value here rather than through `rs`.
+    let carver_cache = Arc::clone(&rs.carver_cache);
 
     for dx in -8..=8 {
         for dz in -8..=8 {
@@ -1800,7 +2042,8 @@ pub fn apply_carvers_traced(
                             gen_depth: ctx.gen_depth as i16,
                             sea_level: ctx.sea_level as i16,
                         };
-                        if let Some(plan) = rs.carver_cache.get_overlapping(
+                        if let Some(plan) = rs.carver_local.get_or_plan_overlapping(
+                            &carver_cache,
                             key,
                             pos_x,
                             pos_z,
@@ -1872,6 +2115,9 @@ pub fn apply_carvers_traced(
             noise_chunk,
         };
         apply_carving_mask(&mut env, chunk, &mask);
+    }
+    if let Some(t0) = stage_t0 {
+        crate::chunkgen::cache::record_carver_stage(t0.elapsed().as_nanos() as u64);
     }
     mask
 }
@@ -2105,5 +2351,393 @@ mod anchor_sea_level_tests {
             }
         }
         assert!(non_empty_chunks > 0, "expected at least one carved chunk");
+    }
+}
+
+#[cfg(test)]
+mod local_front_tests {
+    use super::*;
+
+    fn test_key(source_x: i32, source_z: i32, index: u16) -> CarverPlanKey {
+        CarverPlanKey {
+            seed: 332303982,
+            config_hash: 0x1234_5678_9ABC_DEF0,
+            source_x,
+            source_z,
+            index,
+            min_gen_y: -64,
+            gen_depth: 384,
+            sea_level: 63,
+        }
+    }
+
+    fn dummy_plan() -> Arc<CarverPlan> {
+        Arc::new(CarverPlan {
+            aabb: ChunkAabb { min_cx: 0, max_cx: 0, min_cz: 0, max_cz: 0 },
+            kind: CarverPlanKind::Cave(Vec::new()),
+        })
+    }
+
+    fn cave_test_config() -> ConfiguredCarver {
+        let doc = serde_json::json!({
+            "type": "minecraft:cave",
+            "probability": 1.0,
+            "y": {"type": "minecraft:uniform", "min_inclusive": {"absolute": -40},
+                  "max_inclusive": {"absolute": 40}},
+            "count": 30,
+            "thickness": 1.0,
+            "room_vertical_radius_multiplier": 1.0,
+            "horizontal_radius_multiplier": 1.0,
+            "vertical_radius_multiplier": 1.0,
+            "floor_level": -0.7
+        });
+        parse_configured_carver(&doc).expect("cave carver doc parses")
+    }
+
+    const TEST_CTX: WorldGenerationContext =
+        WorldGenerationContext { min_gen_y: -64, gen_depth: 384, sea_level: 63 };
+
+    /// Two distinct keys placed in the same direct-mapped slot must never
+    /// alias: the second insert evicts the first, and a lookup for the
+    /// evicted key misses instead of returning the wrong plan.
+    #[test]
+    fn slot_collision_never_aliases_a_plan() {
+        // Deterministic search for a colliding pair (1024 slots; a few
+        // dozen probes by birthday).
+        let mut seen: std::collections::HashMap<usize, CarverPlanKey> = std::collections::HashMap::new();
+        let (a, b) = (0..100_000)
+            .map(|x| test_key(x, 7, 0))
+            .fold(None, |found, k| {
+                if found.is_some() {
+                    return found;
+                }
+                match seen.get(&CarverLocalCache::slot_idx(&k)) {
+                    Some(&prev) if prev != k => Some((prev, k)),
+                    _ => {
+                        seen.insert(CarverLocalCache::slot_idx(&k), k);
+                        None
+                    }
+                }
+            })
+            .expect("a colliding key pair exists within 100k probes");
+        assert_eq!(CarverLocalCache::slot_idx(&a), CarverLocalCache::slot_idx(&b));
+        assert_ne!(a, b);
+
+        let plan_a = dummy_plan();
+        let plan_b = dummy_plan();
+        let mut local = CarverLocalCache::new();
+        local.insert(a, 1, 0, Arc::clone(&plan_a));
+        assert!(local.get_ref(&b, 1, 0).is_none(), "colliding key B must miss, not alias A's plan");
+        local.insert(b, 1, 0, Arc::clone(&plan_b));
+        assert!(local.get_ref(&a, 1, 0).is_none(), "evicted key A must miss after B took the slot");
+        let hit = local.get_ref(&b, 1, 0).expect("B still resident");
+        assert!(Arc::ptr_eq(hit, &plan_b), "hit returns B's own plan");
+        assert_eq!(local.stats(), (1, 2));
+    }
+
+    /// Full-tag safety: a different seed/config/index with the same source
+    /// chunk is a different plan — even if it lands in the same slot, the
+    /// tag comparison is what decides, so a hand-placed entry under one
+    /// key never satisfies a lookup for another.
+    #[test]
+    fn different_key_fields_never_hit() {
+        let mut local = CarverLocalCache::new();
+        let base = test_key(3, -5, 1);
+        let plan = dummy_plan();
+        local.insert(base, 1, 0, Arc::clone(&plan));
+        for other in [
+            CarverPlanKey { seed: base.seed + 1, ..base },
+            CarverPlanKey { config_hash: base.config_hash ^ 1, ..base },
+            CarverPlanKey { index: base.index + 1, ..base },
+            CarverPlanKey { min_gen_y: base.min_gen_y + 1, ..base },
+            CarverPlanKey { gen_depth: base.gen_depth - 1, ..base },
+            CarverPlanKey { sea_level: base.sea_level + 1, ..base },
+        ] {
+            // Force the other key into base's slot to isolate the tag check
+            // from placement: if it still misses, the tag did the work.
+            let idx = CarverLocalCache::slot_idx(&other);
+            local.slots[idx] = Some(CarverLocalSlot {
+                key: base,
+                cache_id: 1,
+                epoch: 0,
+                plan: Arc::clone(&plan),
+            });
+            assert!(local.get_ref(&other, 1, 0).is_none(), "{other:?} must not hit base's entry");
+        }
+    }
+
+    /// Stale-epoch and wrong-owner entries miss: after the shared cache is
+    /// cleared (epoch bump) or a different cache is asked about (id
+    /// mismatch), a previously inserted local entry must not be served.
+    #[test]
+    fn stale_epoch_and_wrong_owner_miss() {
+        let shared = CarverCache::new();
+        let mut local = CarverLocalCache::new();
+        let key = test_key(1, 2, 0);
+        let plan = dummy_plan();
+        local.insert(key, shared.cache_id(), shared.epoch(), Arc::clone(&plan));
+        assert!(local.get_ref(&key, shared.cache_id(), shared.epoch()).is_some());
+
+        // Wrong owner id (a different cache instance, same epoch number).
+        assert!(local.get_ref(&key, shared.cache_id() + 1_000_000, shared.epoch()).is_none());
+
+        // Maintenance clear bumps the epoch: the same entry is now stale.
+        assert_eq!(shared.clear_and_shrink(), 0, "nothing was inserted into the shared cache");
+        assert!(local.get_ref(&key, shared.cache_id(), shared.epoch()).is_none(), "pre-clear entry must miss");
+        let (_, misses) = local.stats();
+        assert_eq!(misses, 2);
+    }
+
+    /// End to end through a real carver config: first
+    /// `get_or_plan_overlapping` builds into the shared cache, the second
+    /// is a local hit (no rebuild), a shared clear forces a rebuild on
+    /// the next lookup, and the rebuilt plan replays to the same mask as
+    /// the direct carve.
+    #[test]
+    fn local_front_serves_rebuilds_and_replay_after_clear() {
+        let doc = serde_json::json!({
+            "type": "minecraft:cave",
+            "probability": 1.0,
+            "y": {"type": "minecraft:uniform", "min_inclusive": {"absolute": -40},
+                  "max_inclusive": {"absolute": 40}},
+            "count": 30,
+            "thickness": 1.0,
+            "room_vertical_radius_multiplier": 1.0,
+            "horizontal_radius_multiplier": 1.0,
+            "vertical_radius_multiplier": 1.0,
+            "floor_level": -0.7
+        });
+        let config = parse_configured_carver(&doc).expect("cave carver doc parses");
+        let ctx = WorldGenerationContext { min_gen_y: -64, gen_depth: 384, sea_level: 63 };
+        let shared = CarverCache::new();
+        let mut local = CarverLocalCache::new();
+        let key = test_key(0, 0, 0);
+        let mut random = WorldgenRandom::new(RandomSource::create(0));
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+
+        // First lookup: local miss -> shared build.
+        let p1 = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, ctx, &mut random)
+            .expect("the plan overlaps its source chunk");
+        assert_eq!(shared.len(), 1);
+        assert_eq!(local.stats(), (0, 1));
+        // Second: local hit, same Arc, shared untouched.
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let p2 = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, ctx, &mut random)
+            .expect("the plan overlaps its source chunk");
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(local.stats(), (1, 1));
+
+        // Replay parity for the locally served plan at its source chunk.
+        let max_y = ctx.min_gen_y + ctx.gen_depth - 1 - 7;
+        let mut mask_local = CarvingMask::new(ctx.min_gen_y + 1, max_y);
+        if p2.overlaps(0, 0) {
+            p2.replay((0, 0), &mut mask_local);
+        }
+
+        // Shared clear: epoch bump makes the local entry stale; the next
+        // lookup rebuilds (new Arc) and replays identically.
+        assert_eq!(shared.clear_and_shrink(), 1);
+        assert_eq!(shared.len(), 0);
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let p3 = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, ctx, &mut random)
+            .expect("the rebuilt plan overlaps its source chunk");
+        assert!(!Arc::ptr_eq(&p1, &p3), "post-clear plan is rebuilt, not the stale local Arc");
+        assert_eq!(shared.len(), 1);
+        let mut mask_rebuilt = CarvingMask::new(ctx.min_gen_y + 1, max_y);
+        if p3.overlaps(0, 0) {
+            p3.replay((0, 0), &mut mask_rebuilt);
+        }
+        assert_eq!(mask_rebuilt.words(), mask_local.words());
+        assert!(!mask_local.is_empty(), "the test carver carves something at its source chunk");
+    }
+
+    /// The front cache is bounded: inserting many distinct keys never
+    /// grows it past `CARVER_LOCAL_SLOTS` occupied slots.
+    #[test]
+    fn local_front_stays_bounded() {
+        let mut local = CarverLocalCache::new();
+        let plan = dummy_plan();
+        for n in 0..(CARVER_LOCAL_SLOTS as i32 * 4) {
+            local.insert(test_key(n, n * 3, (n % 5) as u16), 1, 0, Arc::clone(&plan));
+        }
+        assert!(local.len() <= CARVER_LOCAL_SLOTS);
+        // Direct-mapped collisions may leave unused slots. Verify every
+        // occupied slot against its last writer, not a fullness assumption.
+        let mut expected = vec![None; CARVER_LOCAL_SLOTS];
+        for n in 0..(CARVER_LOCAL_SLOTS as i32 * 4) {
+            let key = test_key(n, n * 3, (n % 5) as u16);
+            expected[CarverLocalCache::slot_idx(&key)] = Some(key);
+        }
+        assert_eq!(local.len(), expected.iter().flatten().count());
+        for key in expected.into_iter().flatten() {
+            assert!(Arc::ptr_eq(local.get_ref(&key, 1, 0).unwrap(), &plan));
+        }
+    }
+
+    /// A non-overlapping local hit returns `None` without cloning or
+    /// dropping the plan `Arc` (strong count unchanged), while still
+    /// counting as a hit and leaving the shared cache untouched. An
+    /// overlapping hit clones exactly once.
+    #[test]
+    fn non_overlapping_local_hit_neither_clones_nor_drops_the_plan() {
+        let config = cave_test_config();
+        let shared = CarverCache::new();
+        let mut local = CarverLocalCache::new();
+        let key = test_key(0, 0, 0);
+        // The dummy plan's AABB covers only chunk (0, 0).
+        let plan = dummy_plan();
+        local.insert(key, shared.cache_id(), shared.epoch(), Arc::clone(&plan));
+        let mut random = WorldgenRandom::new(RandomSource::create(0));
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+
+        let before = Arc::strong_count(&plan);
+        assert!(
+            local
+                .get_or_plan_overlapping(&shared, key, 9, -9, &config, TEST_CTX, &mut random)
+                .is_none(),
+            "chunk (9, -9) is outside the dummy plan's AABB"
+        );
+        assert_eq!(
+            Arc::strong_count(&plan),
+            before,
+            "non-overlapping hit must not clone/drop the Arc"
+        );
+        assert_eq!(local.stats(), (1, 0), "counted as a local hit");
+        assert_eq!(shared.len(), 0, "shared cache untouched on a local hit");
+
+        let hit = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, TEST_CTX, &mut random)
+            .expect("chunk (0, 0) overlaps the dummy plan's AABB");
+        assert!(Arc::ptr_eq(&hit, &plan));
+        assert_eq!(Arc::strong_count(&plan), before + 1, "overlapping hit clones once");
+        drop(hit);
+        assert_eq!(Arc::strong_count(&plan), before);
+        assert_eq!(local.stats(), (2, 0));
+    }
+
+    /// A miss for a far-away target still builds and populates both caches
+    /// (only the returned handle is withheld), so the next lookup for the
+    /// same source is a local hit that neither rebuilds nor clones. After
+    /// a shared clear (epoch bump) the stale local entry misses again and
+    /// the rebuilt plan is a different `Arc` replaying the same mask.
+    #[test]
+    fn non_overlapping_miss_populates_caches_and_stale_epoch_misses() {
+        let config = cave_test_config();
+        let shared = CarverCache::new();
+        let mut local = CarverLocalCache::new();
+        let key = test_key(0, 0, 0);
+        let mut random = WorldgenRandom::new(RandomSource::create(0));
+
+        // First lookup from a far target: local miss -> shared build, but
+        // the plan cannot reach chunk (1000, 1000) (tunnels are a few
+        // hundred blocks long), so nothing is returned.
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        assert!(
+            local
+                .get_or_plan_overlapping(&shared, key, 1000, 1000, &config, TEST_CTX, &mut random)
+                .is_none()
+        );
+        assert_eq!(local.stats(), (0, 1));
+        assert_eq!(shared.len(), 1, "the build populated the shared cache");
+
+        // The same source at its own chunk now hits locally (populated by
+        // the non-overlapping miss above) and returns the built plan.
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let p1 = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, TEST_CTX, &mut random)
+            .expect("the plan overlaps its source chunk");
+        assert_eq!(local.stats(), (1, 1), "served from the local front, not rebuilt");
+        assert_eq!(shared.len(), 1);
+
+        // A further non-overlapping hit clones/drops nothing.
+        let before = Arc::strong_count(&p1);
+        assert!(
+            local
+                .get_or_plan_overlapping(&shared, key, 1000, 1000, &config, TEST_CTX, &mut random)
+                .is_none()
+        );
+        assert_eq!(Arc::strong_count(&p1), before);
+        assert_eq!(local.stats(), (2, 1));
+
+        // Shared clear: epoch bump makes the local entry stale; the next
+        // lookup misses, rebuilds under the new epoch, and returns a new
+        // Arc (the stale local Arc is displaced, not served).
+        assert_eq!(shared.clear_and_shrink(), 1);
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        assert!(
+            local
+                .get_or_plan_overlapping(&shared, key, 1000, 1000, &config, TEST_CTX, &mut random)
+                .is_none(),
+            "stale-epoch entry must miss even for a non-overlapping target"
+        );
+        assert_eq!(local.stats(), (2, 2));
+        assert_eq!(shared.len(), 1, "rebuild repopulated the shared cache");
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let p2 = local
+            .get_or_plan_overlapping(&shared, key, 0, 0, &config, TEST_CTX, &mut random)
+            .expect("the rebuilt plan overlaps its source chunk");
+        assert!(!Arc::ptr_eq(&p1, &p2), "post-clear plan is rebuilt, not the stale local Arc");
+        assert_eq!(local.stats(), (3, 2));
+    }
+
+    /// The shared cache itself: a non-overlapping hit returns `None`
+    /// without cloning/dropping the stored `Arc`.
+    #[test]
+    fn non_overlapping_shared_hit_neither_clones_nor_drops_the_plan() {
+        let config = cave_test_config();
+        let shared = CarverCache::new();
+        let key = test_key(0, 0, 0);
+        let mut random = WorldgenRandom::new(RandomSource::create(0));
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let p_origin = shared
+            .get_overlapping(key, 0, 0, &config, TEST_CTX, &mut random)
+            .expect("the plan overlaps its source chunk");
+        assert_eq!(shared.len(), 1);
+
+        let before = Arc::strong_count(&p_origin);
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        assert!(
+            shared.get_overlapping(key, 1000, 1000, &config, TEST_CTX, &mut random).is_none(),
+            "the built plan cannot reach chunk (1000, 1000)"
+        );
+        assert_eq!(
+            Arc::strong_count(&p_origin),
+            before,
+            "non-overlapping shared hit must not clone/drop the Arc"
+        );
+
+        random.set_large_feature_seed(key.seed, 0, 0);
+        assert!(config.is_start_chunk(&mut random));
+        let hit = shared
+            .get_overlapping(key, 0, 0, &config, TEST_CTX, &mut random)
+            .expect("the plan overlaps its source chunk");
+        assert!(Arc::ptr_eq(&hit, &p_origin));
+        assert_eq!(Arc::strong_count(&p_origin), before + 1, "overlapping hit clones once");
+    }
+
+    /// Cache identities are unique per instance (monotonic, never reused),
+    /// which is what makes the owner tag collision-safe against address
+    /// reuse after a cache is dropped.
+    #[test]
+    fn cache_ids_are_unique() {
+        let a = CarverCache::new();
+        let b = CarverCache::new();
+        assert_ne!(a.cache_id(), b.cache_id());
+        let p = crate::random_state::PrelimCache::new();
+        assert_ne!(p.cache_id(), a.cache_id());
+        assert_ne!(p.cache_id(), b.cache_id());
     }
 }
