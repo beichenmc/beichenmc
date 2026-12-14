@@ -108,24 +108,27 @@ pub(crate) fn village_view_for_golem(
     // `SectionPos.cube(SectionPos.of(this.mob), 2)` plus the
     // golem's own section for `MoveBackToVillageGoal`'s `isVillage` gate.
     let radius = 2;
-    let mut cubes = Vec::with_capacity(((radius * 2 + 1) as usize).pow(3));
+    let mut zero_sections: Vec<mc_ai::SectionPos> = Vec::new();
     for x in section.x - radius..=section.x + radius {
         for y in section.y - radius..=section.y + radius {
             for z in section.z - radius..=section.z + radius {
                 let sec = mc_ai::SectionPos::new(x, y, z);
                 let distance =
                     crate::raids::sections_to_village(server, level, sec.center());
-                sections.insert((x, y, z), distance);
-                cubes.push((sec, distance));
+                // `sections_to_village` defaults to `7` when absent, so skip
+                // allocating HashMap entries outside village range.
+                if distance < 7 {
+                    sections.insert((x, y, z), distance);
+                    if distance == 0 {
+                        zero_sections.push(sec);
+                    }
+                }
             }
         }
     }
     // `PoiManager.getInRange(p -> true, sectionPos.center(), 8,
     // Occupancy.IS_OCCUPIED)`, for the sections at distance 0.
-    for (sec, distance) in cubes {
-        if distance != 0 {
-            continue;
-        }
+    for sec in zero_sections {
         let pois_here = server.level_mut(level).poi.get_in_square(
             |_: &'static beichen_world::poi::PoiTypeDef| true,
             sec.center(),
@@ -137,28 +140,53 @@ pub(crate) fn village_view_for_golem(
             pois_here.into_iter().map(|(p, _)| p).collect(),
         );
     }
+    // `FoxStrollThroughVillageGoal` only reads `sections` and `pois`, never
+    // villager reputations or golem wanters. Skipping the villager scan for
+    // night foxes avoids O(foxes * entities) full-store scans in Stage 0.
+    if !golem {
+        return (sections, pois, reputations, wanters);
+    }
     // `level.getNearbyEntities(Villager.class, attackTargeting, golem,
     // golem.getBoundingBox().inflate(10, 8, 10))` and the reputation pairs
-    // (`DefendVillageTargetGoal`).
+    // (`DefendVillageTargetGoal`). Use the spatial entity grid instead of
+    // scanning the entire level's entity store.
     let mut villagers: Vec<i32> = Vec::new();
-    for other in server.level(level).entities.iter() {
-        let EntData::Mob(mob) = &other.data else { continue };
-        if mob.type_name() != "minecraft:villager" {
-            continue;
+    {
+        let query_box = Aabb::new(
+            feet.x - 10.6,
+            feet.y - 10.0,
+            feet.z - 10.6,
+            feet.x + 10.6,
+            feet.y + 10.0,
+            feet.z + 10.6,
+        );
+        let mut nearby = Vec::new();
+        server.level_mut(level).entities.nearby_entity_eids(query_box, &mut nearby);
+        let store = &server.level(level).entities;
+        for other_eid in nearby {
+            let Some(other) = store.get(other_eid) else { continue };
+            let EntData::Mob(mob) = &other.data else { continue };
+            if mob.type_name() != "minecraft:villager" {
+                continue;
+            }
+            let d = other.pos;
+            if (d.x - feet.x).abs() > 10.0 + 0.6 || (d.z - feet.z).abs() > 10.0 + 0.6 {
+                continue;
+            }
+            if (d.y - feet.y).abs() > 8.0 + 2.0 {
+                continue;
+            }
+            villagers.push(other.eid);
         }
-        let d = other.pos;
-        if (d.x - feet.x).abs() > 10.0 + 0.6 || (d.z - feet.z).abs() > 10.0 + 0.6 {
-            continue;
-        }
-        if (d.y - feet.y).abs() > 8.0 + 2.0 {
-            continue;
-        }
-        villagers.push(other.eid);
     }
-    let players: Vec<i32> = server.players().players.keys().copied().collect();
-    let uuids: Vec<(i32, uuid::Uuid)> = players
+    if villagers.is_empty() {
+        return (sections, pois, reputations, wanters);
+    }
+    let uuids: Vec<(i32, uuid::Uuid)> = server
+        .players()
+        .players
         .iter()
-        .filter_map(|pid| server.players().players.get(pid).map(|p| (*pid, p.identity.uuid)))
+        .map(|(&pid, p)| (pid, p.identity.uuid))
         .collect();
     for villager in &villagers {
         let (wants, reputation): (bool, Vec<(i32, i32)>) = {

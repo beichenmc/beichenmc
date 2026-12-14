@@ -672,19 +672,20 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     // Breaking the upper half of a door or double plant in Creative (or an
     // unharvestable door in Survival) removes the lower half with drops
     // suppressed so neighbor shape updates never pop a free survival item.
-    let is_upper_double = beichen_world::blocks::prop(state, "half") == Some("upper")
-        && (state.block().name().ends_with("_door")
-            || matches!(
-                state.block().name(),
-                "minecraft:sunflower"
-                    | "minecraft:lilac"
-                    | "minecraft:rose_bush"
-                    | "minecraft:peony"
-                    | "minecraft:tall_grass"
-                    | "minecraft:large_fern"
-                    | "minecraft:pitcher_plant"
-                    | "minecraft:tall_seagrass"
-            ));
+    let double_half_family = state.block().name().ends_with("_door")
+        || matches!(
+            state.block().name(),
+            "minecraft:sunflower"
+                | "minecraft:lilac"
+                | "minecraft:rose_bush"
+                | "minecraft:peony"
+                | "minecraft:tall_grass"
+                | "minecraft:large_fern"
+                | "minecraft:pitcher_plant"
+                | "minecraft:tall_seagrass"
+        );
+    let is_upper_double =
+        double_half_family && beichen_world::blocks::prop(state, "half") == Some("upper");
     if is_upper_double && (creative || !can_harvest) {
         let lower = BlockPos::new(pos.x, pos.y - 1, pos.z);
         let lower_state = server.level(level).world.block_state(lower);
@@ -695,6 +696,17 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
                 | beichen_world::update::flags::UPDATE_NEIGHBORS
                 | beichen_world::update::flags::UPDATE_SUPPRESS_DROPS;
             let _ = server.set_block(level, lower, mc_data::block::BlockState::AIR, suppress);
+        }
+    }
+    // The lower half pops via neighbor updates when the upper half breaks.
+    // Keep that cascade (including fluids, game events and shape updates),
+    // but send its loot through the same hook as the targeted half.
+    let mut companion_loot = None;
+    if harvest && is_upper_double && server.listens(beichen_state::hooks::EventKind::BlockDropItem) {
+        let lower = BlockPos::new(pos.x, pos.y - 1, pos.z);
+        let other = server.level(level).world.block_state(lower);
+        if other.block() == state.block() && beichen_world::blocks::prop(other, "half") == Some("lower") {
+            companion_loot = Some((lower, Vec::new()));
         }
     }
     // `ServerPlayerGameMode` captures the BE reference before
@@ -743,15 +755,13 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     } else {
         Some(player_id)
     };
-    let broke = server.level_ctx(level).destroy_block_with_drop_exp(
-        pos,
-        false,
-        false,
-        Some(player_id),
-        None,
-        None,
-        break_event_exclude,
-    );
+    let broke = {
+        let mut ctx = server.level_ctx(level);
+        ctx.companion_loot = companion_loot.as_mut();
+        ctx.destroy_block_with_drop_exp(
+            pos, false, false, Some(player_id), None, None, break_event_exclude,
+        )
+    };
     if !broke {
         // Paper's permanent block guard re-sends the predicted client state.
         sync_block(server, level, pos);
@@ -817,6 +827,13 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
             snapshot.drops(&mut ctx, Some(&tool), Some(&mc_loot::PRESENT_ENTITY))
         }).unwrap_or_default()
     };
+    if let Some((_, companion)) = companion_loot {
+        if drops.is_empty() {
+            drops = companion;
+        } else {
+            drops.extend(companion);
+        }
+    }
     if guest_loot || drop_listener {
         if guest_loot {
             let table = format!("minecraft:blocks/{}", mc_loot::block_path(state));

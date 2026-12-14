@@ -4178,7 +4178,8 @@ mod tests {
         // 3. CraftGrindstone (disenchant an enchanted sword and award XP)
         let mut inv = Inventory::default();
         let mut ench_sword = item("minecraft:diamond_sword", 1);
-        let sharp_id = mc_data::registry::protocol_id("minecraft:enchantment", "minecraft:sharpness").unwrap_or(0);
+        let sharp_id =
+            mc_data::synced::entry_id("minecraft:enchantment", "minecraft:sharpness").map(i32::from).unwrap_or(0);
         ench_sword.patch.set(
             comp::ENCHANTMENTS,
             DataComponent::Enchantments(vec![(sharp_id, 3)]),

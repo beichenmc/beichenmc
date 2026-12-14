@@ -23,7 +23,7 @@
   </a>
 </p>
 
-BeichenMC runs without a JVM by default. On an [Intel Xeon Platinum 8268](#benchmarks-at-a-glance), it generated **98,596 Overworld chunks in 8 min 08 s** with **589.3 MiB peak memory**. It supports **native datapacks**, **27 free WebAssembly plugins**, an optional JVM bridge for **Paper plugins**, and a companion proxy for older Java clients.
+BeichenMC runs without a JVM by default. On an [Intel Xeon Platinum 8268](#benchmarks-at-a-glance), it generated **98,596 post-processed Overworld chunks in 9 min 16 s** with **630.8 MiB peak memory**, and delivered **100% 100-player scatter coverage in 29.6 s** with **0.32 ms median client RTT**, **36.87 ms overall mean MSPT**, and **2,006.1 MiB peak memory**. It supports **native datapacks**, **27 free WebAssembly plugins**, an optional JVM bridge for **Paper plugins**, and a companion proxy for older Java clients.
 
 ## Running
 
@@ -40,8 +40,8 @@ chmod +x beichenmc
 On Windows (PowerShell):
 
 ```powershell
-.\beichenmc-v0.4.2-windows-x86_64.exe --extract --accept-eula
-.\beichenmc-v0.4.2-windows-x86_64.exe nogui
+.\beichenmc-v0.4.3-windows-x86_64.exe --extract --accept-eula
+.\beichenmc-v0.4.3-windows-x86_64.exe nogui
 ```
 
 BeichenMC bundles zero Mojang files. The one-time `--extract --accept-eula` step downloads Mojang's official 26.4 server JAR and unpacks game tables locally into `./vanilla-data/` under the [Minecraft EULA](https://aka.ms/MinecraftEULA) (Java 25 is used only for this step; once `./vanilla-data/` exists, you can copy it anywhere and run BeichenMC with zero Java installed).
@@ -83,27 +83,32 @@ server/
 
 ## Benchmarks at a glance
 
-On the same **Intel Xeon Platinum 8268** VM, BeichenMC generated a 98,596-chunk Overworld in **23.3% less wall time** than Paper. We timed one fresh process per engine through save and exit: BeichenMC’s offline generator versus a Paper server with an asynchronous generation plugin.
+On the same **Intel Xeon Platinum 8268** VM (4 server vCPUs, 2 client vCPUs), BeichenMC v0.4.3 generated a fully post-processed 98,596-chunk Overworld in **12.6% less wall time** and **6.8× less peak memory** than Paper. We timed one fresh process per engine through save and exit: BeichenMC’s offline generator versus a Paper server with an asynchronous generation plugin.
 
-| Four generation workers | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
-|---|---:|---:|
-| Elapsed time | 488.34 s | 636.53 s |
-| Chunks per second | 201.9 | 154.9 |
-| Peak process memory | 589.3 MiB | 4,301.8 MiB |
+| Four generation workers | BeichenMC v0.4.3 | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
+|---|---:|---:|---:|
+| Elapsed time | 556.12 s | 479.00 s | 636.53 s |
+| Chunks per second | 177.3 | 205.8 | 154.9 |
+| Peak process memory | 630.8 MiB | 442.4 MiB | 4,301.8 MiB |
+| On-disk footprint (100 `.mca`) | 874.8 MiB | 967.6 MiB | — |
 
-For gameplay, four vCPUs ran the server and proxy. Two more ran 100 bots: 50 native Java 26.4 clients and 50 translated Java 1.21.11 clients. These are medians of three trials per engine.
+For gameplay, four vCPUs ran the server and proxy while two vCPUs ran 100 bots (50 native Java 26.4 clients and 50 translated Java 1.21.11 clients). BeichenMC v0.4.3 and v0.4.2 ran in paired ABBA rounds on the same VM (`3` trials each, medians below); Paper ran separately on the same VM (`3` trials).
 
-| 100-client test | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
-|---|---:|---:|
-| Elapsed time for 2,600 ticks | 175.06 s | 775.68 s |
-| Player-chunk views sent by tick 800 | 14,295 / 40,100 | 40,100 / 40,100 |
-| Peak server memory | 3,389.1 MiB | 12,256.8 MiB |
-| Client round trip, P50 / P99 | 104.97 / 204.62 ms | 0.76 / 913.04 ms |
-| Arena tick, P50 / P99 | 26.94 / 47.64 ms | 17.36 / 790.39 ms |
+| 100-client test | BeichenMC v0.4.3 | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
+|---|---:|---:|---:|
+| Elapsed time for 2,600 ticks (130 s floor) | **140.72 s** | 169.75 s | 775.68 s |
+| Overall tick, mean / P99 | **36.87 / 85.67 ms** | 53.61 / 105.90 ms | 203.98 / 908.66 ms |
+| Player-chunk views sent by tick 800 | **40,100 / 40,100** (in 29.6 s) | 14,556 / 40,100 | 40,100 / 40,100 (in ~181 s) |
+| All 100 players playable 3×3 (client TCP) | **1.33 s** | 4.91 s | — |
+| Roam + 4× spectator tick, mean / P99 | **49.98 / 79.25 ms** | 83.04 / 112.69 ms | 441.67 / 1,005.58 ms |
+| Arena tick, P50 / P99 | **20.40 / 33.05 ms** | 25.86 / 49.33 ms | 17.36 / 790.39 ms |
+| Peak server memory | **2,006.1 MiB** | 3,024.5 MiB | 12,256.8 MiB |
+| Client ping RTT, P50 / P99 | **0.32 / 44.15 ms** | 101.59 / 185.75 ms | 0.76 / 913.04 ms |
+| Real interaction latency, Wave B / Wave C P50 | **34.44 / 32.50 ms** | 125.53 / 54.91 ms | — |
 
-**The same script produced different amounts of work.** Paper sent more terrain, tracked more entities and had lower median latency. BeichenMC finished sooner and had lower tail latency. Each engine generated its own terrain from the same seed and measured ticks at different boundaries. Neither held the 50 ms tick budget throughout.
+**Scope & fairness note:** BeichenMC v0.4.3 closes the v0.4.2 scatter coverage and ping latency gaps—delivering all **40,100 / 40,100** scatter views in **29.6 s** and all **1,604 / 1,604** fast-spectator stop views on every trial—while cutting peak memory to **2.0 GiB** and running **5.5× faster** end-to-end than Paper. Each engine generated its own terrain from seed `20260930` and timed ticks at different hook boundaries; Paper still spawned more total entities (`13,183` vs `5,226`) and sent more total bytes (`3,328 MiB` vs `608 MiB`, largely due to longer wall time during timed roaming).
 
-[Method, all four phases and limitations](docs/perf/v0.4.2-xeon-benchmarks.md) · [Per-trial data](docs/perf/data/v0.4.2-xeon/results.json)
+[Method, all four phases, per-phase breakdown and limitations](docs/perf/v0.4.3-xeon-benchmarks.md) · [Per-trial data](docs/perf/data/v0.4.3-xeon/results.json) · [Previous v0.4.2 report](docs/perf/v0.4.2-xeon-benchmarks.md)
 
 ## Building from source
 

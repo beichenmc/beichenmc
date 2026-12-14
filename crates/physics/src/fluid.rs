@@ -786,6 +786,45 @@ pub fn entity_current_push<G: BlockGetter>(vel: Vec3, aabb: Aabb, getter: &G, fa
     entity_current_push_dyn(vel, aabb, getter, fast_lava)
 }
 
+/// Fused `is_in_water` + `entity_current_push`: performs a single AABB fluid
+/// scan when `pushed` is true (returning `(new_vel, in_water)`), or only the
+/// early-exiting `is_in_water` check when `!pushed`.
+#[inline(always)]
+pub fn entity_fluid_push_and_water<G: BlockGetter>(
+    vel: Vec3,
+    aabb: Aabb,
+    getter: &G,
+    pushed: bool,
+    fast_lava: bool,
+) -> (Vec3, bool) {
+    entity_fluid_push_and_water_dyn(vel, aabb, getter, pushed, fast_lava)
+}
+
+/// Non-generic core of [`entity_fluid_push_and_water`].
+#[inline(never)]
+pub fn entity_fluid_push_and_water_dyn(
+    vel: Vec3,
+    aabb: Aabb,
+    getter: &dyn BlockGetter,
+    pushed: bool,
+    fast_lava: bool,
+) -> (Vec3, bool) {
+    if !pushed {
+        return (vel, is_in_water_dyn(aabb, getter));
+    }
+    let contact = fluid_contact_dyn(getter, aabb, true);
+    let in_water = contact.water_height > 0.0;
+    let mut v = vel;
+    if let Some(i) = current_impulse(&contact.water, v, WATER_FLOW_SCALE) {
+        v = Vec3::new(v.x + i.x, v.y + i.y, v.z + i.z);
+    }
+    let lava_scale = if fast_lava { LAVA_FAST_FLOW_SCALE } else { LAVA_SLOW_FLOW_SCALE };
+    if let Some(i) = current_impulse(&contact.lava, v, lava_scale) {
+        v = Vec3::new(v.x + i.x, v.y + i.y, v.z + i.z);
+    }
+    (v, in_water)
+}
+
 /// Non-generic core of [`entity_current_push`], compiled once inside `libmc_physics.rlib`.
 #[inline(never)]
 pub fn entity_current_push_dyn(vel: Vec3, aabb: Aabb, getter: &dyn BlockGetter, fast_lava: bool) -> Vec3 {

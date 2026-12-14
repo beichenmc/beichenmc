@@ -2573,6 +2573,22 @@ pub struct PluginHost<C: 'static> {
     cache_misses: u64,
 }
 
+/// Guest wall of a finished call minus its host-import windows: the
+/// caller's already-measured raw wall when it has one (the slow-call
+/// sites read `elapsed()` for their warning, so re-reading it in
+/// `record_entry` was a second clock read of the same window), else a
+/// fresh read off `call_start`. Saturates at zero when the host windows
+/// cover the whole wall.
+fn guest_wall_from(
+    measured_wall: Option<Duration>,
+    call_start: Option<std::time::Instant>,
+    host_wall: Duration,
+) -> Duration {
+    measured_wall
+        .or_else(|| call_start.map(|t0| t0.elapsed()))
+        .map_or(Duration::ZERO, |w| w.saturating_sub(host_wall))
+}
+
 impl<C: PluginCtx> PluginHost<C> {
     /// Create a host whose per-plugin contexts come from `factory`, with
     /// default [`Limits`].
@@ -3790,8 +3806,8 @@ impl<C: PluginCtx> PluginHost<C> {
                     _ => unreachable!(),
                 }
             }
-            if let Some(t0) = p.store.data().call_start {
-                let wall = t0.elapsed();
+            let measured_wall = p.store.data().call_start.map(|t0| t0.elapsed());
+            if let Some(wall) = measured_wall {
                 if wall >= std::time::Duration::from_millis(100) {
                     let d = p.store.data();
                     tracing::warn!(
@@ -3807,7 +3823,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(returned) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, format!("event:{kind:?}"), &mut p.store);
+                        Self::record_entry(&p.name, format!("event:{kind:?}"), &mut p.store, measured_wall);
                     }
                     p.store.data_mut().drain_stdio();
                     if merge {
@@ -3882,8 +3898,8 @@ impl<C: PluginCtx> PluginHost<C> {
                 .beichenmc_tick_batch_tick_batch()
                 .call_on_tick_batch(&mut p.store, moves, tick_ends)
         };
-        if let Some(t0) = p.store.data().call_start {
-            let wall = t0.elapsed();
+        let measured_wall = p.store.data().call_start.map(|t0| t0.elapsed());
+        if let Some(wall) = measured_wall {
             if wall >= Duration::from_millis(100) {
                 let d = p.store.data();
                 tracing::warn!(
@@ -3900,7 +3916,7 @@ impl<C: PluginCtx> PluginHost<C> {
             Ok(verdicts) => {
                 p.calls += 1;
                 if stats::profiling() {
-                    Self::record_entry(&p.name, "tick-batch".into(), &mut p.store);
+                    Self::record_entry(&p.name, "tick-batch".into(), &mut p.store, measured_wall);
                 }
                 p.store.data_mut().drain_stdio();
                 merge_tick_batch_verdicts(moves.len(), verdicts)
@@ -3992,7 +4008,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(replies) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "enchant:offers".into(), &mut p.store);
+                        Self::record_entry(&p.name, "enchant:offers".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                     for (slot, verdict) in verdicts.iter_mut().zip(replies.iter()) {
@@ -4023,7 +4039,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(()) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "damage:committed".into(), &mut p.store);
+                        Self::record_entry(&p.name, "damage:committed".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                 }
@@ -4188,7 +4204,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(vetoed) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "block-physics:piston".into(), &mut p.store);
+                        Self::record_entry(&p.name, "block-physics:piston".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                     if vetoed {
@@ -4236,7 +4252,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(vetoed) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "block-physics:from-to".into(), &mut p.store);
+                        Self::record_entry(&p.name, "block-physics:from-to".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                     if vetoed {
@@ -4284,7 +4300,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(vetoed) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "block-physics:spread".into(), &mut p.store);
+                        Self::record_entry(&p.name, "block-physics:spread".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                     if vetoed {
@@ -4332,7 +4348,7 @@ impl<C: PluginCtx> PluginHost<C> {
             Ok(handled) => {
                 p.calls += 1;
                 if stats::profiling() {
-                    Self::record_entry(&p.name, format!("command:{label}"), &mut p.store);
+                    Self::record_entry(&p.name, format!("command:{label}"), &mut p.store, None);
                 }
                 p.store.data_mut().drain_stdio();
                 handled
@@ -4376,7 +4392,7 @@ impl<C: PluginCtx> PluginHost<C> {
             Ok(completions) => {
                 p.calls += 1;
                 if stats::profiling() {
-                    Self::record_entry(&p.name, "tab-complete".into(), &mut p.store);
+                    Self::record_entry(&p.name, "tab-complete".into(), &mut p.store, None);
                 }
                 p.store.data_mut().drain_stdio();
                 completions
@@ -4430,7 +4446,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 Ok(()) => {
                     p.calls += 1;
                     if stats::profiling() {
-                        Self::record_entry(&p.name, "task".into(), &mut p.store);
+                        Self::record_entry(&p.name, "task".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                 }
@@ -4557,8 +4573,15 @@ impl<C: PluginCtx> PluginHost<C> {
     /// Record one finished guest entry call under `entry` — the elapsed
     /// guest CPU (thread CPU minus the host-import windows), guest wall
     /// (call wall minus those windows) and host wall. Only called when
-    /// [`stats::profiling`] already passed.
-    fn record_entry(plugin: &str, entry: String, store: &mut Store<StoreData<C>>) {
+    /// [`stats::profiling`] already passed. `measured_wall` carries the
+    /// caller's slow-call read when it already took one (see
+    /// [`guest_wall_from`]); `None` at sites that did not.
+    fn record_entry(
+        plugin: &str,
+        entry: String,
+        store: &mut Store<StoreData<C>>,
+        measured_wall: Option<Duration>,
+    ) {
         let d = store.data();
         let host_wall = d.host_wall;
         let guest_cpu = match d.call_cpu_start {
@@ -4567,10 +4590,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 .saturating_sub(host_wall.saturating_sub(host_at_start)),
             None => Duration::ZERO,
         };
-        let guest_wall = d
-            .call_start
-            .map_or(Duration::ZERO, |t0| t0.elapsed())
-            .saturating_sub(host_wall);
+        let guest_wall = guest_wall_from(measured_wall, d.call_start, host_wall);
         stats::record_call(plugin, entry, guest_cpu, guest_wall, host_wall);
     }
 
@@ -4867,6 +4887,30 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["alpha.cwasm", "beta.wasm", "gamma.cwasm"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_wall_from_prefers_the_measured_read() {
+        let stale_start = std::time::Instant::now() - Duration::from_secs(60);
+        // A measured wall wins over a fresh read off a stale start, minus
+        // the host-import windows inside it.
+        assert_eq!(
+            guest_wall_from(
+                Some(Duration::from_millis(10)),
+                Some(stale_start),
+                Duration::from_millis(3),
+            ),
+            Duration::from_millis(7)
+        );
+        // Host windows covering the whole wall saturate instead of wrapping.
+        assert_eq!(
+            guest_wall_from(Some(Duration::from_millis(2)), None, Duration::from_millis(9)),
+            Duration::ZERO
+        );
+        assert_eq!(guest_wall_from(None, None, Duration::from_millis(9)), Duration::ZERO);
+        // Unmeasured: falls back to the start stamp.
+        let w = guest_wall_from(None, Some(std::time::Instant::now()), Duration::ZERO);
+        assert!(w < Duration::from_secs(1), "{w:?}");
     }
 
     #[test]

@@ -399,15 +399,19 @@ fn poi_dir(world_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| world_dir.join("poi"))
 }
 
-/// Decode one chunk's POI sections from an open region file (`SectionStorage.tryRead`). A missing or
-/// corrupt entry reads as no sections. The boolean distinguishes a successful empty read from a failed
-/// one: failed sections stay invalid until a world-block rescan rebuilds them, so a portal search cannot
-/// mistake an I/O/decoding failure for "this chunk has no portals".
-fn read_sections(rf: &mut RegionFile, cp: ChunkPos) -> (FxHashMap<i32, PoiSection>, bool) {
+/// Decode one chunk's POI sections from an open region file (`SectionStorage.tryRead`)
+/// using a caller-owned reusable [`mc_world::ReadScratch`]. A missing or corrupt entry
+/// reads as no sections. The boolean distinguishes a successful empty read from a failed
+/// one: failed sections stay invalid until a world-block rescan rebuilds them, so a portal
+/// search cannot mistake an I/O/decoding failure for "this chunk has no portals".
+fn read_sections_with_scratch(
+    rf: &mut RegionFile,
+    cp: ChunkPos,
+    scratch: &mut mc_world::ReadScratch,
+) -> (FxHashMap<i32, PoiSection>, bool) {
     let mut sections: FxHashMap<i32, PoiSection> = FxHashMap::default();
     let mut failed = false;
-    let mut scratch = mc_world::ReadScratch::new();
-    match rf.read_chunk(cp, &mut scratch) {
+    match rf.read_chunk(cp, scratch) {
         Ok(Some(bytes)) => match mc_nbt::read_named(bytes) {
             Ok((_name, tag)) => {
                 if let Some(sections_tag) = tag.get_compound("Sections") {
@@ -450,6 +454,215 @@ fn read_sections(rf: &mut RegionFile, cp: ChunkPos) -> (FxHashMap<i32, PoiSectio
         }
     }
     (sections, failed)
+}
+
+fn read_sections(rf: &mut RegionFile, cp: ChunkPos) -> (FxHashMap<i32, PoiSection>, bool) {
+    let mut scratch = mc_world::ReadScratch::new();
+    read_sections_with_scratch(rf, cp, &mut scratch)
+}
+
+/// Pre-scanned POI block candidates from a chunk's block sections, computed
+/// off-thread on `ChunkIo` decode workers so `handle_ready_chunk` skips
+/// scanning all 24 sections on the tick thread for the 99%+ of chunks that
+/// contain zero POI blocks.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkPoiScan {
+    sections: Option<Box<[(i32, Vec<(BlockPos, &'static PoiTypeDef)>)]>>,
+}
+
+impl ChunkPoiScan {
+    /// Empty scan (zero POI blocks across every section).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { sections: None }
+    }
+
+    /// True when the chunk contains zero POI blocks.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_none()
+    }
+
+    /// Non-empty `(section_y, records)` pairs in ascending section order.
+    #[inline]
+    pub fn sections(&self) -> &[(i32, Vec<(BlockPos, &'static PoiTypeDef)>)] {
+        self.sections.as_deref().unwrap_or(&[])
+    }
+}
+
+/// Scan every block section of `chunk` for POI block states off the tick thread.
+/// Uses the same palette-gated `maybe_has(has_poi)` filter and `(y, z, x)` traversal
+/// order as [`PoiManager::check_consistency_with_blocks`].
+pub fn scan_chunk_pois(chunk: &mc_world::Chunk) -> ChunkPoiScan {
+    let cp = chunk.pos;
+    let min_section = chunk.range.min_section();
+    let min_x = cp.x << 4;
+    let min_z = cp.z << 4;
+    let mut out: Vec<(i32, Vec<(BlockPos, &'static PoiTypeDef)>)> = Vec::new();
+    for (si, section) in chunk.sections.iter().enumerate() {
+        let Some(section) = section else { continue };
+        if !section.maybe_has(has_poi) {
+            continue;
+        }
+        let section_y = min_section + si as i32;
+        let min_y = section_y << 4;
+        let mut found: Vec<(BlockPos, &'static PoiTypeDef)> = Vec::new();
+        for y in 0..16usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    if let Some(t) = for_state(section.get_block(x, y, z)) {
+                        found.push((
+                            BlockPos::new(min_x + x as i32, min_y + y as i32, min_z + z as i32),
+                            t,
+                        ));
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            out.push((section_y, found));
+        }
+    }
+    if out.is_empty() {
+        ChunkPoiScan::empty()
+    } else {
+        ChunkPoiScan { sections: Some(out.into_boxed_slice()) }
+    }
+}
+
+/// Request routed to one region-partitioned POI prefetch worker.
+enum PoiReadReq {
+    Read { cp: ChunkPos, chunk_key: i64, write_gen: u64 },
+    /// Drop any cached read-only region handle and negative-cache entry after a
+    /// write to `r.x.z.mca` so subsequent reads reopen the updated file fresh.
+    InvalidateRegion((i32, i32)),
+    Stop,
+}
+
+/// Lazily-spawned multi-threaded POI read pool partitioned by region key
+/// `(cp.x >> 5, cp.z >> 5)`. Each worker keeps its own LRU-bounded open
+/// `RegionFile` cache, reusable `ReadScratch`, and `missing_regions` negative
+/// cache, eliminating single-thread `fs-writer` serialization and per-chunk
+/// file re-opens on read-only POI prefetches.
+struct PoiReadPool {
+    reqs: Vec<crossbeam_channel::Sender<PoiReadReq>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[inline]
+fn poi_worker_index(key: (i32, i32), n: usize) -> usize {
+    let h = (key.0 as i64).wrapping_mul(31).wrapping_add(key.1 as i64);
+    (h.unsigned_abs() % n as u64) as usize
+}
+
+impl PoiReadPool {
+    fn spawn(dir: PathBuf, tx: crossbeam_channel::Sender<PrefetchMsg>) -> Self {
+        let n = std::thread::available_parallelism()
+            .map(|p| (p.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
+        let mut reqs = Vec::with_capacity(n);
+        let mut workers = Vec::with_capacity(n);
+        for i in 0..n {
+            let (req_tx, req_rx) = crossbeam_channel::unbounded::<PoiReadReq>();
+            reqs.push(req_tx);
+            let w_dir = dir.clone();
+            let w_tx = tx.clone();
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("poi-read-{i}"))
+                    .spawn(move || {
+                        beichen_profiler::register_current_thread(&format!("poi-read-{i}"));
+                        poi_read_worker(w_dir, req_rx, w_tx);
+                    })
+                    .expect("spawn poi-read worker"),
+            );
+        }
+        Self { reqs, workers }
+    }
+
+    #[inline]
+    fn dispatch(&self, rkey: (i32, i32), req: PoiReadReq) {
+        if !self.reqs.is_empty() {
+            let idx = poi_worker_index(rkey, self.reqs.len());
+            let _ = self.reqs[idx].send(req);
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        for tx in &self.reqs {
+            let _ = tx.send(PoiReadReq::Stop);
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn poi_read_worker(
+    dir: PathBuf,
+    rx: crossbeam_channel::Receiver<PoiReadReq>,
+    tx: crossbeam_channel::Sender<PrefetchMsg>,
+) {
+    let mut files: IndexMap<(i32, i32), RegionFile> = IndexMap::new();
+    let mut missing: FxHashSet<(i32, i32)> = FxHashSet::default();
+    let mut scratch = mc_world::ReadScratch::new();
+    while let Ok(req) = rx.recv() {
+        match req {
+            PoiReadReq::Stop => break,
+            PoiReadReq::InvalidateRegion(rkey) => {
+                files.shift_remove(&rkey);
+                missing.remove(&rkey);
+            }
+            PoiReadReq::Read { cp, chunk_key, write_gen } => {
+                let mut reply = PrefetchMsgReply {
+                    tx: tx.clone(),
+                    chunk_key,
+                    write_gen,
+                    outcome: None,
+                };
+                let outcome = beichen_fault::recoverable(std::panic::AssertUnwindSafe(|| {
+                    let rkey = (cp.x >> 5, cp.z >> 5);
+                    if missing.contains(&rkey) {
+                        return (FxHashMap::default(), false, true);
+                    }
+                    if let Some(rf) = files.shift_remove(&rkey) {
+                        let entry = files.entry(rkey).or_insert(rf);
+                        let (sections, failed) = read_sections_with_scratch(entry, cp, &mut scratch);
+                        return (sections, failed, false);
+                    }
+                    let path = dir.join(format!("r.{}.{}.mca", rkey.0, rkey.1));
+                    match RegionFile::open(&path, &dir, false) {
+                        Ok(mut rf) => {
+                            let (sections, failed) =
+                                read_sections_with_scratch(&mut rf, cp, &mut scratch);
+                            files.insert(rkey, rf);
+                            while files.len() > REGION_FILE_CAP {
+                                files.shift_remove_index(0);
+                            }
+                            (sections, failed, false)
+                        }
+                        Err(AnvilError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                            missing.insert(rkey);
+                            (FxHashMap::default(), false, true)
+                        }
+                        Err(e) => {
+                            tracing::warn!("poi region {path:?} open for read: {e}");
+                            (FxHashMap::default(), true, false)
+                        }
+                    }
+                }));
+                match outcome {
+                    Ok(res) => reply.outcome = Some(res),
+                    Err(msg) => {
+                        tracing::error!(
+                            chunk = ?cp,
+                            "poi-read worker caught panic while reading POI chunk: {msg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Read one chunk's POI sections on the fs-writer thread, opening the region read-only.
@@ -1004,10 +1217,16 @@ pub struct PoiManager {
     /// `PoiManager.distanceTracker` — the incremental section distance graph
     /// fed by `setDirty`/`onSectionLoad` and read by `sections_to_village`.
     village_tracker: VillageDistanceTracker,
+    /// Dedicated multi-threaded read-only POI prefetch worker pool, lazily spawned
+    /// on first prefetch so idle dimensions/tests hold zero extra threads.
+    read_pool: std::sync::OnceLock<PoiReadPool>,
 }
 
 impl Drop for PoiManager {
     fn drop(&mut self) {
+        if let Some(pool) = self.read_pool.get_mut() {
+            pool.stop_and_join();
+        }
         RESIDENT_SECTIONS.fetch_sub(self.storage.len() as i64, Ordering::Relaxed);
     }
 }
@@ -1041,7 +1260,14 @@ impl PoiManager {
             missing_regions: FxHashSet::default(),
             region_write_gen: 0,
             village_tracker: VillageDistanceTracker::new(),
+            read_pool: std::sync::OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn ensure_read_pool(&self) -> &PoiReadPool {
+        self.read_pool
+            .get_or_init(|| PoiReadPool::spawn(self.dir.clone(), self.prefetched_tx.clone()))
     }
 
     /// Sections this manager holds in memory (`storage` entries, empty ones included).
@@ -1259,16 +1485,23 @@ impl PoiManager {
         }
     }
 
-    /// Start reading `cp`'s POI sections on the fs-writer, so the read is queued behind the region writes
-    /// already submitted. The chunk IO path calls this when a chunk load completes; the chunk does not tick
-    /// until [`Self::is_resident`] says its POI is in. Idempotent: a chunk already read or in flight is left alone.
+    /// Start reading `cp`'s POI sections asynchronously. Read-only prefetches for
+    /// regions with no pending writes run on the dedicated multi-threaded POI reader
+    /// pool (with per-worker open `RegionFile` LRU handles and negative missing-region
+    /// caching); only regions with an active write in flight route through `fs-writer`
+    /// so read-after-write ordering is strictly preserved. Idempotent: a chunk already
+    /// read or in flight is left alone.
     pub fn request_chunk(&mut self, cp: ChunkPos) {
         let chunk_key = pack_chunk(cp);
         if self.loaded_chunks.contains(&chunk_key) {
             return;
         }
         let rkey = (cp.x >> 5, cp.z >> 5);
-        if self.missing_regions.contains(&rkey) && !self.pending_regions.contains_key(&rkey) {
+        if !self.pending_regions.is_empty() {
+            self.poll_completed_writes();
+        }
+        let has_pending_write = self.pending_regions.contains_key(&rkey);
+        if self.missing_regions.contains(&rkey) && !has_pending_write {
             self.requested.remove(&chunk_key);
             self.loaded_chunks.insert(chunk_key);
             return;
@@ -1276,10 +1509,15 @@ impl PoiManager {
         if !self.requested.insert(chunk_key) {
             return;
         }
-        let dir = self.dir.clone();
-        let tx = self.prefetched_tx.clone();
         let write_gen = self.region_write_gen;
-        crate::fswriter::submit(move || prefetch_checked_job(&dir, cp, chunk_key, write_gen, tx));
+        if has_pending_write {
+            let dir = self.dir.clone();
+            let tx = self.prefetched_tx.clone();
+            crate::fswriter::submit(move || prefetch_checked_job(&dir, cp, chunk_key, write_gen, tx));
+        } else {
+            self.ensure_read_pool()
+                .dispatch(rkey, PoiReadReq::Read { cp, chunk_key, write_gen });
+        }
     }
 
     /// Install every POI read the fs-writer has finished since the last call.
@@ -1463,6 +1701,60 @@ impl PoiManager {
         }
         if any_change {
             self.set_dirty(section_node);
+        }
+    }
+
+    /// Apply a pre-scanned [`ChunkPoiScan`] (built off-thread on the `ChunkIo`
+    /// decode worker) to `cp`, matching [`Self::check_consistency_with_blocks`]
+    /// for every section while returning in O(1) (two hash lookups, zero section
+    /// scans) for the 99%+ of chunks that contain zero POI blocks and zero
+    /// invalid POI sections.
+    pub fn apply_prescanned_consistency(&mut self, cp: ChunkPos, scan: &ChunkPoiScan) {
+        if !self.is_resident(cp) {
+            self.ensure_chunk_loaded(cp);
+        }
+        let has_invalid = self.has_invalid_section(cp);
+        if !has_invalid && scan.is_empty() {
+            return;
+        }
+        if has_invalid {
+            for y in self.min_section..=self.max_section {
+                let section_node = sec_node(cp.x, y, cp.z);
+                let is_invalid = matches!(self.storage.get(&section_node), Some(s) if !s.valid);
+                if !is_invalid {
+                    continue;
+                }
+                let found = scan
+                    .sections()
+                    .iter()
+                    .find(|(sy, _)| *sy == y)
+                    .map(|(_, v)| v.as_slice())
+                    .unwrap_or(&[]);
+                if let Some(existing) = self.storage.get_mut(&section_node) {
+                    existing.refresh(found.iter().copied());
+                }
+                self.set_dirty(section_node);
+            }
+        }
+        for (section_y, found) in scan.sections() {
+            if found.is_empty() {
+                continue;
+            }
+            let section_node = sec_node(cp.x, *section_y, cp.z);
+            if self.outside_stored_range(section_node) {
+                continue;
+            }
+            if !self.storage.contains_key(&section_node) {
+                let before = self.storage.len();
+                let mut section = PoiSection::new(true);
+                for &(pos, ty) in found {
+                    section.add(pos, ty);
+                }
+                self.storage.insert(section_node, section);
+                self.mark_section_present(cp, *section_y);
+                self.count_resident_change(before);
+                self.set_dirty(section_node);
+            }
         }
     }
 
@@ -1907,6 +2199,9 @@ impl PoiManager {
             });
         }
         self.missing_regions.remove(&key);
+        if let Some(pool) = self.read_pool.get() {
+            pool.dispatch(key, PoiReadReq::InvalidateRegion(key));
+        }
         self.region_write_gen = self.region_write_gen.wrapping_add(1);
         *self.pending_regions.entry(key).or_default() += 1;
         self.unretired_writes = self.unretired_writes.saturating_add(1);
@@ -2392,6 +2687,136 @@ mod poi_fast_path_tests {
 
         crate::fswriter::drain();
         drop(poi);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prescanned_poi_consistency_matches_section_scan_including_invalid_refresh() {
+        let dir = std::env::temp_dir().join(format!("beichen_poi_prescan_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cp = ChunkPos::new(2, -1);
+        let mut chunk = mc_world::Chunk::new(cp, HeightRange::OVERWORLD);
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        let bell = mc_data::block::Block::from_name("minecraft:bell").unwrap().default_state();
+        let blast = mc_data::block::Block::from_name("minecraft:blast_furnace").unwrap().default_state();
+        let beehive = mc_data::block::Block::from_name("minecraft:beehive").unwrap().default_state();
+        let portal = mc_data::block::Block::from_name("minecraft:nether_portal").unwrap().default_state();
+        let rod = mc_data::block::Block::from_name("minecraft:oxidized_lightning_rod").unwrap().default_state();
+        let bed_block = mc_data::block::Block::from_name("minecraft:red_bed").unwrap();
+        let bed_head = bed_block
+            .states()
+            .map(BlockState)
+            .find(|s| s.property("part") == Some("head"))
+            .unwrap();
+        let bed_foot = bed_block
+            .states()
+            .map(BlockState)
+            .find(|s| s.property("part") == Some("foot"))
+            .unwrap();
+
+        let base_x = cp.x * 16;
+        let base_z = cp.z * 16;
+        chunk.set_block(BlockPos::new(base_x + 1, 64, base_z + 1), stone);
+        chunk.set_block(BlockPos::new(base_x + 2, 64, base_z + 2), bell);
+        chunk.set_block(BlockPos::new(base_x + 3, 64, base_z + 3), bed_head);
+        chunk.set_block(BlockPos::new(base_x + 4, 64, base_z + 3), bed_foot);
+        chunk.set_block(BlockPos::new(base_x + 5, 80, base_z + 5), blast);
+        chunk.set_block(BlockPos::new(base_x + 6, 80, base_z + 6), beehive);
+        chunk.set_block(BlockPos::new(base_x + 7, 16, base_z + 7), portal);
+        chunk.set_block(BlockPos::new(base_x + 8, 96, base_z + 8), rod);
+
+        // 1) Fresh chunk consistency parity: pre-scanned vs per-section check_consistency_with_blocks.
+        let scan = scan_chunk_pois(&chunk);
+        assert!(!scan.is_empty());
+        let mut poi_fast = PoiManager::new(&dir.join("fast"), HeightRange::OVERWORLD);
+        let mut poi_ref = PoiManager::new(&dir.join("ref"), HeightRange::OVERWORLD);
+        poi_fast.apply_prescanned_consistency(cp, &scan);
+        let min_sec = chunk.range.min_section();
+        for (si, sec) in chunk.sections.iter().enumerate() {
+            if let Some(sec) = sec {
+                poi_ref.check_consistency_with_blocks(cp, min_sec + si as i32, sec);
+            }
+        }
+        let mut d_fast = poi_fast.dump();
+        let mut d_ref = poi_ref.dump();
+        d_fast.sort_by_key(|(p, t, _)| (p.x, p.y, p.z, *t));
+        d_ref.sort_by_key(|(p, t, _)| (p.x, p.y, p.z, *t));
+        assert_eq!(d_fast, d_ref, "pre-scanned POI records must match section scan exactly");
+        assert_eq!(d_fast.len(), 6, "bed foot and stone must not register as POIs");
+        assert_eq!(poi_fast.chunk_section_mask, poi_ref.chunk_section_mask);
+
+        // 2) Invalid section refresh parity (e.g. after a failed POI disk read).
+        let mut poi_inv_fast = PoiManager::new(&dir.join("inv_fast"), HeightRange::OVERWORLD);
+        let mut poi_inv_ref = PoiManager::new(&dir.join("inv_ref"), HeightRange::OVERWORLD);
+        for mgr in [&mut poi_inv_fast, &mut poi_inv_ref] {
+            mgr.loaded_chunks.insert(pack_chunk(cp));
+            // Insert an invalid stale record in section y=4 (contains bell+bed_head)
+            // and an invalid stale record in section y=3 (contains no POIs).
+            let mut stale4 = PoiSection::new(false);
+            stale4.add(BlockPos::new(base_x + 15, 65, base_z + 15), poi_type("minecraft:mason").unwrap());
+            mgr.storage.insert(sec_node(cp.x, 4, cp.z), stale4);
+            mgr.mark_section_present(cp, 4);
+            let mut stale3 = PoiSection::new(false);
+            stale3.add(BlockPos::new(base_x + 14, 50, base_z + 14), poi_type("minecraft:mason").unwrap());
+            mgr.storage.insert(sec_node(cp.x, 3, cp.z), stale3);
+            mgr.mark_section_present(cp, 3);
+        }
+        // Make sure section y=3 exists as a block section in `chunk` so both paths scan it.
+        chunk.set_block(BlockPos::new(base_x, 48, base_z), stone);
+        let scan2 = scan_chunk_pois(&chunk);
+        poi_inv_fast.apply_prescanned_consistency(cp, &scan2);
+        for (si, sec) in chunk.sections.iter().enumerate() {
+            if let Some(sec) = sec {
+                poi_inv_ref.check_consistency_with_blocks(cp, min_sec + si as i32, sec);
+            }
+        }
+        let mut inv_fast_dump = poi_inv_fast.dump();
+        let mut inv_ref_dump = poi_inv_ref.dump();
+        inv_fast_dump.sort_by_key(|(p, t, _)| (p.x, p.y, p.z, *t));
+        inv_ref_dump.sort_by_key(|(p, t, _)| (p.x, p.y, p.z, *t));
+        assert_eq!(inv_fast_dump, inv_ref_dump);
+        assert!(!poi_inv_fast.has_invalid_section(cp));
+        assert!(!poi_inv_ref.has_invalid_section(cp));
+
+        // 3) Dedicated POI reader pool reads written region and invalidates after subsequent write.
+        let mut poi_pool = PoiManager::new(&dir.join("pool"), HeightRange::OVERWORLD);
+        let p_a = BlockPos::new(2, 64, 2);
+        let p_b = BlockPos::new(4, 64, 4);
+        assert!(poi_pool.add(p_a, poi_type("minecraft:meeting").unwrap()));
+        poi_pool.flush_all();
+        poi_pool.unload_chunk(ChunkPos::new(0, 0));
+        assert!(!poi_pool.is_resident(ChunkPos::new(0, 0)));
+
+        poi_pool.request_chunk(ChunkPos::new(0, 0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !poi_pool.is_resident(ChunkPos::new(0, 0)) && std::time::Instant::now() < deadline {
+            poi_pool.poll_prefetched();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(poi_pool.is_resident(ChunkPos::new(0, 0)));
+        assert_eq!(poi_pool.get_type(p_a).map(|t| t.name), Some("minecraft:meeting"));
+
+        // Write a second POI to the same region (triggers InvalidateRegion on the reader pool),
+        // unload, and confirm the reader pool re-opens and sees both POIs.
+        assert!(poi_pool.add(p_b, poi_type("minecraft:armorer").unwrap()));
+        poi_pool.flush_all();
+        poi_pool.unload_chunk(ChunkPos::new(0, 0));
+        poi_pool.request_chunk(ChunkPos::new(0, 0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !poi_pool.is_resident(ChunkPos::new(0, 0)) && std::time::Instant::now() < deadline {
+            poi_pool.poll_prefetched();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(poi_pool.get_type(p_a).map(|t| t.name), Some("minecraft:meeting"));
+        assert_eq!(poi_pool.get_type(p_b).map(|t| t.name), Some("minecraft:armorer"));
+
+        drop(poi_fast);
+        drop(poi_ref);
+        drop(poi_inv_fast);
+        drop(poi_inv_ref);
+        drop(poi_pool);
+        crate::fswriter::drain();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

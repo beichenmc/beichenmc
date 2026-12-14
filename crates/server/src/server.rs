@@ -173,7 +173,8 @@ mod chunk_io_budget_tests {
 
     #[test]
     fn quiet_tick_stays_at_baseline_cap_and_share() {
-        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 1, 8, 4);
+        let (icap, ishare, pcap, pshare) =
+            Server::chunk_io_budget_params_adaptive(false, 1, 8, 4, 4.0);
         assert_eq!(icap, 16);
         assert_eq!(pcap, 16);
         assert_eq!(ishare, 2.0);
@@ -182,7 +183,8 @@ mod chunk_io_budget_tests {
 
     #[test]
     fn single_player_saturated_backlog_scales_but_stays_bounded() {
-        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 1, 169, 0);
+        let (icap, ishare, pcap, pshare) =
+            Server::chunk_io_budget_params_adaptive(false, 1, 169, 0, 5.0);
         assert_eq!(icap, 128, "single-player burst stays < 169 so saturation spans ticks");
         assert_eq!(ishare, 4.0);
         assert_eq!(pcap, 128);
@@ -190,13 +192,42 @@ mod chunk_io_budget_tests {
     }
 
     #[test]
-    fn hundred_player_scatter_scales_install_and_promote_within_tick_budget() {
-        let (icap, ishare, pcap, pshare) = Server::chunk_io_budget_params(false, 100, 40_000, 500);
-        assert_eq!(icap, 256);
-        assert_eq!(pcap, 256);
-        assert_eq!(ishare, 4.0);
-        assert_eq!(pshare, 4.0);
-        assert!(ishare + pshare <= 8.0, "total chunk-IO wall share must stay well inside 50 ms tick");
+    fn hundred_player_scatter_scales_dynamically_with_ample_headroom() {
+        let (icap, ishare, pcap, pshare) =
+            Server::chunk_io_budget_params_adaptive(false, 100, 40_000, 500, 10.0);
+        assert_eq!(icap, 800);
+        assert_eq!(pcap, 800);
+        assert!((ishare + pshare - 18.0).abs() < 1e-6, "ample headroom uses up to 18 ms cap");
+        assert!(ishare > pshare, "install-heavy backlog allocates larger share to installs");
+        assert!(pshare >= 4.0, "promotion share never starves");
+
+        // Promote-heavy backlog flips the ratio toward promotion.
+        let (_, ishare_p, _, pshare_p) =
+            Server::chunk_io_budget_params_adaptive(false, 100, 100, 4_000, 10.0);
+        assert!(pshare_p > ishare_p, "promote-heavy backlog allocates larger share to promotion");
+        assert!((ishare_p + pshare_p - 18.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tight_tick_headroom_throttles_chunk_io_to_protect_50ms_tps() {
+        let (icap, ishare, pcap, pshare) =
+            Server::chunk_io_budget_params_adaptive(false, 100, 40_000, 500, 36.0);
+        assert_eq!(icap, 800);
+        assert_eq!(pcap, 800);
+        assert!(
+            ishare + pshare <= 6.5,
+            "tight headroom (36 ms non-CHUNK_IO EMA) must throttle chunk-IO to floor ({ishare} + {pshare})"
+        );
+        assert!(
+            ishare + pshare >= 6.0,
+            "guaranteed floor keeps chunk pipeline moving ({ishare} + {pshare})"
+        );
+        // Moderate headroom (28 ms non-CHUNK_IO EMA) targets 42 - 28 = 14 ms.
+        let (_, ishare_m, _, pshare_m) =
+            Server::chunk_io_budget_params_adaptive(false, 100, 1_000, 1_000, 28.0);
+        assert!((ishare_m + pshare_m - 14.0).abs() < 1e-6);
+        assert!((ishare_m - 7.0).abs() < 1e-6);
+        assert!((pshare_m - 7.0).abs() < 1e-6);
     }
 
     #[test]
@@ -206,6 +237,15 @@ mod chunk_io_budget_tests {
         assert_eq!(pcap, usize::MAX);
         assert_eq!(ishare, 4.0);
         assert_eq!(pshare, 4.0);
+    }
+
+    #[test]
+    fn non_chunk_io_ema_tracks_fast_changes() {
+        let mut stats = beichen_state::tick_stats::TickStats::default();
+        stats.record_non_chunk_io_ms(10.0);
+        assert!((stats.non_chunk_io_ema_ms - 10.0).abs() < 1e-6);
+        stats.record_non_chunk_io_ms(30.0);
+        assert!((stats.non_chunk_io_ema_ms - 15.0).abs() < 1e-6);
     }
 }
 
@@ -1393,6 +1433,7 @@ impl Server {
                 }
             }
         }
+        self.flush_poi_prefetches(level);
     }
 
     /// Test seam: the `player_position` send with an explicit relative mask,
@@ -1837,7 +1878,8 @@ impl Server {
         let _prof_pump_total = crate::movement_profile::Guard::new(crate::movement_profile::PUMP_TOTAL);
         // Coarse per-tick segments for the slow-tick line (profile.rs
         // `note_pump`): route/dispatch vs the batched guest flush below.
-        // Two reads per tick; the loop body itself is untimed here.
+        // Three reads per tick (the route-end read chains into the batch
+        // start below); the loop body itself is untimed here.
         let pump_t0 = std::time::Instant::now();
         // No `collect()` into a temp Vec: `try_recv` yields owned events one
         // at a time and its borrow ends with the call, so dispatch (`&mut
@@ -1933,10 +1975,12 @@ impl Server {
                 }
             }
         }
-        let pump_route_ns = pump_t0.elapsed().as_nanos() as u64;
+        let pump_route_dur = pump_t0.elapsed();
+        let pump_route_ns = pump_route_dur.as_nanos() as u64;
         // Deliver batched `PlayerMove` / `ClientTickEnd` events to opting-in
         // `beichenmc:tick-batch@0.1.0` guests in one host->guest crossing.
-        let batch_t0 = std::time::Instant::now();
+        // The route-end instant is the batch start — no second read.
+        let batch_t0 = pump_t0 + pump_route_dur;
         self.flush_tick_batch();
         let pump_batch_ns = batch_t0.elapsed().as_nanos() as u64;
         self.0.services.tick_profile.note_pump(pump_route_ns, pump_batch_ns);
@@ -2033,6 +2077,7 @@ impl Server {
             self.overworld_mut().world.request_load(pos);
         }
         self.overworld_mut().world.set_spawn_hold(hold);
+        self.flush_poi_prefetches(crate::level::LevelId::OVERWORLD);
     }
 
     /// Ends the spawn hold's claim for one connection; the world hold itself
@@ -3546,6 +3591,7 @@ impl Server {
                 self.0.players.players.get_mut(&eid).unwrap().chunk_sender.mark_pending(cp);
             }
         }
+        self.flush_poi_prefetches(join_level);
 
         // Vanilla's ticket handover: `updatePlayerStatus` adds the player's
         // `PLAYER_SIMULATION` ticket and starts the tracking view's
@@ -4117,12 +4163,6 @@ impl Server {
     // Tick
     // ------------------------------------------------------------------
 
-    /// One server tick — `MinecraftServer.tickServer` subset.
-    #[inline]
-    fn timed_section(&mut self, ph: u8, f: impl FnOnce(&mut Self)) -> u64 {
-        crate::tick::set_phase(ph);
-        crate::profile::time(self, ph, f)
-    }
     /// One server tick — `MinecraftServer.tickServer` subset. The section
     /// bodies below were `timed_section` closures until the `[features]`
     /// registry landed; they are now plain methods so `build_systems` can
@@ -4169,9 +4209,11 @@ impl Server {
         // bounds check per entry.
         let tick_t0 = std::time::Instant::now();
         let mut telem_phases = [0u64; beichen_telemetry::TickPhase::COUNT];
-        // Batch consecutive systems sharing the same `phase` under a single
-        // `timed_section` so we take one `Instant::now()` pair per phase
-        // instead of two pairs per individual system (~160 -> ~28 calls/tick).
+        // Batch consecutive systems sharing the same `phase` under one
+        // timed section, and chain the boundary reads across groups: each
+        // group's end read is the next group's start (one `Instant::now()`
+        // per phase group instead of a pair — ~160 systems -> ~20 reads/tick).
+        let mut boundary = tick_t0;
         let n_sys = self.0.core.systems.len();
         let mut i = 0;
         while i < n_sys {
@@ -4184,15 +4226,20 @@ impl Server {
             // the connections or the packet flushes (`frozen_skips` names the
             // vanilla gates each skipped phase mirrors).
             if !runs_normally && crate::tickrate::frozen_skips(ph) {
+                // Re-anchor so skipped time is not attributed to the next
+                // run phase (frozen ticks pay this one extra read).
+                boundary = std::time::Instant::now();
                 i = end;
                 continue;
             }
-            let dt = self.timed_section(ph, |srv| {
+            crate::tick::set_phase(ph);
+            let (dt, group_end) = crate::profile::time_from(self, ph, boundary, |srv| {
                 for j in i..end {
                     let id = srv.core.systems[j].id;
                     srv.dispatch_system(id);
                 }
             });
+            boundary = group_end;
             let bucket = match ph {
                 crate::tick::phase::PLAYER_TICK => beichen_telemetry::TickPhase::PlayerTick,
                 crate::tick::phase::ENTITIES | crate::tick::phase::ENTITY_SYNC => {
@@ -4220,12 +4267,18 @@ impl Server {
         // Resume flushing (`MinecraftServer`).
         let flush_t0 = std::time::Instant::now();
         drop(flush_scope);
-        telem_phases[beichen_telemetry::TickPhase::NetFlush as usize] =
-            flush_t0.elapsed().as_nanos() as u64;
+        let total_tick_ns = tick_t0.elapsed().as_nanos() as u64;
+        let chunk_io_ns = telem_phases[beichen_telemetry::TickPhase::ChunkSend as usize];
+        self.0
+            .core
+            .stats
+            .record_non_chunk_io_ms(total_tick_ns.saturating_sub(chunk_io_ns) as f64 / 1e6);
         if self.0.core.config.telemetry.enabled {
+            telem_phases[beichen_telemetry::TickPhase::NetFlush as usize] =
+                flush_t0.elapsed().as_nanos() as u64;
             self.0.services.telemetry
                 .ticks()
-                .record_tick_phases(&telem_phases, tick_t0.elapsed().as_nanos() as u64);
+                .record_tick_phases(&telem_phases, total_tick_ns);
         }
         self.0.services.tier2.maybe_shrink_scratch(self.0.core.tick_count);
         self.0.services.tier2.park_until_next_tick();
@@ -4286,7 +4339,16 @@ impl Server {
     /// `lighting`, `plugins`). Built once; the tick loop never re-checks.
     pub(crate) fn dispatch_system(&mut self, id: SystemId) {
         match id {
-            SystemId::PumpEvents => Self::pump_events(self),
+            SystemId::PumpEvents => {
+                Self::pump_events(self);
+                // Early interactive flush: push packets emitted during PumpEvents
+                // (combat hits/knockback/hurt, inventory clicks, block placement acks,
+                // teleports, chat/commands) to their writer tasks immediately instead
+                // of waiting behind ChunkIo, NaturalSpawn, and EntitiesTick.
+                // Zero-cost no-op when nothing was deferred; FlushScope stays active
+                // for the remainder of the tick and preserves per-connection order.
+                crate::net::flush_deferred();
+            }
             SystemId::ChunkIo => Self::chunk_io_tick(self),
             SystemId::JournalRestore => Self::journal_restore_tick(self),
             SystemId::PregenTick => crate::command::pregen_cmds::tick(self),
@@ -4446,27 +4508,32 @@ impl Server {
     /// Upper ceiling on installs / promotions per level per tick under heavy
     /// multi-player backlog (bounded even on fast hardware so no single tick can
     /// chase workers indefinitely).
-    const CHUNK_INSTALLS_MAX_PER_TICK: usize = 256;
+    const CHUNK_INSTALLS_MAX_PER_TICK: usize = 1024;
 
     /// Single-player / low-player backlog ceiling (strictly `< 169` so even a
     /// saturated single-player view remains spread across ticks).
     const CHUNK_INSTALLS_SINGLE_BURST_CAP: usize = 128;
+
+    /// Target total tick budget (ms) before leaving safety margin inside the 50 ms slot.
+    const CHUNK_IO_HEADROOM_TARGET_MS: f64 = 42.0;
+
+    /// Upper cap on combined install + promote wall-clock share per level per tick (ms)
+    /// when tick headroom is plentiful under heavy multi-player scatter.
+    const CHUNK_IO_MAX_SHARE_MS: f64 = 18.0;
 
     /// Wall-clock share of one tick the chunk-IO phase may spend on installs
     /// per level on quiet ticks (`MinecraftServer.haveTime`). Split from the
     /// promotion share so neither half can starve the other.
     const CHUNK_INSTALL_SHARE_MS: f64 = 2.0;
 
-    /// Expanded install share when live backlog exceeds 32 chunks or many
-    /// players are active in the level (4 ms install + 4 ms promote = 8 ms
-    /// max, staying well inside the 50 ms tick slot).
+    /// Expanded install share on single-player burst ticks.
     const CHUNK_INSTALL_BURST_SHARE_MS: f64 = 4.0;
 
     /// Promotion half of the quiet-tick phase share: post-processing walk and
     /// ticking half (saved ticks, block-entity registration, entity hand-over).
     const CHUNK_PROMOTE_SHARE_MS: f64 = 2.0;
 
-    /// Expanded promotion share under high promotion backlog or multi-player load.
+    /// Expanded promotion share on single-player burst ticks.
     const CHUNK_PROMOTE_BURST_SHARE_MS: f64 = 4.0;
 
     /// Install and promotion shares while a join waits on the spawn area
@@ -4486,12 +4553,33 @@ impl Server {
     const CHUNK_PROMOTE_COST: std::time::Duration = std::time::Duration::from_micros(10);
 
     /// Compute `(install_cap, install_share_ms, promote_cap, promote_share_ms)` for
-    /// one live, non-pregen level from active player count and current queue depth.
+    /// one live, non-pregen level assuming moderate non-`CHUNK_IO` load (8 ms).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn chunk_io_budget_params(
         joining: bool,
         players_in_level: usize,
         install_backlog: usize,
         promote_backlog: usize,
+    ) -> (usize, f64, usize, f64) {
+        Self::chunk_io_budget_params_adaptive(
+            joining,
+            players_in_level,
+            install_backlog,
+            promote_backlog,
+            8.0,
+        )
+    }
+
+    /// Headroom-aware adaptive budget sizing: computes
+    /// `(install_cap, install_share_ms, promote_cap, promote_share_ms)` from
+    /// active player count, install/promote queue depths, and the fast EMA of
+    /// non-`CHUNK_IO` tick duration (`non_chunk_io_ema_ms`).
+    pub(crate) fn chunk_io_budget_params_adaptive(
+        joining: bool,
+        players_in_level: usize,
+        install_backlog: usize,
+        promote_backlog: usize,
+        non_chunk_io_ema_ms: f64,
     ) -> (usize, f64, usize, f64) {
         if joining {
             return (
@@ -4505,7 +4593,7 @@ impl Server {
             Self::CHUNK_INSTALLS_SINGLE_BURST_CAP
         } else {
             players_in_level
-                .saturating_mul(4)
+                .saturating_mul(8)
                 .clamp(Self::CHUNK_INSTALLS_SINGLE_BURST_CAP, Self::CHUNK_INSTALLS_MAX_PER_TICK)
         };
         let install_cap = if install_backlog > 32 {
@@ -4520,17 +4608,94 @@ impl Server {
         } else {
             install_cap
         };
-        let install_share = if install_backlog > 32 || players_in_level >= 8 {
-            Self::CHUNK_INSTALL_BURST_SHARE_MS
+
+        // Single-player / quiet server keeps crisp, bounded shares so saturation
+        // spreads evenly across ticks.
+        if players_in_level <= 1 {
+            let install_share = if install_backlog > 32 {
+                Self::CHUNK_INSTALL_BURST_SHARE_MS
+            } else {
+                Self::CHUNK_INSTALL_SHARE_MS
+            };
+            let promote_share = if promote_backlog > 32 {
+                Self::CHUNK_PROMOTE_BURST_SHARE_MS
+            } else {
+                Self::CHUNK_PROMOTE_SHARE_MS
+            };
+            return (install_cap, install_share, promote_cap, promote_share);
+        }
+
+        let heavy_scatter =
+            install_backlog > 32 || promote_backlog > 32 || players_in_level >= 8;
+        if !heavy_scatter {
+            return (
+                install_cap,
+                Self::CHUNK_INSTALL_SHARE_MS,
+                promote_cap,
+                Self::CHUNK_PROMOTE_SHARE_MS,
+            );
+        }
+
+        // Idle high-player tick with zero backlog: keep modest standby shares.
+        if install_backlog == 0 && promote_backlog == 0 {
+            return (
+                install_cap,
+                Self::CHUNK_INSTALL_BURST_SHARE_MS,
+                promote_cap,
+                Self::CHUNK_PROMOTE_BURST_SHARE_MS,
+            );
+        }
+
+        let huge_backlog =
+            install_backlog.saturating_add(promote_backlog) > 256 || install_backlog > 128 || promote_backlog > 128;
+        let ema = non_chunk_io_ema_ms.max(0.0);
+        // Protect 50 ms TPS under tight tick headroom (> 32 ms non-CHUNK_IO work)
+        // while guaranteeing a strong 10 ms floor when backlog is huge and headroom allows.
+        let floor_ms = if ema > 32.0 {
+            6.0
+        } else if huge_backlog {
+            10.0
         } else {
-            Self::CHUNK_INSTALL_SHARE_MS
+            8.0
         };
-        let promote_share = if promote_backlog > 32 || players_in_level >= 8 {
-            Self::CHUNK_PROMOTE_BURST_SHARE_MS
+        let total_ms = (Self::CHUNK_IO_HEADROOM_TARGET_MS - ema)
+            .clamp(floor_ms, Self::CHUNK_IO_MAX_SHARE_MS);
+
+        let (install_share, promote_share) = if install_backlog > 0 && promote_backlog > 0 {
+            let ratio = (install_backlog as f64
+                / (install_backlog.saturating_add(promote_backlog)) as f64)
+                .clamp(0.30, 0.75);
+            let ishare = total_ms * ratio;
+            (ishare, (total_ms - ishare).max(2.0))
+        } else if install_backlog > 0 {
+            let ishare = (total_ms * 0.70).max(4.0).min(total_ms);
+            (ishare, (total_ms - ishare).max(2.0))
         } else {
-            Self::CHUNK_PROMOTE_SHARE_MS
+            let pshare = (total_ms * 0.75).max(4.0).min(total_ms);
+            ((total_ms - pshare).max(2.0), pshare)
         };
         (install_cap, install_share, promote_cap, promote_share)
+    }
+
+    /// Drain newly requested chunk loads on `level_id` directly into `PoiManager::request_chunk`
+    /// so POI reads run concurrently with terrain Anvil reads on the same tick.
+    fn flush_poi_prefetches(&mut self, level_id: crate::level::LevelId) {
+        if let Some(level) = self.0.worlds.levels.get_mut(level_id.0 as usize) {
+            let crate::level::Level { world, poi, .. } = level;
+            for pos in world.drain_poi_prefetch() {
+                poi.request_chunk(pos);
+            }
+        }
+    }
+
+    /// Drain newly requested chunk loads across all loaded levels into each level's `PoiManager`.
+    fn flush_all_poi_prefetches(&mut self) {
+        for level in &mut self.0.worlds.levels {
+            let crate::level::Level { world, poi, .. } = level;
+            for pos in world.drain_poi_prefetch() {
+                poi.request_chunk(pos);
+            }
+        }
     }
 
     /// Empty-server pregeneration is deliberately not tick-safe. Authenticated
@@ -4565,6 +4730,7 @@ impl Server {
         let joining = !self.0.services.pending_spawns.is_empty();
         let fast = self.pregen_fast_mode();
         let has_cross_level = !self.0.effects.cross_level.is_empty();
+        let non_chunk_io_ema_ms = self.0.core.stats.non_chunk_io_ema_ms;
         // Compact L1-resident viewer table rebuilt once per level so
         // `handle_ready_chunk` scans 16 B/player instead of chasing giant
         // `Player` structs and scanning `cross_level` for every ready chunk.
@@ -4600,53 +4766,54 @@ impl Server {
             let fast_level = fast && self.0.services.pregen.running_in(level_id);
             // Drain worker responses into the priority-tiered backlog BEFORE sizing
             // this tick's adaptive budget so fresh bursts scale up immediately.
-            let (install_backlog, poi_window, cap, install_share) = {
+            let (install_backlog, cap, install_share) = {
                 let level = &mut self.0.worlds.levels[i];
                 level.world.begin_io_tick();
                 let install_backlog = level.world.io_backlog_len() + level.world.gen_backlog_len();
-                let (install_cap, install_share, _, _) = Self::chunk_io_budget_params(
+                let initial_promote_backlog = level.world.promote_backlog_len();
+                let (install_cap, install_share, _, _) = Self::chunk_io_budget_params_adaptive(
                     joining,
                     players_in_level,
                     install_backlog,
-                    0,
+                    initial_promote_backlog,
+                    non_chunk_io_ema_ms,
                 );
                 // Bounded even without a wall-clock share: do not chase a worker
                 // producing new responses forever in the same tick.
                 let cap = if fast_level { Self::CHUNK_INSTALLS_MAX_PER_TICK } else { install_cap };
-                let poi_window = if fast_level {
-                    cap
-                } else if joining {
+                let poi_window = if fast_level || joining {
                     Self::CHUNK_INSTALLS_MAX_PER_TICK
                 } else {
                     cap
                 };
-                // Prefetch two install windows in priority order (High → Mid → Low)
-                // so POI readiness scales with the higher install ceiling.
+                // Poll completed POI prefetches, kick off POI reads for all newly
+                // requested chunks immediately, plus two install windows of any
+                // already-backlogged terrain loads in priority order (High → Mid → Low).
                 level.poi.poll_prefetched();
-                for pos in level.world.backlog_loaded_positions().take(2 * poi_window) {
-                    level.poi.request_chunk(pos);
+                let crate::level::Level { world, poi, .. } = level;
+                for pos in world.drain_poi_prefetch() {
+                    poi.request_chunk(pos);
                 }
-                (install_backlog, poi_window, cap, install_share)
+                for pos in world.backlog_loaded_positions().take(2 * poi_window) {
+                    poi.request_chunk(pos);
+                }
+                (install_backlog, cap, install_share)
             };
-            let _ = poi_window;
             // Two independent budgets so neither half can starve the other;
             // together they bound the phase within the tick slot.
+            let install_t0 = std::time::Instant::now();
             let mut budget = if fast_level {
                 beichen_world::state::IoBudget::unlimited(cap)
             } else {
                 beichen_world::state::IoBudget::new(install_share, cap, Self::CHUNK_INSTALL_COST)
             };
             loop {
-                // A chunk whose POI is not resident yet holds its install, not the queue behind it: frames, saves and
-                // flushes that may pass the install still drain this tick (`World::next_io_resp_held`).
-                let poi_held = self.0.worlds.levels[i]
-                    .world
-                    .front_loaded_pos()
-                    .is_some_and(|pos| !self.0.worlds.levels[i].poi.is_resident(pos));
-                let next = if poi_held {
-                    self.0.worlds.levels[i].world.next_io_resp_held()
-                } else {
-                    self.0.worlds.levels[i].world.next_io_resp(&mut budget)
+                // Non-blocking POI readiness check: if the front chunk in a tier
+                // isn't POI-resident yet, defer only that chunk so ready chunks
+                // behind it install immediately without triggering `pass_blocked_install()`.
+                let next = {
+                    let crate::level::Level { world, poi, .. } = &mut self.0.worlds.levels[i];
+                    world.next_io_resp_where(&mut budget, |pos| poi.is_resident(pos))
                 };
                 let Some(resp) = next else { break };
                 let ready = self.0.worlds.levels[i].world.on_io_resp(resp);
@@ -4654,6 +4821,9 @@ impl Server {
                     self.handle_ready_chunk(level_id, rc, &level_viewers);
                 }
             }
+            // Restore any POI-deferred chunks to the front of their priority
+            // queues in original FIFO order for the next tick.
+            self.0.worlds.levels[i].world.restore_poi_deferred();
             // Generated chunks (`[world] source = "generate"`): the pool's
             // responses carry the proto chunk + SPAWN biome. A generation
             // response still costs its install on this thread (and its SPAWN
@@ -4669,19 +4839,33 @@ impl Server {
                     self.handle_ready_chunk(level_id, rc, &level_viewers);
                 }
             }
+            let install_elapsed_ms = install_t0.elapsed().as_secs_f64() * 1e3;
             // Chunks that went straight to ticking in the installs above have
             // no generation marks to replay. Unpack their saved ticks now, on
             // both housekeeping paths, before replay can schedule neighbours.
             self.0.worlds.levels[i].install_chunk_ticks();
             // Start the independent promotion share *after* installs, sized to
-            // the live promotion backlog (including chunks installed just above).
+            // the live ready promotion backlog (including chunks installed just above).
             let promote_backlog = self.0.worlds.levels[i].world.promote_backlog_len();
-            let (_, _, promote_cap, promote_share) = Self::chunk_io_budget_params(
+            let (_, _, promote_cap, mut promote_share) = Self::chunk_io_budget_params_adaptive(
                 joining,
                 players_in_level,
                 install_backlog,
                 promote_backlog,
+                non_chunk_io_ema_ms,
             );
+            // If installs finished under budget and promotions are backlogged,
+            // carry unused install headroom into promotion without exceeding the
+            // combined headroom-aware cap.
+            if !joining && players_in_level >= 2 && promote_backlog > 32 && install_elapsed_ms < install_share {
+                let max_combined = (Self::CHUNK_IO_HEADROOM_TARGET_MS - non_chunk_io_ema_ms)
+                    .clamp(6.0, Self::CHUNK_IO_MAX_SHARE_MS);
+                let carry = (install_share + promote_share - install_elapsed_ms)
+                    .min(max_combined - install_elapsed_ms);
+                if carry > promote_share {
+                    promote_share = carry;
+                }
+            }
             let promotion = if fast_level {
                 beichen_world::state::IoBudget::unlimited(Self::CHUNK_INSTALLS_MAX_PER_TICK)
             } else {
@@ -4694,6 +4878,8 @@ impl Server {
             for rc in promoted {
                 self.handle_ready_chunk(level_id, rc, &level_viewers);
             }
+            // Start POI prefetches for any 3×3 halo ring chunks queued by promotion.
+            self.flush_poi_prefetches(level_id);
         }
         if !self.0.services.pending_spawns.is_empty() {
             if self.spawn_area_ready() {
@@ -4773,17 +4959,22 @@ impl Server {
             self.instantiate_entity_chunk(level_id, pos, payload);
         }
         // `SerializableChunkData.read` → `PoiManager.checkConsistencyWithBlocks`
-        // for every section of the chunk that just became resident (the POI
-        // section rescan; a section that already has a `Valid` record set is
-        // left alone).
+        // for every section of the chunk that just became resident. Disk-loaded
+        // chunks carry an off-thread `ChunkPoiScan` so the 99%+ of chunks with
+        // zero POI blocks finish in O(1) (two hash lookups, zero section scans);
+        // already-checked promotions skip rescan unless POI needs rebuilding.
         {
             let level = &mut self.0.worlds.levels[level_id.0 as usize];
             let crate::level::Level { poi, world, .. } = level;
-            if let Some(lc) = world.chunk(pos) {
-                let min_section = lc.chunk.range.min_section();
-                for (si, section) in lc.chunk.sections.iter().enumerate() {
-                    let Some(section) = section else { continue };
-                    poi.check_consistency_with_blocks(pos, min_section + si as i32, section);
+            if let Some(scan) = rc.poi_scan.as_ref() {
+                poi.apply_prescanned_consistency(pos, scan);
+            } else if !rc.poi_checked || poi.chunk_needs_rescan(pos) {
+                if let Some(lc) = world.chunk(pos) {
+                    let min_section = lc.chunk.range.min_section();
+                    for (si, section) in lc.chunk.sections.iter().enumerate() {
+                        let Some(section) = section else { continue };
+                        poi.check_consistency_with_blocks(pos, min_section + si as i32, section);
+                    }
                 }
             }
         }
@@ -4985,6 +5176,9 @@ impl Server {
             self.player_tick(id);
         }
         self.0.players.player_ids_scratch = player_ids;
+        // Start POI prefetches immediately for any chunk loads requested by
+        // player movement / chunk crossings during this tick.
+        self.flush_all_poi_prefetches();
         // The port runs the `ServerPlayer.doTick` push tail in a separate
         // pass. Vanilla runs it in connection insertion order, via
         // `ServerConnectionListener`
@@ -5132,15 +5326,52 @@ impl Server {
                 self.note_autosave_sweep(i);
                 continue;
             }
-            // ET5: cache each level's `viewed` chunk set keyed by player `(center, vd)`
-            // fingerprint so steady-state housekeeping doesn't re-insert `P * ~225`
-            // chunk positions when no player crossed a chunk or changed view distance.
+            // Incremental refcounted `viewed` chunk set per level: when a player
+            // crosses a chunk boundary, diff only the ~19 entering + ~19 leaving
+            // chunks via `TrackingView::difference` instead of clearing and
+            // reinserting all `P * (2*vd+1)^2` (~36,100) chunks on every roam tick.
+            struct LevelViewedCache {
+                players: FxHashMap<i32, TrackingView>,
+                counts: FxHashMap<ChunkPos, u32>,
+                set: FxHashSet<ChunkPos>,
+            }
+            impl LevelViewedCache {
+                fn new() -> Self {
+                    Self {
+                        players: FxHashMap::default(),
+                        counts: FxHashMap::default(),
+                        set: FxHashSet::default(),
+                    }
+                }
+                #[inline]
+                fn add_chunk(&mut self, cp: ChunkPos) {
+                    let c = self.counts.entry(cp).or_insert(0);
+                    if *c == 0 {
+                        self.set.insert(cp);
+                    }
+                    *c += 1;
+                }
+                #[inline]
+                fn remove_chunk(&mut self, cp: ChunkPos) {
+                    if let std::collections::hash_map::Entry::Occupied(mut e) = self.counts.entry(cp) {
+                        if *e.get() <= 1 {
+                            e.remove();
+                            self.set.remove(&cp);
+                        } else {
+                            *e.get_mut() -= 1;
+                        }
+                    }
+                }
+            }
             thread_local! {
                 static VIEWED_CACHE: std::cell::RefCell<
-                    FxHashMap<crate::level::LevelId, (Vec<(i32, i32, i32)>, FxHashSet<ChunkPos>)>,
+                    FxHashMap<crate::level::LevelId, LevelViewedCache>,
                 > = std::cell::RefCell::new(FxHashMap::default());
-                static VIEWED_FP_SCRATCH: std::cell::RefCell<Vec<(i32, i32, i32)>> =
-                    const { std::cell::RefCell::new(Vec::new()) };
+                static VIEWED_SCRATCH: std::cell::RefCell<(
+                    Vec<(i32, TrackingView)>,
+                    Vec<ChunkPos>,
+                    Vec<ChunkPos>,
+                )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
             }
             // `PersistentEntitySectionManager.tick`: store + unload the
             // entities of every evicted chunk, then `autoSave()` on the
@@ -5148,35 +5379,56 @@ impl Server {
             // still in flight) keeps the chunk's entities for the next pass
             // — vanilla leaves the chunk in `chunksToUnload`.
             probe!("world-tick", {
-                let unloaded = VIEWED_FP_SCRATCH.with(|fp_cell| {
+                let unloaded = VIEWED_SCRATCH.with(|scratch_cell| {
                     VIEWED_CACHE.with(|cache_cell| {
-                        let mut fp = fp_cell.borrow_mut();
-                        fp.clear();
-                        for p in self.0.players.players.values() {
-                            if p.level == lid {
-                                fp.push((p.view.center.x, p.view.center.z, p.view.view_distance));
+                        let mut cache = cache_cell.borrow_mut();
+                        let entry = cache.entry(lid).or_insert_with(LevelViewedCache::new);
+                        // 1) Remove players who left the server or switched level.
+                        let mut scratch = scratch_cell.borrow_mut();
+                        let (removed, enters, leaves) = &mut *scratch;
+                        removed.clear();
+                        let live_players = &self.0.players.players;
+                        for (&pid, &old_view) in &entry.players {
+                            if !live_players.get(&pid).is_some_and(|p| p.level == lid) {
+                                removed.push((pid, old_view));
                             }
                         }
-                        if fp.len() > 1 {
-                            fp.sort_unstable();
+                        for (pid, old_view) in removed.drain(..) {
+                            entry.players.remove(&pid);
+                            old_view.for_each(|cp| entry.remove_chunk(cp));
                         }
-                        let mut cache = cache_cell.borrow_mut();
-                        let entry = cache
-                            .entry(lid)
-                            .or_insert_with(|| (Vec::new(), FxHashSet::default()));
-                        if entry.0 != *fp {
-                            entry.0.clear();
-                            entry.0.extend_from_slice(&fp);
-                            entry.1.clear();
-                            for p in self.0.players.players.values() {
-                                if p.level == lid {
-                                    p.view.for_each(|cp| {
-                                        entry.1.insert(cp);
-                                    });
+                        // 2) Diff moved/joined players in O(enters + leaves).
+                        for (&pid, p) in live_players {
+                            if p.level != lid {
+                                continue;
+                            }
+                            let new_view = p.view;
+                            match entry.players.get(&pid).copied() {
+                                Some(old_view) if old_view == new_view => {}
+                                Some(old_view) => {
+                                    entry.players.insert(pid, new_view);
+                                    enters.clear();
+                                    leaves.clear();
+                                    TrackingView::difference(
+                                        Some(old_view),
+                                        new_view,
+                                        |cp| enters.push(cp),
+                                        |cp| leaves.push(cp),
+                                    );
+                                    for cp in enters.drain(..) {
+                                        entry.add_chunk(cp);
+                                    }
+                                    for cp in leaves.drain(..) {
+                                        entry.remove_chunk(cp);
+                                    }
+                                }
+                                None => {
+                                    entry.players.insert(pid, new_view);
+                                    new_view.for_each(|cp| entry.add_chunk(cp));
                                 }
                             }
                         }
-                        let viewed = &entry.1;
+                        let viewed = &entry.set;
                         let l = &mut self.0.worlds.levels[i];
                         if fast_level {
                             // Match `chunk_io_tick`'s 256/tick install cap and shorten halo
@@ -5289,7 +5541,15 @@ impl Server {
             UNLOADED_SINCE_TRIM.with(|c| c.set(0));
             LAST_TRIM_TICK.with(|c| c.set(now_tick));
             LAST_SOFT_TRIM_TICK.with(|c| c.set(now_tick));
-            crate::trim_allocator();
+            if self.0.players.players.is_empty() {
+                crate::trim_allocator();
+            } else {
+                // Never run synchronous full-heap `mi_collect(true)` / `malloc_trim(0)` on
+                // the tick thread while players are online (causes 100-140 ms kernel
+                // `madvise` TLB-shootdown stalls on 40k-chunk heaps); `trim_allocator_soft()`
+                // runs non-forced collection and lets mimalloc purge empty segments smoothly.
+                crate::trim_allocator_soft();
+            }
         } else if total_unloaded_chunks > 0 && accum >= 512 && since_soft >= 100 {
             LAST_SOFT_TRIM_TICK.with(|c| c.set(now_tick));
             crate::trim_allocator_soft();
@@ -6523,13 +6783,21 @@ impl Server {
                     self.reeval_entity_viewers(eid, threshold);
                 }
             }
-            // Viewer-moved: re-evaluate the moved viewer against nearby entities (+ its currently-seen set),
-            // skipping entities already re-evaluated in `dirty` above.
+            // Viewer-moved: when only a few viewers crossed a chunk boundary on
+            // a populous server, query `EntityStore`'s always-maintained 32-block
+            // `NearbyEntities` grid directly instead of rebuilding the full
+            // `snapshot_tracked` index over all 8,000+ tracked entities every tick.
             if !viewer_dirty.is_empty() {
-                self.snapshot_tracked(&dirty);
-            }
-            for cid in viewer_dirty.iter().copied() {
-                self.reeval_viewer_entities_indexed(cid, threshold);
+                if viewer_dirty.len() <= 16 && self.0.players.tracker.tracked.len() >= 256 {
+                    for cid in viewer_dirty.iter().copied() {
+                        self.reeval_viewer_entities_direct(cid, &dirty, threshold);
+                    }
+                } else {
+                    self.snapshot_tracked(&dirty);
+                    for cid in viewer_dirty.iter().copied() {
+                        self.reeval_viewer_entities_indexed(cid, threshold);
+                    }
+                }
             }
         }
 
@@ -6707,15 +6975,19 @@ impl Server {
             static DRAINED_META_SCRATCH: std::cell::RefCell<
                 FxHashMap<i32, Vec<mc_protocol::metadata::EntityDataItem>>,
             > = std::cell::RefCell::new(FxHashMap::default());
+            static HURT_MARKED_SCRATCH: std::cell::RefCell<FxHashSet<i32>> =
+                std::cell::RefCell::new(FxHashSet::default());
             static WORKER_SINKS_SCRATCH: std::cell::RefCell<Vec<std::sync::Mutex<Vec<SyncEntityOut>>>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
 
-        // Pre-drain pending metadata only for tracked non-player entities that
-        // actually queued metadata this tick, avoiding `&mut EntityStore` inside
-        // the parallel fork.
+        // Pre-drain pending metadata AND record `hurt_marked` mobs in the same
+        // contiguous entity scan so parallel workers can skip `entities.get(eid)`
+        // completely for the ~2/3 of mobs whose `update_interval` is not due.
         let mut drained_meta = DRAINED_META_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
         drained_meta.clear();
+        let mut hurt_marked = HURT_MARKED_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        hurt_marked.clear();
         for lvl in &mut self.0.worlds.levels {
             if lvl.entities.is_empty() {
                 continue;
@@ -6727,6 +6999,9 @@ impl Server {
                     && let Some(meta) = e.drain_meta_opt()
                 {
                     drained_meta.insert(e.eid, meta);
+                }
+                if matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked) {
+                    hurt_marked.insert(e.eid);
                 }
             }
         }
@@ -6745,6 +7020,7 @@ impl Server {
             let players = &self.0.players.players;
             let levels = &self.0.worlds.levels;
             let meta_map = &drained_meta;
+            let hurt_set = &hurt_marked;
             let mut tracked_refs: Vec<&mut crate::entity::TrackedEntity> =
                 Vec::with_capacity(tracker.len());
             tracked_refs.extend(tracker.values_mut());
@@ -6838,22 +7114,11 @@ impl Server {
                                 false,
                             )
                         } else {
-                            let Some(e) = levels[lvl.0 as usize].entities.get(eid) else {
-                                let due = tr.update_due()
-                                    || tr.needs_sync
-                                    || tr.sync_position;
-                                if !due {
-                                    if let Some(st) = tr.stepped.as_mut() {
-                                        let mut sp = false;
-                                        st.update_tracking(Vec3::ZERO, &mut sp);
-                                    }
-                                    tr.tick_count += 1;
-                                }
-                                continue;
-                            };
+                            // Fast pre-gate BEFORE probing `EntityStore`: ~2/3 of mobs
+                            // have `update_interval = 3` and need neither position sync
+                            // nor metadata/velocity sync this tick.
                             let has_meta = !meta_map.is_empty() && meta_map.contains_key(&eid);
-                            let sync_velocity =
-                                matches!(&e.data, EntData::Mob(m) if m.ai.state.hurt_marked);
+                            let sync_velocity = !hurt_set.is_empty() && hurt_set.contains(&eid);
                             let due = tr.update_due()
                                 || tr.needs_sync
                                 || tr.sync_position
@@ -6866,6 +7131,9 @@ impl Server {
                                 tr.tick_count += 1;
                                 continue;
                             }
+                            let Some(e) = levels[lvl.0 as usize].entities.get(eid) else {
+                                continue;
+                            };
                             debug_assert_eq!(
                                 mc_data::registry::protocol_id(
                                     "minecraft:entity_type",
@@ -6993,6 +7261,7 @@ impl Server {
         }
         drained_meta.clear();
         DRAINED_META_SCRATCH.with(|c| *c.borrow_mut() = drained_meta);
+        HURT_MARKED_SCRATCH.with(|c| *c.borrow_mut() = hurt_marked);
         WORKER_SINKS_SCRATCH.with(|c| *c.borrow_mut() = worker_sinks);
         for &eid in &mob_attr_dirty {
             crate::gameplay::health::sync_mob_attributes(self, eid);
@@ -7358,6 +7627,164 @@ impl Server {
         }
     }
 
+    /// Direct spatial viewer re-evaluation for small `viewer_dirty` bursts
+    /// without rebuilding `snapshot_tracked` over all tracked entities.
+    fn reeval_viewer_entities_direct(
+        &mut self,
+        cid: i32,
+        dirty: &FxHashSet<i32>,
+        threshold: Option<usize>,
+    ) {
+        let Some((vp, viewer_level, view_blocks, viewer_spectator, has_hidden)) =
+            self.0.players.players.get(&cid).map(|p| {
+                (
+                    p.pos,
+                    p.level,
+                    (p.view.view_distance * 16) as f64,
+                    p.gamemode == crate::player::GAMEMODE_SPECTATOR,
+                    !p.hidden_entities.is_empty(),
+                )
+            })
+        else {
+            return;
+        };
+        let mut changes = std::mem::take(&mut self.0.players.tracker.changes);
+        changes.clear();
+
+        // Pre-query `EntityStore`'s always-maintained 32-block grid around `vp`
+        // (needs `&mut EntityStore` to flush any dirty positions first).
+        let mut nearby_non_players: Vec<i32> = Vec::new();
+        if view_blocks > 0.0 {
+            let r = view_blocks + 16.0;
+            let query_box = mc_data::math::Aabb::new(
+                vp.x - r,
+                -1.0e6,
+                vp.z - r,
+                vp.x + r,
+                1.0e6,
+                vp.z + r,
+            );
+            self.0.worlds.levels[viewer_level.0 as usize]
+                .entities
+                .nearby_entity_eids(query_box, &mut nearby_non_players);
+        }
+
+        {
+            let players = &self.0.players.players;
+            let Some(viewer) = players.get(&cid) else {
+                self.0.players.tracker.changes = changes;
+                return;
+            };
+            let levels = &self.0.worlds.levels;
+            let tracker = &self.0.players.tracker;
+            let sync = &mut self.0.players.entity_sync;
+            let mask = crate::entity_sync::ChunkSeenMask::from_player(viewer);
+            let has_dirty = !dirty.is_empty();
+
+            // 1) Removals from this viewer's currently-seen set + stale prune.
+            sync.prune_scratch.clear();
+            if let Some(seeing) = sync.viewer_seeing.get(&cid) {
+                for &eid in seeing {
+                    let Some(tr) = tracker.tracked.get(&eid) else {
+                        sync.prune_scratch.push(eid);
+                        continue;
+                    };
+                    if !tr.seen_by.contains(&cid) {
+                        sync.prune_scratch.push(eid);
+                        continue;
+                    }
+                    if has_dirty && dirty.contains(&eid) {
+                        continue;
+                    }
+                    let e = Self::snap_entity(
+                        players,
+                        levels,
+                        eid,
+                        tr.is_player,
+                        tr.level,
+                        tr.effective_range(),
+                    );
+                    if !e.present || e.eid == cid {
+                        sync.prune_scratch.push(eid);
+                        continue;
+                    }
+                    let visible = crate::entity_sync::can_track_masked(
+                        viewer_level,
+                        vp,
+                        view_blocks,
+                        viewer_spectator,
+                        &mask,
+                        viewer,
+                        &e,
+                    ) && (!has_hidden || !viewer.hides_entity(eid));
+                    if !visible {
+                        changes.push(crate::entity::Change { id: eid, add: false });
+                    }
+                }
+            }
+            if !sync.prune_scratch.is_empty() {
+                if let Some(seeing) = sync.viewer_seeing.get_mut(&cid) {
+                    for &eid in &sync.prune_scratch {
+                        seeing.remove(&eid);
+                    }
+                }
+                sync.prune_scratch.clear();
+            }
+
+            // 2) Additions: nearby non-player entities + same-level players.
+            if !mask.empty && view_blocks > 0.0 {
+                let mut check_add = |eid: i32| {
+                    if eid == cid || (has_dirty && dirty.contains(&eid)) {
+                        return;
+                    }
+                    let Some(tr) = tracker.tracked.get(&eid) else {
+                        return;
+                    };
+                    if tr.seen_by.contains(&cid) {
+                        return;
+                    }
+                    let range = tr.effective_range();
+                    if range <= 0.0 {
+                        return;
+                    }
+                    let e = Self::snap_entity(players, levels, eid, tr.is_player, tr.level, range);
+                    if !e.present || e.level != viewer_level {
+                        return;
+                    }
+                    let dx = vp.x - e.pos.x;
+                    let dz = vp.z - e.pos.z;
+                    let visible = if e.range < view_blocks { e.range } else { view_blocks };
+                    if dx * dx + dz * dz > visible * visible {
+                        return;
+                    }
+                    let bc = e.broadcast();
+                    let broadcast_ok = if viewer_spectator {
+                        bc.to_spectators
+                    } else {
+                        bc.to_players
+                    };
+                    if !broadcast_ok {
+                        return;
+                    }
+                    if mask.contains(e.chunk, viewer) && (!has_hidden || !viewer.hides_entity(eid)) {
+                        changes.push(crate::entity::Change { id: eid, add: true });
+                    }
+                };
+                for eid in nearby_non_players {
+                    check_add(eid);
+                }
+                for (&other_pid, other_p) in players {
+                    if other_p.level == viewer_level {
+                        check_add(other_pid);
+                    }
+                }
+            }
+        }
+
+        self.apply_viewer_changes(cid, &changes, threshold);
+        self.0.players.tracker.changes = changes;
+    }
+
     /// Re-evaluate one viewer's pairings (`ChunkMap.updatePlayers(moved)`):
     /// uses `entity_sync` (`viewer_seeing` for removals, `entity_grid` for additions, and `ChunkSeenMask`
     /// for chunk visibility) and skips `dirty` entities already evaluated this tick.
@@ -7372,8 +7799,18 @@ impl Server {
             &mut self.0.players.entity_sync,
             &mut changes,
         );
+        self.apply_viewer_changes(cid, &changes, threshold);
+        self.0.players.tracker.changes = changes;
+    }
+
+    fn apply_viewer_changes(
+        &mut self,
+        cid: i32,
+        changes: &[crate::entity::Change],
+        threshold: Option<usize>,
+    ) {
         let mut removals: Vec<i32> = Vec::new();
-        for ch in &changes {
+        for ch in changes {
             if ch.add {
                 let vis = if self.0.players.players.contains_key(&ch.id) {
                     crate::anticheat_bridge::check_player_visibility(self, cid, ch.id)
@@ -7415,7 +7852,6 @@ impl Server {
             );
             p.conn.send_frame(&frame);
         }
-        self.0.players.tracker.changes = changes;
     }
 
     /// The subject's `broadcastToPlayer` inputs: the `can_track` inputs that come from its player
@@ -7685,6 +8121,16 @@ impl Server {
                 continue;
             }
             let updates = std::mem::take(&mut self.0.worlds.levels[li].block_updates);
+            let level_players: Vec<&crate::player::Player> = self
+                .0
+                .players
+                .players
+                .values()
+                .filter(|p| p.level == lid)
+                .collect();
+            if level_players.is_empty() {
+                continue;
+            }
             // Group by (chunk, section y).
             let mut per_section: FxHashMap<(ChunkPos, i32), Vec<(u16, mc_data::block::BlockState)>> =
                 FxHashMap::default();
@@ -7718,6 +8164,10 @@ impl Server {
                 }
             }
             for ((chunk, sec_y), mut changes) in per_section {
+                // Skip sorting and packet encoding entirely when no player tracks this chunk.
+                let Some(first_idx) = level_players.iter().position(|p| p.is_chunk_tracked(chunk)) else {
+                    continue;
+                };
                 // `ChunkHolder.blockChanged` (`ChunkHolder`) keeps a
                 // `ShortSet` per section: a cell changed twice in one tick is ONE
                 // entry, so it goes out as a lone `block_update`
@@ -7736,8 +8186,9 @@ impl Server {
                     let mut body = Vec::with_capacity(24);
                     wp::BlockUpdate { pos, state }.encode(&mut body);
                     let bytes = Bytes::from(body);
-                    for p in self.0.players.players.values() {
-                        if p.level == lid && p.is_chunk_tracked(chunk) {
+                    level_players[first_idx].conn.send_shared(wp::BlockUpdate::ID, bytes.clone());
+                    for p in &level_players[first_idx + 1..] {
+                        if p.is_chunk_tracked(chunk) {
                             p.conn.send_shared(wp::BlockUpdate::ID, bytes.clone());
                         }
                     }
@@ -7755,8 +8206,9 @@ impl Server {
                     }
                     .encode(&mut body);
                     let bytes = Bytes::from(body);
-                    for p in self.0.players.players.values() {
-                        if p.level == lid && p.is_chunk_tracked(chunk) {
+                    level_players[first_idx].conn.send_shared(wp::SectionBlocksUpdate::ID, bytes.clone());
+                    for p in &level_players[first_idx + 1..] {
+                        if p.is_chunk_tracked(chunk) {
                             p.conn.send_shared(wp::SectionBlocksUpdate::ID, bytes.clone());
                         }
                     }

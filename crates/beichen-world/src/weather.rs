@@ -609,14 +609,32 @@ fn snow_layer_can_survive(server: &dyn crate::access::LevelAccess, pos: BlockPos
 /// draw-free to keep `Level.random` bit-exact.
 pub fn tick_precipitation(server: &mut impl crate::access::LevelAccess, level_raining: bool, pos: BlockPos) {
     let sea_level = server.dimension_spec().sea_level;
-    // `getHeightmapPos(MOTION_BLOCKING, pos)`: the first air cell above the
-    // column's topmost motion-blocking block.
-    let Some(top_y) = motion_blocking_height(server.world(), pos) else { return };
+    // Fetch the owning chunk ONCE to read both the MOTION_BLOCKING heightmap
+    // and the block biome at `topPos` (eliminating a duplicate `ChunkMap` lookup
+    // on every ~1,050/tick precipitation rolls).
+    let Some((top_y, biome)) = ({
+        let world = server.world();
+        let cp = mc_data::math::ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        world.chunk(cp).and_then(|lc| {
+            let chunk = &lc.chunk;
+            let top_y = chunk.heightmaps[mc_world::heightmap::HeightmapKind::MotionBlocking as usize]
+                .first_available((pos.x & 15) as usize, (pos.z & 15) as usize);
+            let idx = chunk.section_index(top_y)?;
+            let biome = match chunk.sections.get(idx)?.as_ref() {
+                Some(sec) => sec.biomes.get(
+                    (pos.x & 15) as usize,
+                    (top_y & 15) as usize,
+                    (pos.z & 15) as usize,
+                ),
+                None => mc_world::biome_plains(),
+            };
+            Some((top_y, biome))
+        })
+    }) else {
+        return;
+    };
     let top = BlockPos::new(pos.x, top_y, pos.z);
     let below = BlockPos::new(top.x, top.y - 1, top.z);
-    // `Biome biome = this.getBiome(topPos).value()` (`ServerLevel`): one
-    // biome for every check below, `belowPos`'s precipitation included.
-    let Some(biome) = server.world().biome_at(top) else { return };
 
     // --- the freeze arm (runs in every weather) ---
     if should_freeze(server, biome, below, sea_level) {

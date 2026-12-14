@@ -2164,9 +2164,12 @@ impl MobData {
                 // The type's `eyeHeight(...)` (`EntityTypes`, e.g. zombie 1.74, villager 1.62) as a fraction of its
                 // height, applied to the current box (a baby's scaled height gives a scaled eye, `EntityDimensions.scale`).
                 let h = self.dims().1;
-                match mc_data::entity::EntityType::from_name(self.type_name()) {
-                    Some(t) if t.height() > 0.0 => h * (t.record().eye_height / t.height()),
-                    _ => h * 0.85,
+                let t = mc_data::entity::EntityType(self.type_id());
+                let th = t.height();
+                if th > 0.0 {
+                    h * (t.record().eye_height / th)
+                } else {
+                    h * 0.85
                 }
             }
         }

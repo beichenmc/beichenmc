@@ -123,7 +123,9 @@ pub struct Profile {
     /// many slow ticks were suppressed since it (printed on the next line).
     last_warn_ms: u64,
     warn_suppressed: u32,
-    /// Ring of the last 256 slow ticks for `/profiler spikes`.
+    /// Ring of the last 256 slow ticks for `/profiler spikes` when no
+    /// `/profiler` session is running (a live session reads its own
+    /// session-scoped store in `crate::profiler` instead).
     spikes: VecDeque<beichen_profiler::SpikeRec>,
     /// Per-tick guest aggregates (reset at every `finish_tick` fold):
     /// closed [`PluginWindow`]s, their thread-CPU time for the measured
@@ -778,11 +780,7 @@ fn log_slow_tick_on(
             phases.insert(crate::tick_phase::phase::name(slot as u8), v as f64 / 1e6);
         }
     }
-    let p = &mut services.tick_profile;
-    if p.spikes.len() == SPIKES {
-        p.spikes.pop_front();
-    }
-    p.spikes.push_back(beichen_profiler::SpikeRec {
+    let spike = beichen_profiler::SpikeRec {
         tick: core.tick_count,
         wall_ms: wall as f64 / 1e6,
         cpu_ms: cpu as f64 / 1e6,
@@ -798,7 +796,22 @@ fn log_slow_tick_on(
             .map(|l| l.world.io_backlog_len() + l.world.entity_loads_pending())
             .sum::<usize>() as u64,
         tree: None,
-    });
+    };
+    // `/profiler` session scope: while a session is live this tick also
+    // lands in the session's own slowest/recent store (its Slowest-ticks
+    // table plus mid-session reports/snapshots and `/profiler spikes`),
+    // captured now so that store is unaffected by the live ring wrapping
+    // below. The live ring keeps recording regardless — it backs
+    // `/profiler spikes` when no session runs, and the WARN/counters in
+    // this fn are session-independent.
+    if let Some(session) = services.profiler.as_mut() {
+        session.record_spike(&spike);
+    }
+    let p = &mut services.tick_profile;
+    if p.spikes.len() == SPIKES {
+        p.spikes.pop_front();
+    }
+    p.spikes.push_back(spike);
     let blocked = wall.saturating_sub(cpu + runq);
     let kind = if cpu * 10 >= wall * 7 {
         0

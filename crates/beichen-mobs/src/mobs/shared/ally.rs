@@ -63,6 +63,23 @@ mod type_id_of {
         LazyLock::new(|| mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:vex").unwrap_or(0) as u16);
 }
 
+/// True when `entity` can produce an [`AllyEntry`] even with no scoreboard teams
+/// (tamed pet, owned vex, or liked-player allay).
+#[inline]
+pub fn entity_may_have_ally(entity: &NonPlayerEntity) -> bool {
+    let EntData::Mob(mob) = &entity.data else {
+        return false;
+    };
+    matches!(
+        mob.variant,
+        MobVariant::Wolf { tame: true, owner: Some(_), .. }
+            | MobVariant::Cat { tame: true, owner: Some(_), .. }
+            | MobVariant::Parrot { tame: true, owner: Some(_), .. }
+            | MobVariant::Vex { owner: Some(_), .. }
+            | MobVariant::Allay { liked_player: Some(_), .. }
+    )
+}
+
 /// Sparse ally inputs collected with the AI snapshot.
 #[derive(Default)]
 pub struct AllyTable {
@@ -93,6 +110,11 @@ impl AllyTable {
                 self.entries.insert(player.eid, AllyEntry { team, ..AllyEntry::default() });
             }
         }
+    }
+
+    #[inline]
+    pub fn has_entity_teams(&self) -> bool {
+        !self.entity_teams.is_empty()
     }
 
     #[inline]

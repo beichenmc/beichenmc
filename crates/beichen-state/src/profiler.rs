@@ -43,6 +43,63 @@ const TICK_LOG: usize = 72_000;
 
 type PluginStatsVec = Vec<PluginProfileStats>;
 
+/// Slow ticks recorded while one `/profiler` session is active, kept
+/// independent of the since-boot live ring in `crate::profile`:
+///
+/// - `top` — the session's slowest 32 ticks, wall-descending (the report's
+///   Slowest-ticks table; `beichen_profiler` caps that table at 32).
+///   Bounded so slow ticks after the session's worst ones cannot evict
+///   them from a 256-entry live ring: the table keeps the session's true
+///   worst ticks even after that ring wraps many times over.
+/// - `recent` — the newest 10 session ticks, chronological (backing
+///   `/profiler spikes` while a session runs; it displays at most 10).
+///
+/// A fresh store is created by every `start`, so pre-session spikes (the
+/// startup burst used to fill the whole table) and a previous session's
+/// spikes never enter a report, and dropping the session discards the
+/// store. The live ring and its slow-tick WARN/counters keep recording
+/// regardless of any session.
+#[derive(Default)]
+struct SessionSpikes {
+    top: Vec<SpikeRec>,
+    recent: VecDeque<SpikeRec>,
+}
+
+/// Slowest ticks retained for the report's Slowest-ticks table.
+const SESSION_SPIKE_TOP: usize = 32;
+/// Newest session ticks retained for `/profiler spikes` (its display cap).
+const SESSION_SPIKE_RECENT: usize = 10;
+
+impl SessionSpikes {
+    /// Record one slow tick that finished while the session was active.
+    /// Cold path (slow ticks only): `recent` clones always; `top` clones
+    /// only when the tick qualifies for the slowest 32 — a rejected tick
+    /// pays no clone, and insertion shifts at most 31 records.
+    fn record(&mut self, rec: &SpikeRec) {
+        if self.recent.len() == SESSION_SPIKE_RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(rec.clone());
+        // First index whose wall is NOT >= the new tick's: equal walls
+        // keep the earlier tick, so a table full of ties rejects equals.
+        let pos = self.top.partition_point(|r| r.wall_ms >= rec.wall_ms);
+        if pos < SESSION_SPIKE_TOP {
+            self.top.insert(pos, rec.clone());
+            self.top.truncate(SESSION_SPIKE_TOP);
+        }
+    }
+
+    /// The session's slowest ticks, wall-descending (at most 32).
+    fn top(&self) -> &[SpikeRec] {
+        &self.top
+    }
+
+    /// The newest session ticks, oldest first (at most 10).
+    fn recent(&self) -> &VecDeque<SpikeRec> {
+        &self.recent
+    }
+}
+
 /// One live `/profiler start` session on `Server` (`Server.profiler`).
 pub struct Profiling {
     worker: mpsc::Sender<WorkerMsg>,
@@ -68,6 +125,9 @@ pub struct Profiling {
     /// `[tick_no, wall_us, cpu_us, players]` per finished tick — the
     /// report's `ticks[]` timeline, newest 72 000 kept.
     tick_log: VecDeque<(u64, u64, u64, u32)>,
+    /// Slow ticks that finished during this session (report table +
+    /// `/profiler spikes` while running); see [`SessionSpikes`].
+    session_spikes: SessionSpikes,
     /// The HTTP viewer's 128-bit path token; `None` when the viewer is off.
     pub token: Option<u128>,
     /// Cancel flag for the viewer task: dropped sessions stop serving
@@ -88,6 +148,9 @@ struct SessionMeta {
     started_utc: String,
     duration_ms: u64,
     ticks: Vec<(u64, u64, u64, u32)>,
+    /// Session-scoped slowest ticks (see [`SessionSpikes`]), cloned out
+    /// for both mid-session snapshots and the final `stop` report.
+    spikes: Vec<SpikeRec>,
 }
 
 impl Profiling {
@@ -114,6 +177,14 @@ impl Profiling {
         }
     }
 
+    /// Record one slow tick for this session's report/spikes scope.
+    /// Called from `crate::profile::log_slow_tick` only while this
+    /// session is the live one, so the session boundary is exactly
+    /// "`services.profiler` was present when the tick finished".
+    pub fn record_spike(&mut self, rec: &SpikeRec) {
+        self.session_spikes.record(rec);
+    }
+
     /// Milliseconds since the session started (`/profiler info`).
     pub fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
@@ -131,6 +202,7 @@ impl Profiling {
             started_utc: self.started_utc.clone(),
             duration_ms: self.elapsed_ms(),
             ticks: self.tick_log.iter().copied().collect(),
+            spikes: self.session_spikes.top().to_vec(),
         }
     }
 }
@@ -317,6 +389,7 @@ pub fn start_on(
         deadline: timeout.map(|t| Instant::now() + t),
         timed_out: false,
         tick_log: VecDeque::new(),
+        session_spikes: SessionSpikes::default(),
         token,
         viewer_stop,
     });
@@ -445,12 +518,18 @@ pub fn info_on(services: &RuntimeServices) -> String {
 }
 
 pub fn spikes_on(services: &RuntimeServices) -> String {
-    let ring = services.tick_profile.spikes();
-    if ring.is_empty() {
+    // While a session runs, show only ticks recorded during it (the
+    // session-scoped store); otherwise the independent since-boot live
+    // ring. Either way: newest first, at most 10 rows, same format.
+    let rows: Vec<&SpikeRec> = match &services.profiler {
+        Some(p) => p.session_spikes.recent().iter().rev().take(10).collect(),
+        None => services.tick_profile.spikes().iter().rev().take(10).collect(),
+    };
+    if rows.is_empty() {
         return "no slow ticks recorded".into();
     }
     let mut out = String::from("slow ticks (newest first):\n");
-    for r in ring.iter().rev().take(10) {
+    for r in rows {
         out += &format!(
             "  tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}) dominant {} | players {} entities {} pending-io {}\n",
             r.tick, r.wall_ms, r.cpu_ms, r.runq_ms, r.blocked_ms,
@@ -664,9 +743,13 @@ fn report_input(
         .into_iter()
         .map(|(id, name)| format!("{id}:{name}"))
         .collect();
-    let mut spikes: Vec<SpikeRec> = services.tick_profile.spikes().iter().cloned().collect();
+    // Session-scoped slowest ticks (captured from `start` on; snapshot
+    // and stop both arrive here via `SessionMeta`): never the since-boot
+    // live ring, whose pre-session startup spikes used to fill all 32
+    // rows — and unaffected by that ring wrapping during a long session.
+    let mut spikes = std::mem::take(&mut p.spikes);
     spikes.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms));
-    spikes.truncate(32);
+    spikes.truncate(SESSION_SPIKE_TOP);
     ReportInput {
         meta: Meta {
             id: p.id.clone(),
@@ -1130,5 +1213,95 @@ mod memory_limit_tests {
         assert_eq!(parse_cgroup_memory_limit_mb("7516192768\n"), Some(7168));
         assert_eq!(parse_cgroup_memory_limit_mb("2415919104"), Some(2304));
         assert_eq!(parse_cgroup_memory_limit_mb("not-a-number"), None);
+    }
+}
+
+#[cfg(test)]
+mod session_spike_tests {
+    use super::*;
+
+    fn spike(tick: u64, wall_ms: f64) -> SpikeRec {
+        SpikeRec { tick, wall_ms, ..Default::default() }
+    }
+
+    /// A fresh session store is empty: no pre-session (startup) tick can
+    /// appear in its report, and a second session starts from empty too.
+    #[test]
+    fn session_spikes_empty_at_start_and_second_session() {
+        let first = SessionSpikes::default();
+        assert!(first.top().is_empty() && first.recent().is_empty());
+
+        let mut second = SessionSpikes::default();
+        second.record(&spike(900, 42.0));
+        assert_eq!(second.top().len(), 1);
+        assert_eq!(second.top()[0].tick, 900);
+        assert_eq!(second.recent().back().unwrap().tick, 900);
+    }
+
+    /// The slowest-32 table survives the live ring wrapping many times
+    /// over: an early session worst tick stays first after 300 later,
+    /// smaller slow ticks (far past the 256-entry live ring depth).
+    #[test]
+    fn session_spikes_top_survives_live_ring_wrap() {
+        let mut s = SessionSpikes::default();
+        s.record(&spike(1, 500.0));
+        for i in 0..300u64 {
+            // Walls cycle 30..=59 ms — always over the slow-tick floor,
+            // never near the session worst tick.
+            s.record(&spike(2 + i, 30.0 + (i % 30) as f64));
+        }
+        let top = s.top();
+        assert_eq!(top.len(), SESSION_SPIKE_TOP);
+        assert_eq!(top[0].tick, 1, "earliest worst tick kept after wrap");
+        assert_eq!(top[0].wall_ms, 500.0);
+        // Ten 59 ms ticks follow, then 58s and 57s; the cut lands on a 56.
+        assert!(top[1..11].iter().all(|r| r.wall_ms == 59.0));
+        assert_eq!(top.last().unwrap().wall_ms, 56.0);
+        assert!(top.windows(2).all(|w| w[0].wall_ms >= w[1].wall_ms), "wall-descending");
+    }
+
+    /// Exactly the 32 slowest are kept, worst first, as the table prints.
+    #[test]
+    fn session_spikes_top_keeps_exactly_the_slowest_32() {
+        let mut s = SessionSpikes::default();
+        for i in 0..40u64 {
+            s.record(&spike(i + 1, 100.0 + i as f64)); // tick 40 is slowest (139 ms)
+        }
+        let ticks: Vec<u64> = s.top().iter().map(|r| r.tick).collect();
+        assert_eq!(ticks.len(), SESSION_SPIKE_TOP);
+        assert_eq!(ticks.first(), Some(&40));
+        assert_eq!(ticks.last(), Some(&9), "139..=108 ms kept, 100..=107 evicted");
+    }
+
+    /// Ties at the cut keep the earlier tick; a strictly worse tick
+    /// displaces the last tie.
+    #[test]
+    fn session_spikes_top_ties_keep_earlier_ticks() {
+        let mut s = SessionSpikes::default();
+        for tick in 1..=32 {
+            s.record(&spike(tick, 50.0));
+        }
+        s.record(&spike(33, 50.0));
+        assert!(s.top().iter().all(|r| r.tick <= 32), "equal 32nd tick does not displace");
+        s.record(&spike(34, 51.0));
+        assert_eq!(s.top()[0].tick, 34);
+        assert_eq!(s.top().len(), SESSION_SPIKE_TOP);
+        assert_eq!(s.top().last().unwrap().tick, 31, "tick 32 (last tie) evicted");
+    }
+
+    /// `/profiler spikes` during a session shows the newest 10 session
+    /// ticks, newest first — small recent ticks included even when they
+    /// never made the slowest-32 table.
+    #[test]
+    fn session_spikes_recent_is_newest_ten_chronological() {
+        let mut s = SessionSpikes::default();
+        for tick in 1..=25u64 {
+            s.record(&spike(tick, 26.0));
+        }
+        let recent: Vec<u64> = s.recent().iter().map(|r| r.tick).collect();
+        assert_eq!(recent.len(), SESSION_SPIKE_RECENT);
+        assert_eq!(recent, (16..=25).collect::<Vec<_>>());
+        let newest_first: Vec<u64> = s.recent().iter().rev().map(|r| r.tick).collect();
+        assert_eq!(newest_first.first(), Some(&25));
     }
 }

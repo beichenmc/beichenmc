@@ -143,12 +143,12 @@ pub fn is_persistent(e: &NonPlayerEntity, mob: &MobData) -> bool {
 /// every player now ages out of a raid exactly like vanilla's.
 /// Pure `MobCategory` soft/hard despawn distances with Paper `despawn-ranges`
 /// overrides applied (`None` = vanilla default).
+#[inline]
 pub(crate) fn despawn_distances_of_mob(
     mob: &MobData,
     ranges: &beichen_paper::DespawnRanges,
 ) -> (f64, f64) {
-    let cat = mc_data::entity::EntityType::from_name(mob.type_name())
-        .and_then(|t| mc_worldgen::mob_spawns::MobCategory::from_name(t.record().category));
+    let cat = crate::spawning::category_of_type(mob.type_id());
     let vanilla_soft = beichen_player::entity::store::NO_DESPAWN_DISTANCE;
     let vanilla_hard = cat.map(|c| c.despawn_distance() as f64).unwrap_or(128.0);
     match cat {
@@ -172,9 +172,7 @@ pub fn evaluate_despawn(
     let (persist, remove_far, no_action, peaceful_purge, soft_dist, hard_dist) = {
         let EntData::Mob(mob) = &e.data else { return false };
         let peaceful_purge = sim.difficulty_damage() == damage::Difficulty::Peaceful
-            && !mc_data::entity::EntityType::from_name(mob.type_name())
-                .map(|t| t.record().allowed_in_peaceful)
-                .unwrap_or(true);
+            && !mc_data::entity::EntityType(mob.type_id()).record().allowed_in_peaceful;
         let (soft_dist, hard_dist) =
             despawn_distances_of_mob(mob, &sim.knobs.paper_world.despawn_ranges);
         (

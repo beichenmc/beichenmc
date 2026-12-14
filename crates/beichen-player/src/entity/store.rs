@@ -2260,20 +2260,17 @@ impl SpatialIslands {
     }
 }
 
-/// Uniform grid (32-block cells — the `MobCategory.getNoDespawnDistance`
-/// radius) over one level's non-spectator player feet positions.
-/// `nearest_dist_sqr` scans Chebyshev rings outward with an early stop, so a
-/// mob's despawn query touches a bounded number of cells regardless of the
-/// player count.
+/// Sorted-by-X spatial index over one level's non-spectator player feet
+/// positions, for `Mob.checkDespawn` (`EntityGetter::getNearestPlayer`).
+///
+/// Using a compact L1-resident `Vec<(f64, f64, f64)>` sorted by `x` with
+/// `partition_point` + bidirectional `dx²`-pruned expansion replaces up to 81
+/// `FxHashMap` cell probes per mob per tick and eliminates unbounded cell-map
+/// growth as players roam across the world.
 #[derive(Default)]
 pub struct PlayerGrid {
-    /// `cell (x, z) → [(x, y, z)]`.
-    cells: FxHashMap<(i32, i32), Vec<(f64, f64, f64)>>,
-    /// Positions inserted since the last `clear`.
-    count: usize,
-    /// Per-axis bounds of the inserted positions (valid while `count > 0`).
-    min: [f64; 3],
-    max: [f64; 3],
+    /// Player feet positions `(x, y, z)`, sorted by ascending `x`.
+    sorted_x: Vec<(f64, f64, f64)>,
 }
 
 /// `Mob` / `MobCategory`: instant despawn beyond 128.
@@ -2281,32 +2278,33 @@ pub const DESPAWN_DISTANCE: f64 = 128.0;
 /// `Mob`: the 1/800 roll only applies beyond 32.
 pub const NO_DESPAWN_DISTANCE: f64 = 32.0;
 const GRID_CELL: f64 = 32.0;
-/// Rings that must be scanned to cover every player within 128 blocks
-/// (`128 / 32`).
-const GRID_RINGS: i32 = 4;
 
 impl PlayerGrid {
-    /// Drop last tick's positions (keeps the bucket capacity).
+    /// Drop last tick's positions (keeps the `Vec` capacity).
+    #[inline]
     pub fn clear(&mut self) {
-        for v in self.cells.values_mut() {
-            v.clear();
-        }
-        self.count = 0;
+        self.sorted_x.clear();
     }
 
+    /// Insert one player position while maintaining ascending-`x` order.
+    #[inline]
     pub fn insert(&mut self, x: f64, y: f64, z: f64) {
-        let cell = (x.div_euclid(GRID_CELL) as i32, z.div_euclid(GRID_CELL) as i32);
-        self.cells.entry(cell).or_default().push((x, y, z));
-        if self.count == 0 {
-            self.min = [x, y, z];
-            self.max = [x, y, z];
+        if self.sorted_x.last().is_none_or(|&(lx, _, _)| x >= lx) {
+            self.sorted_x.push((x, y, z));
         } else {
-            for (axis, v) in [x, y, z].into_iter().enumerate() {
-                self.min[axis] = self.min[axis].min(v);
-                self.max[axis] = self.max[axis].max(v);
-            }
+            let at = self.sorted_x.partition_point(|&(px, _, _)| px < x);
+            self.sorted_x.insert(at, (x, y, z));
         }
-        self.count += 1;
+    }
+
+    /// Rebuild from an iterator of player feet positions in a single sort pass.
+    #[inline]
+    pub fn rebuild_from(&mut self, players: impl Iterator<Item = (f64, f64, f64)>) {
+        self.sorted_x.clear();
+        self.sorted_x.extend(players);
+        if self.sorted_x.len() > 1 {
+            self.sorted_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
     }
 
     /// `Level.getNearestPlayer(this, -1.0)` → `Entity.distanceToSqr` (3D),
@@ -2316,55 +2314,61 @@ impl PlayerGrid {
     /// distance²; beyond it `f64::INFINITY` stands in: every `checkDespawn`
     /// arm reads a far distance only as `> 32²`, `> 128²` or the
     /// `PatrollingMonster` `> 16384`, which any value past 128² satisfies.
+    #[inline]
     pub fn nearest_dist_sqr(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        if self.count == 0 {
+        let pts = &self.sorted_x;
+        let n = pts.len();
+        if n == 0 {
             return None;
         }
-        let reach = DESPAWN_DISTANCE;
-        // Every player's box, grown by the despawn radius: a mob outside it
-        // has no player within 128 blocks, so the ring scan is skipped.
-        let outside = x < self.min[0] - reach
-            || x > self.max[0] + reach
-            || y < self.min[1] - reach
-            || y > self.max[1] + reach
-            || z < self.min[2] - reach
-            || z > self.max[2] + reach;
-        if outside {
-            return Some(f64::INFINITY);
-        }
-        let (cx, cz) = (x.div_euclid(GRID_CELL) as i32, z.div_euclid(GRID_CELL) as i32);
-        let mut best: Option<f64> = None;
-        for r in 0..=GRID_RINGS {
-            for dx in -r..=r {
-                for dz in -r..=r {
-                    // Ring shell only (interior rings were scanned).
-                    if r > 0 && dx.abs() != r && dz.abs() != r {
-                        continue;
-                    }
-                    if let Some(v) = self.cells.get(&(cx + dx, cz + dz)) {
-                        for &(px, py, pz) in v {
-                            let d = (px - x) * (px - x)
-                                + (py - y) * (py - y)
-                                + (pz - z) * (pz - z);
-                            best = Some(best.map_or(d, |b: f64| b.min(d)));
-                        }
-                    }
+        let max_sq = DESPAWN_DISTANCE * DESPAWN_DISTANCE;
+        let mut best = f64::INFINITY;
+        let mut limit = max_sq;
+        let mid = pts.partition_point(|&(px, _, _)| px < x);
+        // Expand right from `mid`, stopping as soon as `(px - x)² > min(best, 128²)`.
+        let mut r = mid;
+        while r < n {
+            let (px, py, pz) = pts[r];
+            let dx = px - x;
+            let dx_sq = dx * dx;
+            if dx_sq > limit {
+                break;
+            }
+            let dy = py - y;
+            let dz = pz - z;
+            let d = dx_sq + dy * dy + dz * dz;
+            if d < best {
+                best = d;
+                if d < limit {
+                    limit = d;
                 }
             }
-            // Any player in an unscanned cell (ring r+1) is farther than
-            // `r * 32` in x/z, hence in 3D (the query point sits at most 32
-            // inside its own cell), so once the best hit is closer than that
-            // the answer is final.
-            if let Some(b) = best {
-                let ring_reach = r as f64 * GRID_CELL;
-                if b <= ring_reach * ring_reach {
-                    break;
+            r += 1;
+        }
+        // Expand left from `mid - 1`, stopping as soon as `(x - px)² > min(best, 128²)`.
+        let mut l = mid;
+        while l > 0 {
+            l -= 1;
+            let (px, py, pz) = pts[l];
+            let dx = x - px;
+            let dx_sq = dx * dx;
+            if dx_sq > limit {
+                break;
+            }
+            let dy = py - y;
+            let dz = pz - z;
+            let d = dx_sq + dy * dy + dz * dz;
+            if d < best {
+                best = d;
+                if d < limit {
+                    limit = d;
                 }
             }
         }
-        match best {
-            Some(b) if b <= reach * reach => Some(b),
-            _ => Some(f64::INFINITY),
+        if best <= max_sq {
+            Some(best)
+        } else {
+            Some(f64::INFINITY)
         }
     }
 }
@@ -3158,9 +3162,15 @@ impl EntityStore {
     /// while scanning the store.
     pub fn rebuild_item_grid(&mut self) {
         self.item_grid.clear();
-        for e in self.entries.iter() {
-            if !e.removed && matches!(e.data, EntData::Item { .. }) {
-                self.item_grid.insert(e.pos.x, e.pos.z, e.eid);
+        if self.item_eids.is_empty() {
+            return;
+        }
+        for &eid in &self.item_eids {
+            if let Some(&idx) = self.index.get(&eid) {
+                let e = &self.entries[idx];
+                if !e.removed {
+                    self.item_grid.insert(e.pos.x, e.pos.z, e.eid);
+                }
             }
         }
     }
@@ -3169,10 +3179,7 @@ impl EntityStore {
     /// pass — `gameplay::entities::tick`). Feet positions of the level's
     /// non-spectator players (`EntitySelector.NO_SPECTATORS`).
     pub fn rebuild_player_grid<'a>(&mut self, players: impl Iterator<Item = (f64, f64, f64)> + 'a) {
-        self.player_grid.clear();
-        for (x, y, z) in players {
-            self.player_grid.insert(x, y, z);
-        }
+        self.player_grid.rebuild_from(players);
     }
 }
 

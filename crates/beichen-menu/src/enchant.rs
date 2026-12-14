@@ -865,6 +865,44 @@ mod table_tests {
         assert!(sword_offers > 0 && boots_offers > 0, "both sweeps produced offers");
     }
 
+    /// The preview clue of every priced button is one of the enchantments that
+    /// button applies: `slotsChanged` picks the clue from `getEnchantmentList`
+    /// and `clickMenuButton` applies that same list, so the two may never
+    /// diverge (a preview naming an enchantment the click does not grant).
+    /// Sweeps low shelf counts too, where the level-1 button's cost is tiny.
+    #[test]
+    fn every_clue_is_among_the_enchantments_its_button_applies() {
+        let reg = mc_rules::enchant::registry();
+        let mut checked = 0usize;
+        for item_name in [
+            "minecraft:diamond_pickaxe",
+            "minecraft:book",
+            "minecraft:diamond_sword",
+            "minecraft:bow",
+        ] {
+            let stack = item(item_name);
+            for seed in 0..120i32 {
+                for shelves in [0, 1, 5, 15] {
+                    let (costs, clues) = enchantment_costs(reg, &stack, shelves, seed);
+                    for button in 0..3 {
+                        if costs[button] <= 0 || clues[button].0 < 0 {
+                            continue;
+                        }
+                        let applied =
+                            selected_enchantments(reg, &stack, costs[button], seed, button as i32);
+                        assert!(
+                            applied.contains(&clues[button]),
+                            "{item_name} seed {seed} shelves {shelves} button {button}: clue {:?} not in applied {applied:?}",
+                            clues[button]
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "the sweep must actually price clues, got {checked}");
+    }
+
     /// Regression: disenchanting an item in a grindstone must clear the `enchantments`
     /// patch override back to the prototype default (`{}`) rather than recording
     /// `!minecraft:enchantments`, so the item can be re-enchanted in an enchanting table

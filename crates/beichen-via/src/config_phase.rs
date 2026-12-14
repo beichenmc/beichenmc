@@ -816,11 +816,11 @@ pub fn build_missing_registries_before_finish(
     extra
 }
 
-/// Build a `ConfigState` mapping `V26_3` synced registries into `client_ver` synced registries
+/// Build a `ConfigState` mapping `V26_4` synced registries into `client_ver` synced registries
 /// (for Limbo's `UpdateTags` and Play packet translation). Entries absent in `client_ver` map
 /// to `-1` so `translate_update_tags` cleanly omits them while `map_dynamic` clamps to `0`.
 pub fn build_limbo_config_state(client_ver: ProtocolVersion) -> ConfigState {
-    build_config_state_between(ProtocolVersion::V26_3, client_ver)
+    build_config_state_between(ProtocolVersion::V26_4, client_ver)
 }
 
 /// Build a `ConfigState` mapping `src_ver` synced registries into `client_ver` synced registries.

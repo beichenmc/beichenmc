@@ -263,6 +263,201 @@ fn markdown_writer() {
     assert!(text.contains("beichen_server::mobs::tick"));
 }
 
+/// A profile shaped like a real `--thread all` capture: every thread has
+/// ~the same wall-clock sample count because most are parked, the tick
+/// thread sleeps between ticks in `syscall`, and the heaviest plugin sits
+/// last in input order. No host names or addresses — generic shapes only.
+fn real_shape_input() -> ReportInput {
+    let parked = |name: &str, tid: u64, samples: u64| ThreadProfile {
+        name: name.into(),
+        tid,
+        samples,
+        tree: build_tree(&[stack(&["syscall", "futex_wait", "thread_start"], samples)]),
+    };
+    let mut input = synthetic_input();
+    input.meta.threads = "all".into();
+    input.meta.plugins = (0..12)
+        .map(|i| PluginMeta {
+            name: format!("plugin_{i:02}"),
+            wasm_bytes: 1024,
+        })
+        .collect();
+    input.plugins = (0..12)
+        .map(|i| PluginRec {
+            name: format!("plugin_{i:02}"),
+            calls: 10,
+            guest_cpu_ms: (i as f64 + 1.0) * 100.0,
+            guest_wall_ms: (i as f64 + 1.0) * 110.0,
+            host_ms: 1.0,
+            by_entry: vec![EntryRec {
+                entry: "on_tick".into(),
+                calls: 10,
+                guest_ms: 5.0,
+            }],
+            by_import: vec![],
+        })
+        .collect();
+    // Heaviest plugin last in input order: the old take(8) dropped it.
+    input.plugins[11].name = "plugin_heaviest".into();
+    input.profile.threads = vec![
+        parked("chunk-io-0", 200, 10_000),
+        parked("chunk-gen-1", 201, 10_000),
+        ThreadProfile {
+            name: "tick".into(),
+            tid: 113,
+            samples: 10_000,
+            tree: build_tree(&[
+                // Inter-tick sleep inside run_loop: 80% of the tick thread.
+                stack(&["syscall", "run_loop", "main_loop"], 8_000),
+                // Active tick work: 20% of the tick thread, 75% of it hot_leaf.
+                stack(
+                    &[
+                        "hot_leaf",
+                        "dispatch_system",
+                        "<beichen_server::server::Server>::tick",
+                        "run_loop",
+                        "main_loop",
+                    ],
+                    1_500,
+                ),
+                stack(
+                    &[
+                        "other_leaf",
+                        "<beichen_server::server::Server>::tick",
+                        "run_loop",
+                        "main_loop",
+                    ],
+                    500,
+                ),
+            ]),
+        },
+    ];
+    input
+}
+
+fn section<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let s = text.find(start).unwrap_or_else(|| panic!("missing section {start:?}"));
+    let e = if end.is_empty() {
+        text.len()
+    } else {
+        text[s..].find(end).map(|i| s + i).unwrap_or(text.len())
+    };
+    &text[s..e]
+}
+
+#[test]
+fn markdown_scopes_to_server_tick_under_thread_all() {
+    let input = real_shape_input();
+    let mut buf = Vec::new();
+    write_markdown(&input, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.lines().count() <= 400, "markdown over 400 lines");
+    assert!(text.contains("sampling=wall-clock"), "header must label sampling");
+    assert!(text.contains("## Active tick work"));
+    assert!(
+        text.contains("Server::tick subtree on thread `tick` (tid 113)"),
+        "scope label missing:\n{text}"
+    );
+    assert!(text.contains("2000 samples"), "active sample count missing");
+
+    // Findings are scoped: the parked `syscall` frame (95%+ of all-thread
+    // sampled wall) must not appear there; the active hot leaf must.
+    let findings = section(&text, "## Findings", "## MSPT");
+    assert!(!findings.contains("syscall"), "findings leaked parked frame:\n{findings}");
+    assert!(
+        findings.contains("hot_leaf` = 75.0% of active tick sampled wall"),
+        "scoped finding missing:\n{findings}"
+    );
+
+    // Top self table is scoped to active work with the wall label.
+    let top_self = section(&text, "Top 40 frames by self time", "Top 40 frames by total time");
+    assert!(top_self.contains("sampled wall ms"));
+    assert!(top_self.contains("hot_leaf"));
+    assert!(!top_self.contains("syscall"), "top self leaked parked frame:\n{top_self}");
+
+    // Call tree shows the Server::tick subtree, not the inter-tick sleep.
+    let tree = section(&text, "call tree", "## Plugins");
+    assert!(tree.contains("Server>::tick"), "tree missing Server::tick:\n{tree}");
+    assert!(!tree.contains("syscall"), "tree leaked inter-tick sleep:\n{tree}");
+
+    // Plugins: every plugin listed, heaviest (last in input) first.
+    let plugins = section(&text, "## Plugins", "## Threads");
+    for i in 0..11 {
+        assert!(plugins.contains(&format!("plugin_{i:02}")), "plugin_{i:02} missing");
+    }
+    let heavy = plugins.find("plugin_heaviest").unwrap();
+    let small = plugins.find("plugin_00").unwrap();
+    assert!(heavy < small, "plugins not sorted by guest cpu desc:\n{plugins}");
+
+    // All-thread access retained: parked workers listed, tick pinned first.
+    let threads = section(&text, "## Threads", "");
+    assert!(threads.contains("chunk-io-0"), "worker thread missing:\n{threads}");
+    assert!(
+        threads.find("| tick |").unwrap() < threads.find("| chunk-io-0 |").unwrap(),
+        "tick thread not pinned first:\n{threads}"
+    );
+}
+
+#[test]
+fn markdown_falls_back_when_no_server_tick_frame() {
+    // synthetic_input's tick thread has `beichen_server::tick` free-fn frames
+    // but no `Server::tick` receiver frame: the report must fall back to the
+    // whole tick-thread tree instead of showing nothing.
+    let input = synthetic_input();
+    let mut buf = Vec::new();
+    write_markdown(&input, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("## Active tick work"));
+    assert!(
+        text.contains("fallback: no Server::tick frame found"),
+        "fallback label missing:\n{text}"
+    );
+    assert!(text.contains("beichen_server::mobs::tick"));
+}
+
+#[test]
+fn json_reader_regenerates_markdown_from_raw_json() {
+    let input = real_shape_input();
+    let mut buf = Vec::new();
+    write_json(&input, &mut buf).unwrap();
+    let json = String::from_utf8(buf).unwrap();
+
+    let back = report_input_from_json(&json).unwrap();
+    assert_eq!(back.meta.id, input.meta.id);
+    assert_eq!(back.profile.threads.len(), 3);
+    assert_eq!(back.plugins.len(), 12);
+    let tick = back.profile.tick_thread().unwrap();
+    assert_eq!(tick.name, "tick");
+    assert!(tick.tree.self_samples_of("hot_leaf") >= 1_500);
+
+    let mut md = Vec::new();
+    write_markdown(&back, &mut md).unwrap();
+    let text = String::from_utf8(md).unwrap();
+    assert!(text.contains("## Active tick work"));
+    assert!(text.contains("Server::tick subtree"));
+    assert!(text.contains("plugin_heaviest"));
+
+    // Raw JSON stays the record: re-writing it yields the same threads/meta.
+    let mut buf2 = Vec::new();
+    write_json(&back, &mut buf2).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&buf2).unwrap();
+    assert_eq!(v["format"], "beichen-profile/1");
+    assert_eq!(v["threads"].as_array().unwrap().len(), 3);
+    assert!(v["strings"].as_array().unwrap().iter().any(|s| s == "hot_leaf"));
+}
+
+#[test]
+fn json_reader_rejects_bad_format_and_dangling_strings() {
+    assert!(report_input_from_json("{\"format\":\"other/9\"}").is_err());
+    assert!(report_input_from_json("not json").is_err());
+    let input = real_shape_input();
+    let mut buf = Vec::new();
+    write_json(&input, &mut buf).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    v["threads"][0]["tree"][0][0] = serde_json::json!(999_999);
+    assert!(report_input_from_json(&v.to_string()).is_err());
+}
+
 #[test]
 fn html_writer() {
     let input = synthetic_input();

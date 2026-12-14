@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use bytes::{Bytes, BytesMut};
 use crossbeam_channel::Receiver;
 use mc_data::math::{Aabb, BlockPos, Vec3};
 use mc_protocol::codec::{encode_frame, FrameDecoder};
-use mc_protocol::packets::{configuration as cfg, extra, handshake, login};
+use mc_protocol::packets::{configuration as cfg, handshake, login};
 use mc_protocol::packets::{play_clientbound_ui as up, play_clientbound_world as wp};
 use mc_protocol::packets::play_serverbound as sb;
 use mc_protocol::{Decode, Encode, VarInt};
@@ -1268,31 +1268,28 @@ impl FakeClient {
     }
 
     /// Delivery barrier for client→server packets the server applies at
-    /// dispatch (interacts, held-slot changes, clicks). Two ping rounds: the
-    /// server answers a `ServerboundPingRequest` inside the dispatch that reads
-    /// it, and the inbound queue is FIFO per connection, so the first pong
-    /// proves this client's earlier packets were dispatched, in tick T. The
-    /// second ping is dispatched in a later tick, so its pong follows every
-    /// packet the server sent during T, including the tick-phase container and
-    /// entity-tracker updates a dispatch causes. Wait on the client view for a
-    /// condition only when it can depend on later ticks.
+    /// dispatch (interacts, held-slot changes, clicks).
+    ///
+    /// Runs two delivery-settled ticks (`TestServer::tick` waits on
+    /// `ClientLink::inbound_settled` before ticking and
+    /// `ClientLink::outbound_settled` after ticking, then `pump` drains the
+    /// client inbox):
+    /// - Tick 1 dispatches every packet sent before the call and delivers every
+    ///   packet emitted during that tick (both early-flushed interactive replies
+    ///   and end-of-tick updates).
+    /// - Tick 2 processes follow-up work triggered by Tick 1 (auto-acked
+    ///   `AcceptTeleportation`/`PlayerLoaded`, deferred commands, and next-tick
+    ///   entity-tracker sync) and delivers its output.
+    ///
+    /// Does not rely on `PingRequest` executing on the tick thread, so all
+    /// `beichen-testkit` suites exercise production `off_tick_ping = true`.
     pub fn barrier(&mut self, srv: &mut TestServer) {
-        self.ping_round(srv);
-        self.ping_round(srv);
-    }
-
-    /// One ping/pong round trip (see [`Self::barrier`]).
-    fn ping_round(&mut self, srv: &mut TestServer) {
-        static NEXT: AtomicI64 = AtomicI64::new(1);
-        let time = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.send(sb::PingRequest::ID, &time);
-        let want = time.to_be_bytes();
-        self.until(srv, "ping barrier", 400, move |c| {
-            c.journal
-                .iter()
-                .rev()
-                .any(|e| e.id == extra::PongResponse::ID && e.body[..] == want[..])
-        });
+        for _ in 0..2 {
+            if self.kicked.is_some() {
+                return;
+            }
+            self.step(srv, true);
+        }
     }
 
     /// Wait for the next `P` (journal order) — ticking the server while

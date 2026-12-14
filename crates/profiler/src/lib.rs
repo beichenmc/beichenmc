@@ -191,7 +191,7 @@ pub mod symbolize;
 pub use report::{
     EntryRec, Frame, FrameTree, HostMeta, ImportRec, Meta, Node, PhaseRec, PluginMeta, PluginRec,
     Profile, ReportInput, SampleSet, SlowTick, SpikeRec, Symbols, ThreadProfile, VIEWER_HTML,
-    build_tree, write_html, write_json, write_markdown,
+    build_tree, report_input_from_json, write_html, write_json, write_markdown,
 };
 #[cfg(all(
     feature = "signal-sampler",

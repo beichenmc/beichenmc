@@ -157,6 +157,14 @@ pub struct MobAiScratch {
     pub(crate) query: query_index::MobQueryIndex,
     pub(crate) query_player_level: u8,
     pub(crate) query_player_tick: u64,
+    /// Per-level `player_entity_colliders` candidates, indexed by
+    /// `LevelId.0`: one stamped slot per level, so movement in alternating
+    /// dimensions within a tick never rebuilds another level's slot (the
+    /// single-slot mob snapshot thrashes on exactly that interleaving).
+    pub(crate) collider_slots: Vec<ColliderCandidates>,
+    /// Reused candidate buffer for `player_entity_colliders` (mobs first,
+    /// then boats, in candidate order).
+    pub(crate) collider_candidates: Vec<i32>,
     /// Touched players snapshotted before mob damage can run callbacks.
     pub(crate) player_touches: Vec<i32>,
     /// Bumped by every write that moves, revives, kills or changes the level
@@ -219,6 +227,8 @@ impl Default for MobAiScratch {
             query: query_index::MobQueryIndex::default(),
             query_player_level: u8::MAX,
             query_player_tick: u64::MAX,
+            collider_slots: Vec::new(),
+            collider_candidates: Vec::new(),
             player_touches: Vec::new(),
             player_epoch: 0,
             warden_seen: warden::SuspectSeen::default(),
@@ -1281,6 +1291,139 @@ pub(crate) fn ensure_activation_players(server: &mut beichen_state::ServerState,
     mob_ai.act_players.sort_unstable_by_key(|a| a.cell);
 }
 
+/// The mob variants `Entity.canBeCollidedWith` answers true for
+/// (`Shulker`, `HappyGhast`): the only mobs `player_entity_colliders`
+/// collects. Liveness and the happy-ghast still test stay live checks in
+/// that query; this predicate only decides candidacy.
+pub(crate) fn is_collider_mob_variant(variant: &MobVariant) -> bool {
+    matches!(variant, MobVariant::Shulker { .. } | MobVariant::HappyGhast { .. })
+}
+
+/// One level's player-collider candidates, stamped with the tick whose
+/// store walk filled them (`u64::MAX` = never).
+///
+/// Boats (`AbstractBoat`, `EntityKind::Boat` like the snapshot's vehicle
+/// list) and collider mobs (shulkers, happy ghasts) in store order, with
+/// the mobs' walk-time x/z for the narrowing below. A slot is rebuilt at
+/// most once per level per tick: by the cheap collider-only walk in
+/// [`ensure_collider_candidates`], or for free by `ensure_mob_snapshot`'s
+/// walk for the same level and tick. Movement packets in alternating
+/// dimensions therefore keep every level's candidates — the old path went
+/// through the single-slot snapshot, whose level stamp flipped on every
+/// dimension switch and rebuilt the whole snapshot each time.
+pub(crate) struct ColliderCandidates {
+    tick: u64,
+    /// `(eid, x, z)` of the level's shulkers and happy ghasts at walk time,
+    /// in store (snapshot) order.
+    mobs: Vec<(i32, f64, f64)>,
+    /// The level's boat eids at walk time, in store order.
+    boats: Vec<i32>,
+}
+
+impl Default for ColliderCandidates {
+    // Implemented manually only to spell the never-built stamp; the derived
+    // `tick: 0` would read as built for tick 0.
+    fn default() -> Self {
+        Self { tick: u64::MAX, mobs: Vec::new(), boats: Vec::new() }
+    }
+}
+
+impl ColliderCandidates {
+    fn is_current(&self, tick: u64) -> bool {
+        self.tick == tick
+    }
+
+    /// Restart the walk: stamp `tick` and drop the previous level's entries.
+    fn begin_walk(&mut self, tick: u64) {
+        self.tick = tick;
+        self.mobs.clear();
+        self.boats.clear();
+    }
+
+    /// Record one store entity if it can ever be a player collider. Dead
+    /// mobs and not-still happy ghasts are recorded too: the live filter in
+    /// `player_entity_colliders` decides, exactly as it did over the
+    /// snapshot's candidates.
+    fn push_entity(&mut self, e: &NonPlayerEntity) {
+        match &e.data {
+            EntData::Boat(_) => {
+                if matches!(e.kind, beichen_player::entity::store::EntityKind::Boat(_)) {
+                    self.boats.push(e.eid);
+                }
+            }
+            EntData::Mob(mob) if is_collider_mob_variant(&mob.variant) => {
+                self.mobs.push((e.eid, e.pos.x, e.pos.z));
+            }
+            _ => {}
+        }
+    }
+
+    /// Refill from one store walk over `entities`, skipping removed
+    /// entities like the snapshot build does.
+    fn refill<'a>(&mut self, tick: u64, entities: impl Iterator<Item = &'a NonPlayerEntity>) {
+        self.begin_walk(tick);
+        for e in entities {
+            if !e.removed {
+                self.push_entity(e);
+            }
+        }
+    }
+
+    /// Candidate eids for `area` in the old snapshot path's order: collider
+    /// mobs whose walk-time position lies within the 4-block margin the
+    /// query index's `collect_mob_eids` applied to snapshot positions (in
+    /// snapshot order), then every boat (the old code appended the level's
+    /// whole boat list unfiltered). The caller re-reads each candidate
+    /// live, so a position one tick old costs a test, never a wrong answer.
+    fn collect_eids(&self, area: &Aabb, out: &mut Vec<i32>) {
+        const MARGIN: f64 = 4.0;
+        let (min_x, max_x, min_z, max_z) =
+            (area.min_x - MARGIN, area.max_x + MARGIN, area.min_z - MARGIN, area.max_z + MARGIN);
+        for &(eid, x, z) in &self.mobs {
+            if (min_x..=max_x).contains(&x) && (min_z..=max_z).contains(&z) {
+                out.push(eid);
+            }
+        }
+        out.extend(self.boats.iter().copied());
+    }
+}
+
+/// The collider slot for `level` when it was built at `tick` (`None` = the
+/// caller must walk the level's store).
+pub(crate) fn collider_slot_current<'a>(
+    slots: &'a [ColliderCandidates],
+    level: LevelId,
+    tick: u64,
+) -> Option<&'a ColliderCandidates> {
+    slots.get(level.0 as usize).filter(|slot| slot.is_current(tick))
+}
+
+/// Build `level`'s collider slot for this tick when it is stale, with a
+/// collider-only store walk: no snapshot `EntityRef`s, no query-index
+/// rebuild, no ally pass — the per-movement cost the snapshot path paid on
+/// every dimension switch drops to one cheap scan per level per tick.
+pub(crate) fn ensure_collider_candidates(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+) {
+    let tick = server.core().tick_count;
+    if collider_slot_current(&server.mob_ai().collider_slots, level, tick).is_some() {
+        return;
+    }
+    let idx = level.0 as usize;
+    // Take the slot out first: `server.level` immutably borrows `server`,
+    // which would conflict with the `&mut` take (the snapshot build's pattern).
+    let mut slot = {
+        let slots = &mut server.mob_ai_mut().collider_slots;
+        if slots.len() <= idx {
+            slots.resize_with(idx + 1, ColliderCandidates::default);
+        }
+        std::mem::take(&mut slots[idx])
+    };
+    slot.refill(tick, server.level(level).entities.iter());
+    server.mob_ai_mut().collider_slots[idx] = slot;
+}
+
 /// Rebuild the per-level store-mob snapshot at most once per level per tick
 /// (first mob of the level pays for it; the buffer keeps its capacity).
 pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: LevelId) {
@@ -1308,110 +1451,294 @@ pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: Le
     contested_job_sites.clear();
     let mut job_site_seen = std::mem::take(&mut server.mob_ai_mut().job_site_seen);
     job_site_seen.clear();
+    // Player-collider candidates ride this scan: the store walk below stamps
+    // this level's collider slot for this tick, so a movement query after the
+    // snapshot reads the same candidate set the snapshot path would have
+    // (including anything spawned since an earlier collider-only walk).
+    let collider_idx = level_id.0 as usize;
+    {
+        let slots = &mut server.mob_ai_mut().collider_slots;
+        if slots.len() <= collider_idx {
+            slots.resize_with(collider_idx + 1, ColliderCandidates::default);
+        }
+    }
+    let mut collider_slot = std::mem::take(&mut server.mob_ai_mut().collider_slots[collider_idx]);
+    collider_slot.begin_walk(server.mob_ai_mut().snapshot_tick);
     // Item entities' registry id, looked up once per rebuild (not per item).
     let item_type_id = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:item").unwrap_or(0) as u16;
-    // `Entity.isInWater` for dolphin-item targeting: the item box against the level's water.
-    let physics_world = beichen_world::state::CachedWorld4x4::new(&server.level(level_id).world);
-    for e in server.level(level_id).entities.iter() {
-        if e.removed {
-            continue;
+    let pool = server.tier2().pool_arc();
+    let entries = server.level(level_id).entities.entries();
+    if let Some(pool) = pool.as_deref()
+        && entries.len() >= 512
+        && pool.num_threads() > 1
+    {
+        struct SnapshotSlice {
+            refs: Vec<EntityRef>,
+            collider_mobs: Vec<(i32, f64, f64)>,
+            collider_boats: Vec<i32>,
+            vehicles: Vec<EntityRef>,
+            pushable_vehicles: Vec<(i32, f64, f64)>,
+            caravan: Vec<(i32, mc_ai::world::LlamaCaravanView)>,
+            job_sites: Vec<(i32, i32, i32)>,
+            ally_slots: Vec<usize>,
         }
-        ally.record_entity(server, e);
-        match &e.data {
-            EntData::Mob(mob) => {
-                out.push(store_mob_entity_ref(e, mob));
-                match &mob.variant {
-                    MobVariant::Llama { .. } | MobVariant::TraderLlama { .. } => {
-                        caravan.insert(
-                            e.eid,
-                            mc_ai::world::LlamaCaravanView {
-                                head: mob.ai.state.llama_caravan_head,
-                                has_tail: mob.ai.state.llama_caravan_tail.is_some(),
-                                leashed: mob.leash.as_ref().is_some_and(|l| l.holder.is_some()),
-                            },
-                        );
-                    }
-                    MobVariant::Villager {
-                        job_site: Some(site),
-                        ..
-                    } if !mob.living.dead => {
-                        if !job_site_seen.insert(*site) {
-                            contested_job_sites.insert(*site);
+        let world = &server.level(level_id).world;
+        let has_teams = ally.has_entity_teams();
+        let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
+        let slice_len = entries.len().div_ceil(num_slices);
+        let slices: Vec<SnapshotSlice> = pool.map_indexed(num_slices, |si| {
+            let start = si * slice_len;
+            let end = (start + slice_len).min(entries.len());
+            let slice = &entries[start..end];
+            let mut refs = Vec::with_capacity(slice.len());
+            let mut collider_mobs = Vec::new();
+            let mut collider_boats = Vec::new();
+            let mut slice_vehicles = Vec::new();
+            let mut slice_pushable = Vec::new();
+            let mut slice_caravan = Vec::new();
+            let mut slice_job_sites = Vec::new();
+            let mut ally_slots = Vec::new();
+            let physics_world = beichen_world::state::CachedWorld4x4::new(world);
+            for (local_i, e) in slice.iter().enumerate() {
+                if e.removed {
+                    continue;
+                }
+                if has_teams || crate::mobs::shared::ally::entity_may_have_ally(e) {
+                    ally_slots.push(start + local_i);
+                }
+                match &e.data {
+                    EntData::Mob(mob) => {
+                        refs.push(store_mob_entity_ref(e, mob));
+                        if is_collider_mob_variant(&mob.variant) {
+                            collider_mobs.push((e.eid, e.pos.x, e.pos.z));
                         }
+                        match &mob.variant {
+                            MobVariant::Llama { .. } | MobVariant::TraderLlama { .. } => {
+                                slice_caravan.push((
+                                    e.eid,
+                                    mc_ai::world::LlamaCaravanView {
+                                        head: mob.ai.state.llama_caravan_head,
+                                        has_tail: mob.ai.state.llama_caravan_tail.is_some(),
+                                        leashed: mob.leash.as_ref().is_some_and(|l| l.holder.is_some()),
+                                    },
+                                ));
+                            }
+                            MobVariant::Villager {
+                                job_site: Some(site),
+                                ..
+                            } if !mob.living.dead => {
+                                slice_job_sites.push(*site);
+                            }
+                            _ => {}
+                        }
+                    }
+                    EntData::Boat(_) => {
+                        if let beichen_player::entity::store::EntityKind::Boat(type_id) = e.kind {
+                            slice_vehicles.push(boat_entity_ref(e, type_id));
+                            collider_boats.push(e.eid);
+                        }
+                        slice_pushable.push((e.eid, e.pos.x, e.pos.z));
+                    }
+                    EntData::Minecart(_) | EntData::MinecartTnt { .. } => {
+                        slice_pushable.push((e.eid, e.pos.x, e.pos.z));
+                    }
+                    EntData::Item { stack, pickup_delay, .. } => {
+                        let half = mc_physics::Kinematics::default_half_extents("minecraft:item");
+                        let feet = Vec3::new(e.pos.x, e.pos.y - half.y as f64, e.pos.z);
+                        refs.push(EntityRef {
+                            id: e.eid,
+                            pos: feet,
+                            eye_y: feet.y + 0.25,
+                            is_player: false,
+                            is_alive: true,
+                            can_be_seen_by_anyone: false,
+                            can_be_seen_as_enemy: false,
+                            invisible: false,
+                            visibility_percent: 0.0,
+                            mob_visibility: None,
+                            is_spectator: false,
+                            is_allied: false,
+                            cat_resting: false,
+                            llama_strength: None,
+                            type_id: item_type_id,
+                            tame: None,
+                            type_name: "minecraft:item",
+                            health: 1.0,
+                            is_creative: false,
+                            discrete: false,
+                            has_last_hurt_mob: false,
+                            target_id: None,
+                            main_hand: stack.item,
+                            off_hand: mc_data::item::Item::AIR,
+                            armor: [mc_data::item::Item::AIR; 4],
+                            x_rot: 0.0,
+                            y_rot: 0.0,
+                            age: 0,
+                            is_baby: false,
+                            is_in_love: false,
+                            is_panicking: false,
+                            hoglin_can_be_hunted: false,
+                            item: Some(stack.item),
+                            can_attack: false,
+                            bb_width: 0.25,
+                            bb_height: 0.25,
+                            sheep_blue: false,
+                            item_has_pickup_delay: *pickup_delay > 0,
+                            item_in_water: mc_physics::fluid::is_in_water(
+                                mc_data::math::Aabb::new(
+                                    feet.x - ITEM_HALF_W,
+                                    feet.y,
+                                    feet.z - ITEM_HALF_W,
+                                    feet.x + ITEM_HALF_W,
+                                    feet.y + 0.25,
+                                    feet.z + ITEM_HALF_W,
+                                ),
+                                &physics_world,
+                            ),
+                        });
                     }
                     _ => {}
                 }
             }
-            // Boats (`AbstractBoat`) are not mobs: they ride their own list so the mob queries
-            // stay mob-only, and `FollowPlayerRiddenEntityGoal` reads them via `vehicles_in_box`.
-            EntData::Boat(_) => {
-                if let beichen_player::entity::store::EntityKind::Boat(type_id) = e.kind {
-                    vehicles.push(boat_entity_ref(e, type_id));
+            SnapshotSlice {
+                refs,
+                collider_mobs,
+                collider_boats,
+                vehicles: slice_vehicles,
+                pushable_vehicles: slice_pushable,
+                caravan: slice_caravan,
+                job_sites: slice_job_sites,
+                ally_slots,
+            }
+        });
+        let total_refs: usize = slices.iter().map(|s| s.refs.len()).sum();
+        out.reserve(total_refs);
+        for slice in slices {
+            for slot in slice.ally_slots {
+                ally.record_entity(server, &entries[slot]);
+            }
+            out.extend(slice.refs);
+            collider_slot.mobs.extend(slice.collider_mobs);
+            collider_slot.boats.extend(slice.collider_boats);
+            vehicles.extend(slice.vehicles);
+            pushable_vehicles.extend(slice.pushable_vehicles);
+            for (eid, view) in slice.caravan {
+                caravan.insert(eid, view);
+            }
+            for site in slice.job_sites {
+                if !job_site_seen.insert(site) {
+                    contested_job_sites.insert(site);
                 }
-                pushable_vehicles.push((e.eid, e.pos.x, e.pos.z));
             }
-            EntData::Minecart(_) | EntData::MinecartTnt { .. } => {
-                pushable_vehicles.push((e.eid, e.pos.x, e.pos.z));
+        }
+    } else {
+        // `Entity.isInWater` for dolphin-item targeting: the item box against the level's water.
+        let physics_world = beichen_world::state::CachedWorld4x4::new(&server.level(level_id).world);
+        for e in entries {
+            if e.removed {
+                continue;
             }
-            // Item entities ride the snapshot for the brain sensors
-            // (`NearestItemSensor`); they are marked non-living/non-attackable
-            // so goal targeting (`TargetingConditions`) never picks them.
-            EntData::Item { stack, pickup_delay, .. } => {
-                let half = mc_physics::Kinematics::default_half_extents("minecraft:item");
-                let feet = Vec3::new(e.pos.x, e.pos.y - half.y as f64, e.pos.z);
-                out.push(EntityRef {
-                    id: e.eid,
-                    pos: feet,
-                    eye_y: feet.y + 0.25,
-                    is_player: false,
-                    is_alive: true,
-                    can_be_seen_by_anyone: false,
-                    can_be_seen_as_enemy: false,
-                    invisible: false,
-                    visibility_percent: 0.0,
-                    mob_visibility: None,
-                    is_spectator: false,
-                    is_allied: false,
-                    cat_resting: false,
-                    llama_strength: None,
-                    type_id: item_type_id,
-                    tame: None,
-                    type_name: "minecraft:item",
-                    health: 1.0,
-                    is_creative: false,
-                    discrete: false,
-                    has_last_hurt_mob: false,
-                    target_id: None,
-                    main_hand: stack.item,
-                    off_hand: mc_data::item::Item::AIR,
-                    armor: [mc_data::item::Item::AIR; 4],
-                    x_rot: 0.0,
-                    y_rot: 0.0,
-                    age: 0,
-                    is_baby: false,
-                    is_in_love: false,
-                    is_panicking: false,
-                    hoglin_can_be_hunted: false,
-                    item: Some(stack.item),
-                    can_attack: false,
-                    bb_width: 0.25,
-                    bb_height: 0.25,
-                    sheep_blue: false,
-                    item_has_pickup_delay: *pickup_delay > 0,
-                    item_in_water: mc_physics::fluid::is_in_water(
-                        mc_data::math::Aabb::new(
-                            feet.x - ITEM_HALF_W,
-                            feet.y,
-                            feet.z - ITEM_HALF_W,
-                            feet.x + ITEM_HALF_W,
-                            feet.y + 0.25,
-                            feet.z + ITEM_HALF_W,
+            ally.record_entity(server, e);
+            match &e.data {
+                EntData::Mob(mob) => {
+                    out.push(store_mob_entity_ref(e, mob));
+                    if is_collider_mob_variant(&mob.variant) {
+                        collider_slot.mobs.push((e.eid, e.pos.x, e.pos.z));
+                    }
+                    match &mob.variant {
+                        MobVariant::Llama { .. } | MobVariant::TraderLlama { .. } => {
+                            caravan.insert(
+                                e.eid,
+                                mc_ai::world::LlamaCaravanView {
+                                    head: mob.ai.state.llama_caravan_head,
+                                    has_tail: mob.ai.state.llama_caravan_tail.is_some(),
+                                    leashed: mob.leash.as_ref().is_some_and(|l| l.holder.is_some()),
+                                },
+                            );
+                        }
+                        MobVariant::Villager {
+                            job_site: Some(site),
+                            ..
+                        } if !mob.living.dead => {
+                            if !job_site_seen.insert(*site) {
+                                contested_job_sites.insert(*site);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Boats (`AbstractBoat`) are not mobs: they ride their own list so the mob queries
+                // stay mob-only, and `FollowPlayerRiddenEntityGoal` reads them via `vehicles_in_box`.
+                EntData::Boat(_) => {
+                    if let beichen_player::entity::store::EntityKind::Boat(type_id) = e.kind {
+                        vehicles.push(boat_entity_ref(e, type_id));
+                        collider_slot.boats.push(e.eid);
+                    }
+                    pushable_vehicles.push((e.eid, e.pos.x, e.pos.z));
+                }
+                EntData::Minecart(_) | EntData::MinecartTnt { .. } => {
+                    pushable_vehicles.push((e.eid, e.pos.x, e.pos.z));
+                }
+                // Item entities ride the snapshot for the brain sensors
+                // (`NearestItemSensor`); they are marked non-living/non-attackable
+                // so goal targeting (`TargetingConditions`) never picks them.
+                EntData::Item { stack, pickup_delay, .. } => {
+                    let half = mc_physics::Kinematics::default_half_extents("minecraft:item");
+                    let feet = Vec3::new(e.pos.x, e.pos.y - half.y as f64, e.pos.z);
+                    out.push(EntityRef {
+                        id: e.eid,
+                        pos: feet,
+                        eye_y: feet.y + 0.25,
+                        is_player: false,
+                        is_alive: true,
+                        can_be_seen_by_anyone: false,
+                        can_be_seen_as_enemy: false,
+                        invisible: false,
+                        visibility_percent: 0.0,
+                        mob_visibility: None,
+                        is_spectator: false,
+                        is_allied: false,
+                        cat_resting: false,
+                        llama_strength: None,
+                        type_id: item_type_id,
+                        tame: None,
+                        type_name: "minecraft:item",
+                        health: 1.0,
+                        is_creative: false,
+                        discrete: false,
+                        has_last_hurt_mob: false,
+                        target_id: None,
+                        main_hand: stack.item,
+                        off_hand: mc_data::item::Item::AIR,
+                        armor: [mc_data::item::Item::AIR; 4],
+                        x_rot: 0.0,
+                        y_rot: 0.0,
+                        age: 0,
+                        is_baby: false,
+                        is_in_love: false,
+                        is_panicking: false,
+                        hoglin_can_be_hunted: false,
+                        item: Some(stack.item),
+                        can_attack: false,
+                        bb_width: 0.25,
+                        bb_height: 0.25,
+                        sheep_blue: false,
+                        item_has_pickup_delay: *pickup_delay > 0,
+                        item_in_water: mc_physics::fluid::is_in_water(
+                            mc_data::math::Aabb::new(
+                                feet.x - ITEM_HALF_W,
+                                feet.y,
+                                feet.z - ITEM_HALF_W,
+                                feet.x + ITEM_HALF_W,
+                                feet.y + 0.25,
+                                feet.z + ITEM_HALF_W,
+                            ),
+                            &physics_world,
                         ),
-                        &physics_world,
-                    ),
-                });
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     server.mob_ai_mut().ally = ally;
@@ -1421,10 +1748,15 @@ pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: Le
     server.mob_ai_mut().vehicles = vehicles;
     server.mob_ai_mut().pushable_vehicles = pushable_vehicles;
     server.mob_ai_mut().llama_caravan = caravan;
+    server.mob_ai_mut().collider_slots[collider_idx] = collider_slot;
     // The query index mirrors this snapshot (mob half) and the level's live
     // players (player half), so every sensor box query reads one structure.
     let MobAiScratch { snapshot, query, pushable_vehicles, .. } = server.mob_ai_mut();
-    query.rebuild_mobs(&snapshot[..]);
+    if let Some(pool) = pool.as_deref() {
+        query.rebuild_mobs_parallel(&snapshot[..], pool);
+    } else {
+        query.rebuild_mobs(&snapshot[..]);
+    }
     query.rebuild_vehicles(&pushable_vehicles[..]);
     refresh_query_players(server, level_id);
 }
@@ -1439,10 +1771,14 @@ pub fn ensure_mob_snapshot(server: &mut beichen_state::ServerState, level_id: Le
 /// `isVehicle() && other instanceof HappyGhast` arm is false for a player, leaving `isOnStillTimeout`).
 /// Every other entity, and every player, answers false (`Entity`).
 ///
-/// Candidates: the mob half of the snapshot's query index yields the mobs whose cells overlap `area`, the narrowing
-/// `pushing.rs` uses. The level's boats are the snapshot's boat list. Players are skipped, since a player is
-/// never a collider here. Every other candidate is read live and box-tested, so a snapshot position one tick old costs a
-/// test, never a wrong answer. The cost is the cells the sweep touches plus the level's boats.
+/// Candidates come from the level's own [`ColliderCandidates`] slot (see
+/// [`ensure_collider_candidates`]): collider mobs within the query index's
+/// 4-block narrowing margin, then every boat — the same set and order the
+/// snapshot path produced, without building (or thrashing) the snapshot.
+/// Players are skipped, since a player is never a collider here. Every
+/// candidate is read live and box-tested, so a walk-time position one tick
+/// old costs a test, never a wrong answer. The cost is the level's collider
+/// candidates, not its entity population.
 pub fn player_entity_colliders(
     server: &mut beichen_state::ServerState,
     level: LevelId,
@@ -1455,19 +1791,18 @@ pub fn player_entity_colliders(
         return;
     }
     let area = area.inflated(1.0E-7, 1.0E-7, 1.0E-7);
-    // The snapshot is built once per level per tick. Rebuild only when this tick has none for `level`: the cached path of
-    // `ensure_mob_snapshot` would also refresh the player half, which this query never reads.
-    if server.mob_ai_mut().snapshot_level != level.0 || server.mob_ai_mut().snapshot_tick != server.core().tick_count {
-        ensure_mob_snapshot(server, level);
-    }
-    let mut candidates: Vec<i32> = Vec::new();
-    {
-        let MobAiScratch { snapshot, query, vehicles, .. } = server.mob_ai();
-        query.collect_mob_eids((area.min_x, area.min_z), (area.max_x, area.max_z), snapshot, &mut candidates);
-        candidates.extend(vehicles.iter().map(|b| b.id));
+    // Per-level slot, built at most once per level per tick (and refreshed
+    // by `ensure_mob_snapshot`'s own walk): alternating dimensions within a
+    // tick reuse every level's candidates instead of rebuilding the
+    // single-slot snapshot on each switch.
+    ensure_collider_candidates(server, level);
+    let mut candidates = std::mem::take(&mut server.mob_ai_mut().collider_candidates);
+    candidates.clear();
+    if let Some(slot) = server.mob_ai().collider_slots.get(level.0 as usize) {
+        slot.collect_eids(&area, &mut candidates);
     }
     let root = beichen_gameplay_world::vehicle::root_vehicle(server, player);
-    for eid in candidates {
+    for &eid in &candidates {
         if eid == player || server.players().players.contains_key(&eid) {
             continue;
         }
@@ -1503,6 +1838,7 @@ pub fn player_entity_colliders(
             out.push(hull);
         }
     }
+    server.mob_ai_mut().collider_candidates = candidates;
 }
 
 /// A tick or level switch also invalidates the player half; position writes within a tick bump the epoch.
@@ -2145,6 +2481,142 @@ mod eye_block_pos_tests {
         let feet = Vec3::new(10.5, 64.0, -3.25);
         assert_eq!(eye_block_pos(feet, 64.0 + 1.74), BlockPos::new(10, 65, -4));
         assert_eq!(eye_block_pos(feet, 64.0), BlockPos::new(10, 64, -4));
+    }
+}
+
+#[cfg(test)]
+mod collider_candidate_tests {
+    use super::*;
+
+    /// Only shulkers and happy ghasts can be mob colliders; a plain ghast
+    /// (same family, different `canBeCollidedWith`) must not ride along.
+    #[test]
+    fn variant_predicate_only_shulker_and_happy_ghast() {
+        assert!(is_collider_mob_variant(&MobVariant::Shulker {
+            attach_face: 0,
+            peek: 0,
+            color: 0,
+            peek_amount: 0.0,
+        }));
+        assert!(is_collider_mob_variant(&MobVariant::HappyGhast {
+            leash_holder: false,
+            stays_still: true,
+            still_timeout: 0,
+        }));
+        assert!(!is_collider_mob_variant(&MobVariant::Ghast {
+            charging: false,
+            explosion_power: 1,
+        }));
+        assert!(!is_collider_mob_variant(&MobVariant::Cod { from_bucket: false }));
+    }
+
+    /// The old snapshot path's candidate selection, written independently:
+    /// snapshot mobs inside the 4-block margin around the area (snapshot
+    /// order — the query index emits ascending snapshot keys), then the
+    /// whole boat list.
+    fn reference_collect(mobs: &[(i32, f64, f64)], boats: &[i32], area: Aabb) -> Vec<i32> {
+        const MARGIN: f64 = 4.0;
+        let mut out: Vec<i32> = mobs
+            .iter()
+            .filter(|&&(_, x, z)| {
+                x >= area.min_x - MARGIN
+                    && x <= area.max_x + MARGIN
+                    && z >= area.min_z - MARGIN
+                    && z <= area.max_z + MARGIN
+            })
+            .map(|&(eid, _, _)| eid)
+            .collect();
+        out.extend(boats.iter().copied());
+        out
+    }
+
+    #[test]
+    fn collect_matches_snapshot_reference_on_random_slots() {
+        // Deterministic xorshift stream: the slots are random but reproducible.
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn span(&mut self, lo: f64, hi: f64) -> f64 {
+                lo + (hi - lo) * ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+        let mut rng = Rng(0xC011_1DE5);
+        for _ in 0..80 {
+            let mut slot = ColliderCandidates::default();
+            slot.begin_walk(3);
+            // Non-monotonic eids: any accidental sorting or eid-order emission fails.
+            for i in 0..rng.below(60) {
+                let x = rng.span(-300.0, 300.0);
+                let z = rng.span(-300.0, 300.0);
+                slot.mobs.push(((i as i32 * 37) % 101 - 50, x, z));
+            }
+            for i in 0..rng.below(12) {
+                slot.boats.push(7 - i as i32);
+            }
+            for _ in 0..40 {
+                let (cx, cz) = (rng.span(-300.0, 300.0), rng.span(-300.0, 300.0));
+                let (hx, hz) = (rng.span(0.0, 120.0), rng.span(0.0, 120.0));
+                let area = Aabb::new(cx - hx, 0.0, cz - hz, cx + hx, 4.0, cz + hz);
+                let mut got = Vec::new();
+                slot.collect_eids(&area, &mut got);
+                assert_eq!(got, reference_collect(&slot.mobs, &slot.boats, area), "area {area:?}");
+            }
+        }
+    }
+
+    /// The margin edge is inclusive (the query index's `in_margin` test),
+    /// a mob past it is dropped even though boats never are, and boats
+    /// always follow the mobs regardless of eid order.
+    #[test]
+    fn margin_boundary_is_inclusive_and_boats_come_last() {
+        let mut slot = ColliderCandidates::default();
+        slot.begin_walk(1);
+        slot.mobs.push((30, 14.0, 5.0));
+        slot.mobs.push((31, 14.000_001, 5.0));
+        slot.mobs.push((32, 5.0, -4.0));
+        slot.boats.push(1);
+        let mut got = Vec::new();
+        slot.collect_eids(&Aabb::new(0.0, 0.0, 0.0, 10.0, 2.0, 10.0), &mut got);
+        assert_eq!(got, [30, 32, 1]);
+    }
+
+    /// Alternating-dimension microprobe: while movement switches levels
+    /// inside one tick, each level pays exactly one walk — the regression
+    /// this cache exists to kill was one full snapshot rebuild per switch.
+    #[test]
+    fn alternating_levels_keep_their_own_stamped_slots() {
+        // A fresh slot is never current, and an out-of-range level has no slot.
+        assert!(!ColliderCandidates::default().is_current(0));
+        assert!(collider_slot_current(&[], LevelId(0), 0).is_none());
+
+        let mut slots: Vec<ColliderCandidates> = (0..3).map(|_| ColliderCandidates::default()).collect();
+        slots[0].boats.push(9); // a stale entry the level's walk must drop
+        let mut walks = 0;
+        let sequence = [LevelId(0), LevelId(1), LevelId(0), LevelId(1), LevelId(2), LevelId(0), LevelId(1)];
+        for level in sequence {
+            if collider_slot_current(&slots, level, 7).is_none() {
+                walks += 1;
+                slots[level.0 as usize].begin_walk(7);
+            }
+        }
+        assert_eq!(walks, 3, "one walk per level per tick, not one per dimension switch");
+        assert!(slots[0].boats.is_empty(), "the walk dropped the stale entry");
+        assert!(collider_slot_current(&slots, LevelId(1), 7).is_some());
+
+        // The next tick rebuilds each level independently: refreshing level
+        // 0 leaves level 2 stamped at the old tick.
+        slots[0].begin_walk(8);
+        assert!(collider_slot_current(&slots, LevelId(0), 8).is_some());
+        assert!(collider_slot_current(&slots, LevelId(2), 7).is_some());
+        assert!(collider_slot_current(&slots, LevelId(2), 8).is_none());
     }
 }
 

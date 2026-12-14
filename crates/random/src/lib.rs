@@ -1319,6 +1319,7 @@ fn lcg_next(seed: &mut u64, bits: u32) -> i32 {
     (*seed >> (48 - bits)) as i32
 }
 
+#[inline]
 fn bit_next_int_bound(next: &mut impl FnMut(u32) -> i32, bound: i32) -> i32 {
     // `BitRandomSource.nextInt` (`BitRandomSource`).
     if bound <= 0 {
@@ -1388,6 +1389,9 @@ impl LegacyRandomSource {
         value
     }
 
+    // Expose constant bounds to LLVM across crates (e.g. precipitation's
+    // nextInt(48)), avoiding a variable divide without changing draw order.
+    #[inline]
     #[cfg_attr(feature = "draw-trace", track_caller)]
     pub fn next_int_bound(&mut self, bound: i32) -> i32 {
         let value = bit_next_int_bound(&mut |b| self.next(b), bound);

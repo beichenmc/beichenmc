@@ -59,8 +59,17 @@ pub fn java_enchantment_name_to_bedrock_id(name: &str) -> Option<i16> {
 }
 
 /// Resolve a Java `minecraft:enchantment` registry ID to its Bedrock numeric enchantment ID.
+/// The id is the synced-registry index item components carry (`mc_data::synced`
+/// order, the same order the server sends in `RegistryData`); the static protocol
+/// registry has no `minecraft:enchantment` table on 26.x, so resolving through it
+/// silently fell back to passing the synced index through as a Bedrock id
+/// (sharpness 33 -> multishot, silk_touch 34 -> piercing).
 pub fn java_enchantment_id_to_bedrock_id(java_id: i32) -> i16 {
-    if let Some(name) = mc_data::registry::entry_name("minecraft:enchantment", java_id)
+    if java_id >= 0
+        && let Some(name) = mc_data::synced::ALL
+            .iter()
+            .find(|r| r.name == "minecraft:enchantment")
+            .and_then(|r| r.entries.get(java_id as usize))
         && let Some(id) = java_enchantment_name_to_bedrock_id(name)
     {
         return id;
@@ -816,6 +825,16 @@ mod tests {
         assert_eq!(java_enchantment_name_to_bedrock_id("minecraft:mending"), Some(26));
         assert_eq!(java_enchantment_name_to_bedrock_id("minecraft:wind_burst"), Some(38));
         assert_eq!(java_enchantment_name_to_bedrock_id("minecraft:breach"), Some(40));
+
+        // Synced ids (the item-component space) resolve through the same table;
+        // sharpness/silk_touch would otherwise pass their alphabetical synced
+        // indices (33/34) through as Bedrock multishot/piercing.
+        for (name, bedrock) in [("minecraft:sharpness", 9), ("minecraft:silk_touch", 16), ("minecraft:fortune", 18)] {
+            let Some(synced) = mc_data::synced::entry_id("minecraft:enchantment", name) else {
+                continue;
+            };
+            assert_eq!(java_enchantment_id_to_bedrock_id(i32::from(synced)), bedrock, "{name}");
+        }
 
         assert_eq!(java_potion_name_to_bedrock_aux("minecraft:strong_healing"), Some(22));
         assert_eq!(java_potion_name_to_bedrock_aux("minecraft:long_fire_resistance"), Some(13));

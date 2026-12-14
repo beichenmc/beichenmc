@@ -337,10 +337,13 @@ fn pace_loop(server: &mut Server) -> Result<(), String> {
             return Err("checkpoint writer failed; preserving committed journal for recovery".into());
         }
         let sprinting = server.core.tickrate.is_sprinting() && crate::tickrate::sprint_this_tick(server);
-        if sprinting {
+        // A sprint tick re-anchors its own clock; that read is the tick start.
+        let t0 = if sprinting {
             next = Instant::now();
-        }
-        let t0 = Instant::now();
+            next
+        } else {
+            Instant::now()
+        };
         tick_begin();
         set_phase(phase::EVENTS);
         let batch = beichen_world::checkpoint::TickBatch::begin(journal.as_ref());
@@ -362,9 +365,11 @@ fn pace_loop(server: &mut Server) -> Result<(), String> {
             server.core.stats.push(t0.elapsed().as_nanos() as u64);
             continue;
         }
-        server.core.stats.push(t0.elapsed().as_nanos() as u64);
+        let tick_dur = t0.elapsed();
+        server.core.stats.push(tick_dur.as_nanos() as u64);
         next += server.core.tickrate.pace();
-        let now = Instant::now();
+        // The instant `elapsed()` just read, without a second clock read.
+        let now = t0 + tick_dur;
         if now < next {
             server.wait_until_next_tick(next);
         } else {

@@ -176,6 +176,7 @@ fn script_edits(level: &mut Level, shift: i32) {
     };
     let mut ctx = LevelCtx {
         level,
+        companion_loot: None,
         probes: Some(&probes),
         sim,
         next_eid: &mut next_eid,
@@ -283,6 +284,7 @@ fn tick_level(level: &mut Level, behaviors: &BlockBehaviors, gamerules: &rustc_h
             };
             let mut ctx = LevelCtx {
                 level,
+                companion_loot: None,
                 probes: Some(&probes),
                 sim,
                 next_eid: &mut next_eid,

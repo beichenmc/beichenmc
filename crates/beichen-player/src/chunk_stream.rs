@@ -718,9 +718,10 @@ impl ChunkSender {
     /// are capped at `RESOLVE_ATTEMPTS_PER_SLOT` per slot, so a poisoned
     /// pending set cannot resolve every entry in one tick.
     fn collect_into(&mut self, player_pos: ChunkPos,
+                    max_slots: usize,
                     resolve: &mut dyn FnMut(ChunkPos) -> Probe,
                     sent: &mut Vec<(ChunkPos, bytes::Bytes)>) {
-        let slots = self.batch_quota.floor().max(1.0) as usize;
+        let slots = (self.batch_quota.floor().max(1.0) as usize).min(max_slots.max(1));
         let attempts = (slots * RESOLVE_ATTEMPTS_PER_SLOT).max(MIN_RESOLVE_ATTEMPTS);
         // Nearest first; the chunk coordinates break ties, so the order does not depend on hash iteration.
         // Cache the full sorted order while `player_pos` is unchanged and no new chunks enter `pending`,
@@ -807,7 +808,7 @@ impl ChunkSender {
     fn collect_next(&mut self, player_pos: ChunkPos,
                     resolve: &mut dyn FnMut(ChunkPos) -> Probe) -> Vec<(ChunkPos, bytes::Bytes)> {
         let mut sent = Vec::new();
-        self.collect_into(player_pos, resolve, &mut sent);
+        self.collect_into(player_pos, usize::MAX, resolve, &mut sent);
         sent
     }
 
@@ -849,11 +850,23 @@ impl ChunkSender {
         if self.batch_quota < 1.0 || self.pending.is_empty() {
             return 0;
         }
+        // Prevent multi-MB TCP send-buffer head-of-line blocking ahead of interactive
+        // packets (`ContainerSetSlot`, `BlockChangedAck`) when the client still has
+        // unacknowledged chunk batches in flight. Fast-acking clients (`unacknowledged == 0`)
+        // keep full vanilla burst speed (up to 64 chunks/tick), while backed-up sockets
+        // taper smoothly (24 -> 12 -> 6) so sustained throughput stays >200 ch/s without
+        // piling 10 × 64 = 640 chunks into the TCP send buffer.
+        let congestion_cap: usize = match self.unacknowledged_batches {
+            0 => MAX_CHUNKS_PER_TICK as usize,
+            1 => 24,
+            2 => 12,
+            _ => 6,
+        };
         // Taken out of `self` for the call and put back at the end: a sending tick allocates nothing once the
         // buffer has grown to the largest batch this player has been sent.
         let mut sent = std::mem::take(&mut self.sent);
         sent.clear();
-        self.collect_into(player_pos, resolve, &mut sent);
+        self.collect_into(player_pos, congestion_cap, resolve, &mut sent);
         let written = sent.len();
         // An empty frame is the codec's rejection sentinel for a packet over
         // the 2 MiB wire / 8 MiB inflated caps. Vanilla's encoder throws and
@@ -1788,5 +1801,34 @@ mod tests {
         assert_eq!(sender.pending_loads.len(), 1, "deferred loads survive too");
         let sent = sender.send_next_chunks_framed_for_level(0, pos, &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[9])));
         assert_eq!(sent, 1, "the bound level sends on the next call");
+    }
+
+    /// Congestion-aware batch slot cap: full 64 chunks when unacked == 0, then tapers
+    /// (`24 -> 12 -> 6`) as unacknowledged batches build up so roaming bots don't
+    /// pack multi-MB chunk bursts into loopback TCP buffers ahead of interactive packets.
+    #[test]
+    fn congestion_aware_batch_cap_tapers_on_unacked_batches() {
+        let (conn, _rx) = test_conn();
+        let mut sender = ChunkSender::default();
+        sender.desired_chunks_per_tick = 64.0;
+        sender.max_unacknowledged_batches = 10;
+        for i in 0..200 {
+            sender.mark_pending(ChunkPos::new(i, 0));
+        }
+        let s0 = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
+        assert_eq!(s0, 64, "unacked=0 emits full 64-chunk batch");
+        assert_eq!(sender.unacknowledged_batches, 1);
+
+        let s1 = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
+        assert_eq!(s1, 24, "unacked=1 tapers to 24 chunks");
+        assert_eq!(sender.unacknowledged_batches, 2);
+
+        let s2 = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
+        assert_eq!(s2, 12, "unacked=2 tapers to 12 chunks");
+        assert_eq!(sender.unacknowledged_batches, 3);
+
+        let s3 = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
+        assert_eq!(s3, 6, "unacked>=3 tapers to 6 chunks");
+        assert_eq!(sender.unacknowledged_batches, 4);
     }
 }

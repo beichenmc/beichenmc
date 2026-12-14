@@ -111,8 +111,8 @@ pub use multi_arena::{
     ArenaId, ArenaInstance, ArenaResetReport, ArenaStats, ArenaTemplate, MultiArenaPool,
     MultiArenaResetReport, MultiArenaStats,
 };
-pub use poi::{Occupancy, PoiManager, PoiRecord, PoiSection, PoiTypeDef};
-pub use state::{LevelDat, LoadedChunk, PregenCoverage, World};
+pub use poi::{ChunkPoiScan, Occupancy, PoiManager, PoiRecord, PoiSection, PoiTypeDef};
+pub use state::{ChunkPipelineStats, LevelDat, LoadedChunk, PregenCoverage, World};
 
 /// Return the calling thread's cached allocator pages to the OS (`mi_collect(true)` on Linux mimalloc,
 /// `malloc_trim(0)` on Linux glibc).

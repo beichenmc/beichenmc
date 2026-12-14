@@ -2248,6 +2248,194 @@ mod security_tests {
         }
     }
 
+    /// Regression: `EnchantmentMenu` clue data slots (4..=6) carry enchantment
+    /// ids in the backend's `minecraft:enchantment` id space, but older
+    /// clients resolve them in their own space (static ids before 1.21, their
+    /// synced order after). Forwarding the backend value verbatim made the
+    /// preview name a different enchantment than the button applies, so the
+    /// translator remaps clues by registry name (unknown -> -1).
+    #[test]
+    fn enchant_clues_remap_to_the_client_enchantment_id_space() {
+        let maps = require_via_mappings!();
+        let backend = ProtocolVersion::V26_3;
+        let open_id = maps.play_s2c(backend, PlayClientbound::OpenScreen).unwrap();
+        let data_id = maps.play_s2c(backend, PlayClientbound::ContainerSetData).unwrap();
+        let ench_menu = maps
+            .registry_id_by_name(RegistryKind::Menu, backend, "minecraft:enchantment")
+            .unwrap();
+        let src_sharp = crate::legacy_items::resolve_enchantment_id(
+            &maps,
+            backend,
+            "minecraft:sharpness",
+            None,
+        )
+        .unwrap();
+        let src_silk = crate::legacy_items::resolve_enchantment_id(
+            &maps,
+            backend,
+            "minecraft:silk_touch",
+            None,
+        )
+        .unwrap();
+
+        let make_data = |cid: i32, prop: i16, val: i16| {
+            let mut body = Vec::new();
+            write_varint(&mut body, cid);
+            prop.encode(&mut body);
+            val.encode(&mut body);
+            body
+        };
+        let tail_value = |body: &[u8]| i16::from_be_bytes(body[body.len() - 2..].try_into().unwrap());
+
+        for dst in [
+            ProtocolVersion::V1_20_3,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V1_21_11,
+        ] {
+            let expect_sharp = crate::legacy_items::resolve_enchantment_id(
+                &maps,
+                dst,
+                "minecraft:sharpness",
+                None,
+            )
+            .unwrap_or(-1);
+            let mut sess = ViaSession::new(dst, backend);
+            let mut open_body = Vec::new();
+            write_varint(&mut open_body, 7);
+            write_varint(&mut open_body, ench_menu);
+            write_nbt(&mut open_body, &mc_nbt::Tag::String("Enchant".into()));
+            sess.translate_clientbound(Phase::Play, open_id, &open_body).unwrap();
+
+            // Clue slot 4: backend synced id -> the client's own id for sharpness.
+            let res = sess
+                .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, src_sharp as i16))
+                .unwrap();
+            assert_eq!(res.len(), 1, "{dst:?}: enchant clue slot forwarded");
+            assert_eq!(
+                i32::from(tail_value(&res[0].1)),
+                expect_sharp,
+                "{dst:?}: clue must arrive in the client enchantment id space"
+            );
+            // Level-clue slot 7 and the -1 sentinel pass through untouched.
+            let res = sess
+                .translate_clientbound(Phase::Play, data_id, &make_data(7, 7, src_sharp as i16))
+                .unwrap();
+            assert_eq!(i32::from(tail_value(&res[0].1)), src_sharp, "{dst:?}: level clue untouched");
+            let res = sess
+                .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, -1))
+                .unwrap();
+            assert_eq!(tail_value(&res[0].1), -1, "{dst:?}: empty clue stays empty");
+            // The reported case: a genuine Silk Touch clue must arrive as the
+            // client's Silk Touch id, not the backend synced index (which the
+            // client would name a different enchantment).
+            let expect_silk = crate::legacy_items::resolve_enchantment_id(
+                &maps,
+                dst,
+                "minecraft:silk_touch",
+                None,
+            )
+            .unwrap_or(-1);
+            let res = sess
+                .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, src_silk as i16))
+                .unwrap();
+            assert_eq!(
+                i32::from(tail_value(&res[0].1)),
+                expect_silk,
+                "{dst:?}: silk_touch clue must arrive in the client id space"
+            );
+            // Wrong container id: not the tracked enchantment menu, untouched.
+            let res = sess
+                .translate_clientbound(Phase::Play, data_id, &make_data(8, 4, src_sharp as i16))
+                .unwrap();
+            assert_eq!(
+                i32::from(tail_value(&res[0].1)),
+                src_sharp,
+                "{dst:?}: clue remap must not fire for a different container"
+            );
+        }
+
+        // Other menus are never remapped, even on a clue-shaped property.
+        let smithing_menu = maps
+            .registry_id_by_name(RegistryKind::Menu, backend, "minecraft:smithing")
+            .unwrap();
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21_11, backend);
+        let mut open_body = Vec::new();
+        write_varint(&mut open_body, 9);
+        write_varint(&mut open_body, smithing_menu);
+        write_nbt(&mut open_body, &mc_nbt::Tag::String("Smithing".into()));
+        sess.translate_clientbound(Phase::Play, open_id, &open_body).unwrap();
+        let res = sess
+            .translate_clientbound(Phase::Play, data_id, &make_data(9, 4, src_sharp as i16))
+            .unwrap();
+        assert_eq!(
+            i32::from(tail_value(&res[0].1)),
+            src_sharp,
+            "smithing data slots must not be remapped as enchantment clues"
+        );
+
+        // The reported case, decoded independently of the resolve helpers:
+        // 1.21.5 (770) has a synced registry which predates lunge, so the backend
+        // sharpness index decodes as silk_touch in the 1.21.5 spec (the
+        // previously displayed preview). After remapping, the transmitted
+        // value must decode as sharpness in that same spec.
+        let spec_1215 = maps
+            .synced_registry(ProtocolVersion::V1_21_5, "minecraft:enchantment")
+            .expect("1.21.5 synced enchantment spec");
+        assert_eq!(
+            spec_1215.entries[src_sharp as usize].0,
+            "minecraft:silk_touch",
+            "pre-fix pin: backend sharpness id read as silk_touch on 1.21.5"
+        );
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21_5, backend);
+        let mut open_body = Vec::new();
+        write_varint(&mut open_body, 7);
+        write_varint(&mut open_body, ench_menu);
+        write_nbt(&mut open_body, &mc_nbt::Tag::String("Enchant".into()));
+        sess.translate_clientbound(Phase::Play, open_id, &open_body).unwrap();
+        let res = sess
+            .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, src_sharp as i16))
+            .unwrap();
+        let out = i32::from(tail_value(&res[0].1));
+        assert_ne!(out, src_sharp, "1.21.5 clue must not carry the backend index verbatim");
+        assert_eq!(
+            spec_1215.entries[out as usize].0,
+            "minecraft:sharpness",
+            "post-fix: 1.21.5 decodes the transmitted clue as sharpness"
+        );
+
+        // Static-era decode, independent of the helpers: a 1.20.x client's
+        // static enchantment registry must name the transmitted value
+        // sharpness (static era is <=766 per the mappings; 1.20.3 also
+        // covers the pre-components era).
+        let mut sess = ViaSession::new(ProtocolVersion::V1_20_3, backend);
+        let mut open_body = Vec::new();
+        write_varint(&mut open_body, 7);
+        write_varint(&mut open_body, ench_menu);
+        write_nbt(&mut open_body, &mc_nbt::Tag::String("Enchant".into()));
+        sess.translate_clientbound(Phase::Play, open_id, &open_body).unwrap();
+        let res = sess
+            .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, src_sharp as i16))
+            .unwrap();
+        let out = i32::from(tail_value(&res[0].1));
+        assert_eq!(
+            maps.registry_name(RegistryKind::Enchantment, ProtocolVersion::V1_20_3, out),
+            Some("minecraft:sharpness"),
+            "post-fix: 1.20.3 static registry decodes the transmitted clue as sharpness"
+        );
+        // Same-version sessions pass the backend value through untouched.
+        let mut sess = ViaSession::new(backend, backend);
+        let mut open_body = Vec::new();
+        write_varint(&mut open_body, 7);
+        write_varint(&mut open_body, ench_menu);
+        write_nbt(&mut open_body, &mc_nbt::Tag::String("Enchant".into()));
+        sess.translate_clientbound(Phase::Play, open_id, &open_body).unwrap();
+        let res = sess
+            .translate_clientbound(Phase::Play, data_id, &make_data(7, 4, src_sharp as i16))
+            .unwrap();
+        assert_eq!(i32::from(tail_value(&res[0].1)), src_sharp, "same-version clue untouched");
+    }
+
     #[test]
     fn play_parity_mob_effect_swing_game_event_tick_end_attrs_and_slot_display() {
         let Ok(maps) = ViaMappings::try_multi_version() else {
@@ -3303,6 +3491,255 @@ mod security_tests {
             let mut zr = zp_out.as_slice();
             assert_eq!(read_varint(&mut zr).unwrap(), 88);
             assert_eq!(read_u8(&mut zr).unwrap(), 0xFF, "zombified_piglin index 19 must be dropped for <=26.3");
+        }
+    }
+
+    #[test]
+    fn via_5_13_lock_chat_minecart_and_sound_parity() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            return;
+        };
+
+        // 1. minecraft:lock item component: item ID rewriting (1.21.2+) and <=1.21 <-> 1.21.2+ schema
+        {
+            let lock_264 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, "minecraft:lock")
+                .expect("minecraft:lock in 26.4");
+            let lock_121 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21, "minecraft:lock")
+                .expect("minecraft:lock in 1.21");
+            let chest_264 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, "minecraft:chest")
+                .expect("chest in 26.4");
+            let chest_121 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_21, "minecraft:chest")
+                .expect("chest in 1.21");
+
+            // 26.4 -> 1.21.5: rewrite 26.4-only item ID ("minecraft:ice_ball") and preserve "#minecraft:planks" tag
+            let mut pred = mc_nbt::Compound::new();
+            pred.insert(
+                "items",
+                mc_nbt::Tag::List(
+                    vec![
+                        mc_nbt::Tag::String("minecraft:ice_ball".into()),
+                        mc_nbt::Tag::String("#minecraft:planks".into()),
+                    ]
+                    .into(),
+                ),
+            );
+            let mut comps = mc_nbt::Compound::new();
+            comps.put_str("minecraft:custom_name", "Vault Key");
+            pred.insert("components", mc_nbt::Tag::Compound(comps));
+
+            let mut slot_264 = Vec::new();
+            write_varint(&mut slot_264, 1);
+            write_varint(&mut slot_264, chest_264);
+            write_varint(&mut slot_264, 1); // 1 added component
+            write_varint(&mut slot_264, 0); // 0 removed
+            write_varint(&mut slot_264, lock_264);
+            write_nbt(&mut slot_264, &mc_nbt::Tag::Compound(pred));
+
+            let mut slot_1215 = Vec::new();
+            crate::items::translate_slot(
+                &mut slot_264.as_slice(),
+                &mut slot_1215,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_5,
+            )
+            .unwrap();
+            let mut r = slot_1215.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 1);
+            let _ = read_varint(&mut r).unwrap(); // chest
+            assert_eq!(read_varint(&mut r).unwrap(), 1);
+            assert_eq!(read_varint(&mut r).unwrap(), 0);
+            let _ = read_varint(&mut r).unwrap(); // lock id
+            let out_tag = read_nbt(&mut r).unwrap();
+            let out_c = out_tag.as_compound().expect("1.21.5 lock is compound");
+            let items_list = out_c.get("items").and_then(|t| t.as_list()).expect("items list");
+            assert_ne!(
+                items_list[0].as_str().unwrap(),
+                "minecraft:ice_ball",
+                "26.4-only item ID in lock component must be rewritten for 1.21.5"
+            );
+            assert_eq!(items_list[1].as_str().unwrap(), "#minecraft:planks");
+
+            // 26.4 -> 1.21: ItemPredicate -> String key ("Vault Key")
+            let mut slot_121 = Vec::new();
+            crate::items::translate_slot(
+                &mut slot_264.as_slice(),
+                &mut slot_121,
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21,
+            )
+            .unwrap();
+            let mut r121 = slot_121.as_slice();
+            assert_eq!(read_varint(&mut r121).unwrap(), 1);
+            assert_eq!(read_varint(&mut r121).unwrap(), chest_121);
+            assert_eq!(read_varint(&mut r121).unwrap(), 1);
+            assert_eq!(read_varint(&mut r121).unwrap(), 0);
+            assert_eq!(read_varint(&mut r121).unwrap(), lock_121);
+            let tag_121 = read_nbt(&mut r121).unwrap();
+            assert_eq!(tag_121.as_str(), Some("Vault Key"));
+
+            // 1.21 -> 1.21.2: String key -> ItemPredicate with JSON custom_name
+            let mut slot_back = Vec::new();
+            crate::items::translate_slot(
+                &mut slot_121.as_slice(),
+                &mut slot_back,
+                ProtocolVersion::V1_21,
+                ProtocolVersion::V1_21_2,
+            )
+            .unwrap();
+            let mut rb = slot_back.as_slice();
+            assert_eq!(read_varint(&mut rb).unwrap(), 1);
+            let _ = read_varint(&mut rb).unwrap();
+            assert_eq!(read_varint(&mut rb).unwrap(), 1);
+            assert_eq!(read_varint(&mut rb).unwrap(), 0);
+            let _ = read_varint(&mut rb).unwrap();
+            let tag_1212 = read_nbt(&mut rb).unwrap();
+            let cname = tag_1212
+                .as_compound()
+                .and_then(|c| c.get("components"))
+                .and_then(|c| c.as_compound())
+                .and_then(|c| c.get("minecraft:custom_name"))
+                .and_then(|t| t.as_str());
+            assert_eq!(cname, Some("\"Vault Key\""));
+        }
+
+        // 2. Monotonic ChatCommand / ChatCommandSigned timestamps targeting <=1.20.3 servers
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V1_20_2);
+            let cmd_264 = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::ChatCommand).unwrap();
+            let chat_264 = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::Chat).unwrap();
+            let cmd_1201 = maps.play_c2s(ProtocolVersion::V1_20_2, PlayServerbound::ChatCommand).unwrap();
+
+            // Unsigned ChatCommand -> signed 1.20.1 ChatCommand gets non-zero epoch timestamp
+            let mut cmd_body = Vec::new();
+            write_str(&mut cmd_body, "spawn");
+            let out = s.translate_serverbound(Phase::Play, cmd_264, &cmd_body).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, cmd_1201);
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_str(&mut r).unwrap(), "spawn");
+            let ts1 = read_i64(&mut r).unwrap();
+            assert!(ts1 > 1_700_000_000_000, "timestamp must be current epoch ms, got {ts1}");
+
+            // Chat message with a future client clock advances monotonic floor
+            let future_ts = ts1 + 600_000;
+            let mut chat_body = Vec::new();
+            write_str(&mut chat_body, "hello");
+            future_ts.encode(&mut chat_body);
+            0i64.encode(&mut chat_body);
+            write_bool(&mut chat_body, false);
+            write_varint(&mut chat_body, 0);
+            chat_body.extend_from_slice(&[0u8; 3]);
+            chat_body.push(0); // 1.21.5+ checksum
+            let _ = s.translate_serverbound(Phase::Play, chat_264, &chat_body).unwrap();
+
+            // Following unsigned ChatCommand must be >= future_ts (never out-of-order!)
+            let out2 = s.translate_serverbound(Phase::Play, cmd_264, &cmd_body).unwrap();
+            let mut r2 = out2[0].1.as_slice();
+            assert_eq!(read_str(&mut r2).unwrap(), "spawn");
+            let ts2 = read_i64(&mut r2).unwrap();
+            assert!(ts2 >= future_ts, "subsequent command timestamp {ts2} must be >= {future_ts}");
+        }
+
+        // 3. MoveMinecartAlongTrack (26.4 -> 1.21) -> TeleportEntity + SetEntityMotion
+        {
+            let mut s = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_4);
+            let mc_264 = maps
+                .play_s2c(ProtocolVersion::V26_4, PlayClientbound::MoveMinecartAlongTrack)
+                .unwrap();
+            let tp_121 = maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::TeleportEntity).unwrap();
+            let sem_121 = maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::SetEntityMotion).unwrap();
+
+            let mut body = Vec::new();
+            write_varint(&mut body, 42); // entity_id
+            write_varint(&mut body, 2); // 2 lerp steps
+            // Step 1
+            1.0f64.encode(&mut body);
+            64.0f64.encode(&mut body);
+            2.0f64.encode(&mut body);
+            0.1f64.encode(&mut body);
+            0.0f64.encode(&mut body);
+            0.0f64.encode(&mut body);
+            10i8.encode(&mut body);
+            0i8.encode(&mut body);
+            0.5f32.encode(&mut body);
+            // Step 2 (final)
+            3.5f64.encode(&mut body);
+            65.0f64.encode(&mut body);
+            4.5f64.encode(&mut body);
+            0.5f64.encode(&mut body);
+            0.0f64.encode(&mut body);
+            (-0.25f64).encode(&mut body);
+            64i8.encode(&mut body);
+            (-8i8).encode(&mut body);
+            1.0f32.encode(&mut body);
+
+            let out = s.translate_clientbound(Phase::Play, mc_264, &body).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].0, tp_121);
+            let mut rt = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut rt).unwrap(), 42);
+            assert_eq!(read_f64(&mut rt).unwrap(), 3.5);
+            assert_eq!(read_f64(&mut rt).unwrap(), 65.0);
+            assert_eq!(read_f64(&mut rt).unwrap(), 4.5);
+            assert_eq!(read_i8(&mut rt).unwrap(), 64);
+            assert_eq!(read_i8(&mut rt).unwrap(), -8);
+            assert!(read_bool(&mut rt).unwrap());
+
+            assert_eq!(out[1].0, sem_121);
+            let mut rv = out[1].1.as_slice();
+            assert_eq!(read_varint(&mut rv).unwrap(), 42);
+            assert_eq!(read_i16(&mut rv).unwrap(), 4000);
+            assert_eq!(read_i16(&mut rv).unwrap(), 0);
+            assert_eq!(read_i16(&mut rv).unwrap(), -2000);
+        }
+
+        // 4. SoundSource::UI (10 -> 0) clamping for <=1.21.5 and custom inline sound preservation
+        {
+            let mut s_old = ViaSession::new(ProtocolVersion::V1_21_5, ProtocolVersion::V26_4);
+            let mut s_new = ViaSession::new(ProtocolVersion::V1_21_6, ProtocolVersion::V26_4);
+            let snd_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::Sound).unwrap();
+            let stop_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::StopSound).unwrap();
+
+            // Inline custom sound with SoundSource::UI (10)
+            let mut snd_body = Vec::new();
+            write_varint(&mut snd_body, 0); // inline
+            write_str(&mut snd_body, "custom:ui.click");
+            write_bool(&mut snd_body, false);
+            write_varint(&mut snd_body, 10); // SoundSource::UI
+            0i32.encode(&mut snd_body);
+            0i32.encode(&mut snd_body);
+            0i32.encode(&mut snd_body);
+            1.0f32.encode(&mut snd_body);
+            1.0f32.encode(&mut snd_body);
+            0i64.encode(&mut snd_body);
+
+            let out_old = s_old.translate_clientbound(Phase::Play, snd_264, &snd_body).unwrap();
+            let mut r_old = out_old[0].1.as_slice();
+            assert_eq!(read_varint(&mut r_old).unwrap(), 0);
+            assert_eq!(read_str(&mut r_old).unwrap(), "custom:ui.click");
+            assert!(!read_bool(&mut r_old).unwrap());
+            assert_eq!(read_varint(&mut r_old).unwrap(), 0, "SoundSource::UI must clamp to 0 for <=1.21.5");
+
+            let out_new = s_new.translate_clientbound(Phase::Play, snd_264, &snd_body).unwrap();
+            let mut r_new = out_new[0].1.as_slice();
+            assert_eq!(read_varint(&mut r_new).unwrap(), 0);
+            assert_eq!(read_str(&mut r_new).unwrap(), "custom:ui.click");
+            assert!(!read_bool(&mut r_new).unwrap());
+            assert_eq!(read_varint(&mut r_new).unwrap(), 10, "SoundSource::UI preserved for >=1.21.6");
+
+            // StopSound with flags = 3 (source + sound name)
+            let mut stop_body = vec![0x03];
+            write_varint(&mut stop_body, 10);
+            write_str(&mut stop_body, "custom:music.boss");
+            let out_stop = s_old.translate_clientbound(Phase::Play, stop_264, &stop_body).unwrap();
+            let mut r_stop = out_stop[0].1.as_slice();
+            assert_eq!(read_u8(&mut r_stop).unwrap(), 0x03);
+            assert_eq!(read_varint(&mut r_stop).unwrap(), 0);
+            assert_eq!(read_str(&mut r_stop).unwrap(), "custom:music.boss");
         }
     }
 }

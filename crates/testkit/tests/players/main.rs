@@ -40,6 +40,8 @@ mod login_protocol_gate;
 mod move_acceptance;
 #[path = "../movement_boundaries.rs"]
 mod movement_boundaries;
+#[path = "../off_tick_ping.rs"]
+mod off_tick_ping;
 #[path = "../p1_packet_parity.rs"]
 mod p1_packet_parity;
 #[path = "../p2_packets.rs"]

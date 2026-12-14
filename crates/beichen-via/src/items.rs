@@ -1049,10 +1049,12 @@ fn translate_single_component(
         | "debug_stick_state"
         | "bucket_entity_data"
         | "recipes"
-        | "lock"
         | "container_loot"
         | "dispense_behavior" => {
             copy_nbt(r, w)?;
+        }
+        "lock" => {
+            translate_lock_component(r, w, src, dst, maps)?;
         }
         "entity_data" => {
             translate_typed_entity_data(r, w, src, dst, RegistryKind::EntityType, "minecraft:pig", maps)?;
@@ -2244,6 +2246,126 @@ fn translate_single_component(
         }
     }
     Ok(false)
+}
+
+fn remap_item_predicate_id(
+    raw: &str,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    maps: &ViaMappings,
+) -> String {
+    if raw.starts_with('#') || src == dst {
+        return raw.to_owned();
+    }
+    let full = if raw.contains(':') {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{raw}"))
+    };
+    maps.registry_id_by_name(RegistryKind::Item, src, &full)
+        .and_then(|sid| maps.map_registry(RegistryKind::Item, src, dst, sid))
+        .and_then(|did| maps.registry_name(RegistryKind::Item, dst, did))
+        .map(str::to_owned)
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn translate_lock_component(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    maps: &ViaMappings,
+) -> WireResult<()> {
+    let src_pred = src >= ProtocolVersion::V1_21_2;
+    let dst_pred = dst >= ProtocolVersion::V1_21_2;
+    if src == dst {
+        return copy_nbt(r, w);
+    }
+    let mut tag = read_nbt(r)?;
+    match (src_pred, dst_pred) {
+        (true, true) => {
+            if let mc_nbt::Tag::Compound(ref mut c) = tag {
+                if let Some(items_tag) = c.get_mut("items") {
+                    match items_tag {
+                        mc_nbt::Tag::String(s) => {
+                            *s = remap_item_predicate_id(s, src, dst, maps);
+                        }
+                        mc_nbt::Tag::List(list) => {
+                            for entry in list.iter_mut() {
+                                if let mc_nbt::Tag::String(s) = entry {
+                                    *s = remap_item_predicate_id(s, src, dst, maps);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(mc_nbt::Tag::Compound(comps)) = c.get_mut("components") {
+                    if let Some(cname) = comps.get_mut("minecraft:custom_name") {
+                        crate::text::translate_text_tag(cname, src, dst);
+                    } else if let Some(cname) = comps.get_mut("custom_name") {
+                        crate::text::translate_text_tag(cname, src, dst);
+                    }
+                }
+            }
+            try_write_nbt(w, &tag)
+        }
+        (false, false) => try_write_nbt(w, &tag),
+        (false, true) => {
+            // <=1.21.1 String key -> 1.21.2+ ItemPredicate compound
+            let mut pred = mc_nbt::Compound::new();
+            if let mc_nbt::Tag::String(key) = tag
+                && !key.is_empty()
+            {
+                let mut comps = mc_nbt::Compound::new();
+                if dst >= ProtocolVersion::V1_21_5 {
+                    comps.put_str("minecraft:custom_name", key);
+                } else {
+                    let json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_owned());
+                    comps.put_str("minecraft:custom_name", json);
+                }
+                pred.insert("components", mc_nbt::Tag::Compound(comps));
+            }
+            try_write_nbt(w, &mc_nbt::Tag::Compound(pred))
+        }
+        (true, false) => {
+            // 1.21.2+ ItemPredicate compound -> <=1.21.1 String key
+            let mut extracted = String::new();
+            if let mc_nbt::Tag::Compound(ref c) = tag
+                && let Some(mc_nbt::Tag::Compound(comps)) = c.get("components")
+                && let Some(cname) = comps
+                    .get("minecraft:custom_name")
+                    .or_else(|| comps.get("custom_name"))
+            {
+                match cname {
+                    mc_nbt::Tag::String(s) => {
+                        if src <= ProtocolVersion::V1_21_4 {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
+                                if let Some(plain) = val.as_str() {
+                                    extracted = plain.to_owned();
+                                } else if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
+                                    extracted = t.to_owned();
+                                } else {
+                                    extracted = s.clone();
+                                }
+                            } else {
+                                extracted = s.clone();
+                            }
+                        } else {
+                            extracted = s.clone();
+                        }
+                    }
+                    mc_nbt::Tag::Compound(tc) => {
+                        if let Some(t) = tc.get("text").and_then(|v| v.as_str()) {
+                            extracted = t.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            try_write_nbt(w, &mc_nbt::Tag::String(extracted))
+        }
+    }
 }
 
 fn translate_typed_entity_data(

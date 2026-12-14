@@ -659,6 +659,9 @@ pub(crate) struct LevelParallelSnapshots {
     pub pre_tick_ran: FxHashSet<i32>,
     /// Stage 0 per-slot classification flags (`SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB`).
     pub slot_flags: Vec<u8>,
+    /// Wire IDs of enchantments in `server.core().enchantments` that carry a
+    /// `"minecraft:tick"` effect (typically only `soul_speed` or empty).
+    pub tick_enchant_ids: Vec<i32>,
     pub empty_sections: HashMap<(i32, i32, i32), i32>,
     pub empty_pois: HashMap<(i32, i32, i32), Vec<BlockPos>>,
     pub empty_reputation: HashMap<(i32, i32), i32>,
@@ -711,6 +714,7 @@ impl Default for LevelParallelSnapshots {
             fox_views: FxHashMap::default(),
             pre_tick_ran: FxHashSet::default(),
             slot_flags: Vec::new(),
+            tick_enchant_ids: Vec::new(),
             empty_sections: HashMap::new(),
             empty_pois: HashMap::new(),
             empty_reputation: HashMap::new(),
@@ -1293,7 +1297,8 @@ fn cached_can_see_sky(cached: &CachedWorld4x4<'_>, pos: BlockPos) -> bool {
 
 #[inline]
 fn cached_light_magic_value(cached: &CachedWorld4x4<'_>, pos: BlockPos, sky_darken: i32) -> f64 {
-    let raw = crate::spawning::raw_brightness_of(cached.world(), pos, sky_darken);
+    let (sky, block) = crate::spawning::cached_light_pair_fast(cached.world(), cached, pos);
+    let raw = block.max(sky - sky_darken);
     magic_value_of(raw, cached.world().ambient_light) as f64
 }
 
@@ -1307,7 +1312,10 @@ fn cached_is_raining_at(
     if !raining || !cached_can_see_sky(cached, pos) {
         return false;
     }
-    let Some(biome) = cached.world().biome_at(pos) else {
+    let Some(biome) = cached
+        .chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4))
+        .and_then(|lc| crate::spawning::chunk_biome_at(&lc.chunk, pos))
+    else {
         return false;
     };
     let Some(climate) = mc_worldgen::biome_source::biome_climates().get(biome as usize) else {
@@ -1342,6 +1350,51 @@ fn cached_mob_in_rain(
     let top = BlockPos::new(feet.x, (feet_y + h).floor() as i32, feet.z);
     cached_is_raining_at(cached, world_raining, feet, sea_level)
         || cached_is_raining_at(cached, world_raining, top, sea_level)
+}
+
+/// O(1) section-level dry check: returns `true` when every block in the inclusive
+/// range `[x0..=x1] × [y0..=y1] × [z0..=z1]` lies inside 1–2 vertically adjacent
+/// sections of the same chunk and all of those sections have `fluid_count == 0`.
+/// Skips 12+ `CachedWorld4x4::block_state` / `dyn BlockGetter` virtual calls on ~85%
+/// of land mobs.
+#[inline]
+fn section_range_has_no_fluid(
+    cached: &CachedWorld4x4<'_>,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+) -> bool {
+    let cx = x0 >> 4;
+    let cz = z0 >> 4;
+    if (x1 >> 4) != cx || (z1 >> 4) != cz {
+        return false;
+    }
+    let sy0 = y0 >> 4;
+    let sy1 = y1 >> 4;
+    if sy1 - sy0 > 1 {
+        return false;
+    }
+    let Some(lc) = cached.chunk(ChunkPos::new(cx, cz)) else {
+        return true;
+    };
+    let s0_dry = lc
+        .chunk
+        .section_index(y0)
+        .and_then(|i| lc.chunk.sections[i].as_deref())
+        .is_none_or(|s| s.fluid_count == 0);
+    if !s0_dry {
+        return false;
+    }
+    if sy1 == sy0 {
+        return true;
+    }
+    lc.chunk
+        .section_index(y1)
+        .and_then(|i| lc.chunk.sections[i].as_deref())
+        .is_none_or(|s| s.fluid_count == 0)
 }
 
 #[inline]
@@ -1513,10 +1566,10 @@ fn burns_in_daylight_variant(variant: &MobVariant) -> bool {
 }
 
 #[inline]
-fn mob_has_enchanted_equipment(mob: &MobData) -> bool {
-    // Every equipment slot, including the animal body-armor slot (enchanted
-    // horse/wolf armor must tick through the serial enchantment path too)
-    // and the saddle slot.
+fn mob_has_ticking_enchantment(mob: &MobData, tick_enchant_ids: &[i32]) -> bool {
+    if tick_enchant_ids.is_empty() {
+        return false;
+    }
     const EQ_SLOTS: [usize; 8] = [
         SLOT_MAINHAND,
         SLOT_OFFHAND,
@@ -1529,8 +1582,15 @@ fn mob_has_enchanted_equipment(mob: &MobData) -> bool {
     ];
     for idx in EQ_SLOTS {
         let s = &mob.living.equipment[idx];
-        if !s.is_empty() && s.patch.get_named("enchantments").is_some() {
-            return true;
+        if s.is_empty() || s.patch.added().is_empty() {
+            continue;
+        }
+        if let Some(mc_protocol::item::DataComponent::Enchantments(list)) =
+            s.patch.get(mc_data::components::ENCHANTMENTS)
+        {
+            if list.iter().any(|&(eid, _)| tick_enchant_ids.contains(&eid)) {
+                return true;
+            }
         }
     }
     false
@@ -1634,7 +1694,7 @@ fn is_serial_residual_mob(
         || mob.leash.is_some()
         || e.portal_process.is_some()
         || (!snapshots.trading_players.is_empty() && snapshots.trading_players.contains_key(&e.eid))
-        || mob_has_enchanted_equipment(mob)
+        || mob_has_ticking_enchantment(mob, &snapshots.tick_enchant_ids)
     {
         return true;
     }
@@ -1762,6 +1822,18 @@ pub fn tick_level_entities_parallel(
         snapshots.adult_villager_schedule = villager_schedule_at(day_time, false);
         snapshots.baby_villager_schedule = villager_schedule_at(day_time, true);
         snapshots.world_border = Some(lvl.border.bounds());
+        snapshots.tick_enchant_ids.clear();
+        let ench_reg = &core.enchantments;
+        let mut id = 0i32;
+        while let Some(name) = ench_reg.name_of(id) {
+            if ench_reg
+                .get(name)
+                .is_some_and(|d| d.effects.get("minecraft:tick").is_some())
+            {
+                snapshots.tick_enchant_ids.push(id);
+            }
+            id += 1;
+        }
     }
 
     // Active merchant trading menus (player -> merchant eid).
@@ -1789,68 +1861,196 @@ pub fn tick_level_entities_parallel(
         let now = tick_count as i64;
         let night = snapshots.sky_darken >= 4;
         let lvl = &server.worlds().levels[li];
+        let has_raids = lvl.raids.as_ref().is_some_and(|r| !r.raids.is_empty());
         let entries = lvl.entities.entries();
-        snapshots.slot_flags.resize(entries.len(), 0);
         let item_grid = lvl.entities.item_grid();
-        for (slot_idx, e) in entries.iter().enumerate() {
-            if e.removed {
-                continue;
+        let mut slot_flags = std::mem::take(&mut snapshots.slot_flags);
+        slot_flags.clear();
+        slot_flags.resize(entries.len(), 0);
+        if entries.len() >= 512 && pool.num_threads() > 1 {
+            #[derive(Default)]
+            struct Stage0Slice {
+                ear_budget: Vec<i32>,
+                pre_tick: Vec<i32>,
+                raiders: Vec<i32>,
+                villagers: Vec<i32>,
+                golem_or_night_fox: Vec<i32>,
+                wardens: Vec<i32>,
+                foxes: Vec<i32>,
+                any_doors: bool,
             }
-            let ecp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
-            if !lvl.world.is_ticking(ecp) || !lvl.world.is_entity_ticking(ecp) {
-                continue;
-            }
-            snapshots.slot_flags[slot_idx] = SLOT_TICKING;
-            if !snapshots.feature_mobs {
-                continue;
-            }
-            let EntData::Mob(mob) = &e.data else {
-                continue;
-            };
-            if is_serial_residual_mob(e, mob, &snapshots, item_grid) {
-                snapshots.slot_flags[slot_idx] = SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB;
-                continue;
-            }
-            // Check if EAR 1-in-20 wake-up budget probe will fire this tick.
-            if snapshots.ear_enabled
-                && mob.ear_checked_tick != now
-                && !mob.default_activation_state
-                && e.tick_count() + 1 >= 200
-                && !mob.living.dead
-                && mob.living.health > 0.0
-                && e.portal_cooldown <= 0
-                && mob.activated_tick < now
-                && (now - mob.activated_tick - 1) % 20 == 0
-            {
-                ear_budget_eids.push(e.eid);
-            }
-            if needs_stage0_pre_tick(e, mob, snapshots.universal_anger) {
-                stage0_pre_tick_eids.push(e.eid);
-            }
-            if crate::raids::raider(mob).is_some() {
-                raider_eids.push(e.eid);
-            }
-            match &mob.variant {
-                MobVariant::Villager { .. } => villager_eids.push(e.eid),
-                MobVariant::IronGolem { .. } => golem_or_night_fox_eids.push(e.eid),
-                MobVariant::Warden { .. } => warden_eids.push(e.eid),
-                MobVariant::Fox { .. } => {
-                    fox_eids.push(e.eid);
-                    if night {
-                        golem_or_night_fox_eids.push(e.eid);
+            let snap_ref = &snapshots;
+            let world = &lvl.world;
+            let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
+            let slice_len = entries.len().div_ceil(num_slices);
+            let flag_chunks: Vec<&mut [u8]> = slot_flags.chunks_mut(slice_len).collect();
+            let flag_slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
+                flag_chunks.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
+            let slices: Vec<Stage0Slice> = pool.map_indexed(flag_slots.len(), |si| {
+                let start = si * slice_len;
+                let end = (start + slice_len).min(entries.len());
+                let slice = &entries[start..end];
+                let mut guard = flag_slots[si].lock().unwrap_or_else(|e| e.into_inner());
+                let flags: &mut [u8] = guard.as_deref_mut().expect("stage0 flag slice");
+                let cached = CachedWorld4x4::new(world);
+                // 16-slot direct-mapped cache matching 4×4-chunk (64×64) Morton macro-tiles.
+                let mut et_cache = [(ChunkPos::new(i32::MIN, i32::MIN), false); 16];
+                let mut out = Stage0Slice::default();
+                for (local_idx, e) in slice.iter().enumerate() {
+                    if e.removed {
+                        continue;
+                    }
+                    let ecp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+                    let slot_idx = ((ecp.x & 3) | ((ecp.z & 3) << 2)) as usize;
+                    let ticking = if et_cache[slot_idx].0 == ecp {
+                        et_cache[slot_idx].1
+                    } else {
+                        let ok = world.is_entity_ticking(ecp)
+                            && cached.chunk(ecp).is_some_and(|lc| lc.is_ticking());
+                        et_cache[slot_idx] = (ecp, ok);
+                        ok
+                    };
+                    if !ticking {
+                        continue;
+                    }
+                    flags[local_idx] = SLOT_TICKING;
+                    if !snap_ref.feature_mobs {
+                        continue;
+                    }
+                    let EntData::Mob(mob) = &e.data else {
+                        continue;
+                    };
+                    if is_serial_residual_mob(e, mob, snap_ref, item_grid) {
+                        flags[local_idx] = SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB;
+                        continue;
+                    }
+                    if snap_ref.ear_enabled
+                        && mob.ear_checked_tick != now
+                        && !mob.default_activation_state
+                        && e.tick_count() + 1 >= 200
+                        && !mob.living.dead
+                        && mob.living.health > 0.0
+                        && e.portal_cooldown <= 0
+                        && mob.activated_tick < now
+                        && (now - mob.activated_tick - 1) % 20 == 0
+                    {
+                        out.ear_budget.push(e.eid);
+                    }
+                    if needs_stage0_pre_tick(e, mob, snap_ref.universal_anger) {
+                        out.pre_tick.push(e.eid);
+                    }
+                    if let Some(r) = crate::raids::raider(mob)
+                        && (has_raids || r.raid_id.is_some())
+                    {
+                        out.raiders.push(e.eid);
+                    }
+                    match &mob.variant {
+                        MobVariant::Villager { .. } => out.villagers.push(e.eid),
+                        MobVariant::IronGolem { .. } => out.golem_or_night_fox.push(e.eid),
+                        MobVariant::Warden { .. } => out.wardens.push(e.eid),
+                        MobVariant::Fox { .. } => {
+                            out.foxes.push(e.eid);
+                            if night {
+                                out.golem_or_night_fox.push(e.eid);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !out.any_doors
+                        && matches!(
+                            mob.ai.brain.as_ref().and_then(|b| b.get(MemoryModuleType::DoorsToClose)),
+                            Some(MemoryValue::GlobalPosSet(doors)) if !doors.is_empty()
+                        )
+                    {
+                        out.any_doors = true;
                     }
                 }
-                _ => {}
+                out
+            });
+            for s in slices {
+                ear_budget_eids.extend(s.ear_budget);
+                stage0_pre_tick_eids.extend(s.pre_tick);
+                raider_eids.extend(s.raiders);
+                villager_eids.extend(s.villagers);
+                golem_or_night_fox_eids.extend(s.golem_or_night_fox);
+                warden_eids.extend(s.wardens);
+                fox_eids.extend(s.foxes);
+                any_doors_to_close |= s.any_doors;
             }
-            if !any_doors_to_close
-                && matches!(
-                    mob.ai.brain.as_ref().and_then(|b| b.get(MemoryModuleType::DoorsToClose)),
-                    Some(MemoryValue::GlobalPosSet(doors)) if !doors.is_empty()
-                )
-            {
-                any_doors_to_close = true;
+        } else {
+            let cached = CachedWorld4x4::new(&lvl.world);
+            let mut last_ecp: Option<(ChunkPos, bool)> = None;
+            for (slot_idx, e) in entries.iter().enumerate() {
+                if e.removed {
+                    continue;
+                }
+                let ecp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+                let ticking = match last_ecp {
+                    Some((cp, ok)) if cp == ecp => ok,
+                    _ => {
+                        let ok = lvl.world.is_entity_ticking(ecp)
+                            && cached.chunk(ecp).is_some_and(|lc| lc.is_ticking());
+                        last_ecp = Some((ecp, ok));
+                        ok
+                    }
+                };
+                if !ticking {
+                    continue;
+                }
+                slot_flags[slot_idx] = SLOT_TICKING;
+                if !snapshots.feature_mobs {
+                    continue;
+                }
+                let EntData::Mob(mob) = &e.data else {
+                    continue;
+                };
+                if is_serial_residual_mob(e, mob, &snapshots, item_grid) {
+                    slot_flags[slot_idx] = SLOT_TICKING | SLOT_SERIAL_RESIDUAL_MOB;
+                    continue;
+                }
+                if snapshots.ear_enabled
+                    && mob.ear_checked_tick != now
+                    && !mob.default_activation_state
+                    && e.tick_count() + 1 >= 200
+                    && !mob.living.dead
+                    && mob.living.health > 0.0
+                    && e.portal_cooldown <= 0
+                    && mob.activated_tick < now
+                    && (now - mob.activated_tick - 1) % 20 == 0
+                {
+                    ear_budget_eids.push(e.eid);
+                }
+                if needs_stage0_pre_tick(e, mob, snapshots.universal_anger) {
+                    stage0_pre_tick_eids.push(e.eid);
+                }
+                if let Some(r) = crate::raids::raider(mob)
+                    && (has_raids || r.raid_id.is_some())
+                {
+                    raider_eids.push(e.eid);
+                }
+                match &mob.variant {
+                    MobVariant::Villager { .. } => villager_eids.push(e.eid),
+                    MobVariant::IronGolem { .. } => golem_or_night_fox_eids.push(e.eid),
+                    MobVariant::Warden { .. } => warden_eids.push(e.eid),
+                    MobVariant::Fox { .. } => {
+                        fox_eids.push(e.eid);
+                        if night {
+                            golem_or_night_fox_eids.push(e.eid);
+                        }
+                    }
+                    _ => {}
+                }
+                if !any_doors_to_close
+                    && matches!(
+                        mob.ai.brain.as_ref().and_then(|b| b.get(MemoryModuleType::DoorsToClose)),
+                        Some(MemoryValue::GlobalPosSet(doors)) if !doors.is_empty()
+                    )
+                {
+                    any_doors_to_close = true;
+                }
             }
         }
+        snapshots.slot_flags = slot_flags;
     }
 
     // Run EAR 1-in-20 wake-up budget probes sequentially so per-level wakeup
@@ -2457,7 +2657,8 @@ fn tick_mob_parallel(
     }
 
     // 6. `living_base_tick` (parallel over `CachedWorld4x4` + `EffectBatch`)
-    // 6a. `fluid_push::apply_mob` — also remembers `in_water` for later reuse.
+    // 6a. Fused `is_in_water` + `fluid_push::apply_mob` in a single AABB pass,
+    // remembering `pre_in_water` for `entity_base_tick_parallel`.
     let pre_in_water = {
         let (dims, pushed) = match &e.data {
             EntData::Mob(m) => (m.dims(), mob_pushed_by_fluid_variant(&m.variant)),
@@ -2474,16 +2675,32 @@ fn tick_mob_parallel(
             feet + h as f64,
             e.pos.z + hw,
         );
-        let in_water = mc_physics::is_in_water(aabb, cached);
-        if in_water {
-            e.fall_distance = 0.0;
+        let shrunk = mc_physics::AabbExt::deflated(aabb, 0.001, 0.001, 0.001);
+        let fx0 = shrunk.min_x.floor() as i32;
+        let fx1 = shrunk.max_x.ceil() as i32 - 1;
+        let fy0 = shrunk.min_y.floor() as i32;
+        let fy1 = shrunk.max_y.ceil() as i32 - 1;
+        let fz0 = shrunk.min_z.floor() as i32;
+        let fz1 = shrunk.max_z.ceil() as i32 - 1;
+        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy1, fz0, fz1) {
+            false
+        } else {
+            let (new_vel, in_water) = mc_physics::fluid::entity_fluid_push_and_water(
+                e.vel,
+                aabb,
+                cached,
+                pushed,
+                snap.fast_lava,
+            );
+            if in_water {
+                e.fall_distance = 0.0;
+            }
+            if pushed {
+                e.vel = new_vel;
+            }
+            in_water
         }
-        if pushed {
-            e.vel = mc_physics::fluid::entity_current_push(e.vel, aabb, cached, snap.fast_lava);
-        }
-        in_water
     };
-    let _ = pre_in_water;
 
     // 6b. `computeSpeed()` (`last_known_speed` / `last_known_position`)
     {
@@ -2549,10 +2766,11 @@ fn tick_mob_parallel(
     // 6f. `entity_base_tick` (void, fire, lava, cactus, cobweb, powder snow,
     // sweet berry bush, wither rose, honey, bubble column, pressure plate,
     // tripwire, magma floor, freezing) over `CachedWorld4x4`.
-    let base_outcome = entity_base_tick_parallel(
+    let base_outcome = entity_base_tick_parallel_inner(
         e,
         Vec3::ZERO,
         e.on_ground,
+        Some(pre_in_water),
         cached,
         snap,
         &mut out.effects,
@@ -2583,8 +2801,12 @@ fn tick_mob_parallel(
         }
     }
 
-    // 6h. Suffocation (`is_in_wall` over `CachedWorld4x4`)
-    if let EntData::Mob(mob) = &e.data {
+    // 6h. Suffocation (`is_in_wall` over `CachedWorld4x4`): the eye box lies
+    // strictly inside the AABB just scanned by `entity_base_tick_parallel_inner`,
+    // so skip when zero overlapping cells had `is_suffocating`.
+    if base_outcome.any_suffocating
+        && let EntData::Mob(mob) = &e.data
+    {
         let (w, h) = mob.dims();
         let eye = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0 + h as f64 * 0.85, e.pos.z);
         if cached_is_in_wall(cached, eye, f64::from(w)) {
@@ -2683,7 +2905,20 @@ fn tick_mob_parallel(
             }
             _ => return,
         };
-        let (in_water, fluid_height, feet_state) = sample_mob_fluids(cached, feet, w);
+        let (in_water, fluid_height, feet_state) = {
+        let hw = w as f64 * 0.5;
+        let fx0 = (feet.x - hw).floor() as i32;
+        let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
+        let fz0 = (feet.z - hw).floor() as i32;
+        let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
+        let fy0 = feet.y.floor() as i32;
+        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+            let center = BlockPos::new(feet.x.floor() as i32, fy0, feet.z.floor() as i32);
+            (false, 0.0, cached.block_state(center))
+        } else {
+            sample_mob_fluids(cached, feet, w)
+        }
+    };
         let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.zza = 0.0;
@@ -2711,7 +2946,20 @@ fn tick_mob_parallel(
             }
             _ => return,
         };
-        let (in_water, fluid_height, feet_state) = sample_mob_fluids(cached, feet, w);
+        let (in_water, fluid_height, feet_state) = {
+        let hw = w as f64 * 0.5;
+        let fx0 = (feet.x - hw).floor() as i32;
+        let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
+        let fz0 = (feet.z - hw).floor() as i32;
+        let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
+        let fy0 = feet.y.floor() as i32;
+        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+            let center = BlockPos::new(feet.x.floor() as i32, fy0, feet.z.floor() as i32);
+            (false, 0.0, cached.block_state(center))
+        } else {
+            sample_mob_fluids(cached, feet, w)
+        }
+    };
         let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.in_water = in_water;
@@ -2791,7 +3039,7 @@ fn finish_or_defer_travel(
 
     if action_len == 0 && !needs_push && !custom_travel && !has_spear_charge && !is_vindicator {
         if !no_ai {
-            travel_and_post_parallel(slot, e, cached, shared.snapshots, out);
+            travel_and_post_parallel(slot, e, cached, shared.snapshots, shared.player_grid, out);
         } else if needs_post_or_water {
             out.effects
                 .push_post_hook(PostEntityHook::MobPostTravel { eid });
@@ -3346,6 +3594,7 @@ fn resolve_ambient_sound_parallel(
 struct BaseTickOutcome {
     removed: bool,
     damage_emitted: bool,
+    any_suffocating: bool,
 }
 
 fn push_extinguish_sound_parallel(
@@ -3405,10 +3654,84 @@ fn sync_on_fire_flag_parallel(e: &mut NonPlayerEntity) {
 /// bubble columns, powder snow, sweet berry bush, wither rose, pressure plates,
 /// tripwire, buttons, detector rails, hoppers, dripleaf, cauldrons, magma floor,
 /// and freezing.
+const BTB_NONE: u8 = 0;
+const BTB_LAVA: u8 = 1;
+const BTB_FIRE: u8 = 2;
+const BTB_CACTUS: u8 = 3;
+const BTB_CAULDRON: u8 = 4;
+const BTB_BIG_DRIPLEAF: u8 = 5;
+const BTB_BUBBLE_COLUMN: u8 = 6;
+const BTB_HONEY_BLOCK: u8 = 7;
+const BTB_POWDER_SNOW: u8 = 8;
+const BTB_SWEET_BERRY_BUSH: u8 = 9;
+const BTB_COBWEB: u8 = 10;
+const BTB_WITHER_ROSE: u8 = 11;
+const BTB_TRIPWIRE: u8 = 12;
+const BTB_DETECTOR_RAIL: u8 = 13;
+const BTB_HOPPER: u8 = 14;
+const BTB_PITCHER_CROP: u8 = 15;
+const BTB_PRESSURE_PLATE: u8 = 16;
+const BTB_BUTTON: u8 = 17;
+const BTB_MAGMA_BLOCK: u8 = 18;
+const BTB_FARMLAND: u8 = 19;
+
+/// L1-resident per-`BlockState` classification table (~27 KB) eliminating
+/// 17-arm string matching + pressure-plate/button prefix scans inside every
+/// entity's 3D AABB `entity_base_tick_parallel` scan.
+static BASE_TICK_BLOCK_KIND: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+    (0..BlockState::count())
+        .map(|id| {
+            let state = BlockState(id as u16);
+            if state.is_air() {
+                return BTB_NONE;
+            }
+            match state.block().name() {
+                "minecraft:lava" => BTB_LAVA,
+                "minecraft:fire" | "minecraft:soul_fire" => BTB_FIRE,
+                "minecraft:cactus" => BTB_CACTUS,
+                "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => BTB_CAULDRON,
+                "minecraft:big_dripleaf" => BTB_BIG_DRIPLEAF,
+                "minecraft:bubble_column" => BTB_BUBBLE_COLUMN,
+                "minecraft:honey_block" => BTB_HONEY_BLOCK,
+                "minecraft:powder_snow" => BTB_POWDER_SNOW,
+                "minecraft:sweet_berry_bush" => BTB_SWEET_BERRY_BUSH,
+                "minecraft:cobweb" => BTB_COBWEB,
+                "minecraft:wither_rose" => BTB_WITHER_ROSE,
+                "minecraft:tripwire" => BTB_TRIPWIRE,
+                "minecraft:detector_rail" => BTB_DETECTOR_RAIL,
+                "minecraft:hopper" => BTB_HOPPER,
+                "minecraft:pitcher_crop" => BTB_PITCHER_CROP,
+                "minecraft:magma_block" => BTB_MAGMA_BLOCK,
+                "minecraft:farmland" => BTB_FARMLAND,
+                n if beichen_world::blocks::misc::is_pressure_plate_name(n) => BTB_PRESSURE_PLATE,
+                n if beichen_world::blocks::misc::button_arrow_activated(n) => BTB_BUTTON,
+                _ => BTB_NONE,
+            }
+        })
+        .collect()
+});
+
+#[inline]
+fn base_tick_block_kind(state: BlockState) -> u8 {
+    BASE_TICK_BLOCK_KIND[state.0 as usize]
+}
+
 fn entity_base_tick_parallel(
     e: &mut NonPlayerEntity,
     applied: Vec3,
     on_ground: bool,
+    cached: &CachedWorld4x4<'_>,
+    snap: &LevelParallelSnapshots,
+    effects: &mut EffectBatch,
+) -> BaseTickOutcome {
+    entity_base_tick_parallel_inner(e, applied, on_ground, None, cached, snap, effects)
+}
+
+fn entity_base_tick_parallel_inner(
+    e: &mut NonPlayerEntity,
+    applied: Vec3,
+    on_ground: bool,
+    pre_in_water: Option<bool>,
     cached: &CachedWorld4x4<'_>,
     snap: &LevelParallelSnapshots,
     effects: &mut EffectBatch,
@@ -3422,6 +3745,7 @@ fn entity_base_tick_parallel(
         return BaseTickOutcome {
             removed: true,
             damage_emitted: false,
+            any_suffocating: false,
         };
     }
 
@@ -3453,7 +3777,7 @@ fn entity_base_tick_parallel(
                     (feet.y - 0.2).floor() as i32,
                     feet.z.floor() as i32,
                 );
-                if cached.block_state(on_pos).block().name() == "minecraft:farmland" {
+                if base_tick_block_kind(cached.block_state(on_pos)) == BTB_FARMLAND {
                     effects.push_post_hook(PostEntityHook::FarmlandTrample {
                         level: level_id,
                         pos: on_pos,
@@ -3498,23 +3822,47 @@ fn entity_base_tick_parallel(
     let z0 = aabb.min_z.floor() as i32;
     let z1 = (aabb.max_z - 1.0e-7).floor() as i32;
 
-    for x in x0..=x1 {
-        for y in y0..=y1 {
-            for z in z0..=z1 {
-                let bp = BlockPos::new(x, y, z);
-                let state = cached.block_state(bp);
-                if state.is_air() {
-                    continue;
-                }
-                let name = state.block().name();
-                match name {
-                    "minecraft:lava" => in_lava = true,
-                    "minecraft:fire" | "minecraft:soul_fire" => in_fire = true,
-                    "minecraft:cactus" => in_cactus = true,
-                    "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
+    let mut any_suffocating = false;
+    let btb_lut = &*BASE_TICK_BLOCK_KIND;
+    // Fast single-section scan (~75% of mobs): resolves `&Section` ONCE and
+    // skips empty air sections in O(1), avoiding 12 repeated chunk/section lookups.
+    let single_sec = (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) && (y0 >> 4) == (y1 >> 4);
+    let direct_sec: Option<Option<&mc_world::section::Section>> = if single_sec {
+        Some(
+            cached
+                .chunk(ChunkPos::new(x0 >> 4, z0 >> 4))
+                .and_then(|lc| lc.chunk.section_index(y0).and_then(|si| lc.chunk.sections[si].as_deref())),
+        )
+    } else {
+        None
+    };
+    let skip_empty_sec = matches!(direct_sec, Some(None))
+        || matches!(direct_sec, Some(Some(s)) if s.non_empty_block_count == 0);
+    if !skip_empty_sec {
+        let fast_sec = direct_sec.flatten();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let bp = BlockPos::new(x, y, z);
+                    let state = match fast_sec {
+                        Some(sec) => sec.get_block((x & 15) as usize, (y & 15) as usize, (z & 15) as usize),
+                        None => cached.block_state(bp),
+                    };
+                    if !state.is_air() && !any_suffocating && state.physics().is_suffocating {
+                        any_suffocating = true;
+                    }
+                    let bkind = btb_lut[state.0 as usize];
+                    if bkind == BTB_NONE || bkind == BTB_MAGMA_BLOCK || bkind == BTB_FARMLAND {
+                        continue;
+                    }
+                    match bkind {
+                    BTB_LAVA => in_lava = true,
+                    BTB_FIRE => in_fire = true,
+                    BTB_CACTUS => in_cactus = true,
+                    BTB_CAULDRON => {
                         has_cauldron = true;
                     }
-                    "minecraft:big_dripleaf" => {
+                    BTB_BIG_DRIPLEAF => {
                         effects.push_post_hook(PostEntityHook::BigDripleafTilt {
                             level: level_id,
                             pos: bp,
@@ -3522,7 +3870,7 @@ fn entity_base_tick_parallel(
                             on_ground: e.on_ground,
                         });
                     }
-                    "minecraft:bubble_column" => {
+                    BTB_BUBBLE_COLUMN => {
                         let cell = Aabb::new(
                             x as f64,
                             y as f64,
@@ -3548,7 +3896,7 @@ fn entity_base_tick_parallel(
                             }
                         }
                     }
-                    "minecraft:honey_block" => {
+                    BTB_HONEY_BLOCK => {
                         let bb_w = aabb.max_x - aabb.min_x;
                         if beichen_world::blocks::misc::honey_is_sliding_down(
                             bp,
@@ -3569,7 +3917,7 @@ fn entity_base_tick_parallel(
                             }
                         }
                     }
-                    "minecraft:powder_snow" => {
+                    BTB_POWDER_SNOW => {
                         if first_powder.is_none() {
                             first_powder = Some((bp, state));
                         }
@@ -3578,57 +3926,58 @@ fn entity_base_tick_parallel(
                             powder_destroy_len += 1;
                         }
                     }
-                    "minecraft:sweet_berry_bush" => {
+                    BTB_SWEET_BERRY_BUSH => {
                         if first_berry.is_none() {
                             first_berry = Some(state);
                         }
                     }
-                    "minecraft:cobweb" => {
+                    BTB_COBWEB => {
                         if first_web.is_none() {
                             first_web = Some(state);
                         }
                     }
-                    "minecraft:wither_rose" => has_wither_rose = true,
-                    "minecraft:tripwire" if !ignores_triggers => {
+                    BTB_WITHER_ROSE => has_wither_rose = true,
+                    BTB_TRIPWIRE if !ignores_triggers => {
                         effects.push_post_hook(PostEntityHook::TripwireTrigger {
                             level: level_id,
                             pos: bp,
                         });
                     }
-                    "minecraft:detector_rail" => {
+                    BTB_DETECTOR_RAIL => {
                         effects.push_post_hook(PostEntityHook::DetectorRailTrigger {
                             level: level_id,
                             pos: bp,
                         });
                     }
-                    "minecraft:hopper" => {
+                    BTB_HOPPER => {
                         effects.push_post_hook(PostEntityHook::HopperEntityInside {
                             level: level_id,
                             eid,
                             pos: bp,
                         });
                     }
-                    "minecraft:pitcher_crop" => {
+                    BTB_PITCHER_CROP => {
                         if matches!(&e.data, EntData::Mob(m) if matches!(m.variant, MobVariant::Ravager { .. }))
                             && snap.mob_griefing
                         {
                             effects.push_block_destroy(level_id, bp, true, Some(eid));
                         }
                     }
-                    n if beichen_world::blocks::misc::is_pressure_plate_name(n) => {
+                    BTB_PRESSURE_PLATE => {
                         effects.push_post_hook(PostEntityHook::PressurePlateTrigger {
                             level: level_id,
                             eid,
                             pos: bp,
                         });
                     }
-                    n if beichen_world::blocks::misc::button_arrow_activated(n) => {
+                    BTB_BUTTON => {
                         effects.push_post_hook(PostEntityHook::ButtonTrigger {
                             level: level_id,
                             pos: bp,
                         });
                     }
                     _ => {}
+                    }
                 }
             }
         }
@@ -3756,10 +4105,14 @@ fn entity_base_tick_parallel(
     }
     let was_on_fire = e.remaining_fire_ticks > 0;
 
-    // Lava contact
+    // Lava contact: when `!in_lava && applied == Vec3::ZERO`, `aabb` contains
+    // zero lava cells and the entity did not sweep from another position, so
+    // `lava_contact_moving` over the deflated sub-box is provably false.
     let lava_contact = if kind == EntityKind::Item {
         let seg = e.item_last_move.as_deref().copied();
         mc_physics::fluid::item_lava_contact(cached, aabb, pos, seg)
+    } else if !in_lava && applied.x == 0.0 && applied.y == 0.0 && applied.z == 0.0 {
+        false
     } else {
         mc_physics::fluid::lava_contact_moving(
             cached,
@@ -3791,7 +4144,7 @@ fn entity_base_tick_parallel(
             eid,
         });
     }
-    if burning && mc_physics::is_in_water(aabb, cached) {
+    if burning && pre_in_water.unwrap_or_else(|| mc_physics::is_in_water(aabb, cached)) {
         e.remaining_fire_ticks = e.remaining_fire_ticks.min(0);
     }
     if was_on_fire && e.remaining_fire_ticks <= 0 {
@@ -3812,7 +4165,7 @@ fn entity_base_tick_parallel(
             (feet.y - 0.2).floor() as i32,
             e.pos.z.floor() as i32,
         );
-        if cached.block_state(on_pos).block().name() == "minecraft:magma_block" {
+        if base_tick_block_kind(cached.block_state(on_pos)) == BTB_MAGMA_BLOCK {
             push_env_dmg(effects, "minecraft:hot_floor", 1.0);
             damage_emitted = true;
         }
@@ -3841,6 +4194,7 @@ fn entity_base_tick_parallel(
     BaseTickOutcome {
         removed: false,
         damage_emitted,
+        any_suffocating,
     }
 }
 
@@ -4370,15 +4724,64 @@ fn sync_mob_body_cached(
     state.villager_is_farmer = villagers::is_farmer(mob);
     state.villager_has_farm_seeds = villagers::has_farm_seeds(mob);
     state.villager_secondary_blocks = villagers::secondary_poi_blocks(mob);
-    let (in_water, fluid_height, feet_state) = sample_mob_fluids(cached, feet, w);
-    let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
-    state.on_climbable = match spider::on_climbable(mob) {
-        Some(climbing) => climbing,
-        None => feet_state.is_climbable(),
+    let (in_water, fluid_height, in_lava, on_climbable) = {
+        let hw = w as f64 * 0.5;
+        let fx0 = (feet.x - hw).floor() as i32;
+        let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
+        let fz0 = (feet.z - hw).floor() as i32;
+        let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
+        let fy0 = feet.y.floor() as i32;
+        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+            let climb = match spider::on_climbable(mob) {
+                Some(climbing) => climbing,
+                None => {
+                    let cx = feet.x.floor() as i32;
+                    let cz = feet.z.floor() as i32;
+                    cached
+                        .chunk(ChunkPos::new(cx >> 4, cz >> 4))
+                        .and_then(|lc| {
+                            lc.chunk
+                                .section_index(fy0)
+                                .and_then(|si| lc.chunk.sections[si].as_deref())
+                        })
+                        .is_some_and(|sec| {
+                            sec.non_empty_block_count != 0
+                                && sec
+                                    .get_block(
+                                        (cx & 15) as usize,
+                                        (fy0 & 15) as usize,
+                                        (cz & 15) as usize,
+                                    )
+                                    .is_climbable()
+                        })
+                }
+            };
+            (false, 0.0, false, climb)
+        } else {
+            let (in_w, fh, feet_state) = sample_mob_fluids(cached, feet, w);
+            let in_l = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+            let climb = match spider::on_climbable(mob) {
+                Some(climbing) => climbing,
+                None => feet_state.is_climbable(),
+            };
+            (in_w, fh, in_l, climb)
+        }
     };
-    state.light_level_magic =
+    state.on_climbable = on_climbable;
+    // `state.light_level_magic` is only read by spiders (`spider.rs`) and
+    // endermen (`enderman.rs`); skip the chunk/light-nibble lookup for all
+    // other mobs.
+    state.light_level_magic = if matches!(
+        mob.variant,
+        MobVariant::Spider { .. }
+            | MobVariant::CaveSpider { .. }
+            | MobVariant::Enderman { .. }
+    ) {
         cached_light_magic_value(cached, eye_block_pos(state.pos, state.eye_y()), snap.sky_darken)
-            as f32;
+            as f32
+    } else {
+        0.0
+    };
     state.has_invisibility = !mob.living.effects.is_empty()
         && mob.living.effects.contains_key(&invisibility_effect_id());
     state.wander_target = match &mob.variant {
@@ -4466,18 +4869,29 @@ fn run_mob_ai_step_parallel(
         no_gravity: e.no_gravity,
         is_passenger: e.vehicle.is_some(),
     };
-    let cp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
-    let (local_time, moon_b) = match cached.chunk(cp) {
-        Some(lc) => (lc.chunk.inhabited_time, snap.moon_brightness),
-        None => (0, 0.0),
+    // `difficulty_effective` is only read by Evoker/Illusioner spell goals.
+    let difficulty_effective = if matches!(
+        &e.data,
+        EntData::Mob(m) if matches!(
+            m.variant,
+            MobVariant::Evoker { .. } | MobVariant::Illusioner { .. }
+        )
+    ) {
+        let cp = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
+        let (local_time, moon_b) = match cached.chunk(cp) {
+            Some(lc) => (lc.chunk.inhabited_time, snap.moon_brightness),
+            None => (0, 0.0),
+        };
+        crate::spawning::DifficultyInstance::new(
+            snap.difficulty_id,
+            snap.overworld_clock_time,
+            local_time,
+            moon_b,
+        )
+        .effective()
+    } else {
+        0.0
     };
-    let difficulty_effective = crate::spawning::DifficultyInstance::new(
-        snap.difficulty_id,
-        snap.overworld_clock_time,
-        local_time,
-        moon_b,
-    )
-    .effective();
 
     let raid_snap = if snap.raid_snapshots.is_empty() {
         Default::default()
@@ -4817,8 +5231,16 @@ fn run_inactive_selector_parallel(
         no_gravity: e.no_gravity,
         is_passenger: e.vehicle.is_some(),
     };
-    let raid_snap = snap.raid_snapshots.get(&eid).copied().unwrap_or_default();
-    let villager_home_section = snap.villager_home_sections.get(&eid).copied();
+    let raid_snap = if snap.raid_snapshots.is_empty() {
+        Default::default()
+    } else {
+        snap.raid_snapshots.get(&eid).copied().unwrap_or_default()
+    };
+    let villager_home_section = if snap.villager_home_sections.is_empty() {
+        None
+    } else {
+        snap.villager_home_sections.get(&eid).copied()
+    };
     let home_pois: &[BlockPos] = villager_home_section
         .or(raid_snap.home_section)
         .and_then(|key| shared.home_pois.get(&key))
@@ -4949,6 +5371,7 @@ fn travel_and_post_parallel(
     e: &mut NonPlayerEntity,
     cached: &CachedWorld4x4<'_>,
     snap: &LevelParallelSnapshots,
+    player_grid: &PlayerGrid,
     out: &mut BatchOutput,
 ) {
     let level_id = snap.level_id;
@@ -5415,11 +5838,11 @@ fn travel_and_post_parallel(
 
     // Bounce restitution
     {
-        let feet = Vec3::new(e.pos.x, e.pos.y - half.y, e.pos.z);
-        let effect_pos = mc_physics::fluid::on_pos(feet, 0.2);
-        let effect_state = cached.block_state(effect_pos);
         let coll = mc_physics::MoveCollisions::from_move(pre_vel, r.applied);
         if !fluid_travel && coll.should_restitute(pre_vel) {
+            let feet = Vec3::new(e.pos.x, e.pos.y - half.y, e.pos.z);
+            let effect_pos = mc_physics::fluid::on_pos(feet, 0.2);
+            let effect_state = cached.block_state(effect_pos);
             let air_drag = mc_physics::compute_modified_friction(0.91, air_drag_modifier);
             let block_friction = if e.on_ground {
                 mc_physics::compute_modified_friction(
@@ -5517,7 +5940,11 @@ fn travel_and_post_parallel(
 
     let emit_feet = e.feet_pos();
     let emit_effect_pos = mc_physics::fluid::on_pos(emit_feet, 0.2);
-    let emit_effect = cached.block_state(emit_effect_pos);
+    let emit_effect = if r.applied.x == 0.0 && r.applied.y == 0.0 && r.applied.z == 0.0 && !in_water {
+        BlockState::AIR
+    } else {
+        cached.block_state(emit_effect_pos)
+    };
     let (emit_sounds, emit_flapping) = match &e.data {
         EntData::Mob(m) => (
             !matches!(
@@ -5610,12 +6037,24 @@ fn travel_and_post_parallel(
     let mut need_server_post = false;
     let mut spider_meta_climbing: Option<bool> = None;
     let new_pos = e.pos;
+    let tc = e.tick_count();
     let is_in_powder_snow = e.is_in_powder_snow;
     if let EntData::Mob(mob) = &mut e.data {
         if is_water_sensitive_variant(&mob.variant) {
             let (w, h) = mob.dims();
             let f = Vec3::new(new_pos.x, new_pos.y - h as f64 / 2.0, new_pos.z);
-            let wet = sample_mob_fluids(cached, f, w).0
+            let hw = w as f64 * 0.5;
+            let fx0 = (f.x - hw).floor() as i32;
+            let fx1 = (f.x + hw - 1.0e-7).floor() as i32;
+            let fz0 = (f.z - hw).floor() as i32;
+            let fz1 = (f.z + hw - 1.0e-7).floor() as i32;
+            let fy0 = f.y.floor() as i32;
+            let in_w = if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+                false
+            } else {
+                sample_mob_fluids(cached, f, w).0
+            };
+            let wet = in_w
                 || (snap.rain
                     && cached_can_see_sky(
                         cached,
@@ -5647,20 +6086,28 @@ fn travel_and_post_parallel(
                 let (w, h) = mob.dims();
                 let f = Vec3::new(new_pos.x, new_pos.y - h as f64 / 2.0, new_pos.z);
                 let eye = Vec3::new(f.x, f.y + mob.eye_height() as f64, f.z);
-                let aabb = Aabb::new(
-                    f.x - w as f64 / 2.0,
-                    f.y,
-                    f.z - w as f64 / 2.0,
-                    f.x + w as f64 / 2.0,
-                    f.y + h as f64,
-                    f.z + w as f64 / 2.0,
-                );
-                let eye_in_water = mc_physics::eye_in_fluid(
-                    aabb,
-                    eye,
-                    cached,
-                    Some(mc_physics::FluidKind::Water),
-                );
+                let ex = eye.x.floor() as i32;
+                let ez = eye.z.floor() as i32;
+                let ey0 = (eye.y.ceil() as i32 - 1).min(eye.y.floor() as i32);
+                let ey1 = eye.y.floor() as i32;
+                let eye_in_water = if section_range_has_no_fluid(cached, ex, ex, ey0, ey1, ez, ez) {
+                    false
+                } else {
+                    let aabb = Aabb::new(
+                        f.x - w as f64 / 2.0,
+                        f.y,
+                        f.z - w as f64 / 2.0,
+                        f.x + w as f64 / 2.0,
+                        f.y + h as f64,
+                        f.z + w as f64 / 2.0,
+                    );
+                    mc_physics::eye_in_fluid(
+                        aabb,
+                        eye,
+                        cached,
+                        Some(mc_physics::FluidKind::Water),
+                    )
+                };
                 if eye_in_water || mob.converting {
                     need_server_post = true;
                 } else {
@@ -5669,6 +6116,95 @@ fn travel_and_post_parallel(
                     mob.conversion_time = -1;
                     if let MobVariant::Zombie { conversion, .. } = &mut mob.variant {
                         *conversion = -1;
+                    }
+                }
+            }
+            MobVariant::Squid { motion, .. } | MobVariant::GlowSquid { motion, .. } => {
+                // Fast parallel Squid/GlowSquid post_travel on the ~97% of ticks where
+                // `tentacle_speed >= 0` and `tentacle_movement` does not wrap past 2*PI
+                // (so no entity event 19 broadcast is needed).
+                if motion.tentacle_speed >= 0.0
+                    && f64::from(motion.tentacle_movement + motion.tentacle_speed) <= 6.283185307179586
+                {
+                    let in_water_sq = mob.ai.state.in_water;
+                    let levitation = if mob.living.effects.is_empty() {
+                        None
+                    } else {
+                        mob.living
+                            .effects
+                            .get(&beichen_combat::health::effect_id("minecraft:levitation"))
+                            .map(|inst| inst.amplifier)
+                    };
+                    motion.x_body_rot_o = motion.x_body_rot;
+                    motion.z_body_rot_o = motion.z_body_rot;
+                    motion.y_body_rot_o = e.y_rot;
+                    motion.old_tentacle_movement = motion.tentacle_movement;
+                    motion.old_tentacle_angle = motion.tentacle_angle;
+                    motion.tentacle_movement += motion.tentacle_speed;
+                    if in_water_sq {
+                        if motion.tentacle_movement < 3.1415927_f32 {
+                            let scale = motion.tentacle_movement / 3.1415927_f32;
+                            motion.tentacle_angle =
+                                mc_worldgen::mth::sin(f64::from(scale * scale * 3.1415927_f32))
+                                    * 3.1415927_f32
+                                    * 0.25_f32;
+                            if scale > 0.75_f32 {
+                                e.vel = motion.movement_vector;
+                                motion.rotate_speed = 1.0_f32;
+                            } else {
+                                motion.rotate_speed *= 0.8_f32;
+                            }
+                        } else {
+                            motion.tentacle_angle = 0.0_f32;
+                            e.vel = Vec3::new(e.vel.x * 0.9, e.vel.y * 0.9, e.vel.z * 0.9);
+                            motion.rotate_speed *= 0.99_f32;
+                        }
+                        let horizontal = (e.vel.x * e.vel.x + e.vel.z * e.vel.z).sqrt();
+                        let yaw_target =
+                            -(mc_ai::mth::atan2(e.vel.x, e.vel.z) as f32) * 57.295776_f32;
+                        e.y_rot = e.y_rot + (yaw_target - e.y_rot) * 0.1_f32;
+                        motion.z_body_rot += 3.1415927_f32 * motion.rotate_speed * 1.5_f32;
+                        let pitch_target =
+                            -(mc_ai::mth::atan2(horizontal, e.vel.y) as f32) * 57.295776_f32;
+                        motion.x_body_rot += (pitch_target - motion.x_body_rot) * 0.1_f32;
+                    } else {
+                        motion.tentacle_angle =
+                            mc_worldgen::mth::sin(f64::from(motion.tentacle_movement)).abs()
+                                * 3.1415927_f32
+                                * 0.25_f32;
+                        let yd = match levitation {
+                            Some(amplifier) => 0.05 * f64::from(amplifier + 1),
+                            None => {
+                                let gravity = if e.no_gravity { 0.0 } else { 0.08 };
+                                e.vel.y - gravity
+                            }
+                        };
+                        e.vel = Vec3::new(0.0, yd * f64::from(0.98_f32), 0.0);
+                        motion.x_body_rot += (-90.0_f32 - motion.x_body_rot) * 0.02_f32;
+                    }
+                } else {
+                    need_server_post = true;
+                }
+            }
+            MobVariant::Enderman { .. } => {
+                // Only run serial `enderman::post_tick` when one of its 3 branches can fire:
+                // (1) pending neutral anger UUID (`resolve_angry_at`),
+                // (2) bright-day teleport (`is_bright_outside` && target_change >= 600), or
+                // (3) even-tick stare/teleport goal with an existing target or a player within 64 blocks.
+                let look_ticks = !(tc.wrapping_add(eid) % 2 != 0 && tc > 1)
+                    && mob.ai.state.target_acquired_tick != tc;
+                let has_angry_or_target =
+                    neutral::persistent_target(mob).is_some() || mob.ai.state.target.is_some();
+                let bright_day =
+                    mob.ai.state.is_bright_outside && tc - mob.ai.state.target_change_tick >= 600;
+                if has_angry_or_target || bright_day {
+                    need_server_post = true;
+                } else if look_ticks {
+                    let near_player = player_grid
+                        .nearest_dist_sqr(new_pos.x, new_pos.y, new_pos.z)
+                        .is_some_and(|d2| d2 <= 65.0 * 65.0);
+                    if near_player {
+                        need_server_post = true;
                     }
                 }
             }

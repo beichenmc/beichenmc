@@ -343,6 +343,11 @@ pub struct TicketLevels {
     /// Monotonic rebuild generation (never `0`), bumped in [`Self::rebuild`]
     /// so every thread's TLS cache invalidates in O(1) without atomics on reads.
     generation: u64,
+    /// Sorted, deduplicated player chunk positions from the previous snapshot
+    /// (enables O(moved) incremental diff when isolated players cross chunks).
+    last_players: Vec<ChunkPos>,
+    last_sim_dist: i32,
+    last_players_only: bool,
 }
 
 const _: () = {
@@ -361,6 +366,9 @@ impl Default for TicketLevels {
             built: false,
             cache_id: next_ticket_cache_id(),
             generation: 1,
+            last_players: Vec::new(),
+            last_sim_dist: -1,
+            last_players_only: false,
         }
     }
 }
@@ -473,10 +481,142 @@ impl TicketLevels {
         let mut players = std::mem::take(&mut self.players);
         players.sort_unstable();
         players.dedup();
-        self.rebuild(src, &players, simulation_distance);
+        let players_only = src.forced.is_empty()
+            && src.plugin.is_empty()
+            && src.dragon.is_empty()
+            && src.portal.is_empty()
+            && src.ender_pearl.is_empty();
+        if !(self.built
+            && self.last_players_only
+            && players_only
+            && self.last_sim_dist == simulation_distance
+            && self.try_incremental_player_diff(&players, simulation_distance))
+        {
+            self.rebuild(src, &players, simulation_distance);
+        }
+        self.last_players.clear();
+        self.last_players.extend_from_slice(&players);
+        self.last_sim_dist = simulation_distance;
+        self.last_players_only = players_only;
         self.players = players;
         self.print = print;
         self.built = true;
+    }
+
+    /// O(moved) incremental update when only isolated players changed chunk and
+    /// no non-player tickets are active. Returns `true` when applied.
+    fn try_incremental_player_diff(&mut self, players: &[ChunkPos], simulation_distance: i32) -> bool {
+        let player_level = player_ticket_level(simulation_distance);
+        let radius = FULL_CHUNK_LEVEL - player_level;
+        if radius < 0 {
+            return false;
+        }
+        let span = 2 * radius;
+        let old = &self.last_players;
+        let mut removed: Vec<ChunkPos> = Vec::new();
+        let mut added: Vec<ChunkPos> = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old.len() && j < players.len() {
+            match old[i].cmp(&players[j]) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    removed.push(old[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    added.push(players[j]);
+                    j += 1;
+                }
+            }
+        }
+        removed.extend_from_slice(&old[i..]);
+        added.extend_from_slice(&players[j..]);
+        if removed.is_empty() && added.is_empty() {
+            return true;
+        }
+        // If many players moved at once, full rebuild is simpler and faster.
+        if (removed.len() + added.len()) * 4 > players.len().max(1) {
+            return false;
+        }
+        // Every removed player must have been strictly disjoint from all other
+        // previous players (`Chebyshev > 2*radius`), and every added player must
+        // be strictly disjoint from all other current players.
+        let disjoint_in = |target: ChunkPos, set: &[ChunkPos]| -> bool {
+            for &q in set {
+                if q == target {
+                    continue;
+                }
+                if (q.x - target.x).abs() <= span && (q.z - target.z).abs() <= span {
+                    return false;
+                }
+            }
+            true
+        };
+        if !removed.iter().all(|&p| disjoint_in(p, old))
+            || !added.iter().all(|&p| disjoint_in(p, players))
+        {
+            return false;
+        }
+
+        self.bump_generation();
+        for &old_p in &removed {
+            for dx in -radius..=radius {
+                let x = old_p.x.saturating_add(dx);
+                for dz in -radius..=radius {
+                    let pos = ChunkPos::new(x, old_p.z.saturating_add(dz));
+                    self.levels.remove(&pos);
+                }
+            }
+        }
+        for &new_p in &added {
+            self.stamp(new_p, player_level);
+        }
+
+        let r_ent = ENTITY_TICKING_LEVEL - player_level;
+        if r_ent >= 0 {
+            if !removed.is_empty() {
+                self.entity_ticking.retain(|cp| {
+                    !removed
+                        .iter()
+                        .any(|o| (cp.x - o.x).abs() <= r_ent && (cp.z - o.z).abs() <= r_ent)
+                });
+            }
+            for &new_p in &added {
+                for dx in -r_ent..=r_ent {
+                    let x = new_p.x.saturating_add(dx);
+                    for dz in -r_ent..=r_ent {
+                        self.entity_ticking
+                            .push(ChunkPos::new(x, new_p.z.saturating_add(dz)));
+                    }
+                }
+            }
+            self.entity_ticking.sort_unstable();
+        }
+
+        let r_blk = BLOCK_TICKING_LEVEL - player_level;
+        if r_blk >= 0 {
+            if !removed.is_empty() {
+                self.block_ticking.retain(|cp| {
+                    !removed
+                        .iter()
+                        .any(|o| (cp.x - o.x).abs() <= r_blk && (cp.z - o.z).abs() <= r_blk)
+                });
+            }
+            for &new_p in &added {
+                for dx in -r_blk..=r_blk {
+                    let x = new_p.x.saturating_add(dx);
+                    for dz in -r_blk..=r_blk {
+                        self.block_ticking
+                            .push(ChunkPos::new(x, new_p.z.saturating_add(dz)));
+                    }
+                }
+            }
+            self.block_ticking.sort_unstable();
+        }
+        true
     }
 
     fn rebuild(&mut self, src: &TicketSources<'_>, players: &[ChunkPos], simulation_distance: i32) {
@@ -528,8 +668,8 @@ impl TicketLevels {
                 self.entity_ticking.push(cp);
             }
         }
-        self.entity_ticking.sort();
-        self.block_ticking.sort();
+        self.entity_ticking.sort_unstable();
+        self.block_ticking.sort_unstable();
     }
 
     /// Stamp `base_level + Chebyshev distance` on every chunk the ticket reaches

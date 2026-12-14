@@ -24,6 +24,10 @@ pub struct TickStats {
     worst_1m: std::collections::VecDeque<(u64, u64)>,
     /// Monotonic tick counter feeding the 1 min window.
     worst_tick: u64,
+    /// Fast EMA of non-`CHUNK_IO` tick duration (ms), used by `chunk_io_tick`
+    /// to size adaptive install + promote wall budgets from remaining tick headroom.
+    pub non_chunk_io_ema_ms: f64,
+    non_chunk_io_initialized: bool,
 }
 
 impl Default for TickStats {
@@ -36,6 +40,8 @@ impl Default for TickStats {
             worst_1m_ns: 0,
             worst_1m: std::collections::VecDeque::with_capacity(1201),
             worst_tick: 0,
+            non_chunk_io_ema_ms: 0.0,
+            non_chunk_io_initialized: false,
         }
     }
 }
@@ -43,6 +49,20 @@ impl Default for TickStats {
 impl TickStats {
     const WORST_5S_TICKS: usize = 100;
     const WORST_1M_TICKS: usize = 1200;
+    const NON_CHUNK_IO_EMA_ALPHA: f64 = 0.25;
+
+    /// Update the fast EMA of non-`CHUNK_IO` tick duration (in milliseconds).
+    #[inline]
+    pub fn record_non_chunk_io_ms(&mut self, sample_ms: f64) {
+        let clamped = sample_ms.max(0.0);
+        if !self.non_chunk_io_initialized {
+            self.non_chunk_io_ema_ms = clamped;
+            self.non_chunk_io_initialized = true;
+        } else {
+            self.non_chunk_io_ema_ms = (1.0 - Self::NON_CHUNK_IO_EMA_ALPHA) * self.non_chunk_io_ema_ms
+                + Self::NON_CHUNK_IO_EMA_ALPHA * clamped;
+        }
+    }
 
     pub fn push(&mut self, elapsed_ns: u64) {
         self.times.push_back(elapsed_ns as f64);

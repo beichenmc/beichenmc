@@ -3711,52 +3711,12 @@ pub fn restore_bedrock_virtual_gui_blocks(server: &mut beichen_state::ServerStat
 }
 
 /// Map a Java `minecraft:enchantment` identifier to its Bedrock numeric enchantment ID.
+/// The single name table lives with the Bedrock bridge's applied-item encoding
+/// (`java_enchantment_id_to_bedrock_id`) so the preview options built here can
+/// never drift from the enchantments the resulting item shows.
 fn java_enchant_name_to_bedrock_id(name: &str) -> Option<u8> {
-    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-    Some(match short {
-        "protection" => 0,
-        "fire_protection" => 1,
-        "feather_falling" => 2,
-        "blast_protection" => 3,
-        "projectile_protection" => 4,
-        "thorns" => 5,
-        "respiration" => 6,
-        "depth_strider" => 7,
-        "aqua_affinity" => 8,
-        "sharpness" => 9,
-        "smite" => 10,
-        "bane_of_arthropods" => 11,
-        "knockback" => 12,
-        "fire_aspect" => 13,
-        "looting" => 14,
-        "efficiency" => 15,
-        "silk_touch" => 16,
-        "unbreaking" => 17,
-        "fortune" => 18,
-        "power" => 19,
-        "punch" => 20,
-        "flame" => 21,
-        "infinity" => 22,
-        "luck_of_the_sea" => 23,
-        "lure" => 24,
-        "frost_walker" => 25,
-        "mending" => 26,
-        "binding_curse" => 27,
-        "vanishing_curse" => 28,
-        "impaling" => 29,
-        "riptide" => 30,
-        "loyalty" => 31,
-        "channeling" => 32,
-        "multishot" => 33,
-        "piercing" => 34,
-        "quick_charge" => 35,
-        "soul_speed" => 36,
-        "swift_sneak" => 37,
-        "wind_burst" => 38,
-        "density" => 39,
-        "breach" => 40,
-        _ => return None,
-    })
+    beichen_bedrock::bridge::tables::java_enchantment_name_to_bedrock_id(name)
+        .and_then(|id| u8::try_from(id).ok())
 }
 
 fn send_bedrock_enchant_options_for_menu(conn: &beichen_net::ConnHandle, menu: &Menu) {

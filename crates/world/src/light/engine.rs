@@ -647,6 +647,11 @@ pub struct LayerEngine {
     /// When false (offline batch relight in `pregen.rs`), skip inserting into
     /// `affected` and `changed` sets that are never drained offline.
     track_dirty: bool,
+    /// When false, skip populating the legacy 3×3×3 fan-out `affected` set while
+    /// still tracking exact `changed` / `changed_sections` for packet cache
+    /// invalidation and `light_update` broadcasts. Saves up to ~1,300 hash-set
+    /// inserts per chunk install for live worlds that drain only `changed_sections`.
+    track_affected: bool,
 }
 
 /// Work counters for one `run_updates` call — profiling output only.
@@ -683,6 +688,7 @@ impl LayerEngine {
             memo: [(i64::MAX, None), (i64::MAX, None)],
             stats: UpdateStats::default(),
             track_dirty: true,
+            track_affected: true,
         }
     }
 
@@ -865,7 +871,7 @@ impl LayerEngine {
         // write's neighbourhood is a no-op, so skip it (consecutive BFS writes
         // overwhelmingly share one neighbourhood). The memo is reset whenever
         // `affected` is drained.
-        if self.track_dirty {
+        if self.track_dirty && self.track_affected {
             let key = around_key(node);
             if self.last_around != Some(key) {
                 around_and_at_block_pos(node, |s| {
@@ -903,7 +909,7 @@ impl LayerEngine {
             self.last_changed = Some(sec);
         }
         slot.set(rx, ry, rz, level as u8);
-        if self.track_dirty {
+        if self.track_dirty && self.track_affected {
             let key = around_key(node);
             if self.last_around != Some(key) {
                 around_and_at_block_pos(node, |s| {
@@ -958,7 +964,7 @@ impl LayerEngine {
         }
         self.on_node_added(world, node);
         // markSectionAndNeighborsAsAffected (LayerLightSectionStorage).
-        if self.track_dirty {
+        if self.track_dirty && self.track_affected {
             let (x, y, z) = (sec_x(node), sec_y(node), sec_z(node));
             for dz in -1..=1 {
                 for dx in -1..=1 {
@@ -1140,25 +1146,42 @@ impl LayerEngine {
     /// order), drain decreases, then increases, then the storage sweep;
     /// POST tasks (`pending_unretain`) run last.
     fn run_updates<W: LightWorld + ?Sized>(&mut self, world: &mut W) -> usize {
+        // Fast path for already-lit chunk installs where no nodes, propagation
+        // entries, removals, or queued layers are pending: skip scanning and
+        // zeroing the 8 KiB `nodes.key` table and only retire `pending_unretain`.
+        if !self.has_light_work() {
+            self.stats.nodes_checked = 0;
+            self.stats.propagated = 0;
+            if !self.pending_unretain.is_empty() {
+                for zero in std::mem::take(&mut self.pending_unretain) {
+                    self.retained.remove(&zero);
+                }
+            }
+            return 0;
+        }
         // `blockNodesToCheck` iterator → `clear()` + `trim(512)`
         // (LightEngine).
-        self.nodes.scratch.clear();
-        self.nodes.scratch.extend(
-            self.nodes
-                .key
-                .iter()
-                .rev()
-                .copied()
-                .filter(|&k| k != 0)
-                .chain(self.nodes.has_null.then_some(0)),
-        );
-        let nodes = std::mem::take(&mut self.nodes.scratch);
-        self.nodes.clear_and_trim();
-        self.stats.nodes_checked = nodes.len();
-        for node in nodes {
-            match self.layer {
-                LightLayer::Sky => self.check_node_sky(world, node),
-                LightLayer::Block => self.check_node_block(world, node),
+        if self.nodes.is_empty() {
+            self.stats.nodes_checked = 0;
+        } else {
+            self.nodes.scratch.clear();
+            self.nodes.scratch.extend(
+                self.nodes
+                    .key
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&k| k != 0)
+                    .chain(self.nodes.has_null.then_some(0)),
+            );
+            let nodes = std::mem::take(&mut self.nodes.scratch);
+            self.nodes.clear_and_trim();
+            self.stats.nodes_checked = nodes.len();
+            for node in nodes {
+                match self.layer {
+                    LightLayer::Sky => self.check_node_sky(world, node),
+                    LightLayer::Block => self.check_node_block(world, node),
+                }
             }
         }
         let mut count = 0;
@@ -1280,6 +1303,9 @@ impl LayerEngine {
 
     /// `markNewInconsistencies` (LayerLightSectionStorage).
     fn sweep_removed<W: LightWorld + ?Sized>(&mut self, world: &mut W) {
+        if self.to_remove.is_empty() && self.queued.is_empty() {
+            return;
+        }
         // Pass 1: every `toRemove` row loses its queued and stored
         // layers (a retained column keeps one in `queued`). `toRemove` holds
         // only state-0 rows: `initialize_section` cancels a removal when the
@@ -1428,7 +1454,7 @@ impl LayerEngine {
                 let shift = (index & 1) * 4;
                 b[byte_idx] = (b[byte_idx] & !(0xF << shift)) | ((new_level as u8 & 0xF) << shift);
 
-                if self.track_dirty {
+                if self.track_dirty && self.track_affected {
                     let key = around_key(to);
                     if self.last_around != Some(key) {
                         around_and_at_block_pos(to, |s| {
@@ -1495,7 +1521,7 @@ impl LayerEngine {
             let shift = (index & 1) * 4;
             b[byte_idx] = (b[byte_idx] & !(0xF << shift)) | ((new_level as u8 & 0xF) << shift);
 
-            if self.track_dirty {
+            if self.track_dirty && self.track_affected {
                 let key = around_key(to);
                 if self.last_around != Some(key) {
                     around_and_at_block_pos(to, |s| {
@@ -1562,7 +1588,7 @@ impl LayerEngine {
                         hit.new_level as u8,
                     );
                 }
-                if self.track_dirty {
+                if self.track_dirty && self.track_affected {
                     let key = around_key(hit.to);
                     if self.last_around != Some(key) {
                         around_and_at_block_pos(hit.to, |s| {
@@ -1725,7 +1751,7 @@ impl LayerEngine {
                             hit.new_level as u8,
                         );
                     }
-                    if self.track_dirty {
+                    if self.track_dirty && self.track_affected {
                         let key = around_key(hit.to);
                         if self.last_around != Some(key) {
                             around_and_at_block_pos(hit.to, |s| {
@@ -1791,7 +1817,7 @@ impl LayerEngine {
                         if let Some(slot) = self.deferred.get_mut(&sec) {
                             slot.set(sec_rel(node_x(to)) as usize, sec_rel(node_y(to)) as usize, sec_rel(node_z(to)) as usize, 0);
                         }
-                        if self.track_dirty {
+                        if self.track_dirty && self.track_affected {
                             let key = around_key(to);
                             if self.last_around != Some(key) {
                                 around_and_at_block_pos(to, |s| { self.affected.insert(s); });
@@ -2011,7 +2037,7 @@ impl LayerEngine {
                             hit.new_level as u8,
                         );
                     }
-                    if self.track_dirty {
+                    if self.track_dirty && self.track_affected {
                         let key = around_key(hit.to);
                         if self.last_around != Some(key) {
                             around_and_at_block_pos(hit.to, |s| { self.affected.insert(s); });
@@ -2071,7 +2097,7 @@ impl LayerEngine {
                         if let Some(slot) = self.deferred.get_mut(&sec) {
                             slot.set(sec_rel(node_x(to)) as usize, sec_rel(node_y(to)) as usize, sec_rel(node_z(to)) as usize, 0);
                         }
-                        if self.track_dirty {
+                        if self.track_dirty && self.track_affected {
                             let key = around_key(to);
                             if self.last_around != Some(key) {
                                 around_and_at_block_pos(to, |s| { self.affected.insert(s); });
@@ -2556,6 +2582,19 @@ impl LevelLightEngine {
         }
         if let Some(e) = &mut self.block {
             e.track_dirty = enabled;
+        }
+    }
+
+    /// Enable or disable the 3×3×3 fan-out `affected` set independently of
+    /// exact `changed` / `changed_sections` tracking. Live servers that drain
+    /// `take_changed_light_sections` + `take_light_changed_chunks` can disable
+    /// `affected` to avoid up to ~1,300 hash-set inserts per chunk install.
+    pub fn set_track_affected(&mut self, enabled: bool) {
+        if let Some(e) = &mut self.sky {
+            e.track_affected = enabled;
+        }
+        if let Some(e) = &mut self.block {
+            e.track_affected = enabled;
         }
     }
 

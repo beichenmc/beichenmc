@@ -80,17 +80,28 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use mc_data::math::ChunkPos;
+use mc_data::block::{state_from_name_and_props, BlockState};
+use mc_data::math::{BlockPos, ChunkPos};
+use mc_protocol::item::ItemStack;
+use mc_protocol::Identifier;
+use mc_world::chunk::HeightRange;
 use mc_world::{Chunk, ChunkStore, ReadScratch, RegionCache};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use std::sync::Arc;
 
+use crate::access::{LevelAccess, PlayerProbe};
+use crate::blocks::{BehaviorGates, BlockBehaviors};
 use crate::chunkgen::{
     collect_tile_waves, relight_chunk_window, ChunkGenerator, GenResp, GenerateSpec,
     DEFAULT_CACHE_BUDGET_MB,
 };
+use crate::game_event::SourceFlags;
+use crate::spawn::EntitySpawnRequest;
+use crate::state::World;
+use crate::ticks::WorldTicks;
+use crate::update::{flags, EntityId};
 use mc_worldgen::chunkgen::driver::PHASE_ORDERED_CACHE_MARGIN;
 use mc_worldgen::chunkgen::{DecoBounds, DecoOrder};
 
@@ -410,10 +421,844 @@ impl RectJson {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Headless deterministic post-processing host (`post_process_generation`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic headless [`LevelAccess`] host for pregeneration post-processing.
+///
+/// Reuses one prebuilt [`BlockBehaviors`] table across tiles and temporarily moves
+/// `resident` chunks into an inert [`World::tombstone`] (zero I/O threads, zero disk
+/// touches) to replay [`crate::postprocess::post_process_generation`] over chunks
+/// whose full 3×3 neighborhood is resident, then moves them straight back with any
+/// newly scheduled block/fluid ticks appended to their saved tick lists.
+struct PregenLevel<'a> {
+    world: World,
+    behaviors: &'a BlockBehaviors,
+    ticks: WorldTicks,
+    dimension: Identifier,
+    dimension_name: &'static str,
+    range: HeightRange,
+    neighbor_queue: crate::neighbor::NeighborQueue,
+    /// Chunks whose block state changed during replay.
+    changed_blocks: FxHashSet<ChunkPos>,
+}
+
+impl<'a> PregenLevel<'a> {
+    fn new(behaviors: &'a BlockBehaviors, seed: i64, range: HeightRange) -> Self {
+        Self {
+            world: World::tombstone(PathBuf::new(), range, true),
+            behaviors,
+            ticks: WorldTicks::seeded(seed as u64, 0),
+            dimension: Identifier::vanilla("overworld"),
+            dimension_name: "minecraft:overworld",
+            range,
+            neighbor_queue: Default::default(),
+            changed_blocks: FxHashSet::default(),
+        }
+    }
+
+    /// Reset transient per-tile state while reusing the inert [`World::tombstone`]
+    /// and its allocated chunk/hash capacities across tiles.
+    fn reset_for_tile(&mut self, seed: i64) {
+        debug_assert!(self.world.chunks.is_empty());
+        self.ticks = WorldTicks::seeded(seed as u64, 0);
+        self.neighbor_queue = Default::default();
+        self.changed_blocks.clear();
+    }
+
+    /// Deterministically seed the level RNG from `(world_seed, pos)` before
+    /// replaying `pos` so RNG draws do not depend on tile/cell walk order.
+    fn reseed_chunk_rng(&mut self, world_seed: i64, pos: ChunkPos) {
+        let chunk_seed = (world_seed as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((pos.x as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ ((pos.z as u32 as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+        let (game_time, _, sub_tick, _, _) = self.ticks.snapshot_scalars();
+        self.ticks.random = mc_random::LegacyRandomSource::new(chunk_seed as i64);
+        self.ticks.restore_scalars(game_time, chunk_seed as i32, sub_tick, chunk_seed, 0);
+    }
+}
+
+impl LevelAccess for PregenLevel<'_> {
+    fn neighbor_queue(&mut self) -> &mut crate::neighbor::NeighborQueue {
+        &mut self.neighbor_queue
+    }
+
+    fn world(&self) -> &World {
+        &self.world
+    }
+
+    fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+
+    fn behaviors(&self) -> &BlockBehaviors {
+        self.behaviors
+    }
+
+    fn world_ticks(&self) -> &WorldTicks {
+        &self.ticks
+    }
+
+    fn world_ticks_mut(&mut self) -> &mut WorldTicks {
+        &mut self.ticks
+    }
+
+    fn get_block(&self, pos: BlockPos) -> BlockState {
+        self.world.block_state(pos)
+    }
+
+    fn hot_chunk(&self, cp: ChunkPos) -> Option<&Chunk> {
+        self.world.chunk(cp).map(|lc| &lc.chunk)
+    }
+
+    fn dimension(&self) -> &Identifier {
+        &self.dimension
+    }
+
+    fn dimension_name(&self) -> &str {
+        self.dimension_name
+    }
+
+    fn min_y(&self) -> i32 {
+        self.range.min_y
+    }
+
+    fn max_y(&self) -> i32 {
+        self.range.max_y()
+    }
+
+    fn game_rng(&mut self) -> mc_random::GameRng {
+        self.ticks.game_rng()
+    }
+
+    fn set_block(&mut self, pos: BlockPos, state: BlockState, update_flags: u32) -> Option<BlockState> {
+        let old = self.world.block_state(pos);
+        if !self.world.set_block(pos, state) {
+            return None;
+        }
+        if old != state {
+            self.changed_blocks.insert(ChunkPos::new(pos.x >> 4, pos.z >> 4));
+        }
+        crate::behavior::on_state_replaced(self, pos, old, state, update_flags);
+        if self.world.block_state(pos) != state {
+            return Some(old);
+        }
+        if update_flags & flags::UPDATE_NEIGHBORS != 0 {
+            crate::behavior::update_neighbors_at(self, pos, old.block());
+            if crate::blocks::analog::has_analog_output(state) {
+                crate::behavior::update_neighbour_for_output_signal(self, pos, state.block());
+            }
+        }
+        if update_flags & flags::UPDATE_KNOWN_SHAPE == 0 {
+            let nf = update_flags & !33;
+            crate::behavior::update_indirect_neighbour_shapes(self, pos, old, nf);
+            crate::behavior::update_neighbour_shapes(self, pos, state, nf, flags::UPDATE_LIMIT - 1);
+            crate::behavior::update_indirect_neighbour_shapes(self, pos, state, nf);
+        }
+        Some(old)
+    }
+
+    fn destroy_block(&mut self, pos: BlockPos, _drop: bool, _breaker: Option<EntityId>) -> bool {
+        let old = self.get_block(pos);
+        if old.is_air() {
+            return false;
+        }
+        let replacement = match old.block().name() {
+            "minecraft:lava" => state_from_name_and_props("minecraft:lava", &[("level", "0")]),
+            "minecraft:water" => state_from_name_and_props("minecraft:water", &[("level", "0")]),
+            _ if old.property("waterlogged") == Some("true") => {
+                state_from_name_and_props("minecraft:water", &[("level", "0")])
+            }
+            _ => Some(BlockState::AIR),
+        }
+        .unwrap_or(BlockState::AIR);
+        self.set_block(pos, replacement, flags::UPDATE_ALL);
+        true
+    }
+
+    fn broadcast_level_event_at(&mut self, _event: i32, _pos: BlockPos, _data: i32) {}
+
+    fn broadcast_sound_at(&mut self, _pos: BlockPos, _sound: &'static str, _volume: f32, _pitch: f32) {}
+
+    fn broadcast_sound_vec(&mut self, _pos: mc_data::math::Vec3, _sound: &'static str, _volume: f32, _pitch: f32) {}
+
+    fn spawn_item_entity_at(&mut self, _pos: BlockPos, _stack: ItemStack) {}
+
+    fn drop_item_stack_at(&mut self, _pos: BlockPos, _stack: ItemStack) {}
+
+    fn push_spawn_request(&mut self, _req: EntitySpawnRequest) {}
+
+    fn gamerule_int(&self, rule: &str) -> i64 {
+        crate::gamerules::default_int(rule)
+    }
+
+    fn difficulty(&self) -> &str {
+        "normal"
+    }
+
+    fn simulation_distance(&self) -> i32 {
+        10
+    }
+
+    fn any_player(&self, _f: &mut dyn FnMut(&PlayerProbe) -> bool) -> bool {
+        false
+    }
+
+    fn for_each_player_chunk(&self, _f: &mut dyn FnMut(ChunkPos)) {}
+
+    fn game_event_source(&self, _eid: EntityId) -> Option<SourceFlags> {
+        None
+    }
+
+    fn entity_eid_by_uuid(&self, _uuid: uuid::Uuid) -> Option<EntityId> {
+        None
+    }
+}
+
+fn pregen_behaviors() -> BlockBehaviors {
+    BlockBehaviors::build(BehaviorGates {
+        fluids: true,
+        fire: true,
+        falling: true,
+        scheduled_ticks: true,
+    })
+}
+
+fn has_full_3x3(resident: &FxHashMap<ChunkPos, Chunk>, pos: ChunkPos) -> bool {
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if !resident.contains_key(&ChunkPos::new(pos.x + dx, pos.z + dz)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Only mushroom survival checks read light during `update_shape`. Pre-initializing
+/// light on the offline world only when a mushroom carries a post-processing mark
+/// keeps cave-mushroom survival exact without doubling light work on every tile.
+fn has_marked_mushroom(chunk: &Chunk) -> bool {
+    let min_section = chunk.range.min_section();
+    for section in 0..chunk.range.section_count() {
+        let marks = chunk.post_processing_section(section);
+        if marks.is_empty() {
+            continue;
+        }
+        let section_y = min_section + section as i32;
+        for &packed in marks {
+            let p = packed as i32;
+            let bp = BlockPos::new(
+                chunk.pos.x * 16 + (p & 15),
+                section_y * 16 + ((p >> 4) & 15),
+                chunk.pos.z * 16 + ((p >> 8) & 15),
+            );
+            let name = chunk.get_block(bp).block().name();
+            if name == "minecraft:brown_mushroom" || name == "minecraft:red_mushroom" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compact 1-byte per-`BlockState` tag table for offline leaf-distance settling:
+/// `0 = other`, `1 = #minecraft:prevents_nearby_leaf_decay` (logs), `2 = #minecraft:leaves`.
+/// Eliminates millions of string-hash tag lookups inside `exact_leaf_distance`.
+fn leaf_tag_lut() -> &'static [u8] {
+    static LUT: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+        let count = BlockState::count();
+        let mut table = vec![0u8; count];
+        for id in 0..count {
+            let st = BlockState(id as u16);
+            if st.is_in_tag("minecraft:prevents_nearby_leaf_decay") {
+                table[id] = 1;
+            } else if st.is_in_tag("minecraft:leaves") {
+                table[id] = 2;
+            }
+        }
+        table.into_boxed_slice()
+    });
+    &LUT
+}
+
+/// Precomputed `[state.0][dist - 1]` -> target `BlockState` LUT for leaves so
+/// `leaf_state_with_distance` never parses/allocates property strings.
+fn leaf_dist_state_lut() -> &'static [[u16; 7]] {
+    static LUT: std::sync::LazyLock<Box<[[u16; 7]]>> = std::sync::LazyLock::new(|| {
+        const NAMES: [&str; 7] = ["1", "2", "3", "4", "5", "6", "7"];
+        let tags = leaf_tag_lut();
+        let count = BlockState::count();
+        let mut table = vec![[0u16; 7]; count];
+        for id in 0..count {
+            if tags[id] == 2 {
+                let st = BlockState(id as u16);
+                for (d, &name) in NAMES.iter().enumerate() {
+                    table[id][d] = st.with_property("distance", name).unwrap_or(st).0;
+                }
+            }
+        }
+        table.into_boxed_slice()
+    });
+    &LUT
+}
+
+/// Purely local, order-independent shortest-path distance (`1..=7`) from `origin`
+/// through `#minecraft:leaves` blocks to the nearest `#minecraft:prevents_nearby_leaf_decay`
+/// block (logs), bounded to Manhattan radius `<= 6` (< 1 chunk = 16 blocks).
+///
+/// Because this depends ONLY on block tags (`#leaves` / `#prevents_nearby_leaf_decay`)
+/// within 6 blocks and never reads unsettled `distance` properties of neighboring
+/// chunks, any chunk whose 3×3 neighborhood is resident computes the exact unique
+/// vanilla fixed-point distance independently of tile or cell walk order.
+fn exact_leaf_distance(cached: &crate::state::CachedWorld4x4<'_>, tags: &[u8], origin: BlockPos) -> u32 {
+    const FACE_OFFSETS: [(i32, i32, i32); 6] = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+    // Fast path (depth 1): check the 6 immediate face neighbors with zero allocation.
+    let mut frontier: [(BlockPos, u8); 256] = [(BlockPos::new(0, 0, 0), 0); 256];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    for (dx, dy, dz) in FACE_OFFSETS {
+        let nb = BlockPos::new(origin.x + dx, origin.y + dy, origin.z + dz);
+        let tag = tags[cached.block_state(nb).0 as usize];
+        if tag == 1 {
+            return 1;
+        }
+        if tag == 2 {
+            frontier[tail] = (nb, 1);
+            tail += 1;
+        }
+    }
+    if tail == 0 {
+        return 7;
+    }
+    // Packed local offset visited bitset over [-6..=6]^3 (13×13×13 = 2197 bits = 35 u64s).
+    let mut visited = [0u64; 35];
+    let mark_visited = |visited: &mut [u64; 35], p: BlockPos| -> bool {
+        let dx = p.x - origin.x + 6;
+        let dy = p.y - origin.y + 6;
+        let dz = p.z - origin.z + 6;
+        if !(0..=12).contains(&dx) || !(0..=12).contains(&dy) || !(0..=12).contains(&dz) {
+            return false;
+        }
+        let idx = ((dy * 13 + dz) * 13 + dx) as usize;
+        let word = &mut visited[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        if (*word & mask) != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    };
+    mark_visited(&mut visited, origin);
+    for i in 0..tail {
+        mark_visited(&mut visited, frontier[i].0);
+    }
+    let mut overflow: Vec<(BlockPos, u8)> = Vec::new();
+    let mut ov_head = 0usize;
+    while head < tail || ov_head < overflow.len() {
+        let (cur, dist) = if head < tail {
+            let item = frontier[head];
+            head += 1;
+            item
+        } else {
+            let item = overflow[ov_head];
+            ov_head += 1;
+            item
+        };
+        let next_dist = dist + 1;
+        for (dx, dy, dz) in FACE_OFFSETS {
+            let nb = BlockPos::new(cur.x + dx, cur.y + dy, cur.z + dz);
+            if !mark_visited(&mut visited, nb) {
+                continue;
+            }
+            let tag = tags[cached.block_state(nb).0 as usize];
+            if tag == 1 {
+                return u32::from(next_dist);
+            }
+            if next_dist < 6 && tag == 2 {
+                if tail < frontier.len() {
+                    frontier[tail] = (nb, next_dist);
+                    tail += 1;
+                } else {
+                    overflow.push((nb, next_dist));
+                }
+            }
+        }
+    }
+    7
+}
+
+#[inline]
+fn leaf_state_with_distance(dist_lut: &[[u16; 7]], state: BlockState, dist: u32) -> BlockState {
+    let idx = dist.clamp(1, 7) as usize - 1;
+    let next = dist_lut[state.0 as usize][idx];
+    if next == 0 { state } else { BlockState(next) }
+}
+
+/// Returns `true` when `chunk` has any `delay == 1` saved block tick that
+/// targets a leaf block (candidate for offline distance settling).
+fn has_delay1_leaf_tick(chunk: &Chunk) -> bool {
+    chunk
+        .block_ticks
+        .iter()
+        .any(|t| t.delay == 1 && t.name.ends_with("_leaves"))
+}
+
+/// Returns `true` when `tick` is a provably no-op `delay == 1` leaf-distance tick:
+/// the live block at `tick.pos` is that exact leaf block, all 6 orthogonal face
+/// neighbors are resident in `level`, and `LeavesBlock.updateDistance` already
+/// agrees with the stored state (`leaf_distance == state`). Executing such a tick
+/// on the live server mutates zero blocks, schedules zero neighbor ticks, consumes
+/// zero RNG, and emits zero packets.
+fn is_noop_leaf_tick(level: &PregenLevel<'_>, tags: &[u8], tick: &mc_world::chunk::SavedTick) -> bool {
+    if tick.delay != 1 {
+        return false;
+    }
+    let pos = tick.pos;
+    let state = level.get_block(pos);
+    if tags[state.0 as usize] != 2 || state.block().name() != tick.name {
+        return false;
+    }
+    let cx = pos.x >> 4;
+    let cz = pos.z >> 4;
+    let lx = pos.x & 15;
+    let lz = pos.z & 15;
+    if lx == 0 && !level.world.chunks.contains_key(&ChunkPos::new(cx - 1, cz)) {
+        return false;
+    }
+    if lx == 15 && !level.world.chunks.contains_key(&ChunkPos::new(cx + 1, cz)) {
+        return false;
+    }
+    if lz == 0 && !level.world.chunks.contains_key(&ChunkPos::new(cx, cz - 1)) {
+        return false;
+    }
+    if lz == 15 && !level.world.chunks.contains_key(&ChunkPos::new(cx, cz + 1)) {
+        return false;
+    }
+    crate::blocks::leaves::leaf_distance(level, state, pos) == state
+}
+
+struct SettleOutcome {
+    /// Deterministic `(z, x)` chunk positions in `save = fresh.grow(1)` to persist now.
+    /// Every chunk here has its full 3×3 neighborhood in `context = save.grow(1)`, so
+    /// its light is guaranteed exact.
+    save_positions: Vec<ChunkPos>,
+    /// Mutated chunks in `context \ save` (block edits or newly scheduled ticks) whose
+    /// outer neighbors were outside `context`. Extracted from `resident` before trimming
+    /// so they are persisted in the rim pass.
+    rim_dirty_chunks: FxHashMap<ChunkPos, Chunk>,
+    /// Deterministic `(z, x)` chunks outside `save` that must be relit (with full 3×3
+    /// context) and saved after the main pass because a block changed in `cp.grow(1)`.
+    rim_relight_save_positions: Vec<ChunkPos>,
+    /// Deterministic `(z, x)` chunks in `context \ save` that ONLY gained newly
+    /// scheduled ticks (no block change in their 3×3, so stored light is already exact)
+    /// and can be re-encoded and saved directly without reloading 3×3 or relighting.
+    rim_ticks_only_save_positions: Vec<ChunkPos>,
+    /// Number of chunks that replayed `post_process_generation`.
+    replayed: usize,
+}
+
+/// Reload missing `context` chunks from `store`, replay `post_process_generation`
+/// across all chunks in `save` whose full 3×3 neighborhood is resident (in
+/// deterministic `(z, x)` order), then settle light across the window.
+///
+/// Chunks on the outer edge of the full pregen rect (missing a 3×3 neighbor) keep
+/// their marks until a neighbor is later generated or live-loaded.
+#[cfg(test)]
+fn settle_and_relight(
+    resident: &mut FxHashMap<ChunkPos, Chunk>,
+    store: &mut ChunkStore,
+    requested: &FxHashSet<ChunkPos>,
+    fresh: Rect,
+    seed: i64,
+    behaviors: &BlockBehaviors,
+) -> Result<SettleOutcome> {
+    let mut level = PregenLevel::new(behaviors, seed, HeightRange::OVERWORLD);
+    settle_and_relight_with_level(resident, store, requested, fresh, seed, &mut level)
+}
+
+fn settle_and_relight_with_level(
+    resident: &mut FxHashMap<ChunkPos, Chunk>,
+    store: &mut ChunkStore,
+    requested: &FxHashSet<ChunkPos>,
+    fresh: Rect,
+    seed: i64,
+    level: &mut PregenLevel<'_>,
+) -> Result<SettleOutcome> {
+    let save = fresh.grow(LIGHT_SAVE_MARGIN);
+    let context = save.grow(LIGHT_SAVE_MARGIN);
+    resident.retain(|p, _| context.contains(*p));
+    let order: Vec<ChunkPos> = context.positions().collect();
+    for &pos in &order {
+        if let std::collections::hash_map::Entry::Vacant(entry) = resident.entry(pos)
+            && requested.contains(&pos)
+            && let Some(chunk) = store.load(pos).with_context(|| format!("reload light context {pos:?}"))?
+        {
+            entry.insert(chunk);
+        }
+    }
+
+    let replay_targets: Vec<ChunkPos> = save
+        .positions()
+        .filter(|&pos| {
+            resident
+                .get(&pos)
+                .is_some_and(|c| c.has_post_processing() && has_full_3x3(resident, pos))
+        })
+        .collect();
+    let leaf_settle_targets: Vec<ChunkPos> = save
+        .positions()
+        .filter(|&pos| {
+            resident.get(&pos).is_some_and(|c| {
+                has_full_3x3(resident, pos) && (c.has_post_processing() || has_delay1_leaf_tick(c))
+            })
+        })
+        .collect();
+
+    let mut rim_dirty_set: FxHashSet<ChunkPos> = FxHashSet::default();
+    let mut rim_relight_save_set: FxHashSet<ChunkPos> = FxHashSet::default();
+    let mut rim_ticks_only_set: FxHashSet<ChunkPos> = FxHashSet::default();
+    let replayed = replay_targets.len();
+
+    if !replay_targets.is_empty() || !leaf_settle_targets.is_empty() {
+        // Only chunks carrying a marked cave mushroom need pre-light before
+        // `post_process_generation`. Light attenuates >= 1/block (max 15 < 16),
+        // so lighting ONLY the deduplicated 3×3 neighborhood of mushroom chunks
+        // yields 100% exact brightness without double-lighting all 400 tile chunks.
+        let mut pre_light_set: FxHashSet<ChunkPos> = FxHashSet::default();
+        for &pos in &replay_targets {
+            if resident.get(&pos).is_some_and(has_marked_mushroom) {
+                for n in Rect::at(pos).grow(LIGHT_SAVE_MARGIN).positions() {
+                    if resident.contains_key(&n) {
+                        pre_light_set.insert(n);
+                    }
+                }
+            }
+        }
+        let mut pre_light_positions: Vec<ChunkPos> = pre_light_set.iter().copied().collect();
+        pre_light_positions.sort_unstable_by_key(|p| (p.z, p.x));
+
+        level.reset_for_tile(seed);
+        let moved: Vec<ChunkPos> = order
+            .iter()
+            .copied()
+            .filter(|pos| resident.contains_key(pos))
+            .collect();
+        for &pos in &moved {
+            if let Some(mut chunk) = resident.remove(&pos) {
+                if pre_light_set.contains(&pos) && chunk.light_correct {
+                    chunk.light.fill_with(Default::default);
+                }
+                level.world.insert_offline_chunk(chunk);
+            }
+        }
+        if !pre_light_positions.is_empty() {
+            level.world.initialize_offline_light_subset(&pre_light_positions, true);
+        }
+        for &pos in &replay_targets {
+            level.reseed_chunk_rng(seed, pos);
+            crate::postprocess::post_process_generation(level, pos);
+        }
+        let changed_blocks = std::mem::take(&mut level.changed_blocks);
+
+        // Settle `delay == 1` leaf-distance ticks in place for all chunks in `save`
+        // whose full 3×3 neighborhood is resident using `exact_leaf_distance` (pure
+        // <= 6-hop BFS from logs through `#leaves`, zero dependency on unsettled
+        // neighbor `distance` properties, so single-pass and tiled exports match bit-for-bit).
+        let leaf_tags = leaf_tag_lut();
+        let leaf_dist_lut = leaf_dist_state_lut();
+        let leaf_settle_set: FxHashSet<ChunkPos> = leaf_settle_targets.iter().copied().collect();
+        let mut leaf_positions: Vec<(BlockPos, BlockState)> = Vec::new();
+        let mut leaf_seen: FxHashSet<BlockPos> = FxHashSet::default();
+        let mut leaf_mutated_chunks: FxHashSet<ChunkPos> = FxHashSet::default();
+        let mut ticks_per_chunk: FxHashMap<
+            ChunkPos,
+            (Vec<mc_world::chunk::SavedTick>, Vec<mc_world::chunk::SavedTick>),
+        > = FxHashMap::default();
+        let mut initial_tick_lens: FxHashMap<ChunkPos, (usize, usize)> = FxHashMap::default();
+        for &pos in &moved {
+            let Some(lc) = level.world.chunks.get(&pos) else { continue };
+            let before_bt = lc.chunk.block_ticks.len();
+            let before_ft = lc.chunk.fluid_ticks.len();
+            let has_live = !level.ticks.blocks.is_empty() || !level.ticks.fluids.is_empty();
+            let check_leaves = leaf_settle_set.contains(&pos);
+            if !check_leaves && !has_live {
+                continue;
+            }
+            let mut bt = lc.chunk.block_ticks.clone();
+            let mut ft = lc.chunk.fluid_ticks.clone();
+            if has_live {
+                level.ticks.append_saved_ticks_into(pos, &mut bt, &mut ft);
+            }
+            if check_leaves {
+                for t in &bt {
+                    if t.delay == 1 {
+                        let st = lc.chunk.get_block(t.pos);
+                        if leaf_tags[st.0 as usize] == 2
+                            && st.block().name() == t.name
+                            && leaf_seen.insert(t.pos)
+                        {
+                            leaf_positions.push((t.pos, st));
+                        }
+                    }
+                }
+            }
+            if check_leaves || bt.len() > before_bt || ft.len() > before_ft {
+                initial_tick_lens.insert(pos, (before_bt, before_ft));
+                ticks_per_chunk.insert(pos, (bt, ft));
+            }
+        }
+        // Compute exact shortest-path leaf distances via CachedWorld4x4 + 1-byte tag LUT
+        // (zero writes while scanning so CachedWorld4x4 stays valid), then apply only the
+        // changed states directly to the owning chunks (no light updates needed since leaf
+        // distance never affects opacity or luminance).
+        let mut leaf_updates: Vec<(BlockPos, BlockState)> = Vec::new();
+        {
+            let cached = crate::state::CachedWorld4x4::new(&level.world);
+            for (bp, state) in leaf_positions {
+                let dist = exact_leaf_distance(&cached, leaf_tags, bp);
+                let next = leaf_state_with_distance(leaf_dist_lut, state, dist);
+                if next != state {
+                    leaf_updates.push((bp, next));
+                }
+            }
+        }
+        for (bp, next) in leaf_updates {
+            let cp = ChunkPos::new(bp.x >> 4, bp.z >> 4);
+            if let Some(lc) = level.world.chunks.get_mut(&cp)
+                && lc.chunk.set_block(bp, next).is_some()
+            {
+                leaf_mutated_chunks.insert(cp);
+            }
+        }
+
+        // Drop all settled `delay == 1` real leaf ticks inside `leaf_settle_set`,
+        // and prune any provably no-op `delay == 1` leaf ticks elsewhere.
+        for (&pos, (bt, ft)) in ticks_per_chunk.iter_mut() {
+            let settled_here = leaf_settle_set.contains(&pos);
+            bt.retain(|t| {
+                if t.delay != 1 {
+                    return true;
+                }
+                if settled_here {
+                    let st = level.get_block(t.pos);
+                    if leaf_tags[st.0 as usize] == 2 && st.block().name() == t.name {
+                        return false;
+                    }
+                }
+                !is_noop_leaf_tick(level, leaf_tags, t)
+            });
+            if let Some(&(before_bt, before_ft)) = initial_tick_lens.get(&pos)
+                && !save.contains(pos)
+                && requested.contains(&pos)
+                && (bt.len() > before_bt || ft.len() > before_ft)
+            {
+                rim_dirty_set.insert(pos);
+                rim_ticks_only_set.insert(pos);
+            }
+        }
+
+        for &cp in &changed_blocks {
+            if !save.contains(cp) && requested.contains(&cp) {
+                rim_dirty_set.insert(cp);
+                rim_relight_save_set.insert(cp);
+            }
+            if !fresh.contains(cp) {
+                for pos in Rect::at(cp).grow(LIGHT_SAVE_MARGIN).positions() {
+                    if requested.contains(&pos) && !save.contains(pos) {
+                        rim_relight_save_set.insert(pos);
+                    }
+                }
+            }
+        }
+        for &cp in &rim_relight_save_set {
+            rim_ticks_only_set.remove(&cp);
+        }
+
+        let replayed_set: FxHashSet<ChunkPos> = replay_targets.iter().copied().collect();
+        for &pos in &moved {
+            if let Some(mut lc) = level.world.chunks.remove(&pos) {
+                if let Some((bt, ft)) = ticks_per_chunk.remove(&pos) {
+                    lc.chunk.block_ticks = bt;
+                    lc.chunk.fluid_ticks = ft;
+                }
+                if pre_light_set.contains(&pos) {
+                    lc.chunk.light.fill_with(Default::default);
+                }
+                if replayed_set.contains(&pos)
+                    || changed_blocks.contains(&pos)
+                    || leaf_mutated_chunks.contains(&pos)
+                {
+                    if changed_blocks.contains(&pos) {
+                        lc.chunk.sky_sources = mc_world::light::SkyLightSources::fill_from_new(&lc.chunk);
+                    }
+                    lc.chunk.compact();
+                }
+                resident.insert(pos, lc.chunk);
+            }
+        }
+    }
+
+    // (z, x) order is deterministic, independent of the map's hash order.
+    relight_chunk_window(resident, &order, true);
+
+    // Clone out any mutated `context \ save` chunks (typically 0-4 chunks) so they
+    // survive the post-save `resident` trim without being saved under incomplete light.
+    let mut rim_dirty_chunks: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
+    for &cp in &rim_dirty_set {
+        if let Some(chunk) = resident.get(&cp) {
+            rim_dirty_chunks.insert(cp, chunk.clone());
+        }
+    }
+    let mut rim_relight_save_positions: Vec<ChunkPos> = rim_relight_save_set.into_iter().collect();
+    rim_relight_save_positions.sort_unstable_by_key(|p| (p.z, p.x));
+    let mut rim_ticks_only_save_positions: Vec<ChunkPos> = rim_ticks_only_set.into_iter().collect();
+    rim_ticks_only_save_positions.sort_unstable_by_key(|p| (p.z, p.x));
+
+    Ok(SettleOutcome {
+        save_positions: save.positions().collect(),
+        rim_dirty_chunks,
+        rim_relight_save_positions,
+        rim_ticks_only_save_positions,
+        replayed,
+    })
+}
+
+/// Relight and persist outer-rim chunks (`context \ save`) that were mutated by
+/// post-processing or border a block-mutated chunk outside `fresh`. Chunks in
+/// `rim_ticks_only_save` (no block change in their 3×3) skip 3×3 reload and
+/// relighting and persist their updated tick lists directly.
+fn relight_and_save_rim_neighbors(
+    resident: &mut FxHashMap<ChunkPos, Chunk>,
+    store: &mut ChunkStore,
+    requested: &FxHashSet<ChunkPos>,
+    mut rim_dirty_chunks: FxHashMap<ChunkPos, Chunk>,
+    rim_relight_save: &[ChunkPos],
+    rim_ticks_only_save: &[ChunkPos],
+    keep_resident: Option<Rect>,
+) -> Result<()> {
+    // Fast path for chunks that only received new scheduled ticks (no block/light change):
+    // persist them directly with their already-exact stored light from disk.
+    if !rim_ticks_only_save.is_empty() {
+        let mut encoded: Vec<(ChunkPos, Vec<u8>)> = Vec::with_capacity(rim_ticks_only_save.len());
+        let mut to_keep: Vec<(ChunkPos, Chunk)> = Vec::new();
+        for &pos in rim_ticks_only_save {
+            let chunk_opt = rim_dirty_chunks.remove(&pos);
+            if let Some(mut chunk) = chunk_opt {
+                // Reload exact stored light from disk because `relight_chunk_window`
+                // on `context` did not have `pos`'s outer 3×3 neighbors.
+                if let Some(disk_chunk) = store
+                    .load(pos)
+                    .with_context(|| format!("reload rim tick-only light {pos:?}"))?
+                {
+                    chunk.light = disk_chunk.light;
+                    chunk.light_correct = disk_chunk.light_correct;
+                }
+                let bytes = ChunkStore::encode_chunk_compressed(&chunk)
+                    .with_context(|| format!("encode rim tick-only chunk {pos:?}"))?;
+                chunk.set_dirty(false);
+                encoded.push((pos, bytes));
+                if keep_resident.is_some_and(|r| r.contains(pos)) {
+                    to_keep.push((pos, chunk));
+                }
+            }
+        }
+        if !encoded.is_empty() {
+            let batch: Vec<(ChunkPos, &[u8])> = encoded
+                .iter()
+                .map(|(pos, bytes)| (*pos, bytes.as_slice()))
+                .collect();
+            store
+                .save_compressed_batch(&batch)
+                .with_context(|| format!("save rim tick-only batch ({} chunks)", batch.len()))?;
+        }
+        for (pos, chunk) in to_keep {
+            resident.insert(pos, chunk);
+        }
+    }
+
+    if rim_relight_save.is_empty() {
+        return Ok(());
+    }
+    let mut rim_ctx_set: FxHashSet<ChunkPos> = FxHashSet::default();
+    for &pos in rim_relight_save {
+        for n in Rect::at(pos).grow(LIGHT_SAVE_MARGIN).positions() {
+            if requested.contains(&n) {
+                rim_ctx_set.insert(n);
+            }
+        }
+    }
+    let mut rim_order: Vec<ChunkPos> = rim_ctx_set.into_iter().collect();
+    rim_order.sort_unstable_by_key(|p| (p.z, p.x));
+
+    let mut rim_resident: FxHashMap<ChunkPos, Chunk> = FxHashMap::with_capacity_and_hasher(
+        rim_order.len(),
+        Default::default(),
+    );
+    let mut from_resident: Vec<ChunkPos> = Vec::new();
+    for &pos in &rim_order {
+        if let Some(chunk) = rim_dirty_chunks.remove(&pos) {
+            if resident.remove(&pos).is_some() {
+                from_resident.push(pos);
+            }
+            rim_resident.insert(pos, chunk);
+        } else if let Some(chunk) = resident.remove(&pos) {
+            from_resident.push(pos);
+            rim_resident.insert(pos, chunk);
+        } else if let Some(chunk) =
+            store.load(pos).with_context(|| format!("reload rim light context {pos:?}"))?
+        {
+            rim_resident.insert(pos, chunk);
+        }
+    }
+
+    relight_chunk_window(&mut rim_resident, &rim_order, true);
+
+    let mut encoded: Vec<(ChunkPos, Vec<u8>)> = Vec::with_capacity(rim_relight_save.len());
+    for &pos in rim_relight_save {
+        if let Some(chunk) = rim_resident.get(&pos) {
+            let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                .with_context(|| format!("encode rim chunk {pos:?}"))?;
+            encoded.push((pos, bytes));
+        }
+    }
+    let batch: Vec<(ChunkPos, &[u8])> = encoded
+        .iter()
+        .map(|(pos, bytes)| (*pos, bytes.as_slice()))
+        .collect();
+    store
+        .save_compressed_batch(&batch)
+        .with_context(|| format!("save rim batch ({} chunks)", batch.len()))?;
+    for &(pos, _) in &encoded {
+        if let Some(chunk) = rim_resident.get_mut(&pos) {
+            chunk.set_dirty(false);
+        }
+    }
+
+    // Return chunks needed by the next tile to `resident`.
+    let from_set: FxHashSet<ChunkPos> = from_resident.into_iter().collect();
+    for (pos, chunk) in rim_resident {
+        if from_set.contains(&pos) || keep_resident.is_some_and(|r| r.contains(pos)) {
+            resident.insert(pos, chunk);
+        }
+    }
+    Ok(())
+}
+
 /// Settle a bounded light window and return the rectangle that can change on
 /// disk. A row wrap can need chunks saved many cells ago, not just chunks
 /// from the previous cell. Loading their final blocks is cheaper than
 /// keeping the entire earlier row resident.
+#[cfg(test)]
 fn relight(
     resident: &mut FxHashMap<ChunkPos, Chunk>,
     store: &mut ChunkStore,
@@ -703,6 +1548,8 @@ fn export_cells_with_tile_dims(
     store.set_fixed_timestamp(Some(DETERMINISTIC_TIMESTAMP));
     let mut entity_files = RegionCache::new(&entity_dir);
 
+    let behaviors = pregen_behaviors();
+    let mut pregen_level = PregenLevel::new(&behaviors, args.seed, HeightRange::OVERWORLD);
     let mut requested: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut resident: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
     // Structure entities delivered by the pool, waiting for their save pass.
@@ -710,6 +1557,7 @@ fn export_cells_with_tile_dims(
     let mut cell_times: Vec<CellTime> = Vec::with_capacity(cells.len());
     let mut failures: Vec<String> = Vec::new();
     let mut generated_total = 0usize;
+    let mut replayed_total = 0usize;
     let mut finalize_s = 0f64;
     let mut gen_s = 0f64;
     let mut metrics = ExportMetrics::default();
@@ -908,17 +1756,39 @@ fn export_cells_with_tile_dims(
             next_carvers_latch = Some(pool.dispatch_carvers(&next.carvers));
         }
 
-        // Light the fresh coverage plus its neighbours before persisting it.
+        // Replay post-processing on chunks with a complete 3×3 neighborhood, then
+        // light the fresh coverage plus its neighbours before persisting it.
         let t_light = Instant::now();
-        let save = changed.map(|rect| relight(&mut resident, &mut store, &requested, rect)).transpose()?;
+        let outcome = match changed {
+            Some(rect) => settle_and_relight_with_level(
+                &mut resident,
+                &mut store,
+                &requested,
+                rect,
+                args.seed,
+                &mut pregen_level,
+            )?,
+            None => SettleOutcome {
+                save_positions: Vec::new(),
+                rim_dirty_chunks: FxHashMap::default(),
+                rim_relight_save_positions: Vec::new(),
+                rim_ticks_only_save_positions: Vec::new(),
+                replayed: 0,
+            },
+        };
+        let save_positions = outcome.save_positions;
+        let rim_dirty_chunks = outcome.rim_dirty_chunks;
+        let rim_relight_save_positions = outcome.rim_relight_save_positions;
+        let rim_ticks_only_save_positions = outcome.rim_ticks_only_save_positions;
+        replayed_total += outcome.replayed;
         let light_s = t_light.elapsed().as_secs_f64();
         metrics.peak_resident_chunks = metrics.peak_resident_chunks.max(resident.len());
 
-        // Persist only the fresh coverage and the band that its light can change.
+        // Persist only the fresh coverage and the band that post-processing/light can change.
         // Encode + zlib-compress chunks in parallel, then write region sectors in
         // exact deterministic `(z, x)` order so `.mca` bytes stay bit-identical.
         let t_save = Instant::now();
-        let save_positions: Vec<ChunkPos> = save.iter().flat_map(Rect::positions).collect();
+        let had_writes = !save_positions.is_empty();
         let to_encode: Vec<(usize, &Chunk)> = save_positions
             .iter()
             .enumerate()
@@ -1000,16 +1870,29 @@ fn export_cells_with_tile_dims(
         }
         drop(chunk_batch);
         drop(encoded);
-        if save.is_some() {
+        if had_writes {
             cell_had_writes = true;
         }
         // Evict completed chunks from `resident`, retaining only the 2-chunk light context
         // needed by the next tile so resident memory drops immediately between tiles.
-        if let Some(next_tile) = tiles.get(ui + 1) {
-            let keep_resident = next_tile.rect.grow(LIGHT_SAVE_MARGIN * 2);
-            resident.retain(|p, _| keep_resident.contains(*p));
+        let keep_resident = tiles
+            .get(ui + 1)
+            .map(|next_tile| next_tile.rect.grow(LIGHT_SAVE_MARGIN * 2));
+        if let Some(keep) = keep_resident {
+            resident.retain(|p, _| keep.contains(*p));
         } else {
             resident.clear();
+        }
+        if !rim_relight_save_positions.is_empty() || !rim_ticks_only_save_positions.is_empty() {
+            relight_and_save_rim_neighbors(
+                &mut resident,
+                &mut store,
+                &requested,
+                rim_dirty_chunks,
+                &rim_relight_save_positions,
+                &rim_ticks_only_save_positions,
+                keep_resident,
+            )?;
         }
         if tile.is_last_in_cell && cell_had_writes {
             store.flush().map_err(|e| anyhow!("flush regions: {e}"))?;
@@ -1155,10 +2038,11 @@ fn export_cells_with_tile_dims(
 
     let total_s = t_all.elapsed().as_secs_f64();
     log(&format!(
-        "{} cells, {} distinct gen chunks ({} generated) in {:.1}s = {:.1} chunks/s",
+        "{} cells, {} distinct gen chunks ({} generated, {} post-processed) in {:.1}s = {:.1} chunks/s",
         cells.len(),
         expected_distinct,
         generated_total,
+        replayed_total,
         total_s,
         if total_s > 0.0 { generated_total as f64 / total_s } else { 0.0 }
     ));
@@ -1681,6 +2565,15 @@ mod tests {
             assert_eq!(actual.get_str("Status"), Some("minecraft:full"), "{pos:?}");
             assert!(actual.get("sections") == expected.get("sections"), "sections/light differ at {pos:?}");
             assert_eq!(actual.get("isLightOn"), expected.get("isLightOn"), "{pos:?}");
+            if pos.x > rect.x0 && pos.x < rect.x1 && pos.z > rect.z0 && pos.z < rect.z1 {
+                if let Some(lists) = actual.get_list("PostProcessing") {
+                    for sec in lists.iter() {
+                        if let mc_nbt::Tag::List(marks) = sec {
+                            assert!(marks.is_empty(), "interior {pos:?} still had PostProcessing marks");
+                        }
+                    }
+                }
+            }
         }
 
         // Determinism: two streamed runs produce byte-identical `.mca` files (region + entities).
@@ -1759,7 +2652,8 @@ mod tests {
             metrics_a.peak_hot_cores
         );
 
-        // Verify cross-tile boundary chunks (`x = -1, 0, 31, 32` and `z = -1, 0, 31, 32`) have `isLightOn == 1`.
+        // Verify cross-tile boundary chunks (`x = -1, 0, 31, 32` and `z = -1, 0, 31, 32`) have `isLightOn == 1`,
+        // and all interior cross-tile boundaries (`|x| < 32 && |z| < 32`) have empty `PostProcessing` lists.
         let mut reg = RegionCache::new(dir_a.join("dimensions/minecraft/overworld/region"));
         let mut scratch = ReadScratch::new();
         for &bx in &[-1, 0, 31, 32] {
@@ -1770,6 +2664,15 @@ mod tests {
                 let (_, tag) = mc_nbt::read_named(bytes).unwrap();
                 assert_eq!(tag.get_str("Status"), Some("minecraft:full"), "{pos:?}");
                 assert_eq!(tag.get_byte("isLightOn"), Some(1), "missing light on boundary {pos:?}");
+                if bx > -32 && bx < 32 && bz > -32 && bz < 32 {
+                    if let Some(lists) = tag.get_list("PostProcessing") {
+                        for sec in lists.iter() {
+                            if let mc_nbt::Tag::List(marks) = sec {
+                                assert!(marks.is_empty(), "interior cross-tile boundary {pos:?} still had PostProcessing marks");
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1796,5 +2699,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pregen_interior_chunks_settle_post_processing_and_load_directly_full() {
+        let tmp = TempBank::new("postprocess-direct-full");
+        let rect = Rect { x0: -2, x1: 2, z0: -2, z1: 2 }; // 5×5 = 25 chunks (3×3 = 9 interior)
+        let cell = Cell {
+            index: 0,
+            col: 0,
+            row: 0,
+            center: (0, 0),
+            play: rect,
+            generation: rect,
+        };
+        let out = tmp.0.join("bank");
+        export_cells(
+            Args {
+                seed: 20_260_930,
+                cells: 1,
+                out: out.clone(),
+                datapack: vec![],
+                threads: 2,
+                pregen_radius: 16,
+            },
+            std::slice::from_ref(&cell),
+        )
+        .unwrap();
+
+        let overworld = out.join("dimensions/minecraft/overworld");
+        let mut store = ChunkStore::open(&overworld, HeightRange::OVERWORLD).unwrap();
+        let mut reg = RegionCache::new(overworld.join("region"));
+        let mut scratch = ReadScratch::new();
+        let mut world = World::tombstone(overworld.clone(), HeightRange::OVERWORLD, true);
+
+        let mut interior_checked = 0usize;
+        for pos in rect.positions() {
+            let file = reg.get_or_open((pos.x >> 5, pos.z >> 5), false).unwrap().unwrap();
+            let bytes = file.read_chunk(pos, &mut scratch).unwrap().unwrap();
+            let (_, tag) = mc_nbt::read_named(bytes).unwrap();
+            assert_eq!(tag.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+            assert_eq!(tag.get_byte("isLightOn"), Some(1), "{pos:?}");
+
+            let chunk = store.load(pos).unwrap().expect("chunk present on disk");
+            assert!(chunk.light_correct, "light_correct must be true at {pos:?}");
+
+            let is_interior = pos.x > rect.x0 && pos.x < rect.x1 && pos.z > rect.z0 && pos.z < rect.z1;
+            if is_interior {
+                interior_checked += 1;
+                assert!(
+                    !chunk.has_post_processing(),
+                    "pregenerated interior chunk {pos:?} must have empty PostProcessing"
+                );
+                if let Some(lists) = tag.get_list("PostProcessing") {
+                    for sec in lists.iter() {
+                        if let mc_nbt::Tag::List(marks) = sec {
+                            assert!(marks.is_empty(), "NBT PostProcessing not empty at {pos:?}");
+                        }
+                    }
+                }
+                let ready = world.on_io_resp(crate::chunkio::IoResp::Loaded {
+                    pos,
+                    chunk: Some(chunk),
+                    error: None,
+                    sky_top: None,
+                });
+                assert_eq!(ready.len(), 1, "expected immediate ReadyChunk at {pos:?}");
+                assert!(ready[0].promoted, "interior chunk {pos:?} should promote immediately");
+                assert_eq!(
+                    world.chunk(pos).expect("installed").status,
+                    crate::state::ChunkStatus::Full,
+                    "interior chunk {pos:?} must install directly as ChunkStatus::Full"
+                );
+                assert!(world.is_sendable(pos), "interior chunk {pos:?} must be immediately sendable");
+                assert_eq!(
+                    world.promote_backlog_len(),
+                    0,
+                    "interior chunk {pos:?} must not enter post_process_pending"
+                );
+            }
+        }
+        assert_eq!(interior_checked, 9);
+    }
+
+    #[test]
+    fn settle_and_relight_preserves_scheduled_ticks_from_post_processing() {
+        let tmp = TempBank::new("postprocess-ticks");
+        let mut store = ChunkStore::open(&tmp.0, HeightRange::OVERWORLD).unwrap();
+        std::fs::create_dir(store.region_dir()).unwrap();
+        let behaviors = pregen_behaviors();
+
+        let rect = Rect { x0: -1, x1: 1, z0: -1, z1: 1 };
+        let mut resident: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
+        let mut requested: FxHashSet<ChunkPos> = FxHashSet::default();
+        let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+        let water = state_from_name_and_props("minecraft:water", &[("level", "0")]).unwrap();
+        for pos in rect.positions() {
+            let mut c = Chunk::new(pos, HeightRange::OVERWORLD);
+            // Solid floor at y=63 so water at y=64 spreads horizontally and schedules fluid ticks.
+            for lx in 0..16 {
+                for lz in 0..16 {
+                    c.set_block(BlockPos::new(pos.x * 16 + lx, 63, pos.z * 16 + lz), stone);
+                }
+            }
+            if pos == ChunkPos::new(0, 0) {
+                let bp = BlockPos::new(8, 64, 8);
+                c.set_block(bp, water);
+                c.mark_post_processing(bp);
+                // Existing worldgen tick must be preserved alongside replay-scheduled ticks.
+                c.block_ticks.push(mc_world::chunk::SavedTick {
+                    name: "minecraft:oak_leaves".to_string(),
+                    pos: BlockPos::new(1, 70, 1),
+                    delay: 1,
+                    priority: 0,
+                });
+            }
+            resident.insert(pos, c);
+            requested.insert(pos);
+        }
+
+        let outcome = settle_and_relight(
+            &mut resident,
+            &mut store,
+            &requested,
+            rect,
+            20_260_930,
+            &behaviors,
+        )
+        .unwrap();
+        assert_eq!(outcome.replayed, 1);
+        assert!(outcome.save_positions.contains(&ChunkPos::new(0, 0)));
+
+        let center = &resident[&ChunkPos::new(0, 0)];
+        assert!(!center.has_post_processing(), "center chunk marks must be cleared");
+        assert!(center.light_correct, "center chunk must be lit");
+        assert!(
+            center.block_ticks.iter().any(|t| t.name == "minecraft:oak_leaves" && t.pos == BlockPos::new(1, 70, 1)),
+            "pre-existing worldgen block ticks must be preserved"
+        );
+        assert!(
+            !center.fluid_ticks.is_empty(),
+            "water post-processing replay should schedule and persist fluid ticks"
+        );
+        // Water source at (8, 64, 8) should have spread to at least one horizontal neighbor.
+        assert_eq!(center.get_block(BlockPos::new(9, 64, 8)).block().name(), "minecraft:water");
     }
 }

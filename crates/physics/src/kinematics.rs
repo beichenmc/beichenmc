@@ -1044,9 +1044,10 @@ pub fn step_living_full_dyn(
         state.vel.y = 0.0;
     }
     let feet = Vec3::new(state.pos.x, state.pos.y - state.half.y, state.pos.z);
+    let zero_xz = state.vel.x == 0.0 && state.vel.z == 0.0;
     // `computeModifiedFriction(getFriction(), FRICTION_MODIFIER)` while
-    // grounded (`LivingEntity`).
-    let block_friction = if state.on_ground {
+    // grounded (`LivingEntity`). Unused when horizontal velocity is zero.
+    let block_friction = if state.on_ground && !zero_xz {
         compute_modified_friction(
             getter
                 .block_state(crate::fluid::on_pos(feet, 0.500_001))
@@ -1085,7 +1086,12 @@ pub fn step_living_full_dyn(
     // `Entity.move` tail (`Entity`): the horizontal delta
     // scales by `getBlockSpeedFactor` before the travel drag below
     // (`LivingEntity`); `applied` keeps the moved distance.
-    let mv = move_tail_speed_factor(state, getter, movement);
+    // Skip the two block lookups when horizontal movement is already zero.
+    let mv = if movement.x == 0.0 && movement.z == 0.0 {
+        movement
+    } else {
+        move_tail_speed_factor(state, getter, movement)
+    };
     // `movementY -= getEffectiveGravity()` (server-side branch).
     let movement_y = movement.y - state.gravity();
     // The float drag promotes to double exactly like vanilla's

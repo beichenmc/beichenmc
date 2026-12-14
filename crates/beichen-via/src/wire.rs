@@ -402,8 +402,36 @@ pub fn write_vec3i16_velocity(out: &mut Vec<u8>, v: Vec3d) {
     clamp(v[2]).encode(out);
 }
 
+/// Remap a vanilla inline `SoundEvent` identifier from `src` to `dst` when `src != dst`,
+/// preserving custom/resource-pack sound namespaces and unknown identifiers untouched.
+pub fn remap_inline_sound_name<'a>(
+    name: &'a str,
+    src: crate::ProtocolVersion,
+    dst: crate::ProtocolVersion,
+) -> std::borrow::Cow<'a, str> {
+    if src == dst {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let canon = if name.contains(':') {
+        if !name.starts_with("minecraft:") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{name}"))
+    };
+    let maps = crate::ViaMappings::global();
+    if let Some(sid) = maps.registry_id_by_name(crate::RegistryKind::SoundEvent, src, &canon)
+        && let Some(did) = maps.map_registry(crate::RegistryKind::SoundEvent, src, dst, sid)
+        && let Some(dst_name) = maps.registry_name(crate::RegistryKind::SoundEvent, dst, did)
+    {
+        return std::borrow::Cow::Owned(dst_name.to_owned());
+    }
+    std::borrow::Cow::Borrowed(name)
+}
+
 /// Copy a `SoundEvent` holder (`VarInt id_plus_1`; if `0`, inline `Identifier + Option<f32>`),
-/// remapping the registry ID when `id_plus_1 > 0`.
+/// remapping the registry ID when `id_plus_1 > 0` and remapping vanilla inline identifiers.
 ///
 /// Returns `Ok(true)` if a sound was written to `out`, or `Ok(false)` if the source sound ID
 /// has no mapping in `dst` (callers for standalone sound packets should drop the packet instead
@@ -417,7 +445,9 @@ pub fn try_translate_sound_holder(
     let raw = read_varint(r)?;
     if raw == 0 {
         write_varint(out, 0);
-        copy_str(r, out)?;
+        let name = read_str(r)?;
+        let mapped = remap_inline_sound_name(&name, src, dst);
+        write_str(out, &mapped);
         let has_range = read_bool(r)?;
         write_bool(out, has_range);
         if has_range {

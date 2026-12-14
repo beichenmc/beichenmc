@@ -460,3 +460,196 @@ fn a_break_sends_exactly_one_block_update_and_drops_the_block() {
         "the client's mirror reads air after the break"
     );
 }
+
+// ---------------------------------------------------------- double halves
+//
+// Breaking one half of a door / double plant removes the other through the
+// neighbour-shape cascade, whose own `destroy_block` drops used to bypass
+// the break's `BlockDropItem` hook entirely: the lower half carries the
+// two-cell loot, so an upper-half break leaked the vanilla drop beside
+// whatever a drop-rewriting listener produced from the empty upper list.
+
+#[derive(Clone, Copy, PartialEq)]
+enum DropBehavior {
+    /// Clear the list and drop an apple (the Flower-Power shape).
+    Replace,
+    /// Leave the list untouched.
+    Keep,
+    /// Veto the drop (`false`).
+    Cancel,
+}
+
+struct DropMode {
+    behavior: DropBehavior,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+impl beichen_server::gameplay::GameMode for DropMode {
+    fn listens(&self) -> beichen_server::gameplay::EventMask {
+        beichen_server::gameplay::EventMask::EMPTY
+            .with(beichen_server::gameplay::EventKind::BlockDropItem)
+    }
+
+    fn on_block_drop_item(
+        &mut self,
+        _: &mut beichen_server::server::Server,
+        _: i32,
+        _: BlockPos,
+        _: mc_data::block::BlockState,
+        drops: &mut Vec<mc_protocol::item::ItemStack>,
+    ) -> bool {
+        self.seen.lock().unwrap().push(
+            drops.iter().map(|s| s.item.name().to_string()).collect(),
+        );
+        match self.behavior {
+            DropBehavior::Replace => {
+                drops.clear();
+                drops.push(mc_protocol::item::ItemStack {
+                    item: mc_data::item::Item::from_name("minecraft:apple").unwrap(),
+                    count: 1,
+                    patch: Default::default(),
+                });
+                true
+            }
+            DropBehavior::Keep => true,
+            DropBehavior::Cancel => false,
+        }
+    }
+}
+
+fn install_drop_mode(
+    srv: &mut TestServer,
+    behavior: DropBehavior,
+) -> std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    srv.server.set_game(Box::new(DropMode { behavior, seen: seen.clone() }));
+    seen
+}
+
+/// Place a two-cell block (`block`) lower at y=201, upper at y=202, x=2,z=0.
+fn place_pair(srv: &mut TestServer, block: &str) {
+    srv.cmd("setblock 2 200 0 minecraft:grass_block");
+    for (y, half) in [(201, "lower"), (202, "upper")] {
+        let out = srv.cmd(&format!(
+            "setblock 2 {y} 0 minecraft:{block}[half={half}]"
+        ));
+        assert!(!out.contains("Failed"), "{out}");
+    }
+    for y in [201, 202] {
+        assert_eq!(srv.block_name(BlockPos::new(2, y, 0)), format!("minecraft:{block}"));
+    }
+}
+
+/// Break `pos` through the real player-break path; returns the item names
+/// that break spawned, in spawn order.
+fn break_and_drops(srv: &mut TestServer, pos: BlockPos) -> Vec<String> {
+    let pid = srv.eid(N);
+    let before = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .map(|e| e.eid)
+        .max()
+        .unwrap_or(0);
+    beichen_server::gameplay::blocks::break_block(&mut srv.server, pid, pos);
+    let mut got: Vec<(i32, String)> = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .filter(|e| e.eid > before)
+        .filter_map(|e| match &e.data {
+            EntData::Item { stack, .. } => Some((e.eid, stack.item.name().to_string())),
+            _ => None,
+        })
+        .collect();
+    got.sort_unstable();
+    got.into_iter().map(|(_, name)| name).collect()
+}
+
+fn pair_is_air(srv: &TestServer) -> bool {
+    [201, 202]
+        .iter()
+        .all(|&y| srv.server.overworld().world.block_state(BlockPos::new(2, y, 0)).is_air())
+}
+
+#[test]
+fn upper_double_plant_drops_reach_the_hook_with_the_companion_merged() {
+    for (target_y, label) in [(202, "upper"), (201, "lower")] {
+        let (mut srv, _c) = boot(beichen_player::GAMEMODE_SURVIVAL);
+        let seen = install_drop_mode(&mut srv, DropBehavior::Replace);
+        place_pair(&mut srv, "sunflower");
+        let got = break_and_drops(&mut srv, BlockPos::new(2, target_y, 0));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec!["minecraft:sunflower".to_string()]],
+            "{label} break: the hook sees the whole plant's drop exactly once"
+        );
+        assert_eq!(
+            got,
+            vec!["minecraft:apple".to_string()],
+            "{label} break: only the listener's replacement drops (no original flower)"
+        );
+        assert!(pair_is_air(&srv), "{label} break: both halves are gone");
+    }
+}
+
+#[test]
+fn a_keeping_drop_listener_drops_a_double_plant_flower_once() {
+    for target_y in [202, 201] {
+        let (mut srv, _c) = boot(beichen_player::GAMEMODE_SURVIVAL);
+        install_drop_mode(&mut srv, DropBehavior::Keep);
+        place_pair(&mut srv, "sunflower");
+        let got = break_and_drops(&mut srv, BlockPos::new(2, target_y, 0));
+        assert_eq!(
+            got,
+            vec!["minecraft:sunflower".to_string()],
+            "y={target_y}: an unchanged listener must not duplicate the flower"
+        );
+        assert!(pair_is_air(&srv), "y={target_y}: both halves are gone");
+    }
+}
+
+#[test]
+fn a_cancelling_drop_listener_suppresses_the_companion_drop_too() {
+    let (mut srv, _c) = boot(beichen_player::GAMEMODE_SURVIVAL);
+    let seen = install_drop_mode(&mut srv, DropBehavior::Cancel);
+    place_pair(&mut srv, "sunflower");
+    let got = break_and_drops(&mut srv, BlockPos::new(2, 202, 0));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![vec!["minecraft:sunflower".to_string()]],
+        "the vetoed hook still saw the merged companion drop"
+    );
+    assert!(got.is_empty(), "a cancelled drop leaves the ground empty, got {got:?}");
+    assert!(pair_is_air(&srv), "both halves are gone");
+}
+
+#[test]
+fn double_plant_drops_stay_vanilla_without_a_drop_listener() {
+    for target_y in [202, 201] {
+        let (mut srv, _c) = boot(beichen_player::GAMEMODE_SURVIVAL);
+        place_pair(&mut srv, "sunflower");
+        let got = break_and_drops(&mut srv, BlockPos::new(2, target_y, 0));
+        assert_eq!(
+            got,
+            vec!["minecraft:sunflower".to_string()],
+            "y={target_y}: no listener, the cascade drops the flower as before"
+        );
+        assert!(pair_is_air(&srv), "y={target_y}: both halves are gone");
+    }
+}
+
+#[test]
+fn creative_upper_half_breaks_never_reach_the_drop_hook() {
+    let (mut srv, _c) = boot(beichen_player::GAMEMODE_CREATIVE);
+    let seen = install_drop_mode(&mut srv, DropBehavior::Keep);
+    for block in ["iron_door", "sunflower"] {
+        place_pair(&mut srv, block);
+        let got = break_and_drops(&mut srv, BlockPos::new(2, 202, 0));
+        assert!(seen.lock().unwrap().is_empty(), "{block}: no creative drop hook");
+        assert!(got.is_empty(), "{block}: no creative drops, got {got:?}");
+        assert!(pair_is_air(&srv), "{block}: both halves are gone");
+    }
+}

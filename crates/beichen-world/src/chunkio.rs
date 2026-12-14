@@ -79,6 +79,9 @@ pub enum IoReq {
     BoostLoad { pos: ChunkPos, priority: LoadPriority },
     /// Persist serialized chunk NBT (produced by `mc_world::chunk_to_nbt`).
     Save { pos: ChunkPos, nbt: Vec<u8> },
+    /// Persist an already zlib-compressed chunk payload (produced off-worker by
+    /// `mc_world::ChunkStore::encode_chunk_compressed` in parallel `World::save_dirty`).
+    SaveCompressed { pos: ChunkPos, compressed: Vec<u8> },
     /// Persist a chunk snapshot, encoding it here (`mc_world::chunk_to_nbt`
     /// + `mc_nbt::write_named` on this worker). Pregeneration and the unload
     /// sweep queue one save per chunk, and the encode measured ~1-3 ms each
@@ -227,6 +230,12 @@ pub struct ChunkIo {
     lazy_spec: Option<LazyIoSpec>,
     resp_tx: Sender<IoResp>,
     resp: Receiver<IoResp>,
+    /// Sideband channel carrying off-thread pre-scanned POI candidates for each
+    /// decoded chunk, sent strictly before the matching [`IoResp::Loaded`] so
+    /// [`World::begin_io_tick`] can hand them to `PoiManager` without scanning
+    /// 24 block sections on the tick thread.
+    poi_scan_tx: Sender<(ChunkPos, crate::poi::ChunkPoiScan)>,
+    poi_scan_rx: Receiver<(ChunkPos, crate::poi::ChunkPoiScan)>,
     /// Round-robin cursor for pure-CPU `Frame` / `FrameBedrock` jobs so framing
     /// spreads across all workers instead of serializing behind one region-keyed thread.
     #[allow(dead_code)]
@@ -387,6 +396,7 @@ impl ChunkIo {
         workers: usize,
         range: HeightRange,
         resp_tx: &Sender<IoResp>,
+        poi_scan_tx: &Sender<(ChunkPos, crate::poi::ChunkPoiScan)>,
         pending_saves: &Arc<AtomicUsize>,
     ) -> ChunkIoPool {
         std::fs::create_dir_all(dir).ok();
@@ -398,6 +408,7 @@ impl ChunkIo {
             let (tx, rx) = crossbeam_channel::unbounded::<IoReq>();
             reqs.push(tx);
             let tx_resp = resp_tx.clone();
+            let tx_poi = poi_scan_tx.clone();
             let dir = dir.to_path_buf();
             let edir = edir.to_path_buf();
             let pending = Arc::clone(pending_saves);
@@ -407,14 +418,14 @@ impl ChunkIo {
                     .stack_size(mc_nbt::DECODE_THREAD_STACK)
                     .spawn(move || {
                         beichen_profiler::register_current_thread(&format!("chunk-io-{i}"));
-                        worker(dir, edir, range, rx, tx_resp, pending)
+                        worker(dir, edir, range, rx, tx_resp, tx_poi, pending)
                     })
                     .expect("spawn chunk-io"),
             );
         }
         let (frame_hi_tx, frame_hi_rx) = crossbeam_channel::unbounded::<FrameJob>();
         let (frame_lo_tx, frame_lo_rx) = crossbeam_channel::unbounded::<FrameJob>();
-        let frame_n = n.min(2);
+        let frame_n = n.clamp(1, 4);
         let mut frame_workers = Vec::with_capacity(frame_n);
         for i in 0..frame_n {
             let hi_rx = frame_hi_rx.clone();
@@ -448,14 +459,25 @@ impl ChunkIo {
         let dir = region_dir(&world_dir);
         let edir = crate::entityio::entity_dir(&dir);
         let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<IoResp>();
+        let (poi_scan_tx, poi_scan_rx) = crossbeam_channel::unbounded();
         let pending_saves = Arc::new(AtomicUsize::new(0));
         let pool = std::sync::OnceLock::new();
-        let _ = pool.set(Self::spawn_pool(&dir, &edir, workers, range, &resp_tx, &pending_saves));
+        let _ = pool.set(Self::spawn_pool(
+            &dir,
+            &edir,
+            workers,
+            range,
+            &resp_tx,
+            &poi_scan_tx,
+            &pending_saves,
+        ));
         Self {
             pool,
             lazy_spec: None,
             resp_tx,
             resp: resp_rx,
+            poi_scan_tx,
+            poi_scan_rx,
             frame_rr: AtomicUsize::new(0),
             pending_saves,
             region_dir: dir,
@@ -474,12 +496,15 @@ impl ChunkIo {
         let dir = region_dir(&world_dir);
         let edir = crate::entityio::entity_dir(&dir);
         let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<IoResp>();
+        let (poi_scan_tx, poi_scan_rx) = crossbeam_channel::unbounded();
         let pending_saves = Arc::new(AtomicUsize::new(0));
         Self {
             pool: std::sync::OnceLock::new(),
             lazy_spec: Some(LazyIoSpec { world_dir, workers, range }),
             resp_tx,
             resp: resp_rx,
+            poi_scan_tx,
+            poi_scan_rx,
             frame_rr: AtomicUsize::new(0),
             pending_saves,
             region_dir: dir,
@@ -491,6 +516,7 @@ impl ChunkIo {
     /// used by unloaded/tombstoned levels so unloading a dynamic world leaks no OS threads.
     pub fn noop(world_dir: PathBuf) -> Self {
         let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<IoResp>();
+        let (poi_scan_tx, poi_scan_rx) = crossbeam_channel::unbounded();
         let rdir = world_dir.join("region");
         let edir = world_dir.join("entities");
         Self {
@@ -498,6 +524,8 @@ impl ChunkIo {
             lazy_spec: None,
             resp_tx,
             resp: resp_rx,
+            poi_scan_tx,
+            poi_scan_rx,
             frame_rr: AtomicUsize::new(0),
             pending_saves: Arc::new(AtomicUsize::new(0)),
             region_dir: rdir,
@@ -519,6 +547,7 @@ impl ChunkIo {
                 spec.workers,
                 spec.range,
                 &self.resp_tx,
+                &self.poi_scan_tx,
                 &self.pending_saves,
             )
         }))
@@ -584,6 +613,20 @@ impl ChunkIo {
         crate::savetrace::record(|| format!("queued chunk {} {}", pos.x, pos.z));
         if let Some(tx) = self.dispatch(pos) {
             crate::checkpoint::region(tx, &self.region_dir, &self.pending_saves, IoReq::SaveOwned { pos, chunk });
+        }
+    }
+
+    /// Queue a chunk save whose NBT + zlib compression already ran in parallel
+    /// (used by synchronous [`crate::state::World::save_dirty`] to avoid cloning
+    /// thousands of chunks and eliminate single-worker encode skew).
+    pub fn save_compressed(&self, pos: ChunkPos, compressed: Vec<u8>) {
+        crate::savetrace::record(|| format!("queued chunk {} {}", pos.x, pos.z));
+        crate::checkpoint::publish();
+        if let Some(tx) = self.dispatch(pos) {
+            self.pending_saves.fetch_add(1, Ordering::Relaxed);
+            if tx.send(IoReq::SaveCompressed { pos, compressed }).is_err() {
+                self.pending_saves.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -731,6 +774,19 @@ impl ChunkIo {
     /// Drain results; call once per tick.
     pub fn drain(&self) -> Vec<IoResp> {
         self.resp.try_iter().collect()
+    }
+
+    /// Drain pre-scanned POI candidates produced by decode workers into `into`.
+    /// Must be called after [`Self::drain`] so every [`IoResp::Loaded`] already
+    /// drained has its matching scan present (workers send the scan strictly
+    /// before sending `IoResp::Loaded`).
+    pub fn drain_poi_scans(
+        &self,
+        into: &mut rustc_hash::FxHashMap<ChunkPos, crate::poi::ChunkPoiScan>,
+    ) {
+        for (pos, scan) in self.poi_scan_rx.try_iter() {
+            into.insert(pos, scan);
+        }
     }
 
     /// Stop all workers after flushing queued writes, then join.
@@ -948,6 +1004,7 @@ fn worker(
     range: HeightRange,
     rx: Receiver<IoReq>,
     resp: Sender<IoResp>,
+    poi_scan_tx: Sender<(ChunkPos, crate::poi::ChunkPoiScan)>,
     pending_saves: Arc<AtomicUsize>,
 ) {
     let mut files = RegionCache::new(dir);
@@ -984,6 +1041,11 @@ fn worker(
     // `BoostLoad` immediately preempts thousands of queued `Load(Low)` reads,
     // while never overtaking a queued `Checkpoint` barrier in `writes`.
     let mut read_queue = WorkerReadQueue::new();
+    // Track only region files written since the last `Flush` so `save-all flush`
+    // never issues hundreds of `fdatasync` syscalls on unmodified read-only `.mca` files.
+    let mut dirty_regions: rustc_hash::FxHashSet<(i32, i32)> = rustc_hash::FxHashSet::default();
+    let mut dirty_entity_regions: rustc_hash::FxHashSet<(i32, i32)> = rustc_hash::FxHashSet::default();
+    let mut all_regions_dirty = false;
     let mut needs_trim = false;
     'outer: loop {
         // A queued checkpoint must be applied before any later read. It
@@ -1010,22 +1072,30 @@ fn worker(
                 &mut scratch,
                 range,
                 &resp,
+                &poi_scan_tx,
                 &mut terrain_quarantine,
                 &mut entity_quarantine,
             );
             continue 'outer;
         }
-        // Batch consecutive chunk saves (`Save` / `SaveOwned`) grouped by region
-        // through `RegionFile::write_compressed_batch` so multi-chunk autosaves,
-        // unloads, and `/pregen` flush headers once per region instead of 2×N.
+        // Batch consecutive chunk saves (`Save` / `SaveOwned` / `SaveCompressed`) grouped by
+        // region through `RegionFile::write_compressed_batch` so multi-chunk autosaves,
+        // unloads, `save-all`, and `/pregen` flush headers once per region instead of 2×N.
         if writes.len() >= 2
-            && matches!(writes.front(), Some(IoReq::Save { .. } | IoReq::SaveOwned { .. }))
-            && matches!(writes.get(1), Some(IoReq::Save { .. } | IoReq::SaveOwned { .. }))
+            && matches!(
+                writes.front(),
+                Some(IoReq::Save { .. } | IoReq::SaveOwned { .. } | IoReq::SaveCompressed { .. })
+            )
+            && matches!(
+                writes.get(1),
+                Some(IoReq::Save { .. } | IoReq::SaveOwned { .. } | IoReq::SaveCompressed { .. })
+            )
         {
             needs_trim = true;
             exec_save_batch(
                 &mut writes,
                 &mut files,
+                &mut dirty_regions,
                 &mut zlib_comp,
                 &mut zlib_level,
                 &resp,
@@ -1041,6 +1111,9 @@ fn worker(
                     req,
                     &mut files,
                     &mut efiles,
+                    &mut dirty_regions,
+                    &mut dirty_entity_regions,
+                    &mut all_regions_dirty,
                     &mut nbt_scratch,
                     &resp,
                     &pending_saves,
@@ -1095,12 +1168,13 @@ fn worker(
 /// `write_compressed_batch` pass before yielding back to foreground reads/frames.
 const SAVE_BATCH_MAX: usize = 32;
 
-/// Drain up to [`SAVE_BATCH_MAX`] consecutive `Save` / `SaveOwned` requests from
-/// `writes`, compress their NBT payloads, group by region key in first-seen
-/// order, and persist each region with a single `write_compressed_batch` call.
+/// Drain up to [`SAVE_BATCH_MAX`] consecutive `Save` / `SaveOwned` / `SaveCompressed`
+/// requests from `writes`, compress their NBT payloads if needed, group by region key
+/// in first-seen order, and persist each region with a single `write_compressed_batch` call.
 fn exec_save_batch(
     writes: &mut VecDeque<IoReq>,
     files: &mut RegionCache,
+    dirty_regions: &mut rustc_hash::FxHashSet<(i32, i32)>,
     zlib_comp: &mut flate2::Compress,
     zlib_level: &mut u32,
     resp: &Sender<IoResp>,
@@ -1109,9 +1183,23 @@ fn exec_save_batch(
 ) {
     let mut encoded: Vec<(ChunkPos, Vec<u8>)> = Vec::with_capacity(SAVE_BATCH_MAX);
     while encoded.len() < SAVE_BATCH_MAX
-        && matches!(writes.front(), Some(IoReq::Save { .. } | IoReq::SaveOwned { .. }))
+        && matches!(
+            writes.front(),
+            Some(IoReq::Save { .. } | IoReq::SaveOwned { .. } | IoReq::SaveCompressed { .. })
+        )
     {
         match writes.pop_front().expect("checked front") {
+            IoReq::SaveCompressed { pos, compressed } => {
+                if terrain_quarantine.contains_key(&pos) {
+                    let _ = resp.send(IoResp::Saved {
+                        pos,
+                        error: Some(format!("terrain-quarantined: chunk {pos:?} stored entry is unreadable; save refused")),
+                    });
+                    let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+                    continue;
+                }
+                encoded.push((pos, compressed));
+            }
             IoReq::SaveOwned { pos, chunk } => {
                 if terrain_quarantine.contains_key(&pos) {
                     let _ = resp.send(IoResp::Saved {
@@ -1211,6 +1299,7 @@ fn exec_save_batch(
         })();
         match batch_res {
             Ok(()) => {
+                dirty_regions.insert(rk);
                 for &i in &indices {
                     let pos = encoded[i].0;
                     crate::savetrace::record(|| format!("written chunk {} {}", pos.x, pos.z));
@@ -1235,6 +1324,7 @@ fn exec_save_batch(
                     })();
                     match result {
                         Ok(()) => {
+                            dirty_regions.insert(rk);
                             crate::savetrace::record(|| format!("written chunk {} {}", pos.x, pos.z));
                             let _ = resp.send(IoResp::Saved { pos, error: None });
                         }
@@ -1267,6 +1357,7 @@ fn serve_read(
     scratch: &mut ReadScratch,
     range: HeightRange,
     resp: &Sender<IoResp>,
+    poi_scan_tx: &Sender<(ChunkPos, crate::poi::ChunkPoiScan)>,
     terrain_quarantine: &mut rustc_hash::FxHashMap<ChunkPos, TerrainFailure>,
     entity_quarantine: &mut rustc_hash::FxHashSet<ChunkPos>,
 ) {
@@ -1292,7 +1383,9 @@ fn serve_read(
                 // would have been.
                 let dep = writes.iter_mut().rev().find(|w| {
                     matches!(w,
-                        IoReq::Save { pos: p, .. } | IoReq::SaveOwned { pos: p, .. }
+                        IoReq::Save { pos: p, .. }
+                            | IoReq::SaveOwned { pos: p, .. }
+                            | IoReq::SaveCompressed { pos: p, .. }
                             if *p == pos)
                 });
                 match dep.and_then(save_payload) {
@@ -1309,7 +1402,10 @@ fn serve_read(
                 }
                 Err(_) => {}
             }
-            let msg = loaded(pos, prepare_sky, result);
+            let (msg, poi_scan) = loaded_with_poi(pos, prepare_sky, result);
+            if let Some(scan) = poi_scan {
+                let _ = poi_scan_tx.send((pos, scan));
+            }
             let _ = resp.send(msg);
         }
         IoReq::LoadEntities(pos) | IoReq::LoadStagedEntities(pos, _) => {
@@ -1380,12 +1476,37 @@ fn serve_read(
     }
 }
 
+/// Sync a region directory (and its parent) so newly created `.mca` / `.mcc`
+/// entries are durable on POSIX filesystems.
+fn sync_region_dirs(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(f) = std::fs::File::open(parent)
+        {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
 /// The BACKGROUND half: one write or `Flush`, in queue order. Returns
 /// `true` on `Stop` (everything queued behind it is dropped).
+#[allow(clippy::too_many_arguments)]
 fn exec_write(
     req: IoReq,
     files: &mut RegionCache,
     efiles: &mut RegionCache,
+    dirty_regions: &mut rustc_hash::FxHashSet<(i32, i32)>,
+    dirty_entity_regions: &mut rustc_hash::FxHashSet<(i32, i32)>,
+    all_regions_dirty: &mut bool,
     nbt_scratch: &mut Vec<u8>,
     resp: &Sender<IoResp>,
     pending_saves: &AtomicUsize,
@@ -1400,7 +1521,40 @@ fn exec_write(
                     error: Some(format!("terrain-quarantined: chunk {pos:?} stored entry is unreadable; save refused")),
                 });
             } else {
-                let _ = resp.send(save_chunk(files, pos, &nbt));
+                let r = save_chunk(files, pos, &nbt);
+                if matches!(r, IoResp::Saved { error: None, .. }) {
+                    dirty_regions.insert(region_key(pos));
+                }
+                let _ = resp.send(r);
+            }
+            let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+        }
+        IoReq::SaveCompressed { pos, compressed } => {
+            if terrain_quarantine.contains_key(&pos) {
+                let _ = resp.send(IoResp::Saved {
+                    pos,
+                    error: Some(format!("terrain-quarantined: chunk {pos:?} stored entry is unreadable; save refused")),
+                });
+            } else {
+                let key = region_key(pos);
+                let result = (|| -> Result<(), String> {
+                    let rf = files
+                        .get_or_open(key, true)
+                        .map_err(|e| format!("open {key:?}: {e}"))?
+                        .ok_or_else(|| format!("cannot create region {key:?}"))?;
+                    rf.write_compressed_chunk(pos, &compressed)
+                        .map_err(|e| format!("write {pos:?}: {e}"))
+                })();
+                match result {
+                    Ok(()) => {
+                        dirty_regions.insert(key);
+                        crate::savetrace::record(|| format!("written chunk {} {}", pos.x, pos.z));
+                        let _ = resp.send(IoResp::Saved { pos, error: None });
+                    }
+                    Err(e) => {
+                        let _ = resp.send(IoResp::Saved { pos, error: Some(e) });
+                    }
+                }
             }
             let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
         }
@@ -1415,7 +1569,11 @@ fn exec_write(
                 // allocating an intermediate Compound DOM tree.
                 let _ = resp.send(IoResp::Saved { pos, error: Some(format!("encode: {e}")) });
             } else {
-                let _ = resp.send(save_chunk(files, pos, nbt_scratch));
+                let r = save_chunk(files, pos, nbt_scratch);
+                if matches!(r, IoResp::Saved { error: None, .. }) {
+                    dirty_regions.insert(region_key(pos));
+                }
+                let _ = resp.send(r);
             }
             let _ = pending_saves.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
         }
@@ -1447,26 +1605,63 @@ fn exec_write(
                 None,
             );
             if result.is_ok() {
+                dirty_entity_regions.insert(region_key(pos));
                 crate::savetrace::record(|| format!("written entity {} {}", pos.x, pos.z));
             }
             let _ = resp.send(IoResp::EntitiesSaved { pos, error: result.err() });
         }
         IoReq::Flush => {
             // `RegionFileStorage.flush` (`RegionFileStorage`):
-            // `sync_data` every open region handle, keeping the files (and
-            // their parsed headers) open for the next access — vanilla
-            // closes only at the 256-entry LRU cap or on `close`, never on
-            // `synchronize`.
-            for files in [&mut *efiles, &mut *files] {
-                if let Err(e) = files.sync_all() {
-                    tracing::warn!("region flush failed: {e}");
+            // `sync_data` only region handles that received writes since the last
+            // flush (skipping hundreds of unmodified read-only `.mca` handles open
+            // in `RegionCache`), keeping files open for subsequent reads.
+            if *all_regions_dirty {
+                for cache in [&mut *efiles, &mut *files] {
+                    if let Err(e) = cache.sync_all() {
+                        tracing::warn!("region flush failed: {e}");
+                    }
+                }
+                dirty_regions.clear();
+                dirty_entity_regions.clear();
+                *all_regions_dirty = false;
+            } else {
+                if !dirty_entity_regions.is_empty() {
+                    for rk in dirty_entity_regions.drain() {
+                        match efiles.get_or_open(rk, false) {
+                            Ok(Some(rf)) => {
+                                if let Err(e) = rf.sync() {
+                                    tracing::warn!("entity region flush {rk:?} failed: {e}");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!("entity region flush open {rk:?} failed: {e}"),
+                        }
+                    }
+                    sync_region_dirs(efiles.dir());
+                }
+                if !dirty_regions.is_empty() {
+                    for rk in dirty_regions.drain() {
+                        match files.get_or_open(rk, false) {
+                            Ok(Some(rf)) => {
+                                if let Err(e) = rf.sync() {
+                                    tracing::warn!("region flush {rk:?} failed: {e}");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!("region flush open {rk:?} failed: {e}"),
+                        }
+                    }
+                    sync_region_dirs(files.dir());
                 }
             }
             let _ = resp.send(IoResp::Flushed);
         }
-        IoReq::Checkpoint(batch) => batch.run(files, efiles, pending_saves, resp, |pos, entity| {
-            terrain_quarantine.contains_key(&pos) || (entity && entity_quarantine.contains(&pos))
-        }),
+        IoReq::Checkpoint(batch) => {
+            *all_regions_dirty = true;
+            batch.run(files, efiles, pending_saves, resp, |pos, entity| {
+                terrain_quarantine.contains_key(&pos) || (entity && entity_quarantine.contains(&pos))
+            });
+        }
         IoReq::Fence(fence) => fence.arrive(),
         IoReq::Stop => return true,
         IoReq::Load { .. }
@@ -1489,10 +1684,20 @@ fn exec_write(
 /// usable (encode failure): the caller falls back to the disk path and the
 /// write reports its encode error when it runs.
 fn save_payload(req: &mut IoReq) -> Option<&[u8]> {
-    if let IoReq::SaveOwned { pos, chunk } = req {
-        let mut nbt = Vec::with_capacity(64 * 1024);
-        mc_world::write_chunk_nbt_bytes(chunk, &mut nbt).ok()?;
-        *req = IoReq::Save { pos: *pos, nbt };
+    match req {
+        IoReq::SaveOwned { pos, chunk } => {
+            let mut nbt = Vec::with_capacity(64 * 1024);
+            mc_world::write_chunk_nbt_bytes(chunk, &mut nbt).ok()?;
+            *req = IoReq::Save { pos: *pos, nbt };
+        }
+        IoReq::SaveCompressed { pos, compressed } => {
+            use std::io::Read as _;
+            let mut dec = flate2::read::ZlibDecoder::new(compressed.as_slice());
+            let mut nbt = Vec::with_capacity(compressed.len().saturating_mul(3).max(4096));
+            dec.read_to_end(&mut nbt).ok()?;
+            *req = IoReq::Save { pos: *pos, nbt };
+        }
+        _ => {}
     }
     match req {
         IoReq::Save { nbt, .. } => Some(nbt),
@@ -1516,18 +1721,36 @@ fn decode_chunk(
     })
 }
 
-fn loaded(pos: ChunkPos, prepare_sky: bool, result: Result<Option<Chunk>, TerrainFailure>) -> IoResp {
+fn loaded_with_poi(
+    pos: ChunkPos,
+    prepare_sky: bool,
+    result: Result<Option<Chunk>, TerrainFailure>,
+) -> (IoResp, Option<crate::poi::ChunkPoiScan>) {
     match result {
-        Ok(chunk) => {
+        Ok(mut chunk) => {
             // Stored light needs only the highest column for setLightEnabled.
             // Unlit chunks already built their map in the decoder. Never send
             // a 512-byte temporary map down a large completion backlog.
             let sky_top = chunk.as_ref().filter(|c| prepare_sky && c.light_correct)
                 .map(|c| mc_world::light::SkyLightSources::fill_from_new(c).highest_lowest_source_y());
-            IoResp::Loaded { pos, chunk, error: None, sky_top }
+            // Move section/light compaction and POI block scanning onto the
+            // decode worker so the tick thread avoids both per-chunk sweeps.
+            let poi_scan = chunk.as_mut().map(|c| {
+                c.compact();
+                crate::poi::scan_chunk_pois(c)
+            });
+            (IoResp::Loaded { pos, chunk, error: None, sky_top }, poi_scan)
         }
-        Err(failure) => IoResp::Loaded { pos, chunk: None, error: Some(failure), sky_top: None },
+        Err(failure) => (
+            IoResp::Loaded { pos, chunk: None, error: Some(failure), sky_top: None },
+            None,
+        ),
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn loaded(pos: ChunkPos, prepare_sky: bool, result: Result<Option<Chunk>, TerrainFailure>) -> IoResp {
+    loaded_with_poi(pos, prepare_sky, result).0
 }
 
 fn load_chunk(
@@ -1712,17 +1935,33 @@ mod tests {
         let mut writes: VecDeque<IoReq> = VecDeque::new();
         let mut terrain = rustc_hash::FxHashMap::default();
         let mut entities = rustc_hash::FxHashSet::default();
+        let (poi_tx, _poi_rx) = crossbeam_channel::unbounded();
         for req in reqs {
             match req {
                 IoReq::Load { .. } | IoReq::LoadEntities(_) | IoReq::LoadStagedEntities(..) | IoReq::Frame { .. } => {
-                    serve_read(req, &mut writes, files, efiles, &mut scratch, HeightRange::OVERWORLD, resp, &mut terrain, &mut entities);
+                    serve_read(req, &mut writes, files, efiles, &mut scratch, HeightRange::OVERWORLD, resp, &poi_tx, &mut terrain, &mut entities);
                 }
                 other => writes.push_back(other),
             }
         }
         let pending = AtomicUsize::new(0);
+        let mut dirty_regions = rustc_hash::FxHashSet::default();
+        let mut dirty_entity_regions = rustc_hash::FxHashSet::default();
+        let mut all_regions_dirty = false;
         while let Some(req) = writes.pop_front() {
-            exec_write(req, files, efiles, &mut Vec::new(), resp, &pending, &terrain, &entities);
+            exec_write(
+                req,
+                files,
+                efiles,
+                &mut dirty_regions,
+                &mut dirty_entity_regions,
+                &mut all_regions_dirty,
+                &mut Vec::new(),
+                resp,
+                &pending,
+                &terrain,
+                &entities,
+            );
         }
     }
 
@@ -1945,7 +2184,8 @@ mod tests {
             rustc_hash::FxHashMap::default();
         let sink = Sink::new();
         let pending = AtomicUsize::new(2);
-        exec_save_batch(&mut writes, &mut files, &mut comp, &mut level, &sink.tx, &pending, &terrain);
+        let mut dirty_regions = rustc_hash::FxHashSet::default();
+        exec_save_batch(&mut writes, &mut files, &mut dirty_regions, &mut comp, &mut level, &sink.tx, &pending, &terrain);
         let resps = sink.take();
         let saved = |p: ChunkPos| {
             resps
@@ -2059,5 +2299,113 @@ mod tests {
             1,
             "boosted chunk served exactly once"
         );
+    }
+
+    #[test]
+    fn chunkio_worker_produces_prescanned_poi_sideband_on_load() {
+        let dir = temp_dir("poi-sideband");
+        let io = ChunkIo::spawn(dir.clone(), 2, HeightRange::OVERWORLD);
+        let pos_poi = ChunkPos::new(1, 0);
+        let pos_plain = ChunkPos::new(2, 0);
+
+        let mut c_poi = Chunk::new(pos_poi, HeightRange::OVERWORLD);
+        let bell = mc_data::block::Block::from_name("minecraft:bell").unwrap().default_state();
+        let furnace = mc_data::block::Block::from_name("minecraft:blast_furnace").unwrap().default_state();
+        c_poi.set_block(BlockPos::new(16 + 3, 64, 5), bell);
+        c_poi.set_block(BlockPos::new(16 + 7, 80, 9), furnace);
+        c_poi.light_correct = true;
+
+        let mut c_plain = Chunk::new(pos_plain, HeightRange::OVERWORLD);
+        let stone = mc_data::block::Block::from_name("minecraft:stone").unwrap().default_state();
+        c_plain.set_block(BlockPos::new(32 + 1, 64, 1), stone);
+        c_plain.light_correct = true;
+
+        io.save_owned(pos_poi, Box::new(c_poi));
+        io.save_owned(pos_plain, Box::new(c_plain));
+        let _ = io.flush_and_wait();
+
+        io.load(pos_poi, true);
+        io.load(pos_plain, true);
+        let mut loaded_count = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while loaded_count < 2 && std::time::Instant::now() < deadline {
+            for r in io.drain() {
+                if matches!(r, IoResp::Loaded { chunk: Some(_), .. }) {
+                    loaded_count += 1;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(loaded_count, 2);
+
+        let mut scans = rustc_hash::FxHashMap::default();
+        io.drain_poi_scans(&mut scans);
+        let scan_poi = scans.get(&pos_poi).expect("POI chunk scan present");
+        assert!(!scan_poi.is_empty());
+        let total_pois: usize = scan_poi.sections().iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(total_pois, 2);
+
+        let scan_plain = scans.get(&pos_plain).expect("plain chunk scan present");
+        assert!(scan_plain.is_empty(), "non-POI chunk must produce empty zero-alloc scan");
+
+        io.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A `Load` queued behind `IoReq::SaveCompressed` for the same chunk must
+    /// decompress and return the pending compressed payload without touching disk,
+    /// and a subsequent dirty-only `Flush` must persist the saved region to disk.
+    #[test]
+    fn load_ahead_of_queued_save_compressed_sees_pending_bytes() {
+        let dir = temp_dir("dep-save-compressed");
+        let mut files = RegionCache::new(&dir);
+        let mut efiles = RegionCache::new(dir.join("entities"));
+        let pos = ChunkPos::new(2, 3);
+        let (_, old_nbt) = chunk_nbt(pos, 50);
+        {
+            let batch = vec![IoReq::Save { pos, nbt: old_nbt }, IoReq::Flush];
+            let sink = Sink::new();
+            run_script(batch, &mut files, &mut efiles, &sink.tx);
+            sink.take();
+        }
+        let (new_chunk, _) = chunk_nbt(pos, 72);
+        let compressed = mc_world::anvil::ChunkStore::encode_chunk_compressed(&new_chunk).unwrap();
+        let sink = Sink::new();
+        run_script(
+            vec![
+                IoReq::SaveCompressed { pos, compressed },
+                IoReq::Load { pos, prepare_sky: false, priority: LoadPriority::High },
+            ],
+            &mut files,
+            &mut efiles,
+            &sink.tx,
+        );
+        let resps = sink.take();
+        let loaded = resps.iter().find_map(|r| match r {
+            IoResp::Loaded { pos: p, chunk, .. } if *p == pos => chunk.as_ref(),
+            _ => None,
+        }).expect("load answered from queued SaveCompressed");
+        assert_eq!(
+            block_at(loaded, pos, 72),
+            BlockState::from_id(1).unwrap(),
+            "read-after-write must see compressed pending chunk"
+        );
+        assert_eq!(block_at(loaded, pos, 50), BlockState::AIR);
+        // Verify dirty-only flush persists `SaveCompressed` to disk.
+        let io = ChunkIo::spawn(dir.clone(), 1, HeightRange::OVERWORLD);
+        let pos2 = ChunkPos::new(4, 5);
+        let (chunk2, _) = chunk_nbt(pos2, 84);
+        let comp2 = mc_world::anvil::ChunkStore::encode_chunk_compressed(&chunk2).unwrap();
+        io.save_compressed(pos2, comp2);
+        let _ = io.flush_and_wait();
+        io.shutdown();
+
+        let mut store = mc_world::anvil::ChunkStore::open(&dir, HeightRange::OVERWORLD).unwrap();
+        let disk_chunk = store.load(pos2).unwrap().expect("chunk on disk");
+        assert_eq!(
+            block_at(&disk_chunk, pos2, 84),
+            BlockState::from_id(1).unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

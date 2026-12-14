@@ -626,6 +626,32 @@ impl LocalMobCapCalculator {
         }
     }
 
+    /// Increment one spawned mob's category for a single player index.
+    #[inline]
+    fn add_mob_player(
+        &mut self,
+        idx: usize,
+        category: MobCategory,
+        num_players: usize,
+    ) {
+        if self.player_mob_counts.len() < num_players {
+            self.player_mob_counts.resize(num_players, [0; MOB_CATEGORY_COUNT]);
+        }
+        self.player_mob_counts[idx][category.index()] += 1;
+    }
+
+    /// Accumulate a per-player category-count slice produced by parallel census.
+    fn add_player_counts(&mut self, counts: &[[i32; MOB_CATEGORY_COUNT]]) {
+        if self.player_mob_counts.len() < counts.len() {
+            self.player_mob_counts.resize(counts.len(), [0; MOB_CATEGORY_COUNT]);
+        }
+        for (dst, src) in self.player_mob_counts.iter_mut().zip(counts.iter()) {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d += *s;
+            }
+        }
+    }
+
     /// Increment one spawned mob's category for every player in `words`.
     fn add_mob_words(
         &mut self,
@@ -832,15 +858,68 @@ pub fn spawnable_chunk_count(server: &beichen_state::ServerState, level_id: Leve
 /// The number of chunks in the union of the [`SPAWN_DISTANCE_CHUNK`] boxes around `player_chunks` (sorted, distinct).
 fn player_box_union_count(player_chunks: &[ChunkPos]) -> i32 {
     const R: i32 = SPAWN_DISTANCE_CHUNK;
-    let mut covered: FxHashSet<ChunkPos> = FxHashSet::default();
-    for c in player_chunks {
+    const SPAN: i32 = 2 * R;
+    const BOX_AREA: i32 = (2 * R + 1) * (2 * R + 1);
+    let n = player_chunks.len();
+    if n == 0 {
+        return 0;
+    }
+    if n == 1 {
+        return BOX_AREA;
+    }
+    // Since `player_chunks` is sorted by `(x, z)`, any player whose box can
+    // overlap another must have a neighbor with `|dx| <= 2*R && |dz| <= 2*R`.
+    // Disjoint players contribute an exact `BOX_AREA` (289) without touching a HashSet.
+    let mut isolated_count = 0i32;
+    let mut overlapping: Vec<ChunkPos> = Vec::new();
+    for i in 0..n {
+        let c = player_chunks[i];
+        let mut overlaps = false;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let o = player_chunks[j];
+            if c.x - o.x > SPAN {
+                break;
+            }
+            if (c.z - o.z).abs() <= SPAN {
+                overlaps = true;
+                break;
+            }
+        }
+        if !overlaps {
+            let mut k = i + 1;
+            while k < n {
+                let o = player_chunks[k];
+                if o.x - c.x > SPAN {
+                    break;
+                }
+                if (o.z - c.z).abs() <= SPAN {
+                    overlaps = true;
+                    break;
+                }
+                k += 1;
+            }
+        }
+        if overlaps {
+            overlapping.push(c);
+        } else {
+            isolated_count += BOX_AREA;
+        }
+    }
+    if overlapping.is_empty() {
+        return isolated_count;
+    }
+    let mut covered: FxHashSet<ChunkPos> =
+        FxHashSet::with_capacity_and_hasher(overlapping.len() * (BOX_AREA as usize), Default::default());
+    for c in overlapping {
         for dx in -R..=R {
             for dz in -R..=R {
                 covered.insert(ChunkPos::new(c.x + dx, c.z + dz));
             }
         }
     }
-    covered.len() as i32
+    isolated_count + covered.len() as i32
 }
 
 /// The last [`spawnable_chunk_count`] answer per level and the input it was computed from: the spectator rule and the
@@ -862,6 +941,9 @@ const PROXIMITY_BITPLANE_MAX_WORDS: usize = 131_072;
 enum ChunkNearLookup {
     /// Chunk is loaded and indexed at dense `chunk_id` in `mask_words`.
     Indexed(u32),
+    /// Chunk lies strictly within an isolated player's 128-block radius (no other
+    /// player can be within 128 blocks of this chunk).
+    SinglePlayer(usize),
     /// Provably zero players within 128 blocks of this chunk.
     Empty,
     /// Chunk was not loaded (skipped during index build) and may have players
@@ -936,6 +1018,16 @@ struct SpawningProximityIndex {
     mask_words: Vec<u64>,
     /// Parallel array: `chunk_pos[id]` is the `ChunkPos` for `id`.
     chunk_pos: Vec<ChunkPos>,
+    /// Parallel array: if chunk `id` has exactly one player within 128 blocks,
+    /// that player's index; otherwise `u32::MAX`.
+    chunk_single_player: Vec<u32>,
+    /// Per-player exact minimum horizontal distance to any OTHER player in the
+    /// level (`f64::INFINITY` when `num_players <= 1`), used for O(1) triangle-
+    /// inequality nearest-player proofs without binary-search fallback.
+    min_other_dist: Vec<f64>,
+    /// Minimum and maximum Y across all non-spectator players in the level.
+    min_player_y: f64,
+    max_player_y: f64,
     /// Parallel array (HashMap fallback only): `eligible[id] != 0` iff eligible.
     eligible: Vec<u8>,
     /// Reusable sorted `(ChunkPos, chunk_id)` output buffer for eligible chunks.
@@ -944,6 +1036,17 @@ struct SpawningProximityIndex {
     xs: Vec<f64>,
     ys: Vec<f64>,
     zs: Vec<f64>,
+    /// Players sorted by ascending `x`: `(x, y, z, player_idx)` for O(log N + k)
+    /// nearest-player fallback queries instead of O(N) scans.
+    sorted_x: Vec<(f64, f64, f64, usize)>,
+    /// Scratch isolation flags (wide-spread mode): `isolated_flags[p_idx]` is true iff
+    /// player `p_idx`'s 128-block chunk disk cannot overlap any other player's.
+    isolated_flags: Vec<bool>,
+    /// Isolated players sorted by ascending `x`: `(x, z, player_idx)` for O(log N)
+    /// `lookup_chunk` without populating `chunk_ids`.
+    isolated_sorted_x: Vec<(f64, f64, usize)>,
+    /// True in wide-spread mode when at least one player overlaps another's 128-block disk.
+    has_overlapping_players: bool,
     /// Number of `u64` words per chunk (`num_players.div_ceil(64)`).
     stride: usize,
     /// Number of players (`xs.len()`).
@@ -1017,7 +1120,14 @@ impl SpawningProximityIndex {
         self.xs.clear();
         self.ys.clear();
         self.zs.clear();
+        self.sorted_x.clear();
+        self.isolated_sorted_x.clear();
+        self.has_overlapping_players = false;
         self.chunk_pos.clear();
+        self.chunk_single_player.clear();
+        self.min_other_dist.clear();
+        self.min_player_y = f64::INFINITY;
+        self.max_player_y = f64::NEG_INFINITY;
         self.eligible.clear();
         self.mask_words.clear();
         self.eligible_chunks.clear();
@@ -1026,27 +1136,35 @@ impl SpawningProximityIndex {
             self.use_grid = false;
             self.chunk_ids.clear();
             self.all_eligible = true;
-            for p in players {
+            for (p_idx, p) in players.iter().enumerate() {
                 self.xs.push(p.pos.x);
                 self.ys.push(p.pos.y);
                 self.zs.push(p.pos.z);
+                self.sorted_x.push((p.pos.x, p.pos.y, p.pos.z, p_idx));
             }
+            self.sorted_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             return;
         }
 
         self.xs.reserve(n);
         self.ys.reserve(n);
         self.zs.reserve(n);
+        self.sorted_x.reserve(n);
 
         let mut min_cx = i32::MAX;
         let mut max_cx = i32::MIN;
         let mut min_cz = i32::MAX;
         let mut max_cz = i32::MIN;
+        let mut min_py = f64::INFINITY;
+        let mut max_py = f64::NEG_INFINITY;
         let mut all_full = mob_spawn_range >= SPAWN_DISTANCE_CHUNK;
-        for p in players {
+        for (p_idx, p) in players.iter().enumerate() {
             self.xs.push(p.pos.x);
             self.ys.push(p.pos.y);
             self.zs.push(p.pos.z);
+            min_py = min_py.min(p.pos.y);
+            max_py = max_py.max(p.pos.y);
+            self.sorted_x.push((p.pos.x, p.pos.y, p.pos.z, p_idx));
             let hx = (p.pos.x.floor() as i32) >> 4;
             let hz = (p.pos.z.floor() as i32) >> 4;
             min_cx = min_cx.min(hx);
@@ -1055,6 +1173,48 @@ impl SpawningProximityIndex {
             max_cz = max_cz.max(hz);
             if p.view_distance < SPAWN_DISTANCE_CHUNK {
                 all_full = false;
+            }
+        }
+        self.min_player_y = min_py;
+        self.max_player_y = max_py;
+        self.sorted_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.min_other_dist.resize(n, f64::INFINITY);
+        if n > 1 {
+            let sx = &self.sorted_x;
+            for i in 0..n {
+                let (xi, _, zi, pi) = sx[i];
+                let mut best_sq = f64::INFINITY;
+                let mut r = i + 1;
+                while r < n {
+                    let (xj, _, zj, _) = sx[r];
+                    let dx = xj - xi;
+                    let dx_sq = dx * dx;
+                    if dx_sq >= best_sq {
+                        break;
+                    }
+                    let dz = zj - zi;
+                    let d_sq = dx_sq + dz * dz;
+                    if d_sq < best_sq {
+                        best_sq = d_sq;
+                    }
+                    r += 1;
+                }
+                let mut l = i;
+                while l > 0 {
+                    l -= 1;
+                    let (xj, _, zj, _) = sx[l];
+                    let dx = xi - xj;
+                    let dx_sq = dx * dx;
+                    if dx_sq >= best_sq {
+                        break;
+                    }
+                    let dz = zi - zj;
+                    let d_sq = dx_sq + dz * dz;
+                    if d_sq < best_sq {
+                        best_sq = d_sq;
+                    }
+                }
+                self.min_other_dist[pi] = best_sq.sqrt();
             }
         }
         self.all_eligible = all_full;
@@ -1152,6 +1312,11 @@ impl SpawningProximityIndex {
                             let id = self.chunk_pos.len() as u32;
                             self.grid[cell_idx] = id;
                             self.chunk_pos.push(cp);
+                            self.chunk_single_player.push(if w0.is_power_of_two() {
+                                w0.trailing_zeros()
+                            } else {
+                                u32::MAX
+                            });
                             self.mask_words.push(w0);
                             if all_full || self.elig_bits[cell_idx] != 0 {
                                 self.eligible_chunks.push((cp, id));
@@ -1180,9 +1345,20 @@ impl SpawningProximityIndex {
                             let id = self.chunk_pos.len() as u32;
                             self.grid[cell_idx] = id;
                             self.chunk_pos.push(cp);
+                            let mut single = u32::MAX;
+                            let mut bits_total = 0u32;
                             for wi in 0..stride {
-                                self.mask_words.push(self.bitplanes[wi * cells + cell_idx]);
+                                let w = self.bitplanes[wi * cells + cell_idx];
+                                self.mask_words.push(w);
+                                if w != 0 {
+                                    let c = w.count_ones();
+                                    bits_total += c;
+                                    if bits_total == 1 {
+                                        single = ((wi as u32) << 6) + w.trailing_zeros();
+                                    }
+                                }
                             }
+                            self.chunk_single_player.push(if bits_total == 1 { single } else { u32::MAX });
                             if all_full || self.elig_bits[cell_idx] != 0 {
                                 self.eligible_chunks.push((cp, id));
                             }
@@ -1195,10 +1371,55 @@ impl SpawningProximityIndex {
             return;
         }
 
-        // Wide player spread (> PROXIMITY_BITPLANE_MAX_WORDS): reuse `chunk_ids` HashMap.
+        // Wide player spread (> PROXIMITY_BITPLANE_MAX_WORDS):
+        // Identify isolated players whose 128-block chunk disks cannot overlap any other
+        // player's (`|dx| < 256 && |dz| < 256`). Isolated players skip `chunk_ids`
+        // lookups & inserts entirely, eliminating ~40k HashMap operations/tick at 100
+        // scattered players while `lookup_chunk` resolves them via O(log N) binary search.
         self.use_grid = false;
         self.chunk_ids.clear();
-        for (p_idx, p) in players.iter().enumerate() {
+        self.isolated_flags.clear();
+        self.isolated_flags.resize(n, true);
+        let sx = &self.sorted_x;
+        for i in 0..n {
+            let (xi, _, zi, pi) = sx[i];
+            let mut j = i + 1;
+            while j < n {
+                let (xj, _, zj, pj) = sx[j];
+                if xj - xi >= 256.0 {
+                    break;
+                }
+                if (zj - zi).abs() < 256.0 {
+                    self.isolated_flags[pi] = false;
+                    self.isolated_flags[pj] = false;
+                }
+                j += 1;
+            }
+        }
+        let mut has_overlap = false;
+        for &(x, _, z, p_idx) in sx {
+            if self.isolated_flags[p_idx] {
+                self.isolated_sorted_x.push((x, z, p_idx));
+            } else {
+                has_overlap = true;
+            }
+        }
+        self.has_overlapping_players = has_overlap;
+
+        let est_chunks = (n * 204).min(loaded.len());
+        self.chunk_pos.reserve(est_chunks);
+        self.chunk_single_player.reserve(est_chunks);
+        self.mask_words.reserve(est_chunks * stride);
+        if !all_full {
+            self.eligible.reserve(est_chunks);
+        }
+
+        // Visit players in ascending `x` order so isolated players' chunks are already
+        // mostly sorted in `(cx, cz)`, speeding up `collect_eligible_sorted`.
+        for idx_in_sorted in 0..n {
+            let p_idx = self.sorted_x[idx_in_sorted].3;
+            let p = &players[p_idx];
+            let is_isolated = self.isolated_flags[p_idx];
             let word_off = p_idx >> 6;
             let bit = 1u64 << (p_idx & 63);
             let r_elig = mob_spawn_range.min(p.view_distance).min(SPAWN_DISTANCE_CHUNK);
@@ -1222,28 +1443,54 @@ impl SpawningProximityIndex {
                 } else {
                     exact_cz_interval(dx_sq, p.pos.z, elig_range_sqr)
                 };
-                for cz in cz_lo..=cz_hi {
-                    let is_elig = match elig_interval {
-                        Some((elo, ehi)) => cz >= elo && cz <= ehi,
-                        None => false,
-                    };
-                    let cp = ChunkPos::new(cx, cz);
-                    if let Some(&id) = self.chunk_ids.get(&cp) {
-                        let id_us = id as usize;
-                        self.mask_words[id_us * stride + word_off] |= bit;
-                        if !all_full && is_elig && self.eligible[id_us] == 0 {
-                            self.eligible[id_us] = 1;
+                if is_isolated {
+                    for cz in cz_lo..=cz_hi {
+                        let cp = ChunkPos::new(cx, cz);
+                        if loaded.contains_key(&cp) {
+                            self.chunk_pos.push(cp);
+                            self.chunk_single_player.push(p_idx as u32);
+                            if !all_full {
+                                let is_elig = match elig_interval {
+                                    Some((elo, ehi)) => cz >= elo && cz <= ehi,
+                                    None => false,
+                                };
+                                self.eligible.push(u8::from(is_elig));
+                            }
+                            let base = self.mask_words.len();
+                            for _ in 0..stride {
+                                self.mask_words.push(0);
+                            }
+                            self.mask_words[base + word_off] = bit;
                         }
-                    } else if loaded.contains_key(&cp) {
-                        let id = self.chunk_pos.len() as u32;
-                        self.chunk_ids.insert(cp, id);
-                        self.chunk_pos.push(cp);
-                        if !all_full {
-                            self.eligible.push(u8::from(is_elig));
+                    }
+                } else {
+                    for cz in cz_lo..=cz_hi {
+                        let is_elig = match elig_interval {
+                            Some((elo, ehi)) => cz >= elo && cz <= ehi,
+                            None => false,
+                        };
+                        let cp = ChunkPos::new(cx, cz);
+                        if let Some(&id) = self.chunk_ids.get(&cp) {
+                            let id_us = id as usize;
+                            self.mask_words[id_us * stride + word_off] |= bit;
+                            self.chunk_single_player[id_us] = u32::MAX;
+                            if !all_full && is_elig && self.eligible[id_us] == 0 {
+                                self.eligible[id_us] = 1;
+                            }
+                        } else if loaded.contains_key(&cp) {
+                            let id = self.chunk_pos.len() as u32;
+                            self.chunk_ids.insert(cp, id);
+                            self.chunk_pos.push(cp);
+                            self.chunk_single_player.push(p_idx as u32);
+                            if !all_full {
+                                self.eligible.push(u8::from(is_elig));
+                            }
+                            let base = self.mask_words.len();
+                            for _ in 0..stride {
+                                self.mask_words.push(0);
+                            }
+                            self.mask_words[base + word_off] = bit;
                         }
-                        let base = self.mask_words.len();
-                        self.mask_words.resize(base + stride, 0);
-                        self.mask_words[base + word_off] = bit;
                     }
                 }
             }
@@ -1300,12 +1547,33 @@ impl SpawningProximityIndex {
             } else {
                 ChunkNearLookup::UnloadedMayHaveNear
             }
-        } else if let Some(&id) = self.chunk_ids.get(&cp) {
-            ChunkNearLookup::Indexed(id)
-        } else if is_loaded() {
-            ChunkNearLookup::Empty
         } else {
-            ChunkNearLookup::UnloadedMayHaveNear
+            if self.has_overlapping_players {
+                if let Some(&id) = self.chunk_ids.get(&cp) {
+                    return ChunkNearLookup::Indexed(id);
+                }
+            }
+            if !self.isolated_sorted_x.is_empty() {
+                let cx = (cp.x << 4) as f64 + 8.0;
+                let cz = (cp.z << 4) as f64 + 8.0;
+                let iso = &self.isolated_sorted_x;
+                let start = iso.partition_point(|&(px, _, _)| px <= cx - 128.0);
+                for &(px, pz, p_idx) in &iso[start..] {
+                    let dx = cx - px;
+                    if dx <= -128.0 {
+                        break;
+                    }
+                    let dz = cz - pz;
+                    if dz.abs() < 128.0 && dx * dx + dz * dz < SPAWN_CHUNK_RANGE_SQR {
+                        return ChunkNearLookup::SinglePlayer(p_idx);
+                    }
+                }
+            }
+            if !self.has_overlapping_players || is_loaded() {
+                ChunkNearLookup::Empty
+            } else {
+                ChunkNearLookup::UnloadedMayHaveNear
+            }
         }
     }
 
@@ -1353,6 +1621,31 @@ impl SpawningProximityIndex {
         let n = self.num_players;
         if n == 0 {
             return None;
+        }
+        // O(1) single-owner chunk fast path: compute distance to the sole near player
+        // and prove optimality via the exact triangle inequality against `min_other_dist[idx]`
+        // (eliminating all `partition_point` binary-search fallbacks on scattered UHC players,
+        // even when `best > 128^2` such as high-altitude players).
+        let single = self.chunk_single_player[chunk_id as usize];
+        if single != u32::MAX {
+            let idx = single as usize;
+            let dx = self.xs[idx] - x;
+            let dy = self.ys[idx] - y;
+            let dz = self.zs[idx] - z;
+            let d = dx * dx + dy * dy + dz * dz;
+            if d <= MIN_SPAWN_DISTANCE_SQR || n == 1 {
+                return Some(d);
+            }
+            let gap = self.min_other_dist[idx];
+            let l1 = gap - (dx.abs() + dz.abs()) - 1e-6;
+            if l1 > 0.0 && d < l1 * l1 {
+                return Some(d);
+            }
+            let eucl = gap - (dx * dx + dz * dz).sqrt() - 1e-6;
+            if eucl > 0.0 && d < eucl * eucl {
+                return Some(d);
+            }
+            return self.nearest_player_distance_sqr_all_for_spawn_with_bound(x, y, z, d);
         }
         let mut best = f64::INFINITY;
         let checked_all = if self.stride == 1 {
@@ -1443,31 +1736,58 @@ impl SpawningProximityIndex {
         if safe_margin > 0.0 && best < safe_margin * safe_margin {
             return Some(best);
         }
-        self.nearest_player_distance_sqr_all_for_spawn(x, y, z)
+        self.nearest_player_distance_sqr_all_for_spawn_with_bound(x, y, z, best)
     }
 
-    /// Cache-friendly SoA exact fallback scan across all players (with the same
-    /// 24-block early reject and exact IEEE-754 distance formula).
+    /// O(log N + k) exact nearest-player scan using `sorted_x` pruned by `best`
+    /// (with the same 24-block early reject and exact IEEE-754 distance formula).
     #[inline]
-    fn nearest_player_distance_sqr_all_for_spawn(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        let n = self.num_players;
+    fn nearest_player_distance_sqr_all_for_spawn_with_bound(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        mut best: f64,
+    ) -> Option<f64> {
+        let sx = &self.sorted_x;
+        let n = sx.len();
         if n == 0 {
             return None;
         }
-        let mut best = {
-            let dx = self.xs[0] - x;
-            let dy = self.ys[0] - y;
-            let dz = self.zs[0] - z;
-            dx * dx + dy * dy + dz * dz
-        };
-        if best <= MIN_SPAWN_DISTANCE_SQR {
-            return Some(best);
+        let mid = sx.partition_point(|&(px, _, _, _)| px < x);
+        // Expand right from `mid`, stopping as soon as `(px - x)^2 >= best`.
+        let mut r = mid;
+        while r < n {
+            let (px, py, pz, _) = sx[r];
+            let dx = px - x;
+            let dx_sq = dx * dx;
+            if dx_sq >= best {
+                break;
+            }
+            let dy = py - y;
+            let dz = pz - z;
+            let d = dx_sq + dy * dy + dz * dz;
+            if d <= MIN_SPAWN_DISTANCE_SQR {
+                return Some(d);
+            }
+            if d < best {
+                best = d;
+            }
+            r += 1;
         }
-        for i in 1..n {
-            let dx = self.xs[i] - x;
-            let dy = self.ys[i] - y;
-            let dz = self.zs[i] - z;
-            let d = dx * dx + dy * dy + dz * dz;
+        // Expand left from `mid - 1`, stopping as soon as `(px - x)^2 >= best`.
+        let mut l = mid;
+        while l > 0 {
+            l -= 1;
+            let (px, py, pz, _) = sx[l];
+            let dx = px - x;
+            let dx_sq = dx * dx;
+            if dx_sq >= best {
+                break;
+            }
+            let dy = py - y;
+            let dz = pz - z;
+            let d = dx_sq + dy * dy + dz * dz;
             if d <= MIN_SPAWN_DISTANCE_SQR {
                 return Some(d);
             }
@@ -1595,74 +1915,240 @@ impl SpawnState {
         if let Some(pool) = pool
             && entries.len() >= 256
         {
-            struct CensusSlice {
-                mob_counts: [i32; MOB_CATEGORY_COUNT],
-                chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]>,
-                charges: Vec<(BlockPos, f64)>,
-            }
-            let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
-            let slice_len = entries.len().div_ceil(num_slices);
-            let slices: Vec<CensusSlice> = pool.map_indexed(num_slices, |si| {
-                let start = si * slice_len;
-                let slice = &entries[start..(start + slice_len).min(entries.len())];
-                let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
-                let mut local_chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> =
-                    FxHashMap::default();
-                let mut local_charges: Vec<(BlockPos, f64)> = Vec::new();
-                for e in slice {
-                    if e.removed {
-                        continue;
-                    }
-                    let beichen_player::entity::store::EntData::Mob(mob) = &e.data else {
-                        continue;
-                    };
-                    if mobs::is_persistent(e, mob) {
-                        continue;
-                    }
-                    let type_id = mob.type_id();
-                    let (category, has_cost) = types[type_id as usize];
-                    let Some(category) = category else {
-                        continue;
-                    };
-                    if category == MobCategory::Misc {
-                        continue;
-                    }
-                    let pos = BlockPos::new(
-                        e.pos.x.floor() as i32,
-                        e.pos.y.floor() as i32,
-                        e.pos.z.floor() as i32,
-                    );
-                    let cp = chunk_of(pos);
-                    if has_cost {
-                        let biome = full_resolution_biome_with_seed(level, pos, biome_seed);
-                        if let Some(cost) = mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
-                            if cost.charge != 0.0 {
-                                local_charges.push((pos, cost.charge));
+            if let Some(prox) = proximity {
+                // Fast parallel census with direct per-player accumulation: each worker
+                // resolves `prox.lookup_chunk(cp)` read-only into a tiny L1 `Vec<[i32; 7]>`
+                // (`players.len() * 28 B`), eliminating all worker `FxHashMap` allocations
+                // and serial `chunk_counts` HashMap merges.
+                struct DirectCensusSlice {
+                    mob_counts: [i32; MOB_CATEGORY_COUNT],
+                    player_counts: Vec<[i32; MOB_CATEGORY_COUNT]>,
+                    unloaded_fallback: Vec<(ChunkPos, u8)>,
+                    charges: Vec<(BlockPos, f64)>,
+                }
+                let n_players = players.len();
+                let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
+                let slice_len = entries.len().div_ceil(num_slices);
+                let slices: Vec<DirectCensusSlice> = pool.map_indexed(num_slices, |si| {
+                    let start = si * slice_len;
+                    let slice = &entries[start..(start + slice_len).min(entries.len())];
+                    let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
+                    let mut local_player_counts = vec![[0i32; MOB_CATEGORY_COUNT]; n_players];
+                    let mut local_unloaded: Vec<(ChunkPos, u8)> = Vec::new();
+                    let mut local_charges: Vec<(BlockPos, f64)> = Vec::new();
+                    let cached = beichen_world::state::CachedWorld4x4::new(&level.world);
+                    let mut zoom_memo = mc_worldgen::biome_manager::ZoomFiddleMemo::default();
+                    for e in slice {
+                        if e.removed {
+                            continue;
+                        }
+                        let beichen_player::entity::store::EntData::Mob(mob) = &e.data else {
+                            continue;
+                        };
+                        if mobs::is_persistent(e, mob) {
+                            continue;
+                        }
+                        let type_id = mob.type_id();
+                        let (category, has_cost) = types[type_id as usize];
+                        let Some(category) = category else {
+                            continue;
+                        };
+                        if category == MobCategory::Misc {
+                            continue;
+                        }
+                        let pos = BlockPos::new(
+                            e.pos.x.floor() as i32,
+                            e.pos.y.floor() as i32,
+                            e.pos.z.floor() as i32,
+                        );
+                        let cp = chunk_of(pos);
+                        if has_cost {
+                            let cost_biomes = &*BIOME_HAS_SPAWN_COST;
+                            let may_have_cost = if let Some(lc) = cached.chunk(cp) {
+                                let lx = (pos.x & 15) as usize;
+                                let ly = (pos.y & 15) as usize;
+                                let lz = (pos.z & 15) as usize;
+                                let inside = (2..=13).contains(&lx)
+                                    && (2..=13).contains(&ly)
+                                    && (2..=13).contains(&lz);
+                                if inside {
+                                    lc.chunk
+                                        .section_index(pos.y)
+                                        .and_then(|si| lc.chunk.sections[si].as_deref())
+                                        .is_some_and(|sec| {
+                                            sec.biomes.maybe_has(|b| {
+                                                cost_biomes.get(b as usize).copied().unwrap_or(false)
+                                            })
+                                        })
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if may_have_cost {
+                                let biome = full_resolution_biome_cached(
+                                    level,
+                                    &cached,
+                                    &mut zoom_memo,
+                                    pos,
+                                    biome_seed,
+                                );
+                                if let Some(cost) = mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
+                                    if cost.charge != 0.0 {
+                                        local_charges.push((pos, cost.charge));
+                                    }
+                                }
+                            }
+                        }
+                        let cat_idx = category.index();
+                        local_mob_counts[cat_idx] += 1;
+                        match prox.lookup_chunk(cp, || cached.chunk(cp).is_some()) {
+                            ChunkNearLookup::Indexed(chunk_id) => {
+                                prox.for_each_near_id(chunk_id, |p_idx| {
+                                    local_player_counts[p_idx][cat_idx] += 1;
+                                });
+                            }
+                            ChunkNearLookup::SinglePlayer(p_idx) => {
+                                local_player_counts[p_idx][cat_idx] += 1;
+                            }
+                            ChunkNearLookup::Empty => {}
+                            ChunkNearLookup::UnloadedMayHaveNear => {
+                                local_unloaded.push((cp, cat_idx as u8));
                             }
                         }
                     }
-                    local_chunk_counts
-                        .entry(cp)
-                        .or_insert([0; MOB_CATEGORY_COUNT])[category.index()] += 1;
-                    local_mob_counts[category.index()] += 1;
-                }
-                CensusSlice {
-                    mob_counts: local_mob_counts,
-                    chunk_counts: local_chunk_counts,
-                    charges: local_charges,
-                }
-            });
-            for slice in slices {
-                for (dst, src) in mob_counts.iter_mut().zip(slice.mob_counts) {
-                    *dst += src;
-                }
-                for (pos, charge) in slice.charges {
-                    spawn_potential.add_charge(pos, charge);
-                }
-                for (cp, counts) in slice.chunk_counts {
-                    let entry = chunk_counts.entry(cp).or_insert([0; MOB_CATEGORY_COUNT]);
-                    for (dst, src) in entry.iter_mut().zip(counts) {
+                    DirectCensusSlice {
+                        mob_counts: local_mob_counts,
+                        player_counts: local_player_counts,
+                        unloaded_fallback: local_unloaded,
+                        charges: local_charges,
+                    }
+                });
+                for slice in slices {
+                    for (dst, src) in mob_counts.iter_mut().zip(slice.mob_counts) {
                         *dst += src;
+                    }
+                    for (pos, charge) in slice.charges {
+                        spawn_potential.add_charge(pos, charge);
+                    }
+                    if let Some(local) = local.as_mut() {
+                        local.add_player_counts(&slice.player_counts);
+                    }
+                    if per_player {
+                        for (dst, src) in player_mob_counts_dense.iter_mut().zip(slice.player_counts.iter()) {
+                            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                                *d += *s;
+                            }
+                        }
+                    }
+                    for (cp, cat_idx) in slice.unloaded_fallback {
+                        chunk_counts.entry(cp).or_insert([0; MOB_CATEGORY_COUNT])[cat_idx as usize] += 1;
+                    }
+                }
+            } else {
+                struct CensusSlice {
+                    mob_counts: [i32; MOB_CATEGORY_COUNT],
+                    chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]>,
+                    charges: Vec<(BlockPos, f64)>,
+                }
+                let num_slices = pool.num_threads().min(entries.len().div_ceil(256)).max(1);
+                let slice_len = entries.len().div_ceil(num_slices);
+                let slices: Vec<CensusSlice> = pool.map_indexed(num_slices, |si| {
+                    let start = si * slice_len;
+                    let slice = &entries[start..(start + slice_len).min(entries.len())];
+                    let mut local_mob_counts = [0i32; MOB_CATEGORY_COUNT];
+                    let mut local_chunk_counts: FxHashMap<ChunkPos, [i32; MOB_CATEGORY_COUNT]> =
+                        FxHashMap::default();
+                    let mut local_charges: Vec<(BlockPos, f64)> = Vec::new();
+                    let cached = beichen_world::state::CachedWorld4x4::new(&level.world);
+                    let mut zoom_memo = mc_worldgen::biome_manager::ZoomFiddleMemo::default();
+                    for e in slice {
+                        if e.removed {
+                            continue;
+                        }
+                        let beichen_player::entity::store::EntData::Mob(mob) = &e.data else {
+                            continue;
+                        };
+                        if mobs::is_persistent(e, mob) {
+                            continue;
+                        }
+                        let type_id = mob.type_id();
+                        let (category, has_cost) = types[type_id as usize];
+                        let Some(category) = category else {
+                            continue;
+                        };
+                        if category == MobCategory::Misc {
+                            continue;
+                        }
+                        let pos = BlockPos::new(
+                            e.pos.x.floor() as i32,
+                            e.pos.y.floor() as i32,
+                            e.pos.z.floor() as i32,
+                        );
+                        let cp = chunk_of(pos);
+                        if has_cost {
+                            let cost_biomes = &*BIOME_HAS_SPAWN_COST;
+                            let may_have_cost = if let Some(lc) = cached.chunk(cp) {
+                                let lx = (pos.x & 15) as usize;
+                                let ly = (pos.y & 15) as usize;
+                                let lz = (pos.z & 15) as usize;
+                                let inside = (2..=13).contains(&lx)
+                                    && (2..=13).contains(&ly)
+                                    && (2..=13).contains(&lz);
+                                if inside {
+                                    lc.chunk
+                                        .section_index(pos.y)
+                                        .and_then(|si| lc.chunk.sections[si].as_deref())
+                                        .is_some_and(|sec| {
+                                            sec.biomes.maybe_has(|b| {
+                                                cost_biomes.get(b as usize).copied().unwrap_or(false)
+                                            })
+                                        })
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if may_have_cost {
+                                let biome = full_resolution_biome_cached(
+                                    level,
+                                    &cached,
+                                    &mut zoom_memo,
+                                    pos,
+                                    biome_seed,
+                                );
+                                if let Some(cost) = mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
+                                    if cost.charge != 0.0 {
+                                        local_charges.push((pos, cost.charge));
+                                    }
+                                }
+                            }
+                        }
+                        local_chunk_counts
+                            .entry(cp)
+                            .or_insert([0; MOB_CATEGORY_COUNT])[category.index()] += 1;
+                        local_mob_counts[category.index()] += 1;
+                    }
+                    CensusSlice {
+                        mob_counts: local_mob_counts,
+                        chunk_counts: local_chunk_counts,
+                        charges: local_charges,
+                    }
+                });
+                for slice in slices {
+                    for (dst, src) in mob_counts.iter_mut().zip(slice.mob_counts) {
+                        *dst += src;
+                    }
+                    for (pos, charge) in slice.charges {
+                        spawn_potential.add_charge(pos, charge);
+                    }
+                    for (cp, counts) in slice.chunk_counts {
+                        let entry = chunk_counts.entry(cp).or_insert([0; MOB_CATEGORY_COUNT]);
+                        for (dst, src) in entry.iter_mut().zip(counts) {
+                            *dst += src;
+                        }
                     }
                 }
             }
@@ -1737,6 +2223,24 @@ impl SpawnState {
                                     *target += count;
                                 }
                             });
+                        }
+                        continue;
+                    }
+                    ChunkNearLookup::SinglePlayer(p_idx) => {
+                        if let Some(local) = local.as_mut() {
+                            if local.player_mob_counts.len() < players.len() {
+                                local.player_mob_counts.resize(players.len(), [0; MOB_CATEGORY_COUNT]);
+                            }
+                            let target = &mut local.player_mob_counts[p_idx];
+                            for (t, c) in target.iter_mut().zip(counts) {
+                                *t += c;
+                            }
+                        }
+                        if per_player {
+                            let target = &mut player_mob_counts_dense[p_idx];
+                            for (target, count) in target.iter_mut().zip(counts) {
+                                *target += count;
+                            }
                         }
                         continue;
                     }
@@ -1820,8 +2324,20 @@ impl SpawnState {
     }
 
     /// Read-only `SpawnState.canSpawn` for Tier 2 parallel candidate filtering.
-    fn can_spawn_readonly(&self, type_id: u16, test_pos: BlockPos, level: &Level) -> bool {
-        match spawn_cost_at(level, type_id, test_pos) {
+    fn can_spawn_readonly_cached(
+        &self,
+        type_id: u16,
+        test_pos: BlockPos,
+        level: &Level,
+        cached: &beichen_world::state::CachedWorld4x4<'_>,
+        zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+        biome_seed: i64,
+    ) -> bool {
+        if !SPAWN_TYPE_DATA[type_id as usize].1 {
+            return true;
+        }
+        let biome = full_resolution_biome_cached(level, cached, zoom_memo, test_pos, biome_seed);
+        match mob_spawns_for_biome(biome).mob_spawn_cost(type_id) {
             None => true,
             Some(cost) => {
                 self.spawn_potential.potential_energy_change(test_pos, cost.charge)
@@ -1840,6 +2356,29 @@ impl SpawnState {
         proximity: &SpawningProximityIndex,
         knobs: &SpawnKnobs,
     ) -> (bool, i32) {
+        let single = proximity.chunk_single_player[chunk_id as usize];
+        if single != u32::MAX {
+            let idx = single as usize;
+            let cat = category.index();
+            if knobs.per_player_mob_spawns {
+                let limit = knobs.spawn_limits[cat];
+                let count = self
+                    .player_mob_counts_dense
+                    .get(idx)
+                    .map(|c| c[cat])
+                    .unwrap_or(0);
+                let diff = limit - count;
+                return (diff > 0, diff);
+            } else {
+                let limit = category.max_instances_per_chunk();
+                let can = self
+                    .local_mob_cap_calculator
+                    .as_ref()
+                    .map(|l| l.player_mob_counts.get(idx).is_none_or(|c| c[cat] < limit))
+                    .unwrap_or(true);
+                return (can, i32::MAX);
+            }
+        }
         let words = proximity.chunk_words(chunk_id);
         if knobs.per_player_mob_spawns {
             let limit = knobs.spawn_limits[category.index()];
@@ -1976,6 +2515,20 @@ impl SpawnState {
                     }
                     handled = true;
                 }
+                ChunkNearLookup::SinglePlayer(idx) => {
+                    if let Some(local) = self.local_mob_cap_calculator.as_mut() {
+                        local.add_mob_player(idx, category, players.len());
+                    } else {
+                        let cat = category.index();
+                        if let Some(counts) = self.player_mob_counts_dense.get_mut(idx) {
+                            counts[cat] += 1;
+                        }
+                        if let Some(counts) = self.player_mob_counts.get_mut(&players[idx].eid) {
+                            counts[cat] += 1;
+                        }
+                    }
+                    handled = true;
+                }
                 ChunkNearLookup::Empty => {
                     handled = true;
                 }
@@ -2028,6 +2581,57 @@ static SPAWN_TYPE_DATA: LazyLock<Box<[(Option<MobCategory>, bool)]>> = LazyLock:
             (category, has_cost)
         })
         .collect()
+});
+
+/// Data-driven per-category flag: true iff ANY biome-table naturally-spawnable
+/// entity type in that category has `can_spawn_far_from_player == true`.
+///
+/// Only `Creature` animals have `can_spawn_far_from_player == true` in biome
+/// tables (`pillager` only appears in `pillager_outpost` structure overrides),
+/// so on worlds without structure starts — and on every chunk without structure
+/// references — `Monster` and every ambient/water category can reject out-of-range
+/// positions before any block read, biome zoom, or pack walk.
+static BIOME_CAT_HAS_FAR_SPAWNER: LazyLock<[bool; MOB_CATEGORY_COUNT]> = LazyLock::new(|| {
+    let mut flags = [false; MOB_CATEGORY_COUNT];
+    for settings in mc_worldgen::mob_spawns::biome_mob_spawns() {
+        for cat in MobCategory::SPAWNING_CATEGORIES {
+            if flags[cat.index()] {
+                continue;
+            }
+            if settings.mobs(cat).iter().any(|sd| {
+                if !EntityType(sd.type_id).record().can_spawn_far_from_player {
+                    return false;
+                }
+                // Cross-category biome entries (e.g. `minecraft:ocelot`, whose
+                // `EntityType` category is `Creature`, listed in `jungle`'s
+                // `Monster` table) are validated against `mobsAt(actual_cat)`
+                // by `is_valid_spawn_position_for_type`; unless `actual_cat`'s
+                // table also contains `sd`, the entry can never pass validation
+                // without a structure override.
+                match category_of_type(sd.type_id) {
+                    Some(actual_cat) if actual_cat == cat => true,
+                    Some(actual_cat) => settings.mobs(actual_cat).iter().any(|e| e == sd),
+                    None => false,
+                }
+            }) {
+                flags[cat.index()] = true;
+            }
+        }
+    }
+    flags
+});
+
+static BIOME_HAS_SPAWN_COST: LazyLock<Box<[bool]>> = LazyLock::new(|| {
+    mc_worldgen::mob_spawns::biome_mob_spawns()
+        .iter()
+        .map(|s| {
+            SPAWN_TYPE_DATA
+                .iter()
+                .enumerate()
+                .any(|(id, &(_, has_cost))| has_cost && s.mob_spawn_cost(id as u16).is_some())
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 });
 
 fn spawn_cost_at(level: &Level, type_id: u16, pos: BlockPos) -> Option<mc_worldgen::mob_spawns::MobSpawnCost> {
@@ -3043,18 +3647,73 @@ struct SpawnEnv<'a> {
     peaceful: bool,
     overworld_clock: i64,
     despawn_ranges: beichen_paper::DespawnRanges,
+    biome_seed: i64,
+    sky_darken: i32,
+    hard_despawn_dist: [f64; MOB_CATEGORY_COUNT],
+    hard_despawn_dist_sq: [f64; MOB_CATEGORY_COUNT],
+    cat_has_far: [bool; MOB_CATEGORY_COUNT],
+    has_structure_starts: bool,
 }
 
 impl<'a> SpawnEnv<'a> {
     fn from_host(server: &'a beichen_state::ServerState, level_id: LevelId) -> Self {
+        let level = server.level(level_id);
+        let despawn_ranges = server.level_knobs(level_id).paper_world.despawn_ranges;
+        let mut hard_despawn_dist = [0.0f64; MOB_CATEGORY_COUNT];
+        let mut hard_despawn_dist_sq = [0.0f64; MOB_CATEGORY_COUNT];
+        for cat in MobCategory::ALL {
+            let d = despawn_ranges.hard_distance(cat.name(), cat.despawn_distance() as f64);
+            hard_despawn_dist[cat.index()] = d;
+            hard_despawn_dist_sq[cat.index()] = d * d;
+        }
+        let mut has_structure_starts = false;
+        let mut cat_has_far = *BIOME_CAT_HAS_FAR_SPAWNER;
+        if let Some(g) = level.world.generator.as_ref() {
+            if g.cache.has_nonempty_refs() {
+                let registry = level.worldgen_data.structure_registry();
+                g.cache.with_published_ref_ids(|ref_ids| {
+                    if ref_ids.contains("minecraft:fortress") {
+                        has_structure_starts = true;
+                        if mc_worldgen::structure::structures::nether_fortress::fortress_enemies()
+                            .iter()
+                            .any(|sd| EntityType(sd.type_id).record().can_spawn_far_from_player)
+                        {
+                            cat_has_far[MobCategory::Monster.index()] = true;
+                        }
+                    }
+                    for id in ref_ids {
+                        if let Some(entry) = registry.structure(id) {
+                            for cat in MobCategory::SPAWNING_CATEGORIES {
+                                if let Some(over) = entry.settings.spawn_override(cat) {
+                                    has_structure_starts = true;
+                                    if !cat_has_far[cat.index()]
+                                        && over.spawns.iter().any(|sd| {
+                                            EntityType(sd.type_id).record().can_spawn_far_from_player
+                                        })
+                                    {
+                                        cat_has_far[cat.index()] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
         Self {
-            level: server.level(level_id),
+            level,
             spawn_block: server.spawn_block(),
             players: &server.players().players,
             weather_thunder: server.core().weather_thunder,
             peaceful: server.core().config.difficulty_id() == 0,
             overworld_clock: server.overworld().world.level_dat.time_of_day,
-            despawn_ranges: server.level_knobs(level_id).paper_world.despawn_ranges,
+            despawn_ranges,
+            biome_seed: mc_worldgen::biome_manager::obfuscate_seed(level.world.level_dat.seed),
+            sky_darken: sky_darken_of(&level.world),
+            hard_despawn_dist,
+            hard_despawn_dist_sq,
+            cat_has_far,
+            has_structure_starts,
         }
     }
 }
@@ -3103,21 +3762,6 @@ struct ParallelSpawnCandidate {
     _yaw: f32,
 }
 
-#[derive(Default)]
-struct ParallelSpawnBatch {
-    candidates: Vec<ParallelSpawnCandidate>,
-    chunks_tried: u64,
-    candidates_tried: u64,
-    passed_distance: u64,
-    passed_validity: u64,
-    passed_charge: u64,
-    validity_fails: [u64; 7],
-    #[cfg(feature = "fleet-profile")]
-    fork_ns: u64,
-    #[cfg(feature = "fleet-profile")]
-    caps_checked: u64,
-}
-
 /// Tier 2 fork-join natural spawner.
 ///
 /// Fans out the read-only per-chunk candidate walk across `pool` in 64-chunk
@@ -3147,165 +3791,343 @@ fn tick_level_parallel(
 
     #[cfg(feature = "fleet-profile")]
     let _prof_fork = spawn_profile::Timer::start(spawn_profile::FORK_CANDIDATES);
-    let batches: Vec<ParallelSpawnBatch> = {
+    let num_batches = chunks.len().div_ceil(64);
+    let num_workers = pool.num_threads().max(1);
+    struct SpawnWorkerAcc {
+        chunks_tried: u64,
+        candidates_tried: u64,
+        passed_distance: u64,
+        passed_validity: u64,
+        passed_charge: u64,
+        #[cfg(feature = "fleet-profile")]
+        caps_checked: u64,
+        validity_fails: [u64; 7],
+        #[cfg(feature = "fleet-profile")]
+        fork_ns: u64,
+        #[cfg(feature = "fleet-profile")]
+        tiles_run: u64,
+        candidates: Vec<ParallelSpawnCandidate>,
+        spans: Vec<(usize, usize, usize)>,
+    }
+    let worker_results: Vec<std::sync::Mutex<Option<SpawnWorkerAcc>>> =
+        (0..num_workers).map(|_| std::sync::Mutex::new(None)).collect();
+
+    {
         let env = SpawnEnv::from_host(server, level_id);
         let state_ref: &SpawnState = &*state;
         let level_min_y = min_y(env.level);
 
-        let num_batches = chunks.len().div_ceil(64);
-        pool.map_indexed(num_batches, |batch_idx| {
-            #[cfg(feature = "fleet-profile")]
-            let prof_batch_t0 = std::time::Instant::now();
-            let base_chunk_idx = batch_idx * 64;
-            let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
-            let cached = beichen_world::state::CachedWorld4x4::new(&env.level.world);
-            let mut out = ParallelSpawnBatch::default();
-                    for (local_idx, &(cp, chunk_id)) in batch.iter().enumerate() {
-                        if !can_spawn_entities_in_chunk(&env, level_id, cp) {
+        struct SpawnWorkerState<'a> {
+            worker_id: usize,
+            cached: beichen_world::state::CachedWorld4x4<'a>,
+            zoom_memo: mc_worldgen::biome_manager::ZoomFiddleMemo,
+            et_cache: [(ChunkPos, bool); 4],
+            et_cursor: usize,
+            acc: Option<SpawnWorkerAcc>,
+            out_slots: &'a [std::sync::Mutex<Option<SpawnWorkerAcc>>],
+        }
+        impl Drop for SpawnWorkerState<'_> {
+            fn drop(&mut self) {
+                if let Some(acc) = self.acc.take() {
+                    *self.out_slots[self.worker_id]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(acc);
+                }
+            }
+        }
+
+        pool.for_each_index_with_init(
+            num_batches,
+            |worker_id| SpawnWorkerState {
+                worker_id,
+                cached: beichen_world::state::CachedWorld4x4::new(&env.level.world),
+                zoom_memo: mc_worldgen::biome_manager::ZoomFiddleMemo::default(),
+                et_cache: [(ChunkPos::new(i32::MIN, i32::MIN), false); 4],
+                et_cursor: 0,
+                acc: Some(SpawnWorkerAcc {
+                    chunks_tried: 0,
+                    candidates_tried: 0,
+                    passed_distance: 0,
+                    passed_validity: 0,
+                    passed_charge: 0,
+                    #[cfg(feature = "fleet-profile")]
+                    caps_checked: 0,
+                    validity_fails: [0; 7],
+                    #[cfg(feature = "fleet-profile")]
+                    fork_ns: 0,
+                    #[cfg(feature = "fleet-profile")]
+                    tiles_run: 0,
+                    candidates: Vec::new(),
+                    spans: Vec::new(),
+                }),
+                out_slots: &worker_results,
+            },
+            |ws, batch_idx| {
+                #[cfg(feature = "fleet-profile")]
+                let prof_batch_t0 = std::time::Instant::now();
+                let base_chunk_idx = batch_idx * 64;
+                let batch = &chunks[base_chunk_idx..(base_chunk_idx + 64).min(chunks.len())];
+                let cached = &ws.cached;
+                let zoom_memo = &mut ws.zoom_memo;
+                let et_cache = &mut ws.et_cache;
+                let et_cursor = &mut ws.et_cursor;
+                let out = ws.acc.as_mut().expect("active spawn worker acc");
+                let cand_start = out.candidates.len();
+                let mut active: [std::mem::MaybeUninit<(
+                    usize,
+                    ChunkPos,
+                    u32,
+                    &beichen_world::state::LoadedChunk,
+                )>; 64] = [const { std::mem::MaybeUninit::uninit() }; 64];
+                let mut active_len = 0usize;
+                for (local_idx, &(cp, chunk_id)) in batch.iter().enumerate() {
+                    let cx0 = cp.x << 4;
+                    let cz0 = cp.z << 4;
+                    if !env.level.border.is_within(BlockPos::new(cx0, 0, cz0))
+                        || !env.level.border.is_within(BlockPos::new(cx0 + 15, 0, cz0 + 15))
+                    {
+                        continue;
+                    }
+                    if !env.level.world.is_entity_ticking(cp) {
+                        continue;
+                    }
+                    let Some(lc) = env.level.world.chunk(cp) else {
+                        continue;
+                    };
+                    if !lc.is_ticking() {
+                        continue;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let hm_ptr = lc.chunk.heightmaps[heightmaps::WORLD_SURFACE]
+                            .raw()
+                            .as_ptr() as *const i8;
+                        _mm_prefetch(hm_ptr, _MM_HINT_T0);
+                        let sec_ptr = lc.chunk.sections.as_ptr() as *const i8;
+                        _mm_prefetch(sec_ptr, _MM_HINT_T0);
+                    }
+                    active[active_len].write((local_idx, cp, chunk_id, lc));
+                    active_len += 1;
+                }
+                for slot in &active[..active_len] {
+                    // SAFETY: `active[0..active_len]` were initialized above.
+                    let &(local_idx, cp, chunk_id, lc) = unsafe { slot.assume_init_ref() };
+                    let home_chunk = &lc.chunk;
+                    let world_surface = &home_chunk.heightmaps[heightmaps::WORLD_SURFACE];
+                    out.chunks_tried += 1;
+                    let chunk_seed = base_seed.wrapping_add(
+                        ((base_chunk_idx + local_idx) as i64)
+                            .wrapping_mul(0x517c_c1b7_2722_0a95u64 as i64),
+                    );
+                    let mut chunk_rng = LegacyRandomSource::new(chunk_seed);
+                    let cat_has_far = &env.cat_has_far;
+                    let single_player = proximity.chunk_single_player[chunk_id as usize];
+
+                    for &category in categories {
+                        #[cfg(feature = "fleet-profile")]
+                        {
+                            out.caps_checked += 1;
+                        }
+                        let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_near(
+                            category, chunk_id, proximity, knobs,
+                        );
+                        if !can_spawn {
                             continue;
                         }
-                        out.chunks_tried += 1;
-                        let chunk_seed = base_seed.wrapping_add(
-                            ((base_chunk_idx + local_idx) as i64)
-                                .wrapping_mul(0x517c_c1b7_2722_0a95u64 as i64),
-                        );
-                        let mut chunk_rng = LegacyRandomSource::new(chunk_seed);
-
-                        for &category in categories {
-                            #[cfg(feature = "fleet-profile")]
+                        let start = random_pos_within(level_min_y, cp, world_surface, &mut chunk_rng);
+                        if start.y < level_min_y + 1 {
+                            continue;
+                        }
+                        let cat_idx = category.index();
+                        let y_start = start.y;
+                        let y_start_f = y_start as f64;
+                        let has_far = cat_has_far[cat_idx];
+                        let hard_d = env.hard_despawn_dist[cat_idx];
+                        let hard_d_sq = env.hard_despawn_dist_sq[cat_idx];
+                        if !has_far {
+                            if y_start_f < proximity.min_player_y - hard_d
+                                || y_start_f > proximity.max_player_y + hard_d
                             {
-                                out.caps_checked += 1;
-                            }
-                            let (can_spawn, max_spawns) = state_ref.chunk_cap_readonly_near(
-                                category, chunk_id, proximity, knobs,
-                            );
-                            if !can_spawn {
                                 continue;
                             }
-                            let Some(start) = get_random_pos_within(env.level, cp, &mut chunk_rng)
-                            else {
-                                continue;
-                            };
-                            if start.y < level_min_y + 1 {
-                                continue;
-                            }
-                            if cached.block_state(start).physics().is_redstone_conductor {
-                                continue;
-                            }
-                            let y_start = start.y;
-                            let mut cluster_size = 0;
-                            'groups: for group_idx in 0u8..3 {
-                                let mut x = start.x;
-                                let mut z = start.z;
-                                let mut current: Option<SpawnerData> = None;
-                                let mut max = mth_ceil(chunk_rng.next_float() * 4.0);
-                                let mut ll = 0;
-                                while ll < max {
-                                    ll += 1;
-                                    x += chunk_rng.next_int_bound(6) - chunk_rng.next_int_bound(6);
-                                    z += chunk_rng.next_int_bound(6) - chunk_rng.next_int_bound(6);
-                                    let pos = BlockPos::new(x, y_start, z);
-                                    out.candidates_tried += 1;
-                                    let xx = x as f64 + 0.5;
-                                    let zz = z as f64 + 0.5;
-                                    let Some(nearest) = proximity.nearest_player_distance_sqr_for_spawn(
-                                        cp,
-                                        chunk_id,
-                                        xx,
-                                        y_start as f64,
-                                        zz,
-                                    ) else {
-                                        continue;
-                                    };
-                                    if !is_right_distance_to_player_and_spawn_point(
-                                        &env, level_id, cp, pos, nearest,
-                                    ) {
+                            if single_player != u32::MAX {
+                                let sp = single_player as usize;
+                                if proximity.min_other_dist[sp] > 192.0 + hard_d {
+                                    let dy_s = proximity.ys[sp] - y_start_f;
+                                    if dy_s.abs() > hard_d {
                                         continue;
                                     }
-                                    out.passed_distance += 1;
-                                    let mut picked_here = false;
-                                    if current.is_none() {
-                                        let Some(next) = get_random_spawn_mob_at(
-                                            &env,
-                                            level_id,
-                                            category,
-                                            pos,
-                                            &mut chunk_rng,
-                                        ) else {
-                                            break;
-                                        };
-                                        current = Some(next);
-                                        max = sample_spawner_count(&next, &mut chunk_rng);
-                                        picked_here = true;
-                                    }
-                                    let data = current.expect("spawner data");
-                                    if let Err(stage) = is_valid_spawn_position_for_type_stage(
-                                        &env,
-                                        level_id,
-                                        category,
-                                        &data,
-                                        pos,
-                                        nearest,
-                                        &mut chunk_rng,
-                                        picked_here,
-                                    ) {
-                                        out.validity_fails[stage] += 1;
+                                    let dx_s = ((proximity.xs[sp] - (start.x as f64 + 0.5)).abs() - 20.0).max(0.0);
+                                    let dz_s = ((proximity.zs[sp] - (start.z as f64 + 0.5)).abs() - 20.0).max(0.0);
+                                    if dx_s * dx_s + dy_s * dy_s + dz_s * dz_s > hard_d_sq {
                                         continue;
-                                    }
-                                    out.passed_validity += 1;
-                                    if cached.chunk(cp).is_none() {
-                                        continue;
-                                    }
-                                    if !state_ref.can_spawn_readonly(data.type_id, pos, env.level) {
-                                        continue;
-                                    }
-                                    out.passed_charge += 1;
-                                    let yaw = chunk_rng.next_float() * 360.0;
-                                    let feet = Vec3::new(xx, y_start as f64, zz);
-                                    // Pre-filter instance spawn rules & obstruction read-only
-                                    // so doomed candidates never touch `summon_mob_raw`.
-                                    if !mob_instance_check_spawn_rules_host(
-                                        &env,
-                                        level_id,
-                                        data.type_id,
-                                        pos,
-                                    ) || !check_spawn_obstruction_host(
-                                        &env,
-                                        level_id,
-                                        data.type_id,
-                                        feet,
-                                    ) {
-                                        continue;
-                                    }
-                                    out.candidates.push(ParallelSpawnCandidate {
-                                        cp,
-                                        chunk_id,
-                                        category,
-                                        group_idx,
-                                        data,
-                                        pos,
-                                        nearest,
-                                        _yaw: yaw,
-                                    });
-                                    cluster_size += 1;
-                                    if cluster_size >= max_spawn_cluster_size(data.type_id)
-                                        || cluster_size >= max_spawns
-                                    {
-                                        break 'groups;
                                     }
                                 }
                             }
                         }
+                        let sec_y_opt = home_chunk
+                            .section_index(y_start)
+                            .and_then(|i| home_chunk.sections.get(i))
+                            .and_then(|s| s.as_deref());
+                        let start_state = match sec_y_opt {
+                            Some(sec) => sec.get_block(
+                                (start.x & 15) as usize,
+                                (y_start & 15) as usize,
+                                (start.z & 15) as usize,
+                            ),
+                            None => BlockState::AIR,
+                        };
+                        if start_state.physics().is_redstone_conductor {
+                            continue;
+                        }
+                        let sec_below_opt = if (y_start - 1) >> 4 == y_start >> 4 {
+                            sec_y_opt
+                        } else {
+                            home_chunk
+                                .section_index(y_start - 1)
+                                .and_then(|i| home_chunk.sections.get(i))
+                                .and_then(|s| s.as_deref())
+                        };
+                        let mut cluster_size = 0;
+                        'groups: for group_idx in 0u8..3 {
+                            let mut x = start.x;
+                            let mut z = start.z;
+                            let mut current: Option<SpawnerData> = None;
+                            let mut max = mth_ceil(chunk_rng.next_float() * 4.0);
+                            let mut ll = 0;
+                            while ll < max {
+                                ll += 1;
+                                x += chunk_rng.next_int_bound(6) - chunk_rng.next_int_bound(6);
+                                z += chunk_rng.next_int_bound(6) - chunk_rng.next_int_bound(6);
+                                let pos = BlockPos::new(x, y_start, z);
+                                out.candidates_tried += 1;
+                                let xx = x as f64 + 0.5;
+                                let zz = z as f64 + 0.5;
+                                let Some(nearest) = proximity.nearest_player_distance_sqr_for_spawn(
+                                    cp,
+                                    chunk_id,
+                                    xx,
+                                    y_start_f,
+                                    zz,
+                                ) else {
+                                    continue;
+                                };
+                                if nearest <= MIN_SPAWN_DISTANCE_SQR {
+                                    continue;
+                                }
+                                if !has_far && nearest > hard_d_sq {
+                                    out.validity_fails[1] += 1;
+                                    continue;
+                                }
+                                if !is_right_distance_to_player_and_spawn_point_cached(
+                                    &env, cached, et_cache, et_cursor, level_id, cp, pos, nearest,
+                                ) {
+                                    continue;
+                                }
+                                out.passed_distance += 1;
+                                let mut picked_here = false;
+                                if current.is_none() {
+                                    let Some(next) = get_random_spawn_mob_at_cached(
+                                        &env,
+                                        cached,
+                                        zoom_memo,
+                                        cp,
+                                        home_chunk,
+                                        category,
+                                        pos,
+                                        &mut chunk_rng,
+                                    ) else {
+                                        break;
+                                    };
+                                    current = Some(next);
+                                    max = sample_spawner_count(&next, &mut chunk_rng);
+                                    picked_here = true;
+                                }
+                                let data = current.expect("spawner data");
+                                if let Err(stage) = is_valid_spawn_position_for_type_cached(
+                                    &env,
+                                    cached,
+                                    zoom_memo,
+                                    level_id,
+                                    cp,
+                                    home_chunk,
+                                    sec_y_opt,
+                                    sec_below_opt,
+                                    category,
+                                    &data,
+                                    pos,
+                                    nearest,
+                                    &mut chunk_rng,
+                                    picked_here,
+                                ) {
+                                    out.validity_fails[stage] += 1;
+                                    continue;
+                                }
+                                out.passed_validity += 1;
+                                if !state_ref.can_spawn_readonly_cached(
+                                    data.type_id,
+                                    pos,
+                                    env.level,
+                                    cached,
+                                    zoom_memo,
+                                    env.biome_seed,
+                                ) {
+                                    continue;
+                                }
+                                out.passed_charge += 1;
+                                let yaw = chunk_rng.next_float() * 360.0;
+                                let feet = Vec3::new(xx, y_start_f, zz);
+                                if !mob_instance_check_spawn_rules_cached(
+                                    &env,
+                                    cached,
+                                    cp,
+                                    home_chunk,
+                                    data.type_id,
+                                    pos,
+                                ) || !check_spawn_obstruction_cached(
+                                    &env,
+                                    cached,
+                                    data.type_id,
+                                    feet,
+                                    true,
+                                ) {
+                                    continue;
+                                }
+                                out.candidates.push(ParallelSpawnCandidate {
+                                    cp,
+                                    chunk_id,
+                                    category,
+                                    group_idx,
+                                    data,
+                                    pos,
+                                    nearest,
+                                    _yaw: yaw,
+                                });
+                                cluster_size += 1;
+                                if cluster_size >= max_spawn_cluster_size(data.type_id)
+                                    || cluster_size >= max_spawns
+                                {
+                                    break 'groups;
+                                }
+                            }
+                        }
                     }
-                    #[cfg(feature = "fleet-profile")]
-                    {
-                        out.fork_ns = prof_batch_t0.elapsed().as_nanos() as u64;
-                    }
-                    out
-        })
-    };
+                }
+                let cand_end = out.candidates.len();
+                if cand_end > cand_start {
+                    out.spans.push((batch_idx, cand_start, cand_end));
+                }
+                #[cfg(feature = "fleet-profile")]
+                {
+                    out.fork_ns += prof_batch_t0.elapsed().as_nanos() as u64;
+                    out.tiles_run += 1;
+                }
+            },
+        );
+    }
 
-    // Serial join: fold stats and summon surviving candidates in exact chunk order
+    // Serial join: fold stats and summon surviving candidates in exact tile / chunk order
     // while enforcing live local / per-player mobcaps and spawn-cost charges.
     let mut chunks_tried = 0u64;
     let mut candidates_tried = 0u64;
@@ -3329,24 +4151,39 @@ fn tick_level_parallel(
     let mut chunk_cat_ok = false;
     let mut group_stopped = false;
 
-    for batch in batches {
+    let worker_accs: Vec<Option<SpawnWorkerAcc>> = worker_results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let mut ordered_spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (wid, acc_opt) in worker_accs.iter().enumerate() {
+        let Some(acc) = acc_opt else {
+            continue;
+        };
         #[cfg(feature = "fleet-profile")]
         {
-            spawn_profile::add(spawn_profile::CAPS_CHECKED, batch.caps_checked, 0);
-            spawn_profile::add(spawn_profile::CANDIDATES, batch.candidates_tried, 0);
-            spawn_profile::add(spawn_profile::CHUNKS_TRIED_COUNT, batch.chunks_tried, 0);
-            spawn_profile::add(spawn_profile::FORK_WORKER_CPU, 1, batch.fork_ns);
+            spawn_profile::add(spawn_profile::CAPS_CHECKED, acc.caps_checked, 0);
+            spawn_profile::add(spawn_profile::CANDIDATES, acc.candidates_tried, 0);
+            spawn_profile::add(spawn_profile::CHUNKS_TRIED_COUNT, acc.chunks_tried, 0);
+            spawn_profile::add(spawn_profile::FORK_WORKER_CPU, acc.tiles_run, acc.fork_ns);
         }
-        chunks_tried += batch.chunks_tried;
-        candidates_tried += batch.candidates_tried;
-        passed_distance += batch.passed_distance;
-        passed_validity += batch.passed_validity;
-        passed_charge += batch.passed_charge;
+        chunks_tried += acc.chunks_tried;
+        candidates_tried += acc.candidates_tried;
+        passed_distance += acc.passed_distance;
+        passed_validity += acc.passed_validity;
+        passed_charge += acc.passed_charge;
         for i in 0..7 {
-            validity_fails[i] += batch.validity_fails[i];
+            validity_fails[i] += acc.validity_fails[i];
         }
+        for &(batch_idx, s, e) in &acc.spans {
+            ordered_spans.push((batch_idx, wid, s, e));
+        }
+    }
+    ordered_spans.sort_unstable_by_key(|&(batch_idx, _, _, _)| batch_idx);
 
-        for cand in batch.candidates {
+    for (_batch_idx, wid, s, e) in ordered_spans {
+        let cands = &worker_accs[wid].as_ref().expect("worker acc").candidates[s..e];
+        for cand in cands {
             let key = (cand.cp, cand.category);
             if cur_key != Some(key) {
                 cur_key = Some(key);
@@ -3389,7 +4226,11 @@ fn tick_level_parallel(
                 chunk_cat_ok = false;
                 continue;
             };
-            if !is_valid_position_for_mob(server, level_id, eid, cand.data.type_id, cand.nearest) {
+            // `mob_instance_check_spawn_rules` and `check_spawn_obstruction` were
+            // already verified at this exact read-only position in `fork_candidates`;
+            // natural spawns do not mutate world blocks, so only the entity-specific
+            // `remove_when_far_away` check remains.
+            if !is_valid_far_distance_for_mob(server, level_id, eid, cand.data.type_id, cand.nearest) {
                 server.remove_entity(eid);
                 continue;
             }
@@ -3995,7 +4836,8 @@ fn is_in_nether_fortress_bounds<H: SpawnHost + ?Sized>(
     }
     let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
     let level = server.host_level(level_id);
-    if level.world.block_state(below).block().name() != "minecraft:nether_bricks" {
+    let below_state = level.world.block_state(below);
+    if spawn_block_flags(below_state) & SBF_NETHER_BRICKS == 0 {
         return false;
     }
     // `structureManager.registryAccess().lookupOrThrow(Registries.STRUCTURE)
@@ -4007,6 +4849,599 @@ fn is_in_nether_fortress_bounds<H: SpawnHost + ?Sized>(
         }
         None => false,
     }
+}
+
+/// Cached worker variant of [`is_right_distance_to_player_and_spawn_point`].
+#[inline]
+fn is_right_distance_to_player_and_spawn_point_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    et_cache: &mut [(ChunkPos, bool); 4],
+    et_cursor: &mut usize,
+    level_id: LevelId,
+    chunk: ChunkPos,
+    pos: BlockPos,
+    nearest_player_distance_sqr: f64,
+) -> bool {
+    if nearest_player_distance_sqr <= MIN_SPAWN_DISTANCE_SQR {
+        return false;
+    }
+    if level_id == LevelId::OVERWORLD {
+        let spawn = env.spawn_block;
+        let dx = spawn.x as f64 + 0.5 - (pos.x as f64 + 0.5);
+        let dy = spawn.y as f64 + 0.5 - pos.y as f64;
+        let dz = spawn.z as f64 + 0.5 - (pos.z as f64 + 0.5);
+        if dx * dx + dy * dy + dz * dz < MIN_SPAWN_DISTANCE_SQR {
+            return false;
+        }
+    }
+    let pos_chunk = chunk_of(pos);
+    if pos_chunk == chunk {
+        return true;
+    }
+    for &(c, ok) in et_cache.iter() {
+        if c == pos_chunk {
+            return ok;
+        }
+    }
+    let cx = pos_chunk.x << 4;
+    let cz = pos_chunk.z << 4;
+    let ok = env.level.border.is_within(BlockPos::new(cx, 0, cz))
+        && env.level.border.is_within(BlockPos::new(cx + 15, 0, cz + 15))
+        && env.level.world.is_entity_ticking(pos_chunk)
+        && cached.chunk(pos_chunk).is_some_and(|lc| lc.is_ticking());
+    et_cache[*et_cursor & 3] = (pos_chunk, ok);
+    *et_cursor = et_cursor.wrapping_add(1);
+    ok
+}
+
+#[inline]
+pub(crate) fn chunk_biome_at(chunk: &mc_world::Chunk, pos: BlockPos) -> Option<u16> {
+    let idx = chunk.section_index(pos.y)?;
+    let Some(section) = chunk.sections.get(idx)?.as_ref() else {
+        return Some(mc_world::biome_plains());
+    };
+    Some(section.biomes.get(
+        (pos.x & 15) as usize,
+        (pos.y & 15) as usize,
+        (pos.z & 15) as usize,
+    ))
+}
+
+#[inline]
+fn biome_at_cached(
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    pos: BlockPos,
+) -> u16 {
+    let cp = chunk_of(pos);
+    let chunk = if cp == home_cp {
+        Some(home_chunk)
+    } else {
+        cached.chunk(cp).map(|lc| &lc.chunk)
+    };
+    chunk
+        .and_then(|c| chunk_biome_at(c, pos))
+        .unwrap_or_else(plains_biome)
+}
+
+const BIOME_TAG_REDUCED_WATER_AMBIENT: u8 = 1 << 0;
+const BIOME_TAG_SURFACE_SLIME: u8 = 1 << 1;
+const BIOME_TAG_MORE_DROWNED: u8 = 1 << 2;
+
+static BIOME_SPAWN_TAGS: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let mut max_id = 0usize;
+    let tags = [
+        ("minecraft:reduced_water_ambient_spawns", BIOME_TAG_REDUCED_WATER_AMBIENT),
+        ("minecraft:allows_surface_slime_spawns", BIOME_TAG_SURFACE_SLIME),
+        ("minecraft:more_frequent_drowned_spawns", BIOME_TAG_MORE_DROWNED),
+    ];
+    for (tag, _) in tags {
+        if let Some(ids) = mc_data::tags::sorted("minecraft:worldgen/biome", tag) {
+            if let Some(&last) = ids.last() {
+                max_id = max_id.max(last as usize + 1);
+            }
+        }
+    }
+    let mut table = vec![0u8; max_id.max(256)];
+    for (tag, bit) in tags {
+        if let Some(ids) = mc_data::tags::sorted("minecraft:worldgen/biome", tag) {
+            for &id in ids {
+                table[id as usize] |= bit;
+            }
+        }
+    }
+    table.into_boxed_slice()
+});
+
+#[inline]
+fn biome_has_spawn_tag_cached(
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    pos: BlockPos,
+    bit: u8,
+) -> bool {
+    let biome = biome_at_cached(cached, home_cp, home_chunk, pos) as usize;
+    BIOME_SPAWN_TAGS.get(biome).is_some_and(|&f| f & bit != 0)
+}
+
+#[inline]
+fn spawn_candidates_at_cached<'s>(
+    env: &'s SpawnEnv<'s>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    category: MobCategory,
+    pos: BlockPos,
+) -> &'s [SpawnerData] {
+    if env.has_structure_starts {
+        if let Some(generator) = env.level.world.generator.as_ref() {
+            if category == MobCategory::Monster {
+                let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+                let below_state = if chunk_of(below) == home_cp {
+                    home_chunk.get_block(below)
+                } else {
+                    cached.block_state(below)
+                };
+                if spawn_block_flags(below_state) & SBF_NETHER_BRICKS != 0
+                    && mc_worldgen::chunkgen::mobs_at::structure_at(
+                        &generator.cache,
+                        pos,
+                        "minecraft:fortress",
+                    )
+                {
+                    return mc_worldgen::structure::structures::nether_fortress::fortress_enemies();
+                }
+            }
+            let biome = full_resolution_biome_cached_home(
+                env.level,
+                cached,
+                zoom_memo,
+                home_cp,
+                home_chunk,
+                pos,
+                env.biome_seed,
+            );
+            return mc_worldgen::chunkgen::mobs_at::get_mobs_at(
+                &generator.cache,
+                Some(&env.level.worldgen_data),
+                biome,
+                category,
+                pos,
+            );
+        }
+    }
+    let biome = full_resolution_biome_cached_home(
+        env.level,
+        cached,
+        zoom_memo,
+        home_cp,
+        home_chunk,
+        pos,
+        env.biome_seed,
+    );
+    mob_spawns_for_biome(biome).mobs(category)
+}
+
+#[inline]
+fn get_random_spawn_mob_at_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    category: MobCategory,
+    pos: BlockPos,
+    random: &mut LegacyRandomSource,
+) -> Option<SpawnerData> {
+    if category == MobCategory::WaterAmbient
+        && biome_has_spawn_tag_cached(
+            cached,
+            home_cp,
+            home_chunk,
+            pos,
+            BIOME_TAG_REDUCED_WATER_AMBIENT,
+        )
+        && random.next_float() < 0.98
+    {
+        return None;
+    }
+    weighted_random(
+        spawn_candidates_at_cached(env, cached, zoom_memo, home_cp, home_chunk, category, pos),
+        random,
+    )
+    .copied()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_valid_spawn_position_for_type_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+    level_id: LevelId,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    home_sec_y: Option<&mc_world::section::Section>,
+    home_sec_below: Option<&mc_world::section::Section>,
+    expected_category: MobCategory,
+    data: &SpawnerData,
+    pos: BlockPos,
+    nearest_player_distance_sqr: f64,
+    random: &mut LegacyRandomSource,
+    skip_same_pos_pick: bool,
+) -> Result<(), usize> {
+    let type_id = data.type_id;
+    let Some(category) = category_of_type(type_id) else {
+        return Err(0);
+    };
+    if category == MobCategory::Misc {
+        return Err(0);
+    }
+    let meta = entity_spawn_meta(type_id);
+    if !meta.can_spawn_far && nearest_player_distance_sqr > env.hard_despawn_dist_sq[category.index()]
+    {
+        return Err(1);
+    }
+    if !meta.can_summon {
+        return Err(2);
+    }
+    // Check cheap block placement BEFORE the expensive biome-zoom + structure
+    // lookup (`spawn_candidates_at_cached`). Neither draws RNG or mutates state,
+    // and placement rejects ~63% of candidates vs ~0.1% for biome-list mismatch.
+    let placement_data = placement_of(type_id);
+    let pos_cp = chunk_of(pos);
+    let in_home = pos_cp == home_cp;
+    let pos_chunk = if in_home {
+        Some(home_chunk)
+    } else {
+        cached.chunk(pos_cp).map(|lc| &lc.chunk)
+    };
+    let mut cached_below: Option<BlockState> = None;
+    let mut valid_spawn_below_checked = false;
+    match placement_data.placement {
+        Placement::NoRestrictions => {}
+        Placement::InWater => {
+            if !env.level.border.is_within(pos) {
+                return Err(4);
+            }
+            let sec_y = if in_home {
+                home_sec_y
+            } else {
+                pos_chunk.and_then(|c| c.section_index(pos.y).and_then(|i| c.sections[i].as_deref()))
+            };
+            // Section-level O(1) dry-section fast reject: if the section has 0 fluid
+            // blocks, no cell in it can be waterlogged (zero BitStorage DRAM reads).
+            let Some(sec_y) = sec_y else {
+                return Err(4);
+            };
+            if sec_y.fluid_count == 0 {
+                return Err(4);
+            }
+            let st = sec_y.get_block(
+                (pos.x & 15) as usize,
+                (pos.y & 15) as usize,
+                (pos.z & 15) as usize,
+            );
+            if !st.physics().waterlogged {
+                return Err(4);
+            }
+            let above = if (pos.y + 1) >> 4 == pos.y >> 4 {
+                sec_y.get_block(
+                    (pos.x & 15) as usize,
+                    ((pos.y + 1) & 15) as usize,
+                    (pos.z & 15) as usize,
+                )
+            } else {
+                pos_chunk
+                    .map(|c| c.get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)))
+                    .unwrap_or(BlockState::AIR)
+            };
+            if above.physics().is_redstone_conductor {
+                return Err(4);
+            }
+        }
+        Placement::InLava => {
+            if !env.level.border.is_within(pos) {
+                return Err(4);
+            }
+            let sec_y = if in_home {
+                home_sec_y
+            } else {
+                pos_chunk.and_then(|c| c.section_index(pos.y).and_then(|i| c.sections[i].as_deref()))
+            };
+            let Some(sec_y) = sec_y else {
+                return Err(4);
+            };
+            if sec_y.fluid_count == 0 {
+                return Err(4);
+            }
+            let st = sec_y.get_block(
+                (pos.x & 15) as usize,
+                (pos.y & 15) as usize,
+                (pos.z & 15) as usize,
+            );
+            let fluid = st.physics().fluid_type;
+            if !(fluid == lava_fluid_id() || fluid == flowing_lava_fluid_id()) {
+                return Err(4);
+            }
+        }
+        Placement::OnGround => {
+            if !env.level.border.is_within(pos) {
+                return Err(4);
+            }
+            let sec_below = if in_home {
+                home_sec_below
+            } else {
+                pos_chunk.and_then(|c| {
+                    c.section_index(pos.y - 1)
+                        .and_then(|i| c.sections[i].as_deref())
+                })
+            };
+            // Section-level O(1) empty-section fast reject: an all-air section below
+            // can never hold a valid spawn floor block.
+            let Some(sec_below) = sec_below else {
+                return Err(4);
+            };
+            if sec_below.non_empty_block_count == 0 {
+                return Err(4);
+            }
+            let lx = (pos.x & 15) as usize;
+            let lz = (pos.z & 15) as usize;
+            let below_state = sec_below.get_block(lx, ((pos.y - 1) & 15) as usize, lz);
+            if !is_valid_spawn_block_fast(below_state, type_id) {
+                return Err(4);
+            }
+            let sec_y = if in_home {
+                home_sec_y
+            } else if (pos.y >> 4) == ((pos.y - 1) >> 4) {
+                Some(sec_below)
+            } else {
+                pos_chunk.and_then(|c| c.section_index(pos.y).and_then(|i| c.sections[i].as_deref()))
+            };
+            let at_state = match sec_y {
+                Some(sec) if sec.non_empty_block_count > 0 => {
+                    sec.get_block(lx, (pos.y & 15) as usize, lz)
+                }
+                _ => BlockState::AIR,
+            };
+            if !is_valid_empty_spawn_state(at_state, type_id) {
+                return Err(4);
+            }
+            let above_state = if (pos.y + 1) >> 4 == pos.y >> 4 {
+                match sec_y {
+                    Some(sec) if sec.non_empty_block_count > 0 => {
+                        sec.get_block(lx, ((pos.y + 1) & 15) as usize, lz)
+                    }
+                    _ => BlockState::AIR,
+                }
+            } else {
+                pos_chunk
+                    .map(|c| c.get_block(BlockPos::new(pos.x, pos.y + 1, pos.z)))
+                    .unwrap_or(BlockState::AIR)
+            };
+            if !is_valid_empty_spawn_state(above_state, type_id) {
+                return Err(4);
+            }
+            cached_below = Some(below_state);
+            valid_spawn_below_checked = true;
+        }
+    }
+    if !(skip_same_pos_pick && category == expected_category)
+        && !spawn_candidates_at_cached(env, cached, zoom_memo, home_cp, home_chunk, category, pos)
+            .iter()
+            .any(|e| e == data)
+    {
+        return Err(3);
+    }
+    if !check_spawn_rules_cached(
+        env,
+        cached,
+        level_id,
+        home_cp,
+        home_chunk,
+        pos_chunk,
+        type_id,
+        meta,
+        placement_data.rule,
+        pos,
+        cached_below,
+        valid_spawn_below_checked,
+        random,
+    ) {
+        return Err(5);
+    }
+    let aabb = spawn_aabb(type_id, pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5);
+    if !mc_physics::box_collides(aabb, cached, &[], None) {
+        Ok(())
+    } else {
+        Err(6)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_spawn_rules_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    level_id: LevelId,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    pos_chunk: Option<&mc_world::Chunk>,
+    type_id: u16,
+    meta: EntitySpawnMeta,
+    rule: SpawnRule,
+    pos: BlockPos,
+    cached_below: Option<BlockState>,
+    valid_spawn_below_checked: bool,
+    random: &mut LegacyRandomSource,
+) -> bool {
+    if !meta.allowed_in_peaceful && env.peaceful {
+        return false;
+    }
+    let level = env.level;
+    let get_below = || {
+        cached_below.unwrap_or_else(|| {
+            let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+            pos_chunk.map(|c| c.get_block(below)).unwrap_or(BlockState::AIR)
+        })
+    };
+    let check_mob_below = || {
+        valid_spawn_below_checked || is_valid_spawn_block_fast(get_below(), type_id)
+    };
+    let light_pair = || match pos_chunk {
+        Some(chunk) => chunk_light_pair_fast(&level.world, chunk, pos),
+        None => (
+            beichen_world::blocks::misc::sky_light_of(&level.world, pos),
+            beichen_world::blocks::misc::block_light_of(&level.world, pos),
+        ),
+    };
+    let dark_enough = |random: &mut LegacyRandomSource| {
+        let (sky, block) = light_pair();
+        dark_enough_to_spawn(
+            &level.spec,
+            sky,
+            block,
+            env.weather_thunder,
+            env.sky_darken,
+            |darkening| block.max(sky - darkening),
+            random,
+        )
+    };
+    match rule {
+        SpawnRule::Mob => check_mob_below(),
+        SpawnRule::Monster => dark_enough(random) && check_mob_below(),
+        SpawnRule::AnyLightMonster => check_mob_below(),
+        SpawnRule::SurfaceMonster => {
+            dark_enough(random)
+                && check_mob_below()
+                && pos_chunk.is_some_and(|c| {
+                    chunk_first_available(c, heightmaps::MOTION_BLOCKING, pos.x, pos.z) <= pos.y
+                })
+        }
+        SpawnRule::Animal => {
+            (spawn_block_flags(get_below()) & SBF_ANIMALS_SPAWNABLE_ON != 0) && {
+                let (sky, block) = light_pair();
+                block.max(sky) > 8
+            }
+        }
+        SpawnRule::Ocelot => random.next_int_bound(3) != 0,
+        SpawnRule::Bat => {
+            let below_surf = pos_chunk.is_some_and(|c| {
+                pos.y < chunk_first_available(c, heightmaps::WORLD_SURFACE, pos.x, pos.z)
+            });
+            if !below_surf || random.next_boolean() {
+                return false;
+            }
+            let (sky, block) = light_pair();
+            if block.max(sky - env.sky_darken) > random.next_int_bound(4) {
+                return false;
+            }
+            (spawn_block_flags(get_below()) & SBF_BATS_SPAWNABLE_ON != 0) && check_mob_below()
+        }
+        SpawnRule::Slime => {
+            if env.peaceful {
+                return false;
+            }
+            if biome_has_spawn_tag_cached(
+                cached,
+                home_cp,
+                home_chunk,
+                pos,
+                BIOME_TAG_SURFACE_SLIME,
+            ) && pos.y > 50
+                && pos.y < 70
+            {
+                let chance = if level_id == LevelId::OVERWORLD {
+                    beichen_world::environment::timeline_float(
+                        "minecraft:moon",
+                        "gameplay/surface_slime_spawn_chance",
+                        env.overworld_clock,
+                        0.0,
+                    )
+                } else {
+                    0.0
+                };
+                if random.next_float() < chance {
+                    let (sky, block) = light_pair();
+                    if block.max(sky - env.sky_darken) <= random.next_int_bound(8) {
+                        return check_mob_below();
+                    }
+                }
+            }
+            let seed = level.world.level_dat.seed;
+            let is_slime = slime_chunk(seed, chunk_of(pos));
+            if random.next_int_bound(10) == 0 && is_slime && pos.y < 40 {
+                return check_mob_below();
+            }
+            false
+        }
+        SpawnRule::Drowned => {
+            let water_below = mc_ai::world::is_water_fluid(get_below().physics().fluid_type);
+            if !water_below {
+                return false;
+            }
+            let can_monster_spawn = !env.peaceful
+                && dark_enough(random)
+                && mc_ai::world::is_water_fluid(
+                    pos_chunk
+                        .map(|c| c.get_block(pos))
+                        .unwrap_or(BlockState::AIR)
+                        .physics()
+                        .fluid_type,
+                );
+            if biome_has_spawn_tag_cached(
+                cached,
+                home_cp,
+                home_chunk,
+                pos,
+                BIOME_TAG_MORE_DROWNED,
+            ) {
+                random.next_int_bound(15) == 0 && can_monster_spawn
+            } else {
+                let sea_level = level.spec.sea_level;
+                random.next_int_bound(40) == 0 && pos.y < sea_level - 5 && can_monster_spawn
+            }
+        }
+        SpawnRule::Ghast => !env.peaceful && random.next_int_bound(20) == 0 && check_mob_below(),
+        SpawnRule::NotNetherWart => spawn_block_flags(get_below()) & SBF_NETHER_WART_BLOCK == 0,
+        SpawnRule::ZombifiedPiglin => {
+            !env.peaceful && (spawn_block_flags(get_below()) & SBF_NETHER_WART_BLOCK == 0)
+        }
+        SpawnRule::MagmaCube => !env.peaceful,
+        SpawnRule::Silverfish => {
+            check_mob_below() && !player_within(env, level_id, pos, 5.0)
+        }
+    }
+}
+
+/// Distance-only half of [`is_valid_position_for_mob`] used in parallel join where
+/// `mob_instance_check_spawn_rules` and `check_spawn_obstruction` already passed.
+fn is_valid_far_distance_for_mob(
+    server: &beichen_state::ServerState,
+    level_id: LevelId,
+    eid: i32,
+    type_id: u16,
+    nearest_player_distance_sqr: f64,
+) -> bool {
+    let Some(e) = server.entity_of(eid) else {
+        return false;
+    };
+    let category = category_of_type(type_id).unwrap_or(MobCategory::Misc);
+    let d = server
+        .host_despawn_ranges(level_id)
+        .hard_distance(category.name(), category.despawn_distance() as f64);
+    if nearest_player_distance_sqr <= d * d {
+        return true;
+    }
+    let remove_when_far = match &e.data {
+        beichen_player::entity::store::EntData::Mob(mob) => {
+            mob.remove_when_far_away(e.tick_count(), nearest_player_distance_sqr, e.custom_name.is_some())
+        }
+        _ => false,
+    };
+    !remove_when_far
 }
 
 /// `NaturalSpawner.isValidPositionForMob` (`NaturalSpawner`).
@@ -4064,38 +5499,38 @@ fn check_spawn_obstruction_host<H: SpawnHost + ?Sized>(
     type_id: u16,
     pos: Vec3,
 ) -> bool {
-    let box_ = entity_aabb(type_id, pos);
-    // `Mob.checkSpawnObstruction` is `!containsAnyLiquid(box) && isUnobstructed(this)` (`Mob`). The water
-    // and lava types override it with `isUnobstructed` alone (`WaterAnimal`,
-    // `AgeableWaterCreature`, `Axolotl`, `AbstractNautilus`,
-    // `Guardian`, `Strider`, `Drowned`); `Ravager` tests the
-    // liquid alone.
-    let (liquid_test, collision_test) = match EntityType(type_id).name() {
-        "minecraft:ravager" => (true, false),
-        "minecraft:axolotl"
-        | "minecraft:squid"
-        | "minecraft:glow_squid"
-        | "minecraft:dolphin"
-        | "minecraft:cod"
-        | "minecraft:salmon"
-        | "minecraft:pufferfish"
-        | "minecraft:tropical_fish"
-        | "minecraft:tadpole"
-        | "minecraft:nautilus"
-        | "minecraft:zombie_nautilus"
-        | "minecraft:guardian"
-        | "minecraft:elder_guardian"
-        | "minecraft:strider"
-        | "minecraft:drowned" => (false, true),
-        _ => (true, true),
-    };
     let level = server.host_level(level_id);
-    if (liquid_test && contains_any_liquid_in_world(&level.world, box_))
-        || (collision_test && !no_collision_in_world(&level.world, box_))
+    let cached = beichen_world::state::CachedWorld4x4::new(&level.world);
+    check_spawn_obstruction_with_cached(level, &cached, type_id, pos, false)
+}
+
+fn check_spawn_obstruction_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    type_id: u16,
+    pos: Vec3,
+    collision_already_checked: bool,
+) -> bool {
+    check_spawn_obstruction_with_cached(env.level, cached, type_id, pos, collision_already_checked)
+}
+
+fn check_spawn_obstruction_with_cached(
+    level: &Level,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    type_id: u16,
+    pos: Vec3,
+    collision_already_checked: bool,
+) -> bool {
+    let meta = entity_spawn_meta(type_id);
+    let box_ = entity_aabb(type_id, pos);
+    let liquid_test = meta.obstruction_mode != OBSTRUCTION_COLLISION_ONLY;
+    let collision_test = !collision_already_checked && meta.obstruction_mode != OBSTRUCTION_LIQUID_ONLY;
+    if (liquid_test && contains_any_liquid_cached(cached, box_))
+        || (collision_test && mc_physics::box_collides(box_, cached, &[], None))
     {
         return false;
     }
-    if EntityType(type_id).name() == "minecraft:ocelot" {
+    if meta.is_ocelot {
         // `Ocelot.checkSpawnObstruction` (`animal/feline/Ocelot`): above sea
         // level, and the block BELOW is a grass block or leaves (`#leaves`).
         if (pos.y.floor() as i32) < level.spec.sea_level {
@@ -4106,9 +5541,8 @@ fn check_spawn_obstruction_host<H: SpawnHost + ?Sized>(
             pos.y.floor() as i32 - 1,
             pos.z.floor() as i32,
         );
-        let state = level.world.block_state(below);
-        let name = state.block().name();
-        if !(name == "minecraft:grass_block" || state.is_in_tag("minecraft:leaves")) {
+        let flags = spawn_block_flags(cached.block_state(below));
+        if flags & (SBF_GRASS_BLOCK | SBF_LEAVES_TAG) == 0 {
             return false;
         }
     }
@@ -4122,6 +5556,11 @@ pub fn contains_any_liquid(server: &beichen_state::ServerState, level_id: LevelI
 
 fn contains_any_liquid_in_world(world: &World, box_: Aabb) -> bool {
     let cached = beichen_world::state::CachedWorld4x4::new(world);
+    contains_any_liquid_cached(&cached, box_)
+}
+
+#[inline]
+fn contains_any_liquid_cached(cached: &beichen_world::state::CachedWorld4x4<'_>, box_: Aabb) -> bool {
     let min = BlockPos::new(
         box_.min_x.floor() as i32,
         box_.min_y.floor() as i32,
@@ -4315,6 +5754,151 @@ fn full_resolution_biome_with_seed(level: &Level, pos: BlockPos, seed: i64) -> u
     }
 }
 
+#[inline]
+fn uniform_section_biome_at_y(chunk: &mc_world::Chunk, y: i32) -> Option<u16> {
+    let idx = chunk.section_index(y)?;
+    match chunk.sections.get(idx).and_then(|s| s.as_deref()) {
+        Some(sec) => sec.biomes.single_value(),
+        None => Some(plains_biome()),
+    }
+}
+
+#[inline]
+fn full_resolution_biome_cached_home(
+    level: &Level,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    pos: BlockPos,
+    seed: i64,
+) -> u16 {
+    let lx = pos.x & 15;
+    let lz = pos.z & 15;
+    if (2..=13).contains(&lx) && (2..=13).contains(&lz) {
+        let cp = chunk_of(pos);
+        let chunk_opt = if cp == home_cp {
+            Some(home_chunk)
+        } else {
+            cached.chunk(cp).map(|lc| &lc.chunk)
+        };
+        if let Some(chunk) = chunk_opt {
+            let qy_lo = (pos.y - 2) >> 2;
+            let qy_hi = qy_lo + 1;
+            let y_lo = qy_lo << 2;
+            let y_hi = qy_hi << 2;
+            if let Some(b0) = uniform_section_biome_at_y(chunk, y_lo) {
+                if (y_lo >> 4) == (y_hi >> 4) {
+                    return b0;
+                }
+                if uniform_section_biome_at_y(chunk, y_hi) == Some(b0) {
+                    return b0;
+                }
+            }
+        }
+    }
+    let (qx, qy, qz) = mc_worldgen::biome_manager::zoom_quart_memo(zoom_memo, seed, pos.x, pos.y, pos.z);
+    let qcp = ChunkPos::new(qx >> 2, qz >> 2);
+    if qcp == home_cp {
+        return chunk_noise_biome(home_chunk, qx, qy, qz);
+    }
+    match cached.chunk(qcp) {
+        Some(lc) => chunk_noise_biome(&lc.chunk, qx, qy, qz),
+        None => level.uncached_noise_biome(qx, qy, qz),
+    }
+}
+
+#[inline]
+fn full_resolution_biome_cached(
+    level: &Level,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    zoom_memo: &mut mc_worldgen::biome_manager::ZoomFiddleMemo,
+    pos: BlockPos,
+    seed: i64,
+) -> u16 {
+    // Interior uniform-biome fast path: for `(pos.x & 15) in 2..=13` and
+    // `(pos.z & 15) in 2..=13`, all 8 Voronoi corners `(parent..=parent+1)` lie
+    // strictly inside `chunk_of(pos)`. If the 1 or 2 vertical sections spanned
+    // by `qy_lo..=qy_hi` share a single uniform biome, that biome is provably
+    // the exact zoomed result without evaluating 8 corner fiddles.
+    let lx = pos.x & 15;
+    let lz = pos.z & 15;
+    if (2..=13).contains(&lx) && (2..=13).contains(&lz) {
+        if let Some(lc) = cached.chunk(chunk_of(pos)) {
+            let chunk = &lc.chunk;
+            let qy_lo = (pos.y - 2) >> 2;
+            let qy_hi = qy_lo + 1;
+            let y_lo = qy_lo << 2;
+            let y_hi = qy_hi << 2;
+            if let Some(b0) = uniform_section_biome_at_y(chunk, y_lo) {
+                if (y_lo >> 4) == (y_hi >> 4) {
+                    return b0;
+                }
+                if uniform_section_biome_at_y(chunk, y_hi) == Some(b0) {
+                    return b0;
+                }
+            }
+        }
+    }
+    let (qx, qy, qz) = mc_worldgen::biome_manager::zoom_quart_memo(zoom_memo, seed, pos.x, pos.y, pos.z);
+    let qcp = ChunkPos::new(qx >> 2, qz >> 2);
+    match cached.chunk(qcp) {
+        Some(lc) => chunk_noise_biome(&lc.chunk, qx, qy, qz),
+        None => level.uncached_noise_biome(qx, qy, qz),
+    }
+}
+
+/// Fast chunk-direct `(sky_light, block_light)` read avoiding `ChunkMap` hash
+/// lookups when the chunk already holds populated light nibbles for `pos.y >> 4`.
+/// Falls back to the exact `World` light engine query when a section's layer is
+/// absent (e.g., above terrain or deferred).
+#[inline]
+pub(crate) fn chunk_light_pair_fast(
+    world: &World,
+    chunk: &mc_world::Chunk,
+    pos: BlockPos,
+) -> (i32, i32) {
+    let sy = pos.y >> 4;
+    let idx = sy - chunk.range.min_light_section();
+    let light_slot = if idx >= 0 { chunk.light.get(idx as usize) } else { None };
+    let lx = (pos.x & 15) as usize;
+    let ly = (pos.y & 15) as usize;
+    let lz = (pos.z & 15) as usize;
+    let sky = if !world.has_sky_light() {
+        0
+    } else if let Some(slot) = light_slot
+        && slot.sky.exists()
+    {
+        slot.sky.get(lx, ly, lz) as i32
+    } else {
+        beichen_world::blocks::misc::sky_light_of(world, pos)
+    };
+    let block = if let Some(slot) = light_slot
+        && slot.block.exists()
+    {
+        slot.block.get(lx, ly, lz) as i32
+    } else {
+        beichen_world::blocks::misc::block_light_of(world, pos)
+    };
+    (sky, block)
+}
+
+#[inline]
+pub(crate) fn cached_light_pair_fast(
+    world: &World,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    pos: BlockPos,
+) -> (i32, i32) {
+    if let Some(lc) = cached.chunk(chunk_of(pos)) {
+        chunk_light_pair_fast(world, &lc.chunk, pos)
+    } else {
+        (
+            beichen_world::blocks::misc::sky_light_of(world, pos),
+            beichen_world::blocks::misc::block_light_of(world, pos),
+        )
+    }
+}
+
 fn plains_biome() -> u16 {
     mc_data::synced::biome_id("minecraft:plains").expect("plains biome")
 }
@@ -4421,15 +6005,268 @@ pub fn placements() -> &'static FxHashMap<u16, PlacementData> {
     &TABLE
 }
 
-/// `SpawnPlacements.getPlacementType` / `getHeightmapType` — the defaults for
-/// unregistered types are `NO_RESTRICTIONS` / `MOTION_BLOCKING_NO_LEAVES`
-/// (`SpawnPlacements`).
-pub fn placement_of(type_id: u16) -> PlacementData {
-    placements().get(&type_id).copied().unwrap_or(PlacementData {
+/// Flat O(1) placement table indexed by `EntityType.0` (fits in L1 cache).
+static PLACEMENT_TABLE: LazyLock<Box<[PlacementData]>> = LazyLock::new(|| {
+    let map = placements();
+    let default = PlacementData {
         placement: Placement::NoRestrictions,
         heightmap: heightmaps::MOTION_BLOCKING_NO_LEAVES,
         rule: SpawnRule::Mob,
-    })
+    };
+    (0..EntityType::count())
+        .map(|id| map.get(&(id as u16)).copied().unwrap_or(default))
+        .collect()
+});
+
+/// `SpawnPlacements.getPlacementType` / `getHeightmapType` — the defaults for
+/// unregistered types are `NO_RESTRICTIONS` / `MOTION_BLOCKING_NO_LEAVES`
+/// (`SpawnPlacements`).
+#[inline]
+pub fn placement_of(type_id: u16) -> PlacementData {
+    PLACEMENT_TABLE
+        .get(type_id as usize)
+        .copied()
+        .unwrap_or(PlacementData {
+            placement: Placement::NoRestrictions,
+            heightmap: heightmaps::MOTION_BLOCKING_NO_LEAVES,
+            rule: SpawnRule::Mob,
+        })
+}
+
+const OBSTRUCTION_LIQUID_AND_COLLISION: u8 = 0;
+const OBSTRUCTION_COLLISION_ONLY: u8 = 1;
+const OBSTRUCTION_LIQUID_ONLY: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstanceSpawnRule {
+    AlwaysTrue,
+    Monster,
+    Animal,
+    Guardian,
+    Silverfish,
+    Giant,
+    Mooshroom,
+    Turtle,
+}
+
+#[derive(Clone, Copy)]
+struct EntitySpawnMeta {
+    max_cluster_size: i32,
+    obstruction_mode: u8,
+    instance_rule: InstanceSpawnRule,
+    is_ocelot: bool,
+    is_ocelot_or_parrot: bool,
+    is_tropical_fish: bool,
+    fire_immune: bool,
+    can_summon: bool,
+    can_spawn_far: bool,
+    allowed_in_peaceful: bool,
+}
+
+static ENTITY_SPAWN_META: LazyLock<Box<[EntitySpawnMeta]>> = LazyLock::new(|| {
+    (0..EntityType::count())
+        .map(|id| {
+            let et = EntityType(id as u16);
+            let name = et.name();
+            let rec = et.record();
+            let max_cluster_size = match name {
+                "minecraft:ghast" | "minecraft:pillager" | "minecraft:happy_ghast" => 1,
+                "minecraft:horse"
+                | "minecraft:donkey"
+                | "minecraft:mule"
+                | "minecraft:skeleton_horse"
+                | "minecraft:zombie_horse"
+                | "minecraft:camel"
+                | "minecraft:llama"
+                | "minecraft:trader_llama" => 6,
+                "minecraft:wolf"
+                | "minecraft:cod"
+                | "minecraft:tropical_fish"
+                | "minecraft:pufferfish"
+                | "minecraft:tadpole" => 8,
+                "minecraft:salmon" => 5,
+                _ => 4,
+            };
+            let obstruction_mode = match name {
+                "minecraft:ravager" => OBSTRUCTION_LIQUID_ONLY,
+                "minecraft:axolotl"
+                | "minecraft:squid"
+                | "minecraft:glow_squid"
+                | "minecraft:dolphin"
+                | "minecraft:cod"
+                | "minecraft:salmon"
+                | "minecraft:pufferfish"
+                | "minecraft:tropical_fish"
+                | "minecraft:tadpole"
+                | "minecraft:nautilus"
+                | "minecraft:zombie_nautilus"
+                | "minecraft:guardian"
+                | "minecraft:elder_guardian"
+                | "minecraft:strider"
+                | "minecraft:drowned" => OBSTRUCTION_COLLISION_ONLY,
+                _ => OBSTRUCTION_LIQUID_AND_COLLISION,
+            };
+            let instance_rule = match name {
+                "minecraft:guardian" | "minecraft:elder_guardian" => InstanceSpawnRule::Guardian,
+                "minecraft:silverfish" => InstanceSpawnRule::Silverfish,
+                "minecraft:giant" => InstanceSpawnRule::Giant,
+                "minecraft:mooshroom" => InstanceSpawnRule::Mooshroom,
+                "minecraft:turtle" => InstanceSpawnRule::Turtle,
+                "minecraft:bee"
+                | "minecraft:happy_ghast"
+                | "minecraft:hoglin"
+                | "minecraft:strider"
+                | "minecraft:axolotl"
+                | "minecraft:nautilus"
+                | "minecraft:zombie_nautilus"
+                | "minecraft:enderman"
+                | "minecraft:pillager"
+                | "minecraft:warden"
+                | "minecraft:creaking" => InstanceSpawnRule::AlwaysTrue,
+                _ if mc_data::entity::is_monster(name) => InstanceSpawnRule::Monster,
+                _ if mc_data::entity::is_animal(name) => InstanceSpawnRule::Animal,
+                _ => InstanceSpawnRule::AlwaysTrue,
+            };
+            EntitySpawnMeta {
+                max_cluster_size,
+                obstruction_mode,
+                instance_rule,
+                is_ocelot: name == "minecraft:ocelot",
+                is_ocelot_or_parrot: name == "minecraft:ocelot" || name == "minecraft:parrot",
+                is_tropical_fish: name == "minecraft:tropical_fish",
+                fire_immune: rec.fire_immune,
+                can_summon: rec.can_summon,
+                can_spawn_far: rec.can_spawn_far_from_player,
+                allowed_in_peaceful: rec.allowed_in_peaceful,
+            }
+        })
+        .collect()
+});
+
+#[inline]
+fn entity_spawn_meta(type_id: u16) -> EntitySpawnMeta {
+    ENTITY_SPAWN_META[type_id as usize]
+}
+
+const SBF_VALID_SPAWN_GENERAL: u16 = 1 << 0;
+const SBF_IS_LEAVES_SUFFIX: u16 = 1 << 1;
+const SBF_EMPTY_BASE_OK: u16 = 1 << 2;
+const SBF_DANGEROUS_NON_FIRE_IMMUNE: u16 = 1 << 3;
+const SBF_NETHER_BRICKS: u16 = 1 << 4;
+const SBF_NETHER_WART_BLOCK: u16 = 1 << 5;
+const SBF_ANIMALS_SPAWNABLE_ON: u16 = 1 << 6;
+const SBF_BATS_SPAWNABLE_ON: u16 = 1 << 7;
+const SBF_GRASS_BLOCK: u16 = 1 << 8;
+const SBF_MYCELIUM: u16 = 1 << 9;
+const SBF_SAND_TAG: u16 = 1 << 10;
+const SBF_LEAVES_TAG: u16 = 1 << 11;
+const SBF_SILVERFISH_HOST: u16 = 1 << 12;
+
+/// Precomputed per-`BlockState` spawn predicates (~54 KB total, L1/L2-resident),
+/// eliminating all per-candidate block name string matching, `.ends_with()`,
+/// `.property("lit")`, and tag binary searches in the hot natural-spawn loop.
+static SPAWN_BLOCK_FLAGS: LazyLock<Box<[u16]>> = LazyLock::new(|| {
+    (0..BlockState::count())
+        .map(|id| {
+            let state = BlockState(id as u16);
+            let name = state.block().name();
+            let phys = state.physics();
+            let mut flags = 0u16;
+
+            // `is_valid_spawn_block`
+            let is_never = name.ends_with("_trapdoor")
+                || name.ends_with("_stained_glass")
+                || matches!(
+                    name,
+                    "minecraft:bedrock"
+                        | "minecraft:glass"
+                        | "minecraft:tinted_glass"
+                        | "minecraft:moving_piston"
+                        | "minecraft:barrier"
+                        | "minecraft:chorus_flower"
+                        | "minecraft:scaffolding"
+                        | "minecraft:copper_grate"
+                        | "minecraft:waxed_copper_grate"
+                );
+            if !is_never {
+                if matches!(
+                    name,
+                    "minecraft:soul_sand"
+                        | "minecraft:carved_pumpkin"
+                        | "minecraft:jack_o_lantern"
+                        | "minecraft:redstone_lamp"
+                        | "minecraft:mud"
+                ) {
+                    flags |= SBF_VALID_SPAWN_GENERAL;
+                } else if name.ends_with("_leaves") {
+                    flags |= SBF_IS_LEAVES_SUFFIX;
+                } else if phys.sturdy_faces & 0b10 != 0 && phys.light_emission < 14 {
+                    flags |= SBF_VALID_SPAWN_GENERAL;
+                }
+            }
+
+            // `is_valid_empty_spawn_state` base
+            if !phys.is_collision_shape_full_block
+                && !is_signal_source(state)
+                && !phys.has_fluid
+                && !state.is_in_tag("minecraft:prevent_mob_spawning_inside")
+            {
+                flags |= SBF_EMPTY_BASE_OK;
+            }
+
+            // `is_block_dangerous` (for non-fire-immune entities)
+            let is_danger = name == "minecraft:fire"
+                || name == "minecraft:soul_fire"
+                || name == "minecraft:lava"
+                || name == "minecraft:magma_block"
+                || name == "minecraft:lava_cauldron"
+                || (name.ends_with("campfire") && state.property("lit") == Some("true"))
+                || matches!(
+                    name,
+                    "minecraft:wither_rose"
+                        | "minecraft:sweet_berry_bush"
+                        | "minecraft:cactus"
+                        | "minecraft:powder_snow"
+                );
+            if is_danger {
+                flags |= SBF_DANGEROUS_NON_FIRE_IMMUNE;
+            }
+
+            if name == "minecraft:nether_bricks" {
+                flags |= SBF_NETHER_BRICKS;
+            }
+            if name == "minecraft:nether_wart_block" {
+                flags |= SBF_NETHER_WART_BLOCK;
+            }
+            if state.is_in_tag("minecraft:animals_spawnable_on") {
+                flags |= SBF_ANIMALS_SPAWNABLE_ON;
+            }
+            if state.is_in_tag("minecraft:bats_spawnable_on") {
+                flags |= SBF_BATS_SPAWNABLE_ON;
+            }
+            if name == "minecraft:grass_block" {
+                flags |= SBF_GRASS_BLOCK;
+            }
+            if name == "minecraft:mycelium" {
+                flags |= SBF_MYCELIUM;
+            }
+            if state.is_in_tag("minecraft:sand") {
+                flags |= SBF_SAND_TAG;
+            }
+            if state.is_in_tag("minecraft:leaves") {
+                flags |= SBF_LEAVES_TAG;
+            }
+            if mobs::silverfish::is_compatible_host(state) {
+                flags |= SBF_SILVERFISH_HOST;
+            }
+            flags
+        })
+        .collect()
+});
+
+#[inline]
+fn spawn_block_flags(state: BlockState) -> u16 {
+    SPAWN_BLOCK_FLAGS[state.0 as usize]
 }
 
 /// `Mob.getMaxSpawnClusterSize()` (`Mob`) and its overrides: 1 for ghasts (`Ghast`),
@@ -4439,31 +6276,15 @@ pub fn placement_of(type_id: u16) -> PlacementData {
 /// tadpoles), wolves (`Wolf`), and the schooling fish's `getMaxSchoolSize`
 /// (`AbstractSchoolingFish`: cod and tropical fish); salmon's `getMaxSchoolSize` is 5 (`Salmon`).
 /// Everything else keeps the default 4.
+#[inline]
 pub fn max_spawn_cluster_size(type_id: u16) -> i32 {
-    match EntityType(type_id).name() {
-        "minecraft:ghast" | "minecraft:pillager" | "minecraft:happy_ghast" => 1,
-        "minecraft:horse"
-        | "minecraft:donkey"
-        | "minecraft:mule"
-        | "minecraft:skeleton_horse"
-        | "minecraft:zombie_horse"
-        | "minecraft:camel"
-        | "minecraft:llama"
-        | "minecraft:trader_llama" => 6,
-        "minecraft:wolf"
-        | "minecraft:cod"
-        | "minecraft:tropical_fish"
-        | "minecraft:pufferfish"
-        | "minecraft:tadpole" => 8,
-        "minecraft:salmon" => 5,
-        _ => 4,
-    }
+    entity_spawn_meta(type_id).max_cluster_size
 }
 
 /// `Mob.isMaxGroupSizeReached(groupSize)` (`Mob`): false except `TropicalFish`
 /// (`TropicalFish`), which stops once a fish has left the school (`!isSchool`).
 fn is_max_group_size_reached(server: &beichen_state::ServerState, eid: i32, type_id: u16, _group_size: i32) -> bool {
-    if EntityType(type_id).name() != "minecraft:tropical_fish" {
+    if !entity_spawn_meta(type_id).is_tropical_fish {
         return false;
     }
     matches!(
@@ -4776,45 +6597,22 @@ pub fn natural_spawn_rules_for_test(
     check_spawn_rules(server, level_id, type_id, pos, &mut random, SpawnReason::Natural)
 }
 
+#[inline]
+fn is_valid_spawn_block_fast(state: BlockState, type_id: u16) -> bool {
+    let flags = spawn_block_flags(state);
+    (flags & SBF_VALID_SPAWN_GENERAL != 0)
+        || (flags & SBF_IS_LEAVES_SUFFIX != 0 && entity_spawn_meta(type_id).is_ocelot_or_parrot)
+}
+
+#[inline]
 fn is_valid_spawn_block<H: SpawnHost + ?Sized>(
-    server: &H,
-    level_id: LevelId,
+    _server: &H,
+    _level_id: LevelId,
     state: BlockState,
-    pos: BlockPos,
+    _pos: BlockPos,
     type_id: u16,
 ) -> bool {
-    let name = state.block().name();
-    if name.ends_with("_trapdoor") || name.ends_with("_stained_glass") {
-        // `Blocks` `never` overrides (trapdoors, stained glass).
-        return false;
-    }
-    match name {
-        // `Blocks::never` overrides (`Blocks`).
-        "minecraft:bedrock"
-        | "minecraft:glass"
-        | "minecraft:tinted_glass"
-        | "minecraft:moving_piston"
-        | "minecraft:barrier"
-        | "minecraft:chorus_flower"
-        | "minecraft:scaffolding"
-        | "minecraft:copper_grate"
-        | "minecraft:waxed_copper_grate" => false,
-        // `Blocks::always` overrides.
-        "minecraft:soul_sand"
-        | "minecraft:carved_pumpkin"
-        | "minecraft:jack_o_lantern"
-        | "minecraft:redstone_lamp"
-        | "minecraft:mud" => true,
-        _ => {
-            if name.ends_with("_leaves") {
-                // `Blocks::ocelotOrParrot`.
-                let n = EntityType(type_id).name();
-                return n == "minecraft:ocelot" || n == "minecraft:parrot";
-            }
-            let _ = (server, level_id, pos);
-            state.physics().sturdy_faces & 0b10 != 0 && state.physics().light_emission < 14
-        }
-    }
+    is_valid_spawn_block_fast(state, type_id)
 }
 
 /// `NaturalSpawner.isValidEmptySpawnBlock` (`NaturalSpawner`).
@@ -4827,20 +6625,11 @@ fn is_valid_empty_spawn_block(
     is_valid_empty_spawn_state(server.level(level_id).world.block_state(pos), type_id)
 }
 
+#[inline]
 fn is_valid_empty_spawn_state(state: BlockState, type_id: u16) -> bool {
-    if state.physics().is_collision_shape_full_block {
-        return false;
-    }
-    if is_signal_source(state) {
-        return false;
-    }
-    if state.physics().has_fluid {
-        return false;
-    }
-    if state.is_in_tag("minecraft:prevent_mob_spawning_inside") {
-        return false;
-    }
-    !is_block_dangerous(state, type_id)
+    let flags = spawn_block_flags(state);
+    (flags & SBF_EMPTY_BASE_OK != 0)
+        && (entity_spawn_meta(type_id).fire_immune || (flags & SBF_DANGEROUS_NON_FIRE_IMMUNE == 0))
 }
 
 /// `BlockState.isSignalSource()` — the redstone feature is out of scope, but
@@ -4875,30 +6664,6 @@ fn is_signal_source(state: BlockState) -> bool {
     )
 }
 
-/// `EntityType.isBlockDangerous` (`EntityType`).
-fn is_block_dangerous(state: BlockState, type_id: u16) -> bool {
-    let fire_immune = EntityType(type_id).record().fire_immune;
-    if fire_immune {
-        return false;
-    }
-    let name = state.block().name();
-    if name == "minecraft:fire"
-        || name == "minecraft:soul_fire"
-        || name == "minecraft:lava"
-        || name == "minecraft:magma_block"
-        || name == "minecraft:lava_cauldron"
-        || (name.ends_with("campfire") && state.property("lit") == Some("true"))
-    {
-        return true;
-    }
-    matches!(
-        name,
-        "minecraft:wither_rose"
-            | "minecraft:sweet_berry_bush"
-            | "minecraft:cactus"
-            | "minecraft:powder_snow"
-    )
-}
 
 /// `EntitySpawnReason` subset the placement predicates branch on
 /// (`EntitySpawnReason`): `isSpawner` covers SPAWNER +
@@ -5340,74 +7105,88 @@ fn mob_instance_check_spawn_rules_host<H: SpawnHost + ?Sized>(
     type_id: u16,
     pos: BlockPos,
 ) -> bool {
-    let name = EntityType(type_id).name();
     let level = server.host_level(level_id);
-    let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
-    // `getPathfindingCostFromLightLevels(pos)`: a monster's value is its negation, an animal's the cost itself.
-    let cost = || pathfinding_cost_from_light_levels(server, level_id, pos);
-    let water_at_pos =
-        || mc_ai::world::is_water_fluid(level.world.block_state(pos).physics().fluid_type);
-    match name {
-        // `Guardian.getWalkTargetValue` (`Guardian`): `10 + cost` in water, else the monster value.
-        "minecraft:guardian" | "minecraft:elder_guardian" => water_at_pos() || cost() <= 0.0,
-        // `Silverfish.getWalkTargetValue` (`Silverfish`): a compatible host below, else the monster value.
-        "minecraft:silverfish" => {
-            mobs::silverfish::is_compatible_host(level.world.block_state(below)) || cost() <= 0.0
+    let cached = beichen_world::state::CachedWorld4x4::new(&level.world);
+    let sky_darken = sky_darken_of(&level.world);
+    mob_instance_check_spawn_rules_with_cached(level, &cached, sky_darken, None, type_id, pos)
+}
+
+fn mob_instance_check_spawn_rules_cached(
+    env: &SpawnEnv<'_>,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    home_cp: ChunkPos,
+    home_chunk: &mc_world::Chunk,
+    type_id: u16,
+    pos: BlockPos,
+) -> bool {
+    let hint = (chunk_of(pos) == home_cp).then_some(home_chunk);
+    mob_instance_check_spawn_rules_with_cached(env.level, cached, env.sky_darken, hint, type_id, pos)
+}
+
+#[inline]
+fn mob_instance_check_spawn_rules_with_cached(
+    level: &Level,
+    cached: &beichen_world::state::CachedWorld4x4<'_>,
+    sky_darken: i32,
+    home_hint: Option<&mc_world::Chunk>,
+    type_id: u16,
+    pos: BlockPos,
+) -> bool {
+    let rule = entity_spawn_meta(type_id).instance_rule;
+    if rule == InstanceSpawnRule::AlwaysTrue {
+        return true;
+    }
+    let chunk_ref = || home_hint.or_else(|| cached.chunk(chunk_of(pos)).map(|lc| &lc.chunk));
+    let cost = || {
+        let (sky, block) = match chunk_ref() {
+            Some(chunk) => chunk_light_pair_fast(&level.world, chunk, pos),
+            None => (
+                beichen_world::blocks::misc::sky_light_of(&level.world, pos),
+                beichen_world::blocks::misc::block_light_of(&level.world, pos),
+            ),
+        };
+        let v = block.max(sky - sky_darken) as f32 / 15.0;
+        let curved = v / (4.0 - 3.0 * v);
+        let ambient = level.spec.ambient_light;
+        let magic = curved + ambient * (1.0 - curved);
+        magic - 0.5
+    };
+    let below_state = || {
+        let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+        match home_hint {
+            Some(c) => c.get_block(below),
+            None => cached.block_state(below),
         }
-        // `Giant.getWalkTargetValue` (`Giant`) returns the cost itself.
-        "minecraft:giant" => cost() >= 0.0,
-        // `MushroomCow.getWalkTargetValue` (`MushroomCow`): mycelium below, else the animal value.
-        "minecraft:mooshroom" => {
-            level.world.block_state(below).block().name() == "minecraft:mycelium" || cost() >= 0.0
+    };
+    let water_at_pos = || {
+        let st = match home_hint {
+            Some(c) => c.get_block(pos),
+            None => cached.block_state(pos),
+        };
+        mc_ai::world::is_water_fluid(st.physics().fluid_type)
+    };
+    match rule {
+        InstanceSpawnRule::AlwaysTrue => true,
+        InstanceSpawnRule::Monster => cost() <= 0.0,
+        InstanceSpawnRule::Animal => {
+            (spawn_block_flags(below_state()) & SBF_GRASS_BLOCK != 0) || cost() >= 0.0
         }
-        // `Turtle.getWalkTargetValue` (`Turtle`): water while not `goingHome`, sand below
-        // (`TurtleEggBlock.onSand`), else the animal value.
-        "minecraft:turtle" => {
+        InstanceSpawnRule::Guardian => water_at_pos() || cost() <= 0.0,
+        InstanceSpawnRule::Silverfish => {
+            (spawn_block_flags(below_state()) & SBF_SILVERFISH_HOST != 0) || cost() <= 0.0
+        }
+        InstanceSpawnRule::Giant => cost() >= 0.0,
+        InstanceSpawnRule::Mooshroom => {
+            (spawn_block_flags(below_state()) & SBF_MYCELIUM != 0) || cost() >= 0.0
+        }
+        InstanceSpawnRule::Turtle => {
             water_at_pos()
-                || level.world.block_state(below).is_in_tag("minecraft:sand")
+                || (spawn_block_flags(below_state()) & SBF_SAND_TAG != 0)
                 || cost() >= 0.0
         }
-        // Never negative for a fresh entity: a bee is 0 or 10 (`Bee`), a happy ghast 0, 5 or 10
-        // (`HappyGhast`), a hoglin -1 only near a remembered repellent (`Hoglin`), and a
-        // strider -inf only while `isInLava` (`Strider`).
-        "minecraft:bee" | "minecraft:happy_ghast" | "minecraft:hoglin" | "minecraft:strider" => true,
-        // A constant 0 (`Axolotl`, `AbstractNautilus`, `Enderman`,
-        // `Pillager`, `Warden`, `Creaking`).
-        "minecraft:axolotl"
-        | "minecraft:nautilus"
-        | "minecraft:zombie_nautilus"
-        | "minecraft:enderman"
-        | "minecraft:pillager"
-        | "minecraft:warden"
-        | "minecraft:creaking" => true,
-        _ if mc_data::entity::is_monster(name) => cost() <= 0.0,
-        _ if mc_data::entity::is_animal(name) => {
-            level.world.block_state(below).block().name() == "minecraft:grass_block" || cost() >= 0.0
-        }
-        _ => true,
     }
 }
 
-/// `LevelReader.getLightLevelDependentMagicValue(pos)` /
-/// `getPathfindingCostFromLightLevels` (`LevelReader`) — the
-/// value returned is `magic - 0.5`, i.e. `PathfinderMob.getWalkTargetValue`'s
-/// light term (`walkTarget >= 0` ⟺ return value ≤ 0).
-///
-/// `magic = lerp(ambientLight, v / (4 - 3v), 1.0)`, `v = maxLocalRawBrightness
-/// / 15`: overworld monsters need brightness ≤ 12, nether (ambient 0.1) ≤ 11.
-fn pathfinding_cost_from_light_levels<H: SpawnHost + ?Sized>(
-    server: &H,
-    level_id: LevelId,
-    pos: BlockPos,
-) -> f32 {
-    let level = server.host_level(level_id);
-    let v = max_local_raw_brightness_of(&level.world, pos) as f32 / 15.0;
-    let curved = v / (4.0 - 3.0 * v);
-    let ambient = level.spec.ambient_light;
-    // `Mth.lerp(ambientLight, curvedV, 1.0F)`.
-    let magic = curved + ambient * (1.0 - curved);
-    magic - 0.5
-}
 
 /// `Level.getBrightness(LightLayer, pos)` — the stored light layer value.
 fn sky_light(server: &beichen_state::ServerState, level_id: LevelId, pos: BlockPos) -> i32 {
@@ -7748,6 +9527,9 @@ mod proximity_index_parity_tests {
                                 assert!(loaded.contains_key(&cp));
                                 assert_eq!(collect_near_vec(&prox, id), want_near);
                             }
+                            ChunkNearLookup::SinglePlayer(idx) => {
+                                assert_eq!(want_near, vec![idx]);
+                            }
                             ChunkNearLookup::Empty => {
                                 assert!(
                                     want_near.is_empty(),
@@ -7942,6 +9724,21 @@ mod proximity_index_parity_tests {
                                         });
                                     }
                                 }
+                                ChunkNearLookup::SinglePlayer(idx) => {
+                                    if let Some(l) = opt_local.as_mut() {
+                                        if l.player_mob_counts.len() < count {
+                                            l.player_mob_counts.resize(count, [0; MOB_CATEGORY_COUNT]);
+                                        }
+                                        for (t, c) in l.player_mob_counts[idx].iter_mut().zip(counts) {
+                                            *t += c;
+                                        }
+                                    }
+                                    if per_player {
+                                        for (t, c) in opt_dense[idx].iter_mut().zip(counts) {
+                                            *t += c;
+                                        }
+                                    }
+                                }
                                 ChunkNearLookup::Empty => {}
                                 ChunkNearLookup::UnloadedMayHaveNear => {
                                     if let Some(l) = opt_local.as_mut() {
@@ -7984,6 +9781,14 @@ mod proximity_index_parity_tests {
                                         prox.for_each_near_id(cid, |idx| {
                                             opt_dense[idx][cat.index()] += 1;
                                         });
+                                    }
+                                }
+                                ChunkNearLookup::SinglePlayer(idx) => {
+                                    if let Some(l) = opt_local.as_mut() {
+                                        l.add_mob_player(idx, cat, count);
+                                    }
+                                    if per_player {
+                                        opt_dense[idx][cat.index()] += 1;
                                     }
                                 }
                                 ChunkNearLookup::Empty => {}

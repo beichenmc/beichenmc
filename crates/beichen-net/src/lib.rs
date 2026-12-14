@@ -804,6 +804,9 @@ thread_local! {
 pub fn flush_deferred() {
     DEFERRED_BATCHES.with(|list| {
         let mut batches = list.borrow_mut();
+        if batches.is_empty() {
+            return;
+        }
         for b in batches.drain(..) {
             // Cleared before the flush, so a push from now on re-registers.
             b.0.registered.store(false, Ordering::Relaxed);
@@ -1202,6 +1205,9 @@ pub struct NetShared {
     config_frames: Mutex<Option<ConfigFramesCache>>,
     /// Read deadline of new connections in milliseconds (see [`Self::set_read_timeout`]).
     read_timeout_ms: AtomicU64,
+    /// Answer play-state `PingRequest` packets immediately on the Tokio reader
+    /// task instead of queueing them to the tick thread (default `true`).
+    pub off_tick_ping: AtomicBool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1237,7 +1243,21 @@ impl NetShared {
             ops: Mutex::new(None),
             config_frames: Mutex::new(None),
             read_timeout_ms: AtomicU64::new(PRE_PLAY_READ_TIMEOUT.as_millis() as u64),
+            off_tick_ping: AtomicBool::new(true),
         })
+    }
+
+    /// Whether play-state `PingRequest` packets are answered immediately on the
+    /// Tokio connection task (bypassing the tick thread and deferred `OutBatch`).
+    #[inline]
+    pub fn off_tick_ping(&self) -> bool {
+        self.off_tick_ping.load(Ordering::Relaxed)
+    }
+
+    /// Toggle off-tick play `PingRequest` handling (`true` by default).
+    #[inline]
+    pub fn set_off_tick_ping(&self, enabled: bool) {
+        self.off_tick_ping.store(enabled, Ordering::Relaxed);
     }
 
     /// Socket silence after which a connection is closed (`ReadTimeoutHandler(30)`, `ServerConnectionListener`).
@@ -3860,7 +3880,7 @@ async fn run_login_with_online(
                 if cfg.compression_threshold >= 0 {
                     let t = cfg.compression_threshold;
                     io.decoder.set_threshold(t as usize);
-                    handle.compression.store(t, Ordering::Relaxed);
+                    handle.compression.store(t, Ordering::Release);
                 }
                 return Ok(profile);
             }
@@ -4271,6 +4291,41 @@ async fn run_configuration_handshake(
     Ok(())
 }
 
+/// Answer a valid play-state `PingRequest` directly on the Tokio reader task
+/// when `shared.off_tick_ping` is enabled, pushing `OutMsg::Frame` straight
+/// onto `handle.tx` via `send_counted` so it never locks or prematurely flushes
+/// a tick-thread `OutBatch`. Returns `true` when handled off-tick.
+///
+/// Malformed payloads (`body.len() != 8`), disabled `off_tick_ping`, and all
+/// other packets (including `ServerboundPlay::Pong` and `KeepAlive`) return
+/// `false` so they proceed through the normal tick-thread path.
+#[inline]
+fn try_handle_off_tick_ping(
+    handle: &ConnHandle,
+    shared: &NetShared,
+    id: i32,
+    body: &[u8],
+) -> bool {
+    if id != mc_data::packets::play::serverbound::PING_REQUEST
+        || !shared.off_tick_ping.load(Ordering::Relaxed)
+        || body.len() != 8
+    {
+        return false;
+    }
+    let threshold = match handle.compression.load(Ordering::Acquire) {
+        t if t >= 0 => Some(t as usize),
+        _ => None,
+    };
+    let framed = frame_one(
+        mc_data::packets::play::clientbound::PONG_RESPONSE,
+        body,
+        threshold,
+    );
+    send_counted(&handle.tx, &handle.out.0.gate, OutMsg::Frame(framed));
+    handle.recv_play.fetch_add(1, Ordering::Release);
+    true
+}
+
 /// Phase 4 Play-state reader loop shared between freshly joined connections and
 /// hot-restart adopted connections. Exits cleanly with [`PlayOutcome::Quiesced`]
 /// when `shared.handoff_quiesce` triggers.
@@ -4304,6 +4359,9 @@ async fn run_play_loop(
         // freezes zero-copy — `copy_from_slice` spent one heap allocation
         // per serverbound packet on every online connection.
         let body = f.split_off(f.len() - io.body(&f).len()).freeze();
+        if try_handle_off_tick_ping(&io.handle, shared, id, &body) {
+            continue;
+        }
         if !shared.queue_play_packet(conn, id, body, &in_gate) {
             io.disconnect(
                 mc_data::packets::play::clientbound::DISCONNECT,
@@ -8769,5 +8827,320 @@ mod bedrock_dual_protocol_tests {
         let read = tokio::time::timeout(Duration::from_millis(300), play_client.read(&mut byte)).await;
         assert!(read.is_err(), "quiesced Play stream must stay open for handoff, got {read:?}");
         drop(res);
+    }
+}
+
+#[cfg(test)]
+mod off_tick_ping_tests {
+    use super::shared_frame_tests::test_conn;
+    use super::*;
+
+    fn decode_single_frame(raw: &[u8], threshold: Option<usize>) -> (i32, Vec<u8>) {
+        let mut dec = FrameDecoder::new();
+        if let Some(t) = threshold {
+            dec.set_threshold(t);
+        }
+        let mut buf = BytesMut::from(raw);
+        let frames = dec.decode(&mut buf).expect("decode valid frame");
+        assert_eq!(frames.len(), 1);
+        assert!(buf.is_empty());
+        let mut r = &frames[0][..];
+        let id = VarInt::decode(&mut r).expect("packet id").0;
+        (id, r.to_vec())
+    }
+
+    #[test]
+    fn off_tick_ping_bypasses_and_does_not_flush_deferred_out_batch() {
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(in_tx);
+        assert!(shared.off_tick_ping(), "off_tick_ping must default to true");
+
+        let (conn, mut rx) = test_conn(Some(256));
+        let deferred_payload = [0x11u8, 0x22, 0x33, 0x44];
+        let deferred_frame = frame_one(0x55, &deferred_payload, Some(256));
+
+        let scope = defer_flushes();
+        conn.queue_frame_slice(&deferred_frame);
+        assert!(rx.try_recv().is_err(), "deferred frame stays buffered inside FlushScope");
+
+        let ts: i64 = 0x0123_4567_89ab_cdef_u64 as i64;
+        let handled = try_handle_off_tick_ping(
+            &conn,
+            &shared,
+            mc_data::packets::play::serverbound::PING_REQUEST,
+            &ts.to_be_bytes(),
+        );
+        assert!(handled);
+        assert_eq!(conn.recv_play.load(Ordering::Acquire), 1);
+
+        // Only PongResponse was pushed onto `tx`; the deferred batch remains untouched.
+        let pong_frame = match rx.try_recv() {
+            Ok(OutMsg::Frame(f)) => f,
+            _ => panic!("expected immediate off-tick PongResponse frame"),
+        };
+        assert!(
+            rx.try_recv().is_err(),
+            "off-tick PongResponse must NOT prematurely flush a deferred OutBatch"
+        );
+        assert_eq!(
+            decode_single_frame(&pong_frame, Some(256)),
+            (
+                mc_data::packets::play::clientbound::PONG_RESPONSE,
+                ts.to_be_bytes().to_vec(),
+            )
+        );
+
+        // Dropping FlushScope now flushes the deferred frame cleanly.
+        drop(scope);
+        let flushed = match rx.try_recv() {
+            Ok(OutMsg::Frame(f)) => f,
+            _ => panic!("expected deferred frame after FlushScope drop"),
+        };
+        assert_eq!(
+            decode_single_frame(&flushed, Some(256)),
+            (0x55, deferred_payload.to_vec())
+        );
+    }
+
+    #[test]
+    fn off_tick_ping_frames_uncompressed_and_compressed_thresholds() {
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(in_tx);
+        let ts: i64 = 1_700_000_000_123;
+        let body = ts.to_be_bytes();
+
+        for threshold in [None, Some(256), Some(0)] {
+            let (conn, mut rx) = test_conn(threshold);
+            assert!(try_handle_off_tick_ping(
+                &conn,
+                &shared,
+                mc_data::packets::play::serverbound::PING_REQUEST,
+                &body,
+            ));
+            let frame = match rx.try_recv() {
+                Ok(OutMsg::Frame(f)) => f,
+                _ => panic!("expected PongResponse frame for threshold {threshold:?}"),
+            };
+            // Verify threshold = Some(0) actually emits a zlib-compressed frame (`dataLen > 0`).
+            if threshold == Some(0) {
+                let mut cur = &frame[..];
+                let _frame_len = VarInt::decode(&mut cur).unwrap().0;
+                let data_len = VarInt::decode(&mut cur).unwrap().0;
+                assert!(
+                    data_len > 0,
+                    "threshold=0 must emit a compressed frame (got data_len={data_len})"
+                );
+            }
+            assert_eq!(
+                decode_single_frame(&frame, threshold),
+                (mc_data::packets::play::clientbound::PONG_RESPONSE, body.to_vec()),
+            );
+        }
+    }
+
+    #[test]
+    fn off_tick_ping_falls_through_when_disabled_malformed_or_other_packet() {
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+        let shared = NetShared::new(in_tx);
+        let (conn, mut rx) = test_conn(Some(256));
+
+        // Malformed payload lengths must fall through to the tick thread's decode-fault path.
+        for bad_len in [0usize, 4, 7, 9, 16] {
+            let bad = vec![0u8; bad_len];
+            assert!(!try_handle_off_tick_ping(
+                &conn,
+                &shared,
+                mc_data::packets::play::serverbound::PING_REQUEST,
+                &bad,
+            ));
+        }
+        // Serverbound Pong (anticheat transaction barrier) and KeepAlive stay on the tick thread.
+        assert!(!try_handle_off_tick_ping(
+            &conn,
+            &shared,
+            mc_data::packets::play::serverbound::PONG,
+            &42i32.to_be_bytes(),
+        ));
+        assert!(!try_handle_off_tick_ping(
+            &conn,
+            &shared,
+            mc_data::packets::play::serverbound::KEEP_ALIVE,
+            &99i64.to_be_bytes(),
+        ));
+        // Explicitly disabling `off_tick_ping` sends PingRequest to the tick thread too.
+        shared.set_off_tick_ping(false);
+        assert!(!shared.off_tick_ping());
+        assert!(!try_handle_off_tick_ping(
+            &conn,
+            &shared,
+            mc_data::packets::play::serverbound::PING_REQUEST,
+            &1234i64.to_be_bytes(),
+        ));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(conn.recv_play.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn off_tick_ping_tcp_under_5ms_with_paused_tick_thread_and_deferred_batch() {
+        for threshold_i32 in [-1i32, 256, 0] {
+            let threshold = (threshold_i32 >= 0).then_some(threshold_i32 as usize);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let _ = client.set_nodelay(true);
+            let (srv_stream, peer_addr) = listener.accept().await.unwrap();
+            let _ = srv_stream.set_nodelay(true);
+
+            let adopted = AdoptedPlayConn {
+                id: 1,
+                addr: peer_addr,
+                uuid: Uuid::from_u128(0x1234),
+                name: "Pinger".into(),
+                stream: srv_stream.into_std().unwrap(),
+                compression_threshold: threshold_i32,
+                enc_cipher: None,
+                dec_cipher: None,
+                unread_decrypted: Vec::new(),
+                pending_frames: Vec::new(),
+                recv_play: 0,
+                sent_wire_bytes: 0,
+            };
+            let (in_tx, in_rx) = crossbeam_channel::unbounded::<NetEvent>();
+            let shared = NetShared::new(in_tx);
+            let (prepared, handles) = shared.prepare_adopted_conns(vec![adopted]);
+            let handle = handles[&1].clone();
+            let cfg = Arc::new(Config::default());
+            let srv_task =
+                tokio::spawn(serve_with_handoff(listener, prepared, None, cfg, shared.clone()));
+
+            let mut dec = FrameDecoder::new();
+            if let Some(t) = threshold {
+                dec.set_threshold(t);
+            }
+            let mut rbuf = BytesMut::with_capacity(256);
+
+            async fn read_one(
+                client: &mut TcpStream,
+                dec: &mut FrameDecoder,
+                rbuf: &mut BytesMut,
+            ) -> (i32, Vec<u8>) {
+                loop {
+                    if let Some(mut f) = dec.decode_one(rbuf).unwrap() {
+                        let mut r = &f[..];
+                        let id = VarInt::decode(&mut r).unwrap().0;
+                        let consumed = f.len() - r.len();
+                        let body = f.split_off(consumed);
+                        return (id, body.to_vec());
+                    }
+                    let n = tokio::time::timeout(Duration::from_secs(2), client.read_buf(rbuf))
+                        .await
+                        .expect("timed out reading packet")
+                        .unwrap();
+                    assert_ne!(n, 0, "unexpected EOF");
+                }
+            }
+
+            // Warm up the Play loop so task scheduling does not skew the RTT check.
+            let warm_ts = 7i64.to_be_bytes();
+            let mut warm_wire = Vec::new();
+            codec::encode_frame(
+                mc_data::packets::play::serverbound::PING_REQUEST,
+                &warm_ts,
+                threshold,
+                &mut warm_wire,
+            );
+            client.write_all(&warm_wire).await.unwrap();
+            let (wid, wbody) = read_one(&mut client, &mut dec, &mut rbuf).await;
+            assert_eq!(wid, mc_data::packets::play::clientbound::PONG_RESPONSE);
+            assert_eq!(wbody, warm_ts);
+
+            // Hold a deferred tick-thread OutBatch while sending a timed PingRequest
+            // with NO tick thread draining `in_rx`.
+            let deferred_body = [0xAAu8, 0xBB, 0xCC];
+            let deferred_frame = frame_one(0x42, &deferred_body, threshold);
+            let scope = defer_flushes();
+            handle.queue_frame_slice(&deferred_frame);
+
+            let ts = 0x1122_3344_5566_7788_i64.to_be_bytes();
+            let mut ping_wire = Vec::new();
+            codec::encode_frame(
+                mc_data::packets::play::serverbound::PING_REQUEST,
+                &ts,
+                threshold,
+                &mut ping_wire,
+            );
+            let started = std::time::Instant::now();
+            client.write_all(&ping_wire).await.unwrap();
+            let (pid, pbody) = read_one(&mut client, &mut dec, &mut rbuf).await;
+            let rtt = started.elapsed();
+
+            assert_eq!(pid, mc_data::packets::play::clientbound::PONG_RESPONSE);
+            assert_eq!(pbody, ts);
+            assert!(
+                rtt < Duration::from_millis(5),
+                "off-tick ping RTT for threshold={threshold_i32} took {rtt:?} (expected < 5ms)"
+            );
+            assert!(
+                in_rx.try_recv().is_err(),
+                "off-tick PingRequest must not queue a NetEvent::Packet onto the tick thread"
+            );
+            assert_eq!(handle.recv_play.load(Ordering::Acquire), 2);
+
+            // Confirm the deferred batch was NOT flushed by the off-tick PongResponse.
+            let premature =
+                tokio::time::timeout(Duration::from_millis(20), client.read_buf(&mut rbuf)).await;
+            assert!(
+                premature.is_err(),
+                "deferred OutBatch must stay buffered until FlushScope drops"
+            );
+
+            drop(scope);
+            let (did, dbody) = read_one(&mut client, &mut dec, &mut rbuf).await;
+            assert_eq!((did, dbody), (0x42, deferred_body.to_vec()));
+
+            // Verify ServerboundPlay::Pong and KeepAlive still reach `in_rx` (tick thread).
+            let mut pong_wire = Vec::new();
+            codec::encode_frame(
+                mc_data::packets::play::serverbound::PONG,
+                &42i32.to_be_bytes(),
+                threshold,
+                &mut pong_wire,
+            );
+            let mut ka_wire = Vec::new();
+            codec::encode_frame(
+                mc_data::packets::play::serverbound::KEEP_ALIVE,
+                &99i64.to_be_bytes(),
+                threshold,
+                &mut ka_wire,
+            );
+            client.write_all(&pong_wire).await.unwrap();
+            client.write_all(&ka_wire).await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut seen_ids = Vec::new();
+            while seen_ids.len() < 2 {
+                if let Ok(NetEvent::Packet { id, .. }) = in_rx.try_recv() {
+                    seen_ids.push(id);
+                } else {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for Pong/KeepAlive on tick channel"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            assert_eq!(
+                seen_ids,
+                vec![
+                    mc_data::packets::play::serverbound::PONG,
+                    mc_data::packets::play::serverbound::KEEP_ALIVE,
+                ]
+            );
+
+            shared.cancel.cancel();
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        }
     }
 }

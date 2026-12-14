@@ -342,11 +342,6 @@ impl CoreSlot {
 /// One chunk's cache slot.
 pub struct EntryState {
     pub status: EntryStatus,
-    /// `structuresRefences` (`ChunkAccess.addReferenceForStructure`),
-    /// written by the `STRUCTURE_REFERENCES` step and read by this chunk's
-    /// own later steps (`Beardifier.forStructuresInChunk`, structure
-    /// placement).
-    pub refs: FxHashMap<String, Vec<i64>>,
     /// The proto chunk (`ProtoChunk`), allocated at `BIOMES`. Access through
     /// [`CoreSlot::hot_mut`] (or [`Self::feature_chunk_mut`]) under this lock.
     pub core: CoreSlot,
@@ -362,7 +357,6 @@ impl EntryState {
     fn new() -> Self {
         Self {
             status: EntryStatus::New,
-            refs: FxHashMap::default(),
             core: CoreSlot::None,
             noise: None,
             blender: None,
@@ -433,6 +427,10 @@ pub struct GenEntry {
     completed: AtomicU8,
     /// Immutable structure record, independent of the mutable terrain lock.
     pub(super) shell: OnceLock<Arc<GenShell>>,
+    /// Immutable structure references (`STRUCTURE_REFERENCES`), independent of the
+    /// mutable terrain lock so `NATURAL_SPAWN` probes never wait on a worker
+    /// running `NOISE`/`SURFACE`/`CARVERS`/`FEATURES`. `Some(None)` = empty refs.
+    pub(super) refs: OnceLock<Option<Arc<FxHashMap<String, Vec<i64>>>>>,
     /// Atomic once-flag for `note_delivered` deduplication (`EG1`).
     delivered: AtomicBool,
     /// Atomic delivered count inside this entry's `DECO_READ_RADIUS` ball (`EG1`).
@@ -454,6 +452,7 @@ impl GenEntry {
             cond: Condvar::new(),
             completed: AtomicU8::new(0),
             shell: OnceLock::new(),
+            refs: OnceLock::new(),
             delivered: AtomicBool::new(false),
             ball_delivered: AtomicU16::new(0),
             footprint: RwLock::new(()),
@@ -540,6 +539,32 @@ mod completed_dependency_tests {
         drop(terrain);
         reader.join().unwrap();
         result.expect("published starts waited on a later terrain body");
+    }
+
+    #[test]
+    fn published_refs_do_not_wait_for_later_terrain() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        let pos = ChunkPos::new(5, -9);
+        let entry = cache.entry(pos);
+        assert!(cache.with_references(pos, |r| r.len()).is_none());
+        let mut refs = FxHashMap::default();
+        refs.insert("minecraft:fortress".to_string(), vec![pack(pos)]);
+        assert!(cache.publish_refs(&entry, refs));
+        entry.complete(ChunkStatus::StructureReferences);
+        let mut terrain = entry.lock.lock();
+        terrain.status = EntryStatus::Running(ChunkStatus::Noise);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let count = cache
+                .with_references(pos, |r| r.get("minecraft:fortress").map_or(0, Vec::len))
+                .expect("published structure references");
+            assert_eq!(count, 1);
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(120));
+        drop(terrain);
+        reader.join().unwrap();
+        result.expect("published references waited on a later terrain body");
     }
 }
 
@@ -961,13 +986,13 @@ const CACHE_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct EntryShard {
-    map: Mutex<FxHashMap<i64, Arc<GenEntry>>>,
+    map: RwLock<FxHashMap<i64, Arc<GenEntry>>>,
 }
 
 impl Default for EntryShard {
     fn default() -> Self {
         Self {
-            map: Mutex::new(FxHashMap::default()),
+            map: RwLock::new(FxHashMap::default()),
         }
     }
 }
@@ -1053,6 +1078,10 @@ pub struct GenCache {
     created: Instant,
     /// Milliseconds since [`Self::created`] of the last generation activity.
     last_activity_ms: AtomicU64,
+    /// `true` once any chunk publishes a non-empty structure-references map.
+    has_nonempty_refs: AtomicBool,
+    /// Distinct structure IDs present in any published non-empty references map.
+    published_ref_ids: RwLock<FxHashSet<String>>,
 }
 
 /// `ChunkPos.pack(x, z)` (`ChunkPos`): x in the low word, z in the high word.
@@ -1724,6 +1753,8 @@ impl GenCache {
             carver_cache: Arc::new(crate::carver::CarverCache::new()),
             created: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
+            has_nonempty_refs: AtomicBool::new(false),
+            published_ref_ids: RwLock::new(FxHashSet::default()),
         }
     }
 
@@ -1810,7 +1841,11 @@ impl GenCache {
     /// The entry for `pos`, created on first touch (`ChunkMap.acquireGeneration`).
     pub fn entry(&self, pos: ChunkPos) -> Arc<GenEntry> {
         let key = pack(pos);
-        let mut map = self.entries[pos_shard(pos)].map.lock();
+        let shard = &self.entries[pos_shard(pos)];
+        if let Some(e) = shard.map.read().get(&key) {
+            return e.clone();
+        }
+        let mut map = shard.map.write();
         if let Some(e) = map.get(&key) {
             return e.clone();
         }
@@ -1825,7 +1860,7 @@ impl GenCache {
     /// has run STRUCTURE_STARTS (`GenShell.starts`). Creates no entry, and never waits on a
     /// status that is running (`None`, the caller computes the starts instead).
     pub fn generated_starts(&self, pos: ChunkPos) -> Option<Vec<(String, i32)>> {
-        let map = self.entries[pos_shard(pos)].map.lock();
+        let map = self.entries[pos_shard(pos)].map.read();
         let shell = map.get(&pack(pos))?.shell.get()?.clone();
         drop(map);
         Some(shell.starts.iter().map(|(id, start)| (id.clone(), start.lock().references)).collect())
@@ -1835,6 +1870,41 @@ impl GenCache {
     #[inline]
     pub fn entry_count(&self) -> usize {
         self.live_entries.load(Ordering::Relaxed) as usize
+    }
+
+    /// Publish `refs` onto `entry` and record any structure IDs so spawn probes
+    /// can skip `with_references` when no structure references exist.
+    pub fn publish_refs(&self, entry: &GenEntry, refs: FxHashMap<String, Vec<i64>>) -> bool {
+        if refs.is_empty() {
+            return entry.refs.set(None).is_ok();
+        }
+        {
+            let read = self.published_ref_ids.read();
+            let missing = refs.keys().any(|k| !read.contains(k));
+            drop(read);
+            if missing {
+                let mut write = self.published_ref_ids.write();
+                for k in refs.keys() {
+                    if !write.contains(k) {
+                        write.insert(k.clone());
+                    }
+                }
+            }
+        }
+        self.has_nonempty_refs.store(true, Ordering::Release);
+        entry.refs.set(Some(Arc::new(refs))).is_ok()
+    }
+
+    /// O(1) check for whether any cached chunk has published non-empty structure references.
+    #[inline]
+    pub fn has_nonempty_refs(&self) -> bool {
+        self.has_nonempty_refs.load(Ordering::Acquire)
+    }
+
+    /// Inspect the set of structure IDs that have appeared in any published reference map.
+    pub fn with_published_ref_ids<R>(&self, f: impl FnOnce(&FxHashSet<String>) -> R) -> R {
+        let read = self.published_ref_ids.read();
+        f(&read)
     }
 
     /// Evict positions outside the offline bank's remaining generation
@@ -1873,7 +1943,7 @@ impl GenCache {
         let mut removed: Vec<Arc<GenEntry>> = Vec::new();
         let mut to_pack: Vec<Arc<GenEntry>> = Vec::new();
         for shard in self.entries.iter() {
-            let mut map = shard.map.lock();
+            let mut map = shard.map.write();
             removed.extend(map.extract_if(|k, _| !keep_entry(unpack(*k))).map(|(_, entry)| entry));
             for entry in map.values() {
                 let delivered = entry.delivered.load(Ordering::Acquire);
@@ -1905,14 +1975,14 @@ impl GenCache {
     /// `StructureManager`'s cross-chunk start lookup: the published starts of
     /// `pos`, or `None` before its `STRUCTURE_STARTS` completed.
     pub fn shell(&self, pos: ChunkPos) -> Option<Arc<GenShell>> {
-        let map = self.entries[pos_shard(pos)].map.lock();
+        let map = self.entries[pos_shard(pos)].map.read();
         map.get(&pack(pos))?.shell.get().cloned()
     }
 
     /// Fast-path cross-chunk start lookup (`FG7`): returns `None` without cloning any `Arc`
     /// when `pos` has no structure starts (~97% of chunks).
     pub fn shell_if_non_empty(&self, pos: ChunkPos) -> Option<Arc<GenShell>> {
-        let map = self.entries[pos_shard(pos)].map.lock();
+        let map = self.entries[pos_shard(pos)].map.read();
         let shell = map.get(&pack(pos))?.shell.get()?;
         if shell.starts.is_empty() {
             return None;
@@ -1920,23 +1990,23 @@ impl GenCache {
         Some(Arc::clone(shell))
     }
 
-    /// `ChunkAccess.getAllReferences` (`ChunkAccess`) /
-    /// `getReferencesForStructure`: `pos`'s `structuresRefences` map, read
-    /// through `f` under the entry lock. `None` before `pos`'s
-    /// `STRUCTURE_REFERENCES` status completed. Creates no entry, so it is safe
-    /// on the spawn path (a probe for a chunk nobody generated must not grow
-    /// the cache).
+    /// `ChunkAccess.getAllReferences` / `getReferencesForStructure`: `pos`'s
+    /// published `structuresReferences` map, read through `f` without taking
+    /// `entry.lock` (so spawn probes never wait on a worldgen worker running
+    /// `NOISE`/`SURFACE`/`CARVERS`/`FEATURES`). Returns `None` before
+    /// `STRUCTURE_REFERENCES` completes or when the chunk has no references.
+    /// Creates no entry, so it is safe on the spawn path.
     pub fn with_references<R>(
         &self,
         pos: ChunkPos,
         f: impl FnOnce(&FxHashMap<String, Vec<i64>>) -> R,
     ) -> Option<R> {
-        let entry = self.entries[pos_shard(pos)].map.lock().get(&pack(pos)).cloned()?;
-        let st = entry.lock.lock();
-        if st.refs.is_empty() {
-            return None;
-        }
-        Some(f(&st.refs))
+        let refs = {
+            let map = self.entries[pos_shard(pos)].map.read();
+            let published = map.get(&pack(pos))?.refs.get()?;
+            Arc::clone(published.as_ref()?)
+        };
+        Some(f(&refs))
     }
 
     /// Claim the decoration pass for `center`. `true` = this caller runs it;
@@ -2103,7 +2173,7 @@ impl GenCache {
                     if packed >= max_pack || deadline.is_some_and(|d| Instant::now() >= d) {
                         break;
                     }
-                    let Some(entry) = self.entries[key_shard(*key)].map.lock().get(key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(*key)].map.read().get(key).cloned() else {
                         continue;
                     };
                     let Some(mut st) = entry.lock.try_lock() else {
@@ -2123,7 +2193,7 @@ impl GenCache {
             if over_budget || need_age_spill {
                 let mut oldest: Vec<(u64, i64)> = Vec::new();
                 for key in &keys {
-                    let Some(entry) = self.entries[key_shard(*key)].map.lock().get(key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(*key)].map.read().get(key).cloned() else {
                         continue;
                     };
                     let Some(st) = entry.lock.try_lock() else {
@@ -2142,7 +2212,7 @@ impl GenCache {
                     if !aged_out && self.acct.packed_bytes() <= effective_budget {
                         break;
                     }
-                    let Some(entry) = self.entries[key_shard(key)].map.lock().get(&key).cloned() else {
+                    let Some(entry) = self.entries[key_shard(key)].map.read().get(&key).cloned() else {
                         continue;
                     };
                     let Some(mut st) = entry.lock.try_lock() else {
@@ -2173,7 +2243,7 @@ impl GenCache {
                 }
             }
             for shard in self.entries.iter() {
-                let mut entries = shard.map.lock();
+                let mut entries = shard.map.write();
                 if entries.capacity() > entries.len().saturating_mul(2).saturating_add(16) {
                     entries.shrink_to_fit();
                 }
@@ -2393,7 +2463,7 @@ mod evict_tests {
             for z in [31, 32, 33] {
                 let pos = ChunkPos::new(x, z);
                 assert_eq!(
-                    cache.entries[pos_shard(pos)].map.lock().contains_key(&pack(pos)),
+                    cache.entries[pos_shard(pos)].map.read().contains_key(&pack(pos)),
                     keep(pos),
                     "{pos:?}"
                 );

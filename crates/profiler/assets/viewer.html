@@ -31,7 +31,8 @@ h3 { font-size: 13px; margin: 12px 0 6px; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px;
         padding: 12px 14px; margin-bottom: 12px; }
 #header .facts { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 8px; }
-#header .fact { white-space: nowrap; }
+#header .fact { overflow-wrap: anywhere; }
+#plugins, #phases { overflow-x: auto; }
 #header .fact b { color: var(--muted); font-weight: 600; margin-right: 4px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
            margin: 4px 0 10px; }
@@ -110,7 +111,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 
   <div class="toolbar">
     <div class="tabs" id="tabs">
-      <button data-v="all" class="on">All</button>
+      <button data-v="all" class="on">Tree</button>
       <button data-v="flat">Flat</button>
       <button data-v="sources">Sources</button>
       <button data-v="flame">Flame</button>
@@ -160,6 +161,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 let DATA = null;
 let STRINGS = [], SOURCES = [], FRAME_SRC = [];
 let INTERVAL_US = 1000, THREADS = [];
+let activeTick = null;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g,
@@ -190,6 +192,17 @@ function loadData(d) {
     const tree = f.length === 1 ? f[0] : [-1, 0, f.reduce((s, n) => s + n[2], 0), f];
     return Object.assign({}, t, { tree });
   });
+  // Wall-clock sampling includes inter-tick sleep. Start on the active
+  // subtree when symbols permit; the full thread trees remain selectable.
+  const tick = THREADS.find(t => t.name === "tick");
+  const pending = tick && tick.tree ? [tick.tree] : [];
+  const roots = [];
+  while (pending.length) {
+    const node = pending.pop();
+    if (/(?:^|::|<)Server>?::tick(?:::h[0-9a-f]+)?$/.test(nameOf(node))) roots.push(node);
+    else for (const child of kidsOf(node)) pending.push(child);
+  }
+  activeTick = roots.length ? mergeThreads(roots) : null;
   renderAll();
 }
 
@@ -267,7 +280,7 @@ function makeRow(item, depth, base, expSet, kidsFn, renderKids) {
   const ve = document.createElement("span");
   ve.className = "rval";
   ve.textContent = item.val !== undefined ? item.val
-    : fmtMs(sToMs(item.total)) + " total · " + fmtMs(sToMs(item.self)) + " self";
+    : fmtMs(sToMs(item.total)) + " total · " + fmtMs(sToMs(item.self)) + " self sampled wall";
   row.appendChild(ve);
 
   let box = null;
@@ -350,6 +363,7 @@ function renderHeader(d) {
   add("started", m.started_utc);
   add("duration", m.duration_ms != null ? fmtMs(m.duration_ms) : null);
   add("interval", m.interval_us != null ? (m.interval_us / 1000).toFixed(1) + " ms" : null);
+  add("sampling", m.interval_us != null ? "wall-clock · sampled ms is wall time, not CPU" : null);
   add("players", m.players);
   add("entities", m.entities != null ? fmtInt(m.entities) : null);
   add("chunks", m.chunks_loaded != null ? fmtInt(m.chunks_loaded) : null);
@@ -424,8 +438,9 @@ function mergeThreads(roots) {
 
 function selectedRoot() {
   const sel = $("#thread-sel").value;
+  if (sel === "__active") return activeTick;
   const roots = THREADS.map(t => t.tree).filter(Boolean);
-  if (sel === "__merged") return roots.length ? mergeThreads(roots) : null;
+  if (sel === "__all") return roots.length ? mergeThreads(roots) : null;
   const th = THREADS.find(t => t.name === sel);
   return th ? th.tree : (roots.length ? mergeThreads(roots) : null);
 }
@@ -451,20 +466,17 @@ function renderThreadSel() {
   const sel = $("#thread-sel");
   const prev = sel.value;
   sel.innerHTML = "";
-  if (THREADS.length > 1) {
-    const o = document.createElement("option");
-    o.value = "__merged"; o.textContent = "all threads (merged)";
-    sel.appendChild(o);
-  }
+  if (activeTick) sel.add(new Option("Active tick · " + fmtInt(activeTick[2]) + " samples", "__active"));
+  sel.add(new Option("All threads", "__all"));
   for (const t of THREADS) {
     const o = document.createElement("option");
     o.value = t.name;
     o.textContent = t.name + " (tid " + t.tid + ", " + fmtInt(t.samples) + " samples)";
     sel.appendChild(o);
   }
-  if (!threadSelBuilt || !THREADS.some(t => t.name === prev)) {
+  if (!threadSelBuilt || !Array.from(sel.options).some(o => o.value === prev)) {
     const tick = THREADS.find(t => t.name === "tick");
-    sel.value = tick ? "tick" : (THREADS.length > 1 ? "__merged" : (THREADS[0] ? THREADS[0].name : ""));
+    sel.value = activeTick ? "__active" : tick ? "tick" : "__all";
     threadSelBuilt = true;
   } else sel.value = prev;
 }
@@ -473,10 +485,15 @@ const allInit = new Set();
 function renderAllView() {
   const el = $("#v-all");
   el.innerHTML = "";
-  for (const t of THREADS) {
+  const sel = $("#thread-sel").value;
+  const trees = sel === "__all" ? THREADS : sel === "__active"
+    ? [{name: "Active tick", tree: activeTick, tid: null}]
+    : THREADS.filter(t => t.name === sel);
+  for (const t of trees) {
     const h = document.createElement("h3");
-    h.textContent = "thread " + t.name + " · tid " + t.tid + " · " + fmtInt(t.samples)
-      + " samples · " + fmtMs(sToMs(t.samples)) + " sampled";
+    const samples = t.samples ?? t.tree[2];
+    h.textContent = (t.tid == null ? t.name : "thread " + t.name + " · tid " + t.tid)
+      + " · " + fmtInt(samples) + " samples · " + fmtMs(sToMs(samples)) + " sampled wall (not CPU)";
     el.appendChild(h);
     if (!t.tree) continue;
     const box = document.createElement("div");
@@ -597,7 +614,7 @@ function renderSourcesView() {
     for (const [s, e] of srcList) {
       const h = document.createElement("h3");
       h.textContent = s + " · " + (root[2] ? (e.total / root[2] * 100).toFixed(1) : 0)
-        + "% · " + fmtMs(sToMs(e.total)) + " total · " + fmtMs(sToMs(e.self)) + " self";
+        + "% · " + fmtMs(sToMs(e.total)) + " total · " + fmtMs(sToMs(e.self)) + " self sampled wall";
       el.insertBefore(h, box);
       const rows = [...e.frames.entries()]
         .sort((a, b) => b[1].total - a[1].total).slice(0, 100)
@@ -687,7 +704,7 @@ $("#flame").addEventListener("mousemove", e => {
   if (hit) {
     const n = hit.n;
     showTip('<div class="tname">' + esc(nameOf(n)) + "</div>"
-      + fmtMs(sToMs(n[2])) + " total · " + fmtMs(sToMs(n[1])) + " self · "
+      + fmtMs(sToMs(n[2])) + " total · " + fmtMs(sToMs(n[1])) + " self sampled wall · "
       + fmtInt(n[2]) + " samples (" + (n[2] / (flameRoot[2] || 1) * 100).toFixed(1) + "%)",
       e.clientX, e.clientY);
     e.currentTarget.style.cursor = "pointer";
@@ -799,11 +816,12 @@ function renderPhases() {
 
 function renderPlugins() {
   const el = $("#plugins");
-  const ps = DATA.plugins || [];
+  const ps = (DATA.plugins || []).slice().sort((a, b) =>
+    ((b.guest_cpu_ms || 0) - (a.guest_cpu_ms || 0)) || ((b.guest_wall_ms || 0) - (a.guest_wall_ms || 0)));
   if (!ps.length) { el.innerHTML = '<div class="note">no plugin data</div>'; return; }
   const tickSamples = (THREADS.find(t => t.name === "tick") || {}).samples || 0;
   let html = '<table class="tbl"><tr><th>plugin</th><th>host calls</th><th>guest cpu ms</th>'
-    + "<th>guest wall ms</th><th>host ms</th><th>% of sampled tick time</th></tr>"
+    + "<th>guest wall ms</th><th>host ms</th><th>% of tick-thread sampled wall (incl. inter-tick sleep)</th></tr>"
     + ps.map(p => {
         const pct = tickSamples ? (p.guest_wall_ms / sToMs(tickSamples) * 100) : 0;
         return "<tr><td>" + esc(p.name) + "</td><td>" + esc(fmtInt(p.calls || 0))
@@ -849,7 +867,6 @@ function updateToolbarVis() {
   const v = document.querySelector("#tabs .on").dataset.v;
   document.querySelectorAll(".flatonly").forEach(e => e.style.display = v === "flat" ? "" : "none");
   document.querySelectorAll(".srconly").forEach(e => e.style.display = v === "sources" ? "" : "none");
-  $("#thread-sel").style.display = (v === "all") ? "none" : "";
 }
 $("#tabs").addEventListener("click", e => {
   const b = e.target.closest("button");
@@ -859,7 +876,9 @@ $("#tabs").addEventListener("click", e => {
   updateToolbarVis();
   if (b.dataset.v === "flame") drawFlame();
 });
-$("#thread-sel").addEventListener("change", () => { flameRoot = null; renderFlatView(); renderSourcesView(); drawFlame(); });
+$("#thread-sel").addEventListener("change", () => {
+  flameRoot = null; renderAllView(); renderFlatView(); renderSourcesView(); drawFlame();
+});
 $("#flat-mode").addEventListener("change", renderFlatView);
 $("#flat-sort").addEventListener("change", renderFlatView);
 $("#src-mode").addEventListener("change", renderSourcesView);

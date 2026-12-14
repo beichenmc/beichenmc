@@ -246,6 +246,12 @@ impl GenDriver {
             .shell
             .get()
             .ok_or_else(|| format!("chunk {pos:?}: structure starts not published at delivery"))?;
+        let empty_refs = rustc_hash::FxHashMap::default();
+        let refs = entry
+            .refs
+            .get()
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or(&empty_refs);
         let output = {
             let mut st = entry.lock.lock();
             if st.core.is_retired() {
@@ -256,8 +262,8 @@ impl GenDriver {
                      so it must be read from storage"
                 ));
             }
-            let EntryState { core, refs, .. } = &mut *st;
-            let proto = core
+            let proto = st
+                .core
                 .hot_mut(self.cache.acct())
                 .expect("proto chunk requested before the BIOMES status");
             convert(proto, shell, refs)
@@ -724,15 +730,16 @@ impl GenDriver {
 
     /// This chunk's `structuresRefences` (sorted by structure id).
     fn entry_refs(&self, pos: ChunkPos) -> Vec<(String, Vec<i64>)> {
-        let entry = self.cache.entry(pos);
-        let st = entry.lock.lock();
-        let mut out: Vec<(String, Vec<i64>)> = st
-            .refs
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        self.cache
+            .with_references(pos, |refs| {
+                let mut out: Vec<(String, Vec<i64>)> = refs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out
+            })
+            .unwrap_or_default()
     }
 
     /// The world's structure registry (embedded statics or the overlay).
@@ -892,7 +899,7 @@ impl GenDriver {
                 let StepInputs::References(refs) = inputs else {
                     return Err("missing reference inputs".into());
                 };
-                st.refs = refs;
+                let _ = self.cache.publish_refs(entry, refs);
                 Ok(())
             }
             ChunkStatus::Biomes => {

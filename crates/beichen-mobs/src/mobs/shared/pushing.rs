@@ -298,7 +298,36 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
     // step will move.
     let mut nearby = std::mem::take(&mut server.mob_ai_mut().push_nearby);
     nearby.clear();
-    {
+    if !push_players {
+        // Player pusher (`players_tick()`): runs BEFORE `NATURAL_SPAWN` and
+        // `ENTITIES`. Calling `ensure_mob_snapshot` here would build an entire
+        // 8,000-mob `MobQueryIndex` snapshot only to have `NATURAL_SPAWN`
+        // invalidate it a few phases later! Instead, query `EntityStore`'s
+        // always-maintained 32-block `NearbyEntities` spatial grid directly
+        // plus nearby players in O(neighbours) with zero snapshot rebuild.
+        for (&other_eid, p) in &server.players().players {
+            if other_eid != eid
+                && p.level == level
+                && !p.dead
+                && p.gamemode != beichen_player::GAMEMODE_SPECTATOR
+                && (p.pos.x - box_.min_x) >= -1.0
+                && (p.pos.x - box_.max_x) <= 1.0
+                && (p.pos.z - box_.min_z) >= -1.0
+                && (p.pos.z - box_.max_z) <= 1.0
+            {
+                nearby.push(other_eid);
+            }
+        }
+        let ent_box = Aabb::new(
+            box_.min_x - 2.0,
+            box_.min_y - 2.0,
+            box_.min_z - 2.0,
+            box_.max_x + 2.0,
+            box_.max_y + 2.0,
+            box_.max_z + 2.0,
+        );
+        server.level_mut(level).entities.nearby_entity_eids(ent_box, &mut nearby);
+    } else {
         // Ensure the index describes THIS level and this tick before reading
         // it: a player pusher may run before any mob in its level has built
         // the snapshot, and the mob half is per level.

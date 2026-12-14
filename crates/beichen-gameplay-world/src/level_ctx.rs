@@ -27,6 +27,9 @@ use beichen_state::ServerState;
 /// `Server` fields so the level can be `&mut` while the rest stays shared.
 pub struct LevelCtx<'a> {
     pub level: &'a mut Level,
+    /// During a player harvest, fold loot from this exact companion cell
+    /// into the player's drop hook. Neighbor destruction itself stays vanilla.
+    pub companion_loot: Option<&'a mut (BlockPos, Vec<ItemStack>)>,
     /// Optional explicit player probes for synthetic/world-only callers (such as
     /// `level_parallel` tests). When `None` (all live [`level_ctx`] calls),
     /// probe-reading `LevelAccess` methods query `self.players` live on demand
@@ -891,7 +894,13 @@ impl LevelCtx<'_> {
         // spill containers too. See [`LevelCtx::block_entity_pre_remove`].
         if drop {
             // `Block.dropResources`' item half (`Block`).
-            beichen_world::update::drop_block_resources_with_tool(self, pos, state, tool, breaker.map(|_| &mc_loot::PRESENT_ENTITY));
+            let entity = breaker.map(|_| &mc_loot::PRESENT_ENTITY);
+            if self.companion_loot.as_ref().is_some_and(|capture| capture.0 == pos) {
+                let capture = self.companion_loot.take().unwrap();
+                capture.1 = beichen_world::update::block_drop_list(self, pos, state, tool, entity);
+            } else {
+                beichen_world::update::drop_block_resources_with_tool(self, pos, state, tool, entity);
+            }
         }
         if drop_exp {
             // `state.spawnAfterBreak(serverLevel, pos, tool, dropExperience)`
@@ -1325,6 +1334,7 @@ pub fn level_ctx(state: &mut ServerState, id: LevelId) -> LevelCtx<'_> {
     };
     LevelCtx {
         level,
+        companion_loot: None,
         probes: None,
         sim,
         players: &mut players.players,

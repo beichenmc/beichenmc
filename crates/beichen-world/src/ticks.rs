@@ -49,6 +49,474 @@ fn random_ticking_bits() -> &'static [u64] {
     })
 }
 
+/// Compact bitset (~3.5 KiB) of `BlockState.0` values with `physics().ignited_by_lava`.
+/// Used on parallel worker threads to reject underground lava random ticks in O(palette)
+/// when no flammable block exists in the reachable sections.
+fn ignited_by_lava_bits() -> &'static [u64] {
+    static BITS: OnceLock<Box<[u64]>> = OnceLock::new();
+    BITS.get_or_init(|| {
+        let state_count = mc_data::block::state_count();
+        let words = (state_count + 63) / 64;
+        let mut bits = vec![0u64; words];
+        for id in 0..state_count {
+            if BlockState(id as u16).physics().ignited_by_lava {
+                bits[id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        bits.into_boxed_slice()
+    })
+}
+
+const RTF_NORMAL: u8 = 0;
+const RTF_ALWAYS_NOOP: u8 = 1;
+const RTF_SPREADING_SOIL: u8 = 2;
+const RTF_DRIPSTONE_STALACTITE: u8 = 3;
+const RTF_SULFUR_STALACTITE: u8 = 4;
+const RTF_LAVA: u8 = 5;
+
+struct RtFilterTables {
+    kind: Box<[u8]>,
+    dirt_state_id: u16,
+    snow_layer1_state: Option<BlockState>,
+    mud_block: Option<Block>,
+    dripstone_block: Option<Block>,
+    sulfur_block: Option<Block>,
+    water_id: u16,
+    lava_id: u16,
+    cauldron_blocks: [Option<Block>; 3],
+    cauldron_bits: Box<[u64]>,
+}
+
+fn rt_filter_tables() -> &'static RtFilterTables {
+    static TABLES: OnceLock<RtFilterTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let state_count = mc_data::block::state_count();
+        let mut kind = vec![RTF_NORMAL; state_count];
+        let lava_id = crate::fluid::FluidKind::LAVA.id();
+        let flowing_lava_id = crate::fluid::FluidKind::FLOWING_LAVA.id();
+        for id in 0..state_count {
+            let st = BlockState(id as u16);
+            let phys = st.physics();
+            if !(phys.randomly_ticking || phys.fluid_randomly_ticking) {
+                continue;
+            }
+            let b = st.block();
+            let name = b.name();
+            if matches!(name, "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol") {
+                kind[id] = RTF_SPREADING_SOIL;
+            } else if name == "minecraft:pointed_dripstone" {
+                if crate::blocks::dripstone::is_stalactite(st) {
+                    kind[id] = RTF_DRIPSTONE_STALACTITE;
+                } else {
+                    kind[id] = RTF_ALWAYS_NOOP;
+                }
+            } else if name == "minecraft:sulfur_spike" {
+                if crate::blocks::dripstone::is_stalactite(st) {
+                    kind[id] = RTF_SULFUR_STALACTITE;
+                } else {
+                    kind[id] = RTF_ALWAYS_NOOP;
+                }
+            } else if b.is_in_tag("minecraft:leaves") {
+                if !crate::blocks::leaves::leaf_decaying(st) {
+                    kind[id] = RTF_ALWAYS_NOOP;
+                }
+            } else if phys.has_fluid
+                && (phys.fluid_type == lava_id || phys.fluid_type == flowing_lava_id)
+                && !phys.randomly_ticking
+                || matches!(name, "minecraft:lava")
+            {
+                kind[id] = RTF_LAVA;
+            }
+        }
+        let dirt_state_id = Block::from_name("minecraft:dirt")
+            .map(|b| b.default_state().0)
+            .unwrap_or(u16::MAX);
+        let snow_layer1_state = Block::from_name("minecraft:snow")
+            .and_then(|b| b.default_state().with_property("layers", "1"));
+        let cauldron_blocks = [
+            Block::from_name("minecraft:cauldron"),
+            Block::from_name("minecraft:water_cauldron"),
+            Block::from_name("minecraft:powder_snow_cauldron"),
+        ];
+        let mut cauldron_bits = vec![0u64; (state_count + 63) / 64];
+        for id in 0..state_count {
+            let b = BlockState(id as u16).block();
+            if b == cauldron_blocks[0].unwrap_or(Block(u16::MAX))
+                || b == cauldron_blocks[1].unwrap_or(Block(u16::MAX))
+            {
+                cauldron_bits[id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        RtFilterTables {
+            kind: kind.into_boxed_slice(),
+            dirt_state_id,
+            snow_layer1_state,
+            mud_block: Block::from_name("minecraft:mud"),
+            dripstone_block: Block::from_name("minecraft:dripstone_block"),
+            sulfur_block: Block::from_name("minecraft:sulfur"),
+            water_id: crate::fluid::FluidKind::WATER.id(),
+            lava_id,
+            cauldron_blocks,
+            cauldron_bits: cauldron_bits.into_boxed_slice(),
+        }
+    })
+}
+
+#[inline(always)]
+fn bit_is_set(bits: &[u64], id: u16) -> bool {
+    let w = (id as usize) >> 6;
+    w < bits.len() && (bits[w] & (1u64 << (id & 63))) != 0
+}
+
+/// Read-only parallel eligibility check for `weather::tick_precipitation`.
+/// Returns `true` only if `tick_precipitation` can freeze water, accumulate snow,
+/// or fill a cauldron at `pos` (eliminating ~99.5% of cold-chunk precipitation probes
+/// from the serial tick thread).
+#[inline]
+fn precip_may_mutate(
+    world: &crate::state::World,
+    lc: &crate::state::LoadedChunk,
+    pos: BlockPos,
+    raining: bool,
+    max_snow_height: i32,
+    sea_level: i32,
+    min_y: i32,
+    max_y: i32,
+    tables: &RtFilterTables,
+) -> bool {
+    let chunk = &lc.chunk;
+    let lx = (pos.x & 15) as usize;
+    let lz = (pos.z & 15) as usize;
+    let top_y = chunk.heightmaps[mc_world::heightmap::HeightmapKind::MotionBlocking as usize]
+        .first_available(lx, lz);
+    let below_y = top_y - 1;
+    let mut biome_cache: Option<u16> = None;
+    let mut get_biome = || -> Option<u16> {
+        if let Some(b) = biome_cache {
+            return Some(b);
+        }
+        let idx = chunk.section_index(top_y)?;
+        let b = match chunk.sections.get(idx)?.as_ref() {
+            Some(sec) => sec.biomes.get(lx, (top_y & 15) as usize, lz),
+            None => mc_world::biome_plains(),
+        };
+        biome_cache = Some(b);
+        Some(b)
+    };
+
+    // 1) Freeze arm (runs in every weather): check cheap block state BEFORE Perlin noise!
+    let below = BlockPos::new(pos.x, below_y, pos.z);
+    let below_state = if below_y >= min_y && below_y < max_y {
+        chunk.get_block(below)
+    } else {
+        BlockState::AIR
+    };
+    if below_y >= min_y && below_y < max_y {
+        let phys = below_state.physics();
+        if phys.has_fluid
+            && phys.fluid_source
+            && phys.fluid_type == tables.water_id
+            && crate::fluid::is_liquid_block(below_state)
+        {
+            if let Some(biome) = get_biome() {
+                if mc_worldgen::feature::climate::cold_enough_to_snow(
+                    biome, below.x, below.y, below.z, sea_level,
+                ) && crate::blocks::misc::block_light_of(world, below) < 10
+                {
+                    let is_water = |p: BlockPos| {
+                        let s = if (p.x >> 4) == chunk.pos.x && (p.z >> 4) == chunk.pos.z {
+                            chunk.get_block(p)
+                        } else {
+                            world.block_state(p)
+                        };
+                        let ph = s.physics();
+                        ph.has_fluid && ph.fluid_type == tables.water_id
+                    };
+                    if !(is_water(BlockPos::new(below.x - 1, below.y, below.z))
+                        && is_water(BlockPos::new(below.x + 1, below.y, below.z))
+                        && is_water(BlockPos::new(below.x, below.y, below.z - 1))
+                        && is_water(BlockPos::new(below.x, below.y, below.z + 1)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !raining {
+        return false;
+    }
+
+    // 2) Snow accumulation arm (only when raining and max_snow_height > 0).
+    if max_snow_height > 0 && top_y >= min_y && top_y < max_y {
+        let top = BlockPos::new(pos.x, top_y, pos.z);
+        let top_state = chunk.get_block(top);
+        if top_state.is_air() || top_state.block().name() == "minecraft:snow" {
+            if let Some(biome) = get_biome() {
+                if crate::weather::biome_precipitation_for(biome, top, sea_level)
+                    == crate::weather::Precipitation::Snow
+                    && crate::blocks::misc::block_light_of(world, top) < 10
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3) Cauldron `handlePrecipitation` arm (only 3 blocks in vanilla).
+    let bb = below_state.block();
+    if tables.cauldron_blocks.iter().any(|&c| c == Some(bb)) {
+        if let Some(biome) = get_biome() {
+            if crate::weather::biome_precipitation_for(biome, below, sea_level)
+                != crate::weather::Precipitation::None
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Out-of-line cold hit filter for `tick_level_random_parallel_with_scratch`.
+/// Keeping this out of the hot 3-pick section loop shrinks the inner loop to ~25
+/// instructions so the CPU's reorder buffer can overlap DRAM misses across multiple
+/// sections simultaneously.
+#[inline(never)]
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn filter_and_push_rt_hit(
+    world: &crate::state::World,
+    lc: &crate::state::LoadedChunk,
+    sec_idx: usize,
+    section: &mc_world::section::Section,
+    min_x: i32,
+    min_y_sec: i32,
+    min_z: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    state_hit: BlockState,
+    tables: &RtFilterTables,
+    ignited_bits: &[u64],
+    has_sky_light: bool,
+    sky_darken: i32,
+    water_evaporates: bool,
+    fire_spread_radius: i64,
+    player_xyz: &[[f64; 3]],
+    min_py: f64,
+    max_py: f64,
+    hits: &mut Vec<(BlockPos, BlockState)>,
+) {
+    let fkind = tables.kind.get(state_hit.0 as usize).copied().unwrap_or(RTF_NORMAL);
+    if fkind == RTF_ALWAYS_NOOP {
+        return;
+    }
+    let pos = BlockPos::new(
+        min_x.wrapping_add(lx as i32),
+        min_y_sec.wrapping_add(ly as i32),
+        min_z.wrapping_add(lz as i32),
+    );
+    let is_noop = match fkind {
+        RTF_SPREADING_SOIL => {
+            let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
+            let above_state = if ly < 15 {
+                section.get_block(lx, ly + 1, lz)
+            } else {
+                lc.chunk.get_block(above)
+            };
+            let stays_alive = if above_state.is_air()
+                || tables.snow_layer1_state == Some(above_state)
+            {
+                true
+            } else if above_state.physics().has_fluid {
+                false
+            } else {
+                mc_world::light::shape::light_dampening_into(
+                    state_hit,
+                    above_state,
+                    mc_world::light::shape::Dir::Up,
+                    above_state.physics().light_dampening as i32,
+                ) < 15
+            };
+            if !stays_alive {
+                false
+            } else {
+                let sy = above.y >> 4;
+                let lidx = sy - lc.chunk.range.min_light_section();
+                let lslot = if lidx >= 0 { lc.chunk.light.get(lidx as usize) } else { None };
+                let aly = (above.y & 15) as usize;
+                let sky_raw = if !has_sky_light {
+                    0
+                } else if let Some(slot) = lslot
+                    && slot.sky.exists()
+                {
+                    slot.sky.get(lx, aly, lz) as i32
+                } else {
+                    crate::blocks::misc::sky_light_of(world, above)
+                };
+                let blk = if let Some(slot) = lslot
+                    && slot.block.exists()
+                {
+                    slot.block.get(lx, aly, lz) as i32
+                } else {
+                    crate::blocks::misc::block_light_of(world, above)
+                };
+                if (sky_raw - sky_darken).max(blk) < 9 {
+                    true
+                } else if lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14 && ly >= 3 && ly <= 14 {
+                    !section.maybe_has(|v| v == tables.dirt_state_id)
+                } else {
+                    false
+                }
+            }
+        }
+        RTF_DRIPSTONE_STALACTITE => {
+            let above = if ly < 15 {
+                section.get_block(lx, ly + 1, lz)
+            } else {
+                lc.chunk.get_block(BlockPos::new(pos.x, pos.y + 1, pos.z))
+            };
+            if above.block() == state_hit.block() {
+                true
+            } else {
+                let two_above = if ly < 14 {
+                    section.get_block(lx, ly + 2, lz)
+                } else {
+                    lc.chunk.get_block(BlockPos::new(pos.x, pos.y + 2, pos.z))
+                };
+                let is_mud = !water_evaporates && tables.mud_block == Some(two_above.block());
+                if is_mud {
+                    false
+                } else {
+                    let tp = two_above.physics();
+                    let is_water_src =
+                        tp.has_fluid && tp.fluid_source && tp.fluid_type == tables.water_id;
+                    let is_lava_src =
+                        tp.has_fluid && tp.fluid_source && tp.fluid_type == tables.lava_id;
+                    if !is_water_src && !is_lava_src {
+                        true
+                    } else if is_water_src && tables.dripstone_block == Some(above.block()) {
+                        // Can grow into stalactite/stalagmite (as well as drip into cauldron).
+                        false
+                    } else {
+                        // Cannot grow (either lava above, or not attached to dripstone_block);
+                        // only mutates if a fillable cauldron lies within 22 blocks below.
+                        let cbits = &tables.cauldron_bits;
+                        let has_c = section.maybe_has(|v| bit_is_set(cbits, v))
+                            || (sec_idx > 0
+                                && lc.chunk.sections[sec_idx - 1]
+                                    .as_deref()
+                                    .is_some_and(|s| s.maybe_has(|v| bit_is_set(cbits, v))))
+                            || (sec_idx > 1
+                                && ly < 6
+                                && lc.chunk.sections[sec_idx - 2]
+                                    .as_deref()
+                                    .is_some_and(|s| s.maybe_has(|v| bit_is_set(cbits, v))));
+                        !has_c
+                    }
+                }
+            }
+        }
+        RTF_SULFUR_STALACTITE => {
+            let above = if ly < 15 {
+                section.get_block(lx, ly + 1, lz)
+            } else {
+                lc.chunk.get_block(BlockPos::new(pos.x, pos.y + 1, pos.z))
+            };
+            tables.sulfur_block != Some(above.block())
+        }
+        RTF_LAVA => {
+            if fire_spread_radius == 0 {
+                true
+            } else {
+                // Exact `fire::can_spread_fire_around` distance check against the L1
+                // non-spectator player slice before touching any chunk/section palettes.
+                let player_in_range = if fire_spread_radius < 0 {
+                    true
+                } else if player_xyz.is_empty() {
+                    false
+                } else {
+                    let r = fire_spread_radius as f64;
+                    let py = pos.y as f64;
+                    if py < min_py - r || py > max_py + r {
+                        false
+                    } else {
+                        let px = pos.x as f64;
+                        let pz = pos.z as f64;
+                        let r_sq = r * r;
+                        player_xyz.iter().any(|p| {
+                            let dx = p[0] - px;
+                            let dy = p[1] - py;
+                            let dz = p[2] - pz;
+                            dx * dx + dy * dy + dz * dz < r_sq
+                        })
+                    }
+                };
+                if !player_in_range {
+                    true
+                } else {
+                    let sec_has_ign =
+                        |s: &mc_world::section::Section| s.maybe_has(|v| bit_is_set(ignited_bits, v));
+                    let mut any_ign = sec_has_ign(section);
+                    let need_up = ly >= 13;
+                    if !any_ign && need_up {
+                        if let Some(up_sec) =
+                            lc.chunk.sections.get(sec_idx + 1).and_then(|s| s.as_deref())
+                        {
+                            any_ign = sec_has_ign(up_sec);
+                        }
+                    }
+                    if !any_ign && (lx < 3 || lx > 12 || lz < 3 || lz > 12) {
+                        let dx_min = if lx < 3 { -1 } else { 0 };
+                        let dx_max = if lx > 12 { 1 } else { 0 };
+                        let dz_min = if lz < 3 { -1 } else { 0 };
+                        let dz_max = if lz > 12 { 1 } else { 0 };
+                        let base_cp = lc.chunk.pos;
+                        'nbr: for dcx in dx_min..=dx_max {
+                            for dcz in dz_min..=dz_max {
+                                if dcx == 0 && dcz == 0 {
+                                    continue;
+                                }
+                                let ncp = ChunkPos::new(base_cp.x + dcx, base_cp.z + dcz);
+                                if let Some(nlc) = world.chunk(ncp) {
+                                    if let Some(ns) =
+                                        nlc.chunk.sections.get(sec_idx).and_then(|s| s.as_deref())
+                                    {
+                                        if sec_has_ign(ns) {
+                                            any_ign = true;
+                                            break 'nbr;
+                                        }
+                                    }
+                                    if need_up {
+                                        if let Some(ns) = nlc
+                                            .chunk
+                                            .sections
+                                            .get(sec_idx + 1)
+                                            .and_then(|s| s.as_deref())
+                                        {
+                                            if sec_has_ign(ns) {
+                                                any_ign = true;
+                                                break 'nbr;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    !any_ign
+                }
+            }
+        }
+        _ => false,
+    };
+    if !is_noop {
+        hits.push((pos, state_hit));
+    }
+}
+
 /// The fluid named `name` (`minecraft:water`, `minecraft:flowing_lava`, …), if this build has it.
 fn fluid_from_name(name: &str) -> Option<crate::fluid::FluidKind> {
     use crate::fluid::FluidKind;
@@ -1350,11 +1818,32 @@ pub fn tick_level_random_dyn(mut server: &mut dyn LevelAccess) {
 
 #[cfg(feature = "fleet-profile")]
 static RANDOM_TICK_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static RT_PRECIP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static RT_SCAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static RT_JOIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fleet-profile")]
+static RT_HITS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Drain opt-in `fleet-profile` cumulative random-ticked chunk count.
 #[cfg(feature = "fleet-profile")]
 pub fn take_random_tick_chunks() -> u64 {
     RANDOM_TICK_CHUNKS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drain opt-in `fleet-profile` random-tick sub-stage timings:
+/// `(precip_ns, scan_ns, join_ns, hits_total)`.
+#[cfg(feature = "fleet-profile")]
+pub fn take_random_tick_profile() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        RT_PRECIP_NS.swap(0, Relaxed),
+        RT_SCAN_NS.swap(0, Relaxed),
+        RT_JOIN_NS.swap(0, Relaxed),
+        RT_HITS_TOTAL.swap(0, Relaxed),
+    )
 }
 
 /// Reusable per-worker hit buffer for [`tick_level_random_parallel_with_scratch`].
@@ -1423,7 +1912,7 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
             }
         }
         if !chunks.is_sorted() {
-            chunks.sort();
+            chunks.sort_unstable();
         }
         server.world_mut().random_tick_chunks_dirty = false;
     }
@@ -1446,37 +1935,64 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         return;
     }
 
-    // 1) Serial precipitation pre-roll (pure RNG, zero heap allocation).
+    // 1) Serial precipitation RNG roll (pure integer LCG + `nextInt(48)`, ~0.05 ms).
+    //    Read-only eligibility (`should_freeze` / `should_snow` / cauldron) is evaluated
+    //    in parallel inside the ForkJoinPool tile pass using the already-resolved `&LoadedChunk`,
+    //    so only the ~0–5 mutating columns touch the tick thread.
+    #[cfg(feature = "fleet-profile")]
+    let rt_t0 = std::time::Instant::now();
     let raining = server.world().weather.raining;
-    for &cp in &chunks {
-        let min_x = cp.x << 4;
-        let min_z = cp.z << 4;
-        let mut precip_left = tick_speed;
-        while precip_left > 0 {
-            let hit = {
-                let wt = server.world_ticks_mut();
-                let mut hit = None;
-                while precip_left > 0 {
-                    precip_left -= 1;
-                    if wt.random.next_int_bound(48) == 0 {
-                        hit = Some(wt.block_random_pos(min_x, 0, min_z, 15));
-                        break;
-                    }
+    let sea_level = server.dimension_spec().sea_level;
+    let min_y = server.min_y();
+    let max_y = server.max_y();
+    let water_evaporates = server.dimension_spec().water_evaporates;
+    let max_snow_height = if raining {
+        server.gamerule_int(crate::gamerules::rules::MAX_SNOW_ACCUMULATION_HEIGHT) as i32
+    } else {
+        0
+    };
+    let fire_spread_radius =
+        server.gamerule_int(crate::gamerules::rules::FIRE_SPREAD_RADIUS_AROUND_PLAYER);
+    let mut player_xyz: Vec<[f64; 3]> = Vec::new();
+    let mut min_py = f64::INFINITY;
+    let mut max_py = f64::NEG_INFINITY;
+    if fire_spread_radius > 0 {
+        server.any_player(&mut |p| {
+            if !p.spectator {
+                player_xyz.push([p.pos.x, p.pos.y, p.pos.z]);
+                min_py = min_py.min(p.pos.y);
+                max_py = max_py.max(p.pos.y);
+            }
+            false
+        });
+    }
+    let player_xyz_slice = player_xyz.as_slice();
+    let mut precip_rolls: Vec<(usize, BlockPos)> =
+        Vec::with_capacity((chunks.len() * tick_speed as usize) / 40 + 16);
+    {
+        let wt = server.world_ticks_mut();
+        for (chunk_idx, &cp) in chunks.iter().enumerate() {
+            let min_x = cp.x << 4;
+            let min_z = cp.z << 4;
+            for _ in 0..tick_speed {
+                if wt.random.next_int_bound(48) == 0 {
+                    precip_rolls.push((chunk_idx, wt.block_random_pos(min_x, 0, min_z, 15)));
                 }
-                hit
-            };
-            let Some(pos) = hit else { break };
-            crate::weather::tick_precipitation(server, raining, pos);
+            }
         }
     }
 
-    // 2) Parallel read-only section sampling over `&World` using L1 `rt_bits`
-    //    and persistent per-worker scratch buffers. Work is tiled into fixed
-    //    64-chunk stealable blocks so `ForkJoinPool`'s work-stealing can absorb
-    //    dense-chunk or OS-preemption stragglers without checking out more
-    //    scratches than participating worker threads.
-    static GRASS_BLOCK: OnceLock<Option<Block>> = OnceLock::new();
-    let grass_block = *GRASS_BLOCK.get_or_init(|| Block::from_name("minecraft:grass_block"));
+    // 2) Parallel read-only section sampling + precipitation filter over `&World`
+    //    using L1 `rt_bits`, tile pipelining with software prefetch, and provable
+    //    no-op hit elimination (pointed_dripstone, lava, leaves, dark/dirtless grass).
+    #[cfg(feature = "fleet-profile")]
+    let rt_t1 = {
+        let now = std::time::Instant::now();
+        RT_PRECIP_NS.fetch_add(now.duration_since(rt_t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        now
+    };
+    let tables = rt_filter_tables();
+    let ignited_bits = ignited_by_lava_bits();
     let sky_darken = crate::access::ShapeContext::sky_darken(server);
     let base_rand = server.world_ticks().rand_value;
     let _ = partitions;
@@ -1487,14 +2003,19 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         (0..num_workers).map(|_| std::sync::Mutex::new(None)).collect();
     let worker_spans: Vec<std::sync::Mutex<Vec<(usize, usize, usize)>>> =
         (0..num_workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let worker_precip: Vec<std::sync::Mutex<Vec<(usize, BlockPos)>>> =
+        (0..num_workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
 
     {
         struct WorkerState<'a, S: RandomHitsScratch> {
             worker_id: usize,
             scratch: Option<S>,
             spans: Vec<(usize, usize, usize)>,
+            precip_hits: Vec<(usize, BlockPos)>,
+            tile_secs: Vec<(&'a crate::state::LoadedChunk, usize, i32, i32, i32, &'a mc_world::section::Section, i32)>,
             scratches_out: &'a [std::sync::Mutex<Option<S>>],
             spans_out: &'a [std::sync::Mutex<Vec<(usize, usize, usize)>>],
+            precip_out: &'a [std::sync::Mutex<Vec<(usize, BlockPos)>>],
         }
         impl<S: RandomHitsScratch> Drop for WorkerState<'_, S> {
             fn drop(&mut self) {
@@ -1508,10 +2029,17 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.spans);
                 }
+                if !self.precip_hits.is_empty() {
+                    *self.precip_out[self.worker_id]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.precip_hits);
+                }
             }
         }
 
         let world = server.world();
+        let has_sky_light = world.has_sky_light();
+        let precip_slice = precip_rolls.as_slice();
         pool.for_each_index_with_init(
             actual_parts,
             |worker_id| {
@@ -1521,8 +2049,11 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
                     worker_id,
                     scratch: Some(scratch),
                     spans: Vec::new(),
+                    precip_hits: Vec::new(),
+                    tile_secs: Vec::with_capacity(TILE_CHUNKS * 8),
                     scratches_out: &worker_scratches,
                     spans_out: &worker_spans,
+                    precip_out: &worker_precip,
                 }
             },
             |state, part_idx| {
@@ -1532,29 +2063,55 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
                 let hits = state.scratch.as_mut().expect("active worker scratch").random_hits_mut();
                 let hit_start = hits.len();
                 let base_chunk_idx = start;
+
+                // Resolve all `&LoadedChunk`s in the 64-chunk tile upfront and prefetch
+                // each chunk's `sections` slice to overlap DRAM hash-lookup latency.
+                let mut resolved: [std::mem::MaybeUninit<(usize, ChunkPos, &crate::state::LoadedChunk)>; TILE_CHUNKS] =
+                    [const { std::mem::MaybeUninit::uninit() }; TILE_CHUNKS];
+                let mut resolved_len = 0usize;
+                let mut p_cursor = precip_slice.partition_point(|&(ci, _)| ci < start);
+
                 for (local_idx, &cp) in batch.iter().enumerate() {
                     let Some(lc) = world.chunk(cp) else {
                         continue;
                     };
+                    let global_idx = base_chunk_idx + local_idx;
+                    while p_cursor < precip_slice.len() && precip_slice[p_cursor].0 < global_idx {
+                        p_cursor += 1;
+                    }
+                    while p_cursor < precip_slice.len() && precip_slice[p_cursor].0 == global_idx {
+                        let ppos = precip_slice[p_cursor].1;
+                        if precip_may_mutate(
+                            world, lc, ppos, raining, max_snow_height, sea_level, min_y, max_y, tables,
+                        ) {
+                            state.precip_hits.push((p_cursor, ppos));
+                        }
+                        p_cursor += 1;
+                    }
+                    if lc.chunk.sections.len() <= 32 && lc.chunk.random_tick_section_mask == 0 {
+                        continue;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        _mm_prefetch(lc.chunk.sections.as_ptr() as *const i8, _MM_HINT_T0);
+                    }
+                    resolved[resolved_len].write((global_idx, cp, lc));
+                    resolved_len += 1;
+                }
+
+                // Collect active randomly-ticking sections for this tile, precomputing
+                // each section's exact `rand_value` start and prefetching `&Section` headers.
+                state.tile_secs.clear();
+                for slot in &resolved[..resolved_len] {
+                    // SAFETY: `resolved[0..resolved_len]` were initialized above.
+                    let &(global_idx, cp, lc) = unsafe { slot.assume_init_ref() };
                     let min_x = cp.x << 4;
                     let min_z = cp.z << 4;
                     let min_section = lc.chunk.range.min_section();
                     let mut rand_value = base_rand.wrapping_add(
-                        ((base_chunk_idx + local_idx) as i32)
-                            .wrapping_mul(0x9E37_79B9u32 as i32),
+                        (global_idx as i32).wrapping_mul(0x9E37_79B9u32 as i32),
                     );
-                    let is_noop_dark_grass = |pos: BlockPos, state: BlockState| -> bool {
-                        if grass_block != Some(state.block()) {
-                            return false;
-                        }
-                        let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
-                        if !world.block_state(above).is_air() {
-                            return false;
-                        }
-                        let sky = crate::blocks::misc::sky_light_of(world, above) - sky_darken;
-                        let blk = crate::blocks::misc::block_light_of(world, above);
-                        sky.max(blk) < 9
-                    };
                     if lc.chunk.sections.len() <= 32 {
                         let mut mask = lc.chunk.random_tick_section_mask;
                         while mask != 0 {
@@ -1563,23 +2120,10 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
                             let Some(section) = lc.chunk.sections[i].as_deref() else {
                                 continue;
                             };
-                            let min_y = (min_section + i as i32) << 4;
+                            let min_y_sec = (min_section + i as i32) << 4;
+                            state.tile_secs.push((lc, i, min_x, min_z, min_y_sec, section, rand_value));
                             for _ in 0..tick_speed {
                                 rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
-                                let val = rand_value >> 2;
-                                let lx = (val & 15) as usize;
-                                let ly = ((val >> 16) & 15) as usize;
-                                let lz = ((val >> 8) & 15) as usize;
-                                if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
-                                    let pos = BlockPos::new(
-                                        min_x.wrapping_add(lx as i32),
-                                        min_y.wrapping_add(ly as i32),
-                                        min_z.wrapping_add(lz as i32),
-                                    );
-                                    if !is_noop_dark_grass(pos, state) {
-                                        hits.push((pos, state));
-                                    }
-                                }
                             }
                         }
                     } else {
@@ -1590,23 +2134,88 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
                             if !section.is_randomly_ticking() {
                                 continue;
                             }
-                            let min_y = (min_section + i as i32) << 4;
+                            let min_y_sec = (min_section + i as i32) << 4;
+                            state.tile_secs.push((lc, i, min_x, min_z, min_y_sec, section, rand_value));
                             for _ in 0..tick_speed {
                                 rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
-                                let val = rand_value >> 2;
-                                let lx = (val & 15) as usize;
-                                let ly = ((val >> 16) & 15) as usize;
-                                let lz = ((val >> 8) & 15) as usize;
-                                if let Some(state) = section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits) {
-                                    let pos = BlockPos::new(
-                                        min_x.wrapping_add(lx as i32),
-                                        min_y.wrapping_add(ly as i32),
-                                        min_z.wrapping_add(lz as i32),
-                                    );
-                                    if !is_noop_dark_grass(pos, state) {
-                                        hits.push((pos, state));
-                                    }
-                                }
+                            }
+                        }
+                    }
+                }
+
+                let secs = state.tile_secs.as_slice();
+                let secs_len = secs.len();
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let pre = secs_len.min(8);
+                    for j in 0..pre {
+                        let ptr = secs[j].5 as *const mc_world::section::Section as *const i8;
+                        unsafe {
+                            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                            _mm_prefetch(ptr, _MM_HINT_T0);
+                            _mm_prefetch(ptr.add(64), _MM_HINT_T0);
+                        }
+                    }
+                }
+
+                for j in 0..secs_len {
+                    #[cfg(target_arch = "x86_64")]
+                    if j + 8 < secs_len {
+                        let ptr = secs[j + 8].5 as *const mc_world::section::Section as *const i8;
+                        unsafe {
+                            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                            _mm_prefetch(ptr, _MM_HINT_T0);
+                            _mm_prefetch(ptr.add(64), _MM_HINT_T0);
+                        }
+                    }
+                    let (lc, sec_idx, min_x, min_z, min_y_sec, section, mut rand_value) = secs[j];
+                    // Fast O(1) skip for lava-only sections strictly outside fire-spread range
+                    // (zero extra cache lines — `ticking_block_count` is inline in `Section`).
+                    if section.ticking_block_count == 0
+                        && (fire_spread_radius == 0
+                            || (fire_spread_radius > 0
+                                && (player_xyz_slice.is_empty()
+                                    || ((min_y_sec + 15) as f64) < min_py - fire_spread_radius as f64
+                                    || (min_y_sec as f64) > max_py + fire_spread_radius as f64)))
+                    {
+                        continue;
+                    }
+                    if tick_speed == 3 {
+                        let r1 = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                        let r2 = r1.wrapping_mul(3).wrapping_add(1013904223);
+                        let r3 = r2.wrapping_mul(3).wrapping_add(1013904223);
+                        for r in [r1, r2, r3] {
+                            let val = r >> 2;
+                            let lx = (val & 15) as usize;
+                            let ly = ((val >> 16) & 15) as usize;
+                            let lz = ((val >> 8) & 15) as usize;
+                            if let Some(state_hit) =
+                                section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits)
+                            {
+                                filter_and_push_rt_hit(
+                                    world, lc, sec_idx, section, min_x, min_y_sec, min_z,
+                                    lx, ly, lz, state_hit, tables, ignited_bits, has_sky_light,
+                                    sky_darken, water_evaporates, fire_spread_radius,
+                                    player_xyz_slice, min_py, max_py, hits,
+                                );
+                            }
+                        }
+                    } else {
+                        for _ in 0..tick_speed {
+                            rand_value = rand_value.wrapping_mul(3).wrapping_add(1013904223);
+                            let val = rand_value >> 2;
+                            let lx = (val & 15) as usize;
+                            let ly = ((val >> 16) & 15) as usize;
+                            let lz = ((val >> 8) & 15) as usize;
+                            if let Some(state_hit) =
+                                section.random_tick_state_at(((ly << 4) | lz) << 4 | lx, rt_bits)
+                            {
+                                filter_and_push_rt_hit(
+                                    world, lc, sec_idx, section, min_x, min_y_sec, min_z,
+                                    lx, ly, lz, state_hit, tables, ignited_bits, has_sky_light,
+                                    sky_darken, water_evaporates, fire_spread_radius,
+                                    player_xyz_slice, min_py, max_py, hits,
+                                );
                             }
                         }
                     }
@@ -1628,7 +2237,28 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         server.world_ticks_mut().rand_value = rv;
     }
 
-    // 3) Serial join in exact tile / chunk / section order.
+    // 3) Serial join: first dispatch surviving precipitation hits in exact roll order,
+    //    then dispatch surviving random-tick hits in exact tile / chunk / section order.
+    #[cfg(feature = "fleet-profile")]
+    let rt_t2 = {
+        let now = std::time::Instant::now();
+        RT_SCAN_NS.fetch_add(now.duration_since(rt_t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        now
+    };
+    {
+        let mut all_precip: smallvec::SmallVec<[(usize, BlockPos); 16]> = smallvec::SmallVec::new();
+        for pm in worker_precip {
+            all_precip.extend(pm.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        if !all_precip.is_empty() {
+            all_precip.sort_unstable_by_key(|&(ord, _)| ord);
+            for (_, ppos) in all_precip {
+                crate::weather::tick_precipitation(server, raining, ppos);
+            }
+        }
+    }
+    #[cfg(feature = "fleet-profile")]
+    let mut rt_hits_count = 0u64;
     let mut scratches: smallvec::SmallVec<[Option<S>; 8]> = worker_scratches
         .into_iter()
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
@@ -1647,6 +2277,10 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         }
         let hits = scratches[wid].as_mut().expect("worker scratch present").random_hits_mut();
         for idx in hit_start..hit_end {
+            #[cfg(feature = "fleet-profile")]
+            {
+                rt_hits_count += 1;
+            }
             let (pos, state) = hits[idx];
             crate::probe::set_pos(pos);
             let live = server.world().block_state(pos);
@@ -1665,6 +2299,11 @@ pub fn tick_level_random_parallel_with_scratch<S, F>(
         }
     }
     drop(scratches);
+    #[cfg(feature = "fleet-profile")]
+    {
+        RT_JOIN_NS.fetch_add(rt_t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        RT_HITS_TOTAL.fetch_add(rt_hits_count, std::sync::atomic::Ordering::Relaxed);
+    }
 
     server.world_mut().random_tick_chunks = chunks;
 }
@@ -2433,6 +3072,139 @@ mod random_tick_schedule_tests {
         assert_eq!(level.get_block(BlockPos::new(first.x, 80, first.z)).block().name(), "minecraft:cactus");
         assert_eq!(level.world_ticks().rand_value, expected.rand_value,
             "the newly ticking section consumes its own three draws");
+    }
+
+    /// Uniform (single-value palette) ticking section: after the first
+    /// dispatch mutates the section (lit ore toggles to unlit, palette gains
+    /// an entry), later draws must sample the new palette, not the old
+    /// single value. Compared against the vanilla reference draw-by-draw,
+    /// including the RNG streams.
+    #[test]
+    fn uniform_ticking_section_matches_vanilla_after_first_mutation() {
+        use mc_world::container::{ContainerKind, PalettedContainer};
+        use mc_world::section::Section;
+        use std::sync::Arc;
+
+        let cp = ChunkPos::new(0, 0);
+        let lit = mc_data::block::state_from_name_and_props(
+            "minecraft:redstone_ore", &[("lit", "true")],
+        ).unwrap();
+        let mut fast = level_with(&[], &[cp], &[]);
+        let mut reference = level_with(&[], &[cp], &[]);
+        for level in [&mut fast, &mut reference] {
+            let surf = Chunk::new(cp, HeightRange::OVERWORLD)
+                .section_index(64)
+                .unwrap();
+            let section = Arc::new(Section::from_yzx_slice_fused(
+                &[lit.0; 4096],
+                PalettedContainer::new(ContainerKind::Biomes, 0),
+            ));
+            assert!(section.states.single_value().is_some(), "fixture must be single-valued");
+            assert!(section.is_randomly_ticking());
+            level
+                .world
+                .chunk_mut(cp)
+                .unwrap()
+                .chunk
+                .set_section(surf, Some(section));
+            *level.world_ticks_mut() = WorldTicks::with_seed(4242, 17);
+        }
+        for speed in [3, 97] {
+            tick_chunk(&mut fast, cp, speed);
+            vanilla_tick_chunk(&mut reference, cp, speed);
+            assert_eq!(fast.world_ticks().rand_value, reference.world_ticks().rand_value);
+            assert_eq!(
+                fast.world_ticks_mut().random.next_int_bound(i32::MAX),
+                reference.world_ticks_mut().random.next_int_bound(i32::MAX),
+            );
+            let a = &fast.world.chunk(cp).unwrap().chunk;
+            let b = &reference.world.chunk(cp).unwrap().chunk;
+            for y in 48..96 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let pos = BlockPos::new(x, y, z);
+                        assert_eq!(a.get_block(pos), b.get_block(pos), "state at {pos:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wide palettes force the `rt_bits` fallback in
+    /// `random_tick_state_at`: a section with > 64 distinct states (indirect
+    /// palette, mask sentinel) and one with > 256 (global palette). Both
+    /// must match the vanilla reference.
+    #[test]
+    fn wide_palette_sections_match_vanilla_via_rt_bits_fallback() {
+        use mc_world::container::{ContainerKind, PalettedContainer};
+        use mc_world::section::Section;
+        use std::sync::Arc;
+
+        // One representative state per distinct block, lit ore first so the
+        // fixture actually dispatches.
+        let lit = mc_data::block::state_from_name_and_props(
+            "minecraft:redstone_ore", &[("lit", "true")],
+        ).unwrap();
+        let mut distinct: Vec<BlockState> = vec![lit];
+        let mut seen: Vec<Block> = vec![lit.block()];
+        for id in 0..mc_data::block::state_count() {
+            let st = BlockState(id as u16);
+            if !seen.contains(&st.block()) {
+                seen.push(st.block());
+                distinct.push(st);
+                if distinct.len() >= 300 {
+                    break;
+                }
+            }
+        }
+        assert!(distinct.len() >= 300, "state table must offer 300+ distinct blocks");
+
+        let cp = ChunkPos::new(1, -1);
+        let mut fast = level_with(&[], &[cp], &[]);
+        let mut reference = level_with(&[], &[cp], &[]);
+        for level in [&mut fast, &mut reference] {
+            let surf = Chunk::new(cp, HeightRange::OVERWORLD)
+                .section_index(64)
+                .unwrap();
+            let chunk = &mut level.world.chunk_mut(cp).unwrap().chunk;
+            for (slot, n) in [(surf, 128usize), (surf + 1, 300usize)] {
+                let mut v = [0u16; 4096];
+                for (i, cell) in v.iter_mut().enumerate() {
+                    *cell = distinct[i % n].0;
+                }
+                let section = Arc::new(Section::from_yzx_slice_fused(
+                    &v,
+                    PalettedContainer::new(ContainerKind::Biomes, 0),
+                ));
+                assert_eq!(
+                    section.tickable_palette_mask,
+                    u64::MAX,
+                    "fixture must take the rt_bits fallback path"
+                );
+                assert!(section.is_randomly_ticking());
+                chunk.set_section(slot, Some(section));
+            }
+            *level.world_ticks_mut() = WorldTicks::with_seed(777, 9);
+        }
+        for speed in [3, 64] {
+            tick_chunk(&mut fast, cp, speed);
+            vanilla_tick_chunk(&mut reference, cp, speed);
+            assert_eq!(fast.world_ticks().rand_value, reference.world_ticks().rand_value);
+            assert_eq!(
+                fast.world_ticks_mut().random.next_int_bound(i32::MAX),
+                reference.world_ticks_mut().random.next_int_bound(i32::MAX),
+            );
+            let a = &fast.world.chunk(cp).unwrap().chunk;
+            let b = &reference.world.chunk(cp).unwrap().chunk;
+            for y in 64..96 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let pos = BlockPos::new((cp.x << 4) + x, y, (cp.z << 4) + z);
+                        assert_eq!(a.get_block(pos), b.get_block(pos), "state at {pos:?}");
+                    }
+                }
+            }
+        }
     }
 }
 

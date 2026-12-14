@@ -6950,9 +6950,9 @@ mod tests {
 
         // 5. MerchantOffers preserves enchanted result metadata & demandBasedPrices = true
         let mut sell_patch = DataComponentPatch::EMPTY;
-        let sharp_id =
-            mc_data::registry::protocol_id("minecraft:enchantment", "minecraft:sharpness")
-                .unwrap_or(0);
+        let sharp_id = mc_data::synced::entry_id("minecraft:enchantment", "minecraft:sharpness")
+            .map(i32::from)
+            .unwrap_or(0);
         sell_patch.set(
             item_comp::STORED_ENCHANTMENTS,
             DataComponent::Enchantments(vec![(sharp_id, 5)]),

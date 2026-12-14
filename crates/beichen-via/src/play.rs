@@ -107,6 +107,9 @@ pub struct PlayState {
     /// True while a `<=26.2` client is actively mining a block (`START_DESTROY_BLOCK` .. `ABORT`/`STOP`),
     /// suppressing periodic mining swings from becoming `26.3+` `Punch` packets.
     pub is_mining: bool,
+    /// Monotonic last chat/command timestamp (epoch ms) sent to `<=1.20.4` servers so unsigned
+    /// commands synthesized from `>=1.20.5` clients never trigger "out-of-order chat" kicks.
+    pub last_chat_timestamp_ms: i64,
 }
 
 impl PlayState {
@@ -125,6 +128,7 @@ impl PlayState {
         self.suppress_next_main_swing = false;
         self.forward_next_main_swing = false;
         self.is_mining = false;
+        self.last_chat_timestamp_ms = 0;
     }
 
     pub fn sections(&self) -> usize {
@@ -134,6 +138,19 @@ impl PlayState {
     pub fn min_y(&self) -> i32 {
         if self.current_sections == 0 { -64 } else { self.current_min_y }
     }
+}
+
+/// Compute a monotonic epoch-millisecond timestamp for `<=1.20.4` signed command packets
+/// synthesized from `>=1.20.5` clients, preventing "out-of-order chat" kicks when the
+/// client clock lags behind the server or when an unsigned command follows a signed chat message.
+fn next_monotonic_chat_timestamp(play: &mut PlayState, client_ts: i64) -> i64 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ts = now_ms.max(client_ts).max(play.last_chat_timestamp_ms);
+    play.last_chat_timestamp_ms = ts;
+    ts
 }
 
 /// Maximum number of `ContainerData` slots a client at `dst` allocates for `menu_name`,
@@ -548,6 +565,47 @@ pub fn translate_play_clientbound(
             ((pitch * 256.0 / 360.0).floor() as i8).encode(&mut out);
             write_bool(&mut out, on_ground);
             return Ok(vec![(tp_id, out)]);
+        }
+        // 1.21.2+ MoveMinecartAlongTrack -> <=1.21.1 TeleportEntity + SetEntityMotion
+        PlayClientbound::MoveMinecartAlongTrack if dst <= ProtocolVersion::V1_21 => {
+            let mut r = body;
+            let eid = read_varint(&mut r)?;
+            let count = read_count(&mut r, 256)?;
+            let mut last_step = None;
+            for _ in 0..count {
+                let x = read_f64(&mut r)?;
+                let y = read_f64(&mut r)?;
+                let z = read_f64(&mut r)?;
+                let vx = read_f64(&mut r)?;
+                let vy = read_f64(&mut r)?;
+                let vz = read_f64(&mut r)?;
+                let y_rot = read_i8(&mut r)?;
+                let x_rot = read_i8(&mut r)?;
+                let _weight = read_f32(&mut r)?;
+                last_step = Some((x, y, z, [vx, vy, vz], y_rot, x_rot));
+            }
+            let Some((x, y, z, vel, y_rot, x_rot)) = last_step else {
+                return Ok(Vec::new());
+            };
+            let mut packets = Vec::with_capacity(2);
+            if let Some(tp_id) = maps.play_s2c(dst, PlayClientbound::TeleportEntity) {
+                let mut tp = Vec::with_capacity(32);
+                write_varint(&mut tp, eid);
+                x.encode(&mut tp);
+                y.encode(&mut tp);
+                z.encode(&mut tp);
+                y_rot.encode(&mut tp);
+                x_rot.encode(&mut tp);
+                write_bool(&mut tp, true);
+                packets.push((tp_id, tp));
+            }
+            if let Some(sem_id) = maps.play_s2c(dst, PlayClientbound::SetEntityMotion) {
+                let mut sem = Vec::with_capacity(16);
+                write_varint(&mut sem, eid);
+                write_vec3i16_velocity(&mut sem, vel);
+                packets.push((sem_id, sem));
+            }
+            return Ok(packets);
         }
         // 1.21.2+ SetPlayerInventory -> <=1.21.1 ContainerSetSlot(window = -2, state = 0, slot, item)
         PlayClientbound::SetPlayerInventory if dst <= ProtocolVersion::V1_21 => {
@@ -1823,6 +1881,10 @@ pub fn translate_play_clientbound(
             if !try_translate_sound_holder(&mut r, &mut out, src, dst)? {
                 return Ok(Vec::new());
             }
+            if dst <= ProtocolVersion::V1_21_5 {
+                let source = read_varint(&mut r)?;
+                write_varint(&mut out, if !(0..10).contains(&source) { 0 } else { source });
+            }
             out.extend_from_slice(r);
             Ok(vec![(dst_id, out)])
         }
@@ -1830,6 +1892,31 @@ pub fn translate_play_clientbound(
         PlayClientbound::SoundEntity => {
             if !try_translate_sound_holder(&mut r, &mut out, src, dst)? {
                 return Ok(Vec::new());
+            }
+            if dst <= ProtocolVersion::V1_21_5 {
+                let source = read_varint(&mut r)?;
+                write_varint(&mut out, if !(0..10).contains(&source) { 0 } else { source });
+            }
+            out.extend_from_slice(r);
+            Ok(vec![(dst_id, out)])
+        }
+
+        PlayClientbound::StopSound => {
+            let flags = read_u8(&mut r)?;
+            out.push(flags);
+            if flags & 0x01 != 0 {
+                let source = read_varint(&mut r)?;
+                let clamped = if dst <= ProtocolVersion::V1_21_5 && !(0..10).contains(&source) {
+                    0
+                } else {
+                    source
+                };
+                write_varint(&mut out, clamped);
+            }
+            if flags & 0x02 != 0 {
+                let name = read_str(&mut r)?;
+                let mapped = crate::wire::remap_inline_sound_name(&name, src, dst);
+                write_str(&mut out, &mapped);
             }
             out.extend_from_slice(r);
             Ok(vec![(dst_id, out)])
@@ -2147,13 +2234,35 @@ pub fn translate_play_clientbound(
         PlayClientbound::ContainerSetData => {
             let cid = read_container_id_u8(&mut r, src)?;
             let property = read_i16(&mut r)?;
-            let value = read_i16(&mut r)?;
+            let mut value = read_i16(&mut r)?;
             if let Some((open_cid, menu_name)) = play.open_container.as_ref()
                 && *open_cid == cid
                 && let Some(max_slots) = container_data_slot_cap(menu_name, dst)
                 && (property < 0 || property >= max_slots)
             {
                 return Ok(Vec::new());
+            }
+            // `EnchantmentMenu` data slots 4..=6 carry the clue enchantment
+            // id in the sender's `minecraft:enchantment` id space (synced
+            // index on 767+, static registry id on <=766), which the client
+            // resolves in its own space. Forwarding the backend value
+            // verbatim makes older clients preview a different enchantment
+            // than the button applies (applied item components are remapped
+            // by name in `items`), so remap the clue by registry name; an
+            // enchantment the client version does not know clears the clue
+            // (-1) instead of naming a wrong one.
+            if src != dst
+                && (4..=6).contains(&property)
+                && value >= 0
+                && play.open_container.as_ref().is_some_and(|(open_cid, menu_name)| {
+                    *open_cid == cid
+                        && menu_name.strip_prefix("minecraft:").unwrap_or(menu_name) == "enchantment"
+                })
+            {
+                value = crate::legacy_items::resolve_enchantment_name(&maps, src, i32::from(value), Some(cfg))
+                    .and_then(|name| crate::legacy_items::resolve_enchantment_id(&maps, dst, &name, Some(cfg)))
+                    .and_then(|id| i16::try_from(id).ok())
+                    .unwrap_or(-1);
             }
             write_container_id_u8(&mut out, dst, cid);
             property.encode(&mut out);
@@ -3147,8 +3256,10 @@ pub fn translate_play_serverbound(
         PlayServerbound::ChatCommandSigned if dst <= ProtocolVersion::V1_20_3 => {
             if let Some(cid) = maps.play_c2s(dst, PlayServerbound::ChatCommand) {
                 let cmd = read_str(&mut r)?;
+                let client_ts = read_i64(&mut r).unwrap_or(0);
+                let ts = next_monotonic_chat_timestamp(play, client_ts);
                 write_str(&mut out, &cmd);
-                0i64.encode(&mut out); // timestamp
+                ts.encode(&mut out); // monotonic timestamp
                 0i64.encode(&mut out); // salt
                 write_varint(&mut out, 0); // 0 arg signatures
                 write_varint(&mut out, 0); // last_seen offset
@@ -3436,12 +3547,21 @@ pub fn translate_play_serverbound(
             let src_signed = src <= ProtocolVersion::V1_20_3;
             let dst_signed = dst <= ProtocolVersion::V1_20_3;
             if src_signed == dst_signed {
+                if dst_signed {
+                    let mut peek = body;
+                    if read_str(&mut peek).is_ok()
+                        && let Ok(client_ts) = read_i64(&mut peek)
+                    {
+                        play.last_chat_timestamp_ms = play.last_chat_timestamp_ms.max(client_ts);
+                    }
+                }
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let cmd = read_str(&mut r)?;
             write_str(&mut out, &cmd);
             if dst_signed {
-                0i64.encode(&mut out); // timestamp
+                let ts = next_monotonic_chat_timestamp(play, 0);
+                ts.encode(&mut out); // monotonic timestamp
                 0i64.encode(&mut out); // salt
                 write_varint(&mut out, 0); // arg signatures
                 write_varint(&mut out, 0); // offset
@@ -3608,6 +3728,14 @@ pub fn translate_play_serverbound(
         }
 
         PlayServerbound::Chat | PlayServerbound::ChatCommandSigned => {
+            if dst <= ProtocolVersion::V1_20_3 {
+                let mut peek = body;
+                if read_str(&mut peek).is_ok()
+                    && let Ok(client_ts) = read_i64(&mut peek)
+                {
+                    play.last_chat_timestamp_ms = play.last_chat_timestamp_ms.max(client_ts);
+                }
+            }
             let src_cs = src >= ProtocolVersion::V1_21_5;
             let dst_cs = dst >= ProtocolVersion::V1_21_5;
             if src_cs == dst_cs {
