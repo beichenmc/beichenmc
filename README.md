@@ -23,7 +23,7 @@
   </a>
 </p>
 
-BeichenMC boots a 26.4 survival world in ~1.4 seconds, runs 4 simultaneous 15-player servers in 1.35 GB of total RAM with zero JVM garbage-collector pauses, generates Overworld terrain 5.7× faster, and spreads mob AI across all your CPU cores. Drop it in an empty folder for a standalone server with **full native datapack support**, **Paper plugin compatibility** via an optional JVM bridge, **27 free zero-JVM WebAssembly plugins**, and a companion multi-version edge proxy when you need more.
+BeichenMC runs without a JVM by default. On an [Intel Xeon Platinum 8268](#benchmarks-at-a-glance), it generated **98,596 Overworld chunks in 8 min 08 s** with **589.3 MiB peak memory**. It supports **native datapacks**, **27 free WebAssembly plugins**, an optional JVM bridge for **Paper plugins**, and a companion proxy for older Java clients.
 
 ## Running
 
@@ -83,15 +83,27 @@ server/
 
 ## Benchmarks at a glance
 
-Measured on bare-metal **AMD Ryzen 9 9900X** (4 pinned Zen 5 cores, AVX-512) against **Purpur 26.3**, **Paper 26.3**, and **Vanilla 26.3** using fair dynamic Java 25 G1GC heaps (`-Xms512M`, zero pre-touch inflation, post-GC verified — full methodology and raw JSON in [`docs/perf/v0.2.4-9900x-benchmarks.md`](docs/perf/v0.2.4-9900x-benchmarks.md)):
+On the same **Intel Xeon Platinum 8268** VM, BeichenMC generated a 98,596-chunk Overworld in **23.3% less wall time** than Paper. We timed one fresh process per engine through save and exit: BeichenMC’s offline generator versus a Paper server with an asynchronous generation plugin.
 
-| Workload | Purpur / Paper / Vanilla 26.3 | BeichenMC `v0.2.4` | Result |
-|---|---:|---:|---|
-| Warm startup (26.3 world) | 37.6 s / 37.6 s / 6.2 s | **1.35 s** | **28× faster** than Paper/Purpur, 161 MB idle RAM |
-| Heavy survival (`night50`, 50p + mobs) | 145.5 ms (6.9 TPS) / 143.6 ms (7.0 TPS) / saturated | **61.2 ms (16.4 TPS)** | **2.4× faster ticks**, **6.0× tighter P99**, **−64% RAM** (2.5 vs 6.8–6.9 GB) |
-| 2× heavy `night50` simultaneous (100p, 14.7k mobs) | — (1 server already uses 6.8 GB) | **96.8 ms (10.4 TPS avg)** | **4.89 GB total RAM** across 2 servers (2 cores each, 0 kicks) |
-| 4× simultaneous 15-player SMP (60p) | 5.14 GB / 5.21 GB / 4.04 GB total | **1.35 GB total** (23.6% CPU) | **3.0–3.85× less RAM**, **3.7–4.6× less CPU**, 0.91 ms MSPT |
-| Fresh Overworld worldgen (1,024 chunks) | 48.3 / 47.3 / 48.3 ch/s (21.2–21.6 s) | **273.3 ch/s (3.75 s)** | **5.7× faster wall time**, **3.8–4.4× less CPU** (AVX-512 `v4`) |
+| Four generation workers | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
+|---|---:|---:|
+| Elapsed time | 488.34 s | 636.53 s |
+| Chunks per second | 201.9 | 154.9 |
+| Peak process memory | 589.3 MiB | 4,301.8 MiB |
+
+For gameplay, four vCPUs ran the server and proxy. Two more ran 100 bots: 50 native Java 26.4 clients and 50 translated Java 1.21.11 clients. These are medians of three trials per engine.
+
+| 100-client test | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
+|---|---:|---:|
+| Elapsed time for 2,600 ticks | 175.06 s | 775.68 s |
+| Player-chunk views sent by tick 800 | 14,295 / 40,100 | 40,100 / 40,100 |
+| Peak server memory | 3,389.1 MiB | 12,256.8 MiB |
+| Client round trip, P50 / P99 | 104.97 / 204.62 ms | 0.76 / 913.04 ms |
+| Arena tick, P50 / P99 | 26.94 / 47.64 ms | 17.36 / 790.39 ms |
+
+**The same script produced different amounts of work.** Paper sent more terrain, tracked more entities and had lower median latency. BeichenMC finished sooner and had lower tail latency. Each engine generated its own terrain from the same seed and measured ticks at different boundaries. Neither held the 50 ms tick budget throughout.
+
+[Method, all four phases and limitations](docs/perf/v0.4.2-xeon-benchmarks.md) · [Per-trial data](docs/perf/data/v0.4.2-xeon/results.json)
 
 ## Building from source
 
